@@ -17,7 +17,7 @@ export class ApiError extends Error {
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
-export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean }
+export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean; signal?: AbortSignal }
 
 export async function api<T>(method: Method, path: string, body?: unknown, opts?: ApiOpts): Promise<T> {
   // No socket = the server is down or unreachable: say so at once instead of a slow network failure.
@@ -33,7 +33,7 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts?
       method,
       headers,
       body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
-      signal: opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined,
+      signal: opts?.signal ?? (opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined),
     })
     text = await res.text()
   } catch {

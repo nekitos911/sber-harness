@@ -269,6 +269,7 @@ test('the ring breakdown: GET /sessions/:id/context parses the agent\'s own /con
   const r = await h.api('GET', `/api/sessions/${s.id}/context`);
   assert.equal(r.status, 200, r.body?.error);
   assert.equal(r.body.limit, 262100);
+  assert.equal((await session(s.id)).contextLimit, 262100, 'an identified CLI report updates the ring for this chat');
   assert.equal(r.body.used, 120500); // the session's own count, not the probe's start-up estimate
   assert.equal(r.body.partial, true);
   assert.deepEqual(r.body.items.map((x) => [x.label, x.tokens]), [

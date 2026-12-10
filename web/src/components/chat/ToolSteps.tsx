@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Eye, LoaderCircle, Pencil, Plug, Search, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, Brain, Check, Eye, LoaderCircle, Pencil, Plug, Search, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs } from '../../api'
 import { openSession, useFeature } from '../../store'
 import { basename } from '../../lib/format'
@@ -35,8 +35,6 @@ export function ThoughtBlock({ m, until }: { m: Message; until: number | null })
 
 function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
   const input = obj(t.input)
-  // the model called GigaCode's tool bridge without saying which tool: nothing ran (not «tool без аргументов»)
-  if (/tool_call bridge refused/i.test(t.output ?? '')) return { icon: <Wrench />, text: <>Вызов без имени инструмента <span className="muted">: GigaCode отклонил, ничего не выполнено (ошибка модели)</span></> }
   if (isSubagentTool(t) || toolKind(t.name) === 'agent') {
     const type = [input.subagent_type, input.profile].find((x) => typeof x === 'string' && x) as string | undefined
     const what = [input.description, input.title, input.prompt, input.spec].find((x) => typeof x === 'string' && x.trim()) as string | undefined
@@ -51,14 +49,17 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
       const e = fileEdit(t.input)
       return { icon: <Pencil />, text: <>{now ? 'Изменяет' : 'Изменено'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellCommand(t.input).trim().replace(/\s*\r?\n\s*/g, ' ↵ ') || 'Команда'}</span> }
-    case 'search': return { icon: <Search />, text: <>Поиск <span className="mono">{safeToolText(String(input.pattern ?? input.query ?? summarizeInput(t.input)))}</span></> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellCommand(t.input) || 'Команда'}</span> }
+    case 'search': {
+      const query = safeToolText(String(input.pattern ?? input.query ?? input.path ?? ''))
+      return { icon: <Search />, text: <>Поиск{query && <> <span className="mono">{query}</span></>}</> }
+    }
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
       const args = safeToolInput(t.input)
-      return { icon: <Plug />, text: <>{server && `${server} / `}{tool} <span className="mono muted">{args === '{}' ? '' : args.slice(0, 160)}</span></> }
+      return { icon: <Plug />, text: <>{server && `${server} / `}{tool} {args !== '{}' && <span className="mono muted">{args.slice(0, 160)}</span>}</> }
     }
-    default: return { icon: <Wrench />, text: <><span className="mono">{t.name}</span> <span className="muted">{safeToolText(summarizeInput(t.input))}</span></> }
+    default: return { icon: <Wrench />, text: <><span className="mono">{t.name === 'tool' ? 'Вызов инструмента' : t.name}</span> <span className="muted">{emptyInput(t.input) ? '' : safeToolText(summarizeInput(t.input))}</span></> }
   }
 }
 
@@ -112,9 +113,7 @@ function StepDetails({ message, output, status }: { message: Message; output: st
   return (
     <div className="step-details">
       {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />
-        : emptyInput(t.input)
-          ? <p className="muted tool-noinput">{status === 'running' ? 'Аргументы ещё не получены' : 'Без аргументов'}</p>
-          : <pre tabIndex={0} aria-label="Аргументы">{toolKind(t.name) === 'shell' ? shellCommand(t.input) || safeToolInput(t.input, true) : safeToolInput(t.input, true)}</pre>}
+        : !emptyInput(t.input) && <pre tabIndex={0} aria-label="Аргументы">{toolKind(t.name) === 'shell' ? shellCommand(t.input) || safeToolInput(t.input, true) : safeToolInput(t.input, true)}</pre>}
       {output || t.outputTruncated
         ? <ToolOutput message={message} output={output} failed={status === 'error'} />
         : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
@@ -140,11 +139,12 @@ export function ToolStep({ m, standalone = false }: { m: Message; standalone?: b
         chevron="end"
         summary={<>
           <span className="step-icon" aria-hidden>{running ? <LoaderCircle className="spinner" /> : icon}</span>
-          <span className="step-text ellipsis">{text}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{text}</span>
           <span className="step-meta">
-            <span className="step-status" data-status={status}>{STATUS[status]}</span>
+            <span className={status === 'error' && exitCode === undefined ? 'step-status' : 'sr-only'} data-status={status}>{STATUS[status]}</span>
+            {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>Код {exitCode}</span>}
             {duration && <span className="num">{duration}</span>}
-            {exitCode !== undefined && <span className="num">Код {exitCode}</span>}
+            {status === 'ok' && exitCode === undefined && <Check className="step-check" aria-hidden />}
           </span>
         </>}
       >

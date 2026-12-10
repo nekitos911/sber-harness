@@ -105,17 +105,19 @@ test('explicit legacy agent/backend flags and exclusions survive repeated config
   assert.equal(fs.readFileSync(configFile, 'utf8'), before);
 });
 
-test('a restricted reader receives only the managed Harness channel', (t) => {
+test('a reviewer and an independent researcher receive only the managed Harness channel', (t) => {
   const root = local(t);
   const userSettingsPath = path.join(root, 'user.json');
   write(userSettingsPath, { mcpServers: { onework: httpDef('http://localhost:9200/tasks') } });
   const agentCfg = { launcher: 'gigacode', userSettingsPath };
-  const session = { role: 'reviewer', readOnly: true, cwd: root };
   const config = { root, mcpServersFrom: userSettingsPath, mcpServers: { code: httpDef('http://localhost:9200/pr') } };
   const settingsPath = path.join(root, 'run.json');
-  launchers.gigacode.prepare({ agentCfg, session, settingsPath, harnessMcp: {},
-    agentMcpServers: agentMcpServersFor(config, { agentCfg, session, cwd: root }) });
-  assert.deepEqual(runMcpNames({ settingsPath, userSettingsPath, cwd: root }), ['harness']);
+  for (const role of [{ role: 'reviewer', readOnly: true }, { role: 'solo', investigationOnly: true }]) {
+    const session = { ...role, cwd: root };
+    launchers.gigacode.prepare({ agentCfg, session, settingsPath, harnessMcp: {},
+      agentMcpServers: agentMcpServersFor(config, { agentCfg, session, cwd: root }) });
+    assert.deepEqual(runMcpNames({ settingsPath, userSettingsPath, cwd: root }), ['harness']);
+  }
 });
 
 test('selectors persist existing refs, board and PR reads immediately use the selected endpoints', async (t) => {

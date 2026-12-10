@@ -1,18 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
 import { EditorView, keymap } from '@codemirror/view'
-import { EditorState, Prec, type Text } from '@codemirror/state'
+import { EditorState, Prec, Transaction, type Text } from '@codemirror/state'
 import { syntaxHighlighting } from '@codemirror/language'
-import { FileWarning, MessageSquarePlus, Save } from 'lucide-react'
-import { api, errorText, qs, tryApi } from '../api'
-import { dirtyKey, setDirty, tabKey, toast } from '../store'
+import { gotoLine, openSearchPanel } from '@codemirror/search'
+import { FileWarning, ListOrdered, MessageSquarePlus, Save, Search } from 'lucide-react'
+import { api, ApiError, errorText, qs } from '../api'
+import { dirtyKey, openDialog, setDirty, tabKey, toast } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { AgentComment } from '../components/AgentComment'
 import { shortcut } from '../lib/keys'
 import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
 import { Markdown } from '../components/Markdown'
-import { Segmented } from '../components/ui'
+import { IconButton, RefreshButton, Segmented } from '../components/ui'
+import { splitPath } from '../lib/git'
+import './FileView.css'
 
 const fileModes = [
   { value: 'read', label: 'Чтение' },
@@ -37,9 +40,11 @@ const theme = EditorView.theme({
   '.cm-searchMatch': { backgroundColor: 'var(--run-soft)', outline: '1px solid var(--lamp-run)' },
 })
 
-type Load = { state: 'loading' } | { state: 'error'; error: string } | { state: 'binary'; size: number } | { state: 'ready'; content: string }
+type Load = { state: 'loading' } | { state: 'error'; error: string } | { state: 'binary'; size: number } | { state: 'ready'; file: FsFile }
+type Conflict = { file?: FsFile; message: string }
+const separator = (content: string) => content.match(/\r\n|\n|\r/)?.[0] ?? '\n'
 
-export default function FileView({ cwd, path }: { cwd: string; path: string }) {
+export default function FileView({ cwd, path, active }: { cwd: string; path: string; active: boolean }) {
   const key = dirtyKey(cwd, tabKey({ kind: 'file', cwd, path }))
   const clipboardFile = path === 'Вставленный текст.txt' && /[\\/]attachments[\\/]clipboard[\\/][a-f0-9-]{36}$/.test(cwd)
   const [load, setLoad] = useState<Load>({ state: 'loading' })
@@ -50,50 +55,143 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
   const [draft, setDraft] = useState<string | null>(null)
   const [dirty, setLocalDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [conflict, setConflict] = useState<Conflict | null>(null)
+  const [compare, setCompare] = useState(false)
+  const [comparisonDraft, setComparisonDraft] = useState('')
+  const [diskUpdated, setDiskUpdated] = useState(false)
   const [ask, setAsk] = useState<{ from: number; to: number; snippet: string } | null>(null) // «Агенту»: the selected lines
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
   const savedDoc = useRef<Text | null>(null)
+  const version = useRef<string | undefined>(undefined)
+  const lineBreak = useRef('\n')
   const savePending = useRef(false)
   const saveRef = useRef<() => void>(() => undefined)
+  const readId = useRef(0)
+  const checkRef = useRef<() => void>(() => undefined)
+  const compareRef = useRef(false)
+  compareRef.current = compare
+  const endpoint = `/fs/file${qs({ cwd, path })}`
 
   useEffect(() => {
     let live = true
-    api<FsFile>('GET', `/fs/file${qs({ cwd, path })}`).then(
-      (f) => { if (live) setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', content: f.content }) },
+    api<FsFile>('GET', endpoint).then(
+      (f) => { if (live) setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', file: f }) },
       (e) => { if (live) setLoad({ state: 'error', error: errorText(e) }) },
     )
     return () => { live = false }
-  }, [cwd, path])
+  }, [endpoint])
 
   const mark = (v: boolean) => { setLocalDirty(v); setDirty(key, v) }
 
-  saveRef.current = async () => {
+  const acceptDisk = (v: EditorView, file: FsFile) => {
+    const doc = v.state.toText(file.content)
+    const pos = v.state.selection.main.head
+    const before = v.state.doc.lineAt(pos)
+    const after = doc.line(Math.min(doc.lines, before.number))
+    const scrollTop = v.scrollDOM.scrollTop
+    savedDoc.current = doc
+    version.current = file.version
+    lineBreak.current = separator(file.content)
+    v.dispatch({
+      changes: { from: 0, to: v.state.doc.length, insert: doc },
+      selection: { anchor: after.from + Math.min(after.length, pos - before.from) },
+      annotations: Transaction.addToHistory.of(false),
+    })
+    v.scrollDOM.scrollTop = scrollTop
+    setConflict(null)
+    setCompare(false)
+    setDiskUpdated(true)
+    mark(false)
+  }
+
+  const checkDisk = async (discardDraft = false, reportError = false, afterConflict = false) => {
     const v = view.current
-    if (!v || savePending.current || v.state.doc.eq(savedDoc.current ?? v.state.doc)) return
-    const doc = v.state.doc
-    savePending.current = true
-    setSaving(true)
-    const res = await tryApi('PUT', '/fs/file', { cwd, path, content: doc.toString() })
-    savePending.current = false
-    setSaving(false)
-    if (res !== undefined) {
-      savedDoc.current = doc
-      mark(!v.state.doc.eq(doc))
-      toast(`Сохранено: ${path}`, 'ok')
+    if (!v || !version.current || (savePending.current && !afterConflict)) return false
+    const id = ++readId.current
+    const draftAtRead = v.state.doc
+    setChecking(true)
+    try {
+      const file = await api<FsFile>('GET', endpoint)
+      if (id !== readId.current || view.current !== v) return false
+      if (file.binary || !file.version) {
+        setConflict({ message: 'На диске теперь двоичный или слишком большой файл.' })
+        return false
+      }
+      if (discardDraft && v.state.doc !== draftAtRead) return false
+      if (discardDraft || (file.version !== version.current && v.state.doc.eq(savedDoc.current!))) acceptDisk(v, file)
+      else if (file.version !== version.current) setConflict({ file, message: 'На диске новая версия. Ваш черновик остался в редакторе.' })
+      else {
+        setConflict(null)
+        setCompare(false)
+      }
+      return true
+    } catch (e) {
+      if (id !== readId.current || view.current !== v) return false
+      if (e instanceof ApiError && e.status === 404) setConflict({ message: 'Файл больше не найден на диске.' })
+      else if (afterConflict) setConflict({ message: `Не удалось прочитать новую версию. ${errorText(e)}` })
+      else if (reportError) toast(errorText(e), 'error')
+      return false
+    } finally {
+      if (id === readId.current && view.current === v) setChecking(false)
     }
   }
+  checkRef.current = () => { void checkDisk() }
+
+  const editorText = (doc: Text) => doc.sliceString(0, doc.length, lineBreak.current)
+  const save = async (expected = version.current) => {
+    const v = view.current
+    if (!v || !expected || savePending.current || v.state.doc.eq(savedDoc.current ?? v.state.doc)) return false
+    const doc = v.state.doc
+    ++readId.current
+    setChecking(false)
+    savePending.current = true
+    setSaving(true)
+    try {
+      const res = await api<{ version: string }>('PUT', '/fs/file', { cwd, path, content: editorText(doc), version: expected })
+      if (view.current !== v) return false
+      savedDoc.current = doc
+      version.current = res.version
+      mark(!v.state.doc.eq(doc))
+      setConflict(null)
+      setCompare(false)
+      setDiskUpdated(false)
+      toast(`Сохранено: ${path}`, 'ok')
+      return true
+    } catch (e) {
+      if (view.current !== v) return false
+      if (e instanceof ApiError && e.status === 409 && (e.data as { fileConflict?: boolean } | null)?.fileConflict) {
+        setConflict({ message: 'На диске новая версия. Ваш черновик остался в редакторе.' })
+        await checkDisk(false, false, true)
+      } else toast(errorText(e), 'error')
+      return false
+    } finally {
+      savePending.current = false
+      setSaving(false)
+    }
+  }
+  saveRef.current = () => { if (!conflict) void save() }
+
+  useEffect(() => {
+    if (!active || load.state !== 'ready' || clipboardFile) return
+    const check = () => checkRef.current()
+    check()
+    window.addEventListener('focus', check)
+    return () => window.removeEventListener('focus', check)
+  }, [active, clipboardFile, load.state])
 
   useEffect(() => {
     if (load.state !== 'ready' || !host.current) return
     const v = new EditorView({
       parent: host.current,
       state: EditorState.create({
-        doc: load.content,
+        doc: load.file.content,
         extensions: [
           basicSetup,
           EditorState.readOnly.of(clipboardFile),
           EditorView.editable.of(!clipboardFile),
+          EditorView.contentAttributes.of({ 'aria-label': `Редактор ${path}` }),
           ...(clipboardFile ? [EditorView.contentAttributes.of({ tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Исходный вставленный текст' })] : []),
           codeLanguage(extension) ?? [],
           syntaxHighlighting(codeHighlight),
@@ -103,18 +201,21 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
             if (!u.docChanged) return
             mark(!u.state.doc.eq(savedDoc.current!))
             if (isMarkdown) setDraft(u.state.doc.toString())
+            if (compareRef.current) setComparisonDraft(u.state.doc.toString())
           }),
         ],
       }),
     })
     savedDoc.current = v.state.doc
+    version.current = load.file.version
+    lineBreak.current = separator(load.file.content)
     view.current = v
     return () => { v.destroy(); view.current = null }
-  }, [load, extension, isMarkdown, clipboardFile])
+  }, [load, extension, isMarkdown, clipboardFile, path])
 
   useEffect(() => {
-    if (!reading) view.current?.requestMeasure()
-  }, [reading])
+    if (active && !reading) view.current?.requestMeasure()
+  }, [active, reading])
 
   if (load.state === 'loading') return <Loading label="Открываем файл…" />
   if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p></div>
@@ -128,18 +229,37 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
     )
   }
 
+  const { dir, name } = splitPath(path)
+  const disk = conflict?.file
+  const downloadDraft = () => {
+    const doc = view.current?.state.doc
+    if (!doc) return
+    const url = URL.createObjectURL(new Blob([editorText(doc)], { type: 'text/plain;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${name}.draft.txt`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
   return (
     <div className="file-view" onKeyDown={(e) => {
-      if (reading && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+      if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault()
         saveRef.current()
       }
     }}>
       <div className="file-bar">
-        <span className="mono ellipsis" data-tip={clipboardFile ? 'Исходный текст · только чтение' : `${cwd} / ${path}`}>{path}</span>
-        {dirty && <span className="muted">· изменён</span>}
+        <span className="mono ellipsis" data-tip={clipboardFile ? 'Исходный текст · только чтение' : `${cwd} / ${path}`}>
+          {dir && <span className="muted">{dir} / </span>}<strong>{name}</strong>
+        </span>
+        {dirty ? <span className="muted">Не сохранён</span> : diskUpdated && <span className="muted" role="status">Обновлён с диска</span>}
         <span className="grow" />
         {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={setMode} label="Режим Markdown" size="sm" />}
+        {!reading && <>
+          <IconButton size="sm" label="Поиск по файлу" icon={<Search />}
+            onClick={() => { if (view.current) openSearchPanel(view.current) }} />
+          <IconButton size="sm" label="Перейти к строке" icon={<ListOrdered />} onClick={() => { if (view.current) gotoLine(view.current) }} />
+        </>}
         {!clipboardFile && <><button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
           const v = view.current
           if (!v || ask) { setAsk(null); return }
@@ -151,16 +271,40 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
           <MessageSquarePlus />
           Агенту
         </button>
-        <kbd>{shortcut('S')}</kbd>
-        <button type="button" className="btn btn-sm" disabled={!dirty || saving} onClick={() => saveRef.current()}>
+        <RefreshButton busy={checking} tip="Проверить версию на диске" onClick={() => void checkDisk(false, true)} />
+        <button type="button" className="btn btn-sm" data-tip={shortcut('S')} disabled={!dirty || saving || !!conflict} onClick={() => saveRef.current()}>
           <Save />
           {saving ? 'Сохраняем…' : 'Сохранить'}
         </button></>}
       </div>
+      {conflict && <section className="file-conflict" aria-label="Изменения на диске">
+        <div role="status"><strong>{dirty ? 'Конфликт сохранения' : 'Файл изменился на диске'}</strong><p>{conflict.message}</p></div>
+        <div className="file-conflict-actions">
+          {disk && <button type="button" className="btn btn-sm" aria-expanded={compare} onClick={() => {
+            if (!compare) setComparisonDraft(view.current?.state.doc.toString() ?? '')
+            setCompare(!compare)
+          }}>
+            {compare ? 'Скрыть сравнение' : 'Сравнить версии'}
+          </button>}
+          {dirty && <button type="button" className="btn btn-sm" onClick={downloadDraft}>Сохранить копию</button>}
+          {disk && <button type="button" className="btn btn-sm" disabled={saving || checking} onClick={() => openDialog({
+            kind: 'confirm', title: 'Загрузить версию с диска?', text: 'Текущие несохранённые изменения будут отброшены.',
+            danger: true, ok: 'Загрузить с диска', wait: true, onConfirm: () => checkDisk(true, true),
+          })}>Перезагрузить файл</button>}
+          {disk?.version && dirty && <button type="button" className="btn btn-sm" disabled={saving || checking} onClick={() => openDialog({
+            kind: 'confirm', title: 'Перезаписать версию на диске?', text: 'На диск будет записан ваш черновик. Если файл снова изменился, сохранение остановится.',
+            danger: true, ok: 'Перезаписать', onConfirm: () => { void save(disk.version) },
+          })}>Перезаписать…</button>}
+        </div>
+        {compare && disk && <div className="file-conflict-versions">
+          <div><strong>Версия на диске</strong><pre tabIndex={0} aria-label="Версия на диске">{disk.content}</pre></div>
+          <div><strong>Ваш черновик</strong><pre tabIndex={0} aria-label="Ваш черновик">{comparisonDraft}</pre></div>
+        </div>}
+      </section>}
       {ask && <AgentComment cwd={cwd} path={path} from={ask.from} to={ask.to} snippet={ask.snippet} onDone={() => setAsk(null)} />}
       <div className="file-editor" ref={host} hidden={reading} />
       {reading && <div className="file-reading" role="region" aria-label="Чтение Markdown" tabIndex={0}>
-        <Markdown text={draft ?? load.content} />
+        <Markdown text={draft ?? load.file.content} />
       </div>}
     </div>
   )

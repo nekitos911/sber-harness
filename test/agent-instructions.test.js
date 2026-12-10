@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { buildAgentInstructions, nativeStageInstructions } from '../server/agent-instructions.js';
 
 test('a direct question gets read-only instructions without scheduling a plan', () => {
-  const prompt = buildAgentInstructions({ routingId: 'r', workRoute: { strategy: 'direct' } }, { hints: 'docs/format.md' });
+  const prompt = buildAgentInstructions({ routingId: 'r', role: 'coordinator', readOnly: true },
+    { hints: 'docs/format.md', route: { id: 'r', strategy: 'direct' } });
   assert.match(prompt, /чтение/);
   assert.match(prompt, /docs\/format\.md/);
   assert.doesNotMatch(prompt, /submit_plan|worker_start|workflow_prepare/);

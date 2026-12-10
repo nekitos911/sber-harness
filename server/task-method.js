@@ -233,7 +233,7 @@ function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, 
 }
 
 /** Select local verification and review requirements. Never runs a command or loads a skill. */
-export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, preferences = {}, requiredReview = false } = {}) {
+export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, profileFloor = [], preferences = {}, requiredReview = false } = {}) {
   const details = typeof request === 'string' ? { text: request } : request || {};
   const mode = taskMode(details);
   const docs = mode === 'documentation-only';
@@ -276,7 +276,8 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
     Number.isFinite(details.estimatedLines) && details.estimatedLines >= 0 && details.estimatedLines <= 20;
   const small = files.length > 0 && files.length <= 2 && details.obvious === true &&
     (details.estimatedLines === undefined || narrow);
-  const inherited = profiles.indexOf(typeof existingProfile === 'string' ? existingProfile.toUpperCase() : '');
+  const inherited = Math.max(-1, ...[existingProfile, ...profileFloor].map((name) =>
+    profiles.indexOf(typeof name === 'string' ? name.toUpperCase() : '')));
   const preferFast = preferences.depthPreference === 'fast' && narrow && details.obvious !== false && !details.taskRequirements;
   const fast = !tracker && !risk.size && (small || preferFast || (docs && files.length <= 2) ||
     (mode === 'follow-up' && inherited === 0 && files.length <= 2 && details.obvious !== false));

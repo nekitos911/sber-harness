@@ -27,6 +27,7 @@ const round = (n) => Math.max(1, Math.round(n / 100) * 100);
 export function parseContextUsage(text) {
   const lines = String(text ?? '').split(/\r?\n/);
   let limit = null;
+  let model = null;
   let used = null;
   let freeOf = null;
   const items = [];
@@ -39,6 +40,7 @@ export function parseContextUsage(text) {
       const total = TOTAL_RE.exec(line);
       if (total) {
         limit = parseTokenCount(total[1], total[2]);
+        model = line.match(/^\s*Model:\s*([^\s]+)\s+Context window:/i)?.[1] ?? null;
         continue;
       }
     }
@@ -51,7 +53,7 @@ export function parseContextUsage(text) {
   // «Free space» is a free amount, so it is read once the window is known whatever order the answer prints them in
   if (freeOf && limit) used = limit - parseTokenCount(freeOf[1], freeOf[2]);
   if (!limit || !items.length) return null;
-  return { limit, used, free: used === null ? null : Math.max(0, limit - used), items };
+  return { limit, model, used, free: used === null ? null : Math.max(0, limit - used), items };
 }
 
 /**

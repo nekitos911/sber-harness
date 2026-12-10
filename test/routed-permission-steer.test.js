@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
-import { makeRepo, rmrf, tmpDir, waitFor, waitPidGone } from './helpers.js';
+import { runMcpNames } from '../server/launchers.js';
+import { gitIn, makeRepo, rmrf, tmpDir, waitFor, waitPidGone } from './helpers.js';
 
-async function setup(t, transport, { defaultMode = 'default', afterMs = 0 } = {}) {
+async function setup(t, transport, { defaultMode = 'default', afterMs = 0, teamAccess = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
@@ -20,15 +21,29 @@ async function setup(t, transport, { defaultMode = 'default', afterMs = 0 } = {}
   const profiles = path.join(temp, 'profiles');
   fs.mkdirSync(profiles);
   fs.writeFileSync(path.join(profiles, 'Explore.md'), '---\napprovalMode: plan\ntools:\n  - read_file\n---\nRead only.');
+  fs.writeFileSync(path.join(profiles, 'Research.md'), '---\nrole: researcher\n---\nResearch the assigned question.');
+  const userSettingsPath = path.join(temp, 'user.json');
+  if (teamAccess) {
+    const connections = (names) => Object.fromEntries(names.map(name => [name, { url: 'http://127.0.0.1:1/' + name }]));
+    fs.writeFileSync(userSettingsPath, JSON.stringify({ mcpServers: connections(['shared', 'role-denied', 'profile-denied', 'team-denied']) }));
+    fs.mkdirSync(path.join(repo, '.gigacode'));
+    fs.writeFileSync(path.join(repo, '.gigacode/settings.json'), JSON.stringify({
+      mcpServers: connections(['project-mcp', 'project-denied']), mcp: { excluded: ['project-denied'] },
+    }));
+    gitIn(repo, 'add', '.gigacode/settings.json');
+    gitIn(repo, 'commit', '-qm', 'Project MCP settings');
+  }
   const configOverrides = {
     defaultAgent: 'fixture', workspaces: { root: projects, repos: ['repo', 'consumer'] },
     mcpServersFrom: null, history: { adopt: false }, integrations: { tasks: { enabled: false } },
     chat: { steerAfterMs: afterMs },
-    orchestration: { maxSubagentDepth: 2, subagentRetention: 'keep' },
+    orchestration: { maxSubagentDepth: 2, subagentRetention: 'keep',
+      ...(teamAccess ? { subagentMcpExclude: ['team-denied'], mcpRoleExclude: { solo: ['role-denied'], worker: ['role-denied'] } } : {}) },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: path.resolve(transport === 'acp' ? 'scripts/mock-acp-agent.js' : 'scripts/mock-agent.js'),
       transport, approvalMode: defaultMode, approvalModes: ['plan', 'default', 'auto-edit', 'auto'], modelsDiscovery: null,
       agentsDir: profiles, autoSandbox: null, settings: { hooks: { SessionStart: [] } },
+      ...(teamAccess ? { userSettingsPath, allowedTools: ['profile-tool'], mcpExclude: ['profile-denied'], acpClientFs: true } : {}),
       env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: path.join(temp, 'provider') } } },
   };
   const start = () => startServer({ port: 0, dataDir, configFile, configOverrides });
@@ -85,7 +100,119 @@ async function setup(t, transport, { defaultMode = 'default', afterMs = 0 } = {}
   }
   t.after(async () => { await close(); rmrf(temp); });
   const restart = async () => { await close(); srv = await start(); };
-  return { ws, consumer, api, session, state, settle, messages, tool, post, stop, receipt, open, routed, launch, records, cliMode, settings, restart };
+  const reopen = async () => { await srv.close(); srv = await start(); };
+  const markTechnicalRoute = async (id) => {
+    srv.flush();
+    await close();
+    const file = path.join(dataDir, 'db.json');
+    const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const saved = db.sessions.find(s => s.id === id);
+    saved.routingId = 'technical-route-id';
+    saved.grantsOnce = ['one-shot-tool'];
+    fs.writeFileSync(file, JSON.stringify(db));
+    srv = await start();
+  };
+  const effectiveMcp = (s) => runMcpNames({ settingsPath: path.join(dataDir, 'runs', s.id, 'settings.json'), cwd: s.cwd, userSettingsPath }).sort();
+  const providerPrompts = async id => {
+    if (transport === 'headless') return records(id).map(row => row.argv[row.argv.indexOf('-p') + 1]);
+    const external = (await session(id)).externalSessionId;
+    return JSON.parse(fs.readFileSync(path.join(temp, 'provider', 'acp-' + external + '.json'), 'utf8')).history;
+  };
+  return { ws, consumer, api, session, state, settle, messages, tool, post, stop, receipt, open, routed, launch, records, cliMode, settings, restart, reopen, providerPrompts, markTechnicalRoute, effectiveMcp };
+}
+
+const cliAllowed = (row) => row.argv.flatMap((arg, index) => arg === '--allowed-tools' ? [row.argv[index + 1]] : []);
+
+test('ordinary workers inherit shared permissions while a technical route ID preserves that access', async t => {
+  const h = await setup(t, 'headless', { defaultMode: 'auto-edit', teamAccess: true });
+  assert.equal((await h.api('PUT', '/api/settings', { permissions: { allowedToolsByWorkspace: { [h.ws.id]: ['project-tool'] } } })).status, 200);
+  const owner = await h.open({ approvalMode: 'auto-edit' });
+  assert.equal((await h.api('PATCH', '/api/sessions/' + owner.id, { allowedTools: ['parent-only'] })).status, 200);
+  await h.markTechnicalRoute(owner.id);
+  assert.equal((await h.session(owner.id)).approvalPolicy.scope, 'session');
+  assert.equal((await h.post(owner.id, 'Check shared access', 'shared-parent')).status, 200);
+  const readyOwner = await h.settle(owner.id);
+  assert.equal(readyOwner.status, 'idle', JSON.stringify((await h.messages(owner.id)).filter(m => m.kind === 'error')));
+  assert.deepEqual(h.effectiveMcp(readyOwner), ['harness', 'project-mcp', 'shared', 'team-denied']);
+  assert.deepEqual(cliAllowed(h.records(owner.id)[0]), ['profile-tool', 'parent-only', 'project-tool', 'one-shot-tool']);
+
+  const task = await h.tool(owner.id, 'task_create', { title: 'Planned board task' });
+  assert.equal(task.status, 200, JSON.stringify(task.body));
+  const requests = [
+    ['worker_start', { task_id: task.body.id, worktree: 'new-child' }, false],
+    ['worker_start', { spec: 'Independent check', worktree: 'new-child' }, false],
+    ['worker_run', { spec: 'Ordinary research', profile: 'Research', worktree: 'new', background: true }, false],
+    ['worker_run', { spec: 'Research for the linked task', profile: 'Research', worktree: 'new', background: true }, true],
+  ];
+  for (const [tool, args, bindTask] of requests) {
+    if (bindTask) assert.equal((await h.api('POST', '/api/sessions/' + owner.id + '/task', { ref: 'FIXTURE-1', rename: false })).status, 200);
+    const reply = await h.tool(owner.id, tool, args);
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    const child = await h.settle(reply.body.id ?? reply.body.sessionId);
+    assert.equal(child.parentId, owner.id);
+    assert.equal(child.approvalMode, 'auto-edit');
+    assert.ok(!child.readOnly);
+    assert.deepEqual(h.effectiveMcp(child), ['harness', 'project-mcp', 'shared']);
+    assert.deepEqual(cliAllowed(h.records(child.id)[0]), ['profile-tool', 'project-tool']);
+  }
+});
+
+test('a technical route ID preserves ordinary ACP write confirmation', async t => {
+  const h = await setup(t, 'acp', { teamAccess: true });
+  const chat = await h.open({ approvalMode: 'default' });
+  await h.markTechnicalRoute(chat.id);
+  assert.equal((await h.post(chat.id, 'Write the fixture #perm', 'technical-route-write')).status, 200);
+  const pending = await waitFor(async () => (await h.messages(chat.id)).find(m => m.kind === 'permission' && !m.permission.resolved),
+    { what: 'ordinary ACP write confirmation' });
+  assert.equal((await h.api('POST', '/api/sessions/' + chat.id + '/permission', { permissionId: pending.permission.id, optionId: 'allow' })).status, 200);
+  await h.settle(chat.id);
+  assert.equal(fs.readFileSync(path.join(chat.cwd, 'out.txt'), 'utf8'), 'ok\n');
+});
+
+test('headless: server restart preserves the tracked running tool and its queued correction', async t => {
+  const h = await setup(t, 'headless');
+  const chat = await h.open();
+  await h.post(chat.id, '#effecttool', 'reattach-before-cut');
+  await waitFor(async () => (await h.messages(chat.id)).some(m => m.tool?.id === 'effect_1' && m.tool.status === 'running'));
+  await h.post(chat.id, 'Уточнение сохранено на диске', 'reattach-correction', 'queue');
+  await h.reopen();
+  await waitFor(async () => (await h.receipt(chat.id, 'reattach-correction'))?.state === 'completed');
+  assert.equal((await h.receipt(chat.id, 'reattach-before-cut')).state, 'completed');
+  assert.equal(fs.readFileSync(path.join(chat.cwd, 'effect-tool.log'), 'utf8'), 'once\n');
+  assert.equal((await h.messages(chat.id)).filter(m => m.clientMessageId === 'reattach-correction').length, 1);
+});
+
+for (const transport of ['headless', 'acp']) {
+  for (const mode of ['default steer', 'explicit cut', 'queue/send interrupt']) test(`${transport}: ${mode} preserves a mutating tool and delivers the exact input once`, async t => {
+    const interrupt = mode !== 'default steer';
+    const h = await setup(t, transport);
+    const chat = await h.open();
+    const url = `/api/sessions/${chat.id}/messages`;
+    const initial = { text: '#effecttool', clientMessageId: 'effect-initial' };
+    assert.equal((await h.api('POST', url, initial)).status, 200);
+    await waitFor(async () => (await h.messages(chat.id)).some(m => m.tool?.id === 'effect_1' && m.tool.status === 'running'));
+    await h.post(chat.id, 'Обычная очередь', 'effect-queued', 'queue');
+    const text = 'Уточнение  с точным текстом\nи переносом строки.';
+    const command = { text, clientMessageId: 'effect-change', ...(mode === 'explicit cut' ? { cut: true } : {}) };
+    const accepted = await h.api('POST', url, command);
+    assert.equal(accepted.body.receipt?.state, 'queued', JSON.stringify(accepted.body));
+    assert.equal((await h.api('POST', url, command)).body.receipt.id, accepted.body.receipt.id);
+    assert.equal((await h.session(chat.id)).queue[0].clientMessageId, command.clientMessageId);
+    if (mode === 'queue/send interrupt') {
+      assert.equal((await h.api('POST', `/api/sessions/${chat.id}/queue/send`, { interrupt: true })).status, 200);
+    }
+    await waitFor(async () => (await h.receipt(chat.id, command.clientMessageId))?.state === 'completed');
+    const messages = await h.messages(chat.id);
+    assert.equal(fs.readFileSync(path.join(chat.cwd, 'effect-tool.log'), 'utf8'), 'once\n');
+    assert.equal(messages.filter(m => m.clientMessageId === command.clientMessageId).length, 1);
+    assert.ok(messages.some(m => m.tool?.id === 'effect_1' && m.tool.status === 'ok'));
+    assert.equal((await h.receipt(chat.id, initial.clientMessageId)).state, interrupt ? 'unknown_delivery' : 'completed');
+    const prompts = await h.providerPrompts(chat.id);
+    const delivered = prompts.filter(input => input?.includes(text));
+    assert.equal(delivered.length, 1, JSON.stringify(prompts));
+    if (interrupt) assert.match(delivered[0], /сверь[\s\S]*не повторяй/i);
+    assert.ok(messages.find(m => m.clientMessageId === command.clientMessageId).turn > 1);
+  });
 }
 
 for (const transport of ['headless', 'acp']) test(`${transport}: routed coordinator stays restricted and its writer inherits the trusted mode across turns and restart`, async t => {
@@ -134,7 +261,10 @@ for (const transport of ['headless', 'acp']) test(`${transport}: ordinary steer 
 
 
 test('approved writer and read-only node keep separate policies in an admitted plan', async t => {
-  const h = await setup(t, 'headless');
+  const h = await setup(t, 'headless', { teamAccess: true });
+  assert.equal((await h.api('PUT', '/api/settings', { permissions: { allowedToolsByWorkspace: {
+    [h.ws.id]: ['project-tool'], [h.consumer.id]: ['unavailable-to-reader'],
+  } } })).status, 200);
   const owner = await h.routed('auto', [h.ws.id, h.consumer.id]);
   await h.restart();
   const result = await h.tool(owner, 'submit_plan', { nodes: [
@@ -149,13 +279,23 @@ test('approved writer and read-only node keep separate policies in an admitted p
   const [writer, reader] = await Promise.all(['writer', 'reader'].map(id => h.session(launched.find(n => n.id === id).sessionId)));
   assert.equal(writer.approvalMode, 'auto');
   assert.equal(h.cliMode(h.records(writer.id)[0]), 'auto-edit');
+  assert.deepEqual(h.effectiveMcp(writer), ['harness', 'project-mcp', 'shared']);
+  assert.deepEqual(cliAllowed(h.records(writer.id)[0]), ['profile-tool', 'project-tool']);
   assert.equal(reader.readOnly, true);
   assert.equal(h.cliMode(h.records(reader.id)[0]), 'default');
+  assert.deepEqual(h.effectiveMcp(reader), ['harness']);
+  assert.ok(!cliAllowed(h.records(reader.id)[0]).includes('unavailable-to-reader'));
 });
 
 test('a user lowering the routed grant survives restart, and worker arguments cannot widen it or move its cwd', async t => {
   const h = await setup(t, 'headless', { defaultMode: 'auto' });
   const owner = await h.routed('auto');
+  const policy = (await h.session(owner)).approvalPolicy;
+  assert.equal(policy.scope, 'delegated');
+  assert.equal(policy.requested, 'auto');
+  assert.equal(policy.mode, 'default');
+  assert.equal((await h.api('PATCH', `/api/sessions/${owner}`, { approvalMode: 'auto-edit' })).status, 200);
+  assert.equal((await h.session(owner)).approvalPolicy.requested, 'auto-edit');
   assert.equal((await h.api('PATCH', `/api/sessions/${owner}`, { approvalMode: 'default' })).status, 200);
   await h.restart();
   const workerId = await h.launch(owner, { approvalMode: 'auto', cwd: h.consumer.path, delegatedMode: 'auto' });
@@ -175,6 +315,9 @@ test('a read-only profile cannot widen a nested MCP worker even when the owner c
   const parent = await h.settle(reader.body.sessionId);
   assert.equal(parent.readOnly, true);
   assert.equal(h.cliMode(h.records(parent.id)[0]), 'default');
+  const edit = await h.api('PATCH', `/api/sessions/${parent.id}`, { approvalMode: 'auto' });
+  assert.equal(edit.status, 409);
+  assert.equal((await h.session(parent.id)).approvalMode, 'default');
   const worker = await h.tool(parent.id, 'worker_run', { spec: 'Search', approvalMode: 'auto', background: true });
   assert.equal(worker.status, 200, JSON.stringify(worker.body));
   const child = await h.settle(worker.body.sessionId);

@@ -1,5 +1,5 @@
-import { useEffect, useId, useState } from 'react'
-import { ArrowRight, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
+import { useEffect, useId, useMemo, useState } from 'react'
+import { ArrowRight, Bot, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
 import { api, errorText, qs } from '../api'
 import { parseDiff, type DiffFile } from '../lib/diff'
 import { FileDiff } from './DiffView'
@@ -16,12 +16,16 @@ import { PrGlyph } from '../components/PrChip'
 import { DetailBar } from '../components/DetailPage'
 import { Button, Disclosure, IconButton, MenuButton } from '../components/ui'
 import { RefreshButton } from '../components/ui/RefreshButton'
+import { newChat } from '../lib/actions'
 
 export const REVIEW_ICON = { approved: Check, changes: X, pending: Clock }
 export const REVIEW_TIP = { approved: 'одобрил', changes: 'просит изменения', pending: 'ещё не ответил' }
+export const reviewerStatusKnown = (status: unknown): status is string => typeof status === 'string' &&
+  (reviewKind(status) !== 'pending' || /un.?approv|not.?approv|pending|waiting|не одобр/i.test(status))
 export function pendingYourReview(it: PrItem, viewer: string | null | undefined) {
   return it.state === 'open' && !!viewer && it.reviewers.some((reviewer) =>
-    typeof reviewer.name === 'string' && reviewer.name.toLowerCase() === viewer.toLowerCase() && reviewKind(reviewer.status) === 'pending')
+    typeof reviewer.name === 'string' && reviewer.name.toLowerCase() === viewer.toLowerCase() &&
+    reviewerStatusKnown(reviewer.status) && reviewKind(reviewer.status) === 'pending')
 }
 const STATE_WORD = { open: 'Открыт', merged: 'Влит', declined: 'Закрыт' }
 
@@ -30,10 +34,11 @@ export function prStanding(it: PrItem): { k: 'conflict' | 'changes' | 'approved'
   if (it.state === 'merged' || it.state === 'declined') return { k: it.state, label: it.state === 'merged' ? 'Влит' : 'Закрыт' }
   const kinds = it.reviewers.map((r) => reviewKind(r.status))
   const ok = kinds.filter((k) => k === 'approved').length
-  if (it.mergeable === false) return { k: 'conflict', label: 'Конфликт' }
+  if (it.mergeable === false) return { k: 'conflict', label: 'Вливание недоступно' }
   if (kinds.includes('changes')) return { k: 'changes', label: 'Просят изменения' }
   if (!kinds.length) return { k: 'none', label: 'Без ревьюеров' }
-  if (ok === kinds.length) return { k: 'approved', label: 'Одобрен' }
+  if (it.reviewers.some((r) => !reviewerStatusKnown(r.status))) return { k: 'none', label: 'Статусы ревью неполные' }
+  if (ok === kinds.length) return { k: 'approved', label: 'Ревьюеры одобрили' }
   return { k: 'review', label: ok ? `Одобрен ${ok} из ${kinds.length}` : `Ждёт ревью · 0 из ${kinds.length}` }
 }
 
@@ -72,6 +77,8 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const tabsId = useId()
   const [tab, setTab] = useState<'talk' | 'files'>('files')
   const cwd = useStore((s) => s.workspaces.find((w) => w.id === it.workspaceId)?.path ?? '')
+  const headCwd = useStore((s) => it.workspaceId && it.head
+    ? s.worktrees[it.workspaceId]?.find((w) => w.branch === it.head)?.path : undefined)
   const task = useStore((s) => (it.taskId ? s.tasks.find((t) => t.id === it.taskId) : undefined))
   const connected = useStore((state) => state.conn === 'open')
   const exactOn = useFeature('pr-exact-status')
@@ -99,11 +106,21 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const st = prStanding(it)
   const forYou = pendingYourReview(it, viewer)
   const ok = d
-  const files: DiffFile[] = d?.diff.text ? parseDiff(d.diff.text) : []
+  const files: DiffFile[] = useMemo(() => d?.diff.text ? parseDiff(d.diff.text) : [], [d?.diff.text])
   const comments = d?.comments.items ?? []
   const problem = tab === 'files' ? d?.diff.error : d?.comments.error
   const hasContent = tab === 'files' ? d?.diff.text !== undefined : d?.comments.items !== undefined
   const browse = () => window.open(it.url, '_blank', 'noopener,noreferrer')
+  const askReview = () => openDialog({
+    kind: 'confirm', title: `Попросить агента проверить PR #${it.index}?`,
+    text: `Откроется чат для ревью ${it.repo}, ${it.head} → ${it.base}.`, ok: 'Начать ревью',
+    onConfirm: () => { void newChat({ cwd: headCwd ?? cwd }, [
+      `Проведи ревью PR #${it.index} в репозитории ${it.repo}.`,
+      `Ветки: ${it.head} → ${it.base}.`,
+      it.url,
+      'Сначала проверь, что используешь изменения именно этих веток. Дай замечания с путями и строками. Не меняй файлы и состояние PR.',
+    ].filter(Boolean).join('\n')) },
+  })
 
   return (
     <div className="detail-page pr-detail" role="region" aria-label={`PR #${it.index}`} tabIndex={-1}>
@@ -125,7 +142,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
             {forYou && <span className="pr-review-for-you">Нужно ваше ревью</span>}
             <span className="dp-pr-meta">
               {it.author && <strong>{it.author}</strong>}
-              <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>
+              {it.updatedAt > 0 && <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>}
             </span>
             <span className="dp-branches"><span className="chip chip-mono" data-tip={`Ветка PR: ${it.head}`}>{it.head}</span><ArrowRight aria-label="в" /><span className="chip chip-mono" data-tip={`Целевая ветка: ${it.base}`}>{it.base}</span></span>
           </div>
@@ -171,7 +188,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                       </ul>
                     </nav>
                   )}
-                  {files.map((f, i) => <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff"><FileDiff cwd={cwd} f={f} open={i < 10} hideZeroCounts /></div>)}
+                  {files.map((f, i) => <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff"><FileDiff cwd={headCwd ?? cwd} openSource={!!headCwd} f={f} open={i < 10} hideZeroCounts /></div>)}
                   {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Источник: локальные ветки' : 'Источник: сервис кода'}</p>}
                   {files.length === 0 && <p className="muted pr-drawer-note">Изменений нет.</p>}
                 </>
@@ -194,14 +211,16 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
             <section className="dp-card">
               <h3 className="dp-card-head"><GitMerge aria-hidden />Запрос на слияние <span className="pr-standing" data-k={stateUnknown ? 'none' : st.k}>{stateUnknown ? statusWord : st.label}</span></h3>
               {exact?.error && <p className="muted" role="status">{exact.error}</p>}
+              {it.state === 'open' && !stateUnknown && connected && (it.mergeable === false
+                ? <p className="muted">Сервис кода сообщает, что вливание недоступно.</p>
+                : it.mergeable == null && <p className="muted">Доступность вливания неизвестна.</p>)}
               {actionsOn ? (
                 <>
-                  {it.mergeable === false && <p className="muted">Перед вливанием разрешите конфликт с веткой <code>{it.base}</code>.</p>}
                   {it.mergeable !== false && st.k === 'changes' && <p className="muted">Ревьюеры запросили изменения.</p>}
                   {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Возможность вливания проверит сервис кода.</p>}
                   <div className="dp-side-actions">
-                    <Button variant={st.k === 'approved' ? 'primary' : undefined} icon={<GitMerge />} disabled={!!blocked || it.mergeable === false}
-                      tip={blocked ?? (it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить')}
+                    <Button icon={<GitMerge />} disabled={!!blocked || it.mergeable === false}
+                      tip={blocked ?? (it.mergeable === false ? 'Сервис кода сообщает, что вливание недоступно' : undefined)}
                       onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>
                   </div>
                 </>
@@ -213,9 +232,17 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
               <h3 className="dp-label">Ревьюеры</h3>
               {it.reviewers.length ? (
                 <ul className="pr-drawer-reviewers dp-reviewers">
-                  {it.reviewers.map((r) => { const k = reviewKind(r.status); const Icon = REVIEW_ICON[k]; return <li key={r.name} data-k={k} data-tip={r.status}><Icon aria-hidden /><span className="mono">{r.name}</span> <span className="muted">{REVIEW_TIP[k]}</span></li> })}
+                  {it.reviewers.map((r, i) => {
+                    const k = reviewKind(r.status)
+                    const Icon = REVIEW_ICON[k]
+                    const known = reviewerStatusKnown(r.status)
+                    return <li key={i} data-k={known ? k : undefined} data-tip={r.status}>
+                      {known && <Icon aria-hidden />}<span className="mono">{r.name}</span> <span className="muted">{known ? REVIEW_TIP[k] : 'статус неизвестен'}</span>
+                    </li>
+                  })}
                 </ul>
               ) : <p className="muted">Ревью не запрошено.</p>}
+              {!!cwd && !!it.head && !!it.base && connected && it.state === 'open' && <Button size="sm" variant="ghost" icon={<Bot />} onClick={askReview}>Попросить агента о ревью</Button>}
             </section>
             <section className="dp-side-block">
               <h3 className="dp-label">Связанная задача</h3>
@@ -226,7 +253,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                 </button>
               ) : <p className="muted">Не связан с задачей.</p>}
               {work && <Button size="sm" variant="ghost" className="dp-pr-work" icon={work.kind === 'chat' ? <MessageSquare /> : <FolderGit2 />} tip={work.tip} onClick={work.run}>
-                {work.kind === 'chat' ? 'Открыть чат' : 'Открыть рабочее дерево'}
+                {work.kind === 'chat' ? (st.k === 'changes' ? 'Продолжить в чате' : 'Открыть чат') : 'Открыть рабочее дерево'}
               </Button>}
             </section>
           </aside>

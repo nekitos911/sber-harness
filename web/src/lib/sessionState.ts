@@ -2,14 +2,15 @@ import type { Session } from '../types'
 
 /** What a session is doing, as the UI shows it: every state has its own icon, colour and words. */
 export type VisualState =
-  | 'waiting_answer' | 'waiting_permission' | 'stalled' | 'auth' | 'starting' | 'running' | 'interrupted' | 'error' | 'stopped' | 'done' | 'exited' | 'terminal' | 'idle'
+  | 'waiting_answer' | 'waiting_permission' | 'stalled' | 'auth' | 'queued' | 'starting' | 'running' | 'interrupted' | 'error' | 'stopped' | 'done' | 'exited' | 'terminal' | 'idle'
 
-type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted'>>
+type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait'>>
 
 /** The contract's priority order; fields an older server does not send count as absent. */
 export function sessionVisualState(s: StateInput): VisualState {
   if (s.waitingFor === 'answer') return 'waiting_answer'
   if (s.waitingFor === 'permission') return 'waiting_permission'
+  if (s.executionQueued || s.startWait) return 'queued'
   if (s.status === 'running' && s.stalled) return 'stalled'
   if (s.phase === 'auth' || s.waitingFor === 'auth') return 'auth'
   if (s.status === 'running' && s.phase === 'starting') return 'starting'
@@ -22,9 +23,36 @@ export function sessionVisualState(s: StateInput): VisualState {
   return s.kind === 'terminal' ? 'terminal' : 'idle'
 }
 
+/** A row has one indicator. A mirrored or nonblocking question can coexist with an executing turn. */
+export function sessionIndicatorState(s: StateInput & Pick<Partial<Session>, 'openQuestionCount' | 'workerLiveness'>, background = false): VisualState | 'kids' {
+  const state = sessionVisualState(s)
+  if (state === 'waiting_permission' || state === 'waiting_answer') return state
+  if (s.kind === 'chat' && s.openQuestionCount) return 'waiting_answer'
+  if (s.workerLiveness?.state === 'lost') return 'interrupted'
+  if (s.workerLiveness?.state === 'unverifiable') return 'error'
+  if (background && (state === 'idle' || state === 'done' || state === 'stopped')) return 'kids'
+  return state
+}
+
 export const STATE_LABEL: Record<VisualState, string> = {
   waiting_answer: 'ждёт ответа', waiting_permission: 'ждёт разрешения', stalled: 'нет вывода', auth: 'нужен вход', starting: 'запуск', running: 'работает',
-  interrupted: 'прервана', error: 'ошибка', stopped: 'остановлен', done: 'задача выполнена', exited: 'завершён', terminal: 'запущен', idle: 'ответил',
+  queued: 'в очереди', interrupted: 'ход прерван', error: 'ошибка', stopped: 'остановлен', done: 'агент завершил работу', exited: 'завершён', terminal: 'запущен', idle: 'ответил',
+}
+
+type Workflow = NonNullable<Session['nativeWorkflow']>
+const WORKFLOW_PHASE: Record<Workflow['phase'], string> = {
+  preparing: 'Разбор задачи', implementing: 'Реализация', verifying: 'Проверка требований',
+  verified: 'Требования проверены', reviewing: 'На ревью', done: 'Задача выполнена',
+  failed: 'Проверка не пройдена', blocked: 'Заблокировано',
+}
+
+export function workflowStage(workflow: Workflow) {
+  return workflow.phase === 'implementing' && workflow.openIssues ? 'Исправление замечаний' : WORKFLOW_PHASE[workflow.phase]
+}
+
+export const PLAN_STATE: Record<NonNullable<Session['orchestrationPlan']>['nodes'][number]['state'], string> = {
+  pending: 'ожидает запуска', dispatching: 'запускается', running: 'в работе', verifying: 'проверяется',
+  accepted: 'результат принят', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'остановлено',
 }
 
 /** 40 с · 7 мин · 3 ч */
@@ -43,6 +71,7 @@ const SUMMARY: [VisualState[], (n: number) => string][] = [
   [['stalled'], () => 'без вывода'],
   [['error'], (n) => (n % 10 === 1 && n % 100 !== 11 ? 'ошибка' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'ошибки' : 'ошибок')],
   [['running', 'starting'], (n) => (n === 1 ? 'работает' : 'работают')],
+  [['queued'], () => 'в очереди'],
 ]
 
 /** «1 ждёт ответа · 2 работают» over chat sessions: only non-zero groups, attention first; calm states are not counted. */

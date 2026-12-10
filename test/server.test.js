@@ -266,7 +266,7 @@ test('the person writes while the agent waits for its sub-agent: the wait ends, 
   assert.deepEqual((await h.api('POST', `/api/sessions/${main.id}/messages`, { text: 'и ещё sowa поправь' })).body, { queued: true }, 'the message itself waits in the persisted queue');
   const r = (await waiting).body;
   assert.equal(r.status, 'background');
-  assert.match(r.summary, /Тебе написали, пока ты ждал.*Заверши ход/s);
+  assert.match(r.summary, /Тебе написали, пока ты ждал.*Субагент продолжает работу в фоне.*Учти дополнение пользователя.*Иначе заверши ход/s);
   const helper = (await state()).sessions.find((s) => s.id === run.sessionId);
   assert.deepEqual([helper.awaitedBy ?? null, helper.askedParent, helper.released ?? null], [null, true, null]);
   // its result still reaches the caller, as a message

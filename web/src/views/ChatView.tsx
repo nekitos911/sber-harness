@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
+import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
-import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
+import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, openWorktreeOverview, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
-import { ago, basename, normPath, plural, ROLE } from '../lib/format'
+import { ago, basename, normPath, plural } from '../lib/format'
+import { isChatTechnicalNote } from '../lib/toolRun'
 import { useGit } from '../lib/git'
 import { useCliLive, useCountdown, useElapsed, useStartingLabel } from '../lib/live'
 import { planDone, useSdd } from '../lib/sdd'
@@ -23,9 +24,9 @@ import { ChatFailure } from '../components/chat/ChatFailure'
 import { MessageItem } from '../components/chat/MessageItem'
 import { ActivityLine, buildItems, StallBanner, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { isMcpStatus, mcpServers } from '../lib/toolRun'
-import { sessionVisualState } from '../lib/sessionState'
+import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { ownerWorkspace } from '../lib/actions'
-import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
+import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { Composer } from '../components/chat/Composer'
 import { QuestionDock, questionSettled } from '../components/chat/Attention'
@@ -458,7 +459,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 
   return (
     <div className="chat" ref={chatRoot} data-find={find > 0 || undefined}>
-      <ChatHeader session={session} cliLive={cliLive} onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
+      <ChatHeader session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || (cliLive && !takenOver)}
+        onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
       <SddStrip cwd={session.cwd} sessionId={session.id} />
       {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}
       {session.workRoute?.targetId && <button type="button" className="btn btn-ghost"
@@ -524,7 +526,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
           {running && session.phase === 'auth' ? <AuthCard session={session} messages={tail} />
             : compacting ? <div className="chat-compacting" role="status"><LoaderCircle className="spinner" aria-hidden />Сжимаем контекст…</div>
-              : running && <ActivityLine session={session} list={tail} starting={starting} />}
+              : running && <ActivityLine session={session} list={tail} starting={starting} onCurrentPage={!history} />}
         </div>
       </div>
 
@@ -626,7 +628,8 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
         : o.routingStatus === 'rejected' ? 'Маршрут отклонён'
           : o.routingStatus === 'unknown_delivery' ? 'Исход передачи по маршруту неизвестен · требуется сверка'
             : o.legacyAccepted ? 'Сервер принял запрос' : null
-  const canCancel = !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
+  const viaMcp = o.receipt?.via === 'mcp'
+  const canCancel = !viaMcp && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
     (!o.receipt || ['queued', 'dispatching'].includes(o.receipt.state))
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
@@ -639,8 +642,8 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
         <span role="status">{o.cancelling ? 'Проверяем отмену…' : o.error ?? routingText ?? (o.receipt
           ? o.receipt.state === 'queued' ? (waitsForCompaction ? compactionWaitLabel : deliveryWaitLabel(o.wait))
             : o.receipt.state === 'unknown_delivery' ? 'Исход передачи неизвестен · требуется сверка'
-              : o.receipt.state === 'dispatching' ? 'Принято сервером · готовится передача'
-                : o.receipt.state === 'completed' ? 'Ход с сообщением завершён' : 'CLI начал обработку'
+              : o.receipt.state === 'dispatching' ? (viaMcp ? 'Ждём подтверждения доставки через инструмент Harness' : 'Принято сервером · готовится передача')
+                : o.receipt.state === 'completed' ? (viaMcp ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён') : 'CLI начал обработку'
           : 'Проверяем приём сообщения…')}</span>
         {elsewhere && <button type="button" className="btn btn-sm" onClick={() => openSession(target.id)}>Открыть чат назначения</button>}
         {o.error && !o.legacyAccepted && !o.checking && !o.cancelling && (
@@ -659,22 +662,25 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
   )
 }
 
-function ChatHeader({ session, cliLive, onLog, onReset, onReconnect, onDelete }: { session: Session; cliLive: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void }) {
+function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, onDelete }: {
+  session: Session; cliLive: boolean; showStop: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void
+}) {
   const changed = useGit(session.cwd)?.status?.files.filter((f) => !f.service).length ?? 0
   const compact = useCompact()
   const panelOpen = useStore((s) => compact ? s.panelOverlay : s.panel)
-  const changesOpen = useStore((s) => s.panelTab === 'changes') && panelOpen
   const dirsOn = useFeature('include-dirs')
   const reworkOn = useFeature('rework')
   const bindOn = useFeature('bind-task')
   const [reworkOpen, setReworkOpen] = useState(false)
   const [dirsOpen, setDirsOpen] = useState(false)
+  const [techOpen, setTechOpen] = useState(false)
   const moreAnchor = useRef<HTMLDivElement>(null)
-  const reworkRef = useRef<HTMLButtonElement>(null)
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
   // who started it: a sub-agent's chat says whose it is (a re-tasked reviewer once read as «исполнитель» from nowhere)
   const parent = useStore((s) => (session.parentId ? s.sessions.find((x) => x.id === session.parentId) : undefined))
   const kids = useStore((s) => descendants(s.sessions, session.id).length)
+  const activeKids = useStore((s) => descendants(s.sessions, session.id).filter(({ s: child }) =>
+    child.status === 'running' || child.executionQueued).length)
   const [title, setTitle] = useState(session.title)
   const [editing, setEditing] = useState(false)
   const cancelTitle = useRef(false)
@@ -717,25 +723,38 @@ function ChatHeader({ session, cliLive, onLog, onReset, onReconnect, onDelete }:
           }}
         />
       </div>
+      <div className="chat-context" role="group" aria-label="Состояние чата">
+        <span className="chat-head-state ellipsis" title={statusText(session)}>{!session.waitingFor && session.nativeWorkflow ? workflowStage(session.nativeWorkflow) : statusText(session)}</span>
+        {kids > 0 && <button type="button" className="btn btn-ghost btn-sm chat-kids" onClick={() => showPanel('overview')}
+          aria-label={`Исполнители: ${kids}, в работе: ${activeKids}`} data-tip={`Исполнители: ${kids}, в работе: ${activeKids}`}><Bot aria-hidden />{kids}</button>}
+        <McpChip sessionId={session.id} />
+      </div>
       <div className="chat-commands" role="group" aria-label="Действия с чатом">
-        {session.status === 'running' && (
+        {showStop && !session.virtual && (session.status === 'running' || session.executionQueued) && (
           <StopSessionButton sessionId={session.id} />
         )}
-        <Button size="sm" variant="ghost" icon={<GitCompareArrows />} aria-pressed={changesOpen}
-          onClick={() => changesOpen ? setState({ panel: false, panelOverlay: false }) : showPanel('changes')}
-          tip={changesOpen ? 'Скрыть панель изменений' : 'Изменения в этом рабочем дереве'}>
-          Изменения{changed > 0 && <span className="count count-run">{changed}</span>}
-        </Button>
+        {!panelOpen && <Button size="sm" variant="ghost" className="chat-open-changes" icon={<GitCompareArrows />}
+          aria-label="Открыть изменения" onClick={() => showPanel('changes')} tip="Открыть изменения в правой панели">
+          <span>Изменения</span>{changed > 0 && <span className="count count-run">{changed}</span>}
+        </Button>}
         <div ref={moreAnchor}>
           <MenuButton
             label="Ещё действия"
             icon={<Ellipsis />}
             align="right"
             items={[
+              ...(!showStop && (session.status === 'running' || session.executionQueued || session.waitingFor)
+                ? [{ label: 'Остановить без отправки', icon: <Square />, hint: 'Черновик сохранится', actionKey: `stop:${session.id}`, onSelect: () => void stopSession(session) }]
+                : []),
               ...(dirsOn && !session.virtual ? [{ label: 'Подключить папку к чату…', icon: <FolderPlus />,
                 hint: session.includeDirs?.length ? `Подключено: ${session.includeDirs.length}` : undefined, onSelect: () => setDirsOpen(true) }] : []),
               ...(session.allowedTools !== undefined ? [{ label: 'Разрешения этого чата…', icon: <ShieldCheck />, onSelect: () => openDialog({ kind: 'session-perms', id: session.id }) }] : []),
               ...(bindOn && session.kind === 'chat' && !session.taskId && !session.virtual ? [{ label: 'Привязать задачу…', icon: <Link2 />, onSelect: () => openDialog({ kind: 'bind-task', id: session.id }) }] : []),
+              ...(task ? [{ label: 'Открыть задачу', icon: <Link2 />, hint: task.externalId ?? task.title, onSelect: () => openTask(task.id) }] : []),
+              ...(parent ? [{ label: 'К родительскому чату', icon: <MessageSquare />, hint: parent.title, onSelect: () => openSession(parent.id) }] : []),
+              ...(reworkOn && task && session.status !== 'running' && session.role !== 'reviewer' && !session.virtual
+                ? [{ label: 'Доработать', icon: <Wrench />, onSelect: () => setReworkOpen(true) }] : []),
+              { label: 'Технические сведения', icon: <LayoutList />, onSelect: () => setTechOpen(true) },
               { label: 'Лог агента', icon: <ScrollText />, onSelect: onLog },
               ...(onReconnect ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
               { label: 'Новая сессия CLI', icon: <RotateCcw />, actionKey: `restart:${session.id}`,
@@ -743,33 +762,14 @@ function ChatHeader({ session, cliLive, onLog, onReset, onReconnect, onDelete }:
               { label: 'Удалить сессию', icon: <Trash2 />, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) },
             ]}
           />
+          {reworkOpen && task && <ReworkPopover task={task} anchor={moreAnchor} open onClose={() => {
+            setReworkOpen(false); moreAnchor.current?.querySelector('button')?.focus()
+          }} />}
+          {techOpen && <Popover anchor={moreAnchor} open placement="bottom-end" label="Технические сведения" className="chat-tech-info"
+            onClose={() => { setTechOpen(false); moreAnchor.current?.querySelector('button')?.focus() }}>
+            <ChatTechnicalInfo session={session} onClose={() => { setTechOpen(false); moreAnchor.current?.querySelector('button')?.focus() }} />
+          </Popover>}
         </div>
-      </div>
-      <div className="chat-context" role="group" aria-label="Контекст чата">
-        <span className="muted nowrap">{statusText(session)}</span>
-        {session.role !== 'solo' && <span className="role" data-role={session.role}>{session.ephemeral ? 'субагент' : ROLE[session.role]}</span>}
-        {task && (
-          <button type="button" className="chip chat-task chip-mono" onClick={() => openTask(task.id)} data-tip={task.title}>
-            <span className="ellipsis">{task.externalId ?? task.id}</span>
-          </button>
-        )}
-        {parent && (
-          <button type="button" className="chip chat-parent" data-tip={`Его запустил чат «${parent.title || parent.id}»: туда приходят его результаты. Открыть`} onClick={() => openSession(parent.id)}>
-            <MessageSquare aria-hidden /><span className="ellipsis">{parent.title || parent.id}</span>
-          </button>
-        )}
-        {kids > 0 && (
-          <button type="button" className="chip chat-kids" onClick={() => showPanel('overview')} data-tip="Субагенты и их отчёты во вкладке «Обзор»">
-            <Bot aria-hidden />{kids} {plural(kids, 'субагент', 'субагента', 'субагентов')}
-          </button>
-        )}
-        {reworkOn && task && session.status !== 'running' && session.role !== 'reviewer' && !session.virtual && (
-          <>
-            <Button ref={reworkRef} size="sm" variant="ghost" icon={<Wrench />} onClick={() => setReworkOpen(true)} tip="Отправить задачу агенту на доработку">Доработать</Button>
-            <ReworkPopover task={task} anchor={reworkRef} open={reworkOpen} onClose={() => setReworkOpen(false)} />
-          </>
-        )}
-        <McpChip sessionId={session.id} />
       </div>
       {dirsOpen && <IncludeDirs session={session} title={displayTitle} onClose={() => {
         setDirsOpen(false)
@@ -808,7 +808,7 @@ function McpChip({ sessionId }: { sessionId: string }) {
       <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
         aria-label={unknown ? `MCP-серверы чата, настроено: ${servers.length}` : `MCP-серверы чата, подключено ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
         data-tip={bad ? `Не все MCP-серверы запустились. ${whose}` : whose}>
-        MCP-серверы {unknown ? servers.length : `${ok}/${servers.length}`}
+        MCP {unknown ? servers.length : `${ok}/${servers.length}`}
       </button>
       <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
         <p className="field-hint">{parentId ? 'Как у родительского чата: встроенный субагент работает в его процессе.' : unknown ? 'Эти серверы переданы агенту. В режиме ACP GigaCode не сообщает, какие из них запустились, поэтому ✓ ставится, когда сервер ответил агенту; серая точка значит «ещё не пользовался», а не «не подключён».' : 'Как их сообщил CLI в начале последнего хода.'}</p>
@@ -895,6 +895,26 @@ function SlowStartHint({ session }: { session: Session }) {
   )
 }
 
+function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: () => void }) {
+  const messages = useStore(st => st.messages[session.id])
+  const notes = messages?.filter(isChatTechnicalNote)
+  const run = messages?.findLast(m => m.kind === 'user' && m.runInfo)?.runInfo
+  const rows = [
+    ['Агент', session.agent], ['Сессия Harness', session.id], ['WorkRun', session.routingId],
+    ['Маршрут', session.workRoute?.reason], ['Модель CLI', session.cliModel],
+    ['Запрошенная модель', session.model !== session.cliModel ? session.model : null],
+    ['Транспорт чата', session.transport === 'acp' ? 'ACP' : session.transport === 'headless' ? 'Headless' : null],
+    ['Режим последнего запуска', run?.cliMode ?? session.effectiveApprovalMode],
+    ['Песочница запуска', run?.sandbox ?? (run?.sandbox === null ? 'Не запрошена Harness' : null)],
+  ]
+  return <>
+    <header><strong>Технические сведения</strong><IconButton icon={<X />} label="Закрыть" onClick={onClose} /></header>
+    <dl>{rows.filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    {!!notes?.length && <details><summary>Служебные записи загруженной истории</summary>
+      <ul>{notes.map(m => <li key={m.id}>{m.text}</li>)}</ul></details>}
+  </>
+}
+
 /** Under the composer: where this chat runs. */
 function WhereLine({ session }: { session: Session }) {
   // The project is the one whose worktree the chat runs in (a folder workspace may contain other projects' worktrees).
@@ -903,6 +923,10 @@ function WhereLine({ session }: { session: Session }) {
     return s.workspaces.find((w) => w.id === byWt) ?? s.workspaces.find((w) => w.id === session.workspaceId) ?? ownerWorkspace(s.workspaces, session.cwd)
   })
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
+  const tree = useStore(st => ws && st.worktrees[ws.id]?.find(w => normPath(w.path) === normPath(session.cwd)))
+  const origin = tree?.meta?.createdFrom
+  const base = origin?.ref.replace(/^refs\/(?:heads|remotes|tags)\//, '')
+  const label = base && /^[a-f0-9]{40,64}$/i.test(base) ? base.slice(0, 7) : base
   const parts: string[] = [agent?.label ?? session.agent]
   if (ws?.kind === 'root') parts.push(basename(ws.path) || ws.path)
   else if (ws) parts.push(ws.name)
@@ -913,7 +937,14 @@ function WhereLine({ session }: { session: Session }) {
       {parts.map((p) => <span key={p}>{p}</span>)}
       {session.transport && <span aria-label="Транспорт этого чата">{session.transport === 'acp' ? 'ACP' : 'Headless'}</span>}
       {showFolder && <span className="mono">{here}</span>}
-      {session.branch && <BranchPicker cwd={session.cwd} branch={session.branch}><Branch name={session.branch} /></BranchPicker>}
+      {(session.branch || tree && !tree.main) && <div className="chat-ref-pair">
+        {session.branch && <BranchPicker cwd={session.cwd} branch={session.branch}><Branch name={session.branch} /></BranchPicker>}
+        {tree && !tree.main && <button type="button" className="chat-tree-base"
+          data-tip={origin ? `Дерево создано от ${base} · ${origin.commit}. Открыть сведения` : 'Исходная ветка этого рабочего дерева не записана. Открыть сведения'}
+          onClick={() => openWorktreeOverview(tree.path)}>
+          {label ? <><span className="chat-ref-from">от</span>{' '}<span className="chat-base-name">{label}</span></> : 'База неизвестна'}
+        </button>}
+      </div>}
     </div>
   )
 }

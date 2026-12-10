@@ -1,13 +1,14 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
-import { RotateCcw } from 'lucide-react'
+import { ClipboardCopy, Eraser, PlugZap, RotateCcw } from 'lucide-react'
 import { api } from '../api'
 import { useStore } from '../store'
 import { runAction, useActionJob } from '../lib/jobs'
-import { Button } from '../components/ui'
+import { Button, IconButton } from '../components/ui'
+import { copy } from '../components/WorktreeMenu'
 import { attachTerm, send } from '../ws'
 
 function themeFromTokens(): ITheme {
@@ -19,9 +20,11 @@ function themeFromTokens(): ITheme {
 export default function TerminalView({ id, active }: { id: string; active: boolean }) {
   const session = useStore((s) => s.sessions.find((x) => x.id === id))
   const scheme = useStore((s) => s.scheme)
+  const connected = useStore((s) => s.conn === 'open')
+  const [selected, setSelected] = useState(false)
+  const [restartError, setRestartError] = useState('')
   const host = useRef<HTMLDivElement>(null)
   const term = useRef<Terminal | null>(null)
-  const fit = useRef<FitAddon | null>(null)
 
   useEffect(() => {
     const el = host.current
@@ -41,7 +44,7 @@ export default function TerminalView({ id, active }: { id: string; active: boole
     t.loadAddon(new WebLinksAddon((_e, uri) => window.open(uri, '_blank', 'noopener,noreferrer')))
     t.open(el)
     term.current = t
-    fit.current = f
+    const selection = t.onSelectionChange(() => setSelected(t.hasSelection()))
 
     // A replay after a reconnect or respawn repeats the server's whole log: when it continues what is on screen,
     // write only the new tail (no flicker, scroll position kept); otherwise (log trimmed, other history) redraw.
@@ -91,10 +94,10 @@ export default function TerminalView({ id, active }: { id: string; active: boole
       ro.disconnect()
       cancelAnimationFrame(frame)
       input.dispose()
+      selection.dispose()
       detach()
       t.dispose()
       term.current = null
-      fit.current = null
     }
   }, [id])
 
@@ -109,18 +112,29 @@ export default function TerminalView({ id, active }: { id: string; active: boole
   const restartKey = `restart:${id}`
   const job = useActionJob(restartKey)
   const restart = () => runAction(restartKey, 'Перезапускаем терминал', async () => {
+    setRestartError('')
     await api('POST', `/sessions/${encodeURIComponent(id)}/restart`)
     send({ t: 'term.attach', id })
-  }, { confirmOutcome: true })
+  }, { confirmOutcome: true, onError: setRestartError })
 
   return (
     <div className="term-view">
-      {session?.status === 'exited' && (
-        <div className="term-bar" role="status">
-          Процесс завершён.
-          <Button size="sm" icon={<RotateCcw />} busy={!!job && !job.error} disabled={!!job?.error} onClick={() => void restart()}>
+      <div className="term-bar" role="group" aria-label="Действия терминала">
+        <span className="term-cwd mono ellipsis" data-tip={session?.cwd} aria-label={session && `Папка запуска: ${session.cwd}`}>{session?.cwd}</span>
+        <IconButton size="sm" label="Копировать выделенный вывод" icon={<ClipboardCopy />} disabled={!selected} onClick={() => {
+          const value = term.current?.getSelection()
+          if (value) void copy(value, 'выделение')
+        }} />
+        <IconButton size="sm" label="Очистить вывод терминала" icon={<Eraser />} onClick={() => term.current?.clear()} />
+        <IconButton size="sm" label="Подключиться к терминалу повторно" icon={<PlugZap />} disabled={!connected}
+          onClick={() => send({ t: 'term.attach', id })} />
+      </div>
+      {(!connected || session?.status === 'exited' || restartError) && (
+        <div className="term-status">
+          <span role="status">{restartError || (!connected ? 'Восстанавливаем соединение…' : 'Процесс терминала завершён.')}</span>
+          {session?.status === 'exited' && <Button size="sm" icon={<RotateCcw />} busy={!!job && !job.error} disabled={!connected || !!job?.error} onClick={() => void restart()}>
             {job?.error ? 'Проверьте результат' : job ? 'Перезапускаем…' : 'Перезапустить'}
-          </Button>
+          </Button>}
         </div>
       )}
       <div className="term-host" ref={host} />

@@ -133,14 +133,14 @@ function check(obj, spec) {
 
 const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map((k) => [k, obj[k]]));
 
-function readBody(req) {
+function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
-    if (Number(req.headers['content-length'] || 0) > MAX_BODY) return reject(Object.assign(new Error('слишком большой запрос'), { status: 413 }));
+    if (Number(req.headers['content-length'] || 0) > limit) return reject(Object.assign(new Error('слишком большой запрос'), { status: 413 }));
     const chunks = [];
     let size = 0;
     req.on('data', (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(Object.assign(new Error('слишком большой запрос'), { status: 413 }));
         req.destroy();
       } else chunks.push(c);
@@ -1387,7 +1387,7 @@ export async function startServer(opts = {}) {
     defaultProjectsDir: defaultProjectsDir(),
     tasks: db.tasks,
     workspaces: db.workspaces,
-    sessions: db.sessions.map((s) => ({ ...s, contextLimit: s.contextLimit ?? sessions.contextLimit(s) })),
+    sessions: db.sessions.map((s) => ({ ...sessions.view(s), contextLimit: s.contextLimit ?? sessions.contextLimit(s) })),
     notifications: db.notifications,
     agents: Object.entries(config.agents).map(([id, a]) => {
       return {
@@ -1598,12 +1598,16 @@ export async function startServer(opts = {}) {
   route('POST', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
     check(body, { name: 'string', base: 'string?' });
-    const start = body.base ? (await git.startPoint(ws.path, body.base)) || body.base : null;
     try {
-      const wt = await git.addWorktree(ws.path, { branch: git.sanitizeBranch(body.name), start, worktreeRoot: config.worktreeRoot });
-      orch.markWorktree(wt.path, { createdBy: 'user' });
+      const { createdFrom, ...wt } = await git.addWorktree(ws.path, {
+        branch: git.sanitizeBranch(body.name),
+        start: body.base?.trim() || null,
+        projectBase: projectSettings.baseFor(ws.id),
+        worktreeRoot: config.worktreeRoot,
+      });
+      const meta = createdFrom ? orch.markWorktree(wt.path, { createdBy: 'user', createdFrom }) : db.worktreeMeta?.[metaKey(wt.path)];
       orch.markWorktree(ws.path, { lastError: undefined });
-      return wt;
+      return { ...wt, ...(meta ? { meta } : {}) };
     } catch (e) {
       orch.markWorktree(ws.path, { lastError: { text: `Не удалось создать рабочее дерево: ${e.message}`, at: Date.now() } });
       throw e;
@@ -2053,7 +2057,7 @@ export async function startServer(opts = {}) {
     if (typeof body.cwd === 'string') rememberFolder(s.cwd);
     return s;
   });
-  route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.patch(params.id, body));
+  route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.view(sessions.patch(params.id, body)));
   route('DELETE', '/api/sessions/:id', ({ params, query }) => {
     if (query.force !== '1' && sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
     return sessions.remove(params.id, { force: query.force === '1' });
@@ -2091,7 +2095,7 @@ export async function startServer(opts = {}) {
     const m = sessions.messages(params.id).find((x) => x.id === params.mid) || fail(404, `сообщение ${params.mid} не найдено`);
     return { output: m.tool?.output ?? null };
   });
-  // `cut: true` — «Сразу агенту»: the message ends the step it found (nothing is cut without it)
+  // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
     const { text: wireText, cut, force, clientMessageId, deliveryMode } = check(body, {
       text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?',
@@ -2104,6 +2108,7 @@ export async function startServer(opts = {}) {
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
     const delivery = { sourceId: session.id, clientMessageId, displayText, deliveryMode, cut: cut === true, force: force === true };
+    const deliverHere = () => sessions.deliver(params.id, { ...delivery, from: 'user', text, humanSteer: true });
     if (clientMessageId != null) {
       const prior = routing.replayMessage(text, scope, delivery);
       if (prior) return prior;
@@ -2111,13 +2116,13 @@ export async function startServer(opts = {}) {
       if (local?.receipt.state === 'cancelled') return local;
       if (local) {
         if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
-        return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
+        return deliverHere();
       }
     }
     if (force !== true && sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
     if (session.workflow?.intent === 'draft-sdd') {
       if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
-      return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
+      return deliverHere();
     }
     const first = !session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
     const where = first && taskEntryWorkspace(session.cwd, session.workspaceId);
@@ -2155,17 +2160,18 @@ export async function startServer(opts = {}) {
       }
     }
     if (session.workflow?.harness && session.turnCount && !Object.keys(scope).length) {
-      return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
+      return deliverHere();
     }
     if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
-    const continuation = routing.selectsContinuation(text, scope);
-    if (root && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
+    const continuation = !cut && !force && (!sessions.isRunning(session.id) || Object.keys(scope).length > 0) &&
+      routing.selectsContinuation(displayText ?? text, scope);
+    if (root && !cut && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
       const current = !session.turnCount ? session : null;
       const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) }, scope, current ?? (continuation ? session : null), delivery);
       if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
       return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
     }
-    return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
+    return deliverHere();
   });
   // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
   route('GET', '/api/sessions/:id/clipboard/:clip', ({ params, query }) =>
@@ -2199,8 +2205,8 @@ export async function startServer(opts = {}) {
     task ||= tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user');
     return orch.bindTask(task, s, { rename: body.rename !== false });
   });
-  route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.unqueue(params.id, params.qid));
-  route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.sendQueue(params.id, { interrupt: check(body || {}, { interrupt: 'boolean?' }).interrupt === true }));
+  route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.view(sessions.unqueue(params.id, params.qid)));
+  route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.view(sessions.sendQueue(params.id, { interrupt: check(body || {}, { interrupt: 'boolean?' }).interrupt === true })));
   route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
     sessions.get(params.id);
     return routing.readMessage(params.id, params.clientMessageId) ?? sessions.deliveryStatus(params.id, params.clientMessageId);
@@ -2277,8 +2283,17 @@ export async function startServer(opts = {}) {
     return { cwd, path: path.relative(cwd, realFile).split(path.sep).join('/') };
   });
   // ?rev=<hash>: that commit's changes (the commits list of the changes panel); only a hash, never an option for git
-  route('GET', '/api/git/diff', ({ query }) => {
-    if (query.rev === undefined) return git.diff(cwdOf(query), query.path || undefined);
+  route('GET', '/api/git/diff', async ({ query }) => {
+    if (query.rev === undefined) {
+      const cwd = cwdOf(query);
+      if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
+      if (query.scope === 'base') {
+        const { pr: { base } } = await orch.gitSuggest(cwd);
+        return git.branchDiff(cwd, base, query.path || undefined);
+      }
+      if (query.scope !== undefined) fail(400, 'scope: staged или base');
+      return git.diff(cwd, query.path || undefined);
+    }
     if (!/^[0-9a-f]{7,40}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
     return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
   });
@@ -2476,7 +2491,7 @@ export async function startServer(opts = {}) {
     if (typeof body.path === 'string' && typeof body.cwd === 'string' && isClipboardPath(path.resolve(body.cwd, body.path))) fail(409, 'Вставленный текст доступен для чтения');
     check(body, { cwd: 'string', path: 'string', content: 'string' });
     if (cleanup.reservedPath(wfs.resolveInside(body.cwd, body.path).abs)) fail(409, 'Рабочее дерево участвует в пакетной операции');
-    return wfs.writeFile(body.cwd, body.path, body.content);
+    return wfs.writeFile(body.cwd, body.path, body.content, body.version);
   });
 
   // mcp, notifications
@@ -2555,6 +2570,10 @@ export async function startServer(opts = {}) {
   route('GET', '/api/agent/worker_wait', ({ query, req }) => orch.waitRun(check(query, { sessionId: 'string' }).sessionId, query.timeoutMs, { release: query.release === '1', caller: callerId(req), scoped: !!req.harnessActor, stillAuthorized: req.harnessActor ? () => !!agentActor(req) : null }));
   // the asking session's own `ask` call waits here for the answer (harness-mcp polls it; stateless across restarts)
   route('GET', '/api/agent/ask_wait', ({ query, req }) => orch.askWait(callerId(req) || fail(400, 'нужен заголовок x-harness-session'), query.timeoutMs, query.questionId, req.harnessActor ? () => !!agentActor(req) : null));
+  route('POST', '/api/agent/steer_response', ({ body, req }) => {
+    if (!req.harnessActor) return null;
+    return sessions.reserveSteerReply(req.harnessActor, check(body, { tool: 'string' }).tool);
+  });
   route('POST', '/api/agent/:tool', ({ params, body, req }) => {
     if (req.harnessActor) sessions.mcpSeen(callerId(req));
     return orch.call(params.tool, body, callerId(req), !!req.harnessActor);
@@ -2674,7 +2693,8 @@ export async function startServer(opts = {}) {
         if (!candidates.length) return sendJson(res, 404, { error: `нет такого маршрута: ${u.pathname}` });
         const hit = candidates.find((x) => x.r.method === req.method);
         if (!hit) return sendJson(res, 405, { error: 'метод не поддерживается' });
-        const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req);
+        const editorPut = req.method === 'PUT' && u.pathname === '/api/fs/file';
+        const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req, editorPut ? 6 * wfs.MAX_TEXT + MAX_BODY : MAX_BODY);
         const decode = (v) => { try { return decodeURIComponent(v); } catch { return fail(400, `неверная %-кодировка в адресе: ${v}`); } };
         const params = Object.fromEntries(Object.entries(hit.m.groups || {}).map(([k, v]) => [k, decode(v)]));
         if (params.id && /^\/api\/sessions\/[^/]+(?:\/|$)/.test(u.pathname) && req.method !== 'DELETE') {

@@ -11,11 +11,22 @@ export const STEER_NOTICE = '[harness] Ход прерван: человек н�
  * @param {{ steer?: object, steerAt?: number }} item the first queued item of the turn
  * @param {{ steerAt?: number }} r runtime of the session
  */
-export const steerNotice = (item, r) => (!(item?.steer?.cut && r?.steerAt && item.steer.at === r.steerAt) ? ''
-  : item.steer.person ? personCutNotice(item.steer.tail, item.steer.by) : STEER_NOTICE);
+export const steerNotice = (item, r) => {
+  const cut = item?.steer;
+  if (!cut?.cut) return '';
+  if (cut.checkpoint) return `${personCutNotice(cut.tail, cut.by)}
+Сверь состояние рабочего дерева, фоновых задач и внешних операций. Результат прерванного хода может быть неизвестен. Не повторяй операции с неизвестным результатом. Исходные требования и адресные ответы доступны через read_chat_history (scope="requirements").`;
+  if (!r?.steerAt || cut.at !== r.steerAt) return '';
+  return cut.person ? personCutNotice(cut.tail, cut.by) : STEER_NOTICE;
+};
 
 /**
  * The person cut the step with their message («Сразу агенту»): the CLI's own record may hold a half-written answer and
  * nothing about why it stopped — the agent is told where it was and to go on from there, the message in mind.
  */
 export const personCutNotice = (tail, by = 'person') => `[harness] Твой предыдущий ход прерван: ${by === 'report' ? 'пришли сообщения ниже (итог субагента или харнесса)' : 'человек отправил сообщения ниже'}, не дожидаясь конца шага.${tail ? ` Ты остановился на: ${tail}.` : ''} Учти их и продолжай задачу с того места, где остановился, если человек не просит другого.`;
+
+export function steerReply(token, items) {
+  const messages = items.map(({ text }) => ({ role: 'user', text }));
+  return `\n\n[harness] Дополнения пользователя к текущему ходу. Учти их перед следующим действием.\n${JSON.stringify({ delivery: token, messages })}`;
+}

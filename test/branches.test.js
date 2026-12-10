@@ -68,6 +68,63 @@ test('worktree base picker lists full remote refs and creates the branch at the 
   assert.equal(gitIn(repo, 'branch', '--show-current'), 'develop');
 });
 
+test('manual worktrees use the project base while explicit refs and existing branches take priority', async () => {
+  const cwd = makeRepo(path.join(root, 'manual-base'));
+  const develop = gitIn(cwd, 'rev-parse', 'HEAD');
+  gitIn(cwd, 'switch', '-qc', 'feature/current');
+  commit(cwd, 'current.txt', 'current\n', 'different checkout');
+  const head = gitIn(cwd, 'rev-parse', 'HEAD');
+  assert.notEqual(develop, head);
+  gitIn(cwd, 'branch', 'feature/existing');
+  gitIn(cwd, 'switch', '-qc', 'feature/other-base', 'develop');
+  commit(cwd, 'other.txt', 'other\n', 'alternate base');
+  const other = gitIn(cwd, 'rev-parse', 'HEAD');
+  gitIn(cwd, 'switch', '-q', 'feature/current');
+  gitIn(cwd, 'update-ref', 'refs/remotes/origin/develop', develop);
+  gitIn(cwd, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop');
+  gitIn(cwd, 'update-ref', 'refs/remotes/origin/remote-base', other);
+  gitIn(cwd, 'remote', 'add', 'origin', path.join(root, 'offline'));
+  const external = path.join(root, 'external-manual');
+  gitIn(cwd, 'worktree', 'add', '-qb', 'feature/external', external);
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: cwd });
+  const route = `/api/workspaces/${ws.id}/worktrees`;
+  const setBase = (base) => h.api('PUT', '/api/settings', { git: { baseByWorkspace: { [ws.id]: base } } });
+  const add = async (name, base) => {
+    const r = await h.api('POST', route, { name, base });
+    assert.equal(r.status, 200, r.body.error);
+    assert.equal(r.body.head, gitIn(r.body.path, 'rev-parse', 'HEAD'));
+    return r.body;
+  };
+  const info = async (wt) => (await h.api('GET', '/api/worktrees/info?' + new URLSearchParams({ path: wt.path }))).body;
+
+  assert.equal((await setBase('develop')).status, 200);
+  const fromProject = await add('feature/default');
+  assert.equal(fromProject.head, develop);
+  assert.deepEqual((await info(fromProject)).meta.createdFrom, { ref: 'refs/heads/develop', commit: develop });
+  const explicit = await add('feature/override', 'HEAD');
+  assert.equal(explicit.head, head);
+  assert.deepEqual((await info(explicit)).meta.createdFrom, { ref: 'refs/heads/feature/current', commit: head });
+  assert.equal((await add('feature/existing', 'develop')).head, head);
+  assert.equal((await add('feature/explicit-branch', 'feature/other-base')).head, other);
+  const reused = await add('feature/external', 'develop');
+  assert.equal((await info(reused)).createdBy, 'external');
+  assert.equal((await info(reused)).meta.createdFrom, undefined);
+  assert.equal((await setBase('feature/other-base')).status, 200);
+  assert.equal((await add('feature/changed-project-base')).head, other);
+  assert.equal((await add('feature/still-selected', 'develop')).head, develop);
+  assert.equal((await setBase('remote-base')).status, 200);
+  const remote = await add('feature/cached-remote-base');
+  assert.equal(remote.head, other);
+  assert.deepEqual((await info(remote)).meta.createdFrom, { ref: 'refs/remotes/origin/remote-base', commit: other });
+  assert.equal((await setBase('missing')).status, 200);
+  assert.equal((await h.api('POST', route, { name: 'feature/missing-base' })).status, 400);
+  assert.equal((await add('feature/explicit-with-missing-base', 'develop')).head, develop);
+  assert.equal(gitIn(cwd, 'rev-parse', 'HEAD'), head);
+  h.srv.flush();
+  const saved = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8'));
+  assert.ok(Object.values(saved.worktreeMeta).some((m) => m.createdFrom?.ref === 'refs/heads/develop' && m.createdFrom.commit === develop));
+});
+
 test('checkout: create from, track a remote-only branch, refuse busy branches/folders, git errors as 400', async () => {
   const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body;
 

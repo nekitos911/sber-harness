@@ -157,6 +157,13 @@ export function runImages(msgs: Message[]): string[] {
 /** «Model: … · MCP: harness ✓, java-lsp ✗ (timeout)» or «MCP: …»: the CLI's MCP status line. */
 export const isMcpStatus = (text: string) => /(^|·\s*)MCP:\s*\S/.test(text.trim()) && !text.includes('\n')
 
+/** Older transcripts have no systemInfo tag. Match only the original startup-note formats. */
+export function isChatTechnicalNote(m: Pick<Message, 'kind' | 'text' | 'systemInfo'>) {
+  if (m.kind !== 'system') return false
+  return !!m.systemInfo || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
+    /^WorkRun [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\. (?:Сначала нужна проверка цели и репозитория|Задание явно охватывает несколько зарегистрированных репозиториев)\.$/iu.test(m.text)
+}
+
 /** The MCP servers of a status line: name, ok, reason. */
 export function mcpServers(text: string): { name: string; ok: boolean; reason: string | null }[] {
   const seg = text.split('·').map((x) => x.trim()).find((x) => x.startsWith('MCP:'))

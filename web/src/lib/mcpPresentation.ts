@@ -6,6 +6,15 @@ export type CatalogPolicy = {
   reason?: string | null
 }
 
+export type McpCatalogScope = 'agent' | 'overridden' | 'application'
+
+export function mcpCatalogRows<T extends {
+  id?: string; name?: string; catalogScope?: McpCatalogScope
+}>(rows: readonly T[]) {
+  return rows.filter((row): row is T & { id: string; name: string } =>
+    !!row.id && !!row.name && (row.catalogScope === undefined || row.catalogScope === 'agent'))
+}
+
 export function mcpAccessDisplay(
   policy: CatalogPolicy, team: boolean, chatOff: boolean, teamOff: boolean,
   editableScope: boolean, hasSettings: boolean,

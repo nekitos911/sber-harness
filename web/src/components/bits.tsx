@@ -1,22 +1,29 @@
 import { Activity, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
-import { sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
+import { sessionIndicatorState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount'>>
 
-export function statusText(s: StatusLike) {
-  if (s.workerLiveness?.state === 'unverifiable') return 'Процесс не подтверждён'
-  if (s.workerLiveness?.state === 'lost') return 'Попытка прервана'
-  const state = sessionVisualState(s)
-  if (state === 'idle' && s.preview === '' && !s.finishedAt && !s.externalSessionId) return 'Ждёт первого сообщения'
-  return STATE_LABEL[state]
+function indicator(s: StatusLike, kidsWorking: number) {
+  const shells = s.bgShells?.length ?? 0
+  const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
+  if (state === 'kids') return { state, label: [
+    kidsWorking && `Работают субагенты: ${kidsWorking}`, shells && `Работают фоновые команды: ${shells}`,
+  ].filter(Boolean).join(' · ') }
+  if (state === 'error' && s.workerLiveness?.state === 'unverifiable') return { state, label: 'Процесс не подтверждён' }
+  if (state === 'interrupted' && s.workerLiveness?.state === 'lost') return { state, label: 'Попытка прервана' }
+  if (state === 'idle' && s.preview === '' && !s.finishedAt && !s.externalSessionId) return { state, label: 'Ждёт первого сообщения' }
+  return { state, label: STATE_LABEL[state] }
 }
 
-const ICONS: Record<VisualState, LucideIcon> = {
+export const statusText = (s: StatusLike, kidsWorking = 0) => indicator(s, kidsWorking).label
+
+const ICONS: Record<VisualState | 'kids', LucideIcon> = {
   waiting_answer: CircleHelp,
   waiting_permission: ShieldAlert,
   stalled: TriangleAlert,
   auth: KeyRound,
+  queued: Clock,
   starting: CircleDashed,
   running: LoaderCircle,
   interrupted: RotateCw,
@@ -26,19 +33,12 @@ const ICONS: Record<VisualState, LucideIcon> = {
   exited: SquareTerminal,
   terminal: SquareTerminal,
   idle: Circle,
+  kids: Activity,
 }
 
 /** The session's state as an icon whose colour and shape differ per state; the words are in aria-label. */
 export function StatusIcon({ session, kidsWorking = 0 }: { session: StatusLike; kidsWorking?: number }) {
-  const v = sessionVisualState(session)
-  // the agent itself is done or waits, its sub-agents or background commands work (as Orca's pulse): not an empty
-  // «ответил» circle
-  const shells = session.bgShells?.length ?? 0
-  if ((kidsWorking > 0 || shells > 0) && (v === 'idle' || v === 'done' || v === 'stopped')) {
-    const label = [kidsWorking && `Работают субагенты: ${kidsWorking}`, shells && `Работают фоновые команды: ${shells}`].filter(Boolean).join(' · ')
-    return <Activity className="st" data-s="kids" role="img" aria-label={label} data-tip={label} />
-  }
-  const label = statusText(session)
+  const { state: v, label } = indicator(session, kidsWorking)
   const Icon = v === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[v]
   return <Icon className="st" data-s={v} role="img" aria-label={label} data-tip={label} />
 }

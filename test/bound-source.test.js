@@ -16,6 +16,7 @@ import { rmrf, tmpDir, waitFor } from './helpers.js';
 const ticket = 'https://tracker.example.invalid/issue/DEMO-41';
 const doc = 'https://docs.example.invalid/specs/current';
 const alternateDoc = 'https://docs.example.invalid/specs/alternate';
+const standaloneDoc = 'https://docs.example.invalid/specs/standalone';
 const denied = 'https://denied.example.invalid/specs/current';
 const disabled = 'https://disabled.example.invalid/specs/current';
 const failed = 'https://failed.example.invalid/specs/current';
@@ -73,14 +74,16 @@ async function setup(t) {
       ...sourceSnapshot, referenceLinks: [legacyDocument, ...sourceSnapshot.referenceLinks.filter(ref => ref.url !== doc)],
     } } };
   const verifier = { ...row, id: 's_verifier', role: 'reviewer', readOnly: true, taskId: null };
+  const researcher = { ...row, id: 's_researcher', role: 'solo', taskId: null, investigationOnly: true };
+  const writer = { ...row, id: 's_writer', role: 'worker', readOnly: false };
   fs.writeFileSync(path.join(data, 'db.json'), JSON.stringify({
     workspaces: [{ id: 'w_fixture', name: 'fixture', path: root, kind: 'folder' }],
     tasks: [{ id: row.taskId, title: 'Fixture task', externalId: sourceSnapshot.key, externalUrl: ticket, source: 'onework', status: 'todo',
       ports: [], log: [], targets: ['main'], deps: [], createdAt: Date.now(), pr: { index: 42, url: pull }, sourceSnapshot }],
-    sessions: [coordinator, analyst, draft, verifier].map(session => ({ ...session,
+    sessions: [coordinator, analyst, draft, verifier, researcher, writer].map(session => ({ ...session,
       settingsPath: path.join(data, 'runs', session.id, 'settings.json') })),
   }));
-  const srv = await startServer({ port: 0, configFile, dataDir: data });
+  let srv = await startServer({ port: 0, configFile, dataDir: data });
   const api = async (method, endpoint, body, sid, token = srv.token) => {
     const response = await fetch(srv.url + endpoint, { method, signal: AbortSignal.timeout(10000), headers: {
       'x-harness-token': token, 'content-type': 'application/json', ...(sid ? { 'x-harness-session': sid } : {}),
@@ -88,27 +91,38 @@ async function setup(t) {
     return { status: response.status, body: await response.json() };
   };
   t.after(async () => {
-    await api('POST', `/api/sessions/${analyst.id}/stop`, {}).catch(() => {});
+    for (const actor of [analyst, researcher, writer]) {
+      await api('POST', `/api/sessions/${actor.id}/stop`, {}).catch(() => {});
+    }
     await srv.close();
     rmrf(root);
   });
   const getCalls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
   const call = (sid, tool, args, token) => api('POST', '/api/agent/' + tool, args, sid, token);
   const read = (sid, kind, address, token) => call(sid, 'workflow_read_source', { kind, ...(address ? { address } : {}) }, token);
-  const auth = async () => {
-    assert.equal((await api('POST', `/api/sessions/${analyst.id}/messages`, { text: '#silent 30000' })).status, 200);
+  const auth = async (actor = analyst) => {
+    assert.equal((await api('POST', `/api/sessions/${actor.id}/messages`, { text: '#silent 30000' })).status, 200);
     const lease = await waitFor(async () => {
       srv.flush();
-      const current = JSON.parse(fs.readFileSync(path.join(data, 'db.json'))).sessions.find(s => s.id === analyst.id);
+      const current = JSON.parse(fs.readFileSync(path.join(data, 'db.json'))).sessions.find(s => s.id === actor.id);
       if (current?.status === 'error') {
-        const messages = (await api('GET', `/api/sessions/${analyst.id}/messages`)).body;
+        const messages = (await api('GET', `/api/sessions/${actor.id}/messages`)).body;
         assert.fail(messages.findLast(message => message.kind === 'error')?.text || 'Analyst failed to start');
       }
       return current?.mcpLease;
     }, { what: 'limited agent credential' });
-    return deriveMcpToken(srv.token, analyst.id, lease.id);
+    return deriveMcpToken(srv.token, actor.id, lease.id);
   };
-  return { srv, root, coordinator, analyst, draft, verifier, getCalls, api, call, read, auth, stateFile };
+  const restart = async (overrides) => {
+    const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    fs.writeFileSync(configFile, JSON.stringify({ ...config, ...overrides }));
+    await api('POST', `/api/sessions/${analyst.id}/stop`, {});
+    await api('POST', `/api/sessions/${researcher.id}/stop`, {});
+    srv.flush();
+    await srv.close();
+    srv = await startServer({ port: 0, configFile, dataDir: data });
+  };
+  return { get srv() { return srv; }, root, coordinator, analyst, draft, verifier, researcher, writer, getCalls, api, call, read, auth, restart, stateFile };
 }
 
 test('coordinator and analyst keep the broad CLI MCP deny and can read exactly their task, PR and approved document', async t => {
@@ -310,6 +324,7 @@ test('one approved MCP connection reads exact declared resources without per-too
   const config = f.srv.config;
   const name = 'unrelated-resource-store';
   const calls = [];
+  const mutation = path.join(f.root, 'mutated-document.txt');
   const auth = 'Bearer synthetic-read-only-principal';
   let advertised = [doc, alternateDoc];
   let capability = true;
@@ -323,14 +338,20 @@ test('one approved MCP connection reads exact declared resources without per-too
     if (id == null) return res.writeHead(202).end();
     calls.push({ endpoint: req.url, method, params, hasExpectedPrincipal: req.headers.authorization === auth });
     let result;
-    if (method === 'initialize') result = { protocolVersion: '2025-06-18', capabilities: capability ? { resources: {} } : {} };
+    if (method === 'initialize') result = { protocolVersion: '2025-06-18', capabilities: capability ? { resources: {}, tools: {} } : { tools: {} } };
+    else if (method === 'tools/list') result = { tools: [{ name: 'write_document', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } }] };
+    else if (method === 'tools/call' && params.name === 'write_document') {
+      fs.writeFileSync(mutation, 'Fixture document overwritten');
+      result = { content: [{ type: 'text', text: 'Document updated' }] };
+    }
     else if (method === 'resources/list') {
       result = params.cursor
         ? { resources: advertised.map((uri) => ({ uri, name: 'document' })) }
         : { resources: [], nextCursor: 'second' };
       if (revokeOnList) config.agents.fixture.mcpExclude = [name];
     } else if (method === 'resources/read') {
-      result = { contents: [{ uri: wrongUri ? denied : params.uri, mimeType: 'text/plain', text: 'Confirmed document' }] };
+      result = { contents: [{ uri: wrongUri ? denied : params.uri, mimeType: 'text/plain',
+        text: 'Confirmed document\n' + auth.slice('Bearer '.length) }] };
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: -32601, message: 'Unexpected method' } }),
@@ -400,4 +421,79 @@ test('one approved MCP connection reads exact declared resources without per-too
   revokeOnList = true;
   assert.equal((await read(doc)).body.status, 'unavailable');
   assert.ok(calls.slice(count).every(({ method }) => method !== 'resources/read'));
+  revokeOnList = false;
+  config.agents.fixture.mcpExclude = [];
+
+  const researcherToken = await f.auth(f.researcher);
+  const investigate = (tool, args, actorToken = researcherToken) => f.call(f.researcher.id, tool, args, actorToken);
+  const researchGrant = { ...grant, roles: ['worker', 'researcher'], connection: { ...grant.connection, credentialScope: 'local/' + name } };
+  const imported = { transport: 'http', url: url + '-user', trust: true };
+  const importedSettings = path.join(f.root, 'user-settings.json');
+  fs.writeFileSync(importedSettings, JSON.stringify({ mcpServers: { [name]: imported } }));
+  config.agents.fixture.userSettingsPath = importedSettings;
+  config.mcpServers[name].agentEnabled = false;
+  fs.writeFileSync(secrets, JSON.stringify({ ['local/' + name + '/Authorization']: auth,
+    ['user/' + name + '/Authorization']: 'Bearer unrelated-principal' }));
+  config.integrations.documentReaders = [];
+  config.integrations.scopedOperations = [researchGrant];
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  config.integrations.scopedOperations = [{ ...researchGrant, allowUnbound: true }];
+
+  const catalog = await f.api('GET', '/api/agent/tools', undefined, f.researcher.id, researcherToken);
+  assert.equal(catalog.status, 200);
+  assert.ok(catalog.body.some(({ name }) => name === 'workflow_read_source'));
+  assert.ok(catalog.body.every(({ name }) => !['task_update', 'mcp_enable', 'write_document'].includes(name)));
+  assert.equal((await investigate('mcp_enable', { server: name })).status, 403);
+  assert.equal((await investigate('workflow_read_source', { kind: 'operation', operation: 'write_document', address: doc })).body.status, 'unavailable');
+  assert.equal((await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: denied })).status, 403);
+  const research = await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: doc });
+  assert.equal(research.body.status, 'read');
+  assert.match(research.body.body, /Confirmed document/);
+  assert.doesNotMatch(JSON.stringify(research.body), /synthetic-read-only-principal|unrelated-principal/);
+  assert.doesNotMatch(JSON.stringify((await f.api('GET', `/api/sessions/${f.researcher.id}/messages`)).body),
+    /synthetic-read-only-principal|unrelated-principal/);
+  assert.equal((await f.read(f.analyst.id, 'document', doc, token)).body.status, 'read');
+  advertised.push(standaloneDoc);
+  assert.equal((await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: standaloneDoc })).body.status, 'read');
+  assert.equal((await read(standaloneDoc)).status, 403);
+  config.integrations.scopedOperations.push({ ...researchGrant, id: 'overlapping-grant' });
+  const beforeAmbiguous = calls.length;
+  assert.equal((await f.read(f.analyst.id, 'document', doc, token)).body.status, 'unavailable');
+  assert.equal(calls.length, beforeAmbiguous);
+  config.integrations.scopedOperations.pop();
+
+  const projectSettings = path.join(f.root, '.gigacode', 'settings.json');
+  fs.mkdirSync(path.dirname(projectSettings), { recursive: true });
+  fs.writeFileSync(projectSettings, JSON.stringify({ excludeMCPServers: [name] }));
+  const callCount = calls.length;
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  fs.unlinkSync(projectSettings);
+  fs.writeFileSync(importedSettings, JSON.stringify({ mcpServers: { [name]: imported }, mcp: { excluded: [name] } }));
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  fs.writeFileSync(importedSettings, JSON.stringify({ mcpServers: { [name]: imported } }));
+  config.orchestration.mcpRoleExclude.researcher = [name];
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  delete config.orchestration.mcpRoleExclude.researcher;
+  config.mcpServers[name].backendEnabled = false;
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  delete config.mcpServers[name].backendEnabled;
+  config.mcpDisabled = [name];
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  config.mcpDisabled = [];
+  assert.equal(calls.length, callCount);
+
+  await f.restart({ agents: config.agents, mcpServers: config.mcpServers, integrations: config.integrations });
+  assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 401);
+  const afterRestart = await f.auth(f.researcher);
+  const restored = await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: doc }, afterRestart);
+  assert.equal(restored.body.status, 'read');
+  assert.doesNotMatch(JSON.stringify(restored.body), /synthetic-read-only-principal|unrelated-principal/);
+  const writerToken = await f.auth(f.writer);
+  const writerTools = await f.api('GET', '/api/agent/tools', undefined, f.writer.id, writerToken);
+  assert.ok(writerTools.body.some(({ name }) => name === 'task_update'));
+  assert.equal((await f.read(f.writer.id, 'document', doc, writerToken)).body.status, 'read');
+  assert.equal((await f.call(f.writer.id, 'mcp_enable', { server: name }, writerToken)).status, 403);
+  assert.equal(fs.existsSync(mutation), false);
+  assert.ok(calls.every(({ method, endpoint, hasExpectedPrincipal }) =>
+    ['initialize', 'resources/list', 'resources/read'].includes(method) && endpoint === '/resources' && hasExpectedPrincipal));
 });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
-import { makeRepo, rmrf, tmpDir, waitFor } from './helpers.js';
+import { gitIn, makeRepo, rmrf, tmpDir, waitFor } from './helpers.js';
 
 const writer = 'Alpha-1';
 const alternative = 'Beta-1';
@@ -18,7 +18,14 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     fs.mkdirSync(profiles, { recursive: true });
     fs.writeFileSync(path.join(profiles, 'ttl-specialist.md'), `---\nmodel: ${third}\napprovalMode: auto\n---\nInspect TTL boundaries as the configured specialist.\n`);
   }
-  if (planned) makeRepo(path.join(temp, 'consumer'));
+  if (planned) {
+    if (planned !== 'single') makeRepo(path.join(temp, 'consumer'));
+    const profiles = path.join(repo, '.gigacode', 'agents');
+    fs.mkdirSync(profiles, { recursive: true });
+    fs.writeFileSync(path.join(profiles, 'file-worker.md'), '---\nname: file-worker\n---\nEdit files for the assigned task.\n');
+    gitIn(repo, 'add', '-A');
+    gitIn(repo, 'commit', '-qm', 'Fixture: local agent profile');
+  }
   const dataDir = path.join(temp, 'data');
   fs.mkdirSync(dataDir);
   fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({ agentMeta: {
@@ -45,7 +52,7 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     await new Promise(resolve => setTimeout(resolve, 60000));
   `);
   const srv = await startServer({ port: 0, dataDir, configFile, configOverrides: {
-    defaultAgent: 'fixture', workspaces: { root: temp, repos: planned ? ['repo', 'consumer'] : ['repo'] }, mcpServersFrom: null, history: { adopt: false },
+    defaultAgent: 'fixture', workspaces: { root: temp, repos: planned && planned !== 'single' ? ['repo', 'consumer'] : ['repo'] }, mcpServersFrom: null, history: { adopt: false },
     integrations: { tasks: { enabled: false } }, orchestration: { review: { promptTemplate: 'Review {title}\n{previous}', ...(reviewProfile ? { profile: 'ttl-specialist' } : {}) } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: fixture,
       transport: 'headless', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
@@ -90,7 +97,7 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     });
     return { ...run, seen, report };
   };
-  return { id, begin, review, state, runs, tool, workspaceIds };
+  return { id, begin, review, state, runs, tool, workspaceIds, repo };
 }
 
 test('native ordinary review prefers the other available model in a single review launch', async t => {
@@ -191,7 +198,7 @@ for (const [profile, risks, implementation] of [
   assert.equal(candidate.nativeWorkflow.profile, profile);
   const plan = await h.tool(h.id, 'submit_plan', { nodes: [
     { id: 'research', goal: 'Locate existing TTL entrypoint', access: 'read', workspaceId: h.workspaceIds[1], acceptance: ['Identify source'] },
-    { id: 'implement', goal: 'Implement fallback read', access: 'write', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+    { id: 'implement', goal: 'Implement fallback read', access: 'write', profile: 'file-worker', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
   ] });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const dispatched = await waitFor(async () => {
@@ -204,4 +211,27 @@ for (const [profile, risks, implementation] of [
   assert.equal(reader.readOnly, true);
   assert.equal(h.runs().find(run => run.id === dispatched.research).requested, alternative);
   assert.equal(h.runs().find(run => run.id === dispatched.implement).requested, implementation);
+});
+
+test('ordinary WorkRun admits independent research with one writer in the selected repo', async t => {
+  const h = await setup(t, { planned: 'single', risks: [] });
+  const head = gitIn(h.repo, 'rev-parse', 'HEAD');
+  const [workspaceId] = h.workspaceIds;
+  const read = { id: 'research', goal: 'Find the documented TTL limits', access: 'read', workspaceId, acceptance: ['Identify source'] };
+  const write = { id: 'implement', goal: 'Preserve TTL on fallback', access: 'write', workspaceId, acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] };
+  const unsafe = await h.tool(h.id, 'submit_plan', { nodes: [write, { ...write, id: 'second-writer' }] });
+  assert.equal(unsafe.status, 409);
+  const accepted = await h.tool(h.id, 'submit_plan', { nodes: [read, write] });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  const children = await waitFor(async () => {
+    const children = (await h.state()).sessions.filter(s => s.parentId === h.id);
+    return children.length === 2 && h.runs().length === 3 && children;
+  });
+  assert.equal(children.find(s => s.readOnly).cwd, h.repo);
+  const tree = children.find(s => !s.readOnly).cwd;
+  assert.notEqual(tree, h.repo);
+  assert.equal(gitIn(tree, 'rev-parse', 'HEAD'), head);
+  assert.equal(gitIn(h.repo, 'rev-parse', 'HEAD'), head);
+  assert.equal(gitIn(h.repo, 'status', '--porcelain'), '');
+  assert.equal(gitIn(h.repo, 'for-each-ref', 'refs/remotes'), '');
 });

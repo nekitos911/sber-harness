@@ -14,6 +14,7 @@ import { locate } from './runner.js';
 import { coverPlan, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
 import { assertTransferablePaths } from './work-integration.js';
+import { workControlIntent } from './workflow-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sddPaths = (text) => {
@@ -29,7 +30,7 @@ const conflictPrefix = 'Противоречие между требования
 const clarificationDigest = (text) => sha(text.trim().replace(/\s+/gu, ' '));
 
 export const nativeWork = (session) => session?.workflow?.harness === true;
-export const nativeLead = (session) => nativeWork(session) && (!!session.atRoot || !!session.routingId || session.role === 'coordinator');
+export const nativeLead = (session) => nativeWork(session) && (!!session.atRoot || session.role === 'coordinator');
 
 export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, recordCheck, planFor, planNodeFor = () => null, childrenFor }) {
   const runtimeSourceFloor = Date.now();
@@ -119,10 +120,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   }
   function statusIntent(item) {
     if (item.from !== 'user' || item.answerTo || item.executionText || item.options && Object.keys(item.options).length) return null;
-    const text = item.text?.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!?…]+$/, '');
-    if (/^(?:статус|как статус|какой статус|как дела|покажи (?:текущий )?статус|что уже сделано|status|what is the status|show status)$/.test(text)) return 'status';
-    if (/^(?:продолжай|продолжи|продолжить|продолжай работу|продолжи работу|continue|keep going)$/.test(text)) return 'continue';
-    return null;
+    return workControlIntent(item.text ?? '');
   }
   function statusReply(record) {
     if (record.conflict) return 'Работа ждёт вашего решения по конфликту требований. Сообщите, какой вариант принять.';
@@ -543,6 +541,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const record = {
         ...blank((previous?.revision ?? 0) + 1), ...(previous ? { profile: previous.profile, followUp: true } : {}),
         sessionScope: scope, user: [...(previous?.user ?? []), ...fresh.map((item) => item.id)],
+        ...(previous?.reviewRequested ? { reviewRequested: true } : {}),
+        ...(previous?.firstCritical ? { firstCritical: true } : {}),
+        ...(previous?.risks ? { risks: previous.risks } : previous?.method?.guidance?.risks ? { risks: previous.method.guidance.risks } : {}),
         ...(prior ? { previousVerification: prior } : {}), ...(baseline !== undefined ? { baseline } : {}),
         ...(previous?.coverage ? { coverage: previous.coverage } : {}),
         ...(previous?.verifyProcedure ? { verifyProcedure: previous.verifyProcedure } : {}),
@@ -701,10 +702,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (selectedNames.size > 1) fail(409, 'Уточните, какая процедура OpenSpec verify обязательна');
       const [verifyProcedure] = selectedNames;
       const openSpec = !!verifyProcedure || args.verifyRequired === true || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
-      const method = taskMethod({ cwd, paths: args.paths ?? [], risks: args.risks,
+      const method = taskMethod({ cwd, paths: args.paths ?? [], risks: [...(record.risks ?? record.method?.guidance?.risks ?? []), ...(args.risks ?? [])],
+        firstCritical: record.firstCritical === true,
         requestedCrossReview: args.independentModel === true, preferences: config.orchestration,
         requiredReview: args.reviewRequired === true || record.reviewRequested === true,
-        existingProfile: s.workflow.profile || args.profile || record.profile,
+        existingProfile: record.profile, profileFloor: [s.workflow.profile, args.profile],
         request: methodRequest(s, { openSpec, mode: sd ? 'sdd' : record.followUp ? 'follow-up' : 'normal', taskRequirements: !!authority,
           independentTracks: nativeLead(s) ? ids.length : 0, obvious: args.obvious, estimatedLines: args.estimatedLines }) });
       if (method.guidance.scope.confirmExpansion) fail(409, 'Пути реализации требуют согласования области');
@@ -736,6 +738,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const next = { ...record, ...(coverage ? { coverage } : {}), ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
         change, changeDirectory, verifyRequired, verifyProcedure, phase: 'implementing', reason: undefined, profile, method,
+        risks: method.guidance.risks,
         reviewRequested: record.reviewRequested || args.reviewRequired === true,
         reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1, workspaceIds: ids,
         requirements: required, sources: entries, sourceInventory, sourceFloor, authority: authority?.id ?? 'user', authorityProof: provedAuthority, verification: null, preparedScope, requirementKeys, carried,
@@ -834,13 +837,12 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     },
     criticalReview(s) {
       const record = current(s);
-      publish(s, { ...record, reviewCount: 2, reviewRequired: true, independentModel: true });
+      publish(s, { ...record, firstCritical: true, reviewCount: 2, reviewRequired: true, independentModel: true });
     },
     checkPlan(s, nodes) {
       if (!nativeLead(s)) return nodes;
       const record = current(s);
-      const complex = new Set(nodes.map((node) => node.workspaceId)).size > 1 ||
-        nodes.filter((node) => node.access === 'write').length > 1 || nodes.some((node) => node.kind === 'integration');
+      const complex = nodes.length > 1;
       if (complex && !record.coverage) fail(409, 'Подготовьте покрытие исходных требований перед допуском плана');
       if (!record.coverage) return nodes;
       if (record.phase === 'preparing' || record.conflict) fail(409, 'Нужно заново подготовить исходные требования');

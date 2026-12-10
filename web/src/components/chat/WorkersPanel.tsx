@@ -3,9 +3,9 @@ import { ArrowLeft, ChevronUp, Clipboard, FolderGit2, SquareTerminal, Users, X }
 import { openSession, openWorktree, useStore } from '../../store'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, plural } from '../../lib/format'
-import { useCurrentTool } from '../../lib/live'
+import { useCurrentTool, useElapsed } from '../../lib/live'
 import { sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
-import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
+import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { mcpParts, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import type { Session, SubAgent } from '../../types'
@@ -229,7 +229,10 @@ function sourceName(session: Session | undefined, id: string) {
 
 function CommandRow({ id, command, running, select }: { id: string; command: Owner; running: boolean; select: () => void }) {
   const owner = useStore((s) => s.sessions.find((x) => x.id === command.owner))
-  const status = running ? 'Выполняется' : 'Состояние не подтверждено'
+  const started = useStore((s) => (s.messages[command.owner]?.find((m) => m.id === command.id)
+    ?? s.transcripts[command.owner]?.refs.find((m) => m.id === command.id))?.tool?.bgShell?.startedAt)
+  const elapsed = useElapsed(started ?? 0, running && !!started)
+  const status = running ? `Выполняется${started ? ` · ${clock(elapsed * 1000)}` : ''}` : 'Состояние не подтверждено'
   const source = sourceName(owner, command.owner)
   return (
     <li className="chat-activity-row">
@@ -266,7 +269,12 @@ function CommandView({ command, backButton, running, back, close }: {
         <h3>Команда</h3>
         <IconButton size="sm" label="Закрыть" icon={<X />} onClick={close} />
       </header>
-      <p className="muted chat-command-source">Источник: {source}</p>
+      {owner ? <button type="button" className="link-file chat-command-source" onClick={() => {
+        openSession(owner.id)
+        requestAnimationFrame(() => gotoMessage(owner.id, command.id))
+        close()
+      }}>{source}</button> : <p className="muted chat-command-source">{source}</p>}
+      {owner?.cwd && <p className="muted chat-command-source">Папка чата · <code>{owner.cwd}</code></p>}
       {details?.invocation ? (
         <div className="chat-command-argv">
           {details.kind === 'argv' && <span className="muted">Аргументы запуска</span>}
@@ -275,7 +283,7 @@ function CommandView({ command, backButton, running, back, close }: {
         </div>
       ) : <p className="muted">Точный запуск неизвестен.</p>}
       <div className="chat-command-info muted">
-        <span>{status === 'completed' ? 'Завершена' : status === 'failed' ? 'Ошибка' : status === 'cancelled' ? 'Отменена'
+        <span>{status === 'completed' ? (exitCode == null || exitCode === 0 ? 'Завершена' : 'Завершена с ошибкой') : status === 'failed' ? 'Ошибка' : status === 'cancelled' ? 'Отменена'
           : status === 'lost' ? 'Процесс потерян' : running ? 'Выполняется' : 'Состояние не подтверждено'}</span>
         {started != null && Number.isFinite(started) && <span>Запуск: {fullTime(started)}</span>}
         {started != null && ended != null && Number.isFinite(ended - started) && ended >= started && <span>Длительность: {clock(ended - started)}</span>}

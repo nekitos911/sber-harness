@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { FileText } from 'lucide-react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, FileText } from 'lucide-react'
 import { api, errorText, qs } from '../api'
-import { getState, openTab, useStore, type Tab } from '../store'
+import { activeTabOfView, getState, openTab, tabKey, useStore, wtKey, type Tab } from '../store'
 import { loadPr, PR_STATE, usePr } from '../lib/pr'
 import { parseDiff, type DiffFile, type DiffLine } from '../lib/diff'
 import { fullTime, plural } from '../lib/format'
@@ -10,70 +10,129 @@ import type { Message } from '../types'
 import { editLines } from '../components/chat/Turn'
 import { Skeleton } from '../components/bits'
 import { DiffLines } from '../components/DiffLines'
-import { Disclosure, RefreshButton } from '../components/ui'
+import { Disclosure, IconButton, RefreshButton, Segmented, Select } from '../components/ui'
 import { openChatFile, splitPath, useGit } from '../lib/git'
+import './DiffView.css'
 
 const FILE_LINES = 1500 // render cap per file until the user asks for the rest
+const FIRST_FILE_LINES = 400
 const OPEN_FILES = 25 // further files start collapsed
 
 const STATUS: Record<DiffFile['status'], string> = { modified: 'изменён', added: 'новый', deleted: 'удалён', renamed: 'переименован', binary: 'двоичный' }
 
 /** The working tree's changes, or with `rev` one commit's (opened from the commits list). */
 export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null; rev?: string }) {
-  const [diff, setDiff] = useState<string | null>(null)
+  const [result, setResult] = useState<{ diff: string; base?: string; scope: string } | null>(null)
+  const [scope, setScope] = useState<'tree' | 'staged' | 'base'>('tree')
+  const [split, setSplit] = useState(false)
+  const [query, setQuery] = useState('')
+  const [selected, setSelected] = useState('')
+  const scroll = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const prEnabled = useStore((s) => s.integrations.pr)
-  const pr = usePr(prEnabled && !rev ? cwd : null)
-  const git = useGit(cwd) // a fresh git read (a turn ended, a commit) re-reads this diff too
+  const key = tabKey({ kind: 'diff', cwd, path, rev })
+  const active = useStore((s) => s.view.kind === 'wt' && wtKey(s.view.cwd) === wtKey(cwd) && activeTabOfView(s) === key)
+  const git = useGit(active && !rev ? cwd : null)
 
   useEffect(() => {
-    let live = true
-    setLoading(true)
-    setError(null)
-    api<{ diff: string }>('GET', `/git/diff${qs({ cwd, path, rev })}`).then(
-      (r) => { if (live) setDiff(r.diff) },
-      (e) => { if (live) setError(errorText(e)) },
-    ).finally(() => { if (live) setLoading(false) })
-    return () => { live = false }
-  }, [cwd, path, rev, tick, rev ? null : git]) // a commit does not change with the working tree
+    if (!active) return
+    const request = new AbortController()
+    // Let the cleanup of a superseded mount run before issuing a large request.
+    queueMicrotask(async () => {
+      if (request.signal.aborted) return
+      setLoading(true)
+      setError(null)
+      try {
+        const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope })
+        const r = await api<{ diff: string; base?: string }>('GET', `/git/diff${query}`, undefined, { signal: request.signal })
+        if (!request.signal.aborted) setResult((old) => old?.scope === scope && old.diff === r.diff && old.base === r.base ? old : { ...r, scope })
+      } catch (e) {
+        if (!request.signal.aborted) setError(errorText(e))
+      } finally {
+        if (!request.signal.aborted) setLoading(false)
+      }
+    })
+    return () => request.abort()
+  }, [active, cwd, path, rev, scope, tick, git])
 
-  const files = useMemo(() => (diff === null ? [] : parseDiff(diff)), [diff])
+  const diff = result?.scope === scope ? result.diff : null
+  const { files, keys } = useMemo(() => {
+    const files = diff === null ? [] : parseDiff(diff)
+    const occurrences = new Map<string, number>()
+    const keys = new Map(files.map((file) => {
+      const occurrence = occurrences.get(file.path) ?? 0
+      occurrences.set(file.path, occurrence + 1)
+      return [file, `${file.path}:${occurrence}`] as const
+    }))
+    return { files, keys }
+  }, [diff])
   const added = files.reduce((n, f) => n + f.added, 0)
   const removed = files.reduce((n, f) => n + f.removed, 0)
+  const prCwd = active && prEnabled && !rev && diff !== null && files.length === 0 && !error ? cwd : null
+  const pr = usePr(prCwd)
+  const search = query.trim().toLowerCase()
+  const matches = files.filter((f) => !search || f.path.toLowerCase().includes(search) || f.oldPath?.toLowerCase().includes(search))
+  const fileIndex = matches.findIndex((f) => f.path === selected)
+  const shown = fileIndex >= 0 ? [matches[fileIndex]] : matches
+  const selectFile = (name: string) => {
+    setSelected(name)
+    if (scroll.current) scroll.current.scrollTop = 0
+  }
 
   return (
-    <div className="diff-view">
-      <div className="file-bar">
-        <span className="mono ellipsis" data-tip={cwd}>{rev && <span className="muted">коммит {rev.slice(0, 7)} · </span>}{path ?? (rev ? 'все его изменения' : 'Все изменения')}</span>
+    <div className="diff-view git-diff-view">
+      <div className="file-bar git-diff-bar">
+        <span className="mono ellipsis" data-tip={cwd}>{rev ? `Коммит ${rev.slice(0, 7)}` : path ?? 'Изменения Git'}{rev && path ? ` · ${path}` : ''}</span>
         {diff !== null && (
           <span className="diff-stat num">
             {!path && `${files.length} ${plural(files.length, 'файл', 'файла', 'файлов')} `}<span className="add">+{added}</span> <span className="del">−{removed}</span>
           </span>
         )}
         <span className="grow" />
-        {path && (
-          <button type="button" className="btn btn-sm" onClick={() => openTab({ kind: 'file', cwd, path })}>
-            <FileText />
-            Открыть файл
-          </button>
-        )}
-        <RefreshButton busy={loading} tip="Обновить изменения" onClick={() => { setTick(tick + 1); if (prEnabled && !rev) loadPr(cwd, true) }} />
+        {path && <button type="button" className="btn btn-ghost btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null, rev })}>Все файлы</button>}
+        {!rev && <Select<typeof scope> size="sm" label="Источник изменений" value={scope} onChange={(next) => {
+          setScope(next)
+          selectFile(selected)
+        }} options={[
+          { value: 'tree', label: 'Рабочее дерево', hint: 'Текущие файлы относительно HEAD' },
+          { value: 'staged', label: 'Индекс Git', hint: 'Подготовленные к коммиту изменения' },
+          { value: 'base', label: scope === 'base' && result?.base ? `От ${result.base}` : 'От базовой ветки' },
+        ]} />}
+        <Segmented label="Вид diff" size="sm" value={split ? 'split' : 'unified'} onChange={v => setSplit(v === 'split')}
+          options={[
+            { value: 'unified', label: 'Единый diff' },
+            { value: 'split', label: <><span className="diff-wide-label">Две колонки</span><span className="diff-narrow-label">Было / стало</span></>, hint: 'Исходный и изменённый текст' },
+          ]} />
+        <RefreshButton busy={loading} tip="Обновить изменения" onClick={() => { setTick(tick + 1); if (prCwd) loadPr(prCwd, true) }} />
       </div>
-      <div className="diff-scroll">
-        {error ? (
+      {!path && files.length > 1 && <div className="git-diff-files" role="group" aria-label="Изменённые файлы">
+        <input type="search" className="input" aria-label="Поиск по изменённым файлам" placeholder="Имя или путь файла"
+          value={query} onChange={(e) => setQuery(e.target.value)} />
+        <IconButton size="sm" label="Предыдущий файл" icon={<ChevronLeft />} disabled={fileIndex <= 0}
+          onClick={() => selectFile(matches[fileIndex - 1].path)} />
+        <select className="input git-diff-select" aria-label="Изменённый файл" value={fileIndex >= 0 ? selected : ''} onChange={(e) => selectFile(e.target.value)}>
+          <option value="">Все файлы ({matches.length})</option>
+          {matches.map((f, i) => <option key={f.path + i} value={f.path}>{f.path}</option>)}
+        </select>
+        <IconButton size="sm" label="Следующий файл" icon={<ChevronRight />} disabled={fileIndex >= matches.length - 1}
+          onClick={() => selectFile(matches[fileIndex + 1].path)} />
+      </div>}
+      <div className="diff-scroll" ref={scroll} role="region" aria-label="Строки diff" tabIndex={0}>
+        {error && diff !== null && <p className="muted" role="status">Не удалось обновить diff. Показана предыдущая версия. {error}</p>}
+        {error && diff === null ? (
           <div className="empty"><h2>Не удалось получить diff</h2><p className="mono">{error}</p></div>
         ) : diff === null ? (
           <Skeleton rows={8} label="Загрузка diff…" />
         ) : files.length === 0 ? (
           <div className="empty">
-            <p>{rev ? 'В этом коммите нет диффа для выбранного пути.' : 'Сейчас нет незакоммиченных изменений для выбранного пути.'}</p>
+            <p>{rev ? 'В этом коммите нет изменений для выбранного пути.' : scope === 'staged' ? 'В индексе нет изменений.' : scope === 'base' ? 'В ветке нет изменений от общей истории с базой.' : 'Сейчас нет незакоммиченных изменений для выбранного пути.'}</p>
             {/* after a PR the work is not gone — it is there */}
             {pr && typeof pr === 'object' && 'url' in pr && <p>PR текущей ветки: <a href={pr.url} target="_blank" rel="noreferrer noopener">PR #{pr.index}</a> · {PR_STATE[pr.state]}.</p>}
           </div>
-        ) : (
-          files.map((f, i) => <FileDiff key={`${f.path}:${i}`} cwd={cwd} f={f} open={i < OPEN_FILES} />)
+        ) : shown.length === 0 ? <p className="muted">Файлы не найдены.</p> : (
+          shown.map((f, i) => <FileDiff key={`${fileIndex >= 0 ? 'selected' : 'all'}:${keys.get(f)}`} cwd={cwd} f={f} open={i < OPEN_FILES} split={split} limit={path ? FIRST_FILE_LINES : FILE_LINES} />)
         )}
       </div>
     </div>
@@ -131,18 +190,22 @@ export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'r
       {!record ? <Skeleton rows={5} label="Загрузка записанной правки…" />
         : record.lines.length ? <>
           {record.missing > 0 && <p className="muted">Недоступно записей: {record.missing}.</p>}
-          <DiffLines lines={record.lines} limit={record.lines.length} numbers={false} label={path} />
+          <DiffLines lines={record.lines} limit={FILE_LINES} numbers={false} label={path} review />
         </> : <p className="muted">Запись правки недоступна.</p>}
     </div>
   </div>
 }
 
-export function FileDiff({ cwd, f, open, hideZeroCounts = false }: { cwd: string; f: DiffFile; open: boolean; hideZeroCounts?: boolean }) {
+export const FileDiff = memo(function FileDiff({ cwd, f, open, hideZeroCounts = false, split = false, openSource = true, limit = FILE_LINES }: {
+  cwd: string; f: DiffFile; open: boolean; hideZeroCounts?: boolean; split?: boolean; openSource?: boolean; limit?: number
+}) {
   const { dir, name } = splitPath(f.path)
   return (
     <Disclosure
       className="diff-file"
       defaultOpen={open}
+      actions={openSource && cwd && f.status !== 'deleted' && <IconButton size="sm" icon={<FileText />} label={`Открыть файл ${f.path}`}
+        onClick={() => openTab({ kind: 'file', cwd, path: f.path })} />}
       summary={<>
         <span className="ellipsis" data-tip={f.oldPath && f.oldPath !== f.path ? `${f.oldPath} → ${f.path}` : f.path}>
           {f.status === 'renamed' && f.oldPath ? <span className="mono">{f.oldPath} → {f.path}</span> : <><strong>{name}</strong>{dir && <span className="muted"> {dir}</span>}</>}
@@ -158,7 +221,7 @@ export function FileDiff({ cwd, f, open, hideZeroCounts = false }: { cwd: string
     >
       {f.status === 'binary'
         ? <p className="muted diff-note">Двоичный файл, содержимое не показывается.</p>
-        : <DiffLines lines={f.lines} limit={FILE_LINES} label={`Изменения ${f.path}`} comment={f.status === 'deleted' ? undefined : { cwd, path: f.path }} />}
+        : <DiffLines lines={f.lines} limit={limit} label={`Изменения ${f.path}`} comment={!cwd || f.status === 'deleted' ? undefined : { cwd, path: f.path }} review split={split} />}
     </Disclosure>
   )
-}
+})

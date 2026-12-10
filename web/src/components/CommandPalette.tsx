@@ -1,16 +1,47 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, FileText, FolderOpen, GitPullRequest, FolderPlus, GitBranchPlus, Inbox, MessageSquare, Moon, PanelLeft, PanelRight, Settings, SquareKanban, SquareTerminal } from 'lucide-react'
-import { getState, hasFeature, openDialog, openScreen, openSession, openTask, setState, useStore } from '../store'
+import { Bot, FileText, FolderOpen, GitPullRequest, FolderPlus, GitBranch, GitBranchPlus, Inbox, MessageSquare, Moon, PanelLeft, PanelRight, Settings, Slash, SquareKanban, SquareTerminal } from 'lucide-react'
+import { activeTabOfView, getState, hasFeature, openDialog, openScreen, openSession, openTab, openTask, openWorktreeOverview, setDraft, setState, useFeature, useStore, wtKey, type State } from '../store'
+import { api, qs } from '../api'
+import { useAgentMeta, useSettings } from '../lib/agents'
+import { loadDraft, saveDraft } from '../lib/draft'
+import { basename } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
+import { paletteMatch } from '../lib/paletteSearch'
+import { loadWorktreesOf } from '../ws'
 import { StatusIcon } from './bits'
 import { currentWhere, newChat, newTerminal, sessionActionKey } from '../lib/actions'
+import { useListNav } from './ui/listNav'
 
 const dialogWhere = () => {
   const w = currentWhere()
   return { cwd: w.cwd ?? undefined, workspaceId: w.workspaceId ?? undefined }
 }
 
-interface Command { id: string; label: string; hint?: string; icon: ReactNode; run: () => void }
+const sections = ['Команды', 'Чаты', 'Задачи', 'Проекты', 'Рабочие деревья', 'Файлы', 'Настройки', 'Slash-команды'] as const
+type Section = typeof sections[number]
+interface Command { id: string; label: string; hint?: string; section?: Section; workspaceId?: string | null; icon: ReactNode; run: () => void }
+
+const settingsSections: [State['settingsCategory'], string, string][] = [
+  ['Рабочее место', 'Рабочее пространство', 'тема оформление история чатов'],
+  ['Агенты', 'GigaCode', 'CLI агенты модели ACP'],
+  ['Субагенты', 'Оркестрация', 'исполнители ревью проверки модели'],
+  ['MCP', 'Инструменты и расширения', 'MCP навыки команды skills hooks'],
+  ['Задачи и Git', 'Проекты и Git', 'рабочие деревья ветки проверки'],
+  ['tasks-connection', 'Интеграции', 'OneWork SourceControl трекер задачи Git PR'],
+  ['Безопасность', 'Безопасность', 'разрешения песочница'],
+  ['Диагностика', 'Диагностика', 'ошибки процессы очередь восстановление'],
+]
+
+function highlight(label: string, offsets: Set<number>) {
+  const runs: { at: number; text: string; marked: boolean }[] = []
+  for (let i = 0; i < label.length; i++) {
+    const marked = offsets.has(i)
+    const last = runs[runs.length - 1]
+    if (last?.marked === marked) last.text += label[i]
+    else runs.push({ at: i, text: label[i], marked })
+  }
+  return runs.map(run => run.marked ? <mark key={run.at}>{run.text}</mark> : run.text)
+}
 
 export function CommandPalette({ onClose }: { onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -20,16 +51,47 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const jobFor = (id: string) => id === 'chat' ? chatJob : id === 'term' ? termJob : undefined
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
+  const workspaces = useStore((s) => s.workspaces)
+  const worktrees = useStore((s) => s.worktrees)
+  const active = useStore(activeTabOfView)
+  const chat = sessions.find(s => `s:${s.id}` === active && s.kind === 'chat' && !s.archived && !s.virtual && !s.continuedTo)
+  const settings = useSettings()
+  const agentMeta = useAgentMeta(chat?.agent)
+  const fileSearchOn = useFeature('fs-search')
   const [q, setQ] = useState('')
-  const [index, setIndex] = useState(0)
+  const [recent] = useState(() => loadDraft<string[]>('palette:recent') ?? [])
+  const [fileSearch, setFileSearch] = useState<{ key: string; paths: string[]; error?: boolean }>()
+  const needle = q.trim().toLowerCase()
+  const fileCwd = fileSearchOn && !needle.startsWith('/') && needle.length >= 2 ? where.cwd : null
+  const fileKey = fileCwd ? JSON.stringify([fileCwd, needle]) : ''
+  const searching = !!fileKey && fileSearch?.key !== fileKey
+  const missingTrees = workspaces.filter(w => w.isGit && !w.kind && !(w.id in worktrees)).map(w => w.id).join(',')
 
   useEffect(() => {
     const d = ref.current
     d?.showModal()
     return () => d?.close()
   }, [])
+  useEffect(() => {
+    if (needle && missingTrees) void loadWorktreesOf(missingTrees.split(','))
+  }, [!!needle, missingTrees])
+  useEffect(() => {
+    if (!fileCwd) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const files = await api<{ path: string }[]>('GET', `/fs/search${qs({ cwd: fileCwd, q: needle, limit: 30 })}`, undefined, { signal: controller.signal })
+        if (!controller.signal.aborted) setFileSearch({ key: fileKey, paths: files.map(f => f.path) })
+      } catch {
+        if (!controller.signal.aborted) setFileSearch({ key: fileKey, paths: [], error: true })
+      }
+    }, 140)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [fileCwd, fileKey, needle])
 
-  const commands = useMemo<Command[]>(() => [
+  const commands = useMemo<Command[]>(() => {
+    const names = new Map(workspaces.map(w => [w.id, w.name]))
+    return [
     { id: 'chat', label: 'Новый чат', icon: <MessageSquare />, run: () => void newChat(currentWhere()) },
     { id: 'chat-form', label: 'Новый чат с настройками…', icon: <MessageSquare />, run: () => openDialog({ kind: 'chat', ...dialogWhere() }) },
     ...(hasFeature('folders') ? [{ id: 'chat-folder', label: 'Новый чат в папке…', icon: <FolderOpen />, run: () => openDialog({ kind: 'folder-chat' }) }] : []),
@@ -46,22 +108,74 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     { id: 'sidebar', label: 'Показать/скрыть боковую панель', icon: <PanelLeft />, run: () => setState((s) => ({ sidebar: !s.sidebar })) },
     { id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => setState((s) => ({ panel: !s.panel })) },
     { id: 'theme', label: 'Переключить тему', icon: <Moon />, run: () => setState({ theme: getState().scheme === 'dark' ? 'light' : 'dark' }) },
-    ...sessions.map((s) => ({
-      id: `s:${s.id}`, label: s.title || s.id, hint: s.kind === 'terminal' ? 'терминал' : s.agent,
+    ...sessions.filter(s => !s.system && !s.continuityRootId).map((s) => ({
+      id: `s:${s.id}`, label: s.title || s.id, section: 'Чаты' as const, workspaceId: s.workspaceId,
+      hint: [s.kind === 'terminal' ? 'терминал' : s.agent, names.get(s.workspaceId ?? ''), s.archived && 'архив'].filter(Boolean).join(' · '),
       icon: s.kind === 'terminal' ? <SquareTerminal /> : <StatusIcon session={s} />, run: () => openSession(s.id),
     })),
-    ...tasks.map((t) => ({ id: `t:${t.id}`, label: `${t.externalId ?? t.id} ${t.title}`, hint: 'задача', icon: <FileText />, run: () => openTask(t.id) })),
-  ], [sessions, tasks])
+    ...tasks.map((t) => ({ id: `t:${t.id}`, label: `${t.externalId ?? t.id} ${t.title}`, section: 'Задачи' as const,
+      workspaceId: t.workspaceId, hint: names.get(t.workspaceId ?? ''), icon: <FileText />, run: () => openTask(t.id) })),
+    ...workspaces.map(w => ({ id: `p:${w.id}`, label: w.kind === 'root' ? 'Все проекты' : w.name, hint: w.path, section: 'Проекты' as const,
+      workspaceId: w.id, icon: <FolderOpen />, run: () => openWorktreeOverview(w.path) })),
+    ...Object.entries(worktrees).filter(([id]) => names.has(id)).flatMap(([id, list]) => list.filter(w => !w.main && !w.orphan).map(w => ({
+      id: `w:${wtKey(w.path)}`, label: w.meta?.label || w.branch || basename(w.path), hint: names.get(id),
+      section: 'Рабочие деревья' as const, workspaceId: id, icon: <GitBranch />, run: () => openWorktreeOverview(w.path),
+    }))),
+    ...settingsSections.map(([category, label, hint]) => ({
+      id: `setting:${category}`, label, hint, section: 'Настройки' as const, icon: <Settings />,
+      run: () => { openScreen('settings'); setState({ settingsCategory: category, settingsModelAgent: null }) },
+    })),
+    ]
+  }, [sessions, tasks, workspaces, worktrees])
 
-  const needle = q.trim().toLowerCase()
-  const shown = (needle ? commands.filter((c) => `${c.label} ${c.hint ?? ''}`.toLowerCase().includes(needle)) : commands).slice(0, 50)
-  const current = Math.min(index, shown.length - 1)
+  const slashCommands: Command[] = chat ? [...new Set([
+    ...(settings?.agents[chat.agent]?.taskPromptPresets ?? []).map(p => p.split(/\s/)[0]).filter(p => p.startsWith('/')),
+    ...(agentMeta?.seen?.slashCommands ?? []).map(c => c.startsWith('/') ? c : `/${c}`),
+  ])].map(label => ({
+    id: `slash:${label}`, label, section: 'Slash-команды', hint: 'Вставить в поле ввода', icon: <Slash />, run: () => {
+      const current = getState().drafts[chat.id] ?? ''
+      setDraft(chat.id, current ? `${current.trimEnd()}\n${label} ` : `${label} `)
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
+    },
+  })) : []
+  const files: Command[] = fileCwd && fileSearch?.key === fileKey ? fileSearch.paths.map(path => ({
+    id: `file:${fileCwd}/${path}`, label: basename(path), hint: path, section: 'Файлы', icon: <FileText />,
+    run: () => openTab({ kind: 'file', cwd: fileCwd, path }),
+  })) : []
+  const words = needle.split(/\s+/).filter(Boolean)
+  const ranked = [...commands, ...slashCommands, ...files].flatMap(c => {
+    if (needle.startsWith('/') && c.section !== 'Slash-команды') return []
+    const match = paletteMatch(c.label, c.hint ?? '', words)
+    if (!match && c.section !== 'Файлы') return []
+    return [{ c, offsets: match?.offsets ?? new Set<number>(), score: (match?.score ?? 10) +
+      (where.workspaceId && c.workspaceId === where.workspaceId ? 5 : 0) }]
+  })
+  if (needle) ranked.sort((a, b) => b.score - a.score)
+  const groups = new Map<Section | 'Недавние', typeof ranked>()
+  if (!needle) {
+    const indexed = new Map(ranked.map(entry => [entry.c.id, entry]))
+    const used = recent.flatMap(id => indexed.get(id) ?? [])
+    if (used.length) groups.set('Недавние', used)
+  }
+  const included = !needle ? new Set(recent) : new Set<string>()
+  for (const entry of ranked.filter(r => !included.has(r.c.id)).slice(0, 50)) {
+    const section = entry.c.section ?? 'Команды'
+    if (!groups.has(section)) groups.set(section, [])
+    groups.get(section)!.push(entry)
+  }
+  const shown = [...groups.values()].flat()
 
   const run = (c: Command | undefined) => {
     if (!c || jobFor(c.id)) return
+    saveDraft('palette:recent', [c.id, ...recent.filter(id => id !== c.id)].slice(0, 8))
+    ref.current?.close()
     onClose()
     c.run()
   }
+  const nav = useListNav(shown.map(entry => entry.c.label), i => !!jobFor(shown[i]?.c.id), i => run(shown[i]?.c))
+  const current = Math.min(nav.active, shown.length - 1)
+  const row = useRef<HTMLDivElement>(null)
+  useEffect(() => { row.current?.scrollIntoView({ block: 'nearest' }) }, [current, needle])
 
   return (
     <dialog
@@ -74,40 +188,48 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       <input
         className="input palette-input"
         autoFocus
-        placeholder="Команда, сессия или задача…"
+        placeholder="Команда, чат, задача или файл…"
         role="combobox"
+        aria-label="Поиск команд и рабочего контекста"
         aria-expanded
         aria-controls="palette-list"
         aria-activedescendant={shown[current] ? `cmd-${current}` : undefined}
         value={q}
-        onChange={(e) => { setQ(e.target.value); setIndex(0) }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowDown') { e.preventDefault(); setIndex((current + 1) % Math.max(1, shown.length)) }
-          if (e.key === 'ArrowUp') { e.preventDefault(); setIndex((current - 1 + shown.length) % Math.max(1, shown.length)) }
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); run(shown[current]) }
-        }}
+        onChange={(e) => { setQ(e.target.value); nav.setActive(0) }}
+        onKeyDown={(e) => nav.onKeyDown(e, { typeahead: false })}
       />
       <div className="palette-list" id="palette-list" role="listbox">
-        {shown.map((c, i) => (
+        {[...groups.entries()].map(([section, entries]) => <div key={section} role="group" aria-label={section}>
+          <div className="palette-section" aria-hidden>{section}</div>
+          {entries.map((entry) => {
+          const { c, offsets } = entry
+          const i = shown.indexOf(entry)
+          return (
           <div
             key={c.id}
             id={`cmd-${i}`}
+            ref={i === current ? row : undefined}
             role="option"
             aria-selected={i === current}
             aria-disabled={!!jobFor(c.id) || undefined}
             aria-busy={!!jobFor(c.id) && !jobFor(c.id)?.error || undefined}
             className="palette-item"
-            onMouseMove={() => setIndex(i)}
+            onMouseMove={() => nav.setActive(i)}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => run(c)}
           >
             {c.icon}
-            <span className="ellipsis grow">{c.label}</span>
+            <span className="ellipsis grow">{highlight(c.label, offsets)}</span>
             {jobFor(c.id) ? <span className="muted">{jobFor(c.id)?.error ? "Проверьте результат" : jobFor(c.id)?.label + "…"}</span>
-              : c.hint && <span className="muted mono">{c.hint}</span>}
+              : c.hint && <span className="palette-hint muted mono ellipsis" title={c.hint}>{c.hint}</span>}
           </div>
-        ))}
-        {shown.length === 0 && <p className="muted" style={{ padding: 12 }}>Ничего не найдено</p>}
+          )})}
+        </div>)}
       </div>
+      {(searching || !shown.length || fileKey === fileSearch?.key && fileSearch.error) &&
+        <p className="palette-status muted" role="status">{searching ? 'Ищем файлы…'
+          : fileKey === fileSearch?.key && fileSearch.error ? 'Поиск по файлам недоступен'
+            : needle.startsWith('/') && !chat ? 'Откройте чат для поиска slash-команд' : 'Ничего не найдено'}</p>}
     </dialog>
   )
 }

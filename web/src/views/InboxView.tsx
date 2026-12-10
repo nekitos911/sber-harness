@@ -1,15 +1,15 @@
-import { useMemo, useRef, useState } from 'react'
-import { useEffect } from 'react'
-import { CheckCheck, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { CheckCheck, ChevronDown, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
 import { tryApi } from '../api'
 import { openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useFeature, useStore } from '../store'
-import { doneForReview, openEscalation, pendingCount, questionsForMe, settledAsk, waitsForMe } from '../lib/pending'
+import { doneForReview, inboxRequests, notificationQuestionKey, openEscalation, questionIdentity, settledAsk, unreadCount, type InboxRequest } from '../lib/pending'
+import { questionAddress } from '../lib/questionDraft'
 import { ReworkPopover } from '../components/board/Rework'
 import { fullTime, NOTIFY_KIND, relTime } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import type { Notification, NotificationKind } from '../types'
 import { LinkButton } from '../components/chat/MessageItem'
-import { PermissionCard, permissionSettled } from '../components/chat/Attention'
+import { PermissionCard, permissionSettled, QuestionDock, questionSettled } from '../components/chat/Attention'
 import { ensureMessages } from '../ws'
 import { Loading } from '../components/bits'
 import type { Message, Session, Task } from '../types'
@@ -33,23 +33,36 @@ function Interrupted() {
  * «Ждёт меня», one entry per chat: its open question / permission request, answerable right here, and tasks whose
  * agent reported done (look at the diff, commit, PR, or send back). Entries leave by themselves once handled.
  */
-function WaitingForYou() {
-  const sessions = useStore((s) => s.sessions)
-  const tasks = useStore((s) => s.tasks)
-  const notifications = useStore((s) => s.notifications)
-  const waiting = useMemo(() => sessions.filter((s) => waitsForMe(s) || questionsForMe(s)), [sessions])
-  const done = useMemo(() => tasks.filter(doneForReview), [tasks])
-  const escalations = useMemo(() => notifications.filter(openEscalation), [notifications])
-  const n = waiting.length + done.length + escalations.length
-  if (!n) return null
-  return (
-    <section className="inbox-waiting" aria-label="Ждут вас">
-      <h2>Ждут вас <span className="count count-signal">{n}</span></h2>
-      {waiting.map((x) => <WaitingItem key={x.id} s={x} />)}
+function WaitingForYou({ sessions, waiting, done, escalations, count }: {
+  sessions: Session[]; waiting: InboxRequest[]; done: Task[]; escalations: Notification[]; count: number
+}) {
+  const n = count + escalations.length
+  return <>
+    {n > 0 && <section className="inbox-waiting" aria-label="Ждут вас">
+      <h2>Требуют решения</h2>
+      {waiting.map(x => <WaitingItem key={x.session.id} s={x.session} showTask request={x} />)}
       {escalations.map((e) => <EscalationItem key={e.id} n={e} />)}
+    </section>}
+    {done.length > 0 && <section className="inbox-waiting" aria-label="Результаты">
+      <h2>Готовы к проверке</h2>
       {done.map((t) => <DoneItem key={t.id} t={t} s={sessions.find((x) => x.id === t.assigneeSessionId)} />)}
-    </section>
-  )
+    </section>}
+  </>
+}
+
+function InboxRow({ icon: Icon, title, source, action, expanded = false, children }: {
+  icon: typeof CircleHelp; title: string; source?: ReactNode; action: string; expanded?: boolean; children: ReactNode
+}) {
+  const [open, setOpen] = useState(expanded)
+  const id = useId()
+  return <article className="inbox-wait inbox-action-row">
+    <button type="button" className="inbox-row-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+      <Icon aria-hidden /><span className="inbox-row-title">{title}</span>
+      <span className="inbox-row-action">{open ? 'Свернуть' : action}<ChevronDown aria-hidden /></span>
+    </button>
+    {source && <div className="inbox-row-source">{source}</div>}
+    <div id={id} hidden={!open} className="inbox-row-body">{open && children}</div>
+  </article>
 }
 
 /**
@@ -73,12 +86,8 @@ function EscalationItem({ n }: { n: Notification }) {
     showPanel('changes')
   }
   return (
-    <div className="inbox-wait">
-      <span className="inbox-wait-head inbox-esc-head">
-        <Megaphone aria-hidden className="inbox-esc-icon" />
-        <span className="inbox-esc-text">{n.text}</span>
-        {(n.count ?? 1) > 1 && <span className="count" data-tip="Сколько раз повторилось">×{n.count}</span>}
-      </span>
+    <InboxRow icon={Megaphone} title={n.text} source={<>{session?.title ?? task?.title}
+      {(n.count ?? 1) > 1 && <span>Повторений: {n.count}</span>}</>} action="Разобрать">
       <span className="inbox-actions">
         {actions.includes('retry') && session && <button type="button" className="btn btn-sm btn-primary" onClick={() => { settle(); void tryApi('POST', `/sessions/${session.id}/revive`) }}><RotateCcw />Повторить</button>}
         {actions.includes('open') && session && <button type="button" className="btn btn-sm" onClick={() => { settle(); openSession(session.id) }}>Открыть чат</button>}
@@ -91,7 +100,7 @@ function EscalationItem({ n }: { n: Notification }) {
         {actions.includes('accept') && cwd && <button type="button" className="btn btn-sm" onClick={review} data-tip="Рабочее дерево задачи с изменениями и готовым коммитом"><GitCompare />Проверить изменения</button>}
         <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>Прочитано</button>
       </span>
-    </div>
+    </InboxRow>
   )
 }
 
@@ -102,11 +111,9 @@ function DoneItem({ t, s }: { t: Task; s?: Session }) {
   const [reworking, setReworking] = useState(false)
   const reworkRef = useRef<HTMLButtonElement>(null)
   return (
-    <div className="inbox-wait">
-      <span className="inbox-wait-head">
-        <button type="button" className="chip" onClick={() => (s ? openSession(s.id) : openTask(t.id))}>{t.externalId ?? t.id}: {t.title}</button>
-        <span className="muted">агент закончил, проверьте результат</span>
-      </span>
+    <InboxRow icon={CircleCheck} title={t.title} action="Проверить" source={
+      <button type="button" onClick={() => (s ? openSession(s.id) : openTask(t.id))}>{t.externalId ?? t.id}{s?.title ? ' · ' + s.title : ''}</button>
+    }>
       <span className="inbox-actions">
         {cwd && <button type="button" className="btn btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null })}><GitCompare />Дифф</button>}
         {cwd && <button type="button" className="btn btn-sm" onClick={() => { openWorktree(cwd); showPanel('changes') }}><GitCommitHorizontal />Коммит</button>}
@@ -114,27 +121,34 @@ function DoneItem({ t, s }: { t: Task; s?: Session }) {
         {reworkOn && <button ref={reworkRef} type="button" className="btn btn-sm" aria-expanded={reworking} onClick={() => setReworking(true)}><Wrench />Доработать</button>}
         {reworking && <ReworkPopover task={t} anchor={reworkRef} open onClose={() => setReworking(false)} />}
       </span>
-    </div>
+    </InboxRow>
   )
 }
 
 /** A waiting chat's open question / permission, answerable in place (also under a row of «Агенты»). */
-export function WaitingItem({ s }: { s: Session }) {
+export function WaitingItem({ s, showTask, request }: { s: Session; showTask?: boolean; request?: InboxRequest }) {
   useEffect(() => { ensureMessages(s.id) }, [s.id])
-  const open = useStore((st) => {
-    const list: Message[] = [...(st.transcripts[s.id]?.refs ?? []), ...(st.messages[s.id] ?? [])]
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i]
-      if (m.kind === 'permission' && m.permission && !permissionSettled(m.permission)) return m
-    }
-    return null
-  })
+  const refs = useStore((st) => st.transcripts[s.id]?.refs)
+  const messages = useStore((st) => st.messages[s.id])
+  const task = useStore((st) => showTask && s.taskId ? st.tasks.find(t => t.id === s.taskId) : undefined)
+  const items = useMemo(() => [...new Map<string, Message>([...(refs ?? []), ...(messages ?? [])].map(m => [m.id, m])).values()], [refs, messages])
+  const open = (!request || request.other) && items.findLast(m => m.kind === 'permission' && m.permission && !permissionSettled(m.permission))
+  const questions = [...new Map(items.filter(m => m.question?.text && !questionSettled(m.question) &&
+    (!request?.questionKeys || request.questionKeys.has(questionIdentity(questionAddress(m)))))
+    .map(m => [questionIdentity(questionAddress(m)), m])).values()]
   return (
-    <div className="inbox-wait">
-      <button type="button" className="chip" onClick={() => openSession(s.id)}>{s.title}</button>
-      {open ? <PermissionCard m={open} />
-        : <span className="muted">{s.waitingFor === 'permission' ? 'ждёт разрешения' : s.waitingFor === 'auth' ? 'нужен вход в CLI' : 'ждёт ответа'}: откройте чат</span>}
-    </div>
+    <InboxRow icon={open ? ShieldAlert : CircleHelp} expanded={!showTask} action={open ? 'Рассмотреть' : s.waitingFor === 'auth' ? 'Войти' : 'Ответить'}
+      title={open ? `Разрешить ${open.permission!.tool}?` : questions[0]?.question?.parts?.[0]?.text || questions[0]?.question?.text ||
+        (s.waitingFor === 'auth' ? 'Требуется вход в CLI' : s.waitingFor === 'permission' ? 'Запрос разрешения' : 'Агент ждёт ответа')}
+      source={<><button type="button" onClick={() => openSession(s.id)}>{s.title}</button>
+        {task && <button type="button" onClick={() => openTask(task.id)}>{task.externalId ?? task.title}</button>}
+        {questions.length > 1 && <span>Вопросов: {questions.length}</span>}</>}>
+      {open && <PermissionCard m={open} />}
+      {questions.length > 0 && <QuestionDock sessionId={s.id} questions={questions} />}
+      {s.waitingFor === 'auth'
+        ? <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть вход в CLI</button>
+        : !open && !questions.length && <span className="muted">{s.waitingFor === 'permission' ? 'Ждёт разрешения' : 'Ждёт ответа'} · откройте чат</span>}
+    </InboxRow>
   )
 }
 
@@ -143,30 +157,63 @@ const ICON: Record<NotificationKind, typeof Info> = {
 }
 
 function markRead(ids: string[]) {
-  setState((s) => ({ notifications: s.notifications.map((n) => (ids.includes(n.id) ? { ...n, read: true } : n)) }))
+  const read = new Set(ids)
+  setState((s) => ({ notifications: s.notifications.map((n) => (read.has(n.id) && !n.read ? { ...n, read: true } : n)) }))
 }
+
+const FILTERS = [
+  { id: 'all', label: 'Все' },
+  { id: 'decision', label: 'Требуют решения' },
+  { id: 'error', label: 'Ошибки' },
+  { id: 'result', label: 'Результаты' },
+] as const
+const errorKinds = new Set<NotificationKind>(['error', 'failed', 'escalation', 'recovery'])
 
 export function InboxView() {
   const loaded = useStore((s) => s.loaded) // before the first state, «nothing new» would be a false claim
   const notifications = useStore((s) => s.notifications)
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
+  const recovery = useStore((s) => s.recovery?.sessions.length ?? 0)
+  const [filter, setFilter] = useState<(typeof FILTERS)[number]['id']>('all')
+  const [reading, setReading] = useState(false)
+  const requests = useMemo(() => inboxRequests(sessions), [sessions])
+  const done = useMemo(() => tasks.filter(doneForReview), [tasks])
+  const escalations = useMemo(() => notifications.filter(openEscalation), [notifications])
   // What «Ждёт меня» shows is not repeated in the feed: open escalations, requests of chats still waiting, finished tasks.
   const shownAbove = useMemo(() => {
-    const waiting = new Set(sessions.filter((s) => waitsForMe(s) || questionsForMe(s)).map((s) => s.id))
-    const done = new Set(tasks.filter(doneForReview).map((t) => t.id))
-    return (n: Notification) => openEscalation(n)
-      || ((n.kind === 'question' || n.kind === 'permission') && !!n.sessionId && waiting.has(n.sessionId))
-      || (n.kind === 'done' && !n.read && !!n.taskId && done.has(n.taskId))
-  }, [sessions, tasks])
+    const waiting = new Map(requests.waiting.map(row => [row.session.id, row]))
+    const doneIds = new Set(done.map(t => t.id))
+    return (n: Notification) => {
+      const key = notificationQuestionKey(n)
+      const row = n.sessionId ? waiting.get(n.sessionId) : undefined
+      return openEscalation(n)
+        || !!key && requests.questionKeys.has(key)
+        || n.kind === 'question' && !!row && (!key || !row.questionKeys) && !settledAsk(n, sessions)
+        || n.kind === 'permission' && !!row?.other && !settledAsk(n, sessions)
+        || n.kind === 'done' && !!n.taskId && doneIds.has(n.taskId)
+    }
+  }, [sessions, requests, done])
   // Unread questions and permission requests first: someone is waiting.
   const urgent = (n: Notification) => !n.read && (n.kind === 'question' || n.kind === 'permission')
-  const list = useMemo(() => notifications.filter((n) => !shownAbove(n)).sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || b.at - a.at), [notifications, shownAbove])
-  const unread = notifications.filter((n) => !n.read).length
-  const pending = pendingCount(sessions, tasks, notifications) // the same number as the sidebar badge and the tab title
+  const list = useMemo(() => notifications.filter((n) => !shownAbove(n) && (
+    filter === 'all' || filter === 'error' && errorKinds.has(n.kind) || filter === 'result' && n.kind === 'done'
+  )).sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || b.at - a.at), [notifications, shownAbove, filter])
+  const unread = unreadCount(notifications, sessions)
+  const pending = requests.count + done.length + escalations.length
+  const showWaiting = filter === 'all' || filter === 'decision'
+  const visibleWaiting = showWaiting ? requests.waiting : []
+  const visibleDone = filter !== 'error' ? done : []
+  const visibleEscalations = filter !== 'result' ? escalations : []
+  const showRecovery = filter !== 'result' && recovery > 0
+  const hasContent = showRecovery || visibleWaiting.length || visibleDone.length || visibleEscalations.length || list.length
 
   const readAll = async () => {
-    if ((await tryApi<unknown>('POST', '/notifications/read-all')) !== undefined) markRead(list.map((n) => n.id))
+    setReading(true)
+    const ids = notifications.filter(n => !n.read).map(n => n.id)
+    try {
+      if ((await tryApi<unknown>('POST', '/notifications/read-all')) !== undefined) markRead(ids)
+    } finally { setReading(false) }
   }
 
   return (
@@ -175,24 +222,28 @@ export function InboxView() {
         <h1>Входящие</h1>
         {pending > 0 ? <span className="count count-signal" data-tip="Ждёт меня">{pending}</span> : unread > 0 && <span className="count">{unread}</span>}
         <span className="grow" />
-        {unread > 0 && <button type="button" className="btn" onClick={() => void readAll()}>
+        {unread > 0 && <button type="button" className="btn" disabled={reading} onClick={() => void readAll()}>
           <CheckCheck />
           Прочитать все
         </button>}
       </header>
-      <Interrupted />
-      <WaitingForYou />
-      {!loaded ? <Loading label="Загружаем уведомления…" /> : list.length === 0 && pending > 0 ? null : list.length === 0 ? ( // the cards above are the content: no «Пусто» under them
+      <div className="inbox-scroll"><div className="inbox-column">
+      <div className="inbox-filters" role="group" aria-label="Фильтр входящих">
+        {FILTERS.map(f => <button type="button" key={f.id} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>{f.label}</button>)}
+      </div>
+      {showRecovery && <Interrupted />}
+      <WaitingForYou sessions={sessions} waiting={visibleWaiting} done={visibleDone} escalations={visibleEscalations} count={showWaiting ? requests.count : 0} />
+      {!loaded ? <Loading label="Загружаем уведомления…" /> : !hasContent ? (
         <div className="empty">
           <Inbox className="empty-icon" aria-hidden />
-          <h2>Новых уведомлений нет</h2>
-          <p>Сюда приходят вопросы агентов, отчёты исполнителей и ошибки.</p>
+          <h2>{filter === 'all' ? 'Новых уведомлений нет' : 'В этом разделе пока пусто'}</h2>
         </div>
-      ) : (
-        <ul className="inbox-list">
+      ) : list.length > 0 && (
+        <section className="inbox-feed"><h2>Уведомления</h2><ul className="inbox-list">
           {list.map((n) => <Item key={n.id} n={n} />)}
-        </ul>
+        </ul></section>
       )}
+      </div></div>
     </div>
   )
 }
@@ -224,6 +275,7 @@ function Item({ n }: { n: Notification }) {
   const currentChange = !!change && modelAgent?.catalog?.change?.id === change.id
   const affectedModels = removed.length > 0 || affected.length > 0 || missing.length > 0
   const label = modelAgent?.label ?? change?.agent
+  const [summary, ...details] = errorKinds.has(n.kind) ? n.text.trim().split(/\r?\n/) : [n.text]
   const setupModels = () => {
     if (!change) return
     void read()
@@ -235,8 +287,8 @@ function Item({ n }: { n: Notification }) {
       <div className="inbox-main">
         <div className="inbox-head">
           <span className="inbox-kind">{change ? 'Каталог моделей' : NOTIFY_KIND[n.kind]}</span>
-          {session && <button type="button" className="chip" onClick={open}>{session.title}</button>}
-          {task && <button type="button" className="chip chip-mono" onClick={() => { void read(); openTask(task.id) }}>{task.externalId ?? task.id}</button>}
+          {session && <button type="button" className="inbox-source-link" onClick={open}>{session.title}</button>}
+          {task && <button type="button" className="inbox-source-link" onClick={() => { void read(); openTask(task.id) }}>{task.externalId ?? task.id}</button>}
           {(n.count ?? 1) > 1 && <span className="count" data-tip="Сколько раз повторилось">×{n.count}</span>}
           <span className="grow" />
           <time className="muted num" data-tip={fullTime(n.at)}>{relTime(n.at, now)}</time>
@@ -259,7 +311,14 @@ function Item({ n }: { n: Notification }) {
               : affected.length > 0 && <p>Затронутые уровни: {affected.join(', ')}</p>}
             {change.fallback && <p>Резервная модель на момент обновления: {change.fallback}</p>}
           </details>}
-        </div> : <button type="button" className="inbox-text" onClick={open} disabled={!session && !task}>{n.text}</button>}
+        </div> : <>
+          {session || task ? <button type="button" className="inbox-text" onClick={open}>{summary}</button>
+            : <p className="inbox-text">{summary}</p>}
+          {details.some(Boolean) && <details className="inbox-error-detail">
+            <summary>Технические подробности</summary>
+            <pre>{details.join('\n').trim()}</pre>
+          </details>}
+        </>}
         {n.link && <LinkButton href={n.link} />}
         <div className="inbox-actions">
           {change && modelAgent && affectedModels &&

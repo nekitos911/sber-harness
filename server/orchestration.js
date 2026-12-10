@@ -15,7 +15,7 @@ import * as git from './git.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, subagentTitle } from './sessions.js';
-import { agentProfileText, canRequestMcp, launchers } from './launchers.js';
+import { agentProfileText, canRequestMcp, launchers, routedCoordinator } from './launchers.js';
 import { GRADES, catalogueHit, profileGrade, resolveSubagentModel } from './models.js';
 import { runCheck } from './checks.js';
 import { candidateEvidence, parentBaseline, reviewVerdict } from './orchestration-evidence.js';
@@ -415,10 +415,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     // a grade takes its model from the catalogue, else the session's own model; a gone model is a note, not a failure
     const profile = caller?.nativeWorkflow?.profile ?? caller?.workflow?.profile ?? 'STANDARD';
     const useNativeGrade = nativeWork(caller) && (o.plan || o.nativeStart);
-    const gradeHint = useNativeGrade && nativeWorkerGrade(config.agents[agent], profile, o.readOnly);
+    const gradeHint = useNativeGrade && nativeWorkerGrade(config.agents[agent], profile, o.readOnly, undefined, o.roleGrade);
     const known = o.model || gradeHint ? await loadKnown(agent) : null;
-    const grade = gradeHint ? nativeWorkerGrade(config.agents[agent], profile, o.readOnly, known ?? undefined) : null;
-    const routedWriter = caller?.routingId && (o.plan?.access === 'write' || (o.nativeStart && !o.plan));
+    const grade = gradeHint ? nativeWorkerGrade(config.agents[agent], profile, o.readOnly, known, o.roleGrade) : null;
+    const routedWriter = routedCoordinator(caller) && (o.plan?.access === 'write' || (o.nativeStart && !o.plan));
     const admittedMode = routedWriter ? routing?.writerApproval(caller, ws?.id) : null;
     if (routedWriter && !admittedMode) fail(409, 'Маршрут больше не допускает запись в этот репозиторий');
     const delegatedMode = admittedMode && (agent === caller.agent ? admittedMode : caller.approvalMode || 'default');
@@ -678,8 +678,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (!before) fail(403, 'У сессии нет доступной привязанной задачи');
     if (args.kind === 'operations') {
       if (args.operation != null || args.address != null) fail(400, 'Список операций не принимает аргументы');
-      return { operations: scopedOperationCatalog(config, actor)
-        .filter((op) => op.available && (op.mode === 'verify' || before.task))
+      return { operations: scopedOperationCatalog(config, actor, undefined, { unbound: !before.task })
+        .filter((op) => op.available)
         .map(({ id, mode }) => ({ id, mode })) };
     }
     const assertScope = () => { if (state()?.stamp !== before.stamp) fail(409, 'Область источника изменилась во время чтения'); };
@@ -779,7 +779,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       scopedTree: !!node.writePaths, materialize: checkpoint,
       name: `plan-${plan.id.slice(0, 6)}-${node.id}`, readOnly: node.access === 'read',
       approvalMode: node.access === 'read' ? 'default' : profile?.meta?.approvalMode,
-      model: profile?.meta?.model ?? (nativeWork(owner) ? profileRoleGrade(profile) : null),
+      model: profile?.meta?.model,
+      roleGrade: profileRoleGrade(profile),
     }, owner);
     return session.id;
   }
@@ -1253,6 +1254,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     // stateless: the answer comes from the persisted report, so a caller that keeps polling survives a restart
     const s = sessions.get(sessionId);
     if ((scoped || caller) && s.awaitedBy !== caller && s.parentId !== caller) fail(403, 'Результат ожидает непосредственный координатор');
+    if (caller && s.awaitedBy === caller && Number(timeoutMs) > 0) sessions.releaseDueSteer(caller);
     if (!s.report && !s.released && !s.pendingQuestion && !s.acpRecovery) {
       if ((runWaiters.get(sessionId)?.length ?? 0) >= 8) fail(429, 'Слишком много ожиданий исполнителя');
       const wait = () => new Promise((resolve) => {
@@ -1285,7 +1287,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       handOver();
       return {
         done: true, sessionId, status: 'background',
-        summary: queuedQuestion || now.released === 'question' ? 'Ожидание исполнителя переведено в фон. Вопрос доступен координатору. Итог придёт отдельным сообщением.' : 'Тебе написали, пока ты ждал этого субагента. Субагент продолжает работу в фоне, его итог придёт тебе отдельным сообщением. Заверши ход сейчас: сообщение придёт следующим.',
+        summary: queuedQuestion || now.released === 'question' ? 'Ожидание исполнителя переведено в фон. Вопрос доступен координатору. Итог придёт отдельным сообщением.' : 'Тебе написали, пока ты ждал этого субагента. Субагент продолжает работу в фоне, его итог придёт тебе отдельным сообщением. Учти дополнение пользователя, если оно приложено к этому ответу. Иначе заверши ход, чтобы получить следующее сообщение.',
       };
     }
     if (now?.acpRecovery && !now.pendingQuestion) {
@@ -1345,12 +1347,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     sessions.update(s.id, { askedParent: false });
     sessions.deliver(s.parentId, { from: s.id, options: { midTurn: () => wake(s.parentId) }, report: true, text: fromSession(s, `Result (${status}):\n${clipResult(summary, s.id)}`) });
   }
-  /** The call is over (the deadline of chat.steerAfterMs): the sub-agent goes on, its result comes as a message. */
-  function endCall(sid) {
-    sessions.update(sid, { awaitedBy: null, askedParent: true, released: null });
-    wake(sid);
-  }
-
   // ---- harness review loop (orchestration.reviewMode "harness") ----
 
   const reviewCfg = () => (config.orchestration?.review ?? { grade: 'review', maxRounds: 2, agent: null });
@@ -1734,16 +1730,18 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // ---- preambles ----
 
   function preamble(s) {
+    const routed = routedCoordinator(s);
     const off = s.parentId ? (config.orchestration?.subagentMcpExclude || []).filter((x) => !(s.mcpInclude || []).includes(x)) : [];
     const mcpOff = off.length ? `Чтобы ты стартовал быстрее, для тебя отключены MCP-серверы: ${off.join(', ')}. Понадобился один из них — вызови mcp_enable({ server }) сервера harness и сразу заверши ход: харнесс перезапустит тебя с ним, контекст сохранится.` : null;
     return buildAgentInstructions(s, {
       native: nativeWork(s), strategy: config.orchestration.strategy, documentation: documentationOnly(s) ? workflowContext(s.workflow) : null,
+      route: routed ? s.workRoute : null,
       managed: config.orchestration?.subagents !== 'builtin' && CONTEXT_LAUNCHERS.has(s.launcherId),
       depthLimited: atDepthLimit(s), mcpOff,
-      brief: s.routingId && s.workRoute.strategy === 'delegate' && inspectBrief(s, sessions.messages(s.id)),
+      brief: routed && s.workRoute?.strategy === 'delegate' && inspectBrief(s, sessions.messages(s.id)),
       toolsHint: launchers[s.launcherId]?.defaults.toolsHint,
-      role: s.routingId || s.workflowVerifier || documentationOnly(s) ? null : rolePreamble(s),
-      peers: !s.routingId && !s.blindReview && peerContext(s), hints: s.atRoot ? hintsLine(s.repoHints) : null,
+      role: routed || s.workflowVerifier || documentationOnly(s) ? null : rolePreamble(s),
+      peers: !routed && !s.blindReview && peerContext(s), hints: s.atRoot ? hintsLine(s.repoHints) : null,
       links: s.taskId ? linksLine(tasks.find(s.taskId)) : null,
     });
   }
@@ -2173,12 +2171,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return true;
   }
   sessions.hooks.waitAbandoned = (s) => releaseAwaited(s);
-  /** What holds the step: the calls of this turn that wait for a sub-agent (chat.steerAfterMs ends exactly them). */
-  sessions.hooks.waits = (s) => db.sessions.filter((x) => x.awaitedBy === s.id && !x.report).length;
-  /** The deadline of chat.steerAfterMs: those calls end here, the sub-agents go on. */
-  sessions.hooks.endWaits = (s) => {
-    for (const k of db.sessions.filter((x) => x.awaitedBy === s.id && !x.report)) endCall(k.id);
-  };
+  sessions.hooks.waits = (s) => db.sessions.some((x) => x.awaitedBy === s.id && !x.report);
   // the turn is over: a call it no longer waits in (a poll with release) is off every wait from now on
   sessions.hooks.turnReleased = (s) => { if (s.plan && (s.plan.access === 'write' || s.waitingFor === 'answer')) scheduler.wake(); };
   sessions.hooks.turnClosed = (s) => {
@@ -2275,9 +2268,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   async function routeBaselines(caller, nodes, previous = {}) {
-    if (!caller.routingId && !nodes.some((node) => node.kind === 'integration' || node.writePaths || node.checkpointPaths)) return undefined;
+    const routed = routedCoordinator(caller);
+    if (!routed && !nodes.some((node) => node.kind === 'integration' || node.writePaths || node.checkpointPaths)) return undefined;
     const clean = validatePlan(nodes, (id) => !!findWs(id)?.isGit);
-    if (caller.routingId) routing.authorizePlan(caller, clean);
+    if (routed) routing.authorizePlan(caller, clean);
     else if (caller.approvalMode === 'plan') fail(409, 'Режим plan допускает только узлы чтения');
     const byId = new Map(clean.map((node) => [node.id, node]));
     for (const node of clean) {
@@ -2462,7 +2456,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       description: 'Submit one DAG for complex work before dispatch. Nodes: id, goal, acceptance[], dependencies[], workspaceId, access read|write, optional profile and taskId. A kind: integration node uses access: write and at least two accepted writer dependencies in the same workspace. The scheduler assembles and checks the result. For prepared managed coverage, assign requirementIds to the relevant nodes and include those exact criteria in acceptance. Optional writePaths lists exact repository-relative files. Disjoint writers can run in parallel when they feed one integration node. A dependent writer can declare checkpointPaths as the exact files allowed from its one same-repository prerequisite. For a multi-node WorkRun with briefSources, add sourceRefs: [{messageId, fromLine, toLine}] per worker node and optional hypotheses: [string]. Lines are one-based and inclusive.',
       inputSchema: obj({ nodes: { type: 'array', items: { type: 'object' } } }, ['nodes']),
       run: async (a, c) => {
-        if (!c || c.parentId || c.readOnly && !c.routingId || c.virtual || !['solo', 'coordinator', 'worker'].includes(c.role)) fail(403, 'план принимает только ведущий чат');
+        if (!c || c.parentId || c.readOnly && !routedCoordinator(c) || c.virtual || !['solo', 'coordinator', 'worker'].includes(c.role)) fail(403, 'план принимает только ведущий чат');
         if (sessions.children(c.id).some((child) => (!child.archived || child.taskId) && (!child.plan || !scheduler.ownerPlan(c.id)))) fail(409, 'у чата уже есть исполнители: продолжи их работу без повторного запуска');
         const nodes = validatePlan(a.nodes, (id) => !!findWs(id)?.isGit);
         for (const node of nodes) {
@@ -2531,9 +2525,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_read_source',
-      description: 'Read a bound task, PR or document, or use operations to list grants and operation to run one by ID, including declared MCP resources at an exact bound URL. A verification returns a literal passed boolean when the result is conclusive.',
+      description: 'Read a bound task, PR or document, or use operations to list grants and operation to run one by ID. An MCP resource read requires an exact URL in the grant scope. A verification returns a literal passed boolean when the result is conclusive.',
       inputSchema: { ...obj({ kind: str('Source kind', { enum: ['task', 'pr', 'document', 'operations', 'operation'] }),
-        address: str('Exact URL from the task inventory for a document read'),
+        address: str('Exact document URL from the task inventory, or the exact resource URL for a standalone grant'),
         operation: str('Approved operation ID, only for kind=operation') }, ['kind']), additionalProperties: false },
       run: workflowReadSource,
     },
@@ -2797,7 +2791,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       run: (a, c) => {
         if (typeof a.question !== 'string' || !a.question.trim()) fail(400, 'question: the question text is required');
         const optional = a.blocking === false;
-        if (!optional && c?.routingId && c.launcherId === 'gigacode' && !scheduler.ownerPlan(c.id)) {
+        if (!optional && routedCoordinator(c) && c.launcherId === 'gigacode' && !scheduler.ownerPlan(c.id)) {
           const messages = sessions.messages(c.id);
           if (inspectBrief(c, messages) && messages.some((m) => m.kind === 'question' && m.question?.source === 'harness' &&
               !m.question.optional && !m.question.originSessionId && !m.question.answered && !m.question.answer)) {
@@ -2847,7 +2841,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         if (nativeWork(c)) return finishNative(a, c);
         const ownedPlan = scheduler.ownerPlan(c.id);
-        if (a.status === 'done' && c.routingId && c.taskId && !ownedPlan) fail(409, 'У WorkRun нет подтверждённого плана выполнения');
+        if (a.status === 'done' && routedCoordinator(c) && c.taskId && !ownedPlan) fail(409, 'У WorkRun нет подтверждённого плана выполнения');
         if (a.status === 'done' && ownedPlan?.nodes.some((node) => node.state !== 'accepted')) fail(409, 'у плана остались непринятые узлы');
         if (c.ephemeral && !c.plan) {
           const earlier = c.report;
@@ -3094,7 +3088,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (!actor || actor.archived || actor.virtual) return false;
     if (!canCallTool(name, actor)) return false;
     if (name === 'workflow_read_source' && !boundTask(actor) &&
-        !scopedOperationCatalog(config, actor).some((op) => op.available && op.mode === 'verify')) return false;
+        !scopedOperationCatalog(config, actor, undefined, { unbound: true }).some((op) => op.available)) return false;
     if (['agent', 'worker_run', 'worker_start'].includes(name) && atDepthLimit(actor)) return false;
     return name !== 'agent' || config.orchestration?.subagents !== 'builtin';
   }
@@ -3259,11 +3253,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (flow.phase !== 'implementing' || ['worker_run', 'agent', 'task_port'].includes(name)) fail(409, 'Сначала зафиксируйте источники; нативные writers запускает Harness');
         if (name === 'worktree_claim' && nativeLead(caller)) fail(403, 'В общей папке правки запрещены');
         if (name === 'worker_start' && (!nativeLead(caller) || flow.workspaceIds?.length !== 1 || a.workspace !== flow.workspaceIds[0] || a.worktree === 'current')) fail(409, 'Для простой задачи выберите единственный допущенный репозиторий');
-        const integrationInOneRepo = flow.workspaceIds?.length === 1 && Array.isArray(a.nodes) && a.nodes.some((node) =>
-          node?.kind === 'integration' && Array.isArray(node.dependencies) && node.dependencies.length >= 2 &&
-          node.dependencies.every((id) => a.nodes.some((source) => source?.id === id && source.writePaths?.length)));
-        if (['submit_plan', 'revise_plan'].includes(name) && (!nativeLead(caller) || (!integrationInOneRepo && flow.workspaceIds?.length < 2) ||
-          a.nodes.some((node) => !flow.workspaceIds?.includes(node?.workspaceId)))) fail(409, 'План допустим только в согласованных нескольких репозиториях');
+        if (['submit_plan', 'revise_plan'].includes(name)) {
+          if (!nativeLead(caller) || a.nodes.some((node) => !flow.workspaceIds?.includes(node?.workspaceId))) {
+            fail(409, 'Узлы плана должны оставаться в допущенных репозиториях координатора');
+          }
+          if (flow.workspaceIds?.length === 1) {
+            const writers = a.nodes.filter((node) => node?.access === 'write');
+            const integrated = writers.some((node) => node.kind === 'integration' && Array.isArray(node.dependencies) &&
+              node.dependencies.length >= 2 && node.dependencies.every((id) => writers.some((source) => source.id === id && source.writePaths?.length)));
+            if (writers.length > 1 && !integrated) {
+              fail(409, 'Для нескольких исполнителей с записью в одном репозитории укажите пути и проверяемую интеграцию');
+            }
+          }
+        }
       }
       if (scoped) authorizeTool(name, caller, a);
       return tool.run(a, caller);

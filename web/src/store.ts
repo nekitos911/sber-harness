@@ -6,6 +6,7 @@ import type { AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPl
 import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
 import type { PrState } from './lib/pr'
+import type { PanelTab } from './lib/panelTabs'
 
 export type Screen = 'home' | 'board' | 'agents' | 'prs' | 'inbox' | 'settings' | 'setup'
 
@@ -68,12 +69,13 @@ interface Prefs {
   sidebarWidth: number
   panelWidth: number // the right panel, dragged by its left edge
   panel: boolean
-  panelTab: 'files' | 'changes' | 'verdicts' | 'history' | 'overview'
+  panelTabs: Record<string, PanelTab>
   theme: Theme | null // null follows the operating system
   drafts: Record<string, string> // unsent composer text per chat session
 }
 
 export interface State extends Prefs {
+  closedTabs: Record<string, Tab>
   defaultProjectsDir?: string
   conn: 'connecting' | 'open' | 'closed'
   loaded: boolean
@@ -169,7 +171,7 @@ const PREFS_KEY = 'harness.ui.v2'
 const TAB_NAV_KEY = 'harness.ui.navigation'
 const HISTORY_KEY = 'harness.navigation.v1'
 const defaultPrefs: Prefs = {
-  view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, panelTab: 'changes', theme: null, drafts: {},
+  view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, panelTabs: {}, theme: null, drafts: {},
 }
 
 const SCREENS = new Set<Screen>(['home', 'board', 'agents', 'prs', 'inbox', 'settings', 'setup'])
@@ -254,6 +256,7 @@ const resolveScheme = (pref: Theme | null): Theme => pref ?? (systemScheme?.matc
 const prefs = readPrefs()
 let state: State = {
   ...prefs,
+  closedTabs: {},
   agentsMode: 'all',
   conn: 'connecting', loaded: false, authExpired: false, scheme: resolveScheme(prefs.theme),
   tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '',
@@ -536,6 +539,31 @@ export function openTab(tab: Tab, activate = true) {
 export const openSession = (id: string, activate = true) => openTab({ kind: 'session', id }, activate)
 export const activateTab = (cwd: string, key: string) => setState((s) => hasTab(s, { cwd, tab: key }) ? go(s, { cwd, tab: key }) : {})
 
+export function moveTab(cwd: string, source: string, target: string) {
+  setState((s) => {
+    const key = wtKey(cwd)
+    const entry = s.wt[key]
+    if (!entry || source === target) return {}
+    const from = entry.tabs.findIndex((tab) => tabKey(tab) === source)
+    const to = entry.tabs.findIndex((tab) => tabKey(tab) === target)
+    if (from < 0 || to < 0) return {}
+    const tabs = [...entry.tabs]
+    const [moving] = tabs.splice(from, 1)
+    tabs.splice(to, 0, moving)
+    return { wt: { ...s.wt, [key]: { ...entry, tabs } } }
+  })
+}
+
+export function reopenClosedTab(cwd: string) {
+  const key = wtKey(cwd)
+  const tab = state.closedTabs[key]
+  if (!tab) return
+  const closedTabs = { ...state.closedTabs }
+  delete closedTabs[key]
+  setState({ closedTabs })
+  openTab(tab)
+}
+
 function hasTab(s: Pick<State, 'wt'>, l: Loc): boolean {
   if ('screen' in l) return true
   const entry = s.wt[wtKey(l.cwd)]
@@ -586,7 +614,10 @@ export function closeTab(cwd: string, key: string, force = false) {
     const prev = [...s.back].reverse().find((l): l is { cwd: string; tab: string } => 'cwd' in l && wtKey(l.cwd) === k && !!l.tab && open.has(l.tab))
     active = prev?.tab ?? (tabs.length ? tabKey(tabs[Math.max(0, i - 1)]) : null)
   }
-  setState({ wt: { ...s.wt, [k]: { ...entry, tabs, active } }, dirty })
+  const closing = entry.tabs[i]
+  const canReopen = closing.kind !== 'session' || s.sessions.some((session) => session.id === closing.id && session.kind === 'chat' && !session.archived)
+  setState({ wt: { ...s.wt, [k]: { ...entry, tabs, active } }, dirty,
+    closedTabs: canReopen ? { ...s.closedTabs, [k]: closing } : s.closedTabs })
 }
 
 /** A deleted session disappears from whichever worktree holds its tab. */
@@ -616,8 +647,34 @@ export function setDirty(key: string, value: boolean) {
   setState((s) => ({ dirty: { ...s.dirty, [key]: value } }))
 }
 
-export function showPanel(tab: State['panelTab']) {
-  setState({ panel: true, panelOverlay: true, panelTab: tab }) // panelOverlay matters only in a narrow window
+export function panelChatId(s: State) {
+  const active = activeTabOfView(s)
+  return active?.startsWith('s:') ? s.sessions.find((session) => session.id === active.slice(2) && session.kind === 'chat')?.id ?? null : null
+}
+
+export const panelContext = (cwd: string, chatId: string | null) => JSON.stringify([wtKey(cwd), chatId])
+
+export function panelPreference(s: State) {
+  return s.view.kind === 'wt' ? s.panelTabs?.[panelContext(s.view.cwd, panelChatId(s))] : undefined
+}
+
+export function panelOverviewDefault(s: State, chatId = panelChatId(s)) {
+  return !!chatId && s.sessions.some((session) =>
+    session.parentId === chatId || (session.id === chatId && !!(session.nativeWorkflow || session.orchestrationPlan)))
+}
+
+function choosePanelTab(s: State, tab: PanelTab): Partial<State> {
+  if (s.view.kind !== 'wt' || panelPreference(s) === tab) return {}
+  const key = panelContext(s.view.cwd, panelChatId(s))
+  return { panelTabs: { ...s.panelTabs, [key]: tab } }
+}
+
+export function selectPanelTab(tab: PanelTab) {
+  setState((s) => choosePanelTab(s, tab))
+}
+
+export function showPanel(tab: PanelTab) {
+  setState((s) => ({ ...choosePanelTab(s, tab), panel: true, panelOverlay: true }))
 }
 
 export function setDraft(sessionId: string, text: string) {

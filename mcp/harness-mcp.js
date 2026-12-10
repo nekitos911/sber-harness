@@ -42,7 +42,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * One harness API call. Retried while the harness is down: always when the request never reached it (no server.json,
  * connection refused); with `idempotent`, also when the connection broke mid-request.
  */
-export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {} } = {}) {
+export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {}, signal } = {}) {
   for (let delay = 250; ; delay = Math.min(delay * 2, 4000)) {
     let res;
     try {
@@ -60,7 +60,7 @@ export async function api(method, route, body, { idempotent = false, until = Dat
       }
       scope.token ||= c.token;
       headers['x-harness-token'] = scope.token;
-      res = await fetch(`${c.url}${route}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+      res = await fetch(`${c.url}${route}`, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
     } catch (e) {
       if (e.rejected) throw e;
       const unsent = e.down || e.beforeCall || e.cause?.code === 'ECONNREFUSED';
@@ -91,8 +91,7 @@ const SYNC_WAIT_MS = (Number(process.env.HARNESS_SYNC_WAIT_MIN) || 5) * 60000;
  * sending notifications/progress so the caller's tool call does not time out, and return its result like the
  * built-in agent tool would.
  */
-export async function runAndWait(name, args, progressToken, notify = () => {}) {
-  const scope = {};
+export async function runAndWait(name, args, progressToken, notify = () => {}, scope = {}) {
   const { sessionId } = await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
   // in the background: nothing to wait for here — the harness brings the result to the caller as a message
   if (args.run_in_background === true || args.background === true) {
@@ -119,8 +118,7 @@ export async function runAndWait(name, args, progressToken, notify = () => {}) {
  * answer, which the agent gets as the result. Models do not reliably «end the turn» after a question — they went on
  * without the answer. The server persists the unanswered question and its deadline separately from the active call.
  */
-export async function askAndWait(args, progressToken, notify = () => {}) {
-  const scope = {};
+export async function askAndWait(args, progressToken, notify = () => {}, scope = {}) {
   const sent = await api('POST', '/api/agent/ask', args, { scope });
   if (args.blocking === false) return sent;
   if (!sent.waitMs) return sent;
@@ -149,12 +147,20 @@ async function handle(msg, notify = () => {}) {
       const name = msg.params?.name;
       try {
         const args = msg.params?.arguments ?? {};
+        const scope = {};
         const result = SYNC_RUN_TOOLS.has(name)
-          ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify)
+          ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)
           : name === 'ask'
-            ? await askAndWait(args, msg.params?._meta?.progressToken, notify)
-            : await api('POST', `/api/agent/${encodeURIComponent(name)}`, args);
-        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: false };
+            ? await askAndWait(args, msg.params?._meta?.progressToken, notify, scope)
+            : await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
+        const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+        if (process.env.HARNESS_SESSION_ID && name !== 'ask') {
+          // A bounded probe can append a block to this final response without replacing the tool result.
+          const steer = await api('POST', '/api/agent/steer_response', { tool: name },
+            { scope, until: Date.now(), signal: AbortSignal.timeout(1500) }).catch(() => null);
+          if (typeof steer?.text === 'string') content.push({ type: 'text', text: steer.text });
+        }
+        return { content, isError: false };
       } catch (e) {
         return { content: [{ type: 'text', text: JSON.stringify({ error: e.message }) }], isError: true };
       }

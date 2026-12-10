@@ -21,6 +21,7 @@ Model: DeepSeek-V4.1-Flash-1017  Context window: 262.1k tokens\x20\x20
 test('the window and the sections of a /context answer', () => {
   const r = parseContextUsage(STARTUP);
   assert.equal(r.limit, 262100);
+  assert.equal(r.model, 'DeepSeek-V4.1-Flash-1017');
   assert.equal(r.used, null); // no spent total in this answer
   assert.deepEqual(r.items.map((x) => [x.label, x.tokens]), [
     ['System prompt', 5200], ['Built-in tools', 14200], ['Memory files', 17600], ['Skills', 13600], ['Startup context', 1200],

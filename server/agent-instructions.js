@@ -8,6 +8,16 @@ export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри 
 export const DELEGATION = 'Небольшую неделимую задачу выполни в одном чате. Перед разделением проверь inspect_context и plan_status. Сохрани начатые шаги, полномочия и деревья. Для независимых узлов передай один submit_plan с зависимостями, областью и критериями. Принятые узлы запускает Harness. Технические вопросы команды решай через question_list и answer_question. Итог сверяй с первоначальной постановкой и совместимостью принятых результатов.';
 export const BRIEF_GUIDANCE = 'В goal и acceptance опиши цель и проверку. Предположения вынеси в hypotheses. Для дословных условий укажи sourceRefs на строки исходных сообщений, нужные конкретному исполнителю. inspect_context показывает ID, read_chat_history(scope="requirements") — исходный текст.';
 
+export function turnBriefInstructions(intent) {
+  const goal = intent === 'complex' ? 'Выведи цель и критерии из исходного запроса и подтверждённых источников.'
+    : 'Восстанови цель и критерии из привязанной работы в рамках исходного запроса.';
+  return [
+    goal,
+    'Отдели подтверждённые требования от гипотез. Сверь относящиеся к задаче источники и текущее дерево: что уже выполнено, чем это подтверждается, какие расхождения остаются. Если поручены правки, выполни только оставшееся в пределах разрешённой области.',
+    'Если нужны прежние решения или процедура этапа, используй inspect_context и его каталог возможностей (include_facilities:true, skill_query). При существенной развилке, которую источники не разрешают, задай один адресный вопрос через ask, с вариантами и основанием рекомендации.',
+  ].join(' ');
+}
+
 export function nativeStageInstructions(phase = 'preparing', result = {}) {
   if (result.auditRequired) return 'Верни сопоставление каждой строки СА и SDD с текущим кодом через workflow_prepare(audit). Отметь уже выполненное и перечисли расхождения.';
   if (result.needsChange) return 'Установи точный change для обязательной проверки OpenSpec по источникам или запроси недостающую ссылку.';
@@ -31,13 +41,13 @@ export function buildAgentInstructions(s, ctx) {
     'Работай только на чтение в назначенном дереве. До проверки зарегистрируй ожидаемое свойство через workflow_expect. Для каждого пункта укажи фактическое наблюдение текущей попытки в workflow_verify_report. Сохрани открытые расхождения. Исполнение задачи и вердикт разработчика не заменяют эту проверку.',
   ].join('\n\n');
   if (ctx.documentation) return [ctx.documentation, COMMON].join('\n\n');
-  if (s.routingId && s.workRoute.strategy === 'direct' && !ctx.native) return [
+  if (ctx.route?.strategy === 'direct' && !ctx.native) return [
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
     ctx.hints, ctx.links,
   ].filter(Boolean).join('\n\n');
   const preference = !s.parentId && (ctx.native || ctx.managed) && executionPreference[ctx.strategy];
-  if (s.routingId) return [
-    `[harness] Координатор WorkRun ${s.routingId}. Сервер выбрал ${s.workRoute.strategy}: ${s.workRoute.reason}.`,
+  if (ctx.route) return [
+    `[harness] Координатор WorkRun ${ctx.route.id}. Сервер выбрал ${ctx.route.strategy}: ${ctx.route.reason}.`,
     COMMON, ctx.toolsHint, ctx.hints, ctx.brief && BRIEF_GUIDANCE,
     'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Для реализации подтверди репозиторий через workspace_list и inspect_context. Один writer достаточен для одного локального изменения. Независимые узлы передай в submit_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
     preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,

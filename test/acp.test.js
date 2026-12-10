@@ -55,6 +55,12 @@ fs.writeFileSync(compressionAgent, String.raw`
       if (outcome === 'exit') process.exit(3);
       return reply({ stopReason: outcome, usage: { inputTokens: 100, outputTokens: 0 } });
     }
+    if (text.endsWith('#overflow-after-tool')) {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'tool_call', toolCallId: 'running-effect', title: 'Run task', status: 'in_progress',
+      } } });
+      return emit({ id, error: { code: -32603, message: 'maximum context length is 128000' } });
+    }
     if (text.endsWith('#overflow-compress')) {
       return emit({ id, error: { code: -32603, message: 'maximum context length is 128000' } });
     }
@@ -180,7 +186,7 @@ test('tool cards carry the real tool and its arguments: «2 searches» announced
     ['call_glob2', 'glob', null],
     ['call_search3', 'search', null],
   ]);
-  assert.deepEqual(evs.filter((e) => e.type === 'tool_input').slice(0, 3).map((e) => [e.id, e.input.pattern]),
+  assert.deepEqual(evs.filter((e) => e.type === 'tool_input' && e.input?.pattern).map((e) => [e.id, e.input.pattern]),
     [['call_glob1', '**/harness/**/*.md'], ['call_glob2', '.gigacode/agents/**/*.md'], ['call_search3', '**/harness/**/*.md']]);
   assert.deepEqual(evs.find((e) => e.type === 'tool_input' && e.id === 'call_shell4').input, { command: 'git rev-parse --short HEAD', description: 'Show the short HEAD hash' });
   // a wrapper whose call is not named yet (its JSON is in the title, the tool is not): the card waits for the update,
@@ -204,10 +210,25 @@ test('ACP keeps the typed shell result separately from the human tool card', () 
   assert.equal(event.observation.version, 1);
 });
 
+test('terminal metadata stays on the exact call ID and precedes its result without supplying replacement args', () => {
+  const updates = fixture('gigacode.acp-toolcall.ndjson');
+  const frames = updates.filter(({ toolCallId }) => toolCallId === 'call_wrapper6');
+  const [pending, running, completed] = frames;
+  assert.deepEqual(acpEvents(pending).map(({ type, id }) => [type, id]), [['tool_call', 'call_wrapper6']]);
+  assert.equal(acpEvents(running)[0].input.subagent_type, 'general-purpose');
+  assert.deepEqual(acpEvents(completed), [
+    { type: 'tool_input', id: 'call_wrapper6', name: 'mcp__harness__agent', input: null },
+    { type: 'tool_result', id: 'call_wrapper6', output: 'PING-OK', isError: false },
+  ]);
+});
+
 test('a late namespaced MCP tool update keeps the card without inventing a worker chat', async () => {
   const lines = fixture('gigacode.acp-late-input.ndjson');
   const evs = lines.flatMap(acpEvents);
   assert.deepEqual([...new Set(evs.filter((e) => e.type === 'tool_input').map((e) => e.id))], ['toolu_01', 'toolu_02']);
+  const firstWrappedInput = evs.find((e) => e.type === 'tool_input' && e.id === 'toolu_02');
+  const laterRaw = lines.find((line) => line.toolCallId === 'toolu_02' && line.rawInput?.subagent_type);
+  assert.deepEqual(firstWrappedInput.input, laterRaw.rawInput);
   // both are announced as a wrapper being prepared: «tool_search» is the wrapper's own tool name (known at once), and
   // the card of the wrapped call appears with the update that names it
   assert.deepEqual(evs.filter((e) => e.type === 'tool_call').map((e) => [e.name, e.input]), [['tool_search', null], ['tool', null]], 'no card of the wrapper while the name is on its way');
@@ -217,15 +238,25 @@ test('a late namespaced MCP tool update keeps the card without inventing a worke
   const tool = await waitFor(async () => (await messages(chat.id)).find((m) => m.tool?.id === 'toolu_01' && m.tool.status === 'ok'), { what: 'ToolSearch done' });
   assert.deepEqual(tool.tool.input, { query: 'harness', max_results: 5 });
   assert.deepEqual([agent.tool.name, agent.tool.input.subagent_type], ['mcp__harness__agent', 'general-purpose']);
+  const cards = (await messages(chat.id)).filter((m) => ['toolu_01', 'toolu_02'].includes(m.tool?.id));
+  assert.deepEqual(cards.map(({ tool }) => [tool.id, tool.name, tool.status]), [
+    ['toolu_01', 'tool_search', 'ok'], ['toolu_02', 'mcp__harness__agent', 'ok'],
+  ]);
   assert.equal(agent.tool.subSessionId, undefined, 'this fixture contains no scoped MCP worker ID');
   await idle(chat.id);
 });
 
 test('an error stop reason (max_tokens) is shown although the turn closes at its result', async () => {
-  await send(chat.id, '#maxtokens');
+  const command = { text: '#maxtokens', clientMessageId: 'acknowledged-max-tokens' };
+  const route = `/api/sessions/${chat.id}`;
+  await h.api('POST', route + '/messages', command);
   const err = await waitFor(async () => (await messages(chat.id)).find((m) => m.kind === 'error' && /max_tokens/.test(m.text)), { what: 'stop reason error' });
   assert.equal(err.text, 'Агент остановился: max_tokens');
   await waitFor(async () => { const s = await session(chat.id); return s.status === 'error' && !s.turnClosing; }, { what: 'error status' });
+  const acknowledged = (await h.api('GET', route + '/delivery/' + command.clientMessageId)).body.receipt;
+  assert.equal(acknowledged.state, 'completed');
+  assert.deepEqual((await h.api('POST', route + '/messages', command)).body.receipt, acknowledged);
+  assert.ok(!(await session(chat.id)).acpRecovery);
 });
 
 test('the model is set over the ACP session: one the catalogue names, or a note and the agent\'s own default', async () => {
@@ -302,7 +333,10 @@ test('ACP: анализ не получает запись, а явная про
     const state = await session(current.id);
     return state.turnCount === turn && (['idle', 'stopped', 'error'].includes(state.status) || state.waitingFor === 'permission') && state;
   });
-  assert.ok(['idle', 'stopped'].includes((await settled(1)).status));
+  const analysis = await settled(1);
+  assert.ok(['idle', 'stopped'].includes(analysis.status), JSON.stringify(await messages(current.id)));
+  assert.equal(analysis.approvalMode, 'default');
+  assert.equal(analysis.effectiveApprovalMode, 'plan');
   assert.equal(fs.existsSync(path.join(tree, 'out.txt')), false);
   assert.ok(!(await messages(current.id)).some((message) => message.kind === 'permission'));
   await send(current.id, 'Уточнение: проверь второй сценарий. #perm');
@@ -313,6 +347,7 @@ test('ACP: анализ не получает запись, а явная про
     message.kind === 'permission' && !message.permission.resolved), { what: 'обычное разрешение записи после явной команды' });
   assert.equal((await h.api('POST', '/api/sessions/' + current.id + '/permission', { permissionId: card.permission.id, optionId: 'allow' })).status, 200);
   await idle(current.id);
+  assert.equal((await session(current.id)).effectiveApprovalMode, 'default');
   assert.ok(fs.existsSync(path.join(tree, 'out.txt')));
 });
 
@@ -666,7 +701,7 @@ test('ACP terminated blocks queued work until an explicit fresh-session recovery
 test('Stop settles when an ACP agent ignores cancel and keeps the queued input safe', async () => {
   const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#ignorecancel' })).body;
   await waitFor(async () => (await said(id)).includes('cancel ignored'), { what: 'running ACP prompt' });
-  await send(id, 'Сообщение в очереди');
+  await h.api('POST', `/api/sessions/${id}/messages`, { text: 'Сообщение в очереди', deliveryMode: 'queue' });
   await h.api('POST', `/api/sessions/${id}/stop`);
   const afterStop = await h.api('POST', `/api/sessions/${id}/messages`, {
     text: 'Уточнение до подтверждения остановки', clientMessageId: 'steer-after-stop', deliveryMode: 'steer',
@@ -1178,12 +1213,30 @@ test('automatic ACP compression from the threshold or overflow drains later inpu
     assert.equal(receipt.state, 'queued');
     assert.equal(compressionPrompts().at(-1), '/compress');
     fs.writeFileSync(compressionGate, 'end_turn');
-    await waitFor(async () => { const s = await session(id); return s.status === 'idle' && !s.queue.length && compressionPrompts().includes(text); }, { what: 'automatic compression drained' });
+    await waitFor(async () => { const s = await session(id); return s.status === 'idle' && !s.queue.length; }, { what: `automatic compression drained after ${trigger}` });
     const prompts = compressionPrompts();
     assert.equal(prompts.filter((prompt) => prompt === '/compress').length, 1);
     assert.equal(prompts[prompts.indexOf('/compress') + 1], text);
-    if (trigger === 'overflow') assert.equal(prompts.filter((prompt) => prompt.endsWith('#overflow-compress')).length, 1);
+    const readReceipt = async (clientMessageId) => (await h.api('GET', `/api/sessions/${id}/delivery/${clientMessageId}`)).body.receipt;
+    assert.equal((await readReceipt('auto-compression-steer')).state, 'completed');
+    assert.equal((await readReceipt(trigger === 'threshold' ? 'auto-compression-before' : 'overflow-compression-source')).state, 'completed');
+    if (trigger === 'overflow') {
+      assert.equal(prompts.filter((prompt) => prompt.endsWith('#overflow-compress')).length, 1);
+      assert.ok(!(await session(id)).acpRecovery);
+    }
   }
+});
+
+test('a context error after ACP tool activity keeps the old receipt unknown and requires recovery', async () => {
+  resetCompressionPeer();
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd })).body;
+  const route = `/api/sessions/${id}`;
+  const command = { text: '#overflow-after-tool', clientMessageId: 'overflow-unknown-tool' };
+  await h.api('POST', route + '/messages', command);
+  const blocked = await waitFor(async () => (await session(id)).acpRecovery, { what: 'recovery after a potentially mutating tool' });
+  assert.equal(blocked.reason, 'unknown_delivery');
+  assert.equal((await h.api('POST', route + '/messages', command)).body.receipt.state, 'unknown_delivery');
+  assert.equal(compressionPrompts().length, 1);
 });
 
 test('a non-end_turn compression result and Stop leave queued inputs paused', async () => {

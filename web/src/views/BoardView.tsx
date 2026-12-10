@@ -45,6 +45,7 @@ export function BoardView() {
   const [allStatuses, setAllStatusesState] = useState(() => !!loadDraft<boolean>('board:allStatuses'))
   const setAllStatuses = (value: boolean) => { setAllStatusesState(value); saveDraft('board:allStatuses', value || null) }
   const [trackerSync, setTrackerSync] = useState<Record<string, { text: string; from: string | null; at: number }>>({})
+  const [syncError, setSyncError] = useState<string | null>(null)
   // Lanes: the team's configured columns; the other semantic statuses only on «Все статусы» (muted).
   const lanes = useMemo(() => {
     const conf = board?.columns?.length ? board.columns : COLUMNS.map((c) => ({ status: c.id, label: c.label, trackerStatuses: [] as string[] }))
@@ -215,9 +216,14 @@ export function BoardView() {
 
   const sync = async () => {
     setSyncing(true)
-    const res = await runJob('Синхронизация с трекером', (jobId) => api<{ imported: number; updated: number }>('POST', '/tasks/sync', undefined, { jobId }))
-    setSyncing(false)
-    if (res) toast(`Синхронизировано: новых ${res.imported}, обновлено ${res.updated}`, 'ok')
+    setSyncError(null)
+    try {
+      const res = await runJob('Синхронизация с трекером', async (jobId) => {
+        try { return await api<{ imported: number; updated: number }>('POST', '/tasks/sync', undefined, { jobId }) }
+        catch (error) { setSyncError(errorText(error)); throw error }
+      })
+      if (res) toast(`Синхронизировано: новых ${res.imported}, обновлено ${res.updated}`, 'ok')
+    } finally { setSyncing(false) }
   }
 
   const announcements: Announcements = {
@@ -305,6 +311,9 @@ export function BoardView() {
           options={[{ value: 'order', label: 'В порядке доски' }, { value: 'priority', label: 'По приоритету' }]} />}
       </div>
       {importOn && <IntegrationBanner kind="tasks" />}
+      {syncError && !trackerProblem && <div className="board-sync-error" role="alert">
+        <CloudOff aria-hidden />Не удалось синхронизировать задачи. {syncError}
+      </div>}
       {trackerProblem && (
         <div className="banner" role="status">
           <CloudOff aria-hidden />

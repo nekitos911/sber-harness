@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { Plus } from 'lucide-react'
 import { McpAccessTable, type McpEntry } from './settings/McpAccessTable'
 import { api, errorText } from '../api'
-import { loadSettings, useAgentMeta } from '../lib/agents'
+import { loadSettings } from '../lib/agents'
 import { mcpAccessDisplay } from '../lib/mcpPresentation'
 import { useFeature } from '../store'
 import { Modal } from './ui/Dialog'
@@ -20,7 +20,6 @@ interface Connection {
   editable: boolean
   backendEditable?: boolean
   agentName?: string
-  agentAvailable?: boolean
   agentEditable?: boolean
   agentEnabled?: boolean
   roleExclusions?: string[]
@@ -31,7 +30,6 @@ interface Connection {
   origin?: 'user' | 'local'
   conflict?: boolean
   roles?: Array<'tasks' | 'pr'>
-  managed?: { allowed: boolean; reason: 'host-only' | 'disabled' | null }
 }
 /** Where the servers come from: the agent's own settings file is re-read at every start of the harness. */
 interface ServersFrom { path: string | null; error: string | null }
@@ -42,9 +40,8 @@ type Role = 'tasks' | 'pr'
 const ROLE_LABEL = { tasks: 'OneWork', pr: 'SourceControl' }
 const ROLE_TITLE: Record<string, string> = { reviewer: 'ревьюер', worker: 'исполнитель', coordinator: 'координатор' }
 
-export function McpServers({ scope, agentId, agentLabel, agents, subagents, searching, tasks, pr, tasksEnabled, prEnabled, entries, refreshCatalog, refreshing, onOpenGlobalMcp }: {
+export function McpServers({ scope, agentLabel, agents, subagents, searching, tasks, pr, tasksEnabled, prEnabled, entries, refreshCatalog, refreshing, onOpenGlobalMcp }: {
   scope: 'all' | 'services' | 'agents'
-  agentId: string | null
   agentLabel: string
   agents?: Exclusions
   subagents?: Exclusions
@@ -59,7 +56,6 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
   onOpenGlobalMcp?: () => void
 }) {
   const supported = useFeature('mcp-connections')
-  const meta = useAgentMeta(agentId)
   const { r: integration, recheck, pending: checking, refresh: refreshIntegration } = useIntegrationsCheck()
   const [servers, setServers] = useState<Connection[] | null>(null)
   const [from, setFrom] = useState<ServersFrom | null>(null)
@@ -105,12 +101,7 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
     await refresh()
   })
   const flip = (list: string[], name: string, on: boolean) => on ? list.filter((x) => x !== name) : [...new Set([...list, name])]
-  const seen = meta?.mcpServers ?? meta?.seen?.mcpServers ?? []
-  const status = new Map(seen.map((m) => [m.name, m.status]))
-  const disabled = new Set(meta?.mcpDisabled ?? [])
   const byName = new Map((servers ?? []).map((s) => [s.name, s]))
-  const names = [...new Set([...byName.keys(), ...status.keys(), ...(agents?.off ?? []), ...(subagents?.off ?? [])])]
-    .filter((name) => name && name !== 'harness').sort((a, b) => a.localeCompare(b))
   const reveal = (id: string, value: boolean) => setOpen((old) => ({ ...old, [id]: value }))
   const changeServer = (role: Role, name: string) => void run(role, async () => {
     await api('PUT', '/settings', { integrations: { [role]: { server: name } } })
@@ -119,7 +110,7 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
 
   const appAccess = (server: Connection, key: string) => <div className="connection-scope">
     <span>{pending.has(key) ? 'Сохраняется…' : 'Подключение'}</span>
-    <Switch label={server.name + ': подключение к приложению'} checked={server.enabled} disabled={pending.has(key) || server.backendEditable === false || disabled.has(server.name)}
+    <Switch label={server.name + ': подключение к приложению'} checked={server.enabled} disabled={pending.has(key) || server.backendEditable === false}
       onChange={(v) => write(key, server, { backendEnabled: v })} />
   </div>
 
@@ -130,14 +121,6 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
     return { ...display,
       change: (on: boolean) => { if (policy && !display.disabled) policy.set(flip(policy.off, entry.name, on)) } }
   }
-  const fallback: McpEntry[] = names.map(ref => {
-    const server = byName.get(ref)
-    const name = server?.agentName ?? ref
-    const editable = !!server && server.agentAvailable !== false && server.managed?.allowed !== false && !disabled.has(name)
-    return { id: ref, name, connectionRef: server?.name, source: server?.origin === 'local' ? 'harness-config' : 'user',
-      available: editable && !agents?.off.includes(name), workerAvailable: editable && !agents?.off.includes(name) && !subagents?.off.includes(name),
-      chatConfigurable: editable, teamConfigurable: editable && !agents?.off.includes(name) }
-  })
   const options = (server: Connection | undefined) => <div className="connection-access">
     {!!server?.roleExclusions?.length && <p className="set-note">Роли без доступа: {server.roleExclusions.map((role) => ROLE_TITLE[role] ?? role).join(', ')}.</p>}
     <p className="set-note">{server?.origin === 'local' ? 'Источник: локальная конфигурация Harness.' : 'Источник: настройки GigaCode.'}
@@ -203,7 +186,7 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
       </div> : <p className="set-note">Доступ для чатов действует на этот профиль во всех проектах. Доступ для команды задаётся для всей оркестрации. Снять свой запрет можно, снова включив сервер.</p>}
       {errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
         <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>}
-      <McpAccessTable entries={entries ?? fallback} access={access} refreshing={!!refreshing || pending.has('list')}
+      <McpAccessTable entries={entries ?? []} access={access} refreshing={!!refreshing || pending.has('list')}
         refresh={() => { refreshCatalog?.(); void run('list', reload) }}
         add={supported && !onOpenGlobalMcp ? () => setEditor({ kind: 'add' }) : undefined}
         details={entry => {

@@ -1,0 +1,16 @@
+.git-diff-view { container-type: inline-size; }
+.git-diff-bar { flex-wrap: wrap; height: auto; min-height: 34px; padding-block: 4px; }
+.git-diff-bar > .mono { min-width: 0; max-width: 48ch; }
+.git-diff-bar .select-trigger { width: auto; }
+.diff-narrow-label { display: none; }
+.git-diff-files { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 8px; border-bottom: 1px solid var(--rule); }
+.git-diff-files > input { flex: 1 1 160px; min-width: 100px; height: 28px; }
+.git-diff-select { width: auto; min-width: 0; max-width: min(100%, 240px); height: 28px; padding-block: 2px; }
+.git-diff-files .git-diff-select { flex: 1 1 130px; }
+@container (max-width: 575px) {
+  .diff-narrow-label { display: inline; }
+  .diff-wide-label { display: none; }
+  .git-diff-view .diff-split-row, .git-diff-view .diff-split-head { grid-template-columns: minmax(0, 1fr); }
+  .git-diff-view .diff-split-row > :first-child, .git-diff-view .diff-split-head > :first-child { border-inline-end: 0; }
+  .git-diff-view .diff-split-cell:empty { display: none; }
+}

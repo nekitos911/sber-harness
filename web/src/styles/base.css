@@ -238,6 +238,7 @@ kbd {
 .skeleton span:nth-child(3n + 2) { animation-delay: 120ms; }
 .skeleton span:nth-child(3n) { animation-delay: 240ms; }
 @keyframes pulse { 50% { opacity: 0.45; } }
+@keyframes loading-opacity { 50% { opacity: 0.72; } }
 
 /* ---------- auth expired: blocking ---------- */
 
@@ -274,9 +275,9 @@ kbd {
   .spinner { animation-duration: 2.4s; animation-timing-function: linear; }
   .st[data-s="running"] { animation-duration: 2.4s; } /* a slow turn still says «working»; starting keeps its opacity pulse */
   .dialog[open], .auth-card, [data-enter] { animation-name: fade-in !important; }
-  .toast, .toast[data-leaving] { transform: none; }
+  .toast, .toast[data-leaving] { transform: none; transition-property: opacity; }
   .collapse { transition: none; }
-  .skeleton span { animation: none; }
+  .skeleton span { animation: loading-opacity 2.8s ease-in-out infinite; }
 }
 
 /* Code is read character by character: no programming ligatures (Cascadia turns <= into ≤). */

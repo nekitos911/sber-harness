@@ -1,6 +1,6 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
 import { subTitle } from '../../lib/format'
-import { ArrowRight, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
+import { ArrowRight, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -43,14 +43,16 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const current = draft.answers[step]
   const batch = parts.length > 1
   const routing = q.source === 'routing'
-  const compact = routing || (!batch && !part.multiSelect && part.options.length === 2 &&
-    part.options.every((option) => !option.description && option.label.length <= 18))
+  const quick = !routing && !batch && !part.multiSelect && part.options.length === 2 &&
+    part.options.every((option) => !option.description && option.label.length <= 18)
   const [customOpen, setCustomOpen] = useState(false)
   const [details, setDetails] = useState(false)
-  const written = !compact || customOpen || !!current.text
+  const written = !routing || customOpen || !!current.text
   const last = step === parts.length - 1
   const responses = draft.answers.map(questionAnswerText)
   const missing = responses.filter((response) => !response).length
+  const canSubmit = last ? missing < parts.length : !!responses[step]
+  const hasDetails = !routing && !quick && part.options.some((option) => option.description)
 
   useTextareaHeight(inputRef, current.text, 168, !sent && written)
   useLayoutEffect(() => {
@@ -78,8 +80,8 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   }
   const submit = async (skip = false, explicit?: string) => {
     if (sending.current || composing.current || (skip && !q.optional)) return
+    if (!skip && !explicit && !canSubmit) return
     if (!skip && !last) { go(step + 1); return }
-    if (!skip && !explicit && missing === parts.length) return
     sending.current = true
     setBusy(true)
     const control = routing && document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -108,17 +110,17 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   }
   if (sent) return <p className="ask-dock-sent" role="status">Решение отправлено</p>
   return (
-    <form className="ask-card ask-wizard" data-compact-question={compact && !routing || undefined} data-routing-question={routing || undefined} aria-busy={busy || undefined}
+    <form className="ask-card ask-wizard" aria-busy={busy || undefined}
       aria-label={routing ? 'Выбор работы' : batch ? 'Вопросы агента' : 'Вопрос агента'}
       onSubmit={(event) => { event.preventDefault(); void submit() }}
       onKeyDown={(event) => {
         if (routing || event.altKey || event.ctrlKey || event.metaKey || composing.current || event.nativeEvent.isComposing ||
-          busy || part.multiSelect || !/^[1-9]$/.test(event.key) || (event.target as Element).closest('textarea, select')) return
+          event.nativeEvent.keyCode === 229 || busy || part.multiSelect || !/^[1-9]$/.test(event.key) || (event.target as Element).closest('textarea, select')) return
         const option = part.options[Number(event.key) - 1]
         if (option) {
           event.preventDefault()
           select(option.label, true)
-          event.currentTarget.querySelectorAll<HTMLElement>(compact ? '.ask-quick-choices button' : 'input[type="radio"]')[Number(event.key) - 1]?.focus()
+          event.currentTarget.querySelectorAll<HTMLElement>(quick ? '.ask-quick-choice' : 'input[type="radio"]')[Number(event.key) - 1]?.focus()
         }
       }}>
       <header className="ask-dock-head">
@@ -137,37 +139,49 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
       </header>
       {batch && <span className="sr-only" aria-live="polite" aria-atomic="true">Вопрос {step + 1} из {parts.length}. {part.text}</span>}
       <div className="ask-dock-scroll">
-        {routing && <div className="ask-route-choices" role="group" aria-labelledby={fieldId + '-question'}>
-          {part.options.map((option) => <Button key={option.value ?? option.label} type="button" variant="ghost"
-            className="ask-route-choice" disabled={busy} onClick={() => void submit(false, option.value ?? option.label)}>
-            <span className="ask-route-label">
-              <span>{option.label}</span>
-              {option.description && <small>{option.description}</small>}
+        {(routing || quick) && <div className="ask-choices" role="group" aria-labelledby={fieldId + '-question'}>
+          {part.options.map((option, i) => <button key={option.value ?? i} type="button"
+            className={routing ? 'ask-row ask-route-choice' : 'ask-row ask-quick-choice'} disabled={busy}
+            aria-keyshortcuts={quick && i < 9 ? String(i + 1) : undefined}
+            data-selected={quick && current.selected.includes(option.label) || undefined}
+            onClick={() => {
+              if (quick) select(option.label, true)
+              void submit(false, routing ? option.value ?? option.label : option.label)
+            }}>
+            {quick ? <kbd aria-hidden>{i + 1}</kbd> : <ArrowRight className="ask-row-glyph" aria-hidden />}
+            <span className="ask-option-label">
+              {option.label}
+              {option.description && <span className="ask-option-desc">{option.description}</span>}
             </span>
-            <ArrowRight className="ask-route-arrow" aria-hidden />
-          </Button>)}
+          </button>)}
         </div>}
-        {compact && !routing && <div className="ask-quick-choices" role="group" aria-labelledby={fieldId + '-question'}>
-          {part.options.map((option) => <Button key={option.label} size="sm" type="button" disabled={busy}
-            onClick={() => { select(option.label, true); void submit(false, option.label) }}>{option.label}</Button>)}
-          {!written && <Button size="sm" variant="ghost" type="button" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
-        </div>}
-        {!compact && part.options.length > 0 && (
-          <fieldset id={fieldId + '-choices'} className="ask-choices" disabled={busy} aria-describedby={fieldId + '-question'}>
-            <legend className="sr-only">Варианты ответа</legend>
-            {part.options.map((option, i) => (
-              <label key={i} className="ask-choice" data-selected={current.selected.includes(option.label) || undefined}>
-                <input type={part.multiSelect ? 'checkbox' : 'radio'} name={fieldId} checked={current.selected.includes(option.label)}
-                  aria-keyshortcuts={!part.multiSelect && i < 9 ? String(i + 1) : undefined}
+        {!routing && !quick && part.options.length > 0 && (
+          <fieldset id={fieldId + '-choices'} className="ask-choices" disabled={busy}
+            role={part.multiSelect ? undefined : 'radiogroup'} aria-labelledby={fieldId + '-question'}>
+            <legend className="sr-only">{part.multiSelect ? 'Выберите один или несколько вариантов' : 'Выберите один вариант'}</legend>
+            {part.options.map((option, i) => {
+              const selected = current.selected.includes(option.label)
+              return <label key={i} className="ask-row ask-choice" data-selected={selected || undefined}>
+                <input type={part.multiSelect ? 'checkbox' : 'radio'} className={part.multiSelect ? 'ask-checkbox' : 'sr-only'}
+                  name={fieldId} checked={selected} aria-keyshortcuts={!part.multiSelect && i < 9 ? String(i + 1) : undefined}
                   onChange={(event) => select(option.label, event.currentTarget.checked)} />
-                <span>{option.label}{option.description && (details || current.selected.includes(option.label)) && <span className="ask-option-desc">{option.description}</span>}</span>
-                {!part.multiSelect && i < 9 && <kbd aria-hidden>{i + 1}</kbd>}
+                {!part.multiSelect && <span className="ask-option-key" aria-hidden>
+                  {i < 9 && <kbd>{i + 1}</kbd>}
+                </span>}
+                <span className="ask-option-label">
+                  {option.label}
+                  {option.description && (details || selected) && <span className="ask-option-desc">{option.description}</span>}
+                </span>
+                {!part.multiSelect && selected && <Check className="ask-selected-mark" aria-hidden />}
               </label>
-            ))}
+            })}
           </fieldset>
         )}
-        {written && <label className="ask-written" data-selected={!!current.text.trim() || undefined}>
-          <Pencil aria-hidden />
+        {!written && <button className="ask-row ask-written-toggle" type="button" disabled={busy} onClick={openCustom}>
+          <Pencil className="ask-row-glyph" aria-hidden />Свой ответ
+        </button>}
+        {written && <label className="ask-row ask-written" data-selected={!!current.text.trim() || undefined}>
+          <Pencil className="ask-row-glyph" aria-hidden />
           <span className="sr-only">Свой ответ</span>
           <textarea className="ask-input" placeholder="Свой ответ" rows={1} ref={inputRef} value={current.text} disabled={busy}
             aria-describedby={fieldId + '-question' + (batch ? ' ' + fieldId + '-progress' : '')} aria-keyshortcuts="Enter Shift+Enter"
@@ -181,14 +195,16 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
             }} />
         </label>}
       </div>
-      {(!compact || written || q.optional || busy) && <footer className="ask-actions">
-        {!compact && part.options.some((option) => option.description) && <button className="ask-details" type="button" aria-expanded={details}
-          aria-controls={fieldId + '-choices'} onClick={() => setDetails(!details)}>{details ? 'Скрыть пояснения' : 'Пояснения'}</button>}
-        {routing && !written && <Button type="button" size="sm" variant="ghost" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
-        {q.optional && <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
+      {(step > 0 || hasDetails || q.optional || canSubmit || busy) && <footer className="ask-actions">
+        <div className="ask-actions-start">
+          {step > 0 && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => go(step - 1)}>Назад</Button>}
+          {hasDetails && <button className="ask-details" type="button" aria-expanded={details} disabled={busy}
+            aria-controls={fieldId + '-choices'} onClick={() => setDetails(!details)}>{details ? 'Скрыть пояснения' : 'Пояснения'}</button>}
+        </div>
+        {q.optional && <Button type="button" size="sm" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
           onClick={() => void submit(true)}>{routing ? 'Отменить' : 'Пропустить'}</Button>}
-        {batch && last && missing > 0 && responses.some(Boolean) && <span className="ask-unanswered muted">Без ответа: {missing}</span>}
-        {(!compact || written || busy) && <Button type="submit" size="sm" variant="primary" busy={busy} disabled={busy || (last && missing === parts.length)}>
+        {batch && last && missing > 0 && canSubmit && <span className="ask-unanswered muted">Без ответа: {missing}</span>}
+        {(canSubmit || busy) && <Button type="submit" size="sm" variant="primary" busy={busy} disabled={!canSubmit}>
           {last ? 'Отправить' : 'Дальше'}
         </Button>}
       </footer>}
@@ -212,7 +228,7 @@ export function QuestionDock({ sessionId, questions, ref }: { sessionId: string;
     if (!focus.current) return
     focus.current = false
     if (folded) toggle.current?.focus()
-    else root.current?.querySelector<HTMLElement>('.ask-choice input, .ask-route-choice, .ask-quick-choices button, textarea')?.focus()
+    else root.current?.querySelector<HTMLElement>('.ask-choice input, .ask-route-choice, .ask-quick-choice, textarea')?.focus()
   }, [folded])
   useImperativeHandle(ref, () => (messageId: string) => {
     setSelected(messageId)

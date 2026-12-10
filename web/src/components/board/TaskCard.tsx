@@ -53,12 +53,12 @@ export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx:
         {parent && <span className="card-parent mono" data-tip={`Подзадача ${parent.id}: ${parent.title}`}>↳ {taskKey(parent, ctx.byId)}</span>}
         <span className="grow" />
         {task.hidden && <span className="chip">скрыта</span>}
-        {trackerDiffers(task) && <span className="card-ext" data-tip="Статус в трекере">{task.externalStatus}</span>}
-        {task.pr && <PrGlyph pr={task.pr} />}
         {task.priority && <PriorityMark p={task.priority} />}
       </div>
       <button type="button" className="card-title" onKeyDown={stop}>{task.title}</button>
       <div className="card-meta">
+        {trackerDiffers(task) && <span className="card-ext" data-tip={`Статус в трекере: ${task.externalStatus}`}>Трекер · {task.externalStatus}</span>}
+        {task.pr && <span className="card-pr-ref" data-tip={`Пулл-реквест #${task.pr.index}`}><PrGlyph pr={task.pr} />#{task.pr.index}</span>}
         {ws && ctx.showRepo && (
           <span className="chip" data-tip={task.branch ? `${ws.name} · ${task.branch}` : ws.name}>
             <FolderGit2 aria-hidden />

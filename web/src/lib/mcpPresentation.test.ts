@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mcpAccessDisplay, mcpObservation } from './mcpPresentation.ts'
+import { mcpAccessDisplay, mcpCatalogRows, mcpObservation } from './mcpPresentation.ts'
 
 const allowed = { available: true, workerAvailable: true, chatConfigurable: true, teamConfigurable: true }
+
+test('agent catalog shows one row per effective candidate, including disabled ones', () => {
+  const rows = [
+    { id: 'merged', name: 'tracker', catalogScope: 'agent', connectionRef: 'tracker', roles: ['tasks'] },
+    { id: 'shared-copy', name: 'tracker', catalogScope: 'overridden' },
+    { id: 'sourcecontrol-agent', name: 'code', catalogScope: 'agent' },
+    { id: 'sourcecontrol-app', name: 'code', catalogScope: 'application', connectionRef: 'code', roles: ['pr'] },
+    { id: 'overridden-app', name: 'other', catalogScope: 'overridden', connectionRef: 'other' },
+    { id: 'disabled', name: 'disabled', catalogScope: 'agent', enabled: false },
+    { name: 'invalid' },
+  ] as const
+  assert.deepEqual(mcpCatalogRows(rows).map(row => row.id), ['merged', 'sourcecontrol-agent', 'disabled'])
+})
 
 test('a project catalog keeps its effective permissions and does not expose a global editor', () => {
   const a = { ...allowed, available: false, workerAvailable: false, chatConfigurable: false, teamConfigurable: false }

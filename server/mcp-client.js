@@ -507,15 +507,19 @@ export function customServers(config, fromFile = serversFromFile(config).servers
 
 // ---- transports ----
 
-function safeMcpError(config, cfg, message) {
-  let text = String(message ?? '');
-  const values = [...Object.values(cfg?.headers || {}), ...Object.values(cfg?.env || {}),
-    ...[...loadSecrets(config).values()].map((item) => item.value)];
-  const candidates = values.flatMap((value) => typeof value === 'string' && /^Bearer /i.test(value) ? [value, value.slice(7)] : [value]);
+function redactMcpValues(text, values) {
+  const candidates = values.flatMap((value) => typeof value === 'string' && /^(?:Bearer|Basic) /i.test(value)
+    ? [value, value.slice(value.indexOf(' ') + 1)] : [value]);
   for (const value of [...new Set(candidates)].filter((value) => typeof value === 'string' && value.length).sort((a, b) => b.length - a.length)) {
     text = text.replaceAll(value, '[redacted]');
   }
-  return text.slice(0, 500);
+  return text;
+}
+
+function safeMcpError(config, cfg, message) {
+  const values = [...Object.values(cfg?.headers || {}), ...Object.values(cfg?.env || {}),
+    ...[...loadSecrets(config).values()].map((item) => item.value)];
+  return redactMcpValues(String(message ?? ''), values).slice(0, 500);
 }
 
 function rpcError(name, err) {
@@ -894,7 +898,8 @@ export function createMcpManager(config) {
           const content = response?.contents;
           if (!Array.isArray(content) || content.length !== 1 || content[0]?.uri !== uri ||
               typeof content[0].text !== 'string' || Object.hasOwn(content[0], 'blob')) fail(502, 'Сервер не подтвердил точный текстовый ресурс');
-          return content[0];
+          const { mimeType, text } = content[0];
+          return { uri, mimeType, text: redactMcpValues(text, Object.values(entry.cfg.headers)) };
         }
         cursor = page.nextCursor;
         if (cursor && (typeof cursor !== 'string' || cursor.length > 2000 || cursors.has(cursor) || cursors.size >= 7)) {

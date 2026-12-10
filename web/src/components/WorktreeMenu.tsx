@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, SquareTerminal, Sun, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
-import { closeDialog, getState, hasFeature, openDialog, openWorktree, showPanel, setState, toast, upsert, useStore } from '../store'
+import { closeDialog, getState, hasFeature, openDialog, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
 import { isMac } from '../lib/keys'
 import { newChat, newTerminal, sessionActionKey } from '../lib/actions'
@@ -89,6 +89,7 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     { label: 'Отметить непрочитанным', icon: <Mail />, onSelect: () => setUnread(wt.path, true) },
   ]
   return [
+    { label: 'Открыть обзор рабочего дерева', icon: <Info />, onSelect: () => { setUnread(wt.path, false); openWorktreeOverview(wt.path) } },
     ...(canOpen ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(wt.path) }] : []),
     { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where), onSelect: () => void newChat(where) },
     { label: 'Показать файлы дерева', icon: <FolderOpen />, onSelect: () => { openWorktree(wt.path); showPanel('files') } },
@@ -107,12 +108,13 @@ function moveTask(task: Task, status: TaskStatus) {
 }
 
 /** Project row menu. */
-export function projectMenu(ws: Workspace, reorder: MenuItem[] = []): MenuItem[] {
+export function projectMenu(ws: Workspace): MenuItem[] {
   return [
+    { label: !ws.isGit || ws.kind === 'root' || ws.kind === 'folder' ? 'Открыть обзор папки' : 'Открыть обзор проекта',
+      icon: <Info />, onSelect: () => openWorktreeOverview(ws.path) },
     { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', { cwd: ws.path }), onSelect: () => void newChat({ cwd: ws.path, workspaceId: ws.id }) },
     ...(ws.isGit ? [{ label: 'Новое рабочее дерево…', icon: <GitBranchPlus />, onSelect: () => openDialog({ kind: 'worktree', workspaceId: ws.id }) }] : []),
     ...(hasFeature('open') ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(ws.path) }] : []),
-    ...reorder,
     ...(ws.isGit ? [{ label: 'Очистить рабочие деревья…', icon: <Trash2 />, onSelect: () => openDialog({ kind: 'wt-cleanup', workspaceId: ws.id }) }] : []),
     { label: 'Ещё', icon: <Ellipsis />, children: [
       { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(ws.path, 'путь') },

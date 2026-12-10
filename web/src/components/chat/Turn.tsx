@@ -1,7 +1,7 @@
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { Check, ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
-import { openChatFile, openChatFileDiff } from '../../lib/git'
+import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { toast, useFeature } from '../../store'
 import { openFile, REVEAL } from '../WorktreeMenu'
 import { basename, normPath, plural } from '../../lib/format'
@@ -14,7 +14,7 @@ import { DiffLines } from '../DiffLines'
 import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
 import { isSubagentTool } from './SubagentCard'
 import { longDur, RunImages, StepList } from './ToolSteps'
-import { isMcpStatus, safeToolInput, safeToolText, shellCommand, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { isChatTechnicalNote, safeToolInput, safeToolText, shellCommand, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { compactionModelNote, type quietCompactionTurns } from './contextCompaction'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
@@ -32,7 +32,8 @@ const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !m.tool.bgS
  * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
-export function buildItems(list: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression']): Item[] {
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression']): Item[] {
+  const list = messages.filter(m => !isChatTechnicalNote(m))
   const out: Item[] = []
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
@@ -40,7 +41,7 @@ export function buildItems(list: Message[], runningTurn: number | null, newSince
     const m = list[i]
     const compact = quiet.get(m.turn)
     if (compact?.repeats.has(m.id)) continue
-    if (m.kind === 'system' && (isMcpStatus(m.text) || (compact && compactionModelNote(m)))) continue
+    if (m.kind === 'system' && compact && compactionModelNote(m)) continue
     if (m.kind === 'user' && m.answerTo) continue
     if (m.kind === 'system' && m.text.trim().startsWith('⚠')) {
       const seen = warnings.get(m.text.trim())
@@ -50,7 +51,9 @@ export function buildItems(list: Message[], runningTurn: number | null, newSince
     const next = list[i + 1]
     if (!compact && !newDone && m.at > newSince! && m.kind !== 'user') { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
     // Turn header right after the turn's user message(s), when the turn's start is on this page.
-    if (!compact && m.kind !== 'user' && prev?.kind === 'user' && prev.turn === m.turn) out.push(...head(list, i - 1, runningTurn, lastActivity))
+    if (!compact && m.kind !== 'user' && prev?.kind === 'user' && prev.deliveryVia !== 'mcp' && prev.turn === m.turn) {
+      out.push(...head(list, i - 1, runningTurn, lastActivity))
+    }
     if (isGroupable(m)) {
       // A run: tool calls of one turn in a row, with the thoughts between them (not a thought that ends it).
       const run = [m]
@@ -82,7 +85,9 @@ export function buildItems(list: Message[], runningTurn: number | null, newSince
   }
   // A running turn with only the user's message so far still shows its clock.
   const last = list[list.length - 1]
-  if (last?.kind === 'user' && last.turn === runningTurn && !quiet.has(last.turn)) out.push(...head(list, list.length - 1, runningTurn, lastActivity))
+  if (last?.kind === 'user' && last.deliveryVia !== 'mcp' && last.turn === runningTurn && !quiet.has(last.turn)) {
+    out.push(...head(list, list.length - 1, runningTurn, lastActivity))
+  }
   return out
 }
 
@@ -120,8 +125,8 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const running = tools.some((m) => m.tool!.status === 'running')
   const failed = tools.filter((m) => toolStatus(m.tool!) === 'error').length
   const Icon = shellOnly(tools) ? SquareTerminal : Wrench
-  const last = tools.findLast((m) => toolKind(m.tool!.name) === 'shell')?.tool
-  const preview = last ? shellCommand(last.input).trim().replace(/\s+/g, ' ') : ''
+  const last = running ? tools.findLast((m) => m.tool!.status === 'running' && toolKind(m.tool!.name) === 'shell')?.tool : null
+  const preview = last && !open ? shellCommand(last.input) : ''
   return (
     <div className="tool-run-wrap" data-mid={msgs[0].id} data-enter={fresh || undefined}>
       <Disclosure
@@ -135,7 +140,8 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
             <span className="tool-run-text">{toolRunSummary(tools, running, cwd)}</span>
             {failed > 0 && <span className="tool-run-fail">С ошибками: {failed}</span>}
           </span>
-          <span className="tool-run-preview ellipsis" title={preview || undefined}>{preview}</span>
+          {preview && <span className="tool-run-preview step-command">{preview}</span>}
+          {!running && !failed && <Check className="step-check" aria-label="Вызовы завершены" />}
         </>}
       >
         <StepList msgs={msgs} live={live} />
@@ -156,12 +162,13 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const [limit, setLimit] = useState(8)
   const [query, setQuery] = useState('')
   const files = useMemo(() => {
-    const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[] }>()
+    const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }>()
     for (const m of msgs) {
       const e = m.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
       if (!e || SERVICE_FILE.test(e.file)) continue
       const key = toolFileKey(e.file, cwd)
-      const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [] }
+      const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [], refs: [] }
+      cur.refs.push({ sessionId: m.sessionId, messageId: m.id })
       cur.added += e.added
       cur.removed += e.removed
       for (const line of editLines(e.lines)) cur.lines.push(line)
@@ -208,12 +215,12 @@ export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuIte
       { label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(abs, 'reveal') },
     ] : []),
     { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => void navigator.clipboard.writeText(abs).then(() => toast(`Скопировано: ${abs}`, 'ok'), () => toast('Буфер обмена недоступен', 'error')) },
-    { label: 'Показать изменения', icon: <GitCompare />, divider: true, onSelect: () => void openChatFileDiff(cwd, f) },
+    { label: 'Текущие изменения Git', icon: <GitCompare />, divider: true, onSelect: () => void openChatFileDiff(cwd, f) },
   ]
 }
 
 /** One file of «Изменено N файлов»: the name opens it, the row folds its lines out, «…» / right click — the rest (as in Orca). */
-function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added: number; removed: number; lines: DiffLine[] }; cwd: string }) {
+function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }; cwd: string }) {
   const [menu, setMenu] = useState(false)
   const more = useRef<HTMLButtonElement>(null)
   const canOpen = useFeature('open-file')
@@ -230,7 +237,7 @@ function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added:
           <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>
         </>}
         actions={<>
-          <IconButton size="sm" label="Открыть дифф" icon={<GitCompare />} onClick={(e: MouseEvent) => { e.preventDefault(); void openChatFileDiff(cwd, f) }} />
+          <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void openRecordedFileDiff(cwd, f, c.refs)} />
           <IconButton ref={more} size="sm" label="Действия с файлом" icon={<Ellipsis />} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)} />
           <Menu anchor={more} open={menu} onClose={() => setMenu(false)} items={items} label={`Действия с ${basename(f)}`} placement="bottom-end" />
         </>}
@@ -248,13 +255,13 @@ function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added:
  * What the agent is doing right now, from the latest messages of the running turn and the last event: a running tool;
  * text that arrived in the last 3 s («Пишет ответ»); a finished answer while the CLI lingers («Завершает ход…»).
  */
-export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0): { text: string; closing?: boolean } {
+export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0): { text: string; closing?: boolean; tool?: boolean } {
   const turn = list.length ? list[list.length - 1].turn : -1
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
       const args = toolKind(t.name) === 'mcp' ? safeToolInput(t.input) : safeToolText(summarizeInput(t.input))
-      return { text: `Выполняет: ${t.name} ${args}`.slice(0, 140) }
+      return { text: `Выполняет: ${t.name} ${args}`.slice(0, 140), tool: true }
     }
   }
   const last = list[list.length - 1]
@@ -277,7 +284,7 @@ function lastThought(list: Message[]): Message | null {
 }
 
 /** Bottom line while the agent works: spinner, activity, and «последнее событие 40 с назад» once it goes quiet. */
-export function ActivityLine({ session, list, starting }: { session: Session; list: Message[]; starting: string }) {
+export function ActivityLine({ session, list, starting, onCurrentPage }: { session: Session; list: Message[]; starting: string; onCurrentPage: boolean }) {
   const lastEvent = session.lastEventAt ?? (list.length ? Math.max(list[list.length - 1].at, session.lastActivityAt) : session.lastActivityAt)
   const quiet = useElapsed(lastEvent, true)
   const [open, setOpen] = useState(false) // «Думает» unfolded
@@ -305,6 +312,9 @@ export function ActivityLine({ session, list, starting }: { session: Session; li
   const act = starting ? { text: starting } : activityOf(list, session.lastEventKind, quiet * 1000)
   // A finished answer is not news for half a minute; after that silence is worth saying.
   const showQuiet = !starting && quiet > (act.closing ? 30 : 20)
+  if (act.tool && onCurrentPage) return showQuiet
+    ? <div className="muted num" role="status">Последнее событие {dur(quiet * 1000)} назад</div>
+    : null
   // «Думает» opens the turn's latest thought, live, when the CLI sends its reasoning at all
   const thinking = act.text === 'Думает'
   const thought = thinking ? lastThought(list) : null

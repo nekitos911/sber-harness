@@ -485,11 +485,11 @@ function WorktreeDialog({ workspaceId }: { workspaceId?: string }) {
         <Select label="Репозиторий" size="lg" value={repo} onChange={(id) => { setRepo(id); setBase('') }} options={git.map((w) => ({ value: w.id, label: w.name, hint: w.path }))} />
       </label>
       <label className="field">
-        <span>Новая ветка</span>
+        <span>Ветка рабочего дерева</span>
         <input className="input mono" autoFocus placeholder="feature/JIRA-1234" value={name} onChange={(e) => setName(e.target.value)} />
       </label>
       <div className="field">
-        <span>Базовая ветка</span>
+        <span>База новой ветки</span>
         <BranchRefPicker key={repo} cwd={git.find((w) => w.id === repo)?.path} label="Базовая ветка" value={base} onChange={setBase} worktree />
       </div>
       </fieldset>

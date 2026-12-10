@@ -1,10 +1,19 @@
 // Run: node --test web/src/lib/toolRun.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary } from './toolRun.ts'
+import { isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
+
+test('only routine session metadata moves out of the conversation', () => {
+  const start = 'WorkRun 00000000-0000-4000-8000-0123456789ab. Сначала нужна проверка цели и репозитория.'
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: start }), true)
+  assert.equal(isChatTechnicalNote({ kind: 'user', text: start }), false)
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Модель: Demo-12' }), true)
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Модель: Demo-12 недоступна. Выберите другую.' }), false)
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'WorkRun ожидает вашего решения' }), false)
+})
 
 test('kinds cover GigaCode and Claude names', () => {
   assert.equal(toolKind('replace'), 'edit')

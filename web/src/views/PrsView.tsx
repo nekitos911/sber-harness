@@ -113,7 +113,7 @@ function WorktreePrs() {
                           {r.repo && <span>{r.repo}</span>}
                           {r.head && <span className="mono">{r.head} → {full?.base ?? r.task?.targets[0] ?? '?'}</span>}
                           {full && reviewText(full) && <span>{reviewText(full)}</span>}
-                          {full?.mergeable === false && r.pr.state === 'open' && <span className="pr-warn">конфликт</span>}
+                          {full?.mergeable === false && r.pr.state === 'open' && <span className="pr-warn">вливание недоступно</span>}
                           <span>{PR_STATE[r.pr.state]} {ago(r.pr.updatedAt, now)}</span>
                         </span>
                       </span>

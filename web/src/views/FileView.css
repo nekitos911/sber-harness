@@ -1,0 +1,27 @@
+.file-conflict {
+  flex: none;
+  background: var(--deck);
+  border-bottom: 1px solid var(--rule);
+  border-inline-start: 3px solid var(--lamp-wait);
+  padding: 10px 12px;
+}
+
+.file-conflict p { margin: 3px 0 8px; color: var(--ink-2); }
+.file-conflict-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.file-conflict-versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.file-conflict-versions > div { min-width: 0; }
+.file-conflict-versions pre {
+  overflow: auto;
+  max-height: 22vh;
+  margin: 4px 0 0;
+  padding: 8px;
+  background: var(--canvas);
+  border: 1px solid var(--rule);
+  font: 12px/1.5 var(--font-mono);
+}

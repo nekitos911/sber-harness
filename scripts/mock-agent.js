@@ -317,6 +317,14 @@ if (/^#native-fork$/m.test(prompt)) {
 await say(resume ? `resumed ${sessionId}, turn ${turn}. ` : `Hello from mock agent, turn ${turn}. `);
 emit({ type: 'tool_use', tool_name: 'read_file', tool_id: 'fake_1', parameters: { path: 'README.md' } });
 emit({ type: 'tool_result', tool_id: 'fake_1', status: 'success', output: '# fake file content' });
+if (lines.includes('#effecttool')) {
+  const file = 'effect-tool.log';
+  emit({ type: 'tool_use', tool_name: 'run_shell_command', tool_id: 'effect_1', parameters: { command: 'append effect-tool.log' } });
+  await new Promise(resolve => setTimeout(resolve, 2200));
+  fs.appendFileSync(file, 'once\n');
+  emit({ type: 'tool_result', tool_id: 'effect_1', status: 'success', output: 'Appended effect-tool.log' });
+  await new Promise(resolve => setTimeout(resolve, 2500));
+}
 if (has(/#subagent\b/)) {
   // a built-in sub-agent (GigaCode `agent` tool): replay the reconstructed capture (its own session id and result dropped)
   const capture = new URL('../test/fixtures/gigacode.subagent.ndjson', import.meta.url);

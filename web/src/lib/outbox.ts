@@ -5,7 +5,7 @@ import type { Message, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
 type State = NonNullable<Message['deliveryState']>
-interface Receipt { id: string; clientMessageId: string; state: State }
+interface Receipt { id: string; clientMessageId: string; state: State; via?: 'mcp' }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
 interface DeliveryResponse {
   receipt?: Receipt
@@ -38,13 +38,19 @@ const requestOptions = { timeoutMs: 5000, allowDisconnected: true }
 
 export const deliveryWaitLabel = (wait?: string | null) => ({
   recovery: 'Ждёт сверки ACP',
+  review: 'Ждёт сверки результата предыдущего хода',
   answer: 'Ждёт ответа на вопрос',
   permission: 'Ждёт решения по разрешению',
   auth: 'Ждёт входа в CLI',
   stop: 'Ждёт завершения остановки',
   retry: 'Ждёт повторного запуска',
   start: 'Ждёт запуска агента',
+  slot: 'Ждёт свободного слота запуска',
+  admission: 'Ждёт допуска к исполнению',
+  compression: 'Ждёт завершения сжатия контекста',
+  sandbox: 'Приостановлена из-за ошибки песочницы',
   paused: 'Очередь приостановлена',
+  tool_reply: 'Ждёт ответа инструмента Harness или следующего хода',
   turn: 'Уйдёт после текущего хода',
 }[wait ?? ''] ?? 'Сохранено в очереди')
 
@@ -150,8 +156,8 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
   }
 }
 
-export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false) {
-  const o: Outgoing = { id: crypto.randomUUID(), sessionId, text, deliveryMode, force, checking: true, error: null }
+export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false) {
+  const o: Outgoing = { id: crypto.randomUUID(), sessionId, text, deliveryMode, force, cut, checking: true, error: null }
   put([...list, o])
   window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
   return reconcile(o, false, true)

@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { HistoryList } from '../components/HistoryList'
 import { ClipboardCopy, Ellipsis, FolderOpen, FolderTree, GitBranch, GitCompareArrows, House, MessageSquare, MessageSquarePlus, SquareTerminal } from 'lucide-react'
 import { openSession, openTask, sessionWorktree, showPanel, useFeature, useStore, wtKey } from '../store'
-import { basename, relTime, statusLabel } from '../lib/format'
+import { basename, relTime, shortHash, statusLabel } from '../lib/format'
 import { newChat, newTerminal, workspaceFor } from '../lib/actions'
 import { useGit } from '../lib/git'
 import { useNow } from '../lib/useNow'
@@ -29,6 +29,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
   const wt = wsId ? worktrees[wsId]?.find((w) => wtKey(w.path) === p) : undefined
   const main = wt?.main ?? (!!ws && wtKey(ws.path) === p)
   const branch = git?.status?.branch ?? wt?.branch ?? null
+  const createdFrom = wt?.meta?.createdFrom
   const changed = git?.status?.files.filter((f) => !f.service).length ?? 0
 
   const here = useMemo(() => {
@@ -152,6 +153,14 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
         <Disclosure summary={<h2>Путь к папке</h2>}>
           <div className="wt-home-path mono">{cwd}</div>
         </Disclosure>
+        {wt && !main && !wt.orphan && <Disclosure summary={<h2>Исходная точка рабочего дерева</h2>}>
+          <div className="wt-home-path">
+            {createdFrom ? <>
+              <code>{createdFrom.ref.replace(/^refs\/(heads|remotes|tags)\//, '')}</code>
+              {' · '}<code tabIndex={0} data-tip={createdFrom.commit}>{shortHash(createdFrom.commit)}</code>
+            </> : 'Исходная ветка не записана.'}
+          </div>
+        </Disclosure>}
         {historyOn && <Disclosure summary={<h2>История GigaCode</h2>}><HistoryList cwd={cwd} /></Disclosure>}
       </section>
 

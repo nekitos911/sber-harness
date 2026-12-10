@@ -2,7 +2,7 @@ import { baseId, catalogueHit } from './models.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { documentationOnly } from './workflow-intent.js';
 import { canWriteSdd, documentCycle } from './sdd-cycle.js';
-import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
+import { FULL_ACCESS_MODES, routedApprovalMode, routedCoordinator } from './launchers.js';
 
 const approvalRank = (mode) => FULL_ACCESS_MODES.includes(mode) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(mode);
 
@@ -22,12 +22,12 @@ export function executionPolicy(config, { caller, agent, requested, readOnly = f
   return { mode, readOnly: restriction };
 }
 
-export function nativeWorkerGrade(agentConfig, profile, readOnly, known = new Set()) {
+export function nativeWorkerGrade(agentConfig, profile, readOnly, known = new Set(), roleGrade = null) {
   const grades = agentConfig?.settings?.agents?.modelGrades || {};
-  const order = readOnly ? ['explore', 'fast']
+  const order = readOnly ? [roleGrade, 'explore', 'fast']
     : profile === 'STRICT' ? ['senior', 'strong']
       : profile === 'STANDARD' ? ['middle', 'default'] : ['fast'];
-  return order.find((grade) => grades[grade] && (!known.size || catalogueHit(known, grades[grade]))) ?? null;
+  return order.find((grade) => grade && grades[grade] && (!known.size || catalogueHit(known, grades[grade]))) ?? null;
 }
 
 export function reviewModelFamily(model) {
@@ -62,10 +62,10 @@ const SAFE_TOOLS = new Set([
 const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'submit_plan', 'revise_plan']);
 
 export function canCallTool(name, caller, { owner = false } = {}) {
+  if (name === 'workflow_read_source') return !!caller && caller.kind === 'chat' &&
+    !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.blindReview && !caller.acpRecovery;
   if (caller?.investigationOnly) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     (ACP_RECOVERY_TOOLS.has(name) || name === 'inspect_context' || name === 'ask');
-  if (name === 'workflow_read_source') return !!caller && caller.kind === 'chat' &&
-    !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.blindReview;
   if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review' ||
       name === 'workflow_skill' && caller.sddParticipant.stage === 'research');
@@ -86,7 +86,7 @@ export function canCallTool(name, caller, { owner = false } = {}) {
   if (documentationOnly(caller)) return ['whoami', 'read_chat_history', 'inspect_context', 'workspace_list', 'ask'].includes(name);
   if (caller.sddImplementationOwner && !nativeWork(caller)) return SAFE_TOOLS.has(name);
   if (nativeLead(caller)) return ROUTED_TOOLS.has(name) || name === 'worker_start';
-  if (caller.routingId) {
+  if (routedCoordinator(caller)) {
     return ROUTED_TOOLS.has(name);
   }
   if (caller.role === 'reviewer' || caller.plan?.access === 'read') return SAFE_TOOLS.has(name);

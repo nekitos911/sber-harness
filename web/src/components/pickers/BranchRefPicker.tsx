@@ -38,14 +38,17 @@ export function BranchRefPicker({ cwd, label, value, onChange, worktree = false,
       seen.add(ref)
       items.push({ key: ref, text: title, group, node: <span className="option-label" data-mono>{title}</span>, onSelect: () => pick(ref) })
     }
-    if (worktree) add('HEAD', '', data?.current ? `HEAD · ${data.current}` : 'HEAD · текущая версия')
+    if (worktree) {
+      add('', '', 'База проекта')
+      add('HEAD', '', data?.current ? `HEAD · ${data.current}` : 'HEAD · текущая версия')
+    }
     for (const ref of suggested) add(ref, 'Предложенные')
     for (const b of data?.branches ?? []) add(b.name, b.remote ? 'Удалённые' : 'Локальные')
   }
   return <>
     <button ref={button} type="button" className="select-trigger select-lg" disabled={!cwd} aria-label={label} aria-haspopup="listbox"
       aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span className="select-value">{worktree && (!value || value === 'HEAD') ? 'Текущая версия (HEAD)' : value || 'Выбрать ветку'}</span><ChevronDown className="select-chev" aria-hidden />
+      <span className="select-value">{worktree && value === 'HEAD' ? 'Текущая версия (HEAD)' : value || (worktree ? 'База проекта' : 'Выбрать ветку')}</span><ChevronDown className="select-chev" aria-hidden />
     </button>
     <Popover anchor={button} open={open} onClose={() => setOpen(false)} matchWidth role="presentation">
       <ComboList label={label} placeholder={worktree ? 'Найти ветку, ввести тег или SHA…' : 'Найти ветку…'} items={items}

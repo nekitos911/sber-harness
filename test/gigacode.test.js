@@ -7,12 +7,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CODE_ROOT } from '../server/config.js';
-import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings } from '../server/launchers.js';
+import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings, startupNote } from '../server/launchers.js';
 import { resolveShell } from '../server/config.js';
 import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, gitIn, waitFor, waitPidGone } from './helpers.js';
 
 const IDENTITY = 'ab'.repeat(32);
+
+test('startup progress omits the ACP deprecation notice and preserves a real warning without ANSI', () => {
+  const deprecated = '\x1b[33m⚠ Warning: --experimental-acp is deprecated and will be removed in a future release. Please use --acp.\x1b[0m';
+  assert.equal(startupNote(deprecated), null);
+  assert.equal(startupNote('\x1b[31mMCP connection timed out\x1b[0m\r\n' + deprecated), 'MCP connection timed out');
+  assert.equal(startupNote(deprecated + '\nError: unknown argument --experimental-acp'), 'Error: unknown argument --experimental-acp');
+});
 const root = tmpDir();
 // the real layout (docs/GIGACODE-FACTS.md): ROOT\bin\gigacode.cmd, ROOT\runtime\node\node.exe, ROOT\lib\cli-entry.js
 const ROOT = path.join(root, 'Program Files тест', '.gigacode');

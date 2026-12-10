@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent 
 import { Bot, Ellipsis, ExternalLink, FolderGit2, GitMerge, GitPullRequest, ListFilter, MessageSquare, PanelRight, Search, TriangleAlert, XCircle } from 'lucide-react'
 import { getState, openPr, openTask, useFeature, useStore } from '../store'
 import { useVisibleRefresh } from '../lib/useVisibleRefresh'
-import { PrPage, pendingYourReview, prAction, prStanding, REVIEW_ICON, REVIEW_TIP, usePrWork } from './PrPage'
+import { PrPage, pendingYourReview, prAction, prStanding, REVIEW_ICON, REVIEW_TIP, reviewerStatusKnown, usePrWork } from './PrPage'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { ConnectPullRequests } from '../components/ConnectPullRequests'
 import { loadPrsMine, prActionBlock, prsKey, type PrItem, type PrScope, type PrState } from '../lib/prsMine'
@@ -204,7 +204,7 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
     ...(actionsOn ? [
       {
         label: `Влить в ${it.base}`, icon: <GitMerge />, divider: true, disabled: !!blocked || it.mergeable === false, onSelect: () => prAction(it, 'merge'),
-        tip: blocked ?? (it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить'),
+        tip: blocked ?? (it.mergeable === false ? 'Сервис кода сообщает, что вливание недоступно' : undefined),
       },
       { label: 'Закрыть без вливания…', icon: <XCircle />, danger: true, disabled: !!blocked, tip: blocked ?? undefined, onSelect: () => prAction(it, 'decline') },
     ] : []),
@@ -220,14 +220,17 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
           <span>{it.repo}</span>
           <span className="mono" data-tip={`${it.head} → ${it.base}`} data-tip-trunc>{it.head} → {it.base}</span>
           {it.taskId && <button type="button" className="chip chip-mono" onClick={(e) => { stop(e); openTask(it.taskId!) }} data-tip="Открыть задачу">{it.taskKey ?? it.taskId}</button>}
-          {it.sessionId && <span className="chip pr-agent" data-tip="PR создал агент в harness"><Bot aria-hidden />агент</span>}
+          {it.sessionId && <span className="chip pr-agent" data-tip="С этим PR связан чат"><Bot aria-hidden />чат</span>}
         </span>
       </span>
       <span role="cell" className="pr-reviewers">
-        {it.reviewers.length ? it.reviewers.map((r) => {
+        {it.reviewers.length ? it.reviewers.map((r, i) => {
           const k = reviewKind(r.status)
           const Icon = REVIEW_ICON[k]
-          return <span key={r.name} className="chip pr-reviewer" data-k={k} data-tip={`${r.name}: ${REVIEW_TIP[k]} (${r.status})`}><Icon aria-hidden />{r.name}</span>
+          const known = reviewerStatusKnown(r.status)
+          return <span key={i} className="chip pr-reviewer" data-k={known ? k : undefined} data-tip={`${r.name ?? 'Ревьюер'}: ${known ? REVIEW_TIP[k] : 'статус неизвестен'}`}>
+            {known && <Icon aria-hidden />}{r.name ?? '—'}
+          </span>
         }) : <span className="muted">нет</span>}
       </span>
       <span role="cell" className="pr-standing-cell">

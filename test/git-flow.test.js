@@ -50,6 +50,28 @@ test('a child worktree starts at the task checkout commit', async () => {
   assert.equal(child.head, gitIn(parent.path, 'rev-parse', 'HEAD').trim());
 });
 
+test('git diff separates the index, checkout and committed branch changes', async () => {
+  const cwd = makeRepo(path.join(root, 'diff-scopes'));
+  gitIn(cwd, 'switch', '-qc', 'feature/review');
+  const file = path.join(cwd, 'README.md');
+  fs.writeFileSync(file, 'committed branch change\n');
+  gitIn(cwd, 'commit', '-qam', 'branch change');
+  fs.writeFileSync(file, 'staged change\n');
+  gitIn(cwd, 'add', '--', 'README.md');
+  fs.writeFileSync(file, 'working copy change\n');
+  const diff = (scope) => h.api('GET', '/api/git/diff?' + q(cwd, scope ? '&scope=' + scope : ''));
+  const index = await diff('staged');
+  assert.equal(index.status, 200);
+  assert.match(index.body.diff, /^\+staged change$/m);
+  assert.doesNotMatch(index.body.diff, /working copy change/);
+  assert.match((await diff()).body.diff, /^\+working copy change$/m);
+  const branch = await diff('base');
+  assert.equal(branch.status, 200);
+  assert.equal(branch.body.base, 'develop');
+  assert.match(branch.body.diff, /^\+committed branch change$/m);
+  assert.doesNotMatch(branch.body.diff, /staged change|working copy change/);
+});
+
 test('fs guard, git status/diff/commit/log', async () => {
   assert.equal(wsA.isGit, true);
   assert.equal((await h.api('PUT', '/api/fs/file', { cwd: plain, path: 'src/new.txt', content: 'hi\n' })).status, 200);

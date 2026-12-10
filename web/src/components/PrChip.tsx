@@ -21,7 +21,7 @@ export function PrChip({ pr }: { pr: TaskPr | PrInfo }) {
       <span className="num">#{pr.index}</span>
       <span>{PR_STATE[pr.state]}</span>
       {review && <span className="muted">{review}</span>}
-      {conflict && <span className="pr-warn"><TriangleAlert aria-hidden />конфликт</span>}
+      {conflict && <span className="pr-warn"><TriangleAlert aria-hidden />вливание недоступно</span>}
       <ExternalLink className="pr-open" aria-hidden />
     </a>
   )
@@ -36,7 +36,7 @@ export function PrCard({ pr }: { pr: PrInfo }) {
       <div className="pr-card-head">
         <PrGlyph pr={pr} />
         <span className="ellipsis">#{pr.index} · {PR_STATE[pr.state]}{review ? ` · ${review.replace('на ревью', 'ревью')}` : ''}</span>
-        {conflict && <TriangleAlert className="pr-warn-ico" aria-label="конфликт" data-tip="Есть конфликт с базовой веткой" />}
+        {conflict && <TriangleAlert className="pr-warn-ico" aria-label="Вливание недоступно" data-tip="Сервис кода сообщает, что вливание недоступно" />}
         <a className="icon-btn icon-btn-sm pr-card-open" href={pr.url} target="_blank" rel="noreferrer noopener" aria-label="Открыть PR" data-tip="Открыть PR в новой вкладке"><ExternalLink /></a>
       </div>
       <p className="pr-card-title ellipsis" data-tip={`${pr.title}\nв ${pr.base}`}>{pr.title}</p>

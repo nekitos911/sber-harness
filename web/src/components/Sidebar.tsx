@@ -1,26 +1,26 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowUp, Bot, Check, CircleHelp, ClipboardCheck, ChevronDown, Ellipsis, Folder, FolderTree, TriangleAlert, GitCompareArrows, GitPullRequest, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, MessageCircle, MessageSquarePlus, Moon, Play, Search, Settings, SquareKanban, SquareTerminal, Sun, X } from 'lucide-react'
-import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, openWorktreeOverview, setState, showPanel, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
+import { ArrowUp, Bot, Check, CircleHelp, ClipboardCheck, ChevronDown, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, MessageCircle, MessageSquarePlus, Moon, Play, Search, Settings, SquareKanban, SquareTerminal, Sun, X } from 'lucide-react'
+import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, setState, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
 import { archiveSession, dismissSession, renameSession, sessionMenu, unseenDone, unseenReply } from '../lib/sessionActions'
 import { loadWorktrees, sameJson } from '../ws'
 import { api } from '../api'
 import { runJob } from '../lib/jobs'
 import { useCurrentTool, useStateLine } from '../lib/live'
-import { dur, sessionVisualState } from '../lib/sessionState'
+import { dur, sessionIndicatorState, sessionVisualState } from '../lib/sessionState'
 import { modelLabel, normModels, useSettings } from '../lib/agents'
 import { sidebarModel, standaloneRegistryAgents } from '../lib/sidebarAgents'
 import { isLegacyArchivedSubagent, showFinishedSubagents, splitSubagents } from '../lib/finishedSubagents'
 import { basename, plural, relTime, subTitle, tokens } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { newChat } from '../lib/actions'
-import type { Session, Task, Workspace, Worktree } from '../types'
+import type { Session, SubAgent, Task, Workspace, Worktree } from '../types'
 import { compareChats, compareRows, filteredOut, keepOrder, matchesProject, moveTo, orderProjects, pinnedChats, prGroup, PR_GROUPS, staleChat, statusGroup, STATUS_GROUPS, turnStarts, type SbPrefs, type SortBy, type TurnStarts } from '../lib/sidebarPrefs'
 import type { VisualState } from '../lib/sessionState'
 import { loadPr } from '../lib/pr'
 import { setSbPrefs, useSbPrefs, WorkspaceParams } from './WorkspaceParams'
 import { Skeleton, StatusIcon, SubStateIcon, statusText } from './bits'
 import { Button, isMenuKey, Menu, Popover } from './ui'
-import { ideEnabled, isUnread, projectMenu, setUnread, worktreeMenu } from './WorktreeMenu'
+import { ideEnabled, isUnread, projectMenu, worktreeMenu } from './WorktreeMenu'
 import { useNow } from '../lib/useNow'
 import { useRail } from '../lib/useMedia'
 import { doneForReview, listedChat, pendingCount, unreadCount } from '../lib/pending'
@@ -78,6 +78,8 @@ export function Sidebar() {
     sessions.filter(isLegacyArchivedSubagent))
   }, [sessions, filtering, search, allWorktrees, workspaces, leaving, sbp, openTab, ageMinute])
   const rootWs = workspaces.find((w) => w.kind === 'root')
+  const configuredRoot = settings?.workspaces?.root
+  const chatRoot = configuredRoot && rootWs && wtKey(configuredRoot) === wtKey(rootWs.path) ? rootWs : undefined
   const projects = workspaces.filter((w) => w.kind !== 'root')
   const prefs = sbp
   // Nothing changes place under the pointer: the order catches up when it leaves the tree.
@@ -119,15 +121,23 @@ export function Sidebar() {
     return (!prefs.showCli && s.origin === 'cli') || (openTab !== `s:${s.id}` && staleChat(prefs, s, ageMinute * 60000))
   }).length : 0
   const grouped = prefs.group !== 'project' && !filtering
-  // «Порядок проектов → Вручную»: drag a project row, or Alt+↑/↓ on it.
+  // «Порядок проектов → Вручную»: drag the grip, or use Alt+↑/↓ on the title.
   const manual = prefs.order === 'manual' && prefs.group === 'project' && !filtering
   const ids = ordered.map((w) => w.id)
+  const draggingProject = useRef<string | null>(null)
   const drag = (ws: Workspace) => {
-    if (!manual) return undefined
+    if (!manual || shownProjects.length < 2) return undefined
     const index = shownProjects.indexOf(ws)
     const canStep = (dir: -1 | 1) => !!shownProjects[index + dir]
     return {
       canStep,
+      start: () => { draggingProject.current = ws.id },
+      finish: () => { draggingProject.current = null },
+      dropSide: () => {
+        const from = ids.indexOf(draggingProject.current ?? '')
+        const to = ids.indexOf(ws.id)
+        return from === to || from < 0 ? null : from < to ? 'after' as const : 'before' as const
+      },
       onMove: (id: string) => setSbPrefs({ projectOrder: moveTo(ids, id, ws.id) }),
       onStep: (dir: -1 | 1) => {
         if (canStep(dir)) setSbPrefs({ projectOrder: moveTo(ids, ws.id, shownProjects[index + dir].id) })
@@ -144,6 +154,7 @@ export function Sidebar() {
       </div>
 
       <div className="nav">
+        <SidebarNewChat root={chatRoot} />
         <NavItem screen="home" icon={<House />} label="Главная" />
         <NavItem screen="board" icon={<SquareKanban />} label="Задачи" />
         <NavItem
@@ -165,7 +176,7 @@ export function Sidebar() {
       <SidebarSearch.Provider value={search}><MixedAgents.Provider value={new Set(tree.all.map((x) => x.agent)).size > 1}>
       <HoldOrder.Provider value={hold}><MadeBy.Provider value={madeBy}>
       <div className="tree" aria-label="Проекты и сессии" onPointerEnter={() => setHold(true)} onPointerLeave={() => setHold(false)}>
-        <PinnedSection sessions={sessions} workspaces={workspaces} worktrees={allWorktrees} />
+        <PinnedSection sessions={sessions} workspaces={workspaces} worktrees={allWorktrees} tree={tree} />
         {!filtering && <AttentionSection tree={tree} />}
         {!filtering && <WorkingSection tree={tree} sessions={sessions} />}
         {rootWs && prefs.folders && (!filtering || searchHit(rootWs)) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
@@ -186,12 +197,7 @@ export function Sidebar() {
           </>
         ) : shownProjects.map((ws) => <ProjectNode key={ws.id} ws={ws} tree={tree} query={search} activeTab={openTab} drag={drag(ws)} />)}
         {filtering && shownProjects.length === 0 && <div className="tree-note">Проекты не найдены</div>}
-        {tree.loose.length > 0 && (
-          <div className="tree-group">
-            <div className="tree-note">Вне проектов</div>
-            {tree.loose.map((s) => <SessionNode key={s.id} s={s} kids={tree.kids} base={1} />)}
-          </div>
-        )}
+        {tree.loose.length > 0 && <OutsideProjects tree={tree} activeTab={openTab} />}
         {tree.system.length > 0 && <SystemGroup sessions={tree.system} />}
         {workspaces.length === 0 && (
           <div className="sb-empty">
@@ -311,6 +317,21 @@ async function refreshWorktrees(ids: string[]) {
   })
 }
 
+function SidebarNewChat({ root }: { root?: Workspace }) {
+  const folders = useFeature('folders')
+  const label = root ? 'Новый чат' : 'Новый чат…'
+  return <button type="button" className="nav-item sb-new-chat" aria-label={root ? 'Новый чат в общей папке' : label}
+    aria-description={root?.path} data-tip={root ? `Новый чат в общей папке\n${root.path}` : label}
+    onClick={() => {
+      if (root) void newChat({ cwd: root.path, workspaceId: root.id })
+      else openDialog({ kind: folders ? 'folder-chat' : 'chat' })
+    }}>
+    <MessageSquarePlus aria-hidden />
+    <span className="sb-new-chat-label">{label}</span>
+    {root && <span className="sb-new-chat-place ellipsis">Общая папка</span>}
+  </button>
+}
+
 function NavItem({ screen, icon, label, end }: { screen: Screen; icon: ReactNode; label: string; end?: ReactNode }) {
   const active = useStore((s) => s.view.kind === 'screen' && s.view.screen === screen)
   const rail = useRail() // icons only: the name comes as a tooltip
@@ -344,8 +365,14 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
   // A known worktree decides the project (a folder workspace may contain another project's worktrees).
   const byPath = new Map<string, string>()
   for (const [id, list] of Object.entries(worktrees)) for (const w of list) byPath.set(wtKey(w.path), id)
+  for (const ws of workspaces) if (ws.kind !== 'root') byPath.set(wtKey(ws.path), ws.id)
   const paths = [...byPath.keys()]
-  const owner = (s: Session) => { const w = worktreeOf(s, paths); return (w && byPath.get(w)) ?? s.workspaceId }
+  const projectIds = new Set(workspaces.map((w) => w.id))
+  const owner = (s: Session) => {
+    const w = worktreeOf(s, paths)
+    const id = (w && byPath.get(w)) || s.workspaceId
+    return id && projectIds.has(id) ? id : null
+  }
   const system = sessions.filter((s) => s.system)
   const listed = sessions.filter((s) => !s.system)
   const terminals = listed.filter((s) => s.kind === 'terminal')
@@ -471,14 +498,14 @@ const AttentionRow = memo(function AttentionRow({ s, where, state, signal }: { s
 })
 
 /** «Закреплённые»: the chats the person pinned (chat menu → «Закрепить вверху»), in the order they were pinned. */
-function PinnedSection({ sessions, workspaces, worktrees }: {
-  sessions: Session[]; workspaces: Workspace[]; worktrees: Record<string, Worktree[]>
+function PinnedSection({ sessions, workspaces, worktrees, tree }: {
+  sessions: Session[]; workspaces: Workspace[]; worktrees: Record<string, Worktree[]>; tree: Tree
 }) {
   const list = pinnedChats(sessions)
   const trees = new Map<string, { ws: Workspace; wt: Worktree }>()
   for (const ws of workspaces) {
     for (const wt of worktrees[ws.id] ?? []) {
-      if (wt.meta?.pinned) trees.set(wtKey(wt.path), { ws, wt })
+      if (wt.meta?.pinned && !wt.orphan) trees.set(wtKey(wt.path), { ws, wt })
     }
   }
   if (!list.length && !trees.size) return null
@@ -486,27 +513,13 @@ function PinnedSection({ sessions, workspaces, worktrees }: {
     <section className="attention attention-pin" aria-label="Закреплённые">
       <div className="attention-head"><Pin aria-hidden />Закреплённые</div>
       {list.map((s) => <SessionRow key={s.id} s={s} nested={false} level={0} />)}
-      {[...trees].map(([key, { ws, wt }]) => <PinnedWorktree key={key} ws={ws} wt={wt} />)}
+      {[...trees].map(([key, { ws, wt }]) => {
+        const here = tree.roots.filter(s => tree.owner(s) === ws.id && worktreeOf(s, [key]) === key)
+        const terminals = tree.terminals.filter(s => tree.owner(s) === ws.id && worktreeOf(s, [key]) === key)
+        return <WorktreeRow key={key} ws={ws} wt={wt} sessions={here} terminals={terminals} dup={false}
+          kids={tree.kids} active={false} states={withKids(here, tree.kids).map(sessionVisualState)} project={ws.name} pinned />
+      })}
     </section>
-  )
-}
-
-function PinnedWorktree({ ws, wt }: { ws: Workspace; wt: Worktree }) {
-  const [menu, setMenu] = useState(false)
-  const anchor = useRef<HTMLButtonElement>(null)
-  const activeCwd = useActiveCwd()
-  return (
-    <div className="tree-row pinned-worktree" data-tip={wt.path}
-      onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}>
-      <button ref={anchor} type="button" className="project-target" aria-current={activeCwd && wtKey(activeCwd) === wtKey(wt.path) ? 'true' : undefined}
-        onClick={() => openWorktree(wt.path)} onKeyDown={(e) => { if (isMenuKey(e)) { e.preventDefault(); setMenu(true) } }}>
-        <GitBranch aria-hidden /><span className="label">{wt.meta?.label || wt.branch || basename(wt.path)}</span>
-        <span className="tree-path ellipsis">{ws.name}</span>
-      </button>
-      <RowAction label="Действия с рабочим деревом" icon={<Ellipsis />} expanded={menu} onClick={() => setMenu(true)} />
-      <Menu anchor={anchor} open={menu} onClose={() => setMenu(false)} items={menu ? worktreeMenu(ws, wt, undefined, ideEnabled()) : []}
-        label="Рабочее дерево" placement="bottom-end" />
-    </div>
   )
 }
 
@@ -553,6 +566,41 @@ function WorkingSection({ tree, sessions }: { tree: Tree; sessions: Session[] })
   )
 }
 
+function SidebarDisclosure({ id, label, count, level, defaultOpen = false, current, children }: {
+  id: string; label: string; count: number; level: number; defaultOpen?: boolean; current?: boolean; children: ReactNode
+}) {
+  const query = useContext(SidebarSearch)
+  const [choice, setChoice] = useState(() => loadDraft<boolean>(id))
+  const [searchFold, setSearchFold] = useState<string>()
+  const open = query ? searchFold !== query : choice ?? defaultOpen
+  const region = `sidebar-group-${encodeURIComponent(id)}`
+  const toggle = () => {
+    if (query) setSearchFold(open ? query : undefined)
+    else { setChoice(!open); saveDraft(id, !open) }
+  }
+  return (
+    <div className="tree-group sb-disclosure" data-current={current && !open || undefined}>
+      <button type="button" className="tree-row tree-more sb-disclosure-trigger" style={depth(level)}
+        aria-expanded={open} aria-controls={region} aria-description={current && !open ? 'Содержит открытый чат' : undefined} onClick={toggle}>
+        {open ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+        <span className="label">{label}</span><span className="sb-disclosure-count num">{count}</span>
+      </button>
+      <div id={region} role="group" aria-label={label} hidden={!open}>
+        {open && children}
+      </div>
+    </div>
+  )
+}
+
+function OutsideProjects({ tree, activeTab }: { tree: Tree; activeTab: string | null }) {
+  const current = withKids(tree.loose, tree.kids).some(s => activeTab === `s:${s.id}`)
+  return (
+    <SidebarDisclosure id="sb:outside" label="Вне проектов" count={tree.loose.length} level={0} defaultOpen current={current}>
+      {tree.loose.map(s => <SessionNode key={s.id} s={s} kids={tree.kids} base={1} />)}
+    </SidebarDisclosure>
+  )
+}
+
 /** «Служебное»: harness-internal sessions (login terminal, discovery), folded at the bottom, never under a project. */
 function SystemGroup({ sessions }: { sessions: Session[] }) {
   const [open, setOpenState] = useState(() => loadDraft<boolean>('sb:system') ?? false)
@@ -592,7 +640,7 @@ interface WtRow {
 }
 
 /** A project's worktree rows: the sessions and terminals in each, and what the sorts, filters and groups need. */
-function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tree, tasks: Task[], activeCwd: string | null, now: number, activeTab?: string | null): WtRow[] {
+function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tree, tasks: Task[], activeCwd: string | null, now: number): WtRow[] {
   const mine = tree.roots.filter((s) => tree.owner(s) === ws.id)
   const all = tree.all.filter((s) => tree.owner(s) === ws.id)
   const myTerminals = tree.terminals.filter((t) => tree.owner(t) === ws.id)
@@ -605,7 +653,7 @@ function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tr
   // Same branch name twice (two clones, two «main»s): the folder tells them apart.
   const names = new Map<string, number>()
   for (const w of list) { const n = w.meta?.label || w.branch || basename(w.path); names.set(n, (names.get(n) ?? 0) + 1) }
-  return list.map((wt) => {
+  return list.flatMap((wt) => {
     const here = mine.filter((s) => placeOf(s) === wtKey(wt.path))
     const terms = myTerminals.filter((t) => placeOf(t) === wtKey(wt.path))
     const hosted = all.filter((s) => placeOf(s) === wtKey(wt.path))
@@ -615,7 +663,7 @@ function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tr
     const attention = states.some((v) => ATTENTION.has(v))
     const maker = wt.meta?.createdBySession
     const nestedTree = (wt.meta?.createdBy ?? wt.createdBy) === 'agent' && maker && listedSessions.has(maker) &&
-      !wt.main && !wt.orphan && !wt.meta?.pinned && (!active || hosted.some(s => activeTab === 's:' + s.id)) &&
+      !wt.main && !wt.orphan && !wt.meta?.pinned &&
       !here.length && !terms.length && hosted.length > 0 &&
       hosted.every(s => {
         const visited = new Set<string>()
@@ -625,16 +673,17 @@ function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tr
         }
         return false
       })
-    return {
+    if (nestedTree) return []
+    return [{
       ws, wt, here, hosted, terms, states, task, active, attention,
       dup: (names.get(wt.meta?.label || wt.branch || basename(wt.path)) ?? 0) > 1,
-      matters: !nestedTree && worktreeMatters(wt, hosted, wt.taskStatus ?? task?.status, active, now, terms.length),
+      matters: worktreeMatters(wt, hosted, wt.taskStatus ?? task?.status, active, now, terms.length),
       rank: attention ? 0 : states.some((v) => BUSY.has(v)) ? 1 : 2,
       last: hosted.length ? Math.max(...hosted.map(tree.turnAt)) : wt.lastActivityAt ?? 0, // chats: by turn starts, not each event
       name: wt.meta?.label || basename(wt.path),
       created: wt.meta?.createdAt ?? (hosted.length ? Math.min(...hosted.map((s) => s.createdAt)) : 0),
       changes: wt.dirty ?? 0,
-    }
+    }]
   })
 }
 
@@ -652,7 +701,6 @@ function arrange(rows: WtRow[], p: SbPrefs): WtRow[] {
 /** «Группировать по»: Нет (one list), Статус or PR — every repository's worktrees together, its name beside each. */
 function GroupedWorktrees({ projects, tree }: { projects: Workspace[]; tree: Tree }) {
   const prefs = useSbPrefs()
-  const activeTab = useStore(activeTabOfView)
   const worktrees = useStore((s) => s.worktrees)
   const tasks = useStore((s) => s.tasks)
   const prs = useStore((s) => s.prs)
@@ -663,8 +711,8 @@ function GroupedWorktrees({ projects, tree }: { projects: Workspace[]; tree: Tre
   useEffect(() => {
     for (const id of key.split(',').filter(Boolean)) if (!(id in getState().worktrees)) void loadWorktrees(id).then(() => loadWorktrees(id, true))
   }, [key])
-  const allRows = useMemo(() => projects.flatMap((ws) => worktreeRows(ws, worktrees[ws.id], tree, tasks, activeCwd, now, activeTab)),
-    [projects, worktrees, tree, tasks, activeCwd, now, activeTab])
+  const allRows = useMemo(() => projects.flatMap((ws) => worktreeRows(ws, worktrees[ws.id], tree, tasks, activeCwd, now)),
+    [projects, worktrees, tree, tasks, activeCwd, now])
   const rows = useHeld(useMemo(() => more ? allRows.slice().sort(compareRows(prefs.sort)) : arrange(allRows, prefs),
     [allRows, more, prefs]), (r) => r.wt.path, useContext(HoldOrder))
   const prOf = (r: WtRow) => {
@@ -707,7 +755,10 @@ function GroupedWorktrees({ projects, tree }: { projects: Workspace[]; tree: Tre
 
 function ProjectNode({ ws, tree, query, drag, activeTab }: {
   ws: Workspace; tree: Tree; query?: string; activeTab?: string | null
-  drag?: { canStep: (dir: -1 | 1) => boolean; onMove: (id: string) => void; onStep: (dir: -1 | 1) => void } // «Порядок проектов → Вручную»
+  drag?: {
+    canStep: (dir: -1 | 1) => boolean; onMove: (id: string) => void; onStep: (dir: -1 | 1) => void
+    start: () => void; finish: () => void; dropSide: () => 'before' | 'after' | null
+  }
 }) {
   const mine = tree.roots.filter((s) => tree.owner(s) === ws.id)
   const activeCwd = useActiveCwd()
@@ -730,9 +781,14 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const [chatLimit, setChatLimit] = useState(CHAT_PREVIEW)
   const [searchFold, setSearchFold] = useState<string>()
   useEffect(() => { setSearchFold(undefined) }, [query])
+  const plain = isFolder(ws)
+  const current = !!activeCwd && wtKey(activeCwd) === wtKey(ws.path) && (plain || overview)
+  const canExpand = !plain || mine.length > 0
+  const contentId = `project-children-${encodeURIComponent(ws.id)}`
   const filtering = !!query
-  const expanded = filtering ? searchFold !== query : open
+  const expanded = canExpand && (filtering ? searchFold !== query : open)
   const toggle = () => {
+    if (!canExpand) return
     if (filtering) setSearchFold(expanded ? query : undefined)
     else { setChoice(!open); saveDraft(`sb:open:${ws.id}`, !open); setChatLimit(CHAT_PREVIEW) }
   }
@@ -740,11 +796,14 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const setMore = (v: boolean) => { setMoreChoice(v); saveDraft(`sb:more:${ws.id}`, v || null) }
   const [menu, setMenu] = useState(false)
   const projRow = useRef<HTMLButtonElement>(null)
-  const moveProject = (dir: -1 | 1) => {
+  const menuAnchor = useRef<HTMLButtonElement | null>(null)
+  const openMenu = (anchor: HTMLButtonElement | null) => { menuAnchor.current = anchor; setMenu(true) }
+  const dragHandle = useRef<HTMLButtonElement>(null)
+  const [sortMenu, setSortMenu] = useState(false)
+  const moveProject = (dir: -1 | 1, focused: HTMLButtonElement) => {
     drag?.onStep(dir)
-    projRow.current?.focus({ preventScroll: true })
+    requestAnimationFrame(() => focused.focus({ preventScroll: true }))
   }
-  const plain = isFolder(ws)
   const loaded = worktrees !== undefined
 
   const prefs = useSbPrefs()
@@ -755,17 +814,18 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
     if (expanded && ws.isGit && !plain) void loadWorktrees(ws.id).then(() => loadWorktrees(ws.id, true)) // rows at once, badges next
   }, [expanded, ws.id, ws.isGit, plain, sig])
 
-  const allRows = useMemo(() => plain || !expanded ? [] : worktreeRows(ws, worktrees, tree, tasks, activeCwd, now, activeTab), [plain, expanded, ws, worktrees, tree, tasks, activeCwd, now, activeTab])
+  const allRows = useMemo(() => plain || !expanded ? [] : worktreeRows(ws, worktrees, tree, tasks, activeCwd, now), [plain, expanded, ws, worktrees, tree, tasks, activeCwd, now])
   const rows = useHeld(useMemo(() => moreChoice ? allRows.slice().sort(compareRows(prefs.sort)) : arrange(allRows, prefs),
     [allRows, moreChoice, prefs]), (r) => r.wt.path, useContext(HoldOrder))
   const projectMatch = !!query && matchesProject(ws, query)
-  const visible = filtering && !projectMatch ? rows.filter((r) => r.here.length > 0)
-    : moreChoice ? rows : rows.filter((r) => r.matters)
+  const visible = (filtering && !projectMatch ? rows.filter((r) => r.here.length > 0)
+    : moreChoice ? rows : rows.filter((r) => r.matters))
+    .toSorted((a, b) => Number(b.wt.main) - Number(a.wt.main))
   const hidden = filtering && !projectMatch ? 0 : allRows.length - arrange(allRows, prefs).filter((r) => r.matters).length
 
   const folder = basename(ws.path) || ws.path
   const name = isRoot ? `Чаты в ${folder}` : ws.name
-  const target = `${plain ? 'Открыть обзор папки' : 'Открыть обзор проекта'}\n${ws.path}`
+  const chatLabel = isRoot ? 'Новый чат в общей папке' : `Новый чат в проекте «${name}»`
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
   const preview = plain && expanded && mine.length > limit
     ? mine.filter((chat, i) => i < limit || (activeTab && withKids([chat], tree.kids).some((s) => activeTab === `s:${s.id}`)))
@@ -775,23 +835,32 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   return (
     <div className="tree-group" data-open={expanded || undefined} data-root={isRoot || undefined}>
       <div className="tree-row tree-project" data-tip={ws.path}
-        draggable={!!drag}
-        onDragStart={drag && ((e) => { e.dataTransfer.setData(DRAG_TYPE, ws.id); e.dataTransfer.effectAllowed = 'move' })}
-        onDragOver={drag && ((e) => { if (e.dataTransfer.types.includes(DRAG_TYPE)) { e.preventDefault(); e.currentTarget.dataset.dropOver = '' } })}
-        onDragLeave={drag && ((e) => { delete e.currentTarget.dataset.dropOver })}
+        data-actions-visible={current || menu || (isRoot && !canExpand) || undefined} data-sort-open={sortMenu || undefined}
+        onDragOver={drag && ((e) => {
+          const side = drag.dropSide()
+          if (!side || !e.dataTransfer.types.includes(DRAG_TYPE)) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+          e.currentTarget.dataset.dropOver = side
+        })}
+        onDragLeave={drag && ((e) => {
+          if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) delete e.currentTarget.dataset.dropOver
+        })}
         onDrop={drag && ((e) => { e.preventDefault(); delete e.currentTarget.dataset.dropOver; const id = e.dataTransfer.getData(DRAG_TYPE); if (id && id !== ws.id) drag.onMove(id) })}
-        style={depth(0)} onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}>
-        <button type="button" className="caret project-fold" aria-expanded={expanded}
-          aria-controls={expanded ? `project-children-${encodeURIComponent(ws.id)}` : undefined}
+        style={depth(0)} onContextMenu={(e) => { e.preventDefault(); openMenu(projRow.current) }}>
+        {canExpand ? <button type="button" className="caret project-fold" aria-expanded={expanded}
+          aria-controls={contentId}
           aria-label={`${expanded ? 'Свернуть' : 'Раскрыть'} проект «${name}»`} onClick={toggle}>
           <ChevronRight className="chev" aria-hidden />
-        </button>
-        <button ref={projRow} type="button" className="project-target" data-tip={target} aria-description={target}
-          aria-current={overview && activeCwd && wtKey(activeCwd) === wtKey(ws.path) ? 'true' : undefined}
-          onClick={() => openWorktreeOverview(ws.path)}
+        </button> : <span className="project-fold" aria-hidden />}
+        <button ref={projRow} type="button" className="project-target" data-tip={ws.path} aria-description={ws.path}
+          aria-expanded={canExpand ? expanded : undefined} aria-controls={canExpand ? contentId : undefined}
+          aria-disabled={!canExpand || undefined}
+          aria-current={current ? 'location' : undefined}
+          onClick={toggle}
           onKeyDown={(e) => {
-            if (drag && e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); drag.onStep(e.key === 'ArrowUp' ? -1 : 1); return }
-            if (isMenuKey(e)) { e.preventDefault(); setMenu(true) }
+            if (drag && e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); moveProject(e.key === 'ArrowUp' ? -1 : 1, e.currentTarget); return }
+            if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) }
           }}
           aria-keyshortcuts={drag ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}>
           {plain ? <Folder aria-hidden /> : <FolderGit2 aria-hidden />}
@@ -799,21 +868,49 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
         </button>
         {!expanded && <RowSummary sessions={withKids(mine, tree.kids)} />}
         {plain && myTerminals.length > 0 && <TerminalCount terminals={myTerminals} />}
-        <RowAction label={`Действия с проектом «${name}»`} icon={<Ellipsis />} expanded={menu} onClick={() => setMenu(true)} />
+        {drag && <button ref={dragHandle} type="button" className="icon-btn sb-project-drag" draggable
+          aria-label={`Изменить порядок проекта «${name}»`} aria-haspopup="menu" aria-expanded={sortMenu}
+          data-tip="Изменить порядок проекта"
+          onClick={() => setSortMenu(!sortMenu)}
+          onDragStart={(e) => {
+            setSortMenu(false)
+            drag.start()
+            e.dataTransfer.setData(DRAG_TYPE, ws.id)
+            e.dataTransfer.effectAllowed = 'move'
+            const row = e.currentTarget.parentElement
+            if (row) {
+              row.dataset.dragging = ''
+              const rect = row.getBoundingClientRect()
+              e.dataTransfer.setDragImage(row, Math.round(e.clientX - rect.left), Math.round(e.clientY - rect.top))
+            }
+          }} onDragEnd={(e) => {
+            drag.finish()
+            const row = e.currentTarget.parentElement
+            if (row) delete row.dataset.dragging
+          }}>
+          <GripVertical aria-hidden />
+        </button>}
+        <span className="actions">
+          <RowAction label={chatLabel} tip={`${chatLabel}\n${ws.path}`} icon={<MessageSquarePlus />}
+            onClick={() => void newChat({ cwd: ws.path, workspaceId: ws.id })} />
+          <RowAction label={`Действия с проектом «${name}»`} icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
+        </span>
       </div>
-      <Menu anchor={projRow} open={menu} onClose={() => setMenu(false)}
-        items={menu ? projectMenu(ws, drag ? [
-          { label: 'Переместить выше', disabled: !drag.canStep(-1), onSelect: () => moveProject(-1) },
-          { label: 'Переместить ниже', disabled: !drag.canStep(1), onSelect: () => moveProject(1) },
-        ] : []) : []} label={`Проект ${ws.name}`} placement="bottom-end" />
-      {expanded && (
-        <div className="tree-children" id={`project-children-${encodeURIComponent(ws.id)}`}>
-          {plain && mine.length === 0 && <div className="tree-note" style={depth(1)}>Пока нет чатов</div>}
+      <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)}
+        items={menu ? projectMenu(ws) : []} label={`Проект ${ws.name}`} placement="bottom-end" />
+      {drag && sortMenu && <Menu anchor={dragHandle} open onClose={() => setSortMenu(false)}
+        items={([-1, 1] as const).filter(dir => drag.canStep(dir)).map(dir => ({
+          label: dir === -1 ? 'Переместить выше' : 'Переместить ниже',
+          onSelect: () => { if (dragHandle.current) moveProject(dir, dragHandle.current) },
+        }))} label={`Изменить порядок проекта «${name}»`} placement="bottom-end" />}
+      {canExpand && (
+        <div className="tree-children" id={contentId} hidden={!expanded}>
+          {expanded && <>
           {plain ? preview.map((s) => <SessionNode key={s.id} s={s} kids={tree.kids} base={1} />)
             : !loaded && ws.isGit ? <div className="tree-skel"><Skeleton rows={2} label="Загрузка рабочих деревьев…" /></div>
               : (
                 <>
-                  {visible.map((r) => <WorktreeNode key={r.wt.path} ws={ws} wt={r.wt} sessions={r.here} terminals={r.terms} dup={r.dup} kids={tree.kids} active={r.active} states={r.states} />)}
+                  {visible.map((r) => <WorktreeNode key={r.wt.path} ws={ws} wt={r.wt} sessions={r.here} terminals={r.terms} dup={r.dup} kids={tree.kids} active={r.active && !current} states={r.states} />)}
                   {hidden > 0 && (
                     <button type="button" className="tree-row tree-more" style={depth(1)} aria-expanded={moreChoice} onClick={() => setMore(!moreChoice)}>
                       <Ellipsis aria-hidden />
@@ -828,6 +925,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
               Ещё {Math.min(CHAT_PAGE, hiddenChats)} из {hiddenChats}
             </button>
           )}
+          </>}
         </div>
       )}
     </div>
@@ -863,26 +961,29 @@ ${wt.path}`}>
   )
 }
 
-function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, project }: {
+function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, project, pinned = false }: {
   ws: Workspace; wt: Worktree; sessions: Session[]; terminals: Session[]; dup: boolean; kids: Map<string, Session[]>; active: boolean
   states: VisualState[]
   project?: string
+  pinned?: boolean
 }) {
   const changed = useStore((s) => s.git[wtKey(wt.path)]?.status?.files.filter((f) => !f.service).length ?? wt.dirty ?? 0)
   const task = useStore((s) => (wt.taskId ? s.tasks.find((t) => t.id === wt.taskId) : s.tasks.find((t) => !!wt.branch && t.branch === wt.branch)))
   const [menu, setMenu] = useState(false)
   const [errOpen, setErrOpen] = useState(false)
   const [unread, setUnreadState] = useState(() => isUnread(wt.path))
-  const row = useRef<HTMLDivElement>(null)
+  const title = useRef<HTMLButtonElement>(null)
+  const menuAnchor = useRef<HTMLButtonElement | null>(null)
+  const openMenu = (anchor: HTMLButtonElement | null) => { menuAnchor.current = anchor; setMenu(true) }
   const errRow = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const on = () => setUnreadState(isUnread(wt.path))
     window.addEventListener('harness:unread', on)
     return () => window.removeEventListener('harness:unread', on)
   }, [wt.path])
-  const pick = () => { openWorktree(wt.path); if (unread) setUnread(wt.path, false) }
   // Like Orca: the folder's name; the branch, muted, only when it says something else.
   const name = wt.meta?.label || basename(wt.path)
+  const chatLabel = `Новый чат в рабочем дереве «${wt.branch ?? name}»`
   const branchTail = wt.branch?.split('/').pop()
   const showBranch = !!wt.branch && ![branchTail, wt.branch].some((part) => part?.toLowerCase() === name.toLowerCase())
   const where = { workspaceId: ws.id, cwd: wt.path }
@@ -891,9 +992,14 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
   // an agent working in a sleeping worktree wins: no moon, no dimming while it runs
   const mark = states.some((v) => ATTENTION.has(v)) ? 'attention' : states.some((v) => BUSY.has(v)) ? 'busy' : sleeping ? 'sleep' : 'idle'
   // The row's caret folds its agents (kept per worktree), always: a folded one that needs you still shows on the mark and in «Ждут вас»
-  const [foldChoice, setFold] = useState<boolean | null>(() => loadDraft<boolean>(`sb:fold:${wtKey(wt.path)}`))
-  const folded = sessions.length > 0 && !!foldChoice
-  const toggleFold = () => { setFold(!folded); saveDraft(`sb:fold:${wtKey(wt.path)}`, !folded || null) }
+  const foldKey = `sb:${pinned ? 'pin-fold' : 'fold'}:${wtKey(wt.path)}`
+  const contentId = `worktree-children-${encodeURIComponent(foldKey)}`
+  const canExpand = sessions.length > 0
+  const [foldChoice, setFold] = useState(() => loadDraft<boolean>(foldKey) ?? pinned)
+  const folded = canExpand && foldChoice
+  const toggleFold = () => {
+    if (canExpand) { setFold(!folded); saveDraft(foldKey, !folded) }
+  }
   const err = wt.meta?.lastError
   // The server writes { text: «Не удалось удалить: <git's words>», at }: the head is the row, the rest the popover.
   const errFull = typeof err === 'string' ? err : err?.text ?? err?.message
@@ -908,26 +1014,29 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
   const fresh = isFresh(wt.path, useNow())
   return (
     <div className="wt" data-active={active} data-sleeping={mark === 'sleep' || undefined} data-new={fresh || undefined}>
-      <div ref={row} className="tree-row tree-wt" role="button" tabIndex={0} style={depth(1)}
+      <div className="tree-row tree-wt" style={depth(pinned ? 0 : 1)} data-actions-visible={active || menu || undefined}
         data-tip={[name, wt.branch, byAgent && (maker ? `создано агентом · чат «${maker.title || maker.id}»` : 'создано агентом')].filter(Boolean).join('\n')}
-        aria-current={active ? 'location' : undefined} onClick={pick}
-        onKeyDown={activate(pick, () => setMenu(true))}
-        onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}>
-        {sessions.length > 0 ? (
-          <button type="button" className="caret" aria-expanded={!folded} aria-label={folded ? 'Показать агентов' : 'Свернуть агентов'}
-            onClick={(e) => { e.stopPropagation(); toggleFold() }} onKeyDown={(e) => e.stopPropagation()}>
-            <ChevronDown />
+        onContextMenu={(e) => { e.preventDefault(); openMenu(title.current) }}>
+        {canExpand ? (
+          <button type="button" className="caret" aria-expanded={!folded} aria-controls={contentId}
+            aria-label={`${folded ? 'Раскрыть' : 'Свернуть'} рабочее дерево «${wt.main ? wt.branch ?? name : name}»`} onClick={toggleFold}>
+            <ChevronDown aria-hidden />
           </button>
         ) : <span className="caret-space" aria-hidden />}
-        <span className="wt-mark" data-mark={mark} aria-label={mark === 'sleep' ? 'спит' : mark === 'attention' ? 'нужно внимание' : mark === 'busy' ? 'агенты работают' : undefined}>
-          {mark === 'sleep' ? <Moon aria-hidden /> : mark === 'busy' ? <span className="run-ring" /> : mark === 'attention' ? <span className="wt-dot" /> : wt.main ? <House aria-label="Основное рабочее дерево" /> : <GitBranch aria-hidden />}
-        </span>
-        <span className="label">
-          {wt.main ? wt.branch ?? name : name}
-          {!wt.main && showBranch && <span className="tree-path"> {wt.branch}</span>}
-          {dup && <span className="tree-path"> · {basename(wt.path)}</span>}
-          {project && <span className="tree-path"> · {project}</span>}
-        </span>
+        <button ref={title} type="button" className="project-target tree-wt-target" data-tip={wt.path}
+          aria-current={active ? 'location' : undefined} aria-expanded={canExpand ? !folded : undefined}
+          aria-controls={canExpand ? contentId : undefined} aria-disabled={!canExpand || undefined}
+          onClick={toggleFold} onKeyDown={(e) => { if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) } }}>
+          <span className="wt-mark" data-mark={mark} aria-label={mark === 'sleep' ? 'спит' : mark === 'attention' ? 'нужно внимание' : mark === 'busy' ? 'агенты работают' : undefined}>
+            {mark === 'sleep' ? <Moon aria-hidden /> : mark === 'busy' ? <span className="run-ring" /> : mark === 'attention' ? <span className="wt-dot" /> : wt.main ? <House aria-label="Основное рабочее дерево" /> : <GitBranch aria-hidden />}
+          </span>
+          <span className="label">
+            {wt.main ? wt.branch ?? name : name}
+            {!wt.main && showBranch && <span className="tree-path"> {wt.branch}</span>}
+            {dup && <span className="tree-path"> · {basename(wt.path)}</span>}
+            {project && <span className="tree-path"> · {project}</span>}
+          </span>
+        </button>
         {fresh && <span className="wt-new">новое</span>}
         {byAgent && (maker
           ? <button type="button" className="wt-maker" aria-label={makerTip} data-tip={makerTip}
@@ -941,12 +1050,11 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
           {terminals.length > 0 && <TerminalCount terminals={terminals} />}
         </span>
         <span className="actions">
-          <RowAction label="Новый чат в этом дереве" icon={<MessageSquarePlus />} onClick={() => void newChat(where)} />
-          <RowAction label="Файлы" icon={<FolderTree />} onClick={() => { openWorktree(wt.path); showPanel('files') }} />
-          <RowAction label="Действия с деревом" icon={<Ellipsis />} onClick={() => setMenu(true)} />
+          <RowAction label={chatLabel} tip={`${chatLabel}\n${wt.path}`} icon={<MessageSquarePlus />} onClick={() => void newChat(where)} />
+          <RowAction label="Действия с деревом" icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
         </span>
       </div>
-      <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={worktreeMenu(ws, wt, task, ideEnabled())} label={`Рабочее дерево ${name}`} placement="bottom-end" />
+      <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)} items={menu ? worktreeMenu(ws, wt, task, ideEnabled()) : []} label={`Рабочее дерево ${name}`} placement="bottom-end" />
       {errText && (
         <>
           <button ref={errRow} type="button" className="tree-row wt-error" style={depth(3)} onClick={() => setErrOpen(!errOpen)} aria-expanded={errOpen}>
@@ -960,7 +1068,9 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
           </Popover>
         </>
       )}
-      {!folded && sessions.map((s) => <SessionNode key={s.id} s={s} kids={kids} base={2} />)}
+      {canExpand && <div id={contentId} hidden={folded}>
+        {!folded && sessions.map((s) => <SessionNode key={s.id} s={s} kids={kids} base={pinned ? 1 : 2} />)}
+      </div>}
     </div>
   )
 }
@@ -972,20 +1082,18 @@ function SessionNode({ s, kids, level = 0, base = 2 }: { s: Session; kids: Map<s
   const internal = useStore((st) => st.subagents[s.id])
   const scope = withKids([s], kids)
   const registry = internal ? standaloneRegistryAgents(internal.items, scope) : []
+  const registryActive = registry.filter(a => showFinished || a.state !== 'done')
+  const registryDone = registry.filter(a => !showFinished && a.state === 'done')
   const query = useContext(SidebarSearch)
   const [choice, setOpen] = useState(() => loadDraft<boolean>(`sb:children:${s.id}`))
   const [searchFold, setSearchFold] = useState<string>()
-  const [finishedChoice, setFinishedChoice] = useState(() => loadDraft<boolean>(`sb:finished:${s.id}`))
-  const [searchFinishedFold, setSearchFinishedFold] = useState<string>()
   const activeTab = useStore(activeTabOfView)
-  const opensFinished = finished.some(child => `s:${child.id}` === activeTab)
+  const opensFinished = withKids(finished, kids).some(child => `s:${child.id}` === activeTab)
+  const opensChild = opensFinished || withKids(children, kids).some(child => `s:${child.id}` === activeTab)
   const count = children.length + registry.length + finished.length
-  const open = query ? searchFold !== query : choice ?? (children.length + registry.length <= 2 || opensFinished)
-  const finishedOpen = query ? searchFinishedFold !== query : finishedChoice ?? opensFinished
-  const toggleFinished = () => {
-    if (query) setSearchFinishedFold(finishedOpen ? query : undefined)
-    else { setFinishedChoice(!finishedOpen); saveDraft(`sb:finished:${s.id}`, !finishedOpen) }
-  }
+  const urgent = children.some(c => BUSY.has(sessionVisualState(c)) || ATTENTION.has(sessionVisualState(c))) ||
+    registryActive.some(a => a.state !== 'idle')
+  const open = query ? searchFold !== query : choice ?? (children.length + registryActive.length <= 2 || opensChild || urgent)
   const toggle = () => {
     if (query) setSearchFold(open ? query : undefined)
     else { setOpen(!open); saveDraft(`sb:children:${s.id}`, !open) }
@@ -996,35 +1104,32 @@ function SessionNode({ s, kids, level = 0, base = 2 }: { s: Session; kids: Map<s
       {count > 0 && open && (
         <div className="tree-kids" role="group" id={`sidebar-kids-${encodeURIComponent(s.id)}`} aria-label={`Исполнители чата «${s.title}»`}>
           {children.map((c) => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base} />)}
-          {finished.length > 0 && (
-            <>
-              <button type="button" className="tree-row tree-more" style={depth(Math.min(5, base + level + 1))}
-                aria-expanded={finishedOpen} aria-controls={`sidebar-finished-${encodeURIComponent(s.id)}`}
-                onClick={toggleFinished}>
-                {finishedOpen ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-                <span>Завершённые ({finished.length})</span>
-              </button>
-              <div id={`sidebar-finished-${encodeURIComponent(s.id)}`} role="group" aria-label="Завершённые исполнители" hidden={!finishedOpen}>
-                {finishedOpen && finished.map(c => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base} />)}
-              </div>
-            </>
+          {registryActive.map(a => <RegistryRow key={a.id} a={a} level={base + level + 1} />)}
+          {finished.length + registryDone.length > 0 && (
+            <SidebarDisclosure id={`sb:finished:${s.id}`} label="Завершённые исполнители"
+              count={finished.length + registryDone.length} level={Math.min(5, base + level + 1)} current={opensFinished}>
+              {finished.map(c => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base + 1} />)}
+              {registryDone.map(a => <RegistryRow key={a.id} a={a} level={base + level + 2} />)}
+            </SidebarDisclosure>
           )}
-          {registry.map((a) => (
-            <div key={a.id} className="tree-row tree-sess tree-sub" style={depth(Math.min(5, base + level + 1))}
-              data-tip={a.name} data-tip-trunc>
-              <SubStateIcon state={a.state} />
-              <span className="label">
-                <span className="sess-mainline">
-                  <span className="sess-l1">{a.name}{a.activity?.tool && <span className="sess-doing"> · {a.activity.tool}</span>}</span>
-                  <SidebarModel id={a.model ?? ''} label={a.model?.replace(/-\d+[km]$/i, '') ?? ''} source={a.model ? 'Модель' : 'Модель неизвестна'} />
-                </span>
-              </span>
-              {a.tokensIn + a.tokensOut > 0 && <span className="meta">{tokens(a.tokensIn + a.tokensOut)}</span>}
-            </div>
-          ))}
         </div>
       )}
     </>
+  )
+}
+
+function RegistryRow({ a, level }: { a: SubAgent; level: number }) {
+  return (
+    <div className="tree-row tree-sess tree-sub" style={depth(Math.min(5, level))} data-tip={a.name} data-tip-trunc>
+      <SubStateIcon state={a.state} />
+      <span className="label">
+        <span className="sess-mainline">
+          <span className="sess-l1">{a.name}{a.activity?.tool && <span className="sess-doing"> · {a.activity.tool}</span>}</span>
+          {a.model && <SidebarModel id={a.model} label={a.model.replace(/-\d+[km]$/i, '')} source="Модель" />}
+        </span>
+      </span>
+      {a.tokensIn + a.tokensOut > 0 && <span className="meta">{tokens(a.tokensIn + a.tokensOut)}</span>}
+    </div>
   )
 }
 
@@ -1037,14 +1142,18 @@ function SidebarModel({ id, label, source }: { id: string; label: string; source
 
 function SessionModel({ session }: { session: Session }) {
   const agent = useStore((st) => st.agents.find((x) => x.id === session.agent))
+  const parent = useStore((st) => session.parentId ? st.sessions.find((x) => x.id === session.parentId) : undefined)
+  const cards = useSbPrefs()
   const catalog = agent?.models
   const { id, source } = sidebarModel(session, agent?.defaultModel)
+  if (!id || (cards.cards === 'compact' && id === agent?.defaultModel) ||
+    (parent && parent.agent === session.agent && sidebarModel(parent, agent?.defaultModel).id === id)) return null
   const label = id ? modelLabel(id, normModels(catalog)).replace(/-\d+[km]$/i, '') : ''
   return <SidebarModel id={id} label={label} source={source} />
 }
 
 // a row re-renders when its own chat (or its place in the tree) changes, not on every event of every agent
-const SessionRow = memo(SessionRowView, (p, n) => p.s === n.s && p.showLocation === n.showLocation && p.nested === n.nested && p.level === n.level && p.via === n.via && p.caret?.open === n.caret?.open && p.caret?.count === n.caret?.count)
+const SessionRow = memo(SessionRowView, (p, n) => p.s === n.s && p.showLocation === n.showLocation && p.nested === n.nested && p.level === n.level && p.via === n.via && p.caret?.open === n.caret?.open && p.caret?.count === n.caret?.count && p.caret?.toggle === n.caret?.toggle)
 
 function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
   s: Session; nested: boolean; level?: number; showLocation?: boolean; caret?: { open: boolean; count: number; toggle: () => void }; via?: string
@@ -1053,6 +1162,8 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
   const from = useStore((st) => !nested && s.parentId ? st.sessions.find((p) => p.id === s.parentId) : undefined)
   const defaultAgent = useStore((st) => st.defaultAgent)
   const [menu, setMenu] = useState(false)
+  const [worktreeMenu, setWorktreeMenu] = useState(false)
+  const worktreeAnchor = useRef<HTMLButtonElement>(null)
   const [editing, setEditing] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const row = useRef<HTMLDivElement>(null)
@@ -1065,7 +1176,7 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
   const kidsWorking = useStore((st) => { let n = 0; for (const x of st.sessions) if (x.parentId === s.id && !x.archived && x.status === 'running') n++; return n })
   const now = useNow()
   const tool = useCurrentTool(s)
-  const v = sessionVisualState(s)
+  const v = sessionIndicatorState(s, kidsWorking > 0 || !!s.bgShells?.length)
   const line = useStateLine(s)
   const open = () => openSession(s.id)
   const preview = s.preview.split('\n').map((l) => l.trim()).filter(Boolean).pop()
@@ -1086,7 +1197,7 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
   const when = cards.showTime ? relTime(s.lastActivityAt, now).replace('только что', 'сейчас') : '' // short: the title needs the room
   // worktrees its agent made elsewhere (a chat in the projects folder makes them in the projects): which, and one click there
   const made = (useContext(MadeBy).get(s.id) ?? []).filter((w) => wtKey(w.path) !== wtKey(s.worktreePath ?? s.cwd))
-  const madeTip = made.length ? `Агент создал рабочие ${made.length > 1 ? 'деревья' : 'дерево'}: ${made.map((w) => w.meta?.label || basename(w.path)).join(', ')}. Открыть ${made[0].meta?.label || basename(made[0].path)}` : ''
+  const madeTip = made.length === 1 ? `Открыть рабочее дерево агента «${made[0].meta?.label || basename(made[0].path)}»` : `Рабочие деревья агента (${made.length})`
   return (
     <>
     <div
@@ -1094,7 +1205,7 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
       className="tree-row tree-sess"
       role="button"
       aria-label={`${role}${s.title || s.id}`}
-      aria-description={[statusText(s), (s.waitingFor !== 'answer' && !!s.openQuestionCount) && 'Ждёт ответа', cards.showModel && (model.id ? `${model.source}: ${model.id}` : model.source)].filter(Boolean).join('. ')}
+      aria-description={[statusText(s, kidsWorking), cards.showModel && (model.id ? `${model.source}: ${model.id}` : model.source)].filter(Boolean).join('. ')}
       data-s={v}
       data-unseen={(v === 'idle' && unseenReply(s)) || undefined}
       data-seen={(v === 'done' && !unseenDone(s)) || undefined}
@@ -1104,7 +1215,7 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
       data-leaving={leaving || (s.archived && !isLegacyArchivedSubagent(s)) || undefined}
       tabIndex={0}
       aria-current={current ? 'true' : undefined}
-      data-tip={editing ? undefined : s.title || s.id} data-tip-trunc
+      data-tip={editing ? undefined : [s.title || s.id, cards.showModel && model.id].filter(Boolean).join('\n')} data-tip-trunc
       onClick={editing ? undefined : open}
       onKeyDown={editing ? undefined : activate(open, () => setMenu(true))}
       onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}
@@ -1125,7 +1236,6 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
         </button>
       ) : level > 0 && <span className="caret-space" aria-hidden />}
       <StatusIcon session={s} kidsWorking={kidsWorking} />
-      {s.waitingFor !== 'answer' && !!s.openQuestionCount && <span className="tree-question" data-tip="Ждёт ответа"><CircleHelp aria-hidden /></span>}
       {!nested && mixed && <AgentGlyph agent={s.agent} primary={s.agent === defaultAgent} />}
       {editing ? (
         <input className="input tree-rename" autoFocus defaultValue={s.title} aria-label="Название чата"
@@ -1137,7 +1247,6 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
           <span className="sess-mainline"><span className="sess-l1">
             {(nested || s.parentId) && <span className="sub-glyph" aria-hidden>↳ </span>}
             {s.role === 'reviewer' && <span className="sess-doing">ревью · </span>}
-            {s.role === 'coordinator' && !nested && <span className="sr-only">Координатор. </span>}
             {s.origin === 'cli' && <CliGlyph />}
             {sub ? <>{sub[0]}<span className="sess-doing"> · {sub[1]}</span></> : <span className="sess-title">{s.title || s.id}</span>}
             {via && <span className="sess-doing"> · через {via}</span>}
@@ -1150,18 +1259,21 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
         </span>
       )}
       {made.length > 0 && (
-        <button type="button" className="wt-stat wt-term num" aria-label={madeTip} data-tip={madeTip}
-          onClick={(e) => { e.stopPropagation(); openWorktree(made[0].path) }} onKeyDown={(e) => e.stopPropagation()}>
+        <button ref={worktreeAnchor} type="button" className="wt-stat wt-term num" aria-label={madeTip} data-tip={madeTip}
+          aria-haspopup={made.length > 1 ? 'menu' : undefined} aria-expanded={made.length > 1 ? worktreeMenu : undefined}
+          onClick={(e) => { e.stopPropagation(); if (made.length === 1) openWorktree(made[0].path); else setWorktreeMenu(true) }} onKeyDown={(e) => e.stopPropagation()}>
           <GitBranch aria-hidden />{made.length}
         </button>
       )}
       {caret && <SidebarCount icon={<Bot aria-hidden />} count={caret.count} label={`Прямые исполнители: ${caret.count}`} />}
       {when && <span className="sess-time">{when}</span>}
       <span className="actions">
-        <RowAction label="Действия с чатом" icon={<Ellipsis />} onClick={() => setMenu(true)} />
+        <RowAction label="Действия с чатом" icon={<Ellipsis />} expanded={menu} onClick={() => setMenu(true)} />
       </span>
     </div>
     <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={items} label={`Чат ${s.title}`} placement="bottom-end" />
+    {worktreeMenu && <Menu anchor={worktreeAnchor} open onClose={() => setWorktreeMenu(false)} label={madeTip} placement="bottom-end"
+      items={made.map(w => ({ label: w.meta?.label || basename(w.path), hint: w.path, onSelect: () => openWorktree(w.path) }))} />}
     </>
   )
 }
@@ -1227,7 +1339,7 @@ function TerminalCount({ terminals }: { terminals: Session[] }) {
   )
 }
 
-function RowAction({ label, icon, expanded, onClick }: { label: string; icon: ReactNode; expanded?: boolean; onClick: () => void }) {
+function RowAction({ label, tip, icon, expanded, onClick }: { label: string; tip?: string; icon: ReactNode; expanded?: boolean; onClick: (trigger: HTMLButtonElement) => void }) {
   return (
     <button
       type="button"
@@ -1235,8 +1347,8 @@ function RowAction({ label, icon, expanded, onClick }: { label: string; icon: Re
       aria-label={label}
       aria-haspopup={expanded !== undefined ? 'menu' : undefined}
       aria-expanded={expanded}
-      data-tip={label}
-      onClick={(e) => { e.stopPropagation(); onClick() }}
+      data-tip={tip ?? label}
+      onClick={(e) => { e.stopPropagation(); onClick(e.currentTarget) }}
       onKeyDown={(e) => e.stopPropagation()}
     >
       {icon}

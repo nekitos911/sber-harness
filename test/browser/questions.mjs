@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { CODE_ROOT } from '../../server/config.js';
-import { startTestServer } from '../helpers.js';
+import { makeRepo, startTestServer } from '../helpers.js';
 
 delete process.env.CONSOLE_MCP_SETTINGS;
 delete process.env.CONSOLE_MCP_SECRETS;
@@ -103,21 +103,33 @@ try {
   await until('first step', () => at('1 из 3'));
   assert.equal(await evaluate('document.querySelectorAll(".ask-text").length'), 1);
   assert.equal(await evaluate(batch + '.querySelectorAll("input[type=radio]").length'), 2);
-  if (process.env.HARNESS_ASK_SHOTS) {
+  const takeQuestionShots = async (state) => {
+    if (!process.env.HARNESS_ASK_SHOTS) return;
     const dir = path.resolve(process.env.HARNESS_ASK_SHOTS);
     await fs.mkdir(dir, { recursive: true });
-    for (const theme of ['dark', 'light']) {
-      await evaluate('import("/src/store.ts").then((store)=>store.setState({theme:' + JSON.stringify(theme) + '}))');
-      await until('theme ' + theme, () => evaluate('document.documentElement.dataset.theme === ' + JSON.stringify(theme)));
-      await pause(180);
-      const clip = await evaluate('(() => { const r = document.querySelector(".chat-bottom .chat-col").getBoundingClientRect(); return { x: Math.floor(r.x) - 12, y: Math.floor(r.y) - 12, width: Math.ceil(r.width) + 24, height: Math.ceil(r.height) + 12, scale: 1 } })()');
-      const screenshot = await call('Page.captureScreenshot', { format: 'png', clip });
-      await fs.writeFile(path.join(dir, 'ask-' + theme + '.png'), Buffer.from(screenshot.data, 'base64'));
+    for (const pixels of [390, 1440]) {
+      await width(pixels);
+      for (const theme of ['dark', 'light']) {
+        await evaluate('import("/src/store.ts").then((store)=>store.setState({theme:' + JSON.stringify(theme) + '}))');
+        await until('theme ' + theme + ' at ' + pixels, () => evaluate(
+          'document.documentElement.dataset.theme === ' + JSON.stringify(theme) + ' && innerWidth === ' + pixels));
+        await pause(180);
+        const screenshot = await call('Page.captureScreenshot', { format: 'png' });
+        await fs.writeFile(path.join(dir, 'ask-' + state + '-' + theme + '-' + pixels + '.png'), Buffer.from(screenshot.data, 'base64'));
+      }
     }
-  }
+  };
+  assert.equal(await evaluate(batch + '.querySelector("button[type=submit]") === null'), true);
+  assert.equal(await evaluate(batch + '.querySelector("[role=radiogroup]") !== null'), true);
   await evaluate(batch + '.querySelectorAll("input[type=radio]")[0].focus()');
   await key('2', 50, { text: '2', code: 'Digit2' });
   assert.equal(await evaluate(batch + '.querySelectorAll("input[type=radio]")[1].checked'), true);
+  await key('ArrowLeft', 37);
+  assert.equal(await evaluate(batch + '.querySelectorAll("input[type=radio]")[0].checked'), true);
+  await key('ArrowRight', 39);
+  assert.equal(await evaluate(batch + '.querySelectorAll("input[type=radio]")[1].checked'), true);
+  assert.equal(await evaluate(batch + '.querySelector(".ask-choice[data-selected] kbd").textContent'), '2');
+  await takeQuestionShots('selected');
   await enter();
   await until('second step with keyboard', () => at('2 из 3'));
   assert.match(await evaluate(batch + '.querySelector("[aria-live]").textContent'), /Вопрос 2 из 3. Какие проверки запустить/);
@@ -142,12 +154,14 @@ try {
   await call('Input.insertText', { text: 'вторая строка' });
   assert.equal(await evaluate(field + '.value'), '日本語\nвторая строка');
   await until('textarea growth', () => evaluate(field + '.clientHeight > ' + oneLine));
+  assert.equal(await evaluate(field + '.closest(".ask-row").dataset.selected'), 'true');
+  await takeQuestionShots('written');
   await call('Input.insertText', { text: '\n' + 'много строк\n'.repeat(28) });
   await until('bounded textarea scrolls', () => evaluate('(() => {const e=' + field + '; return e.clientHeight <= 200 && e.scrollHeight > e.clientHeight && getComputedStyle(e).overflowY === "auto"})()'));
   await evaluate(field + '.select()');
   await call('Input.insertText', { text: '日本語\nвторая строка' });
 
-  assert.ok(await clickAria('Предыдущий вопрос'));
+  assert.ok(await buttons(batch, 'Назад'));
   await until('checkbox draft after back', () => evaluate(batch + '.querySelectorAll("input:checked").length === 2'));
   assert.ok(await clickAria('Предыдущий вопрос'));
   await until('radio draft after back', () => evaluate(batch + '.querySelectorAll("input[type=radio]")[1]?.checked'));
@@ -164,7 +178,12 @@ try {
   await call('Page.reload');
   await open(chat.id);
   await until('folded after reload', () => evaluate('!!document.querySelector(".ask-dock-restore")'));
-  assert.ok(await buttons('document.querySelector(".ask-dock")', 'Вернуть вопрос'));
+  assert.ok(await evaluate(`(() => {
+    const restore = document.querySelector('.ask-dock button[aria-expanded="false"]');
+    if (!restore || !restore.textContent.includes('Развернуть вопрос')) return false;
+    restore.click();
+    return true;
+  })()`));
   await until('draft restored after reload', () => at('3 из 3'));
   assert.equal(await evaluate(field + '.value'), '日本語\nвторая строка');
   assert.equal(submissions.length, 0);
@@ -177,14 +196,33 @@ try {
   await app.api('POST', '/api/agent/ask', { question: 'Отдельный вопрос субагента', blocking: false }, { 'x-harness-session': workerId });
   const mirrored = await until('question mirrored from worker', async () => (await messages(chat.id)).find((m) =>
     m.question?.originSessionId === workerId && m.question.text === 'Отдельный вопрос субагента'));
-  await until('independent question visible', () => evaluate('document.querySelector(".chat-scroll").innerText.includes("Отдельный вопрос субагента")'));
+  await until('independent question available in the question picker', () => evaluate(
+    '[...document.querySelectorAll(".ask-dock-picker option")].some(option => option.value === ' + JSON.stringify(mirrored.id) + ' && option.textContent.includes("Отдельный вопрос субагента"))'));
   assert.equal(await at('3 из 3'), true);
   assert.equal(await evaluate(field + '.value'), '日本語\nвторая строка');
   assert.equal(await evaluate('document.querySelectorAll("form.ask-wizard").length'), 1);
-  await evaluate('import("/src/store.ts").then((store)=>store.openScreen("inbox"))');
-  await until('inbox navigates to chats only', () => evaluate('!!document.querySelector(".inbox-wait") && !document.querySelector(".inbox-view form.ask-wizard")'));
-  await open(chat.id);
+  const inboxButton = `[...document.querySelectorAll('nav[aria-label="Навигация"] button')]
+    .find(button => button.getClientRects().length && button.textContent.trim().startsWith('Входящие'))`;
+  if (!await evaluate(`Boolean(${inboxButton})`)) assert.ok(await clickAria('Боковая панель'));
+  await until('open Inbox from navigation', () => evaluate(`(() => {
+    const button = ${inboxButton};
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`));
+  await until('Inbox is visible', () => evaluate('Boolean(document.querySelector(".inbox-view")?.getClientRects().length)'));
+  await evaluate(`(() => {
+    const waiting = document.querySelector('.inbox-view details:has(> summary)');
+    if (waiting && !waiting.open && waiting.querySelector('summary').textContent.includes('Ждут вас')) {
+      waiting.querySelector('summary').click();
+    }
+  })()`);
+  await until('open the waiting chat from Inbox', () => buttons(
+    'document.querySelector(".inbox-view .inbox-waiting[aria-label=\\"Ждут вас\\"]")', chat.title));
   await until('return to batch draft after Inbox', () => at('3 из 3'));
+  assert.equal(await evaluate('Boolean(document.querySelector(".inbox-view")?.getClientRects().length)'), false);
+  assert.equal(await evaluate(field + '.value'), '日本語\nвторая строка');
+  assert.equal(submissions.length, 0);
 
   await width(390);
   const fits = () => evaluate('(() => {const e=' + batch + '; return e.clientWidth > 200 && e.scrollWidth <= e.clientWidth + 1})()');
@@ -240,7 +278,49 @@ try {
   await evaluate(composer + '.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }))');
   assert.equal(await evaluate(composer + '.value'), '/', 'IME Enter must not select a suggestion');
 
-  console.log('Question steps, options, drafts after reload, IME, addressing, themes, narrow layout and composer resize passed.');
+  await app.api('POST', '/api/agent/ask', {
+    question: 'Подтвердить вариант?', options: ['Да', 'Нет'], blocking: false,
+  }, { 'x-harness-session': workerId });
+  const quick = await until('quick question mirrored', async () => (await messages(chat.id)).find((m) =>
+    m.question?.originSessionId === workerId && m.question.text === 'Подтвердить вариант?'));
+  await until('quick options', () => evaluate('document.querySelectorAll(".ask-quick-choice").length === 2'));
+  await evaluate(separate + '.querySelector(".ask-quick-choice").focus()');
+  await enter();
+  await until('quick answer recorded immediately', async () => (await messages(workerId)).find((m) =>
+    m.id === quick.question.originQuestionId && m.question?.answer === 'Да'));
+  assert.deepEqual(submissions[3], { pathname: '/api/sessions/' + workerId + '/answer', data: {
+    questionId: quick.question.originQuestionId, expectedTurn: quick.question.originTurn, answer: 'Да',
+  } });
+
+  const projects = path.join(profile, 'routing-projects');
+  const workspaceIds = [];
+  for (const name of ['alpha', 'beta']) {
+    const repo = makeRepo(path.join(projects, name));
+    const { status, body } = await app.api('POST', '/api/workspaces', { path: repo });
+    assert.equal(status, 200);
+    workspaceIds.push(body.id);
+  }
+  for (const input of ['Обнови обработку запросов', 'Проверь обработку запросов']) {
+    assert.equal((await app.api('POST', '/api/handoff', { input, workspaceIds: [workspaceIds[0]] })).status, 200);
+  }
+  const route = (await app.api('POST', '/api/handoff', { input: 'Продолжи обработку запросов', workspaceIds: [workspaceIds[0]] })).body;
+  assert.equal(route.routing.state, 'selection_required');
+  const routeQuestion = await until('routing question with choices', async () => (await messages(route.session.id)).find((m) =>
+    m.question?.source === 'routing' && m.question.options.length === 2));
+  await open(route.session.id);
+  const routeForm = 'document.querySelector(' + JSON.stringify('form.ask-wizard[aria-label="Выбор работы"]') + ')';
+  await until('route choices rendered', () => evaluate(routeForm + '?.querySelectorAll(".ask-route-choice").length === 2'));
+  assert.equal(await evaluate(routeForm + '.querySelector("button[type=submit]") === null'), true);
+  assert.ok(await evaluate(routeForm + '.querySelector(' + JSON.stringify('[aria-label="Отменить продолжение"]') + ') !== null'));
+  await evaluate(routeForm + '.querySelector(".ask-route-choice").click()');
+  await until('routing submission', async () => submissions.length === 5);
+  assert.deepEqual(submissions[4], { pathname: '/api/sessions/' + route.session.id + '/answer', data: {
+    questionId: routeQuestion.id, expectedTurn: routeQuestion.turn, answer: routeQuestion.question.options[0].value,
+  } });
+  await until('routing answer accepted', async () => (await messages(route.session.id)).find((m) =>
+    m.id === routeQuestion.id && m.question.answered));
+
+  console.log('Question steps, options, drafts after reload, IME, addressing, routing, themes, narrow layout and composer resize passed.');
 } finally {
   socket?.close();
   chrome.kill();

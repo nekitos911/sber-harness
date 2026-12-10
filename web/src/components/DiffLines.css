@@ -1,0 +1,15 @@
+.diff-hunk-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.diff-hunk-tools .num { font-size: 12px; }
+.diff-lines .dr[data-current] { box-shadow: inset 3px 0 var(--signal); }
+.diff-split-row, .diff-split-head { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.diff-split-row > :first-child, .diff-split-head > :first-child { border-inline-end: 1px solid var(--rule); }
+.diff-split-head > span, .diff-split-note { padding-inline: 8px; }
+.diff-split-head { border-bottom: 1px solid var(--rule); color: var(--ink-2); }
+.diff-split-row .dr.diff-split-cell { grid-template-columns: 38px 16px minmax(0, 1fr); }

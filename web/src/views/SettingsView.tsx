@@ -17,7 +17,7 @@ import { AgentStatus } from '../components/AgentConnection'
 import { desktopNotifyOn, setDesktopNotify } from '../lib/notify'
 import { ago, COLUMNS, plural } from '../lib/format'
 import { runAction, useActionJob } from '../lib/jobs'
-import { FULL_ACCESS, gradeLabel, GRADE_ROLES, GRADES, mainAgent, loadAgentMeta, modeHint, modeShort, modelRefreshKey, refreshModels, useAgentMeta, useOrchestrationSkillAgent } from '../lib/agents'
+import { FULL_ACCESS, gradeLabel, GRADE_ROLES, GRADES, mainAgent, loadAgentMeta, modeHint, modeShort, modelRefreshKey, refreshModels, useAgentMeta } from '../lib/agents'
 import { catalogModel, pickerModels } from '../lib/models'
 import { useNow } from '../lib/useNow'
 import { isMac, modKey, shortcut } from '../lib/keys'
@@ -214,7 +214,7 @@ export function SettingsView() {
                   focusModels={!q && category === 'Субагенты' && modelAgent === profileAgent} />}
                 <OrchestrationSection form={form} update={update} />
               </>}
-              {(q || page.name === 'MCP') && <ExtensionSettings defaultId={giga || main} query={q} form={form} update={update} fieldError={fieldError} />}
+              {(q || page.name === 'MCP') && <ExtensionSettings defaultId={giga} query={q} form={form} update={update} fieldError={fieldError} />}
               {(q || page.name === 'tasks-connection') && <McpPage form={form} update={update} main={main} fieldError={fieldError} scope="services" />}
               {(q || page.name === 'tasks-connection') && <BoardSection form={form} update={update} />}
               {(q || category === 'Задачи и Git') && <ProjectGitSettings form={form} update={update} fieldError={fieldError} />}
@@ -410,9 +410,11 @@ function BasicSettings({ form, update, main }: SectionProps & { main: string }) 
 function ExtensionSettings({ defaultId, query, form, update, fieldError }: SectionProps & { defaultId: string; query: string }) {
   const workspaces = useStore(s => s.workspaces)
   const agents = useStore(s => s.agents)
-  const profiles = agents.filter(a => a.launcher === 'gigacode')
+  const configured = agents.filter(a => form.agents[a.id])
+  const gigaProfiles = configured.filter(a => a.launcher === 'gigacode')
+  const profiles = gigaProfiles.length ? gigaProfiles : configured
   const [picked, setPicked] = useState(defaultId)
-  const agentId = form.agents[picked] ? picked : defaultId
+  const agentId = profiles.find(a => a.id === picked)?.id ?? profiles.find(a => a.id === defaultId)?.id ?? gigaProfiles[0]?.id ?? ''
   const [workspaceId, setWorkspaceId] = useState('')
   const policyRevision = useStore(s => JSON.stringify([
     s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude,
@@ -420,11 +422,18 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
   return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины openspec opsx sdd mcp расширения">
     <h2 className="sr-only">Каталог инструментов</h2>
     <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId } : undefined} query={query} policyRevision={policyRevision}
-      scopeControls={<div className="extension-scope">{profiles.length > 1 && <>
-      <Select label="Профиль каталога" value={agentId} onChange={setPicked} options={profiles.map(a => ({ value: a.id, label: a.label }))} />
-    </>}
-      <Select label="Область поиска инструментов" value={workspaceId} onChange={setWorkspaceId}
-        options={[{ value: '', label: 'Глобальные настройки' }, ...workspaces.filter(w => !w.kind || w.kind === 'folder').map(w => ({ value: w.id, label: w.name }))]} />
+      skillControls={gigaProfiles.some(a => a.id === agentId) && !workspaceId ? <details className="extension-methods">
+        <summary>Навык оркестрации Harness</summary>
+        <InstallFile id={agentId} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md"
+          title="Навык оркестрации" action="Установить навык" />
+      </details> : undefined}
+      onOpenIntegrations={() => setState({ settingsCategory: 'tasks-connection' })}
+      scopeControls={<div className="extension-scope">
+      {(profiles.length > 1 || !agentId && profiles.length > 0) &&
+        <Select label="Профиль каталога" placeholder="Выберите профиль" value={agentId} onChange={setPicked}
+          options={profiles.map(a => ({ value: a.id, label: a.label }))} />}
+      {agentId && <Select label="Область поиска инструментов" value={workspaceId} onChange={setWorkspaceId}
+        options={[{ value: '', label: 'Глобальные настройки' }, ...workspaces.filter(w => !w.kind || w.kind === 'folder').map(w => ({ value: w.id, label: w.name }))]} />}
     </div>}
       mcpControls={(entries, refreshCatalog, refreshing) => <McpPage form={form} update={update} main={agentId} fieldError={fieldError}
         scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
@@ -483,7 +492,7 @@ function McpPage({ form, update, fieldError, main, scope, entries, refreshCatalo
   const o = form.orchestration
   const searching = useContext(Searching)
   const label = useStore((s) => s.agents.find((agent) => agent.id === agentId)?.label) ?? agentId
-  return <McpServers scope={scope} agentId={agentId || null} agentLabel={label} searching={searching} entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
+  return <McpServers scope={scope} agentLabel={label} searching={searching} entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
     onOpenGlobalMcp={onOpenGlobalMcp}
     agents={a ? { off: a.mcpExclude ?? [], set: (list) => update({ ...form, agents: { ...form.agents, [agentId]: { ...a, mcpExclude: list } } }) } : undefined}
     subagents={o ? { off: o.subagentMcpExclude ?? [], set: (list) => update({ ...form, orchestration: { ...o, subagentMcpExclude: list } }) } : undefined}
@@ -1009,7 +1018,6 @@ function PrSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
 function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const o = form.orchestration ?? {}
   const mode = o.reviewMode ?? 'builtin'
-  const skillAgent = useOrchestrationSkillAgent()
   return (
     <section className="settings-section" id="set-orchestration">
       <h2>Делегирование</h2>
@@ -1018,8 +1026,6 @@ function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>
           hint="У каждого исполнителя свой чат. В нём можно посмотреть работу и ответить на вопрос.">
           <Switch label="Показывать субагентов отдельными чатами" checked={(o.subagents ?? 'harness') === 'harness'}
             onChange={(v) => update({ ...form, orchestration: { ...o, subagents: v ? 'harness' : 'builtin' } })} />
-          {skillAgent ? <InstallFile id={skillAgent} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md" title="Навык оркестрации" action="Установить навык" />
-            : <span className="set-hint">Навык оркестрации недоступен. Включите профиль GigaCode для установки.</span>}
         </Row>
         {o.planCheck !== undefined && (
           <Row label="Напоминать о незакрытых пунктах CLI" hint="Один раз напомнить агенту о незавершённых пунктах в его списке. Проверка требований управляемой задачи действует всегда.">

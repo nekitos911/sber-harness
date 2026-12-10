@@ -4,7 +4,7 @@ import { tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { openFile } from '../WorktreeMenu'
 import { basename, fullTime } from '../../lib/format'
-import { openChatFileDiff } from '../../lib/git'
+import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { fileEdit, summarizeInput, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
@@ -139,15 +139,15 @@ function UserMessage({ m }: { m: Message }) {
             <Markdown text={text} />
           </Disclosure>
         : <Markdown text={text} />)}
-      {m.deliveryState && <div className="msg-delivery muted" role="status">{{
+      {m.deliveryState && (m.deliveryState !== 'completed' || m.deliveryVia === 'mcp') && <div className="msg-delivery muted" role="status">{{
         queued: 'Ожидает отправки',
-        dispatching: 'Передаём уточнение',
-        cli_activity: 'CLI начал отвечать',
-        completed: 'Ход с сообщением завершён',
+        dispatching: m.deliveryVia === 'mcp' ? 'Ждём подтверждения доставки через инструмент Harness' : 'Передаём сообщение агенту',
+        cli_activity: 'Агент начал отвечать',
+        completed: m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
         cancelled: 'Сообщение отменено до передачи',
         unknown_delivery: 'Результат доставки неизвестен',
       }[m.deliveryState]}</div>}
-      {m.deliveryState === 'dispatching' && m.clientMessageId && (
+      {m.deliveryState === 'dispatching' && m.clientMessageId && m.deliveryVia !== 'mcp' && (
         <button type="button" className="link-btn" onClick={() => void tryApi('DELETE', `/sessions/${encodeURIComponent(m.sessionId)}/delivery/${encodeURIComponent(m.clientMessageId!)}`, undefined, { timeoutMs: 5000, allowDisconnected: true })}>Отменить до передачи</button>
       )}
       {m.command && (
@@ -216,7 +216,7 @@ function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m
   if (sent) return <div className="msg agent-to-you"><div className="tool-label">Агент пишет вам</div><Markdown text={sent} /></div>
   if (tool.bgShell) return <ShellCard tool={tool} shell={tool.bgShell} />
   const edit = fileEdit(tool.input)
-  if (edit) return <EditBlock tool={tool} sessionId={sessionId} file={edit.file} created={edit.created} added={edit.added} removed={edit.removed} lines={editLines(edit)} />
+  if (edit) return <EditBlock tool={tool} sessionId={sessionId} recordedId={tool.status !== 'error' ? m.id : undefined} file={edit.file} created={edit.created} added={edit.added} removed={edit.removed} lines={editLines(edit)} />
   const out = outputDiff(tool)
   if (out) return <EditBlock tool={tool} sessionId={sessionId} file={out.path} created={out.status === 'added'} added={out.added} removed={out.removed} lines={out.lines.map((line) => ({ ...line, text: safeToolText(line.text) }))} />
   return <ToolStep m={m} standalone />
@@ -255,10 +255,10 @@ function ShellCard({ tool, shell }: { tool: ToolCall; shell: NonNullable<ToolCal
   )
 }
 
-interface EditProps { tool: ToolCall; sessionId: string; file: string; created: boolean; added: number; removed: number; lines: DiffLine[] }
+interface EditProps { tool: ToolCall; sessionId: string; recordedId?: string; file: string; created: boolean; added: number; removed: number; lines: DiffLine[] }
 
 /** A file edit as a compact diff block: «Изменён file +a −b», expand, copy, open the file's diff in the worktree. */
-function EditBlock({ tool, sessionId, file, created, added, removed, lines }: EditProps) {
+function EditBlock({ tool, sessionId, recordedId, file, created, added, removed, lines }: EditProps) {
   const cwd = useStore((s) => s.sessions.find((x) => x.id === sessionId)?.cwd)
   const [copied, setCopied] = useState(false)
   const copy = async (e: MouseEvent) => {
@@ -271,7 +271,9 @@ function EditBlock({ tool, sessionId, file, created, added, removed, lines }: Ed
   }
   const openDiff = (e: MouseEvent) => {
     e.preventDefault()
-    if (cwd) void openChatFileDiff(cwd, file)
+    if (!cwd) return
+    if (recordedId) void openRecordedFileDiff(cwd, file, [{ sessionId, messageId: recordedId }])
+    else void openChatFileDiff(cwd, file)
   }
   // right click: the same file menu as a row of «Изменено N файлов» (open, reveal, copy the path, its diff)
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
@@ -290,7 +292,7 @@ function EditBlock({ tool, sessionId, file, created, added, removed, lines }: Ed
         <span className="diff-stat num"><span className="add">+{added}</span> <span className="del">−{removed}</span></span>
       </>}
       actions={<>
-        {cwd && <IconButton size="sm" label={`Открыть дифф ${basename(file)}`} icon={<GitCompare />} onClick={openDiff} />}
+        {cwd && <IconButton size="sm" label={recordedId ? `Дифф на момент правки ${basename(file)}` : `Текущий дифф Git ${basename(file)}`} icon={<GitCompare />} onClick={openDiff} />}
         <IconButton size="sm" label={copied ? 'Скопировано' : 'Копировать новый текст'} icon={copied ? <Check /> : <Copy />} onClick={copy} />
       </>}
     >

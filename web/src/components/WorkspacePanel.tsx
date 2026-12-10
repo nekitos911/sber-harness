@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type CSSProperties } from 'react'
+import { useId, useState, type CSSProperties } from 'react'
 import { ownerWorkspace } from '../lib/actions'
 import { HistoryList } from './HistoryList'
 import { Files, FolderOpen, GitCompareArrows, History, LayoutList, ShieldCheck, X } from 'lucide-react'
@@ -6,7 +6,7 @@ import { failCount, useSdd } from '../lib/sdd'
 import { VerdictsTab } from './panel/VerdictsTab'
 import { ErrorBoundary } from './ErrorBoundary'
 import { openFolder } from './WorktreeMenu'
-import { activeTabOfView, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
+import { panelChatId, panelContext, panelOverviewDefault, panelPreference, selectPanelTab, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
 import { basename } from '../lib/format'
 import { refreshGit, useGit } from '../lib/git'
 import { Branch } from './bits'
@@ -14,7 +14,7 @@ import { BranchPicker } from './pickers/BranchPicker'
 import { FilesTab } from './panel/FilesTab'
 import { ChangesTab } from './panel/ChangesTab'
 import { OverviewTab } from './panel/OverviewTab'
-import { descendants } from '../lib/overview'
+import { resolvePanelTab } from '../lib/panelTabs'
 import { IconButton } from './ui'
 import { RefreshButton } from './ui/RefreshButton'
 
@@ -23,7 +23,7 @@ const clampPanel = (w: number) => Math.round(Math.min(Math.max(window.innerWidth
 export function WorkspacePanel() {
   const cwd = useActiveCwd()
   const [refreshing, setRefreshing] = useState(false)
-  const tab = useStore((s) => s.panelTab)
+  const tab = useStore(panelPreference)
   const panelId = useId()
   const panelWidth = useStore((s) => s.panelWidth)
   const workspaces = useStore((s) => s.workspaces)
@@ -32,36 +32,28 @@ export function WorkspacePanel() {
   const git = useGit(cwd)
   const changed = git?.status?.files.filter((f) => !f.service).length ?? 0
   // «Вердикты» of the chat on screen (its task, the files it changed); «Показать все планы папки» drops the filter
-  const activeSession = useStore((s) => { const a = activeTabOfView(s); return a?.startsWith('s:') ? a.slice(2) : null })
-  const [allPlans, setAllPlans] = useState(false)
+  const activeSession = useStore(panelChatId)
+  const context = cwd ? panelContext(cwd, activeSession) : ''
+  const [allPlansContext, setAllPlansContext] = useState<string | null>(null)
+  const allPlans = allPlansContext === context
   const plans = useSdd(cwd, allPlans ? null : activeSession)
   const openOn = useFeature('open')
   const historyOn = useFeature('cli-history')
   const fails = failCount(plans)
-  const hasChanges = changed > 0
-  // «Обзор» of the chat on screen; a chat with helpers opens on it (who did what where), the rest as before
-  const chat = useStore((s) => !!activeSession && s.sessions.find((x) => x.id === activeSession)?.kind === 'chat')
-  const hasKids = useStore((s) => !!activeSession && descendants(s.sessions, activeSession).length > 0)
-
-  // A worktree with uncommitted changes opens on «Изменения»: that is what the user came to check.
-  useEffect(() => {
-    if (hasChanges && !hasKids) setState({ panelTab: 'changes' })
-  }, [cwd, hasChanges, hasKids])
-  useEffect(() => {
-    if (hasKids) setState({ panelTab: 'overview' })
-  }, [activeSession, hasKids])
+  const overviewByDefault = useStore(panelOverviewDefault)
+  const issues = useStore((s) => s.sessions.find((session) => session.id === activeSession)?.nativeWorkflow?.openIssues ?? 0)
 
   if (!cwd) return null
   const name = project && wtKey(project.path) !== wtKey(cwd) ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
 
   const tabs = [
-    ...(chat ? [{ key: 'overview' as const, label: 'Обзор', Icon: LayoutList }] : []),
+    ...(activeSession ? [{ key: 'overview' as const, label: 'Обзор', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' }] : []),
     { key: 'files' as const, label: 'Файлы', Icon: Files },
     { key: 'changes' as const, label: 'Изменения', Icon: GitCompareArrows, count: changed, countLabel: 'изменённых файлов', countClass: 'count-run' },
     ...(plans?.length || allPlans ? [{ key: 'verdicts' as const, label: 'Вердикты', Icon: ShieldCheck, count: fails, countLabel: 'провалено шагов', countClass: 'count-fail' }] : []),
     ...(historyOn ? [{ key: 'history' as const, label: 'История CLI', Icon: History }] : []),
   ]
-  const active = tabs.some((item) => item.key === tab) ? tab : 'changes'
+  const active = resolvePanelTab(tab, tabs.map((item) => item.key), overviewByDefault)
 
   return (
     <aside className="wpanel" aria-label="Файлы и изменения" style={{ '--panel-w': `${panelWidth}px` } as CSSProperties}>
@@ -99,6 +91,7 @@ export function WorkspacePanel() {
         </div>
       </div>
       <div className="wpanel-head" role="tablist" aria-label="Раздел панели" onKeyDown={(e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
         const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
         const index = buttons.findIndex((button) => button === e.target)
@@ -112,7 +105,7 @@ export function WorkspacePanel() {
         {tabs.map(({ key, label, Icon, count, countLabel, countClass }) => (
           <button key={key} type="button" className="wpanel-tab" role="tab" id={`${panelId}-${key}`}
             aria-controls={panelId} aria-selected={active === key} aria-label={label} tabIndex={active === key ? 0 : -1}
-            onClick={() => setState({ panelTab: key })} data-tip={count ? `${label}: ${countLabel} ${count}` : label}>
+            onClick={() => selectPanelTab(key)} data-tip={count ? `${label}: ${countLabel} ${count}` : label}>
             <Icon aria-hidden />
             <span className="wtab-text ellipsis">{label}</span>
             {!!count && <span className={`count num ${countClass}`} aria-label={`${countLabel}: ${count}`}>{count}</span>}
@@ -121,10 +114,10 @@ export function WorkspacePanel() {
       </div>
       <div className="wpanel-body" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${active}`} tabIndex={0} key={`${cwd}|${active}`}>
         <ErrorBoundary key={active} area={active === 'overview' ? 'обзор' : active === 'files' ? 'файлы' : active === 'verdicts' ? 'вердикты' : active === 'history' ? 'историю' : 'изменения'}>
-          {active === 'overview' && chat && activeSession ? <OverviewTab key={activeSession} sessionId={activeSession} />
+          {active === 'overview' && activeSession ? <OverviewTab key={activeSession} sessionId={activeSession} />
             : active === 'history' && historyOn ? <div className="wpanel-section"><HistoryList cwd={cwd} /></div>
             : active === 'files' ? <FilesTab key={cwd} cwd={cwd} status={git?.status ?? null} />
-            : active === 'verdicts' && (plans?.length || allPlans) ? <VerdictsTab cwd={cwd} plans={plans ?? []} scope={activeSession ? { all: allPlans, set: setAllPlans } : undefined} />
+            : active === 'verdicts' && (plans?.length || allPlans) ? <VerdictsTab cwd={cwd} plans={plans ?? []} scope={activeSession ? { all: allPlans, set: (all) => setAllPlansContext(all ? context : null) } : undefined} />
               : <ChangesTab key={cwd} cwd={cwd} />}
         </ErrorBoundary>
       </div>

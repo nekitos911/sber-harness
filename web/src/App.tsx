@@ -204,7 +204,7 @@ function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: 
   if (!active && !visited) return null
   switch (tab.kind) {
     case 'session': return <SessionTab id={tab.id} active={active} />
-    case 'file': return <Suspense fallback={<Loading />}><FileView cwd={tab.cwd} path={tab.path} /></Suspense>
+    case 'file': return <Suspense fallback={<Loading />}><FileView cwd={tab.cwd} path={tab.path} active={active} /></Suspense>
     case 'diff': return <DiffView cwd={tab.cwd} path={tab.path} rev={tab.rev} />
     case 'recorded-diff': return <RecordedDiffView tab={tab} active={active} />
     case 'history': return <HistoryView tab={tab} owner={owner} />

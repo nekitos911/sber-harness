@@ -83,7 +83,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
           {p.group === 'project' && (
             <Sub id="order" label="Порядок проектов" value={ORDER.find(([v]) => v === p.order)?.[1]} sub={sub} setSub={setSub}>
               <RadioList label="Порядок проектов" options={ORDER} value={p.order} onChange={(v) => setSbPrefs({ order: v })} />
-              {p.order === 'manual' && <p className="sbp-hint">Измените порядок в меню проекта, перетащите его или нажмите Alt+↑ / Alt+↓.</p>}
+              {p.order === 'manual' && <p className="sbp-hint">Перетащите проект за ручку, откройте меню ручки или нажмите Alt+↑ / Alt+↓ на названии.</p>}
               {p.order === 'activity' && <p className="sbp-hint">Проект поднимается, когда в нём начинается ход агента; пока указатель над списком, порядок не меняется.</p>}
             </Sub>
           )}

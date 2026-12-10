@@ -8,7 +8,7 @@ import { candidateEvidence } from './orchestration-evidence.js';
 import { expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { redactHistory } from './acp-recovery.js';
 import { hasResumeTopics, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
-import { investigationRequest, investigationTaskContext } from './workflow-intent.js';
+import { investigationRequest, investigationTaskContext, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey } from './task-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -55,7 +55,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const entry = db.workspaces.find((w) => w.kind === 'root');
     return entry && (id ? entry.id === id : cwd && canonical(entry.path) === canonical(cwd)) ? entry : null;
   };
-  const selectsContinuation = (input, scope = {}) => continuationRequest(input) || !!(scope.workRunId || scope.sessionId)
+  const selectsContinuation = (input, scope = {}) => continuationRequest(outsideClipboard(input)) || !!(scope.workRunId || scope.sessionId)
     || /(?:^|\s)(?:run_id|plan_id|session_id)\s*[:=]/iu.test(input);
   const view = (run) => ({
     id: run.id, strategy: run.strategy, reason: run.reason, state: run.state, revision: run.revision,
@@ -399,7 +399,7 @@ export function createWorkRouting({ store, sessions, config }) {
 
   async function runOpen(root, original, options, scope, current, key, admission, delivery) {
     const input = original.trim();
-    const messageText = delivery.displayText ? original : input;
+    const messageText = original;
     const cancelled = () => admission?.request.phase === 'cancelled';
     const cancelledResult = () => ({ session: sessions.get(admission.request.message.sourceId), routing: view(admission.run) });
     if (cancelled()) return cancelledResult();
@@ -435,6 +435,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const query = routeText(input, delivery.displayText);
     const investigating = investigationRequest(query);
     const repairing = remainingWorkRequest(query);
+    const verbatim = delivery.cut || query.startsWith('/') || workControlIntent(query) === 'status';
     const ref = selectors(query, scope);
     if (options.ignoreImplicitTask && !scope.taskId && !investigating && !repairing) ref.taskIds = [];
     if (!investigating && repairing && !ref.runId && !ref.sessionId && !ref.taskIds.length && current?.taskId) {
@@ -443,7 +444,8 @@ export function createWorkRouting({ store, sessions, config }) {
     const task = ref.taskIds.length === 1 ? findTask(ref.taskIds[0]) : null;
     const knownWork = task && (task.assigneeSessionId || plans().some((plan) => plan.nodes.some((node) => node.taskId === task.id)));
     if (!ref.workspaceIds.length && workspace(task?.workspaceId)) ref.workspaceIds.push(task.workspaceId);
-    const resuming = !investigating && (selectsContinuation(query, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
+    const unassignedTask = repairing && task && !knownWork && !ref.runId && !ref.sessionId && !ref.worktree;
+    const resuming = !investigating && !unassignedTask && (selectsContinuation(query, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
     const thematic = resuming && CONTINUE.test(query) && hasResumeTopics(query) && !current?.turnCount &&
       !ref.runId && !ref.sessionId && !ref.taskIds.length && !ref.worktree &&
       !ref.workspaceIds.some((id) => !workspace(id)) && !delivery.cut && !delivery.force && delivery.deliveryMode !== 'steer';
@@ -491,7 +493,7 @@ export function createWorkRouting({ store, sessions, config }) {
       if (admission && sessions.readDelivery(owner.id, delivery.clientMessageId)) fail(409, 'ID уже принадлежит другой доставке');
       if (admission?.run.selection) {
         if (invalidated.length || planRevision !== (plan?.revision ?? null)) fail(409, 'Подтверждённая область успела измениться');
-        const completed = !!plan?.nodes.length && plan.nodes.every((node) => node.state === 'accepted');
+        const completed = !repairing && !!plan?.nodes.length && plan.nodes.every((node) => node.state === 'accepted');
         const source = admission.run;
         const request = admission.request;
         const origin = sessions.get(request.message.sourceId);
@@ -530,9 +532,10 @@ export function createWorkRouting({ store, sessions, config }) {
       const source = delivery.sourceId && sessions.get(delivery.sourceId);
       const copies = source && source.id !== owner.id ? prepareResumeAttachments(source, owner, messageText) : [];
       const copiedFiles = copies.length ? `\n\nКопии вложений в этом чате:\n${copies.join('\n')}` : '';
-      const executionText = `${continuation}${drift}\n\n${messageText}${copiedFiles}`;
+      const executionText = verbatim ? (copies.length ? messageText + copiedFiles : undefined)
+        : `${continuation}${drift}\n\n${messageText}${copiedFiles}`;
       const sent = sessions.deliver(owner.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
-        ...(continuationRequest(query) || delivery.displayText || copies.length ? { text: messageText, executionText } : { text: executionText }) });
+        text: messageText, executionText });
       checkpoint();
       return { session: owner, routing: { ...view(reuse), strategy: 'reuse' }, delivery: sent };
     }
@@ -569,7 +572,7 @@ export function createWorkRouting({ store, sessions, config }) {
     sessions.update(session.id, { ...(task && !blocked && !investigating ? { taskId: task.id } : {}), ...(investigating && !blocked ? { investigationOnly: true } : {}), ...(options.workflow ? { workflow: options.workflow } : {}), role: 'coordinator', atRoot: true, readOnly: true, approvalMode: agentOptions.approvalMode ?? routedApprovalMode(session.approvalMode),
       delegatedApprovalMode: agentOptions.delegatedApprovalMode ?? (blocked ? options.approvalMode ?? current?.delegatedApprovalMode ?? null : null), routingId: run.id, workRoute: view(run) });
     checkpoint();
-    if (!blocked && strategy !== 'direct') sessions.note(session.id, `WorkRun ${run.id}. ${reason}.`);
+    if (!blocked && strategy !== 'direct') sessions.note(session.id, `WorkRun ${run.id}. ${reason}.`, 'work-run');
     let sent;
     if (blocked) {
       const confirmed = (memory?.choices ?? repairChoices).filter((choice) => choice.confirmed);
@@ -593,9 +596,12 @@ export function createWorkRouting({ store, sessions, config }) {
       } else sessions.note(session.id, reason + '.');
     } else {
       const taskContext = investigating ? investigationTaskContext(task) : '';
+      const adaptive = !verbatim && strategy !== 'direct' && turnBriefIntent(query, { bound: !!task, crossRepo: run.workspaceIds.length > 1 });
+      const formatted = !verbatim && !investigating && strategy !== 'direct' ? options.prompt : undefined;
       sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
-        text: investigating || strategy === 'direct' ? messageText : options.prompt ?? messageText,
-        ...(taskContext ? { executionText: `${messageText}\n\n${taskContext}` } : {}) });
+        text: adaptive || delivery.displayText ? messageText : formatted ?? messageText,
+        executionText: verbatim ? undefined : taskContext ? `${messageText}\n\n${taskContext}`
+          : (adaptive || delivery.displayText) && formatted !== messageText ? formatted : undefined });
     }
     checkpoint();
     return { session, routing: view(run), delivery: sent };

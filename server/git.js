@@ -227,9 +227,23 @@ async function discardFiles(cwd, paths, files, remove, checkWriter) {
 
 /** A commit's own changes (its first parent's view for a merge), as the diff of a working tree: { diff }. */
 export async function commitDiff(cwd, rev, file) {
-  const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', rev, ...(file ? ['--', file] : [])], { ok: [0, 128] });
+  const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', rev, ...(file ? ['--', ':(literal)' + file] : [])], { ok: [0, 128] });
   if (r.code) throw Object.assign(new Error(`нет такого коммита: ${rev}`), { status: 404 });
   return { diff: r.stdout };
+}
+
+export async function stagedDiff(cwd, file) {
+  const spec = file ? ['--', ':(literal)' + file] : ['--'];
+  return { diff: (await git(cwd, ['diff', '--cached', ...spec])).stdout };
+}
+
+export async function branchDiff(cwd, base, file) {
+  const spec = file ? ['--', ':(literal)' + file] : ['--'];
+  let baseRef = 'refs/heads/' + base;
+  if (!await refExists(cwd, baseRef)) baseRef = 'refs/remotes/origin/' + base;
+  const mergeBase = await git(cwd, ['merge-base', 'HEAD', baseRef], { ok: [0, 1, 128] });
+  if (mergeBase.code) fail(404, 'Не удалось определить общую историю с базовой веткой ' + base);
+  return { base, diff: (await git(cwd, ['diff', mergeBase.stdout.trim(), 'HEAD', ...spec])).stdout };
 }
 
 export async function diff(cwd, file) {
@@ -332,10 +346,11 @@ export const refExists = async (cwd, ref) => (await git(cwd, ['rev-parse', '--ve
 export const branchExists = async (cwd, b) => (await git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${b}`], { ok: [0, 1] })).code === 0;
 
 /** Local branch if present, else origin/<b>, else null (caller falls back to HEAD). */
-export async function startPoint(cwd, b) {
+export async function startPoint(cwd, b, qualified = false) {
   if (!b) return null;
-  if (await branchExists(cwd, b)) return b;
-  if (await refExists(cwd, `origin/${b}`)) return `origin/${b}`;
+  if (await branchExists(cwd, b)) return qualified ? `refs/heads/${b}` : b;
+  const remote = qualified ? `refs/remotes/origin/${b}` : `origin/${b}`;
+  if (await refExists(cwd, remote)) return remote;
   return null;
 }
 
@@ -500,7 +515,7 @@ export const worktreeRootFor = (mainRepo, worktreeRoot) => (worktreeRoot
  * Creates a worktree for `branch` in <worktreeRoot>/<dirName> (dirName defaults to the branch's last segment).
  * Existing branch: its existing worktree is reused, else it is checked out; new branch: created from `start`.
  */
-async function createWorktree(cwd, { branch, start = null, worktreeRoot = null, dirName = null, requireNew = false }) {
+async function createWorktree(cwd, { branch, start = null, projectBase, worktreeRoot = null, dirName = null, requireNew = false }) {
   const list = await worktrees(cwd);
   const existing = list.find((w) => w.branch === branch);
   if (existing) {
@@ -513,11 +528,24 @@ async function createWorktree(cwd, { branch, start = null, worktreeRoot = null, 
   let dir = base;
   for (let n = 2; fs.existsSync(dir); n++) dir = `${base}-${n}`;
   fs.mkdirSync(root, { recursive: true });
-  const args = !requireNew && (await branchExists(main, branch))
-    ? ['worktree', 'add', dir, branch]
-    : ['worktree', 'add', '-b', branch, dir, ...(start ? [start] : [])];
+  const taken = !requireNew && await branchExists(main, branch);
+  let from = start;
+  if (!taken && projectBase !== undefined) {
+    const ref = start ?? projectBase;
+    if (ref === 'HEAD') {
+      const { stdout } = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], { ok: [0, 1] });
+      from = stdout.trim() || 'HEAD';
+    } else {
+      from = await startPoint(cwd, ref, true) ?? ref;
+    }
+  }
+  const args = taken
+    ? ['worktree', 'add', '--', dir, branch]
+    : ['worktree', 'add', '-b', branch, '--', dir, ...(from ? [from] : [])];
   await git(cwd, args);
-  return { path: dir, branch, head: await out(dir, ['rev-parse', 'HEAD']).catch(() => ''), main: false };
+  const head = await out(dir, ['rev-parse', 'HEAD']).catch(() => '');
+  const createdFrom = projectBase !== undefined && head ? { ref: taken ? `refs/heads/${branch}` : from, commit: head } : null;
+  return { path: dir, branch, head, main: false, ...(createdFrom ? { createdFrom } : {}) };
 }
 
 /**

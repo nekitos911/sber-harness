@@ -225,6 +225,30 @@ for (const transport of ['headless', 'acp']) test(`native description over ${tra
   assert.equal((await s.state()).sessions.filter((child) => child.parentId === id).length, 0);
 });
 
+test('ordinary entry preserves STRICT and independent review across a clarification', async t => {
+  const s = await setup(t);
+  const { id } = (await s.open('Добавь атомарное обновление кеша.')).body;
+  await s.prompt(id);
+  const prepare = (extra) => s.tool(id, 'workflow_prepare', {
+    sources: [], criteria: ['Keep TTL'], paths: ['README.md'], obvious: true, estimatedLines: 5, ...extra,
+  });
+  const first = await prepare({ risks: ['concurrency'], reviewRequired: true });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.profile, 'STRICT');
+  assert.equal(first.body.method.reviewCount, 2);
+
+  const sent = await s.h.api('POST', '/api/sessions/' + id + '/messages', { text: 'Уточнение: TTL по умолчанию составляет 60 секунд.' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  await waitFor(async () => (await s.session(id)).nativeWorkflow?.revision === 2);
+  const revised = await prepare({ profile: 'FAST' });
+  assert.equal(revised.status, 200, JSON.stringify(revised.body));
+  assert.equal(revised.body.profile, 'STRICT');
+  assert.equal(revised.body.method.reviewCount, 2);
+  assert.deepEqual(revised.body.method.guidance.risks, ['concurrency']);
+  assert.equal((await s.session(id)).cwd, s.a);
+  assert.equal((await s.state()).sessions.length, 1);
+});
+
 test('native SDD uses reviewed full inventory, an actual separate verifier and rejects changed trees', async t => {
   const s = await setup(t, { installed: true, poison: true });
   const { body: { id } } = await s.open('Реализуй по SDD openspec/changes/chosen/tasks.md.');

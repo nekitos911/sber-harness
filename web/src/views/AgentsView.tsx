@@ -10,6 +10,7 @@ import { useNow } from '../lib/useNow'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { doneForReview, waitsForMe } from '../lib/pending'
 import { sessionVisualState, STATE_LABEL } from '../lib/sessionState'
+import { useStateLine } from '../lib/live'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
 import { sidebarModel } from '../lib/sidebarAgents'
 import { isSettledSubagent, showFinishedSubagents } from '../lib/finishedSubagents'
@@ -17,10 +18,10 @@ import { agentRows, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, 
 import type { Session, Task, Worktree, Workspace } from '../types'
 
 const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Проект', none: 'Нет' }
-const FILTERS: Filter[] = ['all', 'you', 'fail', 'run', 'review', 'done', 'archive']
+const FILTERS: Filter[] = ['all', 'run', 'you', 'review', 'blocked', 'fail', 'done', 'archive']
 const EMPTY: Record<Filter, string> = {
   all: 'Пока нет работ', you: 'Никто не ждёт вас', run: 'Сейчас никто не работает', fail: 'Ошибок нет',
-  done: 'Завершённых работ пока нет', review: 'Работ на проверку нет', archive: 'Архив пуст',
+  done: 'Завершённых работ пока нет', review: 'Работ на проверку нет', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
 }
 const PAGE = 24
 const TEAM_PAGE = 12
@@ -96,6 +97,7 @@ export function AgentsView() {
   const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
   const counts = countCats(active)
   const awaitingReview = active.filter((r) => r.review).length
+  const blocked = active.filter(r => r.blocked).length
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
     return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], project(s).name, s.cwd, s.worktreePath, s.branch,
@@ -174,9 +176,9 @@ export function AgentsView() {
       <div className="ag-toolbar">
         <div className="ag-chips" role="group" aria-label="Фильтр работ">
           {FILTERS.map((f) => {
-            const n = f === 'all' ? active.length : f === 'archive' ? archived.length : f === 'review' ? awaitingReview : counts[f]
+            const n = f === 'all' ? active.length : f === 'archive' ? archived.length : f === 'review' ? awaitingReview : f === 'blocked' ? blocked : counts[f]
             return <Chip key={f} pressed={filter === f} onClick={() => updateFilter(f)}>
-              {f === 'all' ? 'Все' : f === 'archive' ? 'Архив' : f === 'review' ? 'На проверку' : CAT_LABEL[f]} <span className="ag-chip-n num">{n}</span>
+              {f === 'all' ? 'Все' : f === 'archive' ? 'Архив' : f === 'review' ? 'На проверку' : f === 'blocked' ? 'Заблокированы' : CAT_LABEL[f]} <span className="ag-chip-n num">{n}</span>
             </Chip>
           })}
         </div>
@@ -366,7 +368,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
           {r.kids.length > 0 && <span className="ag-team-count" role="img" aria-label={`Исполнители: ${teamLabel}`} data-tip={teamLabel}>
             <UsersRound aria-hidden /><span className="num">{r.finished}/{r.kids.length}</span> {busy > 0 ? `· ${busy} в работе` : 'готово'}
           </span>}
-          <Model session={s} />
+          {!r.kids.length && <Model session={s} />}
         </div>
         <time className="ag-time muted num" dateTime={new Date(who.lastActivityAt).toISOString()} data-tip={fullTime(who.lastActivityAt)}>{ago(who.lastActivityAt, now)}</time>
         <div className="ag-actions">
@@ -378,6 +380,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
       {detail && <div id={detailId} className="ag-detail" tabIndex={-1}>
         {detail.reply && [s, ...r.kids, ...r.related].map((x) => x.id === detail.reply && waitsForMe(x) ? <WaitingItem key={x.id} s={x} /> : null)}
         <div className="ag-detail-foot">
+          {!!r.kids.length && <Model session={s} />}
           <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => openPanel(s.id, 'changes')}><FolderGit2 aria-hidden />Файлы и изменения</button>
           {r.related.length > 0 && <details className="ag-related"><summary>Связанные чаты ({r.related.length})</summary>
@@ -401,17 +404,30 @@ function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: L
   const [limit, setLimit] = useState(TEAM_PAGE)
   return <>
     <ul className="ag-team">
-      {nodes.slice(0, limit).map(({ s, depth }) => (
+      {nodes.slice(0, limit).map(({ s, depth }) => {
+        const path = s.worktreePath ?? s.cwd
+        return (
         <li key={s.id} className={`ag-member ag-depth-${Math.min(depth, 3)}`} data-depth={depth}>
           <StatusIcon session={s} />
           <div className="ag-member-main">
             <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={s.title}>{agentWorkTitle(s.title)}</button>
-            <div className="ag-meta"><span>{project(s).name}</span><span>{STATE_LABEL[sessionVisualState(s)]}</span><Model session={s} /></div>
+            <div className="ag-meta">
+              {s.role && <span>{ROLE[s.role]}</span>}
+              <span data-tip={path}>{s.branch || basename(path) || project(s).name}</span>
+              <MemberStatus session={s} />
+              <Model session={s} />
+            </div>
+            {s.report?.summary && <div className="ag-member-result ellipsis muted" data-tip={s.report.summary}>{s.report.summary}</div>}
           </div>
           {!s.archived && onReply && s.waitingFor !== 'auth' && waitsForMe(s) && <button type="button" className="btn btn-sm" onClick={() => onReply(s.id)}>{s.waitingFor === 'permission' ? 'Решить запрос' : 'Ответить'}</button>}
         </li>
-      ))}
+      )})}
     </ul>
     {limit < nodes.length && <button type="button" className="btn btn-sm btn-ghost" onClick={() => setLimit((n) => n + TEAM_PAGE)}>Показать ещё {Math.min(TEAM_PAGE, nodes.length - limit)}</button>}
   </>
+}
+
+function MemberStatus({ session }: { session: Session }) {
+  const line = useStateLine(session)
+  return <span>{line || STATE_LABEL[sessionVisualState(session)]}</span>
 }

@@ -67,18 +67,39 @@ export function parseDiff(text: string): DiffFile[] {
     else if (line.startsWith('rename from ')) { f.status = 'renamed'; f.oldPath = line.slice(12) }
     else if (line.startsWith('rename to ')) f.path = line.slice(10)
     else if (line.startsWith('Binary files')) f.status = 'binary'
-    else if (line.startsWith('+++ ') && !line.endsWith('/dev/null')) f.path = line.slice(4).replace(/^b\//, '')
+    else if (line.startsWith('+++ ') && !line.endsWith('/dev/null')) f.path = line.slice(4).replace(/^b\//, '').replace(/\t$/, '')
   }
   return files
+}
+
+/** Side-by-side rows reference original indexes so selections still use unified order. */
+export function splitDiffRows(lines: DiffLine[]): { old: number | null; next: number | null }[] {
+  const rows: { old: number | null; next: number | null }[] = []
+  for (let i = 0; i < lines.length;) {
+    if (lines[i].kind !== 'add' && lines[i].kind !== 'del') {
+      rows.push({ old: i, next: i })
+      i++
+      continue
+    }
+    const old: number[] = []
+    const next: number[] = []
+    while (i < lines.length && (lines[i].kind === 'add' || lines[i].kind === 'del')) {
+      (lines[i].kind === 'del' ? old : next).push(i++)
+    }
+    for (let j = 0; j < Math.max(old.length, next.length); j++) {
+      rows.push({ old: old[j] ?? null, next: next[j] ?? null })
+    }
+  }
+  return rows
 }
 
 /**
  * Word-level emphasis: a block of N removed lines followed by N added lines is read as N edited lines,
  * and the changed middle of each pair (between the common prefix and suffix) is highlighted.
  */
-export function emphasis(lines: DiffLine[]): Map<number, [number, number]> {
+export function emphasis(lines: DiffLine[], visible = lines.length): Map<number, [number, number]> {
   const out = new Map<number, [number, number]>()
-  for (let i = 0; i < lines.length;) {
+  for (let i = 0; i < visible && i < lines.length;) {
     if (lines[i].kind !== 'del') { i++; continue }
     let j = i
     while (j < lines.length && lines[j].kind === 'del') j++
@@ -86,7 +107,7 @@ export function emphasis(lines: DiffLine[]): Map<number, [number, number]> {
     while (k < lines.length && lines[k].kind === 'add') k++
     const n = j - i
     if (n > 0 && n === k - j && n <= 40) {
-      for (let p = 0; p < n; p++) {
+      for (let p = 0; p < n && i + p < visible; p++) {
         const a = lines[i + p].text
         const b = lines[j + p].text
         let pre = 0
@@ -96,7 +117,7 @@ export function emphasis(lines: DiffLine[]): Map<number, [number, number]> {
         // A pair that changed almost entirely is a rewrite, not an edit: no emphasis.
         if (pre + suf < Math.min(a.length, b.length) * 0.3) continue
         if (a.length - suf > pre) out.set(i + p, [pre, a.length - suf])
-        if (b.length - suf > pre) out.set(j + p, [pre, b.length - suf])
+        if (j + p < visible && b.length - suf > pre) out.set(j + p, [pre, b.length - suf])
       }
     }
     i = k > j ? k : j

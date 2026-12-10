@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { redactHistory } from './acp-recovery.js';
+import { turnBriefInstructions } from './agent-instructions.js';
+import { turnBriefIntent } from './workflow-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sha = (text) => createHash('sha256').update(text).digest('hex');
@@ -13,6 +15,81 @@ const own = (messages) => messages.flatMap((m) => {
 const slash = (text) => /^\s*\//.test(text);
 const keyBlock = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const token = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:live|proj)-[A-Za-z0-9_-]{16,}|AKIA[A-Z\d]{16})\b/;
+
+export const TURN_BRIEF_BYTES = 3200;
+const briefFact = (text, limit) => {
+  if (typeof text !== 'string' || keyBlock.test(text) || token.test(text)) return '';
+  const clean = redactHistory(text).replace(/\s+/gu, ' ').trim();
+  return clean.length <= limit ? clean : clean.slice(0, limit) + '…';
+};
+
+export function turnWorkBrief(session, items, db, messages, turn) {
+  if (session.parentId || session.ephemeral || session.workflowVerifier || session.investigationOnly ||
+      session.workflow?.intent === 'draft-sdd' || session.workRoute?.strategy === 'direct') return '';
+  const item = items.at(-1);
+  if (item?.from !== 'user' || item.answerTo || item.cut || item.steer?.cut ||
+      item.options && Object.keys(item.options).length || items.some((entry) => slash(entry.executionText ?? entry.text))) return '';
+  const run = db.workRuns?.[session.routingId];
+  const task = db.tasks.find((task) => task.id === (session.taskId ?? run?.taskId));
+  const intent = turnBriefIntent(item.displayText ?? item.text, {
+    bound: !!(task || run || turn > 1),
+    crossRepo: turn === 1 && run?.workspaceIds?.length > 1,
+  });
+  if (!intent) return '';
+
+  const blocks = ['[harness] Контекст хода', turnBriefInstructions(intent)];
+  let bytes = Buffer.byteLength(blocks.join('\n'));
+  const seen = new Set();
+  const original = item.executionText ?? item.text;
+  const originalLine = original.replace(/\s+/gu, ' ');
+  const add = (label, value, limit = 260) => {
+    const fact = briefFact(value, limit);
+    if (!fact || seen.has(fact) || originalLine.includes(fact.endsWith('…') ? fact.slice(0, -1) : fact)) return;
+    const line = label + ' ' + JSON.stringify(fact);
+    const size = Buffer.byteLength(line) + 1;
+    if (bytes + size > TURN_BRIEF_BYTES) return;
+    blocks.push(line);
+    seen.add(fact);
+    bytes += size;
+  };
+  add('Чат:', session.id);
+  if (!session.atRoot) add('Рабочая папка:', session.worktreePath ?? session.cwd, 420);
+  else {
+    for (const id of (run?.workspaceIds ?? []).slice(0, 3)) {
+      add('Привязанный репозиторий:', run.workspaceBindings?.[id]?.tree ?? db.workspaces.find((ws) => ws.id === id)?.path, 420);
+    }
+  }
+  if (task) {
+    add('Задача:', [task.externalId ?? task.id, task.title].filter(Boolean).join(' — '));
+    add('Сохранённое описание задачи:', task.description, 440);
+    for (const source of (task.documentSources ?? []).slice(0, 4)) {
+      add('Источник задачи:', [source.kind, source.status, source.path].filter(Boolean).join(' — '), 420);
+    }
+    if (session.atRoot) for (const tree of (task.worktrees ?? []).slice(0, 2)) {
+      add('Рабочее дерево задачи:', tree.path, 420);
+    }
+  }
+  const plan = Object.values(db.orchestrationPlans ?? {}).find((entry) => entry.owner === session.id);
+  const native = db.nativeWorkflows?.[session.id];
+  for (const requirement of (native?.coverage?.requirements ?? []).slice(0, 3)) {
+    add('Ранее подтверждённый критерий:', requirement.criterion);
+  }
+  for (const node of (plan?.nodes ?? []).filter((entry) => entry.state === 'accepted').slice(0, 3)) {
+    add('Ранее принятый узел:', node.goal);
+  }
+  const past = messages.slice(-100).filter((message) => message.turn < turn);
+  for (const message of past.filter((entry) => entry.kind === 'question' && entry.question?.answeredBy === 'user' &&
+    !entry.question.originSessionId && entry.question.source !== 'routing').slice(-2).reverse()) {
+    const { text, answer } = message.question;
+    if (text && typeof answer === 'string') add('Прежнее решение пользователя:', text + ' → ' + answer);
+  }
+  for (const message of past.filter((entry) => entry.kind === 'tool' && entry.tool?.status === 'ok' &&
+    /^(?:edit|replace|write_file|writefile|write|multiedit|apply_patch|create_file|str_replace\w*)$/i.test(entry.tool.name)).slice(-4).reverse()) {
+    const input = message.tool.input;
+    add('Файл ранее успешной правки в этом чате:', input?.file_path ?? input?.absolute_path ?? input?.path);
+  }
+  return blocks.join('\n');
+}
 
 export function briefMessages(session, messages) {
   if (!session?.routingId || session.launcherId !== 'gigacode' || session.workRoute?.strategy === 'direct') return [];

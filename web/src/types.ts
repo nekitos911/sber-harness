@@ -102,6 +102,7 @@ export interface WorktreeMeta {
   label?: string; note?: string; pinned?: boolean; sleeping?: boolean
   lastError?: { text?: string; op?: string; message?: string; at?: number } | string | null // server: { text: «Не удалось удалить: …», at }
   createdBy?: 'user' | 'agent' | 'external'; createdBySession?: string; parentWorktree?: string; createdAt?: number
+  createdFrom?: { ref: string; commit: string }
 }
 /** Newer servers enrich the list with git/task/session facts (for the context menu and cleanup). */
 export interface Worktree {
@@ -142,6 +143,7 @@ export interface ResumeChoice {
 }
 
 export interface Session {
+  routingId?: string | null
   transport?: 'headless' | 'acp'
   workRoute?: { state: string; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
@@ -179,6 +181,9 @@ export interface Session {
   compression?: { state: 'running' | 'completed' | 'failed' | 'stopped'; turn: number } | null
   /** waits for a start slot of its agent: its place in that line (server/sessions.js spawnSlot) */
   startWait?: number
+  executionQueued?: boolean
+  sandboxBlocked?: boolean
+  sandboxFailure?: 'startup' | 'operation'
   /** while it starts: the last line the agent wrote to stderr since this start (what the start waits for) */
   startNote?: string | null
   /** failed starts in a row; at 4 the harness stops retrying by itself */
@@ -213,6 +218,7 @@ export interface Session {
   mcpStatus?: { name: string; status: string }[] // MCP servers as the CLI reported them at the turn's start
   bgShells?: string[] // ids of its messages whose background shell command still runs (the harness watches them)
   effectiveApprovalMode?: string | null // what the CLI really runs with (e.g. auto → auto-edit)
+  approvalPolicy?: { scope: 'session' | 'restricted' | 'delegated'; requested: string | null; mode: string | null; options: string[] }
   system?: boolean // harness-internal (login terminal, discovery…): shown only under «Служебное»
   persistent?: boolean // a child that is a full participant (e.g. an orchestrator in another worktree): never folded or auto-archived
   ephemeral?: boolean // a helper run by mcp__harness__agent / worker_run: its result goes back to the agent that called it
@@ -220,6 +226,7 @@ export interface Session {
   worktreePath?: string | null // the worktree root the session runs in (its cwd may be a subfolder)
   allowedTools?: string[] // tool patterns allowed for this chat (e.g. run_shell_command(git))
   openQuestionCount?: number
+  openQuestionRefs?: { sessionId: string; questionId: string; turn: number }[]
   waitingFor?: 'answer' | 'auth' | 'permission' | null // called `ask` and no reply yet, or needs a login (newer servers)
   stalled?: boolean // running, process alive, but silent for session.stallSec (newer servers)
   includeDirs?: string[] // extra directories the CLI may use (--include-directories), feature include-dirs
@@ -238,7 +245,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; from: string; text: string; displayText?: string; at: number; recorded?: boolean }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string
@@ -283,12 +290,14 @@ export interface BackgroundShell {
 }
 
 export interface Message {
+  systemInfo?: 'provider' | 'work-run'
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
   sessionId: string
   clientMessageId?: string
   answerTo?: string
   deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'cancelled'
+  deliveryVia?: 'mcp'
   at: number
   kind: MessageKind
   text: string
@@ -596,7 +605,7 @@ export interface GitSuggest {
   pr: { title: string; body: string; base: string }
 }
 export interface FsEntry { name: string; path: string; dir: boolean; size: number }
-export interface FsFile { path: string; content: string; size: number; binary: boolean }
+export interface FsFile { path: string; content: string; size: number; binary: boolean; version?: string }
 
 export type ServerEvent =
   | ({ t: 'agent.models'; agent: string } & ModelCatalogUpdate)

@@ -5,12 +5,13 @@ import { api, errorText } from '../../api'
 import { PagedList } from '../PagedList'
 import { Button } from '../ui'
 import type { McpEntry } from './McpAccessTable'
+import { mcpCatalogRows, type McpCatalogScope } from '../../lib/mcpPresentation'
 import './ExtensionCatalog.css'
 
 type Scope = { workspaceId?: string; sessionId?: string; cwd?: string }
 type Tab = 'skills' | 'commands' | 'profiles' | 'hooks' | 'mcp'
 type Resource = { kind: 'command' | 'skill'; name: string; file: string }
-type Item = { name?: string; file?: string; id?: string; description?: string; source?: string; scope?: string | null; catalogScope?: 'agent' | 'overridden' | 'application';
+type Item = { name?: string; file?: string; id?: string; description?: string; source?: string; scope?: string | null; catalogScope?: McpCatalogScope; connectionRef?: string;
   observed?: boolean; enabled?: boolean; available?: boolean; workerAvailable?: boolean;
   model?: string; role?: string; approvalMode?: string; tools?: string[]; event?: string; state?: string;
   transport?: string | null; reported?: string; reason?: string | null; roles?: ('tasks' | 'pr')[];
@@ -60,12 +61,14 @@ function itemSearchText(item: Item) {
   return [item.name, item.event, item.description, item.source, itemSource(item), item.file].filter(Boolean).join(' ')
 }
 
-export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, category, query = '', policyRevision = '' }: {
+export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, onOpenIntegrations, hookControls, skillControls, category, query = '', policyRevision = '' }: {
   agentId: string
   scope?: Scope
   scopeControls?: ReactNode
   mcpControls?: (entries: McpEntry[], refresh: () => void, refreshing: boolean) => ReactNode
+  onOpenIntegrations?: () => void
   hookControls?: ReactNode
+  skillControls?: ReactNode
   category?: Tab
   query?: string
   policyRevision?: string
@@ -75,13 +78,14 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   const tabsId = useId()
   const [saved, setSaved] = useState<{ key: string; value: Response } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
   const [generation, setGeneration] = useState(0)
   const params = new URLSearchParams({ catalog: '1', extensions: '1' })
   for (const [field, value] of Object.entries(scope ?? {})) if (value) params.set(field, value)
   const requestQuery = params.toString()
   const requestKey = agentId + '?' + requestQuery
   const response = saved?.key === requestKey ? saved.value : null
+  const error = failure?.key === requestKey ? failure.message : ''
   useEffect(() => {
     const changed = () => setGeneration(v => v + 1)
     window.addEventListener('mcp-changed', changed)
@@ -93,16 +97,21 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   }, [requestedTab, query])
   useEffect(() => {
     let current = true
-    setError('')
+    setFailure(null)
     if (!agentId) return
     setRefreshing(true)
     api<Response>('GET', '/agents/' + encodeURIComponent(agentId) + '/workflow-tools?' + requestQuery)
-      .then((value) => { if (current) setSaved({ key: requestKey, value }) }, (cause) => { if (current) setError(errorText(cause)) })
+      .then((value) => { if (current) setSaved({ key: requestKey, value }) }, (cause) => {
+        if (current) setFailure({ key: requestKey, message: errorText(cause) })
+      })
       .finally(() => { if (current) setRefreshing(false) })
     return () => { current = false }
   }, [agentId, requestKey, requestQuery, generation, policyRevision])
   const catalog = response?.extensions
-  if (!agentId) return <p className="set-note">Выберите профиль CLI.</p>
+  if (!agentId) return <>{scopeControls}<p className="set-note" role="status">Выберите профиль CLI для каталога инструментов.</p></>
+  const agentMcp = mcpCatalogRows(catalog?.mcp ?? [])
+  const applicationMcp = catalog?.mcp.some(row => row.catalogScope === 'application' && row.enabled !== false ||
+    row.catalogScope === 'overridden' && !!row.roles?.length)
   const rows = catalog?.[tab] ?? []
   const sources = new Set(rows.map(itemSource))
   const sharedSource = sources.size === 1 ? itemSource(rows[0]) : ''
@@ -169,9 +178,15 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
     </div>
     {scopeControls}
     <div role="tabpanel" aria-labelledby={tabsId + tab} id={tabsId + '-panel'}>
-    {error && catalog && <p className="field-error" role="alert">{error}</p>}
-    {tab === 'mcp' && mcpControls && catalog ? mcpControls(catalog.mcp.filter((row): row is Item & McpEntry =>
-      !!row.id && !!row.name && (row.catalogScope === undefined || row.catalogScope === 'agent')), () => setGeneration(v => v + 1), refreshing) : <>
+    {error && catalog && tab === 'mcp' && mcpControls && <p className="field-error" role="alert">{error}</p>}
+    {tab === 'mcp' && mcpControls && catalog ? <>
+      {mcpControls(agentMcp, () => setGeneration(v => v + 1), refreshing)}
+      {applicationMcp && onOpenIntegrations && <div>
+        <p className="set-note">Подключения приложения настраиваются отдельно.</p>
+        <Button size="sm" variant="ghost" onClick={onOpenIntegrations}>Открыть интеграции</Button>
+      </div>}
+    </> : <>
+      {tab === 'skills' && skillControls}
       {tab === 'hooks' && hookControls}
       {projection}
     </>}</div>

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
+import { runMcpNames } from '../server/launchers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const put = (root, relative, body) => {
   const file = path.join(root, relative);
@@ -10,6 +11,58 @@ const put = (root, relative, body) => {
   fs.writeFileSync(file, body);
   return file;
 };
+
+test('доступность каталога совпадает с настройками запуска GigaCode через ACP', async (t) => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'project'));
+  const endpoint = (name) => ({ url: 'http://127.0.0.1:1/' + name });
+  const native = { shared: endpoint('shared'), onework: endpoint('tracker'), sourcecontrol: endpoint('cli-code') };
+  const userSettingsPath = put(temp, 'user.json', JSON.stringify({ mcpServers: native }));
+  put(repo, '.gigacode/settings.json', JSON.stringify({ mcpServers: { shared: native.shared, project: endpoint('project'), onework: endpoint('project-tracker') } }));
+  const secrets = put(temp, 'mcp-keys.json', JSON.stringify({ 'local/sourcecontrol/Authorization': 'fixture-only' }));
+  const shim = put(temp, 'fixture-gigacode.cmd', '@echo off\r\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\r\n');
+  const argvLog = path.join(temp, 'acp.jsonl');
+  const settingsLog = path.join(temp, 'received-settings.json');
+  const cliEntry = put(temp, 'fixture.mjs', [
+    'import fs from "node:fs";',
+    'const file = process.env.GIGACODE_SYSTEM_SETTINGS_PATH;',
+    'const { mcp, mcpServers } = JSON.parse(fs.readFileSync(file, "utf8"));',
+    'fs.writeFileSync(' + JSON.stringify(settingsLog) + ', JSON.stringify({ file, excluded: mcp?.excluded, names: Object.keys(mcpServers).sort() }));',
+    'await import(' + JSON.stringify(new URL('../scripts/mock-acp-agent.js', import.meta.url).href) + ');',
+  ].join('\n'));
+  const h = await startTestServer({
+    agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, userSettingsPath,
+      transport: 'acp', approvalMode: 'default', approvalModes: ['default'], env: { MOCK_AGENT_ARGV_FILE: argvLog } } },
+    mcpServersFrom: userSettingsPath, mcpSecretsFile: secrets,
+    mcpServers: { cache: endpoint('cache'), audit: { ...endpoint('audit'), agentEnabled: false },
+      sourcecontrol: { ...endpoint('app-code'), headers: { Authorization: '$secret:local/sourcecontrol/Authorization' } } },
+    integrations: { tasks: { server: 'onework', enabled: false }, pr: { server: 'sourcecontrol', active: false } },
+    workspaces: { repos: [repo] },
+  });
+  t.after(async () => { await h.close(); rmrf(temp); });
+
+  const catalog = await h.api('GET', '/api/agents/fixture/workflow-tools?extensions=1&cwd=' + encodeURIComponent(repo));
+  assert.equal(catalog.status, 200);
+  const rows = catalog.body.extensions.mcp;
+  assert.deepEqual(rows.filter(row => ['cache', 'audit', 'onework', 'sourcecontrol', 'shared', 'project'].includes(row.name))
+    .map(row => row.name).sort(), ['audit', 'cache', 'onework', 'onework', 'project', 'shared', 'shared', 'sourcecontrol', 'sourcecontrol']);
+  assert.equal(rows.filter(row => row.roles?.includes('tasks')).length, 1);
+  assert.equal(rows.filter(row => row.roles?.includes('pr')).length, 1);
+  assert.doesNotMatch(JSON.stringify(rows), /fixture-only/);
+
+  const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo, prompt: 'Local catalog fixture' });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const frame = await waitFor(() => {
+    const first = fs.existsSync(argvLog) && fs.readFileSync(argvLog, 'utf8').split(/\r?\n/)[0];
+    return first && JSON.parse(first);
+  }, { what: 'локальный ACP session/new' });
+  const settings = JSON.parse(fs.readFileSync(settingsLog, 'utf8'));
+  assert.deepEqual(settings.names, ['cache', 'harness']);
+  assert.ok(settings.excluded.includes('audit'));
+  assert.deepEqual(frame.mcpServers.map(server => server.name), ['harness']);
+  assert.deepEqual(runMcpNames({ settingsPath: settings.file, userSettingsPath, cwd: repo }).filter(name => name !== 'harness').sort(),
+    rows.filter(row => row.available).map(row => row.name).sort());
+});
 
 test('каталог читает настройки выбранного проекта без запуска CLI и отделяет одноимённые MCP', async (t) => {
   const temp = tmpDir();

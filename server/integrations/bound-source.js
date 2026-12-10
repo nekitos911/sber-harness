@@ -1,7 +1,7 @@
 // Scoped MCP reads and verification. Callers never supply a server, tool or argument map.
 import { redactHistory } from '../acp-recovery.js';
 import { receivedDocument } from '../document-observation.js';
-import { canReadThroughMcp } from '../launchers.js';
+import { canReadThroughMcp, roleMcpExclusions } from '../launchers.js';
 import { credentialScope, mcpIntegrationRoles, serverDefs, toolResultValue } from '../mcp-client.js';
 import { canCallTool } from '../orchestration-policy.js';
 import { readPullRequest } from './pr.js';
@@ -25,16 +25,13 @@ function safeUrl(address) {
   }
 }
 
-function documentReader(config, url) {
+function documentReaders(config, url) {
   const readers = Array.isArray(config.integrations?.documentReaders) ? config.integrations.documentReaders : [];
-  const matches = readers.filter(reader => {
+  return readers.filter(reader => {
     if (reader?.enabled !== true || !/^(?:user:)?[\w.-]{1,96}$/.test(reader.server ?? '') ||
         !/^[\w.:-]{1,96}$/.test(reader.tool ?? 'read_document') || !/^[a-z][\w-]{0,47}$/i.test(reader.urlArg ?? 'url')) return false;
-    const prefix = safeUrl(reader.urlPrefix);
-    return prefix && !prefix.search && !prefix.hash && prefix.pathname !== '/' && url.origin === prefix.origin &&
-      (url.pathname === prefix.pathname || url.pathname.startsWith(prefix.pathname.replace(/\/$/, '') + '/'));
+    return withinPrefix(url, safeUrl(reader.urlPrefix));
   });
-  return matches.length === 1 ? matches[0] : null;
 }
 
 const idPattern = /^[\w.-]{1,64}$/;
@@ -48,7 +45,8 @@ function scopedOperations(config) {
   if (!Array.isArray(operations)) return [];
   return operations.filter((op) => op?.enabled === true && typeof op.id === 'string' && idPattern.test(op.id) &&
     typeof op.server === 'string' && /^(?:user:)?[\w.-]{1,96}$/.test(op.server) &&
-    (op.mode === 'resource' ? !('tool' in op) && !('args' in op) : typeof op.tool === 'string' && /^[\w.:-]{1,96}$/.test(op.tool)) &&
+    (op.mode === 'resource' ? !('tool' in op) && !('args' in op) && !('urlArg' in op)
+      : typeof op.tool === 'string' && /^[\w.:-]{1,96}$/.test(op.tool)) &&
     ['roles', 'profiles', 'workspaces'].every((key) => Array.isArray(op[key]) && op[key].length &&
       op[key].every((value) => typeof value === 'string' && idPattern.test(value))) &&
     op.connection && typeof op.connection === 'object' && typeof op.connection.credentialScope === 'string' &&
@@ -70,12 +68,13 @@ function resourceConnection(pin) {
 function scopeReason(config, actor, op, defs) {
   const def = defs[op.server];
   const pin = op.connection;
-  if (actor?.acpRecovery || !canCallTool('workflow_read_source', actor)) return 'session';
+  if (!canCallTool('workflow_read_source', actor)) return 'session';
   if (!actor.workspaceId || !op.workspaces.includes(actor.workspaceId)) return 'workspace';
   if (!op.profiles.includes(actor.agent)) return 'profile';
   const role = actor.sddParticipant?.stage === 'research' ? 'researcher'
-    : actor.workflowVerifier || actor.sddParticipant?.stage === 'review' ? 'reviewer'
-      : actor.workflow?.intent === 'draft-sdd' ? 'analyst' : actor.role;
+    : actor.workflowVerifier || actor.sddParticipant?.stage === 'review' || actor.role === 'reviewer' ? 'reviewer'
+      : actor.workflow?.intent === 'draft-sdd' ? 'analyst'
+        : actor.investigationOnly ? 'researcher' : actor.role;
   if (!op.roles.includes(role)) return 'role';
   if (!def || pin.transport !== def.transport || pin.credentialScope !== credentialScope(def) ||
       (def.transport === 'http' ? typeof pin.url !== 'string' || pin.url !== def.url
@@ -83,6 +82,8 @@ function scopeReason(config, actor, op, defs) {
             JSON.stringify(pin.args) !== JSON.stringify(def.args ?? []))) return 'connection';
   if (op.mode === 'resource' && (def.rejectUnauthorized === false || Object.values(defs).some((entry) =>
     credentialScope(entry) === pin.credentialScope && mcpIntegrationRoles(config, entry.name).length))) return 'connection';
+  const scopedExclusions = roleMcpExclusions(config, { role });
+  if ([op.server, def.agentName].some(ref => scopedExclusions.includes(ref))) return 'excluded';
   return canReadThroughMcp(config, actor, op.server, { definitions: defs }) ? null : 'excluded';
 }
 
@@ -97,11 +98,13 @@ const uniqueOperations = (config) => {
   return operations.filter(({ id }) => !duplicates.has(id));
 };
 
-export function scopedOperationCatalog(config, actor, definitions) {
+const standaloneOperation = (op) => op.mode === 'verify' || op.mode === 'resource' && op.allowUnbound === true;
+
+export function scopedOperationCatalog(config, actor, definitions, { unbound = false } = {}) {
   const operations = uniqueOperations(config);
   if (!operations.length) return [];
   definitions ??= serverDefs(config);
-  return operations.map((op) => ({
+  return operations.filter(op => !unbound || standaloneOperation(op)).map((op) => ({
     id: op.id, mode: op.mode, connectionRef: op.server, roles: op.roles, reason: scopeReason(config, actor, op, definitions),
   })).map((op) => ({ ...op, available: op.reason === null }));
 }
@@ -118,7 +121,9 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
   if (op.mode !== 'verify') {
     const url = safeUrl(address);
     if (!url || !withinPrefix(url, safeUrl(op.urlPrefix))) fail(403, 'Ссылка вне области разрешённой операции');
-    if (!boundDocument(task, address)) fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
+    if ((task || !standaloneOperation(op)) && !boundDocument(task, address)) {
+      fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
+    }
     if (op.mode === 'read') args = { ...args, [op.urlArg]: address };
   } else if (address != null) fail(400, 'Аргументы проверки задаёт оператор');
 
@@ -215,12 +220,30 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     if (!document) fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
     const { ref, legacy } = document;
     const classification = legacy ? 'unknown' : ref.classification ?? ref.status;
-    const reader = documentReader(config, url);
+    const readers = documentReaders(config, url);
+    const [reader] = readers;
+    if (!readers.length) {
+      const eligible = () => {
+        const definitions = serverDefs(config);
+        return uniqueOperations(config).filter(op => op.mode === 'resource' &&
+          withinPrefix(url, safeUrl(op.urlPrefix)) && !scopeReason(config, actor, op, definitions));
+      };
+      const [grant, alternate] = eligible();
+      if (grant && !alternate) {
+        const result = await scopedOperation({ config, mcp, actor, task, operation: grant.id, address, authorize: () => {
+          authorize?.();
+          const current = eligible();
+          if (documentReaders(config, url).length || current.length !== 1 || current[0].id !== grant.id) {
+            fail(409, 'Политика изменилась во время выполнения');
+          }
+        } });
+        return { ...result, address, ...(result.status === 'read' && { metadata: { ...result.metadata, classification } }) };
+      }
+    }
     policy = () => {
-      const current = documentReader(config, url);
-      return [current?.server, current?.tool, current?.urlArg, current?.urlPrefix];
+      return documentReaders(config, url).map(current => [current.server, current.tool, current.urlArg, current.urlPrefix]);
     };
-    server = reader?.server;
+    server = readers.length === 1 && reader.server;
     read = async () => {
       const startedAt = Date.now();
       const value = toolResultValue(await mcp.callReadTool(server, reader.tool ?? 'read_document', { [reader.urlArg ?? 'url']: address }));

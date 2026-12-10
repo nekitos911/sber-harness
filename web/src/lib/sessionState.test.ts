@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cliLive, sessionVisualState as v, stateSummary } from './sessionState.ts'
+import { cliLive, sessionIndicatorState, sessionVisualState as v, stateSummary } from './sessionState.ts'
 
 test('priority: waiting answer beats stalled beats starting beats running', () => {
   assert.equal(v({ kind: 'chat', status: 'running', waitingFor: 'answer', stalled: true }), 'waiting_answer')
@@ -24,6 +24,14 @@ test('summary: attention first, plurals, calm states and terminals not counted',
     { kind: 'chat', status: 'idle' }, { kind: 'terminal', status: 'running' },
   ])
   assert.deepEqual(s.map((x) => x.text), ['1 ждёт ответа', '2 ошибки', '2 работают'])
+})
+
+test('one visible status prioritizes addressed questions, permissions and errors over background work', () => {
+  assert.equal(sessionIndicatorState({ kind: 'chat', status: 'running', openQuestionCount: 1 }, true), 'waiting_answer')
+  assert.equal(sessionIndicatorState({ kind: 'chat', status: 'running', waitingFor: 'permission', openQuestionCount: 1 }, true), 'waiting_permission')
+  assert.equal(sessionIndicatorState({ kind: 'chat', status: 'failed' }, true), 'error')
+  assert.equal(sessionIndicatorState({ kind: 'chat', status: 'running' }, true), 'running')
+  assert.equal(sessionIndicatorState({ kind: 'chat', status: 'idle' }, true), 'kids')
 })
 
 test('cliLive: a CLI chat GigaCode wrote in the last 3 min, unless the harness itself runs it', () => {

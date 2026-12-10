@@ -1,7 +1,20 @@
 // Run: node --test web/src/lib/diff.test.ts  (Node 22.6+ strips the types)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { emphasis, parseDiff } from './diff.ts'
+import { emphasis, parseDiff, splitDiffRows } from './diff.ts'
+
+test('split diff aligns replacements and retains original row indexes', () => {
+  const [file] = parseDiff([
+    'diff --git a/with spaces.txt b/with spaces.txt',
+    '--- a/with spaces.txt',
+    '+++ b/with spaces.txt' + '\t',
+    '@@ -1,3 +1,2 @@', '-old', '-extra', '+new', ' same',
+  ].join('\n'))
+  assert.equal(file.path, 'with spaces.txt')
+  assert.deepEqual(splitDiffRows(file.lines), [
+    { old: 0, next: 0 }, { old: 1, next: 3 }, { old: 2, next: null }, { old: 4, next: 4 },
+  ])
+})
 
 const sample = [
   'diff --git a/src/app.js b/src/app.js',
@@ -65,4 +78,5 @@ test('emphasis marks the changed middle of paired edit lines only', () => {
   assert.equal(f.lines[2].text.slice(...m.get(2)!), '42')
   assert.equal(m.has(4), false) // a full rewrite gets no emphasis
   assert.equal(m.has(5), false)
+  assert.deepEqual([...emphasis(f.lines, 2)], [[1, m.get(1)]], 'pairs spanning the display cutoff keep the visible highlight')
 })

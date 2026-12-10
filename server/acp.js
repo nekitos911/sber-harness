@@ -181,7 +181,8 @@ export function acpToolCall(tc = {}, { label = false } = {}) {
   const shown = label && tc.title ? title : name;
   // `glob` / `search` / `run_shell_command`: the tool itself; `Glob: '**\/*.md'` is only its card title, and an
   // announced call may carry nothing at all: the pattern is still readable from the title
-  if (!/^(tool_call|toolsearch)$/i.test(name)) return { name: shown, input: raw ?? fromTitle(name, title, tc.kind) };
+  if (!/^(tool_call|toolsearch)$/i.test(name)) return { name: shown,
+    input: raw ?? (/^mcp__/i.test(name) ? titleObject(title) : fromTitle(name, title, tc.kind)) };
   const inner = wrapperName(title, name);
   // the wrapper's own arguments (`agent (harness MCP Server): {…}`) are the wrapped call's; `ToolSearch: harness` is a query
   if (inner !== name) return { name: label && tc.title ? title : inner, input: raw ?? toolArguments(title) };
@@ -196,7 +197,7 @@ function fromTitle(name, title, kind) {
   const text = title.slice(sep + 2).trim();
   if (!text) return null;
   if (/shell|bash|command/i.test(name) || kind === 'execute') return { command: text.replace(/\s+\([^(]*\)$/, '') };
-  return { pattern: text.replace(/^'(.*)'$/, '$1') };
+  return /^(?:glob|search|grep_search)$/i.test(name) || kind === 'search' ? { pattern: text.replace(/^'(.*)'$/, '$1') } : null;
 }
 
 /** The wrapped tool's arguments: the JSON after `: ` if it is an object (`select:mcp__harness__ask` → its name only). */
@@ -220,14 +221,20 @@ function wrapperName(title, fallback) {
 
 /** The wrapper's arguments: JSON after `: `, else `<Verb>: <arg>` (`Поиск **\/*.md` → `{ search: '**\/*.md' }`). */
 function wrapperInput(title) {
+  const parsed = titleObject(title);
+  if (parsed) return parsed;
+  const sep = title.indexOf(': ');
+  return sep < 0 ? null : { [title.slice(0, sep).trim().toLowerCase()]: title.slice(sep + 2).trim() };
+}
+
+function titleObject(title) {
   const json = title.match(/:\s*(\{[\s\S]*\})\s*$/)?.[1];
   if (json) {
     try {
       return JSON.parse(json);
     } catch {}
   }
-  const sep = title.indexOf(': ');
-  return sep < 0 ? null : { [title.slice(0, sep).trim().toLowerCase()]: title.slice(sep + 2).trim() };
+  return null;
 }
 
 /** session/update -> the normalized events headless turns produce (plus 'plan'). Replays during session/load are skipped by the caller. */
@@ -242,16 +249,24 @@ export function acpEvents(update) {
     case 'agent_thought_chunk':
       return update.content?.type === 'text' ? [{ type: 'thought', text: update.content.text, delta: true }] : [];
     case 'tool_call': {
+      if (typeof update.toolCallId !== 'string' || !update.toolCallId) return [];
       const { name, input } = acpToolCall(update);
       // a wrapper that has not named its tool yet: the card is «инструмент», not a call of ToolCall that hangs
       const known = name && name !== 'tool';
-      return [{ type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool', input: known ? input : null, ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
+      return [{ type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
+        input: known ? input : isEmptyInput(update.rawInput) ? null : update.rawInput,
+        ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
     }
     case 'tool_call_update': {
+      if (typeof update.toolCallId !== 'string' || !update.toolCallId) return [];
       // the call came with rawInput {} (announced before the model finished it); the real input follows in an update
       const call = acpToolCall(update);
-      const native = delegationSource(call.name, update._meta?.provenance) === 'native';
-      const out = call.input != null || native ? [{ type: 'tool_input', id: update.toolCallId, input: call.input, name: call.name && call.name !== 'tool' ? call.name : null, ...(native ? { provenance: 'builtin' } : {}) }] : [];
+      const named = update._meta?.toolName ? call.name : wrapperName(String(update.title ?? ''), null);
+      const name = named && named !== 'tool' && (update._meta?.toolName || /^mcp__/i.test(named)) ? named : null;
+      const input = !isEmptyInput(update.rawInput) ? update.rawInput :
+        name ? update._meta?.toolName ? call.input : titleObject(String(update.title ?? '')) : null;
+      const native = delegationSource(name, update._meta?.provenance) === 'native';
+      const out = input != null || name ? [{ type: 'tool_input', id: update.toolCallId, input, name, ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (update.status === 'completed' || update.status === 'failed') {
         out.push({ type: 'tool_result', id: update.toolCallId, output: textOf(update.content) || (update.rawOutput != null ? JSON.stringify(update.rawOutput) : ''), isError: update.status === 'failed',
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
@@ -333,7 +348,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       } catch {} // the session (and its run folder) may be gone by the time the process exits
     };
     const args = [...o.command.args, ...o.launcher.acpArgs(o.ctx)];
-    const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude, o.ctx.session?.allowedTools, !!o.ctx.session?.routingId]);
+    const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude, o.ctx.session?.allowedTools]);
     if (cur && !cur.dead) {
       if (cur.policy === policy) return cur;
       if (cur.keepAlive?.() || cur.helpers.size) throw new Error('ACP: изменение режима ожидает завершения фоновой работы');
@@ -462,7 +477,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
-          if (c.readOnly || o.ctx.session?.investigationOnly || o.ctx.session?.sddParticipant || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
+          if (c.readOnly || o.ctx.session?.investigationOnly || o.ctx.session?.sddParticipant || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
             (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
             const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly || o.ctx.session?.investigationOnly });
             return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };
@@ -513,7 +528,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       const init = await Promise.race([
         // files stay the agent's own business by default: with the harness as its file system, GigaCode's «read before
         // edit» guard never saw the reads and refused every edit (agents.<id>.acpClientFs: true brings it back)
-        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: !!o.clientFs && !o.ctx.session?.readOnly && !o.ctx.session?.routingId && o.ctx.session?.workflow?.intent !== 'draft-sdd' }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
+        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: !!o.clientFs && !o.ctx.session?.readOnly && o.ctx.session?.workflow?.intent !== 'draft-sdd' }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
         exited.then(({ code }) => { throw new Error(`ACP-агент завершился при запуске (код ${exitCodeText(code)})`); }),
       ]);
       if (o.startup) o.startup.initializeMs = Math.round(performance.now() - initializingAt);
@@ -645,6 +660,10 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     (async () => {
       try {
         c = await ensure({ ...o, cancelled: () => stop });
+        if (c.turn) {
+          c = null;
+          throw new Error('В текущей ACP-сессии ещё выполняется запрос');
+        }
         clearTimeout(idleTimers.get(o.sid));
         c.followup = null;
         stderrStart = Math.max(0, sizeOf(c.errFile));
@@ -780,13 +799,18 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
      * null when no process of that agent is warm; `models` / `current` — the catalogue that session/new named, so a
      * reply without ids (26.11 has no /models) still has one to offer.
      */
-    async helperPrompt(agent, text, timeoutMs = 120000, catalogueOnly = false) {
-      const c = [...conns.values()].find((x) => x.agent === agent && !x.dead && x.sessionId);
-      if (!c) return null;
+    async helperPrompt(agent, text, timeoutMs = 120000, catalogueOnly = false, target = null) {
+      const c = target ? conns.get(target.sid) : [...conns.values()].find((x) => x.agent === agent && !x.dead && x.sessionId);
+      if (!c || c.agent !== agent || c.dead || !c.sessionId) return null;
       const created = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, timeoutMs);
       const { sessionId } = created;
       const observed = acpModelCatalogue(created.models);
       if (catalogueOnly) return observed;
+      if (target?.model && target.model !== observed?.current) {
+        const modelId = catalogueHit(observed?.models.map(m => m.id) ?? [], target.model);
+        if (!modelId) return null;
+        if (modelId !== observed.current) await c.rpc.request('session/set_model', { sessionId, modelId }, timeoutMs);
+      }
       const helper = { text: '' };
       c.helpers.set(sessionId, helper);
       try {

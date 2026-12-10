@@ -13,6 +13,9 @@ const sources: Record<string, string> = {
   user: 'GigaCode', project: 'Проект', agent: 'Профиль', provider: 'Сессия CLI',
   'managed-agent': 'Профиль', 'harness-config': 'Harness', 'harness-imported': 'Импорт из GigaCode',
 }
+const integrations = { tasks: 'OneWork', pr: 'SourceControl' }
+const sourceLabel = (entry: McpEntry) => sources[entry.source ?? ''] || entry.source || 'Источник не указан'
+const applicationLabel = (entry: McpEntry) => (entry.roles ?? []).map(role => integrations[role]).join(' · ')
 type Access = { checked: boolean; disabled: boolean; state: string; reason: string; change: (on: boolean) => void }
 function AccessCell({ label, access }: { label: string; access: Access }) {
   return <td className="mcp-table-permission"><label className="mcp-cell-check" data-tip={access.reason}>
@@ -29,7 +32,7 @@ export function McpAccessTable({ entries, access, details, refresh, refreshing, 
   const [query, setQuery] = useState('')
   const id = useId()
   const filtered = entries.filter(m => !query.trim() || [
-    m.name, sources[m.source ?? ''], m.scope, mcpObservation(m), access(m, false).state, access(m, true).state,
+    m.name, sourceLabel(m), applicationLabel(m), m.scope, mcpObservation(m), access(m, false).state, access(m, true).state,
   ].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
   const n = entries.filter(m => access(m, false).checked).length
   return <div className="mcp-access-table">
@@ -45,7 +48,7 @@ export function McpAccessTable({ entries, access, details, refresh, refreshing, 
     </tr></thead><tbody>
       {filtered.map((m, i) => <Fragment key={m.id}><tr>
         <td><div className="mcp-table-server"><Server aria-hidden /><span>{m.name}<small>
-          {sources[m.source ?? ''] || m.source || 'Источник не указан'} · {mcpObservation(m)}
+          {[sourceLabel(m), applicationLabel(m), mcpObservation(m)].filter(Boolean).join(' · ')}
         </small></span></div></td>
         <AccessCell label={m.name + ': для чатов'} access={access(m, false)} />
         <AccessCell label={m.name + ': для команды'} access={access(m, true)} />
@@ -54,7 +57,7 @@ export function McpAccessTable({ entries, access, details, refresh, refreshing, 
           onClick={() => setDetailId(detailId === m.id ? null : m.id)}><MoreHorizontal aria-hidden /></button></td>
       </tr>{detailId === m.id && <tr><td colSpan={4} id={id + i} className="mcp-table-detail">{details(m)}</td></tr>}</Fragment>)}
     </tbody></table>
-    {!filtered.length && <p className="muted">{query.trim() ? 'Совпадений нет.' : 'Серверы в этой области не найдены.'}</p>}
+    {!filtered.length && <p className="muted" role="status">{query.trim() ? 'Совпадений нет.' : 'У профиля нет агентских MCP в этой области.'}</p>}
     {add && <button type="button" className="btn btn-ghost mcp-table-add" onClick={add}><Plus aria-hidden />Добавить сервер</button>}
   </div>
 }

@@ -114,6 +114,16 @@ async function prompt({ sessionId, prompt: parts }) {
     if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
     update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'hold1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Task completed' } }] });
   }
+  if (text.split(/\r?\n/).includes('#effecttool')) {
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'effect_1', title: 'Shell', kind: 'execute', status: 'in_progress',
+      rawInput: { command: 'append effect-tool.log' }, _meta: { toolName: 'run_shell_command' } });
+    for (let i = 0; i < 44 && !cancelled.has(sessionId); i++) await sleep(50);
+    if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
+    fs.appendFileSync(path.join(st.cwd, 'effect-tool.log'), 'once\n');
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'effect_1', status: 'completed', rawOutput: 'Appended effect-tool.log' });
+    for (let i = 0; i < 50 && !cancelled.has(sessionId); i++) await sleep(50);
+    if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
+  }
   if (/#slow\b/.test(text)) {
     for (let i = 0; i < 20; i++) {
       if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };

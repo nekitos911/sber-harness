@@ -6,7 +6,7 @@ import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } fro
 import { api, errorText, qs } from '../../api'
 import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
 import { fileEdit, fileEditPath } from '../../lib/toolcall'
-import { dur, sessionVisualState } from '../../lib/sessionState'
+import { dur, PLAN_STATE, sessionVisualState, workflowStage } from '../../lib/sessionState'
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
@@ -56,12 +56,14 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
             {task.externalUrl && <a className="icon-btn icon-btn-sm" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере"><ExternalLink /></a>}
           </div>
         )}
+        {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
         <Attention session={session} nodes={nodes} messages={list} />
-        {session.nativeWorkflow && <WorkflowProgress key={session.id} sessionId={session.id} workflow={session.nativeWorkflow} />}
+        {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
+        {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
         {session.orchestrationPlan && <PlanProgress plan={session.orchestrationPlan} />}
       </section>
-      <WorkSummary session={session} work={work} />
       <WorkerSections nodes={nodes} session={session} registry={registry} />
+      <WorkSummary session={session} work={work} />
       <Changes list={work.messages} cwd={session.cwd} sessions={work.here} />
       {list && <Timeline list={list} kids={nodes.filter((n) => n.depth === 0).map((n) => n.s)} sessionId={sessionId} sessions={sessions} />}
     </div>
@@ -72,7 +74,8 @@ type NativeWorkflow = NonNullable<Session['nativeWorkflow']>
 type Requirement = { id: string; text: string; verified: boolean; evidence?: string }
 type Method = { id: string; name: string; phase: string; source?: string; channel?: string; reason?: string; bytes?: number; totalBytes?: number; state: keyof typeof METHOD_STATE }
 type WorkflowSource = { kind: string; path: string; status?: string; classification?: string; reason?: string; observedAt?: number; attemptedAt?: number; digest?: string }
-type WorkflowDetails = { requirements: Requirement[]; mode?: string; change?: string; authority?: string; sources?: WorkflowSource[]; skills?: Method[] }
+type WorkflowIssue = { id: string; state: string; kind: string; requirementId?: string; tool?: string; observation?: string }
+type WorkflowDetails = { requirements: Requirement[]; issues?: WorkflowIssue[]; mode?: string; change?: string; authority?: string; sources?: WorkflowSource[]; skills?: Method[] }
 const METHOD_STATE = {
   available: 'Доступен', discovered: 'Найден', selected: 'Выбран', recommended: 'Рекомендован',
   delivered: 'Выдержка', excerpt: 'Выдержка', partial: 'Часть текста', full: 'Полный текст',
@@ -90,11 +93,6 @@ const PROFILE_LABEL: Record<NativeWorkflow['profile'], string> = { FAST: 'Низ
 const SOURCE_STATE: Record<string, string> = { read: 'Прочитан', unavailable: 'Недоступен', discovered: 'Обнаружен', referenced: 'Указан в постановке', stale: 'Изменился' }
 const SOURCE_CLASS: Record<string, string> = { unknown: 'Назначение не подтверждено', potential: 'Возможно, относится к задаче',
   reference: 'Справочная ссылка', required: 'Обязательный источник', 'not-applicable': 'Вне области задачи' }
-const WORKFLOW_PHASE: Record<NativeWorkflow['phase'], string> = {
-  preparing: 'Разбор задачи', implementing: 'Выполнение', verifying: 'Проверка требований',
-  verified: 'Требования проверены', reviewing: 'Независимое ревью', done: 'Задача выполнена',
-  failed: 'Проверка не пройдена', blocked: 'Работа приостановлена',
-}
 const VERIFICATION_SOURCE: Record<string, string> = {
   'agent-report': 'Отчёт исполнителя', 'local-check': 'Проверка проекта',
   'observed-tools': 'Результаты инструментов', 'accepted-results': 'Принятые результаты исполнителей',
@@ -128,7 +126,8 @@ function WorkflowSkills({ skills }: { skills: Method[] }) {
   </section>
 }
 
-function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow: NativeWorkflow }) {
+function WorkflowProgress({ session, workflow }: { session: Session; workflow: NativeWorkflow }) {
+  const sessionId = session.id
   const [open, setOpen] = useState(false)
   const [retry, setRetry] = useState(0)
   const [details, setDetails] = useState<WorkflowDetails | null>(null)
@@ -145,15 +144,28 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
     return () => { active = false }
   }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, retry, sourceReceipt])
   const items = details?.requirements
-  return <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
-    <strong>{WORKFLOW_PHASE[phase] ?? 'Ход задачи'}</strong>
-    {required > 0 && <span className="muted num">Проверено {verified} из {required}</span>}
-    {!!workflow.openIssues && <span className="muted num">Открытые замечания · {workflow.openIssues}</span>}
-  </>}>
-    {reason && <p className="ov-plan-row">{reason}</p>}
+  const issues = details?.issues?.filter((issue) => issue.state === 'open') ?? []
+  return <>
+    {reason && <p className="ov-stage-reason">{reason}</p>}
     {phase === 'blocked' && workflow.documentationAlternative?.kind === 'markdown' && <p className="ov-plan-row">
       <span>Можно продолжить в этом чате</span><code>{workflow.documentationAlternative.prompt}</code>
     </p>}
+    <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
+      {!!workflow.openIssues && <strong>Открытые замечания · {workflow.openIssues}</strong>}
+      {required > 0 ? <span className={workflow.openIssues ? 'muted num' : 'num'}>Подтверждено требований {verified} из {required}</span>
+        : !workflow.openIssues && <strong>Подробности проверки</strong>}
+    </>}>
+    {issues.length > 0 && <PagedList size={5} items={issues} render={(issue) => {
+      const requirement = items?.find((item) => item.id === issue.requirementId)
+      const label = issue.kind === 'infrastructure' ? 'Проверка недоступна' : 'Проверка выявила проблему'
+      const observation = issue.observation
+      return <div key={issue.id} className="ov-plan-row">
+        <strong>{requirement?.text ?? label}</strong>
+        {observation && <button type="button" className="link-file" onClick={() => gotoMessage(sessionId, observation)}>
+          Открыть результат проверки{issue.tool ? ` · ${issue.tool}` : ''}
+        </button>}
+      </div>
+    }} />}
     {error ? <div className="ov-plan-row" role="status">{error}<button type="button" className="link-file" onClick={() => setRetry((n) => n + 1)}>Повторить загрузку</button></div>
       : !items ? <Skeleton rows={2} label="Загрузка требований" />
       : items.length > 0 && <PagedList size={8} items={items} render={(item) =>
@@ -161,7 +173,7 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
           {item.verified ? <Check aria-label="Проверено" role="img" /> : <Circle aria-label="Ожидает проверки" role="img" />}
           {item.evidence ? <details><summary>{item.text}</summary><p>{item.evidence}</p></details> : <span>{item.text}</span>}
         </div>} />}
-    {details && <Disclosure className="ov-workflow-details" summary={details.skills?.length ? 'Навыки и параметры' : 'Параметры выполнения'}>
+    {details && <Disclosure className="ov-workflow-details" summary={details.sources?.length ? 'Источники и параметры' : details.skills?.length ? 'Навыки и параметры' : 'Параметры выполнения'}>
       {!!details.skills?.length && <WorkflowSkills skills={details.skills} />}
       <div className="ov-plan-row">
       {details.mode && METHOD_MODE[details.mode] && <span>{METHOD_MODE[details.mode]}</span>}
@@ -172,21 +184,31 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
       {details.authority && <span className="muted">Источник задачи · {details.authority}</span>}
       {details.sources?.map((source) => {
         const time = source.attemptedAt ?? source.observedAt
-        return <div key={source.kind + ':' + source.path} title={[source.path, source.digest && `SHA-256 ${source.digest}`].filter(Boolean).join('\n')}>
-          {source.kind === 'sa' ? 'СА' : source.kind === 'sdd' ? 'SDD' : 'Ссылка'} · {basename(source.path)}
+        const label = `${source.kind === 'sa' ? 'СА' : source.kind === 'sdd' ? 'SDD' : 'Источник'} · ${basename(source.path) || source.path}`
+        return <div key={source.kind + ':' + source.path}>
+          {/^(https?):\/\//i.test(source.path)
+            ? <a className="link-file" href={source.path} target="_blank" rel="noreferrer noopener">{label}</a>
+            : <button type="button" className="link-file" onClick={() => void openChatFile(session.cwd, source.path)}>{label}</button>}
           <span className="muted">{[source.classification && SOURCE_CLASS[source.classification], source.status && SOURCE_STATE[source.status]]
             .filter(Boolean).map((text) => ` · ${text}`).join('')}</span>
           {time && <span className="muted"> · {fullTime(time)}</span>}
           {source.reason && <div className="muted">{source.reason}</div>}
+          {source.digest && <details><summary>SHA-256</summary><code>{source.digest}</code></details>}
         </div>
       })}
     </div></Disclosure>}
-  </Disclosure>
+    </Disclosure>
+  </>
 }
 
-const PLAN_STATE: Record<SessionPlan['nodes'][number]['state'], string> = {
-  pending: 'ожидает запуска', dispatching: 'запускается', running: 'в работе', verifying: 'проверяется',
-  accepted: 'принято', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'остановлено',
+function ReviewFindings({ review }: { review: NonNullable<Task['review']> }) {
+  const reviewer = useStore((s) => s.sessions.find((session) => session.id === review.reviewerSessionId))
+  return <Disclosure className="ov-plan" summary={<strong>Ревью требует доработки</strong>}>
+    <div className="ov-plan-row">
+      {review.findings && <Markdown text={review.findings} />}
+      {reviewer && <button type="button" className="link-file" onClick={() => openSession(reviewer.id)}>Открыть чат ревью</button>}
+    </div>
+  </Disclosure>
 }
 const PLAN_ISSUE = new Set(['blocked', 'failed', 'cancelled'])
 
@@ -264,7 +286,8 @@ function WorkerSections({ nodes, session, registry }: {
   const finished = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === 'done').length +
     items.filter((s) => registryGroup(s.state) === 'done').length
   return <section className="wpanel-section ov-workers">
-    <Disclosure summary={<><strong>Исполнители</strong><span className="muted num">{total}</span>
+    <Disclosure defaultOpen={nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
+      items.some((s) => registryGroup(s.state) !== 'done')} summary={<><strong>Команда</strong><span className="muted num">{total}</span>
       {finished > 0 && <span className="muted ov-section-end">Завершено {finished}</span>}
     </>}>
       {GROUPS.map(([group, label]) => {

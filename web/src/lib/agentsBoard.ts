@@ -2,13 +2,13 @@ import type { Session } from '../types'
 import type { VisualState } from './sessionState'
 
 export type Cat = 'you' | 'fail' | 'run' | 'done'
-export type Filter = 'all' | Cat | 'review' | 'archive'
+export type Filter = 'all' | Cat | 'review' | 'blocked' | 'archive'
 export type GroupBy = 'project' | 'status' | 'none'
 
 const CAT: Record<VisualState, Cat> = {
   waiting_answer: 'you', waiting_permission: 'you', auth: 'you', interrupted: 'you',
   error: 'fail', exited: 'fail',
-  running: 'run', starting: 'run', stalled: 'run',
+  queued: 'run', running: 'run', starting: 'run', stalled: 'run',
   idle: 'done', done: 'done', stopped: 'done', terminal: 'done',
 }
 export const catOf = (v: VisualState): Cat => CAT[v]
@@ -27,6 +27,7 @@ export interface Row {
   who: Session
   finished: number
   review: boolean
+  blocked?: boolean
 }
 
 type State = (s: Session) => VisualState
@@ -146,7 +147,9 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
       .sort((a, b) => RANK[effectiveCat(a)] - RANK[effectiveCat(b)])[0]
     const cat = effectiveCat(who)
     const review = cat === 'done' && (!!options.reviews?.has(s.id) || !!taskId && !!options.reviewTasks?.has(taskId))
-    return { s, taskId, kids, team, related: old, cat, who, review, finished: kids.filter((k) => effectiveCat(k) === 'done').length }
+    const blocked = [s, ...kids, ...related].some(x => !x.archived &&
+      (x.nativeWorkflow?.phase === 'blocked' || ['stalled', 'interrupted'].includes(state(x))))
+    return { s, taskId, kids, team, related: old, cat, who, review, blocked, finished: kids.filter((k) => effectiveCat(k) === 'done').length }
   })
 }
 
@@ -172,7 +175,8 @@ export function rowMatches(r: Row, query: string, fields: (s: Session) => (strin
   return words.every((w) => hay.includes(w))
 }
 
-export const inFilter = (r: Row, f: Filter) => f === 'all' || f === 'archive' || (f === 'review' ? r.review : r.cat === f)
+export const inFilter = (r: Row, f: Filter) => f === 'all' || f === 'archive' ||
+  (f === 'review' ? r.review : f === 'blocked' ? !!r.blocked : r.cat === f)
 export const byUrgency = (a: Row, b: Row) => RANK[a.cat] - RANK[b.cat] || Number(b.review) - Number(a.review)
   || b.who.lastActivityAt - a.who.lastActivityAt
 

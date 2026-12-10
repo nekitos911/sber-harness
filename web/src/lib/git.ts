@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { api, errorText, qs, tryApi } from '../api'
 import { activeTabOfView, containingWorktree, getState, openTab, setState, useStore, wtKey, type GitInfo, type RecordedEditRef } from '../store'
 import type { GitStatus } from '../types'
@@ -86,7 +86,18 @@ export function useGitWatch(cwd: string | null) {
   const loaded = useStore((s) => s.loaded)
   // back from a terminal tab (a change made by hand) or from another window: the panel must not stay stale
   const tab = useStore(activeTabOfView)
-  useEffect(() => { if (cwd) refreshGit(cwd) }, [cwd, sig, loaded, tab])
+  const previous = useRef<{ cwd: string | null; sig: string; loaded: boolean; tab: string | null } | null>(null)
+  useEffect(() => {
+    const before = previous.current
+    previous.current = { cwd, sig, loaded, tab }
+    if (!cwd || !loaded) return
+    const navigationOnly = before?.cwd === cwd && before.sig === sig && before.loaded
+    const fromEditor = before?.tab?.startsWith('f:')
+    const fromTerminal = before?.tab?.startsWith('s:') && getState().sessions.some((s) => s.kind === 'terminal' && s.id === before.tab?.slice(2))
+    // The diff tab revalidates its own data. Keep status reads after edits and agent activity.
+    if (navigationOnly && tab?.startsWith('d:') && !fromEditor && !fromTerminal) return
+    refreshGit(cwd)
+  }, [cwd, sig, loaded, tab])
   useEffect(() => {
     if (!cwd) return
     const on = () => { if (document.visibilityState === 'visible') refreshGit(cwd) }

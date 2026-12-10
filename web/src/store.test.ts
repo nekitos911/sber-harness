@@ -41,6 +41,50 @@ test('chats and terminals use the worktree root and keep their launch cwd', asyn
   assert.notEqual(store.wtKey('/tmp/Repo'), store.wtKey('/tmp/repo'))
 })
 
+test('right panel manual choices survive worker events, navigation and reload', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const lead = { ...chat, kind: 'chat' as const }
+  const worker = { ...lead, id: 'worker', parentId: lead.id }
+  store.setState({ sessions: [lead] })
+  store.openSession(lead.id)
+  store.selectPanelTab('files')
+  store.setState({ sessions: [lead, worker] })
+  assert.equal(store.panelOverviewDefault(store.getState()), true)
+  assert.equal(store.panelPreference(store.getState()), 'files')
+  store.openSession(worker.id)
+  assert.equal(store.panelPreference(store.getState()), undefined)
+  store.showPanel('overview')
+  store.openWorktreeOverview(root)
+  store.selectPanelTab('history')
+  store.openSession(lead.id)
+
+  const reloaded = await boot()
+  reloaded.setState({ sessions: [lead, worker] })
+  assert.equal(reloaded.panelPreference(reloaded.getState()), 'files')
+  reloaded.openSession(worker.id)
+  assert.equal(reloaded.panelPreference(reloaded.getState()), 'overview')
+  reloaded.openWorktreeOverview(root)
+  assert.equal(reloaded.panelPreference(reloaded.getState()), 'history')
+})
+
+test('tab reordering keeps the selected file and closing it allows reopening', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  store.openTab(file(root, 'first.md'))
+  store.openTab(file(root, 'second.md'))
+  store.moveTab(root, 'f:second.md', 'f:first.md')
+  const key = store.wtKey(root)
+  assert.deepEqual(store.getState().wt[key].tabs.map(store.tabKey), ['f:second.md', 'f:first.md'])
+  assert.equal(store.getState().wt[key].active, 'f:second.md')
+  store.closeTab(root, 'f:second.md')
+  assert.equal(store.getState().wt[key].active, 'f:first.md')
+  store.reopenClosedTab(root)
+  assert.equal(store.getState().wt[key].active, 'f:second.md')
+})
+
 test('Back restores the worktree overview and Forward survives reload', async () => {
   saved.clear()
   perTab.clear()

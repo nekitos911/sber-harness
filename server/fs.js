@@ -1,13 +1,18 @@
 // Workspace file browser: list/read/write; every path is resolved against cwd and must stay inside it.
 import { insidePath } from './workspace-paths.js';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { git } from './git.js';
 
-const MAX_TEXT = 2 * 1024 * 1024;
+export const MAX_TEXT = 2 * 1024 * 1024;
 const SKIP = new Set(['.git', 'node_modules']);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const versionOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const fileConflict = () => {
+  throw Object.assign(new Error('Файл на диске изменился'), { status: 409, details: { fileConflict: true } });
+};
 
 
 
@@ -67,24 +72,46 @@ export function readFile(cwd, rel) {
   let st;
   try {
     st = fs.statSync(abs);
-  } catch {
-    fail(404, `файл не найден: ${rel}`);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') fail(404, `файл не найден: ${rel}`);
+    throw e;
   }
-  if (st.isDirectory()) fail(400, 'это папка, а не файл');
+  if (!st.isFile()) fail(400, 'путь не указывает на обычный файл');
   const res = { path: relPosix(root, abs), content: '', size: st.size, binary: false };
   if (st.size > MAX_TEXT) return { ...res, binary: true }; // too large to show as text
   const buf = fs.readFileSync(abs);
-  if (buf.subarray(0, 8000).includes(0)) return { ...res, binary: true };
-  return { ...res, content: buf.toString('utf8') };
+  if (buf.length > MAX_TEXT || buf.subarray(0, 8000).includes(0)) return { ...res, size: buf.length, binary: true };
+  return { ...res, size: buf.length, content: buf.toString('utf8'), version: versionOf(buf) };
 }
 
-export function writeFile(cwd, rel, content) {
+export function writeFile(cwd, rel, content, version) {
   if (typeof content !== 'string') fail(400, 'content: нужна строка');
   if (!rel) fail(400, 'нужен путь (path)');
   const { abs } = resolveInside(cwd, rel);
-  fs.mkdirSync(path.dirname(abs), { recursive: true });
-  fs.writeFileSync(abs, content);
-  return { ok: true };
+  const bytes = Buffer.from(content, 'utf8');
+  if (bytes.length > MAX_TEXT) fail(413, 'Файл превышает лимит текстового редактора (2 МБ)');
+  if (version === undefined) {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    try {
+      fs.writeFileSync(abs, bytes, { flag: 'wx' });
+    } catch (e) {
+      if (e.code === 'EEXIST') fileConflict();
+      throw e;
+    }
+  } else {
+    if (typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version)) fail(400, 'version: нужен хеш исходного файла');
+    let current;
+    try {
+      current = readFile(cwd, rel);
+    } catch (e) {
+      if (e.status === 404 || e.status === 400) fileConflict();
+      throw e;
+    }
+    if (current.version !== version) fileConflict();
+    // Both operations are synchronous for Harness requests. External writers can still race the write.
+    fs.writeFileSync(abs, bytes);
+  }
+  return { ok: true, version: versionOf(bytes) };
 }
 
 // ---- @-mention search ----

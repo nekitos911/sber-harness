@@ -46,6 +46,7 @@
  */
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { stripVTControlCharacters } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { CODE_ROOT } from './config.js';
@@ -383,9 +384,13 @@ export function roleMcpExclusions(config, session) {
   return Array.isArray(list) ? list.filter((name) => typeof name === 'string' && name !== 'harness') : [];
 }
 
+export function routedCoordinator(session) {
+  return !!(session?.routingId && session.role === 'coordinator' && session.readOnly);
+}
+
 export function restrictedMcp(session) {
   return !!(session?.readOnly || session?.role === 'reviewer' || session?.plan?.access === 'read' ||
-    session?.workflowVerifier || session?.sddParticipant || session?.routingId || session?.workflow?.intent === 'draft-sdd' ||
+    session?.investigationOnly || session?.workflowVerifier || session?.sddParticipant || session?.workflow?.intent === 'draft-sdd' ||
     (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator')));
 }
 
@@ -493,7 +498,7 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
   // and `trust: true` on a stdio server denies every tool call headlessly.
   const harness = { ...harnessMcp };
   delete harness.trust;
-  const coordinator = !!session?.investigationOnly || !!session?.workflowVerifier || !!session?.sddParticipant || !!session?.routingId || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
+  const coordinator = !!session?.investigationOnly || !!session?.workflowVerifier || !!session?.sddParticipant || routedCoordinator(session) || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
   const restrictMcp = acpRecovery || restrictedMcp(session);
   const scopedMcpDeny = restrictMcp ? [
     ...Object.keys(agentMcpServers || {}),
@@ -780,6 +785,12 @@ export const READ_ONLY_ALLOWED_TOOLS = ['git status', 'git diff', 'git log', 'gi
 
 export const FULL_ACCESS_MODES = ['auto', 'auto-full'];
 
+/** Keep the original stderr in the run log. Deprecation notices do not describe startup progress. */
+export function startupNote(stderr) {
+  const lines = stripVTControlCharacters(stderr).split(/[\r\n]+/).map(line => line.trim());
+  return lines.findLast(line => line && !/^(?:⚠\s*)?Warning:\s*--experimental-acp is deprecated\b/i.test(line))?.slice(0, 300) ?? null;
+}
+
 /** Some GigaCode versions report a completed ACP call and put its process status in the text envelope. */
 export function gigaShellExitCode(output, command) {
   if (typeof command !== 'string' || !output.startsWith('Command: ')) return null;
@@ -788,12 +799,12 @@ export function gigaShellExitCode(output, command) {
 }
 
 export function routedApprovalMode(mode) {
-  return !mode || mode === 'auto-edit' || FULL_ACCESS_MODES.includes(mode) ? 'default' : mode;
+  return mode === 'plan' ? 'plan' : 'default';
 }
 
 /** The turn's allow-list: the agent's list (auto-edit/default turns) + the chat's + one-turn grants, deduplicated. */
 function allowedList(defaults, { session, agentCfg }) {
-  if (session.investigationOnly || session.routingId || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
+  if (session.investigationOnly || routedCoordinator(session) || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
   const mode = cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode);
   const agentList = session.readOnly ? READ_ONLY_ALLOWED_TOOLS : agentCfg.allowedTools ?? defaults.allowedTools ?? [];
   // auto+sandbox needs none (the CLI asks nobody there), plan only reads. No `*` shorthand: whether GigaCode takes it is

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowUp, ChevronDown, ChevronUp, Clock, CornerDownRight, FileText, Hand, ListChecks, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
-import { tryApi } from '../../api'
+import { ArrowUp, ChevronDown, ChevronUp, Clock, FileText, Hand, ListChecks, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { openFile } from '../WorktreeMenu'
 import { PastedTextChip } from './PastedTextChip'
@@ -12,23 +12,40 @@ import { MentionMirror, useComposerSuggest } from './Suggest'
 import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../../lib/agents'
-import { attRef, deleteRefs, dropRef, insertRef, snapCaret, withAttachments } from '../../lib/attachments'
+import { attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver, deliveryWaitLabel, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
+import { loadDraft, saveDraft } from '../../lib/draft'
+import { basename } from '../../lib/format'
+import { useCountdown, useElapsed } from '../../lib/live'
+import { stopSession } from '../../lib/sessionActions'
+import { useActionJob } from '../../lib/jobs'
 
 /** A file attached to the message being written: its copy at the harness, and a preview for an image. */
-interface Att { path: string; name: string; preview: string | null }
+interface Att { path: string; name: string; image: boolean }
 
-function AttFace({ a, n }: { a: Att; n: number }) {
-  return a.preview ? <img src={a.preview} alt={a.name} /> : <><FileText aria-hidden /><span className="att-n num">#{n}</span><span className="att-name ellipsis">{a.name}</span></>
+function AttFace({ a, n, cwd }: { a: Att; n: number; cwd: string }) {
+  const [preview, setPreview] = useState<string>()
+  useEffect(() => {
+    if (!a.image) return
+    let active = true
+    let url: string | undefined
+    void apiBlobUrl(`/fs/raw${qs({ cwd, path: a.path })}`).then((blob) => {
+      if (active) { url = blob; setPreview(blob) }
+      else URL.revokeObjectURL(blob)
+    }, () => {})
+    return () => { active = false; if (url) URL.revokeObjectURL(url) }
+  }, [a.image, a.path, cwd])
+  return preview ? <img src={preview} alt={a.name} /> : <><FileText aria-hidden /><span className="att-n num">#{n}</span><span className="att-name ellipsis">{a.name}</span></>
 }
 
 const dismissedFollowups = new Map<string, string>()
 const DELIVERY_PREF = 'harness.composer.delivery'
 const DELIVERY_MODES = [
-  { value: 'steer', label: 'Уточнить по ходу', hint: 'Уточнение уйдёт перед обычной очередью после завершения текущего хода.' },
-  { value: 'queue', label: 'В конец очереди', hint: 'Сообщение пойдёт после уже ожидающих сообщений.' },
+  { value: 'steer', label: 'Приоритетное уточнение', hint: 'С ответом инструмента Harness или следующим ходом перед обычной очередью.' },
+  { value: 'queue', label: 'В конец очереди', hint: 'После текущего хода и ранее поставленных сообщений.' },
+  { value: 'interrupt', label: 'Прервать ход и передать', hint: 'Завершить текущий ход на безопасной границе. Следующий ход получит сообщение и контекст остановки.' },
 ]
 
 function readDeliveryMode(): DeliveryMode {
@@ -45,8 +62,14 @@ export function Composer({ session, active, force = false }: { session: Session;
   const text = useStore((s) => s.drafts[session.id] ?? '')
   const submitted = useRef(false)
   const [deliveryMode, setDeliveryMode] = useState(readDeliveryMode)
-  useEffect(() => { if (active) setDeliveryMode(readDeliveryMode()) }, [active])
+  const [interrupt, setInterrupt] = useState(false)
+  useEffect(() => {
+    if (active) setDeliveryMode(readDeliveryMode())
+    else setInterrupt(false)
+  }, [active])
   const chooseDeliveryMode = (mode: string) => {
+    setInterrupt(mode === 'interrupt')
+    if (mode === 'interrupt') return
     const next = mode === 'queue' ? 'queue' : 'steer'
     setDeliveryMode(next)
     try { localStorage.setItem(DELIVERY_PREF, next) } catch {}
@@ -54,7 +77,14 @@ export function Composer({ session, active, force = false }: { session: Session;
   const [caret, setCaret] = useState(0)
   const [scroll, setScroll] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null) // «+»: the system's file dialog
-  const [atts, setAtts] = useState<Att[]>([])
+  const attDraftKey = `chat-attachments:${session.id}`
+  const [atts, setAtts] = useState(() => loadDraft<Att[]>(attDraftKey) ?? [])
+  const attachments = useRef(atts)
+  const setAttachments = (next: Att[]) => {
+    attachments.current = next
+    setAtts(next)
+    saveDraft(attDraftKey, next.length ? next : null)
+  }
   const pastes = draftPastes(session.id, text)
   const sendingPastes = useRef(false)
   const [sendingPasteFiles, setSendingPasteFiles] = useState(false)
@@ -82,10 +112,19 @@ export function Composer({ session, active, force = false }: { session: Session;
     if (text || atts.length || uploads) discardFollowup()
   }, [pendingFollowup, text, atts.length, uploads])
   const running = session.status === 'running'
+  const hasDraft = !!(text.trim() || atts.length)
+  const showStop = running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
-  const nextMode = compacting || slash ? 'queue' : deliveryMode
-  const keyboardTip = compacting ? 'Enter: поставить в очередь до конца сжатия' : nextMode === 'steer' ? 'Enter: уточнить по ходу' : 'Enter: поставить в конец очереди'
+  const canInterruptTurn = running && !compacting && !session.turnClosing && !session.stopping && !session.waitingFor && !session.acpRecovery
+  const nextMode = compacting || slash ? 'queue' : canInterruptTurn && interrupt ? 'interrupt' : deliveryMode
+  useEffect(() => { if (!canInterruptTurn || !hasDraft) setInterrupt(false) }, [canInterruptTurn, hasDraft])
+  const sendLabel = !running ? 'Отправить' : nextMode === 'interrupt' ? 'Прервать ход и передать' :
+    nextMode === 'steer' ? 'Поставить уточнение в приоритетную очередь' : 'Поставить в очередь'
+  const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}`
+  const deliveryTip = slash ? 'Команда будет отправлена в очереди' : compacting ? 'Сообщение ждёт завершения сжатия' :
+    `Способ доставки: ${DELIVERY_MODES.find(({ value }) => value === nextMode)?.label}`
+  const stopPending = !!useActionJob(`stop:${session.id}`) || session.stopping
 
   useTextareaHeight(ref, text, 320)
 
@@ -116,25 +155,23 @@ export function Composer({ session, active, force = false }: { session: Session;
   }
 
   const uploadAttachments = async (files: File[]) => {
-    let n = atts.length
     let at = ref.current?.selectionStart ?? text.length
     for (const f of files) {
       const r = await tryApi<{ path: string }>('POST', `/sessions/${session.id}/attachments?name=${encodeURIComponent(f.name || 'file')}`, f)
       if (!r) return
       const image = f.type.startsWith('image/')
-      setAtts((list) => [...list, { path: r.path, name: f.name || 'файл', preview: image ? URL.createObjectURL(f) : null }])
+      setAttachments([...attachments.current, { path: r.path, name: f.name || 'файл', image }])
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
       const cur = getState().drafts[session.id] ?? ''
-      const next = insertRef(cur, Math.min(at, cur.length), attRef(++n, image))
+      const next = insertRef(cur, Math.min(at, cur.length), attRef(attachments.current.length, image))
       update(next.text)
       at = next.caret
     }
     requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(at, at); setCaret(at) })
   }
   const unattach = (a: Att) => {
-    const i = atts.indexOf(a)
-    if (a.preview) URL.revokeObjectURL(a.preview)
-    setAtts((list) => list.filter((x) => x !== a))
+    const i = attachments.current.indexOf(a)
+    setAttachments(attachments.current.filter((x) => x !== a))
     if (i >= 0) update(dropRef(getState().drafts[session.id] ?? '', i + 1)) // its mention goes, the later ones renumber
   }
   const canOpen = useFeature('open-file')
@@ -144,9 +181,7 @@ export function Composer({ session, active, force = false }: { session: Session;
     const r = deleteRefs(text, range?.start ?? el.selectionStart, range?.end ?? el.selectionEnd, e.key === 'Backspace')
     if (!r) return false
     e.preventDefault()
-    const gone = atts.filter((_, i) => r.refs.includes(i + 1))
-    for (const a of gone) if (a.preview) URL.revokeObjectURL(a.preview)
-    setAtts((list) => list.filter((a) => !gone.includes(a)))
+    setAttachments(attachments.current.filter((_, i) => !r.refs.includes(i + 1)))
     update(r.text)
     requestAnimationFrame(() => { ref.current?.setSelectionRange(r.caret, r.caret); setCaret(r.caret) })
     return true
@@ -165,7 +200,7 @@ export function Composer({ session, active, force = false }: { session: Session;
   }
 
   const send = async () => {
-    if (submitted.current || sendingPastes.current) return
+    if (submitted.current || sendingPastes.current || uploads) return
     const original = getState().drafts[session.id] ?? ''
     let draft = original.trim()
     const clips = draftPastes(session.id, draft)
@@ -197,47 +232,70 @@ export function Composer({ session, active, force = false }: { session: Session;
         setSendingPasteFiles(false)
       }
     }
-    const body = withAttachments(draft, atts.map((a) => a.path))
+    const body = withAttachments(draft, attachments.current.map((a) => a.path))
     if (!body) return
     submitted.current = true
     // The clips are on the server. Free their browser storage before the durable outbox records the compact body.
     clearDraftPastes(session.id)
-    void deliver(session.id, body, compacting || slashCommand ? 'queue' : deliveryMode, force)
+    const current = getState().sessions.find((s) => s.id === session.id)
+    const canInterrupt = current?.status === 'running' && current.turnCount === session.turnCount &&
+      !current.turnClosing && !current.stopping && !current.waitingFor && !current.acpRecovery && !isContextCompacting(current)
+    const mode = slashCommand ? 'queue' : nextMode === 'interrupt' && !canInterrupt ? 'steer' : nextMode
+    void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt')
+    setInterrupt(false)
     update('')
-    setAtts([])
-    for (const attachment of atts) if (attachment.preview) URL.revokeObjectURL(attachment.preview)
+    setAttachments([])
   }
 
-  const stop = () => void tryApi('POST', `/sessions/${session.id}/stop`)
+  const restoreQueued = (body: string) => {
+    const { text: draft, paths } = splitAttachments(body)
+    const previous = getState().drafts[session.id]?.trimEnd()
+    const offset = attachments.current.length
+    const added = draft.replace(/\[(Файл|Изображение) №(\d+)\]/g, (tag, kind, n) =>
+      Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
+    setAttachments([...attachments.current, ...paths.map((path) => ({ path, name: basename(path), image: isImagePath(path) }))])
+    update([previous, added].filter(Boolean).join('\n'))
+    ref.current?.focus()
+  }
 
-  const patch = async (fields: Partial<Pick<Session, 'model' | 'approvalMode'>>) => {
-    const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, fields)
+  const setModel = async (model: string | null) => {
+    const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model })
     if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
   }
-  const setMode = (approvalMode: string) => patch({ approvalMode })
+  const [modePending, setModePending] = useState(false)
+  const [modeError, setModeError] = useState<string | null>(null)
+  const setMode = async (approvalMode: string) => {
+    setModePending(true)
+    setModeError(null)
+    try {
+      const saved = await api<Session>('PATCH', `/sessions/${session.id}`, { approvalMode })
+      setState((st) => ({ sessions: upsertSession(st.sessions, saved) }))
+    } catch (error) { setModeError(errorText(error)) }
+    finally { setModePending(false) }
+  }
 
-  const mode = session.approvalMode ?? agent?.approvalMode ?? agentSettings?.approvalMode ?? ''
-  const lastUser = useStore((s) => s.messages[session.id]?.findLast((message) => message.kind === 'user'))
-  const sandboxUnavailable = useStore((s) => lastUser?.turn != null && s.messages[session.id]?.some((message) =>
-    message.turn === lastUser.turn && message.kind === 'system' && /^⚠ Песочница GigaCode (недоступна|не работает)/.test(message.text)))
-  const cliMode = lastUser?.runInfo?.cliMode ?? session.effectiveApprovalMode
-  const onThisTurn = running && session.phase === 'streaming' && !!lastUser?.runInfo?.cliMode
-  const reason = cliMode && cliMode !== mode ? sandboxUnavailable ? 'Песочница GigaCode недоступна.'
-    : lastUser?.runInfo?.sandbox === null ? 'Этот ход запущен без песочницы.' : null : null
+  const policy = session.approvalPolicy
+  const mode = policy?.requested ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
+  const lastLaunch = useStore((s) => s.messages[session.id]?.findLast((message) => message.kind === 'user' && !!message.runInfo))
+  const cliMode = lastLaunch?.runInfo?.cliMode ?? session.effectiveApprovalMode
+  const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
+  const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
+    : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
+  const cliNotice = cliMode && cliMode !== (policy?.scope === 'delegated' ? policy.mode : mode)
+    ? `${onThisTurn ? 'Текущий ход' : 'Последняя попытка запуска'}: ${modeShort(cliMode)}` : null
   const modeDescription = [
-    `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
-    cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Последний зафиксированный запуск CLI'}: ${modeShort(cliMode)}.` : 'Фактический режим CLI ещё не зафиксирован.',
-    lastUser?.runInfo?.sandbox ? `Песочница этого запуска: ${lastUser.runInfo.sandbox}.` : null,
-    reason,
+    policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
+    cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
+    lastLaunch?.runInfo ? `Песочница этого запуска: ${lastLaunch.runInfo.sandbox ?? 'выключена'}.` : null,
   ].filter(Boolean).join(' ')
   const modeLabels = { ...agentSettings?.approvalModeLabels, ...agent?.approvalModeLabels }
-  const modes = agent?.approvalModes ?? agentSettings?.approvalModes ?? (mode ? [mode] : [])
+  const modes = agentSettings?.approvalModes ?? agent?.approvalModes ?? (mode ? [mode] : [])
 
   return (
     <div className="composer"
       onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
       onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); void attach([...e.dataTransfer.files]) }}>
-      <QueueList session={session} />
+      <QueueList session={session} restore={restoreQueued} />
       {(atts.length > 0 || pastes.length > 0) && (
         <div className="composer-atts" role="list" aria-label="Вложения">
           {pastes.map((clip) => (
@@ -250,11 +308,11 @@ export function Composer({ session, active, force = false }: { session: Session;
             </div>
           ))}
           {atts.map((a, i) => (
-            <div key={a.path} className="att" role="listitem" data-tip={canOpen ? `Открыть: ${a.name}` : a.name} data-img={!!a.preview || undefined}>
+            <div key={`${a.path}:${i}`} className="att" role="listitem" data-tip={canOpen ? `Открыть: ${a.name}` : a.name} data-img={a.image || undefined}>
               {canOpen
-                ? <button type="button" className="att-open" aria-label={`Открыть ${a.name}`} onClick={() => openFile(a.path)}><AttFace a={a} n={i + 1} /></button>
-                : <AttFace a={a} n={i + 1} />}
-              {a.preview && <span className="att-num">#{i + 1}</span>}
+                ? <button type="button" className="att-open" aria-label={`Открыть ${a.name}`} onClick={() => openFile(a.path)}><AttFace a={a} n={i + 1} cwd={session.cwd} /></button>
+                : <AttFace a={a} n={i + 1} cwd={session.cwd} />}
+              {a.image && <span className="att-num">#{i + 1}</span>}
               <button type="button" className="att-x" aria-label={`Убрать ${a.name}`} onClick={() => unattach(a)}><X /></button>
             </div>
           ))}
@@ -347,24 +405,24 @@ export function Composer({ session, active, force = false }: { session: Session;
         {modes.length > 0 && (
           <Select
             size="sm"
-            label="Режим подтверждений"
+            label={policy?.scope === 'delegated' ? 'Подтверждения исполнителей' : 'Режим подтверждений'}
             description={modeDescription}
             compactHints
             className={FULL_ACCESS.has(mode) ? 'mode-select mode-access' : 'mode-select'}
             placement="top-start"
             value={mode}
+            busy={modePending}
+            invalid={!!modeError}
             onChange={(m) => void setMode(m)}
             display={modeShort(mode)}
             options={modes.map((m) => {
               const Icon = FULL_ACCESS.has(m) ? ShieldCheck : m === 'plan' ? ListChecks : m === 'auto-edit' || m === 'acceptEdits' ? Pencil : Hand
-              return { value: m, label: modeShort(m), hint: modeHint(m, modeLabels), icon: <Icon aria-hidden /> }
+              const disabled = !!policy && !policy.options.includes(m)
+              const hint = disabled ? policy.scope === 'delegated' ? 'Профиль не поддерживает ограниченный режим координатора.' :
+                'Режим ограничен ролью или профилем этого агента.' : modeHint(m, modeLabels)
+              return { value: m, label: modeShort(m), hint, disabled, icon: <Icon aria-hidden /> }
             })}
           />
-        )}
-        {running && !compacting && !session.turnClosing && !session.waitingFor && !session.acpRecovery && (
-          <Select size="sm" className="delivery-menu" label="Доставка сообщения" description={slash ? 'Команда будет отправлена в очереди' : keyboardTip}
-            display={nextMode === 'queue' ? <Clock aria-hidden /> : <CornerDownRight aria-hidden />}
-            value={nextMode} options={DELIVERY_MODES} compactHints disabled={slash} placement="top-start" onChange={chooseDeliveryMode} />
         )}
         <span className="grow" />
         <ModelPicker
@@ -373,21 +431,34 @@ export function Composer({ session, active, force = false }: { session: Session;
           label="Модель"
           value={session.model}
           current={session.cliModel}
-          onChange={(model) => void patch({ model })}
+          onChange={(model) => void setModel(model)}
         />
         <ContextRing session={session} running={running} />
-        {running && !text.trim() && !atts.length ? (
-          <button type="button" className="composer-send composer-stop" onClick={stop} aria-label="Остановить агента" data-tip="Остановить">
-            <Square />
-          </button>
-        ) : (
-          <button type="button" className="composer-send" onClick={() => void send()} disabled={sendingPasteFiles || (!text.trim() && !atts.length)}
-            aria-label={running ? nextMode === 'steer' ? 'Уточнить по ходу' : 'Поставить в очередь' : 'Отправить'}
-            data-tip={sendingPasteFiles ? 'Сохраняем вставленный текст' : running ? keyboardTip : 'Отправить (Enter)'}>
-            <ArrowUp />
-          </button>
-        )}
+        <div className="composer-actions" data-split={hasDraft && running || undefined}>
+          {showStop ? (
+            <button type="button" className="composer-stop" disabled={stopPending} onClick={() => void stopSession(session)}
+              aria-label={session.executionQueued ? 'Остановить ожидающий ход' : 'Остановить агента'}
+              data-tip={stopPending ? 'Останавливаем…' : 'Остановить'}>
+              <Square aria-hidden />
+            </button>
+          ) : (
+            <button type="button" className="composer-send" onClick={() => void send()} disabled={!!uploads || sendingPasteFiles || !hasDraft}
+              aria-label={sendLabel} aria-busy={sendingPasteFiles || undefined}
+              data-tip={sendingPasteFiles ? 'Сохраняем вставленный текст' : keyboardTip}>
+              <ArrowUp aria-hidden />
+            </button>
+          )}
+          {hasDraft && running && (
+            <Select size="sm" className="delivery-menu" label="Способ доставки сообщения"
+              description={deliveryTip}
+              display="" value={nextMode} options={canInterruptTurn ? DELIVERY_MODES : DELIVERY_MODES.slice(0, 2)}
+              compactHints disabled={slash || compacting}
+              placement="top-end" onChange={chooseDeliveryMode} />
+          )}
+        </div>
       </div>
+      {(policyNotice || cliNotice) && <div className="composer-policy muted">{[policyNotice, cliNotice].filter(Boolean).join(' · ')}</div>}
+      {modeError && <div className="composer-policy" role="alert">{modeError}</div>}
     </div>
   )
 }
@@ -406,22 +477,29 @@ function agentLine(text: string, from: string) {
  * What waits for the agent, above the input: each queued message with «×» to take it back. When nothing runs (the
  * last turn failed before its process started) the queue would wait for the next message — «Отправить сейчас» sends it.
  */
-function QueueList({ session }: { session: Session }) {
+function QueueList({ session, restore }: { session: Session; restore: (body: string) => void }) {
   const queue = session.queue ?? []
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
   const resuming = useRef(false)
   const cancelling = useRef(new Set<string>())
+  const oldest = queue.reduce((at, item) => Math.min(at, item.at), Infinity)
+  const age = useElapsed(oldest, Number.isFinite(oldest))
+  const retry = useCountdown(session.startRetryAt)
   if (!queue.length) return null
   const shown = open ?? queue.length <= 3
   const running = session.status === 'running'
   const compacting = isContextCompacting(session)
-  const wait = session.acpRecovery ? 'recovery' : session.stopping ? 'stop' : session.waitingFor ?? (session.startRetryAt && session.startRetryAt > Date.now() ? 'retry' : session.startWait || session.phase === 'starting' ? 'start' : running ? 'turn' : 'paused')
-  const resume = async () => {
+  const wait = session.acpRecovery ? 'recovery' : session.interrupted?.reason === 'unknown_result' ? 'review' : session.stopping ? 'stop' : session.waitingFor ??
+    (session.sandboxBlocked ? 'sandbox' : retry > 0 ? 'retry' : session.executionQueued ? 'admission' : session.startWait ? 'slot' :
+      compacting ? 'compression' : session.phase === 'starting' ? 'start' : running || session.turnClosing ? 'turn' : 'paused')
+  const waitLabel = wait === 'retry' && retry > 0 ? `Повтор запуска через ${retry} с` :
+    deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
+  const resume = async (interrupt = false) => {
     if (resuming.current) return
     resuming.current = true
     try {
-      const current = await tryApi<Session>('POST', `/sessions/${session.id}/queue/send`, {}, { timeoutMs: 5000, allowDisconnected: true })
+      const current = await tryApi<Session>('POST', `/sessions/${session.id}/queue/send`, { interrupt }, { timeoutMs: 5000, allowDisconnected: true })
       if (current) setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
     } finally { resuming.current = false }
   }
@@ -435,35 +513,40 @@ function QueueList({ session }: { session: Session }) {
     } finally { cancelling.current.delete(id) }
   }
   // «Изменить»: out of the queue, back into the input (after what is typed there) to fix and send again
-  const edit = async (q: { id: string; text: string; displayText?: string }, from: HTMLElement) => {
-    const input = from.closest('.composer')?.querySelector<HTMLTextAreaElement>('.composer-input') // this chat's, not another tab's
+  const edit = async (q: { id: string; text: string; displayText?: string }) => {
     const draft = q.displayText ? await restorePasteDraft(session.id, q.displayText) : q.text
     if (draft === undefined) { toast('Не удалось вернуть вставленный текст в черновик. Сообщение осталось в очереди', 'error'); return }
     if (!(await take(q.id))) return
-    const cur = getState().drafts[session.id] ?? ''
-    setDraft(session.id, cur.trim() ? `${cur.trimEnd()}
-${draft}` : draft)
-    input?.focus()
+    restore(draft)
   }
   return (
-    <div className="composer-queue" role="list" aria-label="Очередь сообщений">
+    <section className="composer-queue" aria-label="Очередь сообщений">
       <div className="cq-head">
         <button type="button" className="cq-toggle" aria-expanded={shown} onClick={() => setOpen(!shown)}>
           {shown ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
-          <span>В очереди: {queue.length} · {compacting ? 'ждёт сжатия контекста' : deliveryWaitLabel(wait)}</span>
+          <span>В очереди: {queue.length} · {waitLabel}</span>
         </button>
+        <span className="cq-age num" data-tip="Время ожидания самого раннего сообщения">{age < 60 ? `${age} с` : `${Math.floor(age / 60)} мин`}</span>
         {wait === 'paused' && <button type="button" className="link-btn" onClick={() => void resume()}>Возобновить очередь</button>}
+        {wait === 'sandbox' && <button type="button" className="link-btn" onClick={() => void resume()}
+          data-tip="Передать после проверки настроек и результата предыдущего хода">Передать ожидающие сообщения</button>}
+        {wait === 'turn' && running && !session.turnClosing && <button type="button" className="link-btn" onClick={() => void resume(true)}
+          data-tip="Завершить ход на безопасной границе и передать сообщения в новый ход с контекстом остановки">Прервать ход и передать очередь</button>}
       </div>
-      {shown && queue.map((q) => (
+      {shown && <div className="cq-items" role="list">{queue.map((q) => (
         <div key={q.id} className="cq-item" role="listitem">
           <Clock aria-hidden />
-          <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : q.displayText ? showPastes(q.displayText).text : q.text}{q.deliveryMode === 'steer' && <span className="cq-steer muted">Приоритетное уточнение</span>}</span>
+          <div className="cq-body">
+            <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : splitAttachments(q.displayText ? showPastes(q.displayText).text : q.text).text || 'Вложения'}</span>
+            {(q.cut || q.deliveryMode === 'steer') && <span className="cq-steer muted">{q.cut ?
+              wait === 'turn' ? 'Прерывание ждёт безопасной границы' : 'Запрошено прерывание хода' : 'Приоритетное уточнение'}</span>}
+          </div>
           <span className="cq-actions">
-            {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={(e) => void edit(q, e.currentTarget)}><Pencil /></button>}
+            {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
             <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" onClick={() => void take(q.id)}><X /></button>
           </span>
         </div>
-      ))}
-    </div>
+      ))}</div>}
+    </section>
   )
 }
