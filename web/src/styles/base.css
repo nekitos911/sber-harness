@@ -261,10 +261,10 @@ kbd {
 @keyframes slide-in { from { opacity: 0; transform: translateX(-4px); } }
 @keyframes pop-in { from { opacity: 0; transform: scale(0.97); } }
 
-/* Reduced motion: keep visible status and the elapsed timer without spinning the indicator. */
+/* Keep small progress indicators slow while larger surfaces use fades. */
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled), .icon-btn:active:not(:disabled) { transform: none; }
-  .spinner { animation: none; }
+  .spinner { animation-duration: 2.4s; animation-timing-function: linear; }
   .st[data-s="running"] { animation-duration: 2.4s; } /* a slow turn still says «working»; starting keeps its opacity pulse */
   .dialog[open], .auth-card, [data-enter] { animation-name: fade-in !important; }
   .toast, .toast[data-leaving] { transform: none; }
