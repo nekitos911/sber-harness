@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
+import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, GitBranch, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
-import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, openWorktreeOverview, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
+import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession, wtKey } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
 import { ago, basename, normPath, plural } from '../lib/format'
@@ -12,7 +12,7 @@ import { planDone, useSdd } from '../lib/sdd'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { VerdictChip } from '../components/panel/VerdictsTab'
 import type { Message, Session } from '../types'
-import { Branch, Loading, Skeleton, StatusIcon, statusText } from '../components/bits'
+import { Loading, Skeleton, StatusIcon, statusText } from '../components/bits'
 import { MenuButton, PointMenu, type MenuItem } from '../components/ui/Menu'
 import { openFile, REVEAL } from '../components/WorktreeMenu'
 import { isMac } from '../lib/keys'
@@ -924,27 +924,23 @@ function WhereLine({ session }: { session: Session }) {
   })
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const tree = useStore(st => ws && st.worktrees[ws.id]?.find(w => normPath(w.path) === normPath(session.cwd)))
-  const origin = tree?.meta?.createdFrom
-  const base = origin?.ref.replace(/^refs\/(?:heads|remotes|tags)\//, '')
-  const label = base && /^[a-f0-9]{40,64}$/i.test(base) ? base.slice(0, 7) : base
+  const observedBranch = useStore(st => st.git[wtKey(session.cwd)]?.status?.branch)
+  const branch = observedBranch !== undefined ? observedBranch : tree ? tree.branch : session.branch
+  const detached = !branch && !!tree?.detached
   const parts: string[] = [agent?.label ?? session.agent]
   if (ws?.kind === 'root') parts.push(basename(ws.path) || ws.path)
   else if (ws) parts.push(ws.name)
   const here = basename(session.cwd)
-  const showFolder = !session.branch && ws?.kind !== 'root' && !parts.includes(here) && (!ws || normPath(ws.path) !== normPath(session.cwd))
+  const showFolder = !branch && !detached && ws?.kind !== 'root' && !parts.includes(here) && (!ws || normPath(ws.path) !== normPath(session.cwd))
   return (
     <div className="chat-meta" data-tip={session.cwd}>
       {parts.map((p) => <span key={p}>{p}</span>)}
       {session.transport && <span aria-label="Транспорт этого чата">{session.transport === 'acp' ? 'ACP' : 'Headless'}</span>}
-      {showFolder && <span className="mono">{here}</span>}
-      {(session.branch || tree && !tree.main) && <div className="chat-ref-pair">
-        {session.branch && <BranchPicker cwd={session.cwd} branch={session.branch}><Branch name={session.branch} /></BranchPicker>}
-        {tree && !tree.main && <button type="button" className="chat-tree-base"
-          data-tip={origin ? `Дерево создано от ${base} · ${origin.commit}. Открыть сведения` : 'Исходная ветка этого рабочего дерева не записана. Открыть сведения'}
-          onClick={() => openWorktreeOverview(tree.path)}>
-          {label ? <><span className="chat-ref-from">от</span>{' '}<span className="chat-base-name">{label}</span></> : 'База неизвестна'}
-        </button>}
-      </div>}
+      {showFolder && <span>{here}</span>}
+      {(branch || detached) && <BranchPicker cwd={session.cwd} branch={branch} label="Сменить текущую ветку"
+        className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>
+        <GitBranch aria-hidden />{branch ?? `HEAD ${tree?.head?.slice(0, 7) ?? ''}`.trim()}
+      </BranchPicker>}
     </div>
   )
 }

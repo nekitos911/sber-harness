@@ -161,6 +161,7 @@ export const isMcpStatus = (text: string) => /(^|·\s*)MCP:\s*\S/.test(text.trim
 export function isChatTechnicalNote(m: Pick<Message, 'kind' | 'text' | 'systemInfo'>) {
   if (m.kind !== 'system') return false
   return !!m.systemInfo || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
+    /^План:\r?\n(?:✓ [^\r\n]+(?:\r?\n✓ [^\r\n]+)*)?$/u.test(m.text) ||
     /^WorkRun [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\. (?:Сначала нужна проверка цели и репозитория|Задание явно охватывает несколько зарегистрированных репозиториев)\.$/iu.test(m.text)
 }
 

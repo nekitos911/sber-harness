@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import { Play, Wrench } from 'lucide-react'
 import { api, qs } from '../../api'
 import { runAction, useActionJob } from '../../lib/jobs'
-import { getState, openDialog, setState, toast, upsert, useStore } from '../../store'
+import { getState, openDialog, toast, useStore } from '../../store'
 import { taskKey } from '../../lib/tasks'
 import { plural } from '../../lib/format'
 import { adoptSession } from '../../lib/actions'
@@ -24,7 +24,7 @@ function reworkPreview(template: string, task: Task, notes: string) {
 
 /** «Доработать»: the releases the notes name, as chips (their state goes with the request when changed). */
 function ReworkReleases({ notes, task, targets }: { notes: string; task: Task; targets: { current: string[] | undefined } }) {
-  const rel = useReleaseTargets(notes, task.workspaceId)
+  const rel = useReleaseTargets(notes, task.workspaceId, task.id)
   targets.current = rel.targets
   return <ReleaseChips rel={rel} />
 }
@@ -111,12 +111,11 @@ export function ReworkPopover({ task, anchor, open, onClose, onSent, onMoveOnly 
       primary={{
         label: 'Отправить агенту', icon: <Wrench />,
         run: async (notes, jobId) => {
-          const res = await api<{ task?: Task; session?: Session; releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(task.id)}/rework`,
+          const res = await api<Session & { releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(task.id)}/rework`,
             { notes, ...(targets.current ? { targets: targets.current } : {}) }, { jobId })
           if (res === undefined) return false
-          if (res?.task) setState((s) => ({ tasks: upsert(s.tasks, res.task!) }))
-          if (res?.releaseWarning) toast(res.releaseWarning, 'info')
-          toast(`${task.externalId ?? task.id}: правки отправлены агенту`, 'ok')
+          if (res.releaseWarning) adoptSession(res)
+          else toast(`${task.externalId ?? task.id}: правки отправлены агенту`, 'ok')
           onSent?.()
           return true
         },
@@ -133,15 +132,14 @@ export function ReworkPopover({ task, anchor, open, onClose, onSent, onMoveOnly 
 export function HandoffPopover({ task, anchor, open, onClose }: { task: Task; anchor: RefObject<HTMLElement | null>; open: boolean; onClose: () => void }) {
   const handoffOn = useStore((s) => s.features.includes('handoff'))
   const hasRoot = useStore((s) => s.workspaces.some((w) => w.kind === 'root'))
-  const [targets, setTargets] = useState<string[]>(task.targets)
+  const [targets, setTargets] = useState<string[]>([])
   return (
     <NotesPopover
       anchor={anchor} open={open} onClose={onClose}
       label="Заметки для агента" draftKey={`handoff:${task.id}`}
       placeholder="необязательно: например «только бэкенд» или «и в релиз 54»"
       below={(n) => <>
-        {hasRoot && <p className="field-hint">Запуск в общей папке проектов. Агент определит, в каких репозиториях работать.</p>}
-        <TargetsLine targets={targets} onChange={setTargets} workspaceId={task.workspaceId} detectText={n} />
+        <TargetsLine targets={targets} initialTargets={task.targets} onChange={setTargets} workspaceId={task.workspaceId} taskId={task.id} detectText={n} />
       </>}
       primary={{
         label: 'Передать агенту', icon: <Play />,
@@ -152,9 +150,8 @@ export function HandoffPopover({ task, anchor, open, onClose }: { task: Task; an
               { input: task.externalUrl ?? task.externalId ?? task.id, notes: notes || undefined, ...(targets.length ? { targets } : {}) }, { jobId })
             : await (async () => {
               const route = `/tasks/${encodeURIComponent(task.id)}`
-              if (targets.join('\n') !== task.targets.join('\n')) await api<Task>('PATCH', route, { targets })
               return api<Session & { jumped?: boolean }>('POST', `${route}/start`,
-                { agent: st.defaultAgent ?? undefined, notes: notes || undefined, ...(hasRoot ? { location: 'root' } : {}) }, { jobId })
+                { agent: st.defaultAgent ?? undefined, notes: notes || undefined, ...(targets.length ? { targets } : {}), ...(hasRoot ? { location: 'root' } : {}) }, { jobId })
             })().then((s) => (s ? { session: s, jumped: s.jumped } : undefined))
           if (!r) return false
           if (r.jumped) toast('Задача уже в работе: открыт чат её агента')

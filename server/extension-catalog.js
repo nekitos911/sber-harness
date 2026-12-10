@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
-import { agentMcpServersFor, cliReadsMcpFile, gigacodeFacilities, managedMcpDeny, restrictedMcp, roleMcpExclusions } from './launchers.js';
+import { agentMcpServersFor, cliReadsMcpFile, gigacodeFacilities, managedMcpDeny, mcpSessionRole, profileMcpExclusions, restrictedMcp, roleMcpExclusions } from './launchers.js';
 import { credentialScope, loadSecrets, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
@@ -66,18 +66,25 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
   const deny = new Set(managedMcpDeny(config, defs));
   const declarations = facilities?.mcpDefinitions ?? [];
   const projected = agentMcpServersFor(config, {
-    agentCfg: { ...agentCfg, mcpExclude: [] }, cwd, definitions: defs,
+    agentCfg: { ...agentCfg, mcpExclude: [], settings: { mcpServers: agentCfg.settings?.mcpServers } }, cwd, definitions: defs,
     // Classify the connection before applying the selected workspace's exclusions in scopePolicy.
     inheritedSettings: nativeSettings.map(settings => ({ mcpServers: settings.mcpServers ?? settings.mcp?.servers })),
   });
   const actor = session ?? { kind: 'chat', agent: agentId, role: 'solo', cwd, workspaceId };
   const chatDenied = new Set(roleMcpExclusions(config, actor));
-  const teamDenied = new Set(roleMcpExclusions(config, { ...actor, role: 'worker' }));
-  const profileDenied = new Set(agentCfg.mcpExclude ?? []);
+  const teamDenied = new Set(roleMcpExclusions(config, { role: 'worker' }));
+  const profileDenied = new Set(profileMcpExclusions(agentCfg));
   const teamOff = new Set(config.orchestration?.subagentMcpExclude ?? []);
   const sourceDenied = new Set(nativeSettings.flatMap((settings) =>
     [settings.mcp?.excluded, settings.excludeMCPServers].flatMap((list) => Array.isArray(list) ? list : [])));
-  const restricted = restrictedMcp(actor);
+  const restricted = restrictedMcp(actor, agentCfg);
+  const deniedReason = (name) => {
+    if (chatDenied.has(name)) return 'Исключён для роли: ' + mcpSessionRole(actor);
+    if (restricted) return 'Прямой доступ ограничен режимом сессии';
+    if (sourceDenied.has(name) || profileDenied.has(name)) return 'Исключён настройками профиля, пользователя или проекта';
+    if (session?.parentId && teamOff.has(name) && !session.mcpInclude?.includes(name)) return 'Исключён настройками команды';
+    return 'Закрыт действующей политикой агента';
+  };
   const scopePolicy = (name, effective) => {
     const allowed = effective && !restricted && !deny.has(name) && !sourceDenied.has(name);
     const chatConfigurable = allowed && !chatDenied.has(name);
@@ -95,7 +102,7 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
     const policy = scopePolicy(entry.name, entry.enabled && wins);
     return { ...entry, id: 'cli:' + index + ':' + entry.name, catalogScope: wins ? 'agent' : 'overridden', ...policy,
       reason: !entry.enabled ? 'Выключен в этом источнике' : !wins ? 'Действует другая запись' :
-        !policy.available ? 'Закрыт действующей политикой агента' : null };
+        !policy.available ? deniedReason(entry.name) : null };
   });
   const storedNames = [...secrets.values()].map(({ name }) => name.toLowerCase());
   const identityMatches = (def, declared) => {
@@ -123,7 +130,7 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
     const policy = scopePolicy(name, active);
     rows.push({ id: 'harness:' + def.name, name, catalogScope: active ? 'agent' : 'application', source: def.origin === 'user' ? 'harness-imported' : 'harness-config',
       transport: def.transport, enabled: def.enabled, ...policy, ...backend(def),
-      reason: deny.has(name) ? 'Выключен для агентов' : !active ? 'Отдельное подключение приложения' : null });
+      reason: deny.has(name) ? 'Выключен для агентов' : !active ? 'Отдельное подключение приложения' : !policy.available ? deniedReason(name) : null });
   }
   for (const [name, def] of Object.entries(explicit)) {
     if (name === 'harness' || !keyword(name) || !def || typeof def !== 'object') continue;
@@ -131,7 +138,8 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
     const matched = Object.values(defs).find((candidate) => candidate.agentName === name && identityMatches(candidate, def));
     rows.push({ id: 'managed-agent:' + name, name, catalogScope: 'agent', source: 'managed-agent', enabled: def.enabled !== false,
       transport: def.url || def.httpUrl || /^(?:http|streamable-http|sse)$/i.test(def.transport ?? def.type) ? 'http' : def.command ? 'stdio' : null,
-      ...policy, ...(matched && policy.chatConfigurable ? backend(matched) : {}) });
+      ...policy, reason: def.enabled === false ? 'Выключен в этом источнике' : !policy.available ? deniedReason(name) : null,
+      ...(matched && policy.chatConfigurable ? backend(matched) : {}) });
   }
   for (const { name, status } of facilities?.mcp ?? []) {
     if (name === 'harness') continue;

@@ -126,7 +126,7 @@ export async function askAndWait(args, progressToken, notify = () => {}, scope =
   for (let tick = 1; Date.now() < deadline; tick++) {
     const r = await api('GET', `/api/agent/ask_wait?questionId=${encodeURIComponent(sent.questionId ?? '')}&timeoutMs=${Math.min(WAIT_SLICE_MS, deadline - Date.now())}`, undefined, { idempotent: true, until: deadline, scope }).catch(() => null);
     if (!r) return { delivered: sent.delivered, questionId: sent.questionId, note: 'Could not verify an answer. Wait for an addressed reply before using one.' };
-    if (r.answer != null) return { answer: r.answer, note: 'This is the answer to your question. Continue the task with it.' };
+    if (r.answer != null) return { answer: r.answer, ...(r.agentMessage ? { agentMessage: { ...r.agentMessage, role: 'agent' } } : {}), note: 'This is the answer to your question. Continue the task with it.' };
     if (r.resolution) return { delivered: sent.delivered, questionId: sent.questionId, resolution: r.resolution, note: 'Question closed without an answer. Do not treat this as approval.' };
     if (r.done) break;
     if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: 'waiting for the answer' } });

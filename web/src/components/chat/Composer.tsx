@@ -489,17 +489,19 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
   if (!queue.length) return null
   const shown = open ?? queue.length <= 3
   const running = session.status === 'running'
+  const interruptPending = queue.some(item => item.interruptTurn != null && item.interruptTurn === session.turnCount)
   const compacting = isContextCompacting(session)
   const wait = session.acpRecovery ? 'recovery' : session.interrupted?.reason === 'unknown_result' ? 'review' : session.stopping ? 'stop' : session.waitingFor ??
     (session.sandboxBlocked ? 'sandbox' : retry > 0 ? 'retry' : session.executionQueued ? 'admission' : session.startWait ? 'slot' :
       compacting ? 'compression' : session.phase === 'starting' ? 'start' : running || session.turnClosing ? 'turn' : 'paused')
   const waitLabel = wait === 'retry' && retry > 0 ? `Повтор запуска через ${retry} с` :
     deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
-  const resume = async (interrupt = false) => {
+  const resume = async (interrupt = false, targetId?: string) => {
     if (resuming.current) return
     resuming.current = true
     try {
-      const current = await tryApi<Session>('POST', `/sessions/${session.id}/queue/send`, { interrupt }, { timeoutMs: 5000, allowDisconnected: true })
+      const current = await tryApi<Session>('POST', `/sessions/${session.id}/queue/send`,
+        { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
       if (current) setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
     } finally { resuming.current = false }
   }
@@ -530,7 +532,7 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
         {wait === 'paused' && <button type="button" className="link-btn" onClick={() => void resume()}>Возобновить очередь</button>}
         {wait === 'sandbox' && <button type="button" className="link-btn" onClick={() => void resume()}
           data-tip="Передать после проверки настроек и результата предыдущего хода">Передать ожидающие сообщения</button>}
-        {wait === 'turn' && running && !session.turnClosing && <button type="button" className="link-btn" onClick={() => void resume(true)}
+        {wait === 'turn' && running && !session.turnClosing && !interruptPending && <button type="button" className="link-btn" onClick={() => void resume(true)}
           data-tip="Завершить ход на безопасной границе и передать сообщения в новый ход с контекстом остановки">Прервать ход и передать очередь</button>}
       </div>
       {shown && <div className="cq-items" role="list">{queue.map((q) => (
@@ -539,7 +541,17 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
           <div className="cq-body">
             <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : splitAttachments(q.displayText ? showPastes(q.displayText).text : q.text).text || 'Вложения'}</span>
             {(q.cut || q.deliveryMode === 'steer') && <span className="cq-steer muted">{q.cut ?
-              wait === 'turn' ? 'Прерывание ждёт безопасной границы' : 'Запрошено прерывание хода' : 'Приоритетное уточнение'}</span>}
+              wait === 'turn' ? 'Запрошена передача на безопасной границе' : 'Запрошено прерывание хода'
+                : wait === 'turn' && q.inBandTurn === session.turnCount ? 'Нет готового ответа инструмента Harness'
+                  : 'Приоритетное уточнение'}</span>}
+            {q.agentMessage?.priority === 'important' && <span className="cq-steer muted">Важное сообщение агента</span>}
+            {q.from === 'user' && q.deliveryMode === 'steer' && !q.cut && wait === 'turn' && running && !session.turnClosing &&
+              !interruptPending &&
+              <button type="button" className="link-btn" onClick={() => void resume(true, q.id)}
+                aria-label={`Передать на безопасной границе «${(q.displayText ?? q.text).trim().split(/\r?\n/, 1)[0].slice(0, 100)}»`}
+                data-tip="Передать это уточнение вместе с ответом Harness или прервать ход после завершения текущего действия">
+                Передать на безопасной границе
+              </button>}
           </div>
           <span className="cq-actions">
             {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}

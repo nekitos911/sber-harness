@@ -1,7 +1,7 @@
 // Scoped MCP reads and verification. Callers never supply a server, tool or argument map.
 import { redactHistory } from '../acp-recovery.js';
 import { receivedDocument } from '../document-observation.js';
-import { canReadThroughMcp, roleMcpExclusions } from '../launchers.js';
+import { canReadThroughMcp, mcpSessionRole } from '../launchers.js';
 import { credentialScope, mcpIntegrationRoles, serverDefs, toolResultValue } from '../mcp-client.js';
 import { canCallTool } from '../orchestration-policy.js';
 import { readPullRequest } from './pr.js';
@@ -71,19 +71,14 @@ function scopeReason(config, actor, op, defs) {
   if (!canCallTool('workflow_read_source', actor)) return 'session';
   if (!actor.workspaceId || !op.workspaces.includes(actor.workspaceId)) return 'workspace';
   if (!op.profiles.includes(actor.agent)) return 'profile';
-  const role = actor.sddParticipant?.stage === 'research' ? 'researcher'
-    : actor.workflowVerifier || actor.sddParticipant?.stage === 'review' || actor.role === 'reviewer' ? 'reviewer'
-      : actor.workflow?.intent === 'draft-sdd' ? 'analyst'
-        : actor.investigationOnly ? 'researcher' : actor.role;
-  if (!op.roles.includes(role)) return 'role';
+  if (!op.roles.includes(mcpSessionRole(actor))) return 'role';
   if (!def || pin.transport !== def.transport || pin.credentialScope !== credentialScope(def) ||
       (def.transport === 'http' ? typeof pin.url !== 'string' || pin.url !== def.url
         : typeof pin.command !== 'string' || pin.command !== def.command || !Array.isArray(pin.args) ||
             JSON.stringify(pin.args) !== JSON.stringify(def.args ?? []))) return 'connection';
   if (op.mode === 'resource' && (def.rejectUnauthorized === false || Object.values(defs).some((entry) =>
     credentialScope(entry) === pin.credentialScope && mcpIntegrationRoles(config, entry.name).length))) return 'connection';
-  const scopedExclusions = roleMcpExclusions(config, { role });
-  if ([op.server, def.agentName].some(ref => scopedExclusions.includes(ref))) return 'excluded';
+  if (!def.enabled) return 'disabled';
   return canReadThroughMcp(config, actor, op.server, { definitions: defs }) ? null : 'excluded';
 }
 
@@ -109,7 +104,7 @@ export function scopedOperationCatalog(config, actor, definitions, { unbound = f
   })).map((op) => ({ ...op, available: op.reason === null }));
 }
 
-async function scopedOperation({ config, mcp, actor, task, operation, address, authorize }) {
+async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document' }) {
   const result = (reason) => ({ address: null, operation, status: 'unavailable', reason, readAt: Date.now() });
   const locate = () => uniqueOperations(config).find((op) => op.id === operation);
   const op = locate();
@@ -121,7 +116,8 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
   if (op.mode !== 'verify') {
     const url = safeUrl(address);
     if (!url || !withinPrefix(url, safeUrl(op.urlPrefix))) fail(403, 'Ссылка вне области разрешённой операции');
-    if ((task || !standaloneOperation(op)) && !boundDocument(task, address)) {
+    const bound = sourceKind === 'task' ? boundTaskAddress(task) === address : boundDocument(task, address);
+    if ((task || !standaloneOperation(op)) && !bound) {
       fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
     }
     if (op.mode === 'read') args = { ...args, [op.urlArg]: address };
@@ -157,7 +153,7 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
     if (observed.status !== 'read' || Buffer.byteLength(observed.body) > MAX_SOURCE_BYTES) {
       return result('Инструмент не подтвердил чтение точного адреса');
     }
-    return { address, operation, status: 'read', body: redactHistory(observed.body), readAt: observed.readAt, metadata: { source: 'document' } };
+    return { address, operation, status: 'read', body: redactHistory(observed.body), readAt: observed.readAt, metadata: { source: sourceKind } };
   } catch (error) {
     if (error.status === 409) return result('Политика изменилась во время выполнения');
     if (op.mode === 'resource') {
@@ -177,12 +173,56 @@ function boundDocument(task, address) {
   return ref && (legacy || (ref.classification ?? ref.status) !== 'not-applicable') ? { ref, legacy } : null;
 }
 
+function boundTaskAddress(task) {
+  const snapshot = task?.sourceSnapshot;
+  return snapshot?.status === 'read' && snapshot.digest && (!snapshot.ref || snapshot.ref === task.externalUrl) &&
+    safeUrl(task.externalUrl) ? task.externalUrl : null;
+}
+
+const reasons = {
+  connection: 'Не подтверждена идентичность подключения',
+  disabled: 'Подключение источника отключено',
+  excluded: 'Источник исключён политикой роли, профиля, пользователя, проекта или команды',
+  role: 'Разрешение источника не выдано этой роли',
+  profile: 'Разрешение источника не выдано этому профилю',
+  workspace: 'Разрешение источника не выдано этому проекту',
+  session: 'Чтение источника недоступно для этой сессии',
+};
+
+function chooseScopedRead(config, actor, url, { bound, kind }) {
+  const operations = uniqueOperations(config).filter(op => (bound || op.allowUnbound === true) &&
+    (op.mode === 'resource' || (bound && kind === 'document' && op.mode === 'read')) && withinPrefix(url, safeUrl(op.urlPrefix)));
+  if (!operations.length) return {};
+  const definitions = serverDefs(config);
+  let reason;
+  for (const mode of ['resource', 'read']) {
+    const candidates = operations.filter(op => op.mode === mode).map(op => ({ op, reason: scopeReason(config, actor, op, definitions) }));
+    const valid = candidates.filter(entry => !entry.reason);
+    if (valid.length > 1) return { blocked: true, reason: 'Несколько разрешённых подключений подходят к точному адресу' };
+    if (valid.length === 1) return { operation: valid[0].op.id };
+    if (candidates.some(entry => entry.reason === 'connection')) return { blocked: true, reason: reasons.connection };
+    reason ??= candidates[0]?.reason;
+  }
+  return { reason: reasons[reason] };
+}
+
 export async function readBoundSource({ config, mcp, actor, task, kind, address, operation, authorize }) {
   if (kind === 'operation') return scopedOperation({ config, mcp, actor, task, operation, address, authorize });
   if (operation !== undefined) fail(400, 'operation используется только для kind=operation');
   let server;
   let read;
   let policy;
+  let unavailableReason;
+  const unavailable = reason => ({ address, status: 'unavailable', reason, readAt: Date.now() });
+  const automatic = async (choice, resolve) => {
+    if (choice.blocked) return unavailable(choice.reason);
+    if (!choice.operation) return null;
+    const result = await scopedOperation({ config, mcp, actor, task, operation: choice.operation, address, sourceKind: kind, authorize: () => {
+      authorize?.();
+      if (resolve().operation !== choice.operation) fail(409, 'Политика изменилась во время выполнения');
+    } });
+    return { ...result, address };
+  };
   if (kind === 'task') {
     if (address != null) fail(400, 'Для задачи адрес берётся из привязанной карточки');
     const cfg = config.integrations?.tasks;
@@ -192,6 +232,13 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     };
     server = cfg?.scopedRead === true && cfg.server;
     address = safeUrl(task.externalUrl) ? task.externalUrl : `OneWork:${task.externalId || task.id}`;
+    if (boundTaskAddress(task) === address) {
+      const resolve = () => chooseScopedRead(config, actor, safeUrl(address), { bound: true, kind });
+      const choice = resolve();
+      const result = await automatic(choice, resolve);
+      if (result) return result;
+      unavailableReason = choice.reason;
+    }
     read = async () => {
       const { key, title, description } = await readBoundIssue({ config, mcp, task });
       return { body: `# ${key}: ${title}\n\n${description}`, source: 'task' };
@@ -217,59 +264,52 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
   } else if (kind === 'document') {
     const url = safeUrl(address);
     const document = url && boundDocument(task, address);
-    if (!document) fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
-    const { ref, legacy } = document;
-    const classification = legacy ? 'unknown' : ref.classification ?? ref.status;
-    const readers = documentReaders(config, url);
+    if (!url || task && !document) fail(403, 'Нужна точная допустимая ссылка из актуальной привязанной задачи');
+    const classification = document?.legacy ? 'unknown' : document?.ref.classification ?? document?.ref.status;
+    const classify = ['unknown', 'potential', 'reference', 'required'].includes(classification) ? { classification } : {};
+    const resolve = () => chooseScopedRead(config, actor, url, { bound: !!document, kind });
+    const choice = resolve();
+    const result = await automatic(choice, resolve);
+    if (result) return result.status === 'read' ? { ...result, metadata: { ...result.metadata, ...classify } } : result;
+    if (!task) fail(403, choice.reason || 'Для этого адреса нет разрешения на чтение без привязанной задачи');
+    unavailableReason = choice.reason;
+    const readers = documentReaders(config, url).filter(reader => canReadThroughMcp(config, actor, reader.server));
     const [reader] = readers;
-    if (!readers.length) {
-      const eligible = () => {
-        const definitions = serverDefs(config);
-        return uniqueOperations(config).filter(op => op.mode === 'resource' &&
-          withinPrefix(url, safeUrl(op.urlPrefix)) && !scopeReason(config, actor, op, definitions));
-      };
-      const [grant, alternate] = eligible();
-      if (grant && !alternate) {
-        const result = await scopedOperation({ config, mcp, actor, task, operation: grant.id, address, authorize: () => {
-          authorize?.();
-          const current = eligible();
-          if (documentReaders(config, url).length || current.length !== 1 || current[0].id !== grant.id) {
-            fail(409, 'Политика изменилась во время выполнения');
-          }
-        } });
-        return { ...result, address, ...(result.status === 'read' && { metadata: { ...result.metadata, classification } }) };
-      }
-    }
+    if (readers.length > 1) return unavailable('Несколько настроенных читателей подходят к точному адресу');
     policy = () => {
-      return documentReaders(config, url).map(current => [current.server, current.tool, current.urlArg, current.urlPrefix]);
+      return documentReaders(config, url).filter(current => canReadThroughMcp(config, actor, current.server));
     };
-    server = readers.length === 1 && reader.server;
-    read = async () => {
+    server = reader?.server;
+    if (!server && documentReaders(config, url).length) unavailableReason ??= 'Настроенный читатель отключён или исключён действующей политикой';
+    read = async (checkPolicy) => {
       const startedAt = Date.now();
-      const value = toolResultValue(await mcp.callReadTool(server, reader.tool ?? 'read_document', { [reader.urlArg ?? 'url']: address }));
+      const value = toolResultValue(await mcp.callReadTool(server, reader.tool ?? 'read_document', { [reader.urlArg ?? 'url']: address }, { authorize: checkPolicy }));
       const observed = receivedDocument(address, value, startedAt);
       if (observed.status !== 'read') return { reason: observed.reason };
-      return { body: observed.body, readAt: observed.readAt, source: 'document',
-        ...(['unknown', 'potential', 'reference', 'required'].includes(classification) ? { classification } : {}) };
+      return { body: observed.body, readAt: observed.readAt, source: 'document', ...classify };
     };
   } else fail(400, 'Неизвестный вид источника');
 
-  const unavailable = reason => ({ address, status: 'unavailable', reason, readAt: Date.now() });
-  if (!server) return unavailable('Для этого источника нет одобренной операции чтения');
+  if (!server) return unavailable(unavailableReason ?? 'Для этого источника нет одобренной операции чтения');
   if (!canReadThroughMcp(config, actor, server)) return unavailable('Интеграция чтения отключена для этой сессии');
   const approval = JSON.stringify(policy());
-  try {
-    const { body, readAt = Date.now(), reason, ...metadata } = await read();
+  const checkPolicy = () => {
+    authorize?.();
     if (JSON.stringify(policy()) !== approval || !canReadThroughMcp(config, actor, server)) {
-      return unavailable('Доступ к интеграции изменился во время чтения');
+      fail(409, 'Доступ к интеграции изменился во время чтения');
     }
+  };
+  try {
+    checkPolicy();
+    const { body, readAt = Date.now(), reason, ...metadata } = await read(checkPolicy);
+    checkPolicy();
     if (reason) return unavailable(reason);
     if (typeof body !== 'string' || !body.trim() || Buffer.byteLength(body) > MAX_SOURCE_BYTES ||
         /^\s*(?:<!doctype\b|<html\b|<form\b|access denied\b|unauthori[sz]ed\b|forbidden\b|login required\b|sign in\b)/i.test(body)) {
       return unavailable('Интеграция не вернула подтверждённый текст допустимого размера');
     }
     return { address, body: redactHistory(body), readAt, status: 'read', metadata };
-  } catch {
-    return unavailable('Интеграция не подтвердила чтение привязанного источника');
+  } catch (error) {
+    return unavailable(error.status === 409 ? 'Доступ к интеграции изменился во время чтения' : 'Интеграция не подтвердила чтение привязанного источника');
   }
 }

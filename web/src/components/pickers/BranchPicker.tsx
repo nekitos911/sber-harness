@@ -9,7 +9,7 @@ import { refreshGit } from '../../lib/git'
 import { relTime } from '../../lib/format'
 import { workspaceFor } from '../../lib/actions'
 import { loadWorktrees } from '../../ws'
-import type { GitBranches } from '../../types'
+import type { GitBranches, WorktreeMeta } from '../../types'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
 import { Skeleton } from '../bits'
 
@@ -31,13 +31,14 @@ function explain(e: unknown) {
  * Orca-style branch switcher: search; current branch first (✓, copy name); local, then remote-only
  * (origin); branches open in another worktree are disabled; «Создать ветку …» when the name is new.
  */
-export function BranchPicker({ cwd, branch, placement = 'top-start', children, className = 'branch-btn', label = 'Сменить ветку' }: {
+export function BranchPicker({ cwd, branch, placement = 'top-start', children, className = 'branch-btn', label = 'Сменить ветку', origin }: {
   cwd: string
   branch: string | null | undefined
   placement?: Placement
   children: ReactNode
   className?: string
   label?: string
+  origin?: WorktreeMeta['createdFrom'] | null
 }) {
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<Load>('loading')
@@ -137,6 +138,10 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
         {children}
       </button>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} className="picker" role="presentation">
+        {origin !== undefined && <div className="picker-tree-origin">
+          {origin ? <>Дерево создано от <strong>{origin.ref.replace(/^refs\/(?:heads|remotes|tags)\//, '')}</strong>
+            {' · '}<abbr title={origin.commit}>{origin.commit.slice(0, 7)}</abbr></> : 'Исходная ветка дерева не записана'}
+        </div>}
         {data === 'loading' ? (
           <div className="picker-loading"><Skeleton rows={5} label="Загрузка веток…" /></div>
         ) : 'error' in data ? (

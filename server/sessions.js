@@ -15,7 +15,7 @@ import { turnWorkBrief } from './work-brief.js';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, canRequestMcp, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit } from './models.js';
@@ -26,9 +26,9 @@ import { delegatedSessionId, delegationSource } from './delegation.js';
 import { createAcp } from './acp.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
-import { acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
+import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
 import { parseContextUsage, contextBreakdown } from './context-usage.js';
-import { steerNotice, steerReply } from './steer.js';
+import { steerInput, steerNotice, steerReply } from './steer.js';
 import * as git from './git.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
 
@@ -438,7 +438,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!item.from || item.from === 'user' || item.from === 'harness') return {};
     const teamIntent = item.report ? 'report' : item.intent === 'question' ? 'question' :
       item.from === s.parentId && turn === 1 ? 'assignment' : 'message';
-    return { teamIntent };
+    return { teamIntent, ...(item.agentMessage ? { agentMessage: item.agentMessage } : {}) };
+  }
+
+  function trustedAgentMessage(from, message) {
+    if (!message) return undefined;
+    const sender = find(from);
+    const { kind, priority, senderSessionId, senderRole, taskId, revision = null, subtype, originSessionId, questionId,
+      expectedTurn, planRevision, options, deadlineAt, status } = message;
+    if (!sender || sender.kind !== 'chat' || sender.virtual || sender.id !== senderSessionId ||
+        sender.role !== senderRole || (sender.taskId ?? null) !== (taskId ?? null) ||
+        !['message', 'question', 'answer', 'report', 'escalation'].includes(kind) || !['normal', 'important'].includes(priority)) {
+      fail(400, 'Не удалось подтвердить автора межагентного сообщения');
+    }
+    return { kind, priority, senderSessionId, senderRole, taskId: taskId ?? null, revision,
+      ...(subtype != null ? { subtype } : {}), ...(originSessionId != null ? { originSessionId } : {}),
+      ...(questionId != null ? { questionId } : {}), ...(expectedTurn != null ? { expectedTurn } : {}),
+      ...(planRevision != null ? { planRevision } : {}), ...(Array.isArray(options) ? { options } : {}),
+      ...(deadlineAt != null ? { deadlineAt } : {}), ...(status != null ? { status } : {}) };
   }
 
   function updateMessage(s, msg) {
@@ -665,13 +682,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const toReattach = []; // turns that kept running (or finished) while the harness was down
   const toRespawn = []; // terminals that were alive: PTYs cannot outlive the server
   const startupAt = Date.now();
+  function mutationTool(tool) {
+    if (!tool) return false;
+    const name = String(tool.name ?? '').split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
+    if (/(?:^|_)(?:commit|push|(?:create|merge|close|decline|update)_pull_request|transition|set_status|change_status)(?:_|$)/i.test(name)) return true;
+    return /^(?:run_shell_command|shell|exec)$/i.test(name) &&
+      /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
+  }
+
+  const failedMutation = (r) => [...(r.cur?.tools?.values() ?? [])].some(({ tool }) =>
+    tool?.status === 'error' && mutationTool(tool));
+  const recoveringPlanChats = new Set(db.sessions.filter((s) => s.plan ||
+    (s.workflowVerifier || s.role === 'reviewer') && find(s.workflowVerifier?.owner ?? s.parentId)?.plan).map((s) => s.id));
   /** session.interrupted { at, reason, lastActivity }: listed by GET /api/recovery until resumed or dismissed. */
   function markInterrupted(s, reason) {
     const msgs = store.messages(s.id);
     const tool = msgs.findLast((m) => m.kind === 'tool' && m.tool);
     const said = msgs.findLast((m) => m.kind === 'assistant' && m.text);
     const lastActivity = tool ? `${tool.tool.name} ${brief(tool.tool.input)}`.trim() : said ? brief(said.text) : null;
-    const unknownResult = s.lastEventKind === 'tool_running' || msgs.some((m) => m.turn === s.turnCount && m.tool?.status === 'running');
+    const turn = msgs.filter((m) => m.turn === s.turnCount);
+    const tools = turn.flatMap((m) => m.tool ? [m.tool] : []);
+    const readOnly = tools.length > 0 && tools.every(({ name, status }) => status === 'ok' &&
+      /^(?:read_file|read_text_file|list_directory|glob|grep_search)$/i.test(name));
+    const unknownResult = s.lastEventKind === 'tool_running' ||
+      tools.some((tool) => tool.status === 'running' || mutationTool(tool)) ||
+      (!readOnly && turn.some((m) => m.deliveryState === 'unknown_delivery'));
     s.interrupted = { at: Date.now(), reason: reason ?? (unknownResult ? 'unknown_result' : interruptReason({ startedAt: s.pidStartedAt || s.lastActivityAt, bootTime: Date.now() - os.uptime() * 1000, crashed })), lastActivity };
     addMessage(s, { kind: 'system', text: s.interrupted.reason === 'unknown_result' ? 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.' : INTERRUPTED });
   }
@@ -680,7 +715,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.contextLimit != null) s.contextLimit = contextLimit(s);
     // «прервана» left from an earlier restart (offered then, neither continued nor dismissed): not offered again — the
     // recovery dialog lists only what this restart cut; the chat keeps its «ход прерван» line and goes on with a message
-    if (s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
+    if (!recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
     if (s.kind === 'chat') {
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
       if (!s.transport && (s.warm || s.externalSessionId || s.everStarted || s.turnCount > 0 ||
@@ -700,7 +735,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     s.tokensOut ??= 0;
     s.phase = null;
     if (s.kind === 'chat' && s.everStarted === undefined && (s.externalSessionId || s.tokensIn)) s.everStarted = true; // db from before the flag
-    const stopping = s.stopping;
+    const stopping = s.stopping || recoveringPlanChats.has(s.id) && s.status === 'stopped';
     s.stopping = false;
     const closing = s.turnClosing; // the turn's result was in, only its process was still closing
     s.turnClosing = false; // a lingering process is not followed across a restart (re-attach sets it again at result)
@@ -762,7 +797,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       delete db.acpInFlight[s.id];
       continue;
     }
-    if (stopping && s.kind === 'chat') Object.assign(s, { status: 'stopped', interrupted: null });
+    if (stopping && s.kind === 'chat') {
+      s.status = 'stopped';
+      if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
+    }
     if (s.virtual || s.continuityRootId) continue; // settled below, once we know which parents are re-attached
     if (s.kind === 'chat' && s.status === 'running' && s.pid && latestTurnFile(s.id)) {
       toReattach.push(s);
@@ -774,6 +812,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       finishDeliveryTranscript(s, headlessFlight, 'unknown_delivery');
       if (!stopping && !closing) {
         s.status = 'error';
+        markInterrupted(s, 'unknown_result');
+      } else if (stopping && !closing && store.messages(s.id).some((m) =>
+        m.turn === headlessFlight.turn && mutationTool(m.tool))) {
         markInterrupted(s, 'unknown_result');
       }
     }
@@ -1119,13 +1160,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'note': // ACP: e.g. the agent's previous session could not be loaded
         addMessage(s, { kind: 'system', text: ev.text });
         break;
-      case 'plan': // ACP plan updates: one message per turn, kept current
+      case 'plan': { // ACP plan updates: one message per turn, kept current
         notePlan(s, ev.entries);
+        const systemInfo = s.planOpen?.length ? undefined : 'closed-plan';
         if (c.plan) {
           c.plan.text = ev.text;
+          c.plan.systemInfo = systemInfo;
           updateMessage(s, c.plan);
-        } else c.plan = addMessage(s, { kind: 'system', text: ev.text });
+        } else c.plan = addMessage(s, { kind: 'system', text: ev.text, systemInfo });
         break;
+      }
       case 'permission': { // ACP session/request_permission: the agent waits for this answer
         const asked = c.questions?.get(ev.toolId);
         if (asked || Array.isArray(ev.input?.questions)) {
@@ -1256,7 +1300,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const reply = observeSteerReply(s, r, ev, m);
         if (reply !== null) ev = { ...ev, output: reply };
         if (sandboxToolFailure(s, ev, m?.tool?.name, m?.tool?.input)) ev = { ...ev, isError: true };
-        const status = ev.isError ? 'error' : 'ok';
+        const mutationExit = mutationTool(m?.tool) && (ev.observation?.type === 'shell_result'
+          ? ev.observation.exitCode : gigaShellExitCode(String(ev.output ?? ''), m.tool.input?.command ?? m.tool.input?.cmd));
+        const status = ev.isError || (Number.isInteger(mutationExit) && mutationExit !== 0) ? 'error' : 'ok';
         const observation = (nativeWork(s) || s.workflowVerifier) && structuredObservation(ev.observation);
         const denied = denialOf(config.agents[s.agent], ev, m?.tool?.name);
         // headless -p cannot wait for a confirmation, so the CLI denied: ask the user instead
@@ -1756,6 +1802,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function closeAtResult(s, deliveryCompleted) {
     const r = runtime(s.id);
     if (!r.running || r.closedEarly || r.stopRequested) return;
+    if (failedMutation(r)) return;
     if (deliveryCompleted === false && db.acpInFlight?.[s.id]) return; // settle the ambiguous ACP result before opening another prompt
     if (deliveryCompleted) {
       if (r.lastItems) finishDeliveryTranscript(s, { items: r.lastItems, turn: r.turn }, 'completed');
@@ -1798,11 +1845,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.steerTimer.unref?.();
   }
 
-  function releaseDueSteer(s) {
+  function releaseDueSteer(s, scopedWait = false) {
     const r = runtime(s.id);
     const wake = r.steerWake;
-    if (!wake || wake.turn !== r.turn || Date.now() < wake.due || !r.running || r.closedEarly ||
-        r.stopRequested || r.compressing || s.waitingFor || !s.queue.some(item => item.id === wake.itemId)) return false;
+    if (!r.running || r.closedEarly || r.stopRequested || r.compressing || s.waitingFor || s.acpRecovery) return false;
+    const observedWait = scopedWait && [...(r.cur?.tools?.values() ?? [])].some(({ tool }) =>
+      tool.status === 'running' && /^(?:mcp__harness__|harness\.)(?:agent|worker_run)$/.test(tool.name));
+    const ready = observedWait && s.queue.some(item => item.inBandTurn === r.turn);
+    if (!ready && !(wake?.turn === r.turn && Date.now() >= wake.due && s.queue.some(item => item.id === wake.itemId))) return false;
     return hooks.personWrote?.(s) ?? false;
   }
 
@@ -1818,6 +1868,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const item = s?.queue?.find((q) => q.id === itemId);
     if (!item || !r.running || r.closedEarly || r.selfTurn || r.stopRequested || r.compressing || s.acpRecovery || s.waitingFor) return false;
     if (sessionTransport(s) === 'headless' && liveBackgrounds(sid).length) return false;
+    if (r.cutTimer && r.cutTarget !== itemId && s.queue.some(q => q.id === r.cutTarget)) return false;
     const midway = () => !r.handle || s.lastEventKind === 'tool_running' ||
       [...(r.cur?.tools?.values() || [])].some((m) => m.tool?.status === 'running') ||
       (s.lastEventKind === 'text_delta' && Date.now() - (s.lastEventAt || 0) < CUT_QUIET_MS);
@@ -2001,11 +2052,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
   const CLI_LIVE_MS = 3 * 60000; // the adopt pass runs every minute: a CLI chat written to within this is still in use
   // not worth starting again by itself: the executable, the launcher or the config is wrong (the person fixes it)
-  const START_FATAL = /Не удалось запустить агента|ENOENT|нет режима ACP|не найден|неизвестный лаунчер|не настроен|не существует|недоступн|ждёт вход от GigaCode Desktop|CLI closure is missing/i;
+  const START_FATAL = /Не удалось запустить агента|ENOENT|нет режима ACP|не найден|неизвестный лаунчер|не настроен|не существует|недоступн|ждёт вход от GigaCode Desktop|CLI closure is missing|unknown (?:argument|option)|invalid (?:argument|request|option|configuration)/i;
   // GigaCode's own launcher cannot find its node or CLI files: an install half updated or broken (or a stale path to an
   // old copy) — a retry every minute cannot fix it, the person has to look
   const BROKEN_INSTALL = /bundled Node runtime or CLI closure is missing/i;
   const START_RETRY_SEC = [20, 60, 180];
+  const BUSY_RETRY_SEC = [3, 5, 7];
   const times = (n) => `${n} ${n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'раза' : 'раз'}`; // «4 раза», «5 раз»
   const START_STREAK_MAX = 4; // failed starts in a row (all retry kinds together) before the harness stops retrying
   const START_BUSY = /ExtensionStoreBusyError|store is busy|EBUSY|resource busy or locked|Unable to update lock within the stale threshold|Lock file is already being held|protected storage is unavailable/i;
@@ -2048,12 +2100,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   const STEER_REPLY_BYTES = 8000;
+  const priorityMessage = item => item.deliveryMode === 'steer' || item.agentMessage?.priority === 'important';
 
   function writeSteerMessages(s, flight, state) {
     for (const item of flight.items) {
       const current = store.messages(s.id).find(m => m.queueId === item.id);
       if (current) updateMessage(s, Object.assign(current, { deliveryState: state }));
-      else addMessage(s, { kind: 'user', text: item.text, at: item.at, from: 'user', turn: flight.turn,
+      else addMessage(s, { kind: 'user', text: item.text, at: item.at, from: item.from, turn: flight.turn,
+        ...teamMessageFields(s, item, flight.turn),
         queueId: item.id, clientMessageId: item.clientMessageId, deliveryVia: 'mcp', deliveryState: state });
     }
     if (state !== 'dispatching') store.commitTranscript(s.id);
@@ -2063,15 +2117,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const s = find(sid);
     const r = rt.get(sid);
     const lease = api.mcpAttempt(sid)?.id;
-    if (!s || !r?.running || !lease || r.closedEarly || r.selfTurn || r.compressing || r.recoveringAcp || r.cutTimer ||
+    if (!s || !r?.running || !lease || r.closedEarly || r.selfTurn || r.compressing || r.recoveringAcp ||
         s.waitingFor || s.interrupted || s.acpRecovery || db.steerInFlight?.[sid]) return null;
+    const target = s.queue.find(item => item.interruptTurn === r.turn);
+    if (r.cutTimer && target?.id !== r.cutTarget) return null;
     const calls = [...(r.cur?.tools?.values() ?? [])].filter(m => m.tool.status === 'running' &&
       [`mcp__harness__${tool}`, `harness.${tool}`].includes(m.tool.name));
     if (calls.length !== 1) return null;
     let remaining = STEER_REPLY_BYTES;
     const items = [];
     for (const item of s.queue) {
-      if (item.inBandTurn !== r.turn) continue;
+      if (item.inBandTurn !== r.turn || (target && item !== target)) continue;
       const bytes = Buffer.byteLength(JSON.stringify(item.text));
       if (bytes > remaining) break;
       remaining -= bytes;
@@ -2099,6 +2155,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return null;
     }
     try { writeSteerMessages(s, flight, 'dispatching'); } catch { store.save(); }
+    if (target && target.id === r.cutTarget) {
+      clearInterval(r.cutTimer);
+      r.cutTimer = null;
+    }
     emit(s);
     return { text: steerReply(flight.token, items) };
   }
@@ -2232,9 +2292,30 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (worktreeReserved(s)) fail(409, 'Рабочее дерево сейчас проверяется для пакетной операции');
   };
 
+  function armRetry(s, due, field, run) {
+    const timer = setTimeout(() => {
+      const current = find(s.id);
+      if (closed || current !== s || field(s) !== due || s.archived || s.stopping || s.status === 'stopped' ||
+          s.waitingFor || s.interrupted?.reason === 'unknown_result' || s.startBlocked || runtime(s.id).running) return;
+      if (due > Date.now()) return armRetry(s, due, field, run);
+      run();
+    }, Math.min(2147483647, Math.max(0, due - Date.now())));
+    timer.unref?.();
+  }
+
+  function armStartRetry(s) {
+    armRetry(s, s.startRetryAt, (s) => s.startRetryAt, () => {
+      if (s.queue.length) startTurn(s);
+      else { s.startRetryAt = null; emit(s); }
+    });
+  }
+
   async function startTurn(s, granted = false) {
     const r = runtime(s.id);
-    if (s.interrupted?.reason === 'unknown_result' || (s.interrupted && s.workerLiveness?.state === 'unverifiable')) return;
+    const recoveryReadOnly = s.startBlocked === 'reconciliation' && s.queue?.[0]?.recoveryReadOnly;
+    if (recoveringPlanChats.has(s.id)) return;
+    if ((s.startBlocked && !recoveryReadOnly) || s.startRetryAt > Date.now() || s.startRetryNotBefore > Date.now() ||
+        s.interrupted?.reason === 'unknown_result' || (s.interrupted && s.workerLiveness?.state === 'unverifiable')) return;
     if (closed || r.running || s.modelBlocked || s.sandboxBlocked || worktreeReserved(s) || r.continuing || (s.continuedTo && find(s.continuedTo)) || (s.acpRecovery && !r.recoveringAcp) || !(s.queue?.length || r.retryItems)) return;
     if (!r.recoveringAcp && (s.waitingFor === 'answer' || s.waitingFor === 'permission')) return;
     if (r.closedEarly) {
@@ -2283,7 +2364,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.sandboxAbort = false;
     const compress = compressionCommand(s);
     const manual = compress ? s.queue.findIndex((it) => it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
-    if (compressionPaused(s) && manual < 0 && !r.recoveringAcp) return;
+    if (compressionPaused(s) && manual < 0 && !r.recoveringAcp && !recoveryReadOnly) return;
     const high = s.contextLimit > 0 && s.context?.tokens >= 0.85 * s.contextLimit;
     const proactive = compress && high && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
     const previousQueue = s.queue.slice();
@@ -2296,7 +2377,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     };
     const transport = s.transport ??= sessionTransport(s);
     let items;
-    if (retry) items = retry;
+    if (recoveryReadOnly) items = s.queue.splice(0, 1);
+    else if (retry) items = retry;
     else if (manual >= 0) items = s.queue.splice(manual, 1);
     else if (proactive) items = [{ id: newId('q'), from: 'harness', text: compress, at: Date.now() }];
     else {
@@ -2307,7 +2389,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const boundary = first.cut || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
         (investigationMode(it) !== firstMode || it.cut || it.steer?.checkpoint ||
           beforeCompression.has(it.id) !== beforeCompression.has(first.id) ||
-          first.deliveryMode === 'steer' && it.deliveryMode !== 'steer' ||
+          priorityMessage(first) && !priorityMessage(it) ||
           transport === 'acp' && (standalone(it) || it.from !== first.from || it.intent !== first.intent || it.deliveryMode !== first.deliveryMode)));
       items = s.queue.splice(0, boundary === -1 ? s.queue.length : boundary);
     }
@@ -2372,6 +2454,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     };
     Object.assign(s, { status: 'running', stopping: false, errorKind: null, queued: s.queue.length, lastActivityAt: Date.now(), lastEventAt: null, stalled: false, turnClosing: false, startRetryAt: null });
+    s.startRetryNotBefore = null;
     if (s.origin === 'cli' && !s.cliImportedAt) s.cliImportedAt = Date.now(); // an adopted CLI chat: the harness took over
     if (s.cliLiveAt) s.cliLiveAt = null; // taken over (or the CLI is done): the chat is the harness's now
     hooks.turnStarted?.(s);
@@ -2435,7 +2518,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const brief = !r.compressing && !r.recoveringAcp && turnWorkBrief(s, items, db, store.messages(s.id), r.turn);
       const last = items.at(-1);
       let prompt = promptOf(items.map((item) => {
-        const executionText = item.executionText ?? item.text;
+        const executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
+          item.executionText ?? item.text;
         return { ...item, text: brief && item === last ? `${executionText}\n\n${brief}` : executionText };
       }));
       const attachContract = s.origin === 'cli' && s.externalSessionId && s.orchestrationContractVersion !== 1 &&
@@ -2666,10 +2750,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (!res.sawResult && res.promptSent && !res.promptFailure) res.sideEffectPossible = true;
     }
-    if (isAcp && res.promptSent && !res.promptFailure && !res.sawResult && !res.stopped && items.some((item) => item.clientMessageId)) {
-      res.sideEffectPossible = true;
-    }
     const configForAgent = config.agents[s.agent];
+    if (isAcp && res.promptSent && !res.sawResult && !res.stopped) {
+      if (!res.promptFailure && (!res.promptActivity || items.some((item) => item.clientMessageId))) res.sideEffectPossible = true;
+      if (res.promptFailure && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
+          !hookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
+          !modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
+        res.sideEffectPossible = true;
+      }
+    }
     const rejectedAtLaunch = !isAcp && handle && attemptedModel && !res.eventCount && !res.priorOutput && !res.sawResult
       && !res.stopped && !r.stopRequested && modelRejectedAtLaunch(configForAgent, res.stderrTail);
     if (rejectedAtLaunch) {
@@ -2691,6 +2780,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     }
     const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
+    const busy = !res.promptSent && !res.promptFailed && !res.promptActivity && !res.sideEffectPossible &&
+      !res.eventCount && !res.priorOutput && !res.sawResult && failureText.match(START_BUSY)?.[0];
+    const disposition = isAcp ? acpFailureDisposition(res) : null;
+    res.permanentFailure = disposition && disposition.kind !== 'retryable' ? disposition.kind : null;
+    if (res.permanentFailure === 'authorization') res.error = `Требуется вход в CLI. ${res.error || ''}`.trim();
+    if (res.permanentFailure === 'permission') res.error = `Проверка полномочий отклонена. ${res.error || ''}`.trim();
+    if (res.permanentFailure === 'invalid' && !acpRecoveryReason(res)) res.error = `Запрос отклонён. Исправьте его перед новым запуском. ${res.error || ''}`.trim();
     const startupSignature = failureText.match(SANDBOX_START_FAILURE)?.[0];
     if (r.sandboxAbort && !r.stopRequested && !res.detached) res.stopped = false;
     const sandboxFailure = r.turnSandbox && !res.stopped && !r.stopRequested && !res.detached &&
@@ -2711,13 +2807,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.sandboxFailure = phase;
       }
     }
-    const delivered = res.sawResult && !res.error && !res.stopped && (!r.compressing || !r.stopRequested);
+    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r) && (!r.compressing || !r.stopRequested);
     const promptFailure = res.promptFailure;
     const overflowRefused = promptFailure && !res.promptActivity && !res.sideEffectPossible &&
       CONTEXT_OVERFLOW.test(`${promptFailure.message ?? ''}\n${promptFailure.details ?? ''}`);
     // A terminal ACP response confirms delivery independently of turn success.
-    const acknowledged = isAcp && !res.stopped && !sandboxFailure && (res.sawResult || overflowRefused);
-    const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend;
+    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r) && (res.sawResult || overflowRefused);
+    const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend || !!busy;
     if (isAcp && res.promptSent && !res.stopped && modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
       res.action = 'pick-model';
       if (configForAgent.modelsDiscovery?.prompt) catalog?.discover(s.agent).catch(() => {});
@@ -2775,37 +2871,48 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // every way a start fails counts toward one streak: past START_STREAK_MAX nothing retries by itself any more
     // (the busy, start and revive retries each had their own count, and together they looked like an endless restart)
     const failedStart = !res.eventCount && !res.sawResult && !res.priorOutput && !r.stopRequested && !res.detached && (!!res.error || res.timedOut || (res.code != null && res.code !== 0));
-    if (res.authTimedOut) s.lastStartFailure = 'authorization';
+    if (res.authTimedOut || res.permanentFailure === 'authorization') s.lastStartFailure = 'authorization';
     else if (failedStart) s.lastStartFailure = res.timedOut ? 'timeout' : 'process';
     else if (res.sawResult && !res.error) s.lastStartFailure = null;
     s.startFailStreak = failedStart ? (s.startFailStreak || 0) + 1 : res.eventCount ? 0 : s.startFailStreak || 0;
     const giveUp = s.startFailStreak >= START_STREAK_MAX;
-    // the start collided with another process of the agent («Extension store is busy»): the same messages again in a few
-    // seconds — not «Агент не запустился»
-    const busy = (`${res.error || ''} ${res.stderrTail || ''}`.match(START_BUSY) || [])[0];
-    if (busy && !res.promptFailed && !giveUp && !res.eventCount && !res.sawResult && !r.stopRequested && find(s.id) && (r.startRetries || 0) < 4) {
-      const n = r.startRetries || 0;
-      r.startRetries = n + 1;
-      const sec = 2 + Math.round(Math.random() * 3) + n * 2; // spread: the others retry at other moments
-      s.queue.unshift(...items.map((it) => ({ ...it, recorded: true })));
+    const retryDelays = busy ? BUSY_RETRY_SEC : START_RETRY_SEC;
+    const retryCount = s.startRetryCount ?? 0;
+    if (unsent && items.some(retryableInput) && !res.stopped && !r.stopRequested && !closed && !giveUp &&
+        !res.permanentFailure && !res.action && !START_FATAL.test(failureText) &&
+        (busy || disposition?.kind === 'retryable' || res.startFailure && hookTimedOut(res)) && retryCount < retryDelays.length) {
+      const due = Math.max(Date.now() + retryDelays[retryCount] * 1000, disposition?.retryAt ?? 0);
+      const itemsToRetry = items.filter(retryableInput);
+      s.queue.unshift(...itemsToRetry.map((item) => ({ ...item, recorded: true })));
+      Object.assign(s, { startRetryAt: due, startRetryNotBefore: disposition?.retryAt ?? null,
+        startRetryCount: retryCount + 1, queued: s.queue.length });
+      if (!busy) {
+        r.requeued = true;
+        res.error = `${res.error || 'Временная ошибка подключения до отправки запроса'}\nПовторю запуск сам через ${Math.ceil((due - Date.now()) / 1000)} с (попытка ${retryCount + 2} из ${retryDelays.length + 1}).`;
+        finishTurn(s, res);
+        armStartRetry(s);
+        return;
+      }
       clearInterval(r.registryTimer);
       Object.assign(r, { running: false, handle: null });
-      const due = Date.now() + sec * 1000;
-      Object.assign(s, { status: 'idle', startRetryAt: due, pid: null, pidStartedAt: null, phase: null, turnOffset: null, queued: s.queue.length });
-      addMessage(s, { kind: 'system', text: `Агент был занят другим запуском (${busy}) — повторяю через ${sec} с (попытка ${n + 1} из 4)` });
+      Object.assign(s, { status: 'idle', pid: null, pidStartedAt: null, phase: null, turnOffset: null });
+      revokeMcpAttempt(s, r);
+      addMessage(s, { kind: 'system', text: `Агент был занят другим запуском (${busy}) — повторяю через ${Math.ceil((due - Date.now()) / 1000)} с (попытка ${retryCount + 1} из ${retryDelays.length + 1})` });
       emit(s);
-      const t = setTimeout(() => { const x = find(s.id); if (x && x.startRetryAt === due && !x.archived && x.status !== 'stopped' && !runtime(s.id).running && x.queue.length) startTurn(x); }, sec * 1000);
-      t.unref?.();
+      store.flush();
+      armStartRetry(s);
       return;
     }
+    if (busy && !res.stopped && !r.stopRequested) res.error ||= `Повтор запуска остановлен: ${busy}.`;
     if (res.error && (unsent || !isAcp && !res.eventCount && !handle?.pid) && !res.sawResult && !r.stopRequested && find(s.id)) {
       // the process never started (spawn error, config, unknown model): the messages wait in the queue, not lost
-      s.queue.unshift(...items.map((it) => ({ ...it, recorded: true })));
+      s.queue.unshift(...items.filter(retryableInput).map((it) => ({ ...it, recorded: true })));
       s.queued = s.queue.length;
       r.requeued = true;
       // The backend refuses the prompt before the process says anything: a start retry would send the same too-long
       // prompt again. It waits for a person instead — «Сжать контекст» in the ring is the way out.
       const overflowStart = CONTEXT_OVERFLOW.test(`${res.error}\n${res.stderrTail || ''}`);
+      if (!overflowStart && res.action !== 'pick-model') s.startBlocked = res.permanentFailure ?? 'manual';
       if (overflowStart) {
         if (!compressionCommand(s) || r.compressing || s.overflowCompacted) {
           res.error += `\nКонтекст сессии больше окна модели — сам повторять не буду: из того же запроса выйдет та же ошибка. Нажмите «Сжать контекст» на кольце контекста (${launchers[s.launcherId]?.defaults?.compressCommand ?? '/compress'}), затем «Повторить».`;
@@ -2815,19 +2922,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const why = String(res.error).split('\n')[0].slice(0, 200);
         res.error += `\nАгент не стартует ${times(s.startFailStreak)} подряд — больше сам не повторяю, чтобы не крутить перезапуски. «Повторить» запустит снова; сообщений в очереди: ${s.queue.length}.`;
         hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text: `${s.title}: агент не стартует ${times(s.startFailStreak)} подряд — ${why}`, actions: ['retry', 'open'] });
-      } else if (!res.action && !START_FATAL.test(`${res.error}\n${res.stderrTail || ''}`) && (r.startRetries || 0) < START_RETRY_SEC.length) {
-        const n = r.startRetries || 0;
-        r.startRetries = n + 1;
-        const sec = START_RETRY_SEC[n];
-        const due = Date.now() + sec * 1000;
-        s.startRetryAt = due;
-        res.error += `\nПовторю запуск сам через ${sec} с (попытка ${n + 2} из ${START_RETRY_SEC.length + 1}); сообщений в очереди: ${s.queue.length}.`;
-        const t = setTimeout(() => {
-          const x = find(s.id);
-          if (!x || x.startRetryAt !== due || x.archived || x.status === 'stopped' || runtime(s.id).running || !x.queue.length) return;
-          startTurn(x);
-        }, sec * 1000);
-        t.unref?.();
       } else {
         if (BROKEN_INSTALL.test(`${res.error}\n${res.stderrTail || ''}`)) res.error += '\nGigaCode на этой машине установлен не полностью: его лаунчер не находит свой node или файлы CLI (так бывает во время или после неудачного обновления, или когда харнесс запускает старую копию: путь в agents.gigacode.command). Сам больше не повторяю. Проверьте `gigacode --version` и `where gigacode` в терминале; когда GigaCode заработает, нажмите «Повторить».';
         res.error += res.action === 'pick-model'
@@ -2836,7 +2930,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     }
     if (res.eventCount && (!isAcp || !unsent)) {
-      r.startRetries = 0; // it started: the next collision gets its retries again
+      s.startRetryCount = 0; // it started: the next collision gets its retries again
       r.startFails = 0;
     }
     if (res.sawResult && !res.error) r.hookRetried = false; // a good turn: the next hook timeout gets its retry again
@@ -3033,6 +3127,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (currentFlight?.turn === n) {
         const completed = res.sawResult && !res.error && !res.stopped;
         finishDeliveryTranscript(s, currentFlight, completed ? 'completed' : 'unknown_delivery');
+        if (!completed && !res.stopped && !ours && recoveringPlanChats.has(s.id)) markInterrupted(s, 'unknown_result');
       }
       finishTurn(s, res);
     });
@@ -3150,7 +3245,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fail(409, 'Дождитесь окончания хода и фоновых операций');
     }
     if (sessionTransport(s) !== 'acp') fail(409, 'Для восстановления нужен запуск в режиме ACP');
-    if (automatic && (previous.cancelled || (!previous.resumePreparing && (previous.state !== 'required' || previous.reason !== 'session_terminated' || previous.attemptId)))) return null;
+    if (automatic && (s.status === 'stopped' || s.stopping || previous.cancelled || previous.reason === 'unknown_delivery' ||
+        (!previous.resumePreparing && (previous.state !== 'required' || previous.reason !== 'session_terminated' || previous.attemptId)))) return null;
     s.acpRecovery = {
       ...previous, state: 'running', stage: 'preparing', cancelled: false, resumePreparing: false,
       attemptId: previous.resumePreparing ? previous.attemptId : newId('acpr', 8),
@@ -3240,7 +3336,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       status = 'idle'; // the person's message starts the next turn: nothing was stopped by the person
     } else if (unadopted && !res.sawResult) {
       // the saved pid is gone or now belongs to another process: what the file had is shown, the rest is lost
-      markInterrupted(s);
+      if (s.interrupted?.reason !== 'unknown_result') markInterrupted(s);
     } else if (!res.sandboxFailure && !r.compressing && hookTimedOut(res) && res.promptFailure && !res.promptActivity && !res.sideEffectPossible &&
         !r.hookRetried && r.lastItems && !r.requeued) {
       // a hook of the person's GigaCode did not answer (often a loaded machine at start): said so, which hook if stderr
@@ -3306,14 +3402,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.delegatedPermissionId = null;
       refreshWaiting(s);
     }
-    const unknownResult = !stopped && !steered && !reconnecting && !paused && (!res.sawResult || status === 'error') && !s.acpRecovery && !r.compressing &&
-      [...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running');
+    let possiblyMutated = false;
+    for (const { tool } of r.cur?.tools?.values() ?? []) {
+      if (mutationTool(tool)) possiblyMutated = true;
+    }
+    const unknownResult = !stopped && !steered && !reconnecting && !paused && !s.acpRecovery && !r.compressing &&
+      (failedMutation(r) || (!res.sawResult || status === 'error') &&
+        (possiblyMutated || [...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running')));
     settleVirtuals(s);
     if (unknownResult) {
+      s.status = status = 'error';
+      s.errorKind = 'turn';
       markInterrupted(s, 'unknown_result');
       hooks.notify?.({ kind: 'recovery', sessionId: s.id, taskId: s.taskId ?? null,
         text: 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.', actions: ['open'] });
     }
+    if (stopped && possiblyMutated && !res.sawResult && !s.acpRecovery) markInterrupted(s, 'unknown_result');
     const overflow = !res.sandboxFailure && !unknownResult && status === 'error' && CONTEXT_OVERFLOW.test(`${res.error || ''}\n${res.stderrTail || ''}`);
     const cmd = compressionCommand(s);
     const recover = overflow && cmd && !stopped && !r.compressing && !s.overflowCompacted;
@@ -3328,7 +3432,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.queued = s.queue.length;
       addMessage(s, { kind: 'system', text: `Контекст переполнен. Запускаю ${cmd} перед продолжением задачи.` });
     }
-    const broke = !res.sandboxFailure && !unknownResult && !s.acpRecovery && !r.compressing && status === 'error' && errorKind === 'turn' && !overflow && !res.authTimedOut && !/Не удалось запустить агента/.test(res.error || '') && store.messages(s.id).findLast((m) => m.kind === 'error')?.action !== 'pick-model';
+    const broke = !res.permanentFailure && !s.startBlocked && !res.sandboxFailure && !unknownResult && !s.acpRecovery && !r.compressing && status === 'error' && errorKind === 'turn' && !overflow && !res.authTimedOut && !/Не удалось запустить агента/.test(res.error || '') && store.messages(s.id).findLast((m) => m.kind === 'error')?.action !== 'pick-model';
+    if (res.permanentFailure && status === 'error' && !overflow && !s.acpRecovery && !stopped &&
+        res.action !== 'pick-model') s.startBlocked = res.permanentFailure;
     const reason = broke ? (store.messages(s.id).findLast((m) => m.kind === 'error')?.text.split('\n')[0] || 'ошибка хода').slice(0, 200) : null;
     // the harness also runs it again by itself when the same messages are retried now or its start is retried later:
     // not over for whoever waits on it (a sub-agent's caller must not get «no_report»/«failed» before that retry)
@@ -3348,7 +3454,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     store.flush(); // a finished turn is never lost to a crash right after it
     const resumeAfterStop = r.resumeAfterStop;
     r.resumeAfterStop = false;
-    if (s.acpRecovery || s.sandboxBlocked) return;
+    if (s.acpRecovery || s.sandboxBlocked || unknownResult || s.startBlocked === 'reconciliation') return;
     if (stopped) {
       if (resumeAfterStop && s.queue.length) startTurn(s);
       return;
@@ -3358,7 +3464,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // it asked for an MCP server (mcp_enable): a new process on the same CLI session, with the server, goes on
       const server = s.mcpRestart;
       s.mcpRestart = null;
-      if ([...managedMcpDeny(config), ...roleMcpExclusions(config, s)].includes(server)) {
+      if (!canRequestMcp(config, s, server)) {
         s.mcpInclude = (s.mcpInclude || []).filter((name) => name !== server);
         addMessage(s, { kind: 'system', text: `Переподключение «${server}» отменено: сервер отключён в настройках.` });
         emit(s);
@@ -3495,10 +3601,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return x;
   }
   /** Interrupted sessions grouped under their leads: { lead, subs } (subs: interrupted descendants of the lead). */
-  function recoveryGroups(cut) {
+  function recoveryGroups(cut, ownPlanRows = false) {
     const by = new Map();
     for (const s of cut) {
-      const lead = leadOf(s);
+      const lead = ownPlanRows && hooks.planRecoveryOwner?.(s) ? s : leadOf(s);
       const g = by.get(lead.id) || { lead, subs: [] };
       if (s.id !== lead.id) g.subs.push(s);
       by.set(lead.id, g);
@@ -3511,6 +3617,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // with «Повторить». session.revive = { count, reason, due } | { …, gaveUp } until a turn goes well.
   // a person away for the night: the pauses grow to half an hour; after NOTIFY_AFTER they hear of it, the tries go on
   const reviveCfg = () => ({ attempts: 5, delaysSec: [30, 120, 300, 900, 1800], stallWakeMin: 15, ...config.session?.revive });
+  function armRevive(s) {
+    armRetry(s, s.revive.due, (s) => s.revive?.due, () => {
+      const { count, reason } = s.revive;
+      s.revive = { count, reason };
+      continueTurn(s, reason);
+    });
+  }
   const REVIVE_NOTIFY_AFTER = 3;
   const CONTINUE = (reason) => `[harness] Предыдущий ход оборвался (${reason}). Продолжи с того места, где остановился: проверь, что уже сделано в рабочем дереве, и доведи задачу до конца.`;
   const isContinue = (q) => q.from === 'harness' && q.text.startsWith('[harness] Предыдущий ход оборвался');
@@ -3540,13 +3653,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (n === REVIVE_NOTIFY_AFTER && n < cfg.attempts) {
       hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text: `${s.title}: агент обрывается уже ${n} раза — ${reason}. Продолжаю пробовать (попытка ${n + 1} из ${cfg.attempts}).`, actions: ['open'] });
     }
-    const t = setTimeout(() => {
-      const x = find(s.id);
-      // the person (or the agent) moved on meanwhile: a new message, a stop, an archive — nothing to continue
-      if (!x || x.archived || x.revive?.due !== due || runtime(s.id).running || x.status === 'running' || x.status === 'stopped' || x.waitingFor) return;
-      continueTurn(x, reason);
-    }, sec * 1000);
-    t.unref?.();
+    armRevive(s);
     return true;
   }
 
@@ -3941,7 +4048,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           fail(500, `Не удалось запустить терминал: ${e.message}`);
         }
       } else if (o.prompt) {
-        api.deliver(id, { from: 'user', text: o.prompt });
+        api.deliver(id, { from: 'user', text: o.prompt, executionText: o.executionText });
       }
       return s;
     },
@@ -4055,9 +4162,10 @@ ${note.trim()}` : text });
       store.flush();
     },
 
-    answerQuestion(sid, { questionId, answer, expectedTurn, skip = false }, from = 'user') {
+    answerQuestion(sid, { questionId, answer, expectedTurn, skip = false }, from = 'user', { agentMessage } = {}) {
       const s = get(sid);
       if (from !== 'user' && from !== s.parentId) fail(403, 'На вопрос может ответить пользователь или координатор этого чата');
+      agentMessage = trustedAgentMessage(from, agentMessage);
       if ((!skip && (typeof answer !== 'string' || !answer.trim() || answer.length > 8000)) || (skip && answer != null)) fail(400, 'Нужен ответ на вопрос, до 8000 символов');
       const msg = store.messages(sid).find((m) => m.id === questionId && m.kind === 'question' && m.question && !m.question.originSessionId);
       if (!msg) fail(404, 'Вопрос не найден');
@@ -4075,10 +4183,11 @@ ${note.trim()}` : text });
         api.expireQuestion(sid, questionId);
         fail(409, 'Срок ответа на вопрос истёк');
       }
-      if (s.acpRecovery && !optional) fail(409, 'Ход прервался, проверьте состояние восстановления');
+      if (s.acpRecovery && !optional && !hooks.planRecoveryOwner?.(s)) fail(409, 'Ход прервался, проверьте состояние восстановления');
       const r = runtime(sid);
-      const sameTurn = !optional && msg.question.source === 'harness' && hooks.takeAnswer?.(s, { questionId, text: answer });
-      msg.question = { ...msg.question, answered: true, answer, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: Date.now(), ...(decision ? { decision } : {}) };
+      const sameTurn = !optional && msg.question.source === 'harness' && hooks.takeAnswer?.(s, { questionId, text: answer, agentMessage });
+      msg.question = { ...msg.question, answered: true, answer, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: Date.now(),
+        ...(agentMessage ? { agentMessage } : {}), ...(decision ? { decision } : {}) };
       updateMessage(s, msg);
       const parent = s.parentId && find(s.parentId);
       const mirror = parent && store.messages(parent.id).find((m) => m.question?.originQuestionId === questionId);
@@ -4089,12 +4198,13 @@ ${note.trim()}` : text });
       }
       if (s.pendingQuestion?.id === questionId) s.pendingQuestion = null;
       hooks.questionAnswered?.(s, questionId);
-      if (sameTurn) addMessage(s, { kind: 'user', text: answer, from, answerTo: questionId });
+      if (sameTurn) addMessage(s, { kind: 'user', text: answer, from, answerTo: questionId, ...(agentMessage ? { agentMessage } : {}) });
       else {
         const text = skip ? `[harness] Вопрос «${msg.question.text}» пропущен. questionId=${questionId}, turn=${expectedTurn}`
           : optional ? `[harness] Ответ на необязательный вопрос «${msg.question.text}». questionId=${questionId}, turn=${expectedTurn}\n${answer}`
             : `[harness] Ответ на вопрос «${msg.question.text}»:\n${answer}${decision ? `\nПроверено в плане ${decision.planId}, ревизия ${decision.revision}, вопрос ${questionId}.` : ''}`;
-        s.queue.unshift({ id: newId('q'), from, text, at: Date.now(), answerTo: questionId });
+        s.queue.unshift({ id: newId('q'), from, text: agentMessage && !skip ? answer : text, at: Date.now(), answerTo: questionId,
+          ...(agentMessage ? { agentMessage, executionText: text } : {}) });
         s.queued = s.queue.length;
         endHeldQuestion(s, questionId);
       }
@@ -4117,6 +4227,16 @@ ${note.trim()}` : text });
       if (compressionPaused(s)) fail(409, 'Сжатие не завершено. Очередь сохранена. Отправьте команду сжатия или запустите очередь явно.');
       if (s.lastRecovery && s.status !== 'error') return { queued: false, attemptId: s.lastRecovery.attemptId };
       if (r.running && !r.closedEarly) fail(409, 'агент уже работает');
+      if (s.startRetryNotBefore > Date.now()) fail(409, 'Провайдер ограничил частоту запуска. Дождитесь срока повтора.');
+      const pendingStart = s.startBlocked || s.startRetryAt;
+      s.startBlocked = null;
+      s.startRetryAt = null;
+      s.startRetryCount = 0;
+      s.startFailStreak = 0;
+      if (pendingStart && s.queue.length) {
+        startTurn(s);
+        return { queued: false };
+      }
       const reason = s.revive?.reason || 'повтор вручную';
       s.revive = null;
       return continueTurn(s, reason);
@@ -4133,18 +4253,22 @@ ${note.trim()}` : text });
       const s = find(sid);
       if (!s?.questionWakes?.[questionId]) return;
       delete s.questionWakes[questionId];
+      settleDeliveryItems(s.id, s.queue.filter(item => item.questionWake === questionId), 'cancelled');
       s.queue = s.queue.filter((item) => item.questionWake !== questionId);
       s.queued = s.queue.length;
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false }) {
+    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage }) {
       const s = get(sid);
+      agentMessage = trustedAgentMessage(from, agentMessage);
+      const important = agentMessage?.priority === 'important';
+      if (agentMessage) internalDeliveryId ??= newId('agent', 9);
       if (s.sddParticipant && from !== 'harness') fail(409, 'Независимая попытка SDD выполняет только назначенный этап');
       if (documentationOnly(s) && from === 'user' && /^\s*\/[\w.:-]+(?=\s|$)/.test(text)) fail(409, 'Slash-команды доступны в обычном чате');
-      if (questionWake && s.questionWakes?.[questionWake]) return { queued: true };
+      if (questionWake && s.questionWakes?.[questionWake]) return (internalDeliveryId && api.readDelivery(sid, internalDeliveryId)) || { queued: true };
       checkWorktreeReservation(s);
-      let manualQueue = deliveryMode === 'queue';
+      let manualQueue = deliveryMode === 'queue' || agentMessage?.priority === 'normal';
       const implicitMode = deliveryMode == null;
       if (s.virtual) fail(409, 'внутренний субагент — писать можно только в родительский чат');
       if (typeof text !== 'string' || !text.trim()) fail(400, 'нужен текст сообщения');
@@ -4164,21 +4288,26 @@ ${note.trim()}` : text });
         r.pty.write(`${text}\r`);
         return { queued: false };
       }
-      if (report && from !== 'user' && (s.archived || s.status === 'stopped') && clientMessageId == null && !internalDeliveryId) {
-        addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report }, r.turn) });
+      if (report && from !== 'user' && clientMessageId == null &&
+          (s.archived || s.status === 'stopped' || agentMessage && (s.stopping || s.report))) {
+        if (internalDeliveryId && store.messages(s.id).some((m) => m.clientMessageId === internalDeliveryId)) {
+          return { queued: false, recorded: true };
+        }
+        addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report, agentMessage }, r.turn),
+          ...(internalDeliveryId ? { clientMessageId: internalDeliveryId } : {}) });
         store.commitTranscript(s.id);
-        return { queued: false };
+        return { queued: false, recorded: true };
       }
       let receipt;
       if (internalDeliveryId) {
-        if (from !== 'harness' || clientMessageId != null) fail(400, 'Внутренняя доставка доступна только Harness');
+        if ((!agentMessage && from !== 'harness') || clientMessageId != null) fail(400, 'Внутренняя доставка доступна только Harness');
         clientMessageId = internalDeliveryId;
       }
       if (cut && clientMessageId == null) clientMessageId = newId('cut');
       if (clientMessageId != null) {
         if (from !== 'user' && !internalDeliveryId) fail(400, 'clientMessageId разрешён для пользовательского сообщения');
         const key = deliveryKey(clientMessageId);
-        const hash = deliveryHash(text, cut, deliveryMode);
+        const hash = deliveryHash(text, cut, deliveryMode, agentMessage);
         const records = deliveryRecords(sid);
         const prior = records[key];
         if (prior) {
@@ -4191,14 +4320,16 @@ ${note.trim()}` : text });
       }
       const result = (fields) => receipt ? { ...fields, queued: receipt.state === 'queued', receipt: deliveryReceipt(receipt), wait: receipt.state === 'queued' ? queueWait(s, receipt.id) : null } : fields;
       function enqueue() {
-        if (report) s.queue = s.queue.filter((q) => !(q.report && q.from === from)); // its newer report says it all
+        if (report && !agentMessage) s.queue = s.queue.filter(q => !(q.report && q.from === from && !q.clientMessageId));
         // work for a hidden chat brings it back: a settled helper its parent re-tasked worked archived, unseen, and its
         // pending «archive once settled» would have archived it again with this very message still queued (dropped)
         const old = { archived: s.archived, archivedAt: s.archivedAt, archiveSource: s.archiveSource, archiveOnSettle: s.archiveOnSettle };
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
-        if (humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !displayText && !executionText && !questionWake &&
-            !options && !report && !question && r.running && !r.selfTurn && !r.closedEarly && !r.stopRequested && !r.compressing &&
+        if (agentMessage) item.agentMessage = agentMessage;
+        const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
+        if ((userSteer || important) && !displayText && !executionText &&
+            r.running && !r.selfTurn && !r.closedEarly && !r.stopRequested && !r.compressing &&
             !r.recoveringAcp && !s.waitingFor && !s.acpRecovery && !s.interrupted && !/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) &&
             !text.includes(attachmentsDir(s.id)) && !/data:(?:image|audio|video)\//i.test(text) &&
             Buffer.byteLength(JSON.stringify(text)) <= STEER_REPLY_BYTES &&
@@ -4206,20 +4337,14 @@ ${note.trim()}` : text });
           item.inBandTurn = r.turn;
         }
         const beforeCompression = new Set(s.compression?.queuedBefore);
-        const boundary = cut ? (s.queue[0]?.steer?.checkpoint ? 1 : 0) : deliveryMode === 'steer'
+        const boundary = cut ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : deliveryMode === 'steer' || important
           ? s.queue.findIndex((q) => !q.answerTo && !q.cut && !q.steer?.checkpoint &&
-            (q.deliveryMode !== 'steer' || beforeCompression.has(q.id))) : -1;
+            (!priorityMessage(q) || beforeCompression.has(q.id))) : -1;
         s.queue.splice(boundary < 0 ? s.queue.length : boundary, 0, item);
         if (questionWake) {
           (s.questionWakes ||= {})[questionWake] = true;
-          try { store.commitDb(); } catch (error) {
-            delete s.questionWakes[questionWake];
-            s.queue.splice(s.queue.indexOf(item), 1);
-            Object.assign(s, old);
-            throw error;
-          }
         }
-        if (!receipt && !cut) return item;
+        if (!receipt && !cut && !questionWake) return item;
         const records = deliveryRecords(sid);
         if (receipt) records[receipt.key] = receipt;
         try {
@@ -4227,12 +4352,14 @@ ${note.trim()}` : text });
         } catch {
           s.queue.splice(s.queue.indexOf(item), 1);
           Object.assign(s, old);
+          if (questionWake) delete s.questionWakes[questionWake];
           if (receipt) delete records[receipt.key];
           fail(503, 'Не удалось сохранить сообщение. Повторите отправку.');
         }
         return item;
       }
-      if (s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
+      if (s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryNotBefore > Date.now() ||
+          s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
         if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
         enqueue();
         s.queued = s.queue.length;
@@ -4251,14 +4378,19 @@ ${note.trim()}` : text });
       }
 
       if (s.interrupted) s.interrupted = null; // continued
+      if (from === 'user' && !r.running && s.startRetryAt) s.startRetryAt = null;
       if (s.autoTitle && from === 'user') {
         s.title = titleFrom(displayText ? clipboardLabelText(displayText) : text) || s.title;
         delete s.autoTitle;
       }
       const item = enqueue();
-      const released = !r.compressing && r.running && !report && !question && !manualQueue
+      if (from === 'user' && !internalDeliveryId && s.startBlocked === 'manual' && s.startFailStreak < START_STREAK_MAX && isDir(s.cwd)) {
+        s.startBlocked = null;
+      }
+      const canRelease = important || (!report && !question && !manualQueue);
+      const released = !r.compressing && r.running && canRelease
         ? hooks.personWrote?.(s) : false;
-      if (!r.closedEarly && !r.compressing && !report && !question && !manualQueue && released === false) armSteer(s, item.id);
+      if (!r.closedEarly && !r.compressing && canRelease && released === false) armSteer(s, item.id);
       // «Сразу агенту»: the message ends the step it found and opens the next turn — what was queued before it follows in
       // the turn after. The person asks for the cut itself: nothing is cut otherwise.
       if (cut && from === 'user' && r.running) {
@@ -4299,9 +4431,9 @@ ${note.trim()}` : text });
       return { receipt: deliveryReceipt(cancelDelivery(s, id, i)) };
     },
 
-    releaseDueSteer(sid) {
+    releaseDueSteer(sid, scopedWait) {
       const s = find(sid);
-      return s ? releaseDueSteer(s) : false;
+      return s ? releaseDueSteer(s, scopedWait) : false;
     },
 
     /** A queued message taken back before the agent got it (DELETE /api/sessions/:id/queue/:qid). */
@@ -4316,6 +4448,11 @@ ${note.trim()}` : text });
       }
       s.queue.splice(i, 1);
       s.queued = s.queue.length;
+      try { store.commitDb(); } catch {
+        s.queue.splice(i, 0, item);
+        s.queued = s.queue.length;
+        fail(503, 'Отмена пока не сохранена');
+      }
       return emit(s);
     },
 
@@ -4323,19 +4460,41 @@ ${note.trim()}` : text });
      * The queue goes now (POST /api/sessions/:id/queue/send): after a failed turn without a new message; with `interrupt`
      * the running turn is stopped and the queue starts the next one at once (the context stays: --resume).
      */
-    sendQueue(sid, { interrupt = false } = {}) {
+    sendQueue(sid, { interrupt = false, targetId, expectedTurn } = {}) {
       const s = get(sid);
+      const r = runtime(sid);
+      const targeted = targetId != null;
+      if (targeted && !interrupt) fail(400, 'targetId требует interrupt');
+      const target = targeted ? s.queue?.find(item => item.id === targetId && item.from === 'user' && item.deliveryMode === 'steer') : null;
+      if (targeted && (!target || (expectedTurn != null && expectedTurn !== r.turn))) fail(409, 'Уточнение больше не ожидает в этом ходе');
+      if (target?.interruptTurn === r.turn) return s;
       if (!s.queue?.length) fail(409, 'очередь пуста');
       if (s.acpRecovery) fail(409, 'Очередь сохранена. Сначала завершите сверку ACP.', { wait: 'recovery' });
       if (s.interrupted?.reason === 'unknown_result') fail(409, 'Очередь сохранена. Сначала сверьте результат предыдущего хода.', { wait: 'review' });
       if (s.waitingFor) fail(409, 'Очередь сохранена. Сначала завершите ожидаемое действие.', { wait: s.waitingFor });
       if (s.startRetryAt > Date.now()) fail(409, 'Очередь сохранена. Ожидается повтор запуска.', { wait: 'retry' });
-      if (runtime(sid).stopRequested) fail(409, 'Очередь сохранена. Дождитесь остановки.', { wait: 'stop' });
+      if (r.stopRequested) fail(409, 'Очередь сохранена. Дождитесь остановки.', { wait: 'stop' });
       if (s.continuedTo && find(s.continuedTo)) fail(409, 'Работа перенесена в другой чат');
-      if (runtime(sid).running) {
+      if (target) {
+        if (!r.running || r.closedEarly || r.selfTurn || r.compressing) fail(409, 'Текущий ход уже заканчивается или не принимает прерывание');
+        if (s.queue.some(item => item.interruptTurn === r.turn) ||
+            (r.cutTimer && s.queue.some(item => item.id === r.cutTarget))) fail(409, 'Другое сообщение уже ждёт безопасной границы');
+        const before = s.queue;
+        const previousCut = target.cut;
+        target.cut = true;
+        target.interruptTurn = r.turn;
+        s.queue = [target, ...before.filter(item => item !== target)];
+        try { store.commitDb(); } catch {
+          target.cut = previousCut;
+          delete target.interruptTurn;
+          s.queue = before;
+          fail(503, 'Не удалось сохранить выбранное уточнение');
+        }
+      }
+      if (r.running) {
         if (!interrupt) return emit(s); // it goes by itself after the current step
-        if (!runtime(sid).compressing && !runtime(sid).closedEarly) hooks.personWrote?.(s);
-        cutStep(sid, s.queue[0].id);
+        if (!r.compressing && !r.closedEarly) hooks.personWrote?.(s);
+        cutStep(sid, (target ?? s.queue[0]).id);
         return emit(s);
       }
       if (compressionPaused(s)) {
@@ -4345,6 +4504,7 @@ ${note.trim()}` : text });
       s.modelBlocked = false;
       s.rejectedLaunchModel = null;
       s.sandboxBlocked = false;
+      s.startBlocked = null;
       delete s.sandboxFailure;
       startTurn(s);
       return emit(s);
@@ -4392,7 +4552,7 @@ ${note.trim()}` : text });
       for (const h of r.bgHosts || []) h.terminate?.('post_result_linger'); // the processes kept for them go too
       hooks.waitAbandoned?.(s);
       if (!r.running) {
-        s.interrupted = null;
+        if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
         s.status = 'stopped';
         if (s.waitingFor === 'answer') cancelPending(s, { keepOptional: true });
       }
@@ -4457,7 +4617,9 @@ ${note.trim()}` : text });
       if (s.startRetryAt || s.revive?.due) {
         s.startRetryAt = null;
         s.revive = null;
+        s.startBlocked = 'cancelled';
         emit(s);
+        store.flush();
       }
       return s;
     },
@@ -4748,8 +4910,9 @@ ${note.trim()}` : text });
       }
       const drains = runs.map((s, i) => (find(s.id) ? reattach(s, ours[i]) : null));
       await Promise.all(drains.filter((d, i) => d && !ours[i])); // not adopted: only the file is read, at once
-      const cut = db.sessions.filter((s) => s.interrupted && s.interrupted.at >= startupAt && !s.interrupted.queued);
-      const protectedLeads = new Set(db.sessions.filter((s) => s.interrupted?.reason === 'unknown_result')
+      const cut = db.sessions.filter((s) => !recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.at >= startupAt && !s.interrupted.queued);
+      const protectedLeads = new Set(db.sessions.filter((s) => !recoveringPlanChats.has(s.id) &&
+        (s.interrupted?.reason === 'unknown_result' || s.acpRecovery?.reason === 'unknown_delivery'))
         .map((s) => leadOf(s).id));
       if (cut.length) {
         // counted as the recovery dialog lists them: one per lead agent, its cut sub-agents with it
@@ -4761,6 +4924,7 @@ ${note.trim()}` : text });
       // messages queued before the restart (the person's, or the harness's own «продолжи» after a broken turn) start by
       // themselves only with recovery.autoResume; otherwise the chat is in the recovery dialog: nothing starts unasked
       for (const s of db.sessions) {
+        if (recoveringPlanChats.has(s.id)) continue;
         if (s.continuityRootId || (s.continuedTo && find(s.continuedTo))) continue;
         if (s.acpRecovery) {
           if (s.acpRecovery.state === 'running') {
@@ -4774,8 +4938,12 @@ ${note.trim()}` : text });
           if (s.acpRecovery.resumePreparing || config.recovery?.autoResume) beginAcpRecovery(s, { automatic: true });
           continue;
         }
-        if (s.kind !== 'chat' || s.virtual || s.archived || s.modelBlocked || s.sandboxBlocked || s.status === 'stopped' || !s.queue?.length || runtime(s.id).running) continue;
+        if (s.kind !== 'chat' || s.virtual || s.archived || s.modelBlocked || s.sandboxBlocked || s.startBlocked ||
+            s.status === 'stopped' || runtime(s.id).running) continue;
         if (compressionPaused(s) || protectedLeads.has(leadOf(s).id) || s.waitingFor || s.pendingQuestion || s.openQuestionCount) continue;
+        if (s.startRetryAt && s.queue.length) { armStartRetry(s); continue; }
+        if (s.revive?.due) { armRevive(s); continue; }
+        if (!s.queue?.length) continue;
         if (s.compression?.state === 'completed' || config.recovery?.autoResume) startTurn(s);
         else if (!s.interrupted) {
           s.interrupted = { at: Date.now(), reason: 'harness_restart', lastActivity: `в очереди: ${s.queue.length}`, queued: true };
@@ -4784,6 +4952,7 @@ ${note.trim()}` : text });
       }
       for (const s of db.sessions) if (s.bgShells?.length && !s.archived) watchShells(s);
       await Promise.all(toRespawn.splice(0).filter((s) => find(s.id)).map(respawnTerminal));
+      await hooks.reconcilePlanRecovery?.();
     },
 
     /** A prompt on a warm ACP process of `agent` in a hidden session (null when none is warm). */
@@ -4863,8 +5032,8 @@ ${note.trim()}` : text });
      * lead: its own interrupted descendants and the running background sub-agents they started.
      */
     recoveryList() {
-      const leadIds = new Set(recoveryGroups(db.sessions.filter((s) => s.interrupted && !s.virtual)).map((g) => g.lead.id));
-      const groups = recoveryGroups(db.sessions.filter((s) => s.interrupted || (s.background && s.status === 'running' && leadIds.has(leadOf(s).id))));
+      const leadIds = new Set(recoveryGroups(db.sessions.filter((s) => s.interrupted && !s.virtual), true).map((g) => g.lead.id));
+      const groups = recoveryGroups(db.sessions.filter((s) => s.interrupted || (s.background && s.status === 'running' && leadIds.has(leadOf(s).id))), true);
       return {
         sessions: groups.map(({ lead, subs }) => ({
           id: lead.id, title: lead.title, cwd: lead.cwd, taskId: lead.taskId, role: lead.role,
@@ -4878,6 +5047,31 @@ ${note.trim()}` : text });
         message: config.recovery?.message || '',
       };
     },
+    resumePlanChat(s, { admit = false, acp = false, manual = false } = {}) {
+      recoveringPlanChats.delete(s.id);
+      if (manual && !admit && s.queue?.length && !s.interrupted && !s.acpRecovery && !runtime(s.id).running &&
+          !s.waitingFor && !s.pendingQuestion && !s.openQuestionCount) {
+        s.interrupted = { at: Date.now(), reason: 'harness_restart', queued: true };
+        emit(s);
+      }
+      if (!admit || s.archived || s.stopping || s.status === 'stopped' || s.waitingFor || s.pendingQuestion ||
+          s.openQuestionCount || runtime(s.id).running || s.interrupted?.reason === 'unknown_result') return false;
+      if (s.acpRecovery) return acp && !!beginAcpRecovery(s, { automatic: true });
+      s.queue = s.queue.filter((item) => {
+        const receipt = item.clientMessageId && db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)];
+        return !receipt || !['completed', 'cancelled', 'unknown_delivery'].includes(receipt.state);
+      });
+      s.queued = s.queue.length;
+      if ((!s.queue?.length && !s.revive?.due) || compressionPaused(s) || s.modelBlocked || s.sandboxBlocked ||
+          s.startBlocked && !(s.startBlocked === 'reconciliation' && s.queue[0]?.recoveryReadOnly)) return false;
+      s.interrupted = null;
+      emit(s);
+      store.commitDb();
+      if (s.startRetryAt && s.queue.length) armStartRetry(s);
+      else if (s.revive?.due) armRevive(s);
+      else startTurn(s);
+      return true;
+    },
     /**
      * Continues each lead (ids may name sub-agents too: their lead is meant). The lead gets the message if it was cut
      * itself, plus the list of its cut sub-agents: they are NOT started here — the lead continues or stops each one.
@@ -4886,11 +5080,16 @@ ${note.trim()}` : text });
       if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) fail(400, 'sessionIds: нужен массив id сессий');
       const text = (typeof message === 'string' && message.trim()) || config.recovery?.message;
       if (!text) fail(400, 'нужен текст сообщения (recovery.message пуст)');
-      const interruptedLeads = new Set(db.sessions.filter((s) => s.interrupted && !s.virtual).map((s) => leadOf(s).id));
-      const wanted = new Set(ids.map(get).map(leadOf).map((x) => x.id).filter((id) => interruptedLeads.has(id)));
+      const selected = ids.map(get);
+      const wanted = new Set(selected.map((s) => hooks.planRecoveryOwner?.(s) ? s.id : leadOf(s).id));
       // the lead's cut descendants, and a background sub-agent the crash left running (it has no result to wait for now)
-      const cut = () => db.sessions.filter((s) => s.interrupted || (s.background && s.status === 'running'));
-      const groups = recoveryGroups(cut()).filter(({ lead }) => wanted.has(lead.id) && lead.status !== 'stopped' &&
+      const managed = hooks.resumePlanRecovery?.(selected) ?? [];
+      const cut = () => db.sessions.filter((s) => hooks.planRecoveryOwner?.(s)
+        ? wanted.has(s.id) && s.status !== 'stopped' && s.interrupted?.reason === 'unknown_result' && hooks.planCanReconcile?.(s)
+        : s.interrupted || (s.background && s.status === 'running'));
+      const groups = recoveryGroups(cut(), true).filter(({ lead, subs }) => wanted.has(lead.id) &&
+        (lead.interrupted || subs.some((s) => s.interrupted)) &&
+        (lead.status !== 'stopped' || lead.interrupted?.reason === 'unknown_result') &&
         !lead.waitingFor && !lead.pendingQuestion && !lead.openQuestionCount);
       for (const { lead, subs } of groups) {
         const workers = subs.filter((x) => !x.virtual);
@@ -4903,10 +5102,24 @@ ${note.trim()}` : text });
         const uncertain = [lead, ...subs].some((s) => s.interrupted?.reason === 'unknown_result');
         const body = [uncertain ? RECOVERY_PROMPT : lead.interrupted && !lead.interrupted.queued ? text : '', note].filter(Boolean).join('\n\n');
         if (body) {
-          const interrupted = lead.interrupted;
-          if (uncertain) lead.interrupted = null;
-          try { api.deliver(lead.id, { from: 'user', text: body }); }
-          catch (error) { if (uncertain) lead.interrupted = interrupted; throw error; }
+          if (uncertain) {
+            if (runtime(lead.id).running) fail(409, 'Дождитесь окончания текущего хода перед сверкой');
+            const previous = { interrupted: lead.interrupted, investigationOnly: lead.investigationOnly,
+              startBlocked: lead.startBlocked, queued: lead.queued };
+            const request = { id: newId('q'), from: 'user', text: body, at: Date.now(), recoveryReadOnly: true };
+            lead.interrupted = null;
+            lead.investigationOnly = true;
+            lead.startBlocked = 'reconciliation';
+            lead.queue.unshift(request);
+            lead.queued = lead.queue.length;
+            try { store.commitDb(); }
+            catch {
+              lead.queue.shift();
+              Object.assign(lead, previous);
+              fail(503, 'Не удалось сохранить запрос сверки');
+            }
+            startTurn(lead);
+          } else api.deliver(lead.id, { from: 'user', text: body });
         }
         else {
           // only its queue waited: it goes now
@@ -4921,17 +5134,18 @@ ${note.trim()}` : text });
           emit(x);
         }
       }
-      return { resumed: groups.map((g) => g.lead.id) };
+      return { resumed: [...new Set([...managed, ...groups.map((g) => g.lead.id)])] };
     },
     recoveryDismiss(ids) {
       if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) fail(400, 'sessionIds: нужен массив id сессий');
       const leads = new Set(ids.map(get).map(leadOf).map((x) => x.id));
-      const list = db.sessions.filter((s) => s.interrupted && leads.has(leadOf(s).id));
+      const list = db.sessions.filter((s) => s.interrupted && (hooks.planRecoveryOwner?.(s) ? ids.includes(s.id) : leads.has(leadOf(s).id)));
       for (const s of list) {
+        if (s.interrupted.reason === 'unknown_result') continue;
         s.interrupted = null;
         emit(s);
       }
-      return { dismissed: [...leads] };
+      return { dismissed: [...leads].filter((id) => !list.some((s) => leadOf(s).id === id && s.interrupted)) };
     },
 
     /** Harness shutdown: agent turns keep running (re-attached on the next start); terminals are closed. */

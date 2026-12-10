@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { redactHistory } from './acp-recovery.js';
 import { turnBriefInstructions } from './agent-instructions.js';
+import { openVerificationIssues } from './orchestration-evidence.js';
 import { turnBriefIntent } from './workflow-intent.js';
+import { insidePath, samePath } from './workspace-paths.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sha = (text) => createHash('sha256').update(text).digest('hex');
@@ -29,15 +32,26 @@ export function turnWorkBrief(session, items, db, messages, turn) {
   const item = items.at(-1);
   if (item?.from !== 'user' || item.answerTo || item.cut || item.steer?.cut ||
       item.options && Object.keys(item.options).length || items.some((entry) => slash(entry.executionText ?? entry.text))) return '';
-  const run = db.workRuns?.[session.routingId];
-  const task = db.tasks.find((task) => task.id === (session.taskId ?? run?.taskId));
+  const linkedRun = db.workRuns?.[session.routingId];
+  const run = linkedRun?.owner === session.id ? linkedRun : null;
   const intent = turnBriefIntent(item.displayText ?? item.text, {
-    bound: !!(task || run || turn > 1),
     crossRepo: turn === 1 && run?.workspaceIds?.length > 1,
   });
   if (!intent) return '';
+  const treePath = session.worktreePath ?? session.cwd;
+  const task = db.tasks.find((task) => task.id === (session.taskId ?? run?.taskId) &&
+    (session.atRoot || !task.workspaceId || !session.workspaceId || task.workspaceId === session.workspaceId ||
+      treePath && task.worktrees?.some((tree) => tree.path && samePath(tree.path, treePath))));
+  const plan = Object.values(db.orchestrationPlans ?? {}).find((entry) => entry.owner === session.id);
+  const native = db.nativeWorkflows?.[session.id];
+  const issues = openVerificationIssues(native ?? {});
+  const past = messages.slice(-100).filter((message) => message.turn < turn && !message.imported &&
+    (!message.sessionId || message.sessionId === session.id));
+  const decisions = past.filter((entry) => entry.kind === 'question' && entry.question?.answeredBy === 'user' &&
+    !entry.question.originSessionId && entry.question.source !== 'routing' && entry.question.text && typeof entry.question.answer === 'string').slice(-2).reverse();
+  const hasWork = !!(task || plan?.nodes.length || native?.coverage || issues.length || decisions.length);
 
-  const blocks = ['[harness] Контекст хода', turnBriefInstructions(intent)];
+  const blocks = ['[harness] Контекст хода', turnBriefInstructions(intent, hasWork)];
   let bytes = Buffer.byteLength(blocks.join('\n'));
   const seen = new Set();
   const original = item.executionText ?? item.text;
@@ -53,7 +67,8 @@ export function turnWorkBrief(session, items, db, messages, turn) {
     bytes += size;
   };
   add('Чат:', session.id);
-  if (!session.atRoot) add('Рабочая папка:', session.worktreePath ?? session.cwd, 420);
+  if (run) add('WorkRun:', [run.id, run.revision != null && `ревизия ${run.revision}`].filter(Boolean).join(' — '));
+  if (!session.atRoot) add('Рабочая папка:', treePath, 420);
   else {
     for (const id of (run?.workspaceIds ?? []).slice(0, 3)) {
       add('Привязанный репозиторий:', run.workspaceBindings?.[id]?.tree ?? db.workspaces.find((ws) => ws.id === id)?.path, 420);
@@ -61,6 +76,15 @@ export function turnWorkBrief(session, items, db, messages, turn) {
   }
   if (task) {
     add('Задача:', [task.externalId ?? task.id, task.title].filter(Boolean).join(' — '));
+    if (task.review?.state === 'changes_requested') add('Состояние ревью:', 'Запрошены изменения по связанной задаче');
+  }
+  for (const issue of issues.slice(0, 3)) {
+    add('Открытое замечание проверки:', [issue.key, issue.requirementId].filter(Boolean).join(' — '));
+  }
+  for (const { question: { text, answer } } of decisions) {
+    add('Прежнее решение пользователя:', text + ' → ' + answer);
+  }
+  if (task) {
     add('Сохранённое описание задачи:', task.description, 440);
     for (const source of (task.documentSources ?? []).slice(0, 4)) {
       add('Источник задачи:', [source.kind, source.status, source.path].filter(Boolean).join(' — '), 420);
@@ -69,24 +93,21 @@ export function turnWorkBrief(session, items, db, messages, turn) {
       add('Рабочее дерево задачи:', tree.path, 420);
     }
   }
-  const plan = Object.values(db.orchestrationPlans ?? {}).find((entry) => entry.owner === session.id);
-  const native = db.nativeWorkflows?.[session.id];
   for (const requirement of (native?.coverage?.requirements ?? []).slice(0, 3)) {
     add('Ранее подтверждённый критерий:', requirement.criterion);
   }
   for (const node of (plan?.nodes ?? []).filter((entry) => entry.state === 'accepted').slice(0, 3)) {
     add('Ранее принятый узел:', node.goal);
   }
-  const past = messages.slice(-100).filter((message) => message.turn < turn);
-  for (const message of past.filter((entry) => entry.kind === 'question' && entry.question?.answeredBy === 'user' &&
-    !entry.question.originSessionId && entry.question.source !== 'routing').slice(-2).reverse()) {
-    const { text, answer } = message.question;
-    if (text && typeof answer === 'string') add('Прежнее решение пользователя:', text + ' → ' + answer);
-  }
   for (const message of past.filter((entry) => entry.kind === 'tool' && entry.tool?.status === 'ok' &&
     /^(?:edit|replace|write_file|writefile|write|multiedit|apply_patch|create_file|str_replace\w*)$/i.test(entry.tool.name)).slice(-4).reverse()) {
     const input = message.tool.input;
-    add('Файл ранее успешной правки в этом чате:', input?.file_path ?? input?.absolute_path ?? input?.path);
+    const file = input?.file_path ?? input?.absolute_path ?? input?.path;
+    if (typeof file !== 'string' || file.split(/[\\/]/u).includes('..')) continue;
+    const scoped = session.atRoot
+      ? path.isAbsolute(file) && Object.values(run?.workspaceBindings ?? {}).some((binding) => binding.tree && insidePath(binding.tree, file))
+      : !path.isAbsolute(file) || treePath && insidePath(treePath, file);
+    if (scoped) add('Файл ранее успешной правки в этом чате:', file);
   }
   return blocks.join('\n');
 }

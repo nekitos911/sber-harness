@@ -225,6 +225,41 @@ for (const transport of ['headless', 'acp']) test(`native description over ${tra
   assert.equal((await s.state()).sessions.filter((child) => child.parentId === id).length, 0);
 });
 
+test('a scoped requirements conflict holds claims and acceptance until its exact owner answer', async t => {
+  const s = await setup(t, { probeFixture: 'manual' });
+  const { id } = (await s.open(implementation)).body;
+  await s.prompt(id);
+  const prepare = () => s.tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'],
+    paths: ['README.md'], obvious: true, estimatedLines: 5 });
+  const initial = await prepare();
+  assert.equal(initial.status, 200);
+  const conflict = { subtype: 'requirements_conflict', question: 'Does the new TTL override the accepted TTL?',
+    options: ['Keep TTL', 'Use 60 seconds'], expected_revision: initial.body.revision };
+  assert.equal((await s.tool(id, 'ask', { ...conflict, expected_revision: conflict.expected_revision + 1 })).status, 409);
+  const asked = await s.tool(id, 'ask', conflict);
+  assert.equal(asked.status, 200, JSON.stringify(asked.body));
+  assert.equal((await s.tool(id, 'ask', conflict)).body.questionId, asked.body.questionId);
+  assert.equal((await s.tool(id, 'worktree_claim', { paths: ['README.md'] })).status, 409);
+  assert.equal((await s.tool(id, 'workflow_begin_verify', {})).status, 409);
+  assert.equal((await s.tool(id, 'worker_done', { status: 'done', summary: 'Accept anyway' })).status, 409);
+  const answer = { session_id: id, question_id: asked.body.questionId, expected_turn: asked.body.expectedTurn, answer: 'Keep TTL' };
+  assert.equal((await s.tool(id, 'answer_question', answer)).status, 403);
+  assert.equal((await s.h.api('POST', '/api/agent/answer_question', { ...answer, expected_turn: answer.expected_turn + 1 })).status, 409);
+  assert.equal((await s.h.api('POST', '/api/agent/answer_question', answer)).status, 200);
+  const finishTurn = (turn) => {
+    const file = path.join(s.gate, id + '-' + turn);
+    fs.writeFileSync(file, '[]');
+    fs.writeFileSync(file + '.done', '');
+  };
+  finishTurn(1);
+  await waitFor(async () => (await s.session(id)).nativeWorkflow?.revision === conflict.expected_revision + 1);
+  const resumed = await prepare();
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+  const claim = await s.tool(id, 'worktree_claim', { paths: ['README.md'] });
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  finishTurn(2);
+});
+
 test('ordinary entry preserves STRICT and independent review across a clarification', async t => {
   const s = await setup(t);
   const { id } = (await s.open('Добавь атомарное обновление кеша.')).body;

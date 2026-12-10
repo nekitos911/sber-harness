@@ -56,7 +56,7 @@ test('a call waiting for a sub-agent ends at chat.steerAfterMs and the message g
   await waitFor(async () => (await chat(main.id)).status !== 'running', { timeout: 25000, what: 'main settled' });
 });
 
-test('«Ответь ему: send_message»: an answer to a helper ends the call it waits in, not its own work', async () => {
+test('an important clarification releases a helper wait without cutting the helper’s work', async () => {
   // the caller long-polls in its call (bridge of the agent tool); the reply to the helper must end that call at once,
   // not at the deadline, and the helper's own work goes on to the end
   const caller = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#agentmcp Explore разведка #hang 8000' })).body;
@@ -64,7 +64,7 @@ test('«Ответь ему: send_message»: an answer to a helper ends the call
   await waitFor(async () => (await chat(child.id))?.pid && (await chat(child.id)).awaitedBy === caller.id, { timeout: 25000, what: 'the child works' });
   // the sub-agent streams before its own #hang: the call to it reaches the caller's transcript only then
   await waitFor(async () => (await h.api('GET', `/api/sessions/${caller.id}/messages`)).body.some((m) => m.tool?.name === 'agent'), { timeout: 25000, what: 'the caller shows its call' });
-  const sent = await h.api('POST', '/api/agent/send_message', { to: child.id, body: 'ответь портом 8080' }, { 'x-harness-session': caller.id });
+  const sent = await h.api('POST', '/api/agent/send_message', { to: child.id, body: 'проверь порт 8080', subtype: 'requirements_clarification' }, { 'x-harness-session': caller.id });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.equal(sent.body.queued, true, 'the message itself waits behind the running turn');
   // ended by the release (`released` is what the long-poll reads) or, if its poll got there first, by that poll itself:
@@ -77,11 +77,11 @@ test('«Ответь ему: send_message»: an answer to a helper ends the call
     return /Тебе написали/.test(String(call?.tool?.output ?? '')) ? call.tool.output : null;
   }, { timeout: 15000, what: 'the caller got the note with the call\'s end' });
   assert.match(output, /итог придёт/);
-  await waitFor(async () => (await h.api('GET', `/api/sessions/${child.id}/messages`)).body.some((m) => m.kind === 'user' && m.text.includes('ответь портом 8080')), { what: 'the reply in its transcript' });
+  await waitFor(async () => (await h.api('GET', `/api/sessions/${child.id}/messages`)).body.some((m) => m.kind === 'user' && m.text.includes('проверь порт 8080')), { what: 'the clarification in its transcript' });
   assert.ok((await h.api('GET', `/api/sessions/${child.id}/messages`)).body.some((m) => m.kind === 'assistant' && m.text.includes('Done.')), 'its own work ran to the end');
 });
 
-test('a message from another session ends the call it waits in — by the deadline, its own work not cut', async () => {
+test('an informational message waits behind the active command', async () => {
   // an orchestrator's reply cannot be read in this turn (ACP: one session/prompt): the call ends, the step done with
   // its own work ends by itself, the reply is read next turn — nobody waits for the sub-agent's whole run
   const other = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#agentmcp Explore разведка #hang 5000' })).body;
@@ -89,10 +89,11 @@ test('a message from another session ends the call it waits in — by the deadli
   await waitFor(async () => (await chat(child.id))?.pid && (await chat(child.id)).awaitedBy === other.id, { timeout: 25000, what: 'the child works' });
   const sent = await h.api('POST', '/api/agent/send_message', { to: child.id, body: 'ответь портом 8080' }, { 'x-harness-session': other.id });
   assert.equal(sent.body.queued, true, 'the message waits behind the running turn');
+  assert.equal((await chat(child.id)).awaitedBy, other.id);
   await waitFor(async () => !(await chat(child.id)).awaitedBy, { timeout: steerMs + 20000, what: 'the call ended' });
   await waitFor(async () => (await h.api('GET', `/api/sessions/${child.id}/messages`)).body.some((m) => m.kind === 'user' && m.text.includes('ответь портом 8080')), { timeout: 20000, what: 'the reply read next turn' });
-  const msgs = (await h.api('GET', `/api/sessions/${other.id}/messages`)).body;
-  assert.ok(msgs.some((m) => m.kind === 'assistant' && m.text.includes('Done.')), 'its own work ran to the end');
+  await waitFor(async () => (await h.api('GET', `/api/sessions/${other.id}/messages`)).body
+    .some((m) => m.kind === 'assistant' && m.text.includes('Done.')), { what: 'the original coordinator turn completed' });
 });
 
 test('a step working by itself is never cut: the message comes right after it', async () => {

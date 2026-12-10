@@ -7,20 +7,20 @@ import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { redactHistory } from './acp-recovery.js';
-import { hasResumeTopics, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
+import { continuationTail, hasResumeTopics, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
 import { investigationRequest, investigationTaskContext, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey } from './task-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const digest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-const CONTINUE = /^(?:продолж(?:и|аем|ить)|возобнов(?:и|ить)|доработ(?:ай|ать)|resume|continue)(?=$|\s|[,.:!?])/iu;
-const continuationRequest = (text) => CONTINUE.test(text.trim()) || remainingWorkRequest(text);
+const continuationRequest = (text) => continuationTail(text) !== null || remainingWorkRequest(text);
 export const fullTaskCommand = (text) => /^\/full-task(?:-harness)?(?=$|\s)/i.test(text.trim());
 const routeText = (input, displayText) => {
   const request = displayText && outsideClipboard(displayText).trim();
   return request && (continuationRequest(request) || investigationRequest(request)) ? request : input;
 };
 const question = (text) => /^(?:что|где|почему|зачем|кто|когда|сколько|како[йея]|как\s+(?:работает|устроен[ао]?|найти)|what|where|why|who|when|how\s+does)(?=\s)/iu.test(text) && /\?\s*$/.test(text) && !/\n\s*\S/.test(text);
+const greeting = (text) => /^(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|спасибо|hello|hi|thanks)[.!…]*$/iu.test(text);
 const keyPattern = /(?<![\p{L}\p{N}_-])[A-Za-z][A-Za-z0-9_]*-\d+(?![\p{L}\p{N}_-])/gu;
 
 function canonical(file) {
@@ -230,7 +230,8 @@ export function createWorkRouting({ store, sessions, config }) {
     const text = input.replace(attachmentBlock, '');
     const mentionedFiles = [...new Set(text.match(/(?<![\w:/])(?:[\w.-]+\/)+[\w.-]+\.[\w]+(?![\w/])/g) ?? [])]
       .filter((name) => !name.split('/').includes('..')).slice(0, 5);
-    const query = mentionedFiles.reduce((value, file) => value.replaceAll(file, ''), text);
+    const terms = mentionedFiles.reduce((value, file) => value.replaceAll(file, ''), text);
+    const query = continuationTail(terms) ?? terms;
     const { ranked, complete, querySize } = rankResume(query, pool, (candidate) => {
       const terms = store.resumeTerms(candidate.owner.id);
       const task = tasks.get(candidate.taskId);
@@ -435,7 +436,8 @@ export function createWorkRouting({ store, sessions, config }) {
     const query = routeText(input, delivery.displayText);
     const investigating = investigationRequest(query);
     const repairing = remainingWorkRequest(query);
-    const verbatim = delivery.cut || query.startsWith('/') || workControlIntent(query) === 'status';
+    const statusQuery = workControlIntent(query) === 'status';
+    const verbatim = delivery.cut || query.startsWith('/') || statusQuery;
     const ref = selectors(query, scope);
     if (options.ignoreImplicitTask && !scope.taskId && !investigating && !repairing) ref.taskIds = [];
     if (!investigating && repairing && !ref.runId && !ref.sessionId && !ref.taskIds.length && current?.taskId) {
@@ -446,15 +448,18 @@ export function createWorkRouting({ store, sessions, config }) {
     if (!ref.workspaceIds.length && workspace(task?.workspaceId)) ref.workspaceIds.push(task.workspaceId);
     const unassignedTask = repairing && task && !knownWork && !ref.runId && !ref.sessionId && !ref.worktree;
     const resuming = !investigating && !unassignedTask && (selectsContinuation(query, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
-    const thematic = resuming && CONTINUE.test(query) && hasResumeTopics(query) && !current?.turnCount &&
+    const resumeTopic = continuationTail(query);
+    const thematic = resuming && !repairing && resumeTopic && hasResumeTopics(resumeTopic) && !current?.turnCount &&
       !ref.runId && !ref.sessionId && !ref.taskIds.length && !ref.worktree &&
       !ref.workspaceIds.some((id) => !workspace(id)) && !delivery.cut && !delivery.force && delivery.deliveryMode !== 'steer';
     const memory = thematic && !options.selectedCandidate ? await thematicMatches(root, query, ref) : null;
+    const currentWork = current?.workRoute?.strategy === 'direct' && !current.taskId ? null : current;
     const found = options.selectedCandidate ? [options.selectedCandidate]
-      : memory ? (memory.chosen ? [memory.chosen] : []) : resuming ? await resolve(ref, current) : [];
-    const unspecificRepair = resuming && repairing && !ref.runId && !ref.sessionId &&
+      : memory ? (memory.chosen ? [memory.chosen] : []) : resuming ? await resolve(ref, currentWork) : [];
+    const unboundContinuation = resuming && !ref.runId && !ref.sessionId &&
       !ref.taskIds.length && !ref.worktree && !found.length;
-    const repairChoices = unspecificRepair ? await Promise.all(candidates(ref, null, true)
+    const repairChoices = unboundContinuation && (repairing || !resumeTopic || !hasResumeTopics(resumeTopic))
+      ? await Promise.all(candidates(ref, null, true)
       .filter((candidate) => (!candidate.run || candidate.run.rootId === root.id) &&
         (candidate.taskId ? !['done', 'cancelled'].includes(findTask(candidate.taskId.toUpperCase())?.status) :
           candidate.plan?.nodes.some((node) => node.state !== 'accepted')))
@@ -541,7 +546,8 @@ export function createWorkRouting({ store, sessions, config }) {
     }
 
     const unknownWorkspace = ref.workspaceIds.some((id) => !workspace(id));
-    const simple = !options.workflow && question(input) && !task && !ref.workspaceIds.length && !ref.worktree && !scope.taskId;
+    const simple = !options.workflow && (statusQuery || (question(input) || greeting(input)) &&
+      !task && !ref.workspaceIds.length && !ref.worktree && !scope.taskId);
     const unresolvedScope = !simple && (ref.taskIds.length > 1 || unknownWorkspace || !!ref.worktree || (ref.taskIds.length === 1 && !task));
     const reason = memory?.choices.length ? 'Уточните, какую работу продолжить'
       : found.length > 1 ? 'Выберите подходящую работу'
@@ -576,7 +582,7 @@ export function createWorkRouting({ store, sessions, config }) {
     let sent;
     if (blocked) {
       const confirmed = (memory?.choices ?? repairChoices).filter((choice) => choice.confirmed);
-      if (confirmed.length >= 2 || unspecificRepair) {
+      if (confirmed.length >= 2 || unboundContinuation) {
         const options = confirmed.map((choice) => ({
           label: choice.title, description: choice.workspaces.map((ws) => ws.name).join(', '), value: choice.sessionId,
         }));
@@ -596,7 +602,7 @@ export function createWorkRouting({ store, sessions, config }) {
       } else sessions.note(session.id, reason + '.');
     } else {
       const taskContext = investigating ? investigationTaskContext(task) : '';
-      const adaptive = !verbatim && strategy !== 'direct' && turnBriefIntent(query, { bound: !!task, crossRepo: run.workspaceIds.length > 1 });
+      const adaptive = !verbatim && strategy !== 'direct' && turnBriefIntent(query, { crossRepo: run.workspaceIds.length > 1 });
       const formatted = !verbatim && !investigating && strategy !== 'direct' ? options.prompt : undefined;
       sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
         text: adaptive || delivery.displayText ? messageText : formatted ?? messageText,
@@ -611,7 +617,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const run = records[session.routingId];
     const selection = run?.selection;
     if (!selection || run.owner !== session.id || questionId && questionId !== selection.questionId) return null;
-    if (!questionId && run.state === 'cancelled' && CONTINUE.test(answer ?? '')) return null;
+    if (!questionId && run.state === 'cancelled' && continuationRequest(answer ?? '')) return null;
     const request = run.requests[0];
     if (skip && !selection.targetId && run.state === 'selection_required' && expectedTurn === selection.turn) {
       return Promise.resolve(cancelMessage(request.message.sourceId, request.message.clientMessageId));

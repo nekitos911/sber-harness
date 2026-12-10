@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { overlaps, portableKey } from './write-scope.js';
 
 const ACTIVE = new Set(['dispatching', 'running', 'verifying']);
+const OWNS_ATTEMPT = new Set([...ACTIVE, 'recovering']);
 const BLOCKED = new Set(['failed', 'blocked', 'cancelled']);
 const terminal = new Set(['accepted', ...BLOCKED]);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -19,7 +20,8 @@ function planPaths(value, field, node) {
 }
 
 function canShare(plan, node, other) {
-  return !!(!other.unknown && plan.baselines?.[node.workspaceId] && node.writePaths && other.writePaths && !node.checkpointPaths && !other.checkpointPaths &&
+  return !!(!other.unknown && other.recovery?.kind !== 'unknown' &&
+    plan.baselines?.[node.workspaceId] && node.writePaths && other.writePaths && !node.checkpointPaths && !other.checkpointPaths &&
     plan.nodes.some((n) => n.kind === 'integration' && n.dependencies.includes(node.id) && n.dependencies.includes(other.id)));
 }
 
@@ -114,10 +116,11 @@ export function validatePlan(nodes, workspaceExists) {
   return cleaned;
 }
 
-export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3 }) {
+export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3, startPaused = false }) {
   let draining;
   let wake = false;
   let lastStarted;
+  let paused = startPaused;
   const limit = (value) => typeof value === 'function' ? value() : value;
   const plans = () => Object.values(records);
   const dependency = (plan, id) => plan.nodes.find((node) => node.id === id);
@@ -126,7 +129,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
 
   function tick() {
     wake = true;
-    if (draining) return;
+    if (paused || draining) return;
     draining = Promise.resolve().then(async () => {
       while (wake) {
         wake = false;
@@ -139,7 +142,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
           for (const node of plan.nodes) {
             if (node.state !== 'pending') continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
-            if (deps.some((dep) => BLOCKED.has(dep.state))) {
+            if (deps.some((dep) => BLOCKED.has(dep.state) && !dep.unknown)) {
               node.state = 'blocked';
               node.reason = 'Не принята зависимость';
               save(plan);
@@ -148,7 +151,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
             }
             if (allowed <= 0 || !deps.every((dep) => dep.state === 'accepted')) continue;
             const leases = node.access === 'write' ? plans().flatMap((run) => run.nodes
-              .filter((other) => other.access === 'write' && (ACTIVE.has(other.state) || (other.writePaths || node.writePaths) && (other.unknown || writerHeld(other))))
+              .filter((other) => other.access === 'write' && (OWNS_ATTEMPT.has(other.state) || other.unknown ||
+                (other.writePaths || node.writePaths) && writerHeld(other)))
               .map((other) => ({ run, other }))) : [];
             if (leases.some(({ run, other }) => other.workspaceId === node.workspaceId && (run !== plan || !canShare(plan, node, other)))) continue;
             let permitted;
@@ -191,7 +195,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
         }
         await Promise.all(batch);
         for (const plan of plans()) {
-          if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state))) {
+          if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state) && !node.unknown)) {
             plan.settledAt = Date.now();
             save(plan);
             onSettled(plan);
@@ -242,7 +246,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
           changed = true;
         }
       } while (changed);
-      if (plan.nodes.some((node) => affected.has(node.id) && (ACTIVE.has(node.state) || node.unknown))) {
+      if (plan.nodes.some((node) => affected.has(node.id) && (OWNS_ATTEMPT.has(node.state) || node.unknown))) {
         fail(409, 'Останови затронутые попытки и проверь неизвестные эффекты перед пересмотром');
       }
       const history = [...(plan.history ?? []), { revision: plan.revision, nodes: plan.nodes.filter((node) => affected.has(node.id)) }].slice(-8);
@@ -294,23 +298,42 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
       const { plan, node } = this.assert(meta);
       if (terminal.has(node.state)) return node;
       if (!['verifying', ...terminal].includes(meta.outcome)) fail(400, 'Неизвестный результат попытки');
+      if (meta.outcome === 'cancelled' && node.recovery?.kind === 'unknown') node.unknown = true;
       Object.assign(node, { state: meta.outcome, evidence: meta.evidence ?? null, reason: meta.reason ?? null });
+      delete node.recovery;
       save(plan);
       tick();
       return node;
     },
-    recover(state = () => null) {
+    async recover(inspect) {
       for (const plan of plans()) {
         for (const node of plan.nodes) {
-          if (node.state === 'dispatching' || (ACTIVE.has(node.state) && state(node) === 'missing')) {
-            node.state = 'blocked';
-            node.reason = 'Эффект запуска до перезапуска неизвестен' +
-              ((node.integration || node.checkpoint) ? `. Проверьте подготовленный путь: ${(node.integration ?? node.checkpoint).cwd}` : '');
-            node.unknown = true;
+          if (!OWNS_ATTEMPT.has(node.state)) continue;
+          const attempt = node.attemptId;
+          const previous = node.state;
+          let result;
+          if (inspect) result = await inspect(plan, node);
+          if (!result && (previous === 'dispatching' || !node.sessionId)) {
+            const candidate = node.integration ?? node.checkpoint;
+            result = { state: 'blocked', unknown: true,
+              reason: 'Эффект запуска до перезапуска неизвестен' +
+                (candidate ? `. Проверьте подготовленный путь: ${candidate.cwd}` : '') };
           }
+          if (result && plan.nodes.includes(node) && node.state === previous && node.attemptId === attempt) Object.assign(node, result);
         }
         save(plan);
       }
+      checkpoint();
+      paused = false;
+      tick();
+    },
+    resume(meta) {
+      const { plan, node } = this.assert(meta);
+      if (node.state !== 'recovering') return;
+      node.state = node.recovery?.previous === 'verifying' ? 'verifying' : 'running';
+      node.reason = null;
+      delete node.recovery;
+      save(plan);
       tick();
     },
     wake: tick,

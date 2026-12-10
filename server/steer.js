@@ -26,7 +26,10 @@ export const steerNotice = (item, r) => {
  */
 export const personCutNotice = (tail, by = 'person') => `[harness] Твой предыдущий ход прерван: ${by === 'report' ? 'пришли сообщения ниже (итог субагента или харнесса)' : 'человек отправил сообщения ниже'}, не дожидаясь конца шага.${tail ? ` Ты остановился на: ${tail}.` : ''} Учти их и продолжай задачу с того места, где остановился, если человек не просит другого.`;
 
+export function steerInput({ text, agentMessage }) {
+  return agentMessage ? { role: 'agent', ...agentMessage, text } : { role: 'user', text };
+}
+
 export function steerReply(token, items) {
-  const messages = items.map(({ text }) => ({ role: 'user', text }));
-  return `\n\n[harness] Дополнения пользователя к текущему ходу. Учти их перед следующим действием.\n${JSON.stringify({ delivery: token, messages })}`;
+  return `\n\n[harness] Сообщения к текущему ходу. Поле role определяет автора. Учти сообщения перед следующим действием.\n${JSON.stringify({ delivery: token, messages: items.map(steerInput) })}`;
 }

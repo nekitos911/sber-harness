@@ -649,7 +649,7 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
       onSubmit={() => run(async () => {
         setError(null)
         // through the agent (git.via «agent»): the dialog closes, the Changes panel follows the agent's turn
-        const res = await gitAction<{ url: string; existing?: boolean }>(cwd, 'pr', { title: title.trim(), body, base: base.trim() }, currentVia(), () => saveDraft(draftKey, null), setError)
+        const res = await gitAction<{ url: string; existing?: boolean }>(cwd, 'pr', { title: title.trim(), body, base: base.trim(), expectedHead: suggest?.head }, currentVia(), () => saveDraft(draftKey, null), setError)
         if (!res) return
         if (res === 'agent') { showPanel('changes'); closeDialog(); return }
         toast(res.existing ? 'PR уже открыт' : 'Pull request создан', res.existing ? 'info' : 'ok', res.url)

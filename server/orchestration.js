@@ -15,9 +15,11 @@ import * as git from './git.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, subagentTitle } from './sessions.js';
-import { agentProfileText, canRequestMcp, launchers, routedCoordinator } from './launchers.js';
+import { agentProfileText, canRequestMcp, launchers, mcpSessionRole, routedCoordinator } from './launchers.js';
 import { GRADES, catalogueHit, profileGrade, resolveSubagentModel } from './models.js';
 import { runCheck } from './checks.js';
+import { createTaskDelivery } from './task-delivery.js';
+import { managedDelivery } from './tasks.js';
 import { candidateEvidence, parentBaseline, reviewVerdict } from './orchestration-evidence.js';
 import { configuredTaskKey, nativeTemplate } from './task-intent.js';
 import { createNativeWorkflow, nativeLead, nativeWork } from './native-workflow.js';
@@ -119,7 +121,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const db = store.db;
   const gitCfg = () => ({ branchTemplate: 'feature/{key}', portBranchTemplate: '{branch}-{targetSlug}', commitTitleTemplate: '{key} {title}', prTitleTemplate: '{key} {title}', ...config.git });
   const label = (s) => `${s.title} (${s.id})`;
-  const fromSession = (s, text) => `[harness] Message from ${label(s)}:\n${text}`;
   sessions.hooks.delegationOwner = (s) => {
     if (!s.plan) return true;
     try { scheduler.assert({ ...s.plan, sessionId: s.id }); return true; } catch { return false; }
@@ -189,12 +190,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return isActive(s) || proving || (s?.acpRecovery && !s.archived) ? s : null;
   }
 
-  function notify({ kind, sessionId = null, taskId = null, text, options, link, actions, questionId, expectedTurn, modelCatalog }) {
+  function notify({ id = newId('n'), kind, sessionId = null, taskId = null, text, options, link, actions, questionId, expectedTurn, modelCatalog, agentMessage, durable = false }) {
     if (modelCatalog && db.notifications.some(n => n.modelCatalog?.id === modelCatalog.id)) return;
-    const n = { id: newId('n'), at: Date.now(), read: false, kind, sessionId, taskId, text, ...(questionId ? { questionId, expectedTurn } : {}), ...(options?.length ? { options } : {}), ...(link ? { link } : {}), ...(actions?.length ? { actions } : {}), ...(modelCatalog ? { modelCatalog } : {}) };
+    const n = { id, at: Date.now(), read: false, kind, sessionId, taskId, text, ...(agentMessage ? { agentMessage } : {}), ...(questionId ? { questionId, expectedTurn } : {}), ...(options?.length ? { options } : {}), ...(link ? { link } : {}), ...(actions?.length ? { actions } : {}), ...(modelCatalog ? { modelCatalog } : {}) };
     db.notifications.push(n);
-    if (db.notifications.length > 500) db.notifications.splice(0, db.notifications.length - 500);
-    store.save();
+    const expired = db.notifications.length > 500 ? db.notifications.splice(0, db.notifications.length - 500) : [];
+    if (durable) {
+      try { store.commitDb(); }
+      catch {
+        db.notifications.pop();
+        db.notifications.unshift(...expired);
+        fail(503, 'Не удалось сохранить сообщение во Входящих');
+      }
+    } else store.save();
     bus.send({ t: 'notify', n });
     return n;
   }
@@ -210,7 +218,18 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   };
 
   function savePort(task, rec) {
-    tasks.update(task.id, { ports: [...task.ports.filter((p) => p.target !== rec.target), rec] }, 'harness');
+    const current = tasks.get(task.id);
+    const index = current.ports.findIndex((p) => p.target === rec.target && p.repoId === rec.repoId && p.fingerprint === rec.fingerprint);
+    const list = [...current.ports];
+    if (index < 0) {
+      const legacy = rec.manifest ? list.findIndex((p) => !p.repoId && p.target === rec.target && p.branch === rec.branch && p.cwd === rec.cwd) : -1;
+      if (legacy >= 0) list.splice(legacy, 1);
+      list.push(rec);
+    }
+    else list[index] = { ...list[index], ...rec };
+    tasks.update(task.id, { ports: list }, 'harness');
+    store.commitDb();
+    return index < 0 ? rec : list[index];
   }
 
   function promptTemplate(agent) {
@@ -290,8 +309,21 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const existing = (await git.worktrees(cwd)).find((w) => w.branch === branch);
     if (existing?.main) fail(409, 'ветка уже открыта в основной копии; выбери её явно, чтобы продолжить там');
     const existed = !!existing;
-    const start = base || await (parent && !existed && !await git.branchExists(cwd, branch) ? parentBaseline(cwd, gitCfg().excludeFromCommit) : git.startPoint(cwd, task.targets[0]));
+    const newBranch = !existed && !await git.branchExists(cwd, branch);
+    const primary = task.targets[0];
+    const primaryRef = !base && !(parent && newBranch) && await git.startPoint(cwd, primary, true);
+    const anchor = primaryRef && await git.resolveCommit(cwd, primaryRef);
+    if (newBranch && !anchor && managedDelivery(task)) fail(409, `Основная целевая ветка ${primary} недоступна.`);
+    const start = base || (parent && newBranch ? await parentBaseline(cwd, gitCfg().excludeFromCommit) : anchor);
     const wt = await git.addWorktree(cwd, { branch, start, worktreeRoot: config.worktreeRoot, dirName: name || tasks.key(task), requireNew: !!base });
+    if (newBranch && anchor && wt.head === anchor) {
+      const { repo, tree } = await gitIdentity(wt.path);
+      const key = portSourceKey(task, repo);
+      if (!portSources[key]) {
+        portSources[key] = { branch, primary, cwd: tree, anchor };
+        store.commitDb();
+      }
+    }
     return { wt, created: !existed, repo: cwd };
   }
 
@@ -360,7 +392,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return sessions.isRunning(session.id) || session.workerLiveness?.state === 'unverifiable' && !!session.interrupted ||
       checks?.state === 'running' && checks.workerSessionId === session.id ||
       (!session.archived && (isActive(session) || (session.interrupted && session.workerLiveness?.state !== 'lost') ||
-        (node?.sessionId === session.id && node?.attemptId === session.plan?.attemptId && ['running', 'verifying'].includes(node.state))));
+        (node?.sessionId === session.id && node?.attemptId === session.plan?.attemptId &&
+          (node.unknown || ['running', 'verifying', 'recovering'].includes(node.state)))));
   }
 
   function dispatchOnce(name, args, caller, launch) {
@@ -385,6 +418,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   async function launchWorker(task, o, caller) {
+    if (!o.readOnly) assertWorkUnblocked(caller);
     if (task) {
       const busy = activeWorker(task);
       if (busy && (busy.id !== o.retryOf || sessions.isRunning(busy.id))) fail(409, `у задачи ${task.id} уже есть активный агент (${busy.id})`);
@@ -439,7 +473,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const inPlace = placement !== 'current' && !task && !o.workspace && !(await git.isRepo(cwd));
       if (placement !== 'current' && !inPlace) {
         jobStep('Создание worktree');
-        made = await serializePlacement(cwd, () => task ? taskWorktree(task, cwd, o.branch, name, placement === 'new-child' && !!caller, o.base) : specWorktree(cwd, o.branch, name, placement === 'new-child' && !!caller));
+        made = await serializePlacement(cwd, () => {
+          if (!policy.readOnly) assertWorkUnblocked(caller);
+          return task ? taskWorktree(task, cwd, o.branch, name, placement === 'new-child' && !!caller, o.base)
+            : specWorktree(cwd, o.branch, name, placement === 'new-child' && !!caller);
+        });
         cwd = made.wt.path;
         branch = made.wt.branch;
         if (made.created) {
@@ -461,6 +499,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             identity.repo !== registered.repo || identity.tree === registered.tree) fail(409, 'Нужен новый отдельный worktree того же Git-репозитория');
         }
         if (!policy.readOnly) writerRoot = await reserveWriter(cwd, o.retryOf);
+        if (!policy.readOnly) assertWorkUnblocked(caller);
         if (o.materialize) await o.materialize(cwd);
         if (caller && !o.plan && scheduler.ownerPlan(caller.id)) fail(409, 'запусками управляет принятый план');
         s = await sessions.create({
@@ -491,7 +530,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
 ` : '';
         if (o.plan) {
-          if (o.base) scheduler.get(o.plan.planId, o.plan.nodeId).node.writerTree = (await gitIdentity(cwd)).tree;
+          if (!policy.readOnly) scheduler.get(o.plan.planId, o.plan.nodeId).node.writerTree = (await gitIdentity(cwd)).tree;
           scheduler.attach(o.plan.planId, o.plan.nodeId, o.plan.attemptId, s.id);
         }
         if (task) tasks.update(task.id, patch, by);
@@ -544,54 +583,404 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return { wt, created: !existed, repo: cwd };
   }
 
-  /** Cherry-picks the task's commits into another target branch in a new worktree (see ARCHITECTURE.md). */
-  async function port(task, target, { agent } = {}, caller = null) {
-    if (typeof target !== 'string' || !target.trim()) fail(400, 'нужна целевая ветка (target)');
-    if (!task.branch) fail(409, `У задачи ${task.id} ещё нет рабочей ветки — сначала возьмите её в работу.`);
-    const primary = task.targets[0];
-    if (target === primary) fail(400, `${target} — основная целевая ветка; переносят в остальные`);
-    const prev = task.ports.find((p) => p.target === target);
-    if (prev?.status === 'clean' || prev?.status === 'done') return prev;
-    if (prev?.status === 'conflict' && isActive(sessions.find(prev.sessionId))) fail(409, `Перенос ${task.id} в ${target} уже разбирается (${prev.sessionId}).`);
-    const ws = findWs(task.workspaceId);
-    const repo = ws?.path || sessions.find(task.assigneeSessionId)?.cwd || config.root;
-    const conflictAgent = agent || (caller?.kind === 'chat' ? caller.agent : null) || config.defaultAgent;
-    const start = (await git.startPoint(repo, target)) || fail(400, `целевая ветка ${target} не найдена ни локально, ни в origin`);
-    const ahead = (await git.revList(repo, `${primary}..${task.branch}`)) ?? (await git.revList(repo, `origin/${primary}..${task.branch}`));
-    if (!ahead) fail(400, `не удалось получить коммиты ${task.branch} относительно ${primary}`);
-    if (!ahead.length) fail(409, `Пока нечего переносить: в ${task.branch} нет коммитов сверх ${primary}. Сначала закоммитьте работу.`);
-    // only what the target lacks (patch-id aware), so a partial earlier port is not picked twice
-    const commits = await git.missingCommits(repo, start, task.branch);
-    if (!commits) fail(400, `не удалось сравнить ${task.branch} с ${target}`);
-    if (!commits.length) fail(409, `Нечего переносить: в ${target} уже есть все изменения ${task.branch}.`);
-    sessions.resolveAgent(conflictAgent); // a conflict needs a worker: fail before creating the worktree
-    const branch = await git.uniqueBranch(repo, git.sanitizeBranch(render(gitCfg().portBranchTemplate, { branch: task.branch, target, targetSlug: git.targetSlug(target), key: tasks.key(task) })));
-    jobStep('Создание worktree');
-    const wt = await git.addWorktree(repo, { branch, start, worktreeRoot: config.worktreeRoot });
-    markWorktree(wt.path, madeBy(caller));
-    jobStep('cherry-pick', { done: 0, total: commits.length });
-    const status = await git.cherryPick(wt.path, commits); // one sequence: --continue after a conflict picks the rest
-    if (status === 'clean') jobStep('cherry-pick', { done: commits.length, total: commits.length });
-    const rec = { target, branch, cwd: wt.path, status, sessionId: null };
-    savePort(task, rec);
-    const by = caller?.id || 'user';
-    tasks.addLog(task.id, by, `Перенос в ${target}: ${status === 'clean' ? 'без конфликтов' : 'конфликт, агент разбирается'} (коммитов: ${commits.length})`, 'port', { target, status, branch, commits: commits.length });
-    if (status === 'conflict') {
-      jobStep('Конфликт: запуск агента');
-      const s = await sessions.create({
-        kind: 'chat', agent: conflictAgent, cwd: wt.path, workspaceId: ws?.id, title: `${tasks.key(task)}: port to ${target}`, role: 'worker',
-        parentId: caller?.id ?? null, taskId: task.id, branch,
-      });
-      rec.sessionId = s.id;
-      savePort(task, rec);
-      sessions.deliver(s.id, { from: by, text: `Разреши конфликты cherry-pick задачи ${tasks.key(task)} «${task.title}» (коммиты из ${task.branch}) в ветке ${branch}, цель — ${target}.` });
+  const portSources = db.taskPortSources ||= {};
+  const portLocks = new Map();
+  const portSourceKey = (task, repoId) => JSON.stringify([task.id, repoId]);
+  const sourceHelp = 'Сверьте патчи и укажите полные SHA в source {anchor, head, commits} через POST /api/tasks/:id/port.';
+  const portDigest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+  const portError = (reason) => fail(409, `${reason} ${sourceHelp}`);
+
+  function portLocked(key, fn) {
+    const queued = (portLocks.get(key) || Promise.resolve()).then(fn);
+    const tail = queued.catch(() => {});
+    portLocks.set(key, tail);
+    return queued.finally(() => { if (portLocks.get(key) === tail) portLocks.delete(key); });
+  }
+  const portTargetKey = (task, repoId, target) => JSON.stringify([task.id, repoId, target]);
+
+  async function portSource(task, { workspaceId = task.workspaceId, cwd, source } = {}) {
+    const ws = findWs(workspaceId);
+    if (!ws?.isGit) fail(409, 'Укажите репозиторий задачи (workspaceId)');
+    const { repo: repoId } = await gitIdentity(ws.path);
+    const memberTrees = (task.worktrees || []).filter((entry) => entry.workspaceId === ws.id);
+    const worker = sessions.find(task.assigneeSessionId);
+    const registered = await git.worktrees(ws.path);
+    const pinned = portSources[portSourceKey(task, repoId)];
+    const savedHead = pinned?.manifest?.head;
+    const recovery = savedHead && typeof source?.branch === 'string' && source.branch !== pinned.branch;
+    if (savedHead) {
+      const current = registered.find((w) => w.branch === pinned.branch)?.head ||
+        await git.resolveCommit(ws.path, `refs/heads/${pinned.branch}`);
+      if ((!current || current !== savedHead && !await git.isAncestor(ws.path, savedHead, current))) {
+        const reason = `Исходный HEAD переписан после ${savedHead}. Создайте новую исходную ветку от сохранённого HEAD в том же дереве, внесите нужные правки новым коммитом и передайте source.branch вместе с проверенными SHA.`;
+        for (const row of task.ports.filter((p) => p.repoId === repoId && !p.sourceStale &&
+          (p.manifest?.branch === pinned.branch || p.primary && p.branch === pinned.branch))) {
+          savePort(task, { ...row, status: 'blocked', sourceStale: true, reason,
+            ...(row.check && { check: { ...row.check, state: 'stale', reason } }) });
+        }
+        if (!recovery) portError(reason);
+      }
     }
+    const allowed = registered.filter((entry) => entry.branch && !task.targets.includes(entry.branch) &&
+      !task.ports.some((p) => !p.primary && p.cwd && samePath(p.cwd, entry.path)) &&
+      (recovery && source.branch === entry.branch && samePath(pinned.cwd, entry.path) &&
+          !db.tasks.some((other) => other.id !== task.id &&
+            (portSources[portSourceKey(other, repoId)]?.branch === entry.branch ||
+              other.worktrees?.some((w) => w.branch === entry.branch && samePath(w.path, entry.path)))) ||
+        pinned?.branch === entry.branch && samePath(pinned.cwd, entry.path) ||
+        memberTrees.some((w) => samePath(w.path, entry.path) && w.branch === entry.branch) ||
+        ws.id === task.workspaceId && entry.branch === task.branch &&
+        (worker?.cwd && samePath(worker.cwd, entry.path) || !worker && samePath(ws.path, entry.path))));
+    const choices = recovery ? allowed.filter((w) => w.branch === source.branch && samePath(w.path, pinned.cwd))
+      : cwd ? allowed.filter((w) => samePath(w.path, cwd))
+      : pinned ? allowed.filter((w) => samePath(w.path, pinned.cwd) && w.branch === pinned.branch) : allowed;
+    if (choices.length !== 1) portError('Не подтверждено единственное исходное дерево основной ветки задачи.');
+    const tree = choices[0];
+    if ((await gitIdentity(tree.path)).repo !== repoId) portError('Исходное дерево относится к другому репозиторию.');
+    if (recovery && worker?.cwd && samePath(worker.cwd, tree.path) && sessions.isRunning(worker.id)) {
+      fail(409, 'Дождитесь окончания хода агента в исходном дереве перед подтверждением новой ветки.');
+    }
+    return { ws, repoId, cwd: tree.path, branch: tree.branch, recovery };
+  }
+
+  async function recordPortCommit(cwd, { before, branch, hash }) {
+    const matches = db.tasks.filter((task) => {
+      const worker = sessions.find(task.assigneeSessionId);
+      return !task.targets.includes(branch) &&
+        !task.ports.some((p) => !p.primary && p.cwd && samePath(p.cwd, cwd)) &&
+        (task.branch === branch && worker?.cwd && samePath(worker.cwd, cwd) ||
+          (task.worktrees || []).some((w) => w.branch === branch && samePath(w.path, cwd)));
+    });
+    if (matches.length !== 1) return;
+    const task = matches[0];
+    const identity = await gitIdentity(cwd);
+    const parents = await git.commitParents(cwd, hash);
+    if (parents.length !== 1 || parents[0] !== before || await git.currentBranch(cwd) !== branch) return;
+    const key = portSourceKey(task, identity.repo);
+    const saved = portSources[key];
+    if (saved && (saved.branch !== branch || saved.primary !== task.targets[0] || !samePath(saved.cwd, identity.tree))) return;
+    portSources[key] = { ...saved, branch, primary: task.targets[0], cwd: identity.tree,
+      owned: { ...saved?.owned, [hash]: before } };
+    store.commitDb();
+  }
+
+  function capturePortManifest(task, options) {
+    return portLocked(task.id, () => readPortManifest(tasks.get(task.id), options));
+  }
+
+  async function readPortManifest(task, options = {}) {
+    const { ws, repoId, cwd, branch, recovery } = await portSource(task, options);
+    const { evidence, source } = options;
+    const snapshot = await candidateEvidence(cwd, gitCfg().excludeFromCommit);
+    const head = await parentBaseline(cwd, gitCfg().excludeFromCommit);
+    if (head !== snapshot.head || head !== await git.resolveCommit(cwd, `refs/heads/${branch}`) ||
+      evidence && (evidence.head !== head || evidence.fingerprint !== snapshot.fingerprint)) {
+      portError('Исходная ветка или проверенный снимок изменились.');
+    }
+    const primary = task.targets[0];
+    const key = portSourceKey(task, repoId);
+    const saved = portSources[key];
+    if (saved && (!recovery && saved.branch !== branch || saved.primary !== primary || !samePath(saved.cwd, cwd))) {
+      portError('Исходная ветка, цель или рабочее дерево изменились после фиксации манифеста.');
+    }
+    if (source && (source.branch !== undefined && source.branch !== branch || !git.isCommitId(source.anchor) || source.head !== head || !Array.isArray(source.commits) ||
+      !source.commits.length || source.commits.length > 1024 || !source.commits.every(git.isCommitId) ||
+      new Set(source.commits).size !== source.commits.length)) portError(`Некорректный список SHA или исходный HEAD изменился (${head}).`);
+    const baseRef = await git.startPoint(ws.path, primary, true);
+    const base = baseRef && await git.resolveCommit(ws.path, baseRef);
+    if (!base) portError(`Основная целевая ветка ${primary} недоступна.`);
+    const anchor = saved?.anchor || source?.anchor;
+    if (!anchor) {
+      if (await git.isAncestor(cwd, head, base)) fail(409, `Пока нечего переносить: в ${branch} нет коммитов сверх ${primary}.`);
+      const fork = (await git.git(cwd, ['merge-base', base, head], { ok: [0, 1] })).stdout.trim();
+      const first = fork && (await git.git(cwd, ['rev-list', '--first-parent', '--reverse', `${fork}..${head}`])).stdout.trim().split(/\r?\n/, 1)[0];
+      portError(`Нет закреплённого основания и подтверждения происхождения коммита ${first || head}.`);
+    }
+    if (source && source.anchor !== anchor) portError(`Исходное основание уже закреплено на ${anchor}.`);
+    if (!await git.isAncestor(cwd, anchor, base) || !await git.isAncestor(cwd, anchor, head)) {
+      portError(`Исходная история разошлась с основной веткой или переписана относительно ${anchor}.`);
+    }
+    if (saved?.manifest && !await git.isAncestor(cwd, saved.manifest.head, head)) {
+      portError(`Новая исходная ветка должна сохранять проверенную историю до ${saved.manifest.head}.`);
+    }
+    const lineage = [];
+    for (let sha = head; sha !== anchor;) {
+      if (lineage.length >= 1024) portError('Между исходным основанием и HEAD более 1024 коммитов.');
+      const parents = await git.commitParents(cwd, sha);
+      if (parents.length !== 1) portError(`Коммит ${sha} содержит merge или не ведёт к закреплённому основанию.`);
+      lineage.unshift(sha);
+      sha = parents[0];
+    }
+    const previous = saved?.manifest?.commits || [];
+    const known = new Set(saved?.manifest?.lineage || []);
+    const commits = source?.commits ?? [...previous];
+    if (source) {
+      const selected = new Set(commits);
+      if (JSON.stringify(lineage.filter((sha) => selected.has(sha))) !== JSON.stringify(commits)) {
+        portError('Указанный список содержит чужой SHA или нарушает порядок исходных коммитов.');
+      }
+      if (previous.some((sha, i) => commits[i] !== sha)) portError('Новый список должен сохранять ранее подтверждённые SHA и их порядок.');
+    } else {
+      for (let i = 0; i < lineage.length; i++) {
+        const sha = lineage[i];
+        if (known.has(sha)) continue;
+        if (saved?.owned?.[sha] !== (lineage[i - 1] || anchor)) portError(`Не подтверждено происхождение коммита ${sha} в ${branch}.`);
+        commits.push(sha);
+      }
+    }
+    if (!commits.length) fail(409, `Пока нечего переносить: в ${branch} нет ${lineage.length ? 'подтверждённых ' : ''}коммитов сверх ${primary}.`);
+    if (await parentBaseline(cwd, gitCfg().excludeFromCommit) !== head ||
+      await git.currentBranch(cwd) !== branch) portError('Исходный снимок изменился при проверке.');
+    const manifest = { workspaceId: ws.id, repoId, cwd, branch, primary, anchor, head, snapshot: snapshot.fingerprint, commits, lineage };
+    manifest.fingerprint = portDigest([repoId, branch, primary, anchor, head, snapshot.fingerprint, commits]);
+    portSources[key] = { ...portSources[key], branch, primary, cwd, anchor, manifest };
+    if (recovery) {
+      const worktrees = (task.worktrees || []).map((w) => samePath(w.path, cwd) ? { ...w, branch } : w);
+      const patch = task.workspaceId === ws.id && task.branch === saved.branch ? { branch, worktrees } : { worktrees };
+      tasks.update(task.id, patch, 'harness');
+      const worker = sessions.find(task.assigneeSessionId);
+      if (worker?.cwd && samePath(worker.cwd, cwd)) sessions.update(worker.id, { branch });
+    }
+    store.commitDb();
+    return manifest;
+  }
+
+  async function assertPortSource(task, manifest) {
+    const pinned = portSources[portSourceKey(task, manifest.repoId)]?.manifest;
+    const { branch, cwd, repoId } = await portSource(task, manifest);
+    if (pinned?.fingerprint !== manifest.fingerprint || repoId !== manifest.repoId || branch !== manifest.branch ||
+      await parentBaseline(cwd, gitCfg().excludeFromCommit) !== manifest.head ||
+      await git.resolveCommit(cwd, `refs/heads/${branch}`) !== manifest.head) {
+      portError('Исходный HEAD, снимок или список коммитов изменились после постановки переноса.');
+    }
+  }
+
+  async function portCheckout(rec) {
+    const { repo, tree } = await gitIdentity(rec.cwd);
+    const head = await git.resolveCommit(rec.cwd, 'HEAD');
+    if (repo !== rec.repoId || !samePath(tree, fs.realpathSync(rec.cwd)) || await git.currentBranch(rec.cwd) !== rec.branch ||
+      head !== await git.resolveCommit(rec.cwd, `refs/heads/${rec.branch}`)) {
+      fail(409, `Подменено рабочее дерево переноса ${rec.cwd} или ветка ${rec.branch}.`);
+    }
+    return head;
+  }
+
+  function assertTarget(task, rec) {
+    if (!task.targets.slice(1).includes(rec.target)) fail(409, `Цель ${rec.target} удалена из задачи.`);
+    return git.resolveCommit(rec.cwd, rec.baseRef).then((head) => {
+      if (head !== rec.base) fail(409, `Цель ${rec.target} изменилась после ${rec.base}. Сверьте целевую ветку и перенесённые коммиты.`);
+    });
+  }
+
+  async function finishPortPick(rec, head, { audit = false } = {}) {
+    const { source, expectedTree } = rec.pending;
+    if (!expectedTree || (await git.commitParents(rec.cwd, head)).join() !== rec.head ||
+      await git.commitTree(rec.cwd, head) !== expectedTree ||
+      !(await git.commitMessage(rec.cwd, head)).endsWith(`(cherry picked from commit ${source})`) ||
+      !audit && await parentBaseline(rec.cwd) !== head) {
+      fail(409, `Не подтверждён результат cherry-pick ${source}: ожидался потомок ${rec.head}, получен ${head}. Проверьте ${rec.cwd}.`);
+    }
+    return { ...rec, head, pending: null, mapping: [...rec.mapping, { source, picked: head }] };
+  }
+
+  async function continueTransfer(task, rec, caller, { resolve = false, agent } = {}) {
+    const { cwd, manifest } = rec;
+    await assertTarget(task, rec);
+    await assertPortSource(task, manifest);
+    let head = await portCheckout(rec);
+    if (head !== rec.head) {
+      if (!rec.pending || await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD')) fail(409, `HEAD ветки ${rec.branch} изменился: ${rec.head} → ${head}.`);
+      rec = savePort(task, await finishPortPick(rec, head));
+    }
+    while (rec.mapping.length < manifest.commits.length) {
+      const source = manifest.commits[rec.mapping.length];
+      if (await git.resolveCommit(manifest.cwd, `refs/heads/${manifest.branch}`) !== manifest.head) portError('Исходная ветка изменилась во время переноса.');
+      await assertTarget(task, rec);
+      jobStep('cherry-pick', { done: rec.mapping.length, total: manifest.commits.length });
+      if (!rec.pending) {
+        await git.assertPortIdle(cwd);
+        await parentBaseline(cwd);
+        const expectedTree = await git.previewPortPick(cwd, rec.head, source);
+        if (expectedTree && expectedTree === await git.commitTree(cwd, rec.head)) {
+          rec = savePort(task, { ...rec, mapping: [...rec.mapping, { source, picked: null }] });
+          continue;
+        }
+        rec = savePort(task, { ...rec, pending: { source, expectedTree }, status: 'applying' });
+      }
+      if (rec.pending.source !== source) fail(409, 'Журнал переноса расходится с манифестом.');
+      let cherryHead = await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD');
+      if (!cherryHead) {
+        if (rec.pending.conflicts) fail(409, `Операция cherry-pick ${source} отменена или завершена вне Harness. Проверьте ${cwd}.`);
+        await git.portPick(cwd, source, rec.head);
+        head = await portCheckout(rec);
+        cherryHead = await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD');
+        if (!cherryHead) {
+          rec = savePort(task, await finishPortPick(rec, head));
+          continue;
+        }
+      }
+      if (cherryHead !== source || head !== rec.head) fail(409, `В дереве ${cwd} найдена посторонняя Git-операция (${cherryHead}).`);
+      const index = await git.portIndex(cwd);
+      if (!rec.pending.conflicts) {
+        if (rec.pending.expectedTree || !index.conflicts.length) fail(409, `Не подтверждён конфликт ${source}. Проверьте ${cwd}.`);
+        rec = savePort(task, { ...rec, status: 'conflict',
+          pending: { ...rec.pending, conflicts: index.conflicts, protectedIndex: index.digest(index.conflicts) } });
+      }
+      if (resolve || rec.pending.expectedTree) {
+        if (index.conflicts.length) fail(409, `Остались неразрешённые пути: ${index.conflicts.join(', ')}.`);
+        if (index.digest(rec.pending.conflicts) !== rec.pending.protectedIndex) fail(409, 'Индекс изменён вне конфликтных путей.');
+        const expectedTree = await git.stagedPortTree(cwd);
+        if (rec.pending.expectedTree && rec.pending.expectedTree !== expectedTree) fail(409, 'Разрешение конфликта изменилось после проверки индекса.');
+        rec = savePort(task, { ...rec, status: 'applying', sessionId: null, pending: { ...rec.pending, expectedTree } });
+        const message = await git.commitMessage(cwd, source);
+        await git.continuePortPick(cwd, { head: rec.head, source, expectedTree, message: `${message}\n\n(cherry picked from commit ${source})` });
+        rec = savePort(task, await finishPortPick(rec, await portCheckout(rec)));
+        resolve = false;
+        continue;
+      }
+      const dispatch = (sid) => sessions.deliver(sid, {
+        from: 'harness', internalDeliveryId: `port-resolve-${sid}`,
+        text: `Разреши конфликт коммита ${source} в ветке ${rec.branch} для цели ${rec.target}. Отредактируй только конфликтные пути, добавь их в индекс и вызови worker_done. Git завершит Harness.`,
+      });
+      if (rec.sessionId && isActive(sessions.find(rec.sessionId))) {
+        if (sessions.readDelivery(rec.sessionId, `port-resolve-${rec.sessionId}`)) fail(409, `Конфликт уже разбирается (${rec.sessionId}).`);
+        dispatch(rec.sessionId);
+        return rec;
+      }
+      const conflictAgent = agent || rec.agent || (caller?.kind === 'chat' ? caller.agent : null) || config.defaultAgent;
+      sessions.resolveAgent(conflictAgent);
+      const s = await sessions.create({
+        kind: 'chat', agent: conflictAgent, cwd, workspaceId: manifest.workspaceId, title: `${tasks.key(task)}: port to ${rec.target}`,
+        role: 'worker', parentId: rec.owner ?? null, taskId: task.id, branch: rec.branch,
+      });
+      rec = savePort(task, { ...rec, status: 'conflict', sessionId: s.id });
+      tasks.addLog(task.id, caller?.id || 'harness', `Перенос в ${rec.target}: конфликт ${source}`, 'port',
+        { target: rec.target, branch: rec.branch, status: 'conflict', source });
+      dispatch(s.id);
+      return rec;
+    }
+    await assertPortSource(task, manifest);
+    await assertTarget(task, rec);
+    await git.assertPortIdle(cwd);
+    if (await portCheckout(rec) !== rec.head || await parentBaseline(cwd) !== rec.head) fail(409, `Результат изменился в ${cwd}.`);
+    jobStep('cherry-pick', { done: rec.mapping.length, total: rec.mapping.length });
+    const clean = savePort(task, { ...rec, status: 'clean', reason: null, sourceStale: false, alreadyPresent: rec.head === rec.base });
+    tasks.addLog(task.id, caller?.id || 'harness', `Перенос в ${rec.target}: подтверждён HEAD ${rec.head}`, 'port',
+      { target: rec.target, branch: rec.branch, status: 'clean', head: rec.head });
+    return clean;
+  }
+
+  async function verifyPortResult(task, rec) {
+    return portLocked(portTargetKey(task, rec.repoId, rec.target), async () => {
+      const active = tasks.get(task.id).ports.find((p) => p.fingerprint === rec.fingerprint && p.repoId === rec.repoId && p.target === rec.target);
+      if (!active?.manifest || active.sessionId !== rec.sessionId || !active.pending?.conflicts) fail(409, 'Нет подтверждённой операции разрешения конфликта.');
+      return continueTransfer(tasks.get(task.id), active, null, { resolve: true });
+    });
+  }
+
+  async function auditLegacyPort(rec, legacy) {
+    const reject = () => fail(409, `Старый перенос в ${legacy.cwd || rec.target} не подтверждён: сверка с точным манифестом и актуальной базой не прошла. Сохраните дерево, проверьте его Git-историю и завершите перенос вручную.`);
+    if (!legacy.cwd || !legacy.branch || !fs.existsSync(legacy.cwd) || legacy.branch === rec.manifest.branch ||
+      legacy.branch === rec.target || legacy.branch === rec.manifest.primary || isActive(sessions.find(legacy.sessionId))) reject();
+    const actual = await portCheckout(rec);
+    try { await git.assertPortIdle(rec.cwd); } catch { reject(); }
+    if (await parentBaseline(rec.cwd) !== actual || !await git.isAncestor(rec.cwd, rec.base, actual)) reject();
+    const history = (await git.revList(rec.cwd, `${rec.base}..${actual}`)) || [];
+    for (const source of rec.manifest.commits) {
+      const expectedTree = await git.previewPortPick(rec.cwd, rec.head, source);
+      if (expectedTree && expectedTree === await git.commitTree(rec.cwd, rec.head)) {
+        rec.mapping.push({ source, picked: null });
+      } else {
+        if (!history.length) break;
+        if (!expectedTree) reject();
+        try { rec = await finishPortPick({ ...rec, pending: { source, expectedTree } }, history.shift(), { audit: true }); }
+        catch { reject(); }
+      }
+    }
+    if (history.length || rec.head !== actual) reject();
     return rec;
+  }
+
+  async function port(task, target, { agent, workspaceId, source, manifest } = {}, caller = null) {
+    if (!task.targets.slice(1).includes(target)) fail(400, `${target} не входит в дополнительные целевые ветки задачи`);
+    manifest ||= await capturePortManifest(task, { workspaceId: workspaceId ?? task.workspaceId ?? caller?.workspaceId, source });
+    return portLocked(portTargetKey(task, manifest.repoId, target), async () => {
+      task = tasks.get(task.id);
+      await assertPortSource(task, manifest);
+      const repo = findWs(manifest.workspaceId).path;
+      const { head: base, ref: baseRef } = await git.portTarget(repo, target, config.git.networkTimeoutSec);
+      if (!base) fail(400, `Целевая ветка ${target} недоступна.`);
+      const rows = task.ports.filter((p) => p.target === target && !p.primary);
+      const exact = rows.find((p) => p.manifest && p.repoId === manifest.repoId && p.fingerprint === manifest.fingerprint);
+      const prior = rows.findLast((p) => p.manifest && p.repoId === manifest.repoId);
+      const legacy = !prior && rows.find((p) => !p.repoId);
+      let rec = exact;
+      if (exact && prior !== exact) fail(409, `Рабочее дерево ${target} уже относится к более новому переносу.`);
+      if (rec && rec.base !== base) {
+        if (!rec.pending && rec.mapping.length === manifest.commits.length && await git.isAncestor(repo, rec.head, base)) return rec;
+        fail(409, `Цель ${target} сместилась с ${rec.base} на ${base}. Сверьте актуальный перенос.`);
+      }
+      if (rec && !rec.sourceStale && !rec.pending && rec.mapping.length === manifest.commits.length && !['applying', 'conflict'].includes(rec.status)) {
+        await git.assertPortIdle(rec.cwd);
+        if (await portCheckout(rec) !== rec.head || await parentBaseline(rec.cwd) !== rec.head) fail(409, `Результат изменился в ${rec.cwd}.`);
+        return rec;
+      }
+      await portLocked(JSON.stringify(['port-worktree', manifest.repoId]), async () => {
+        if (!rec) {
+          const reuse = prior?.base === base;
+          const partial = prior && (prior.pending || prior.mapping.length !== prior.manifest.commits.length);
+          if (partial && (!reuse || isActive(sessions.find(prior.sessionId)))) {
+            fail(409, `Сначала завершите предыдущий перенос в ${prior.cwd}.`);
+          }
+          if (prior && !reuse && !await git.isAncestor(repo, prior.head, base)) {
+            fail(409, `Цель ${target} изменилась, предыдущий HEAD ${prior.head} в неё не вошёл. Сверьте ветки.`);
+          }
+          if (reuse && !partial && (await portCheckout(prior) !== prior.head || await parentBaseline(prior.cwd) !== prior.head)) {
+            fail(409, `Изменён предыдущий результат переноса ${prior.cwd}.`);
+          }
+          const wanted = git.sanitizeBranch(render(gitCfg().portBranchTemplate,
+            { branch: manifest.branch, target, targetSlug: git.targetSlug(target), key: tasks.key(task) }));
+          const reserved = db.tasks.flatMap((item) => item.ports).filter((p) => p.repoId === manifest.repoId && p.manifest);
+          let branch = reuse ? prior.branch : legacy?.branch;
+          if (!branch) {
+            branch = wanted;
+            for (let n = 2; reserved.some((p) => p.branch === branch) || await git.branchExists(repo, branch); n++) branch = `${wanted}-${n}`;
+          }
+          const main = (await git.worktrees(repo))[0].path;
+          const root = git.worktreeRootFor(main, config.worktreeRoot);
+          const leaf = branch.split('/').at(-1);
+          let cwd = reuse ? prior.cwd : legacy?.cwd || path.join(root, leaf);
+          if (!reuse && !legacy && (fs.existsSync(cwd) || reserved.some((p) => p.cwd && samePath(p.cwd, cwd)))) {
+            cwd = path.join(root, `${leaf}-${portDigest([manifest.repoId, target]).slice(0, 12)}`);
+            if (fs.existsSync(cwd) || reserved.some((p) => p.cwd && samePath(p.cwd, cwd))) fail(409, `Папка переноса занята: ${cwd}.`);
+          }
+          rec = { target, repoId: manifest.repoId, workspaceId: manifest.workspaceId, fingerprint: manifest.fingerprint,
+            sourceHead: manifest.head, manifest, base, baseRef, branch, cwd, head: reuse ? prior.head : base,
+            mapping: prior?.mapping || [], status: 'applying', sessionId: null, pending: prior?.pending ?? null, owner: caller?.id ?? null };
+          if (legacy) rec = await auditLegacyPort(rec, legacy);
+          savePort(task, rec);
+        }
+        if (!fs.existsSync(rec.cwd)) {
+          if (rec.head !== rec.base || rec.pending || rec.mapping.some((entry) => entry.picked)) fail(409, `Пропало рабочее дерево ${rec.cwd}.`);
+          jobStep('Создание worktree');
+          await git.addPortWorktree(repo, rec);
+          markWorktree(rec.cwd, madeBy(caller));
+        }
+      });
+      try {
+        return await continueTransfer(task, rec, caller, { agent });
+      } catch (error) {
+        const latest = tasks.get(task.id).ports.find((p) => p.repoId === rec.repoId && p.target === target && p.fingerprint === rec.fingerprint);
+        if (latest?.status !== 'conflict') savePort(task, { ...(latest || rec), status: 'blocked', reason: error.message });
+        throw error;
+      }
+    });
   }
 
   /** Plan of a parent task for its coordinator: the subtasks (one per repository) and how to run them. */
   const scheduler = createScheduler({
     records: db.orchestrationPlans ||= {},
+    startPaused: true,
     save: (plan) => {
       if (sessions.find(plan.owner)) sessions.update(plan.owner, { orchestrationPlan: planView(plan) });
       store.save();
@@ -608,9 +997,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         !sessions.isRunning(session.id) && (session.waitingFor === 'answer' || ['reviewing', 'verifying'].includes(session.nativeWorkflow?.phase)));
     },
     async canLaunch(node, dependencies, plan, leases) {
+      const owner = sessions.find(plan.owner);
+      if (!owner || owner.stopping || owner.status === 'stopped' || node.access === 'write' && openWorkConflict(owner)) return false;
       if (dependencies.some((dep) =>
         dep.access === 'write' && dep.workspaceId === node.workspaceId && dep.sessionId && sessions.isRunning(dep.sessionId))) return false;
-      const aliases = leases.filter(({ other }) => other.workspaceId !== node.workspaceId && (node.writePaths || other.writePaths));
+      const aliases = leases.filter(({ other }) => other.workspaceId !== node.workspaceId &&
+        (node.writePaths || other.writePaths || other.unknown || other.state === 'recovering'));
       if (!aliases.length) return true;
       const repo = await gitIdentity(findWs(node.workspaceId)?.path).catch(() => null);
       const identities = await Promise.all(aliases.map(({ other }) => gitIdentity(findWs(other.workspaceId)?.path).catch(() => null)));
@@ -619,14 +1011,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     onSettled(plan) {
       const owner = sessions.find(plan.owner);
-      if (!owner || owner.archived) return;
+      if (mailClosed(owner) || owner.report) return;
       const accepted = plan.nodes.filter((node) => node.state === 'accepted').length;
       const text = plan.nodes.map((node) => `- ${node.id}: ${node.state}${node.reason ? ' · ' + node.reason : node.integration ? ' · ' + node.integration.cwd : ''}`).join('\n');
       sessions.deliver(owner.id, { from: 'harness', report: true, text: `План: принято ${accepted} из ${plan.nodes.length}.\n${text}` });
     },
   });
 
-  const native = createNativeWorkflow({ store, sessions, config,
+  const savedVerifiers = new Set();
+  const nativeSessions = { ...sessions, isRunning: (id) => sessions.isRunning(id) || savedVerifiers.has(id) };
+  const native = createNativeWorkflow({ store, sessions: nativeSessions, config,
     workspaces: () => db.workspaces, taskFor: (s) => tasks.find(s.taskId), refreshTask, checkFor: (id) => checkOf(id),
     recordCheck: projectSettings?.recordCheck,
     planFor: (id) => scheduler.ownerPlan(id),
@@ -636,6 +1030,33 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     childrenFor: (id) => sessions.children(id),
   });
+
+  function openWorkConflict(actor) {
+    const seen = new Set();
+    for (let session = actor; session && !seen.has(session.id); session = session.parentId && sessions.find(session.parentId)) {
+      if (nativeWork(session) && native.state(session)?.conflict) return session;
+      seen.add(session.id);
+    }
+    const assigned = actor?.taskId && sessions.find(tasks.find(actor.taskId)?.assigneeSessionId);
+    return nativeWork(assigned) && native.state(assigned)?.conflict ? assigned : null;
+  }
+
+  function assertWorkUnblocked(actor) {
+    const blocked = openWorkConflict(actor);
+    if (blocked) fail(409, `Постановка ждёт адресного решения пользователя в чате ${blocked.id}`);
+  }
+
+  function conflictOwner(actor) {
+    if (mailClosed(actor) || actor.role === 'reviewer' || actor.workflowVerifier || actor.sddParticipant) return null;
+    if (actor.plan) {
+      const { plan, node } = scheduler.get(actor.plan.planId, actor.plan.nodeId) ?? {};
+      if (!node || node.sessionId !== actor.id || node.attemptId !== actor.plan.attemptId ||
+          node.attemptRevision !== actor.plan.revision || !['running', 'verifying'].includes(node.state)) return null;
+      const owner = sessions.find(plan.owner);
+      return nativeWork(owner) && !mailClosed(owner) ? owner : null;
+    }
+    return nativeWork(actor) && (!actor.readOnly || nativeLead(actor)) ? actor : null;
+  }
 
   function boundTask(actor) {
     const seen = new Set();
@@ -665,13 +1086,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const state = () => {
       if (!actor || sessions.find(actor.id) !== actor || actor.acpRecovery || !canCallTool('workflow_read_source', actor)) return null;
       const binding = boundTask(actor);
-      if (!binding && !generic) return null;
+      if (!binding && !generic && args.kind !== 'document') return null;
       const { member, task } = binding ?? { member: actor, task: null };
       const workflow = nativeWork(actor) ? native.state(actor) : nativeWork(member) ? native.state(member) : null;
       const revision = workflow?.revision ?? db.sddCycles?.[member.id]?.revision ?? actor.plan?.revision ?? null;
       const snapshotDigest = task?.sourceSnapshot?.digest ?? null;
       return { task, revision, snapshotDigest, stamp: JSON.stringify([member.id, task?.id, actor.mcpLease?.id, actor.plan?.attemptId, revision,
-        actor.agent, actor.workspaceId, actor.cwd, actor.role, actor.readOnly, snapshotDigest, task?.workspaceId, task?.sourceSnapshot?.status,
+        actor.agent, actor.workspaceId, actor.cwd, mcpSessionRole(actor), actor.readOnly, snapshotDigest, task?.workspaceId, task?.sourceSnapshot?.status, task?.sourceSnapshot?.ref,
         task?.externalId, task?.externalUrl, task?.source, task?.pr?.url, task?.pr?.index, task?.sourceSnapshot?.referenceLinks, task?.documentSources]) };
     };
     const before = state();
@@ -698,7 +1119,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const local = await sdd.begin(s, items);
       if (local || documentCycle(s)) return local;
     }
-    return native.beginTurn(s, items);
+    const held = nativeWork(s) && native.state(s).conflict;
+    const result = await native.beginTurn(s, items);
+    if (held && !native.state(s).conflict) scheduler.wake();
+    return result;
   };
   sessions.hooks.documentationInstructions = (s) => sdd.instructions(s);
   sessions.hooks.beforeProviderStart = async (s) => {
@@ -711,6 +1135,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   async function launchPlanNode(ownerId, node, plan) {
     const owner = sessions.find(ownerId);
     if (!owner || owner.archived) fail(409, 'чат координатора закрыт');
+    if (node.access === 'write') assertWorkUnblocked(owner);
     const ws = findWs(node.workspaceId);
     if (!ws?.isGit) fail(409, 'репозиторий больше не доступен');
     const dependencies = node.dependencies.map((id) => plan.nodes.find((other) => other.id === id));
@@ -867,6 +1292,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (checkOf(ws.id) !== command) fail(409, 'Команда проверки изменилась во время объединения');
       const last = await candidateEvidence(cwd, exclude);
       if (last.fingerprint !== before.fingerprint) fail(409, 'Объединённое дерево изменилось после проверки');
+      assertWorkUnblocked(owner);
       scheduler.finishIntegration(plan, node, { summary: `Объединено файлов: ${snapshot.changes.length}`, candidates: [{ cwd, ...before }],
         checks: [{ cwd, head: before.head, fingerprint: before.fingerprint,
           commandDigest: createHash('sha256').update(command).digest('hex'), ok: true, code: checked.code, ms: checked.ms, state: 'passed' }] });
@@ -877,6 +1303,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   function settlePlan(session, outcome, evidence = null, reason = null) {
     if (!session?.plan) return;
+    if (outcome === 'accepted') assertWorkUnblocked(session);
     const node = scheduler.settle({ ...session.plan, sessionId: session.id, outcome, evidence, reason });
     if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) {
       const entry = scheduler.get(session.plan.planId, node.id);
@@ -892,6 +1319,125 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     return node;
   }
+
+  const recoveredChats = new Map();
+  function planRecoveryOwner(session) {
+    const worker = session.workflowVerifier || session.role === 'reviewer'
+      ? sessions.find(session.workflowVerifier?.owner ?? session.parentId) : session;
+    return worker?.plan ? scheduler.get(worker.plan.planId, worker.plan.nodeId)?.plan.owner : null;
+  }
+  sessions.hooks.planRecoveryOwner = planRecoveryOwner;
+  sessions.hooks.planCanReconcile = (chat) => {
+    const plan = recoveredChats.get(chat.id);
+    return !!plan && managedRecoveryCurrent(chat, plan);
+  };
+  sessions.hooks.resumePlanRecovery = (selected) => {
+    const ids = new Set(selected.map((s) => s.id));
+    return [...new Set([...recoveredChats].flatMap(([id, plan]) => {
+      const session = sessions.find(id);
+      if (!session || !ids.has(id) && !ids.has(plan.owner) || !managedRecoveryCurrent(session, plan)) return [];
+      return sessions.resumePlanChat(session, { admit: true, acp: true }) ? [ids.has(id) ? id : plan.owner] : [];
+    }))];
+  };
+
+  function managedRecoveryCurrent(session, plan) {
+    const worker = session.plan ? session : sessions.find(session.workflowVerifier?.owner ?? session.parentId);
+    if (!worker?.plan || worker.plan.planId !== plan.id || worker.archived || worker.stopping || worker.status === 'stopped') return false;
+    const node = scheduler.get(plan.id, worker.plan.nodeId)?.node;
+    if (!node || !['recovering', 'running', 'verifying'].includes(node.state) ||
+        node.sessionId !== worker.id || node.attemptId !== worker.plan.attemptId) return false;
+    if (session === worker) return true;
+    if (session.parentId !== worker.id || !session.readOnly) return false;
+    if (session.workflowVerifier) return native.state(worker).verification?.verifier === session.id;
+    const review = tasks.find(worker.taskId)?.review;
+    return session.taskId === worker.taskId && review?.state === 'reviewing' &&
+      review.reviewerSessionId === session.id && review.workerSessionId === worker.id;
+  }
+
+  async function recoverPlanNode(plan, node) {
+    const worker = sessions.find(node.sessionId);
+    const owner = sessions.find(plan.owner);
+    const unknown = (reason) => ({ state: 'blocked', unknown: true,
+      reason: reason + ((node.integration || node.checkpoint) ? `. Проверьте подготовленный путь: ${(node.integration ?? node.checkpoint).cwd}` : '') });
+    if (!worker || !owner || worker.parentId !== owner.id || worker.plan?.planId !== plan.id || worker.plan.nodeId !== node.id ||
+        worker.plan.attemptId !== node.attemptId || worker.plan.revision !== node.attemptRevision || worker.plan.access !== node.access) {
+      return unknown('Эффект запуска до перезапуска неизвестен: не подтверждена принадлежность попытки');
+    }
+    if (worker.status === 'stopped' || worker.stopping) return { state: 'cancelled', recovery: null, reason: 'Исполнитель остановлен пользователем' };
+    if (worker.archived || owner.archived) return unknown('Не подтверждено владение архивным чатом');
+    const ws = findWs(node.workspaceId);
+    const task = node.taskId && tasks.find(node.taskId);
+    if (!ws || node.taskId && (worker.taskId !== task?.id || task.assigneeSessionId !== worker.id)) {
+      return unknown('Не подтверждены проект или владелец карточки узла');
+    }
+    try {
+      const [registered, actual] = await Promise.all([gitIdentity(ws.path), gitIdentity(worker.cwd)]);
+      if (registered.repo !== actual.repo || !samePath(actual.tree, worker.worktreePath || worker.cwd) ||
+          node.writerTree && !samePath(node.writerTree, actual.tree) ||
+          node.access === 'write' && (!worker.branch || worker.branch !== task?.branch ||
+            !(await git.worktrees(ws.path)).some((tree) => !tree.main && samePath(tree.path, actual.tree) && tree.branch === worker.branch))) {
+        return unknown('Не подтверждено прежнее рабочее дерево');
+      }
+      if (node.access === 'read' && worker.queue?.length && !sessions.isRunning(worker.id) &&
+          worker.plan.baseline?.fingerprint !== (await candidateEvidence(worker.cwd, gitCfg().excludeFromCommit)).fingerprint) {
+        return unknown('Снимок чтения изменился до возобновления');
+      }
+    } catch { return unknown('Рабочее дерево недоступно для сверки'); }
+    recoveredChats.set(worker.id, plan);
+    const workflow = nativeWork(worker) && native.state(worker);
+    const review = task?.review?.state === 'reviewing' ? task.review : null;
+    const verifier = sessions.find(workflow?.verification?.verifier);
+    for (const helper of [verifier, sessions.find(review?.reviewerSessionId)]) {
+      if (!helper || helper.archived || helper.status === 'stopped' || !helper.readOnly || !samePath(helper.cwd, worker.cwd) ||
+          !managedRecoveryCurrent(helper, plan)) continue;
+      if (helper === verifier) {
+        const verification = workflow.verification;
+        const proof = await candidateEvidence(helper.cwd, gitCfg().excludeFromCommit).catch(() => null);
+        if (verification.checking || verification.id !== helper.workflowVerifier.id || proof?.fingerprint !== verification.candidate?.fingerprint) continue;
+        if (helper.queue?.length && !helper.acpRecovery && helper.interrupted?.reason !== 'unknown_result') savedVerifiers.add(helper.id);
+      } else {
+        const current = await reviewCandidates(task, worker).catch(() => null);
+        if (!current || JSON.stringify(current) !== JSON.stringify(review.candidates) || review.cross && !helper.blindReview) continue;
+      }
+      recoveredChats.set(helper.id, plan);
+    }
+    if (sessions.isRunning(worker.id)) {
+      return { state: (node.recovery?.previous ?? node.state) === 'verifying' ? 'verifying' : 'running', recovery: null, reason: null };
+    }
+    const previous = node.recovery?.previous ?? node.state;
+    const wait = (kind, reason) => ({ state: 'recovering', recovery: { kind, previous }, reason });
+    if (worker.interrupted?.reason === 'unknown_result' || worker.startBlocked === 'reconciliation' ||
+        worker.acpRecovery || worker.workerLiveness?.state === 'unverifiable') {
+      return wait('unknown', 'Исход предыдущего хода неизвестен. Требуется сверка в том же чате');
+    }
+    if (worker.waitingFor || worker.pendingQuestion || worker.openQuestionCount) return wait('question', 'Сохранён ожидающий вопрос');
+    if (review || verifier || ['running', 'interrupted'].includes(task?.checks?.state)) return wait('verification', 'Проверка остаётся привязана к прежней попытке');
+    if (worker.queue?.length) return wait('queued', 'Сохранена очередь прежнего исполнителя');
+    return wait('interrupted', 'Нет подтверждённого итога или недоставленного сообщения. Продолжите в сохранённом чате');
+  }
+
+  async function resumePlans() {
+    await scheduler.recover(recoverPlanNode);
+    try { native.recover(); }
+    finally { savedVerifiers.clear(); }
+    sdd.recover();
+    for (const [id, plan] of recoveredChats) {
+      const chat = sessions.find(id);
+      if (!chat) continue;
+      const active = managedRecoveryCurrent(chat, plan);
+      sessions.resumePlanChat(chat, { admit: active && !!(config.recovery?.autoResume || chat.acpRecovery?.resumePreparing) &&
+          sessions.find(plan.owner)?.status !== 'stopped',
+        manual: active, acp: active });
+    }
+    for (const chat of db.sessions) {
+      if (chat.plan && scheduler.get(chat.plan.planId, chat.plan.nodeId)?.node.state === 'accepted') sessions.resumePlanChat(chat);
+    }
+    for (const worker of db.sessions.filter(nativeWork)) {
+      if (!worker.plan || config.recovery?.autoResume && recoveredChats.has(worker.id)) deliverWorkflowRepair(worker);
+    }
+  }
+  let planRecovery;
+  sessions.hooks.reconcilePlanRecovery = () => planRecovery ??= resumePlans();
 
   function technicalEvidence(plan, authority) {
     if (plan.revision !== authority.revision) return { state: 'stale' };
@@ -912,12 +1458,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const evidence = technicalEvidence(plan, msg.question.authority);
     const parent = sessions.find(plan.owner);
     if (!parent || parent.archived || evidence.state === 'waiting' || evidence.state === 'stale') return;
-    const detail = evidence.state === 'ready'
-      ? 'Отчёты приняты. Сверь значения через worker_inspect и ответь через answer_question.'
-      : 'Источники не дали согласованного результата. Не отвечай за пользователя. Сверь отчёты или запроси решение.';
     try {
-      sessions.deliver(parent.id, { from: session.id, question: true, questionWake: msg.id,
-        text: fromSession(session, `Question: ${msg.question.text}\n${detail} session_id=${session.id}, question_id=${msg.id}, expected_turn=${msg.turn}, plan_revision=${plan.revision}.`) });
+      deliverQuestion(parent, session, msg, { planRevision: plan.revision,
+        subtype: evidence.state === 'ready' ? 'technical_evidence_ready' : 'technical_evidence_unresolved' });
     } catch (error) {
       console.error('[orchestration] question wake:', error.message);
     }
@@ -929,7 +1472,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (!session.plan) return;
     const { plan, node } = scheduler.assert({ ...session.plan, sessionId: session.id });
     if (actor !== 'user' && actor !== plan.owner) fail(403, 'Решение принадлежит координатору плана');
-    if ((!message.question.optional && !['running', 'verifying'].includes(node.state)) ||
+    const answeringRecoveredQuestion = node.state === 'recovering' &&
+      ['question', 'unknown'].includes(node.recovery?.kind);
+    if ((!message.question.optional && !['running', 'verifying'].includes(node.state) && !answeringRecoveredQuestion) ||
         message.question.attemptId !== session.plan.attemptId || message.question.revision !== session.plan.revision) {
       fail(409, 'Вопрос относится к устаревшей попытке');
     }
@@ -949,15 +1494,18 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const match = (await git.worktrees(ws.path)).find((tree) => tree.branch === task.branch);
       if (match) entries.push({ workspaceId: ws.id, ...match });
     }
-    const related = db.sessions.filter((session) => !session.virtual && (session.id === caller?.id || (task && session.taskId === task.id))).slice(-12);
+    const related = db.sessions.filter((session) => !session.virtual && (!caller || !blindRoundOpen(session)) &&
+      (session.id === caller?.id || (task && session.taskId === task.id))).slice(-12);
     const treeInfo = await Promise.all(entries.map(async (tree) => {
       const snapshot = await candidateEvidence(tree.path, gitCfg().excludeFromCommit).catch(() => null);
       const owners = db.sessions.filter((session) => !session.archived && (isActive(session) || sessions.cliLive?.(session.id)) &&
         (session.worktreePath || session.cwd) && samePath(session.worktreePath || session.cwd, tree.path)).map((session) => session.id);
       return { workspaceId: tree.workspaceId, branch: tree.branch, path: tree.path, snapshot, owners };
     }));
+    const workOwner = conflictOwner(caller);
     return {
       task: task ? { id: task.id, title: task.title, description: task.description, assigned: task.assigneeSessionId, branch: task.branch } : null,
+      workRevision: workOwner ? native.state(workOwner).revision : null,
       plan: planView(scheduler.ownerPlan(caller?.id)),
       ...(caller?.routingId ? { workRun: routing.inspect(caller.routingId) } : {}),
       sessions: related.map((session) => ({ id: session.id, role: session.role, status: session.status, archived: session.archived, branch: session.branch,
@@ -1037,8 +1585,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   function planView(plan) {
     if (!plan) return null;
     const { id, revision, owner, settledAt, nodes } = plan;
-    return { id, revision, owner, settledAt, nodes: nodes.map(({ id, goal, state, sessionId, reason, dependencies, taskId, workspaceId, integration, checkpoint, writePaths, requirementIds }) =>
-      ({ id, ...(integration?.created ? { integrationPath: integration.cwd } : {}), ...(checkpoint ? { checkpointPath: checkpoint.cwd, checkpoint: { source: checkpoint.source, sourceDigest: checkpoint.sourceDigest, before: checkpoint.before, after: checkpoint.after } } : {}), ...(writePaths ? { writePaths } : {}), ...(requirementIds ? { requirementIds } : {}), goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800), dependencies, taskId, workspace: findWs(workspaceId)?.name })) };
+    return { id, revision, owner, settledAt, nodes: nodes.map(({ id, goal, state, sessionId, reason, recovery, unknown, dependencies, taskId, workspaceId, integration, checkpoint, writePaths, requirementIds }) =>
+      ({ id, ...(recovery ? { recovery: recovery.kind } : {}), ...(unknown ? { unknown: true } : {}), ...(integration?.created ? { integrationPath: integration.cwd } : {}), ...(checkpoint ? { checkpointPath: checkpoint.cwd, checkpoint: { source: checkpoint.source, sourceDigest: checkpoint.sourceDigest, before: checkpoint.before, after: checkpoint.after } } : {}), ...(writePaths ? { writePaths } : {}), ...(requirementIds ? { requirementIds } : {}), goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800), dependencies, taskId, workspace: findWs(workspaceId)?.name })) };
   }
 
   function planSection(task) {
@@ -1105,7 +1653,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   /** Result of an ephemeral run: worker_done, or its turn ended without one (no_report). Wakes worker_wait callers. */
   function settleRun(s, result) {
-    if (!s.report) sessions.update(s.id, { report: { ...result, at: Date.now() } });
+    if (!s.report) sessions.update(s.id, { report: { ...result, turn: s.turnCount, at: Date.now() } });
     reportToAsker(s, result);
     for (const resolve of runWaiters.get(s.id) || []) resolve();
     runWaiters.delete(s.id);
@@ -1253,8 +1801,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   async function waitRun(sessionId, timeoutMs = 25000, { release = false, caller = null, scoped = false, stillAuthorized = null } = {}) {
     // stateless: the answer comes from the persisted report, so a caller that keeps polling survives a restart
     const s = sessions.get(sessionId);
+    if (caller && blindRoundOpen(s)) fail(403, 'Отчёт независимого ревьюера закрыт до завершения раунда');
     if ((scoped || caller) && s.awaitedBy !== caller && s.parentId !== caller) fail(403, 'Результат ожидает непосредственный координатор');
-    if (caller && s.awaitedBy === caller && Number(timeoutMs) > 0) sessions.releaseDueSteer(caller);
+    if (caller && s.awaitedBy === caller && Number(timeoutMs) > 0) sessions.releaseDueSteer(caller, scoped);
     if (!s.report && !s.released && !s.pendingQuestion && !s.acpRecovery) {
       if ((runWaiters.get(sessionId)?.length ?? 0) >= 8) fail(429, 'Слишком много ожиданий исполнителя');
       const wait = () => new Promise((resolve) => {
@@ -1274,7 +1823,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     if (stillAuthorized && !stillAuthorized()) fail(401, 'Попытка MCP уже завершилась');
     const now = sessions.find(sessionId);
-    if (now?.report) return { done: true, sessionId, status: now.report.status, summary: clipResult(now.report.summary, sessionId) };
+    if (caller && blindRoundOpen(now)) fail(403, 'Отчёт независимого ревьюера закрыт до завершения раунда');
+    if (now?.report) {
+      if (caller && now.awaitedBy === caller) sessions.update(sessionId, { awaitedBy: null });
+      return { done: true, sessionId, status: now.report.status, summary: clipResult(now.report.summary, sessionId) };
+    }
     // The caller's call waits here (the long-poll) and is gone the moment it answers: whatever this child says later comes
     // as a message. Marked before every exit that is not its report, or the result goes to a call nobody holds any more.
     const handOver = () => sessions.update(sessionId, { awaitedBy: null, askedParent: true });
@@ -1341,11 +1894,60 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const RESULT_MAX = 4000;
   const clipResult = (text, sid) => (String(text ?? '').length > RESULT_MAX ? `${String(text).slice(0, RESULT_MAX)}\n… (обрезано: полный отчёт — worker_inspect ${sid} или чат субагента)` : String(text ?? ''));
 
+  const mailId = (...parts) => 'agent-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 40);
+  const mailSubtypes = ['info', 'dependency_result', 'blocking_finding', 'requirements_clarification', 'proposed_change', 'critical_error'];
+  const recentMail = new Map();
+
+  function countMail(sender) {
+    const now = Date.now();
+    for (const [id, value] of recentMail) if (value.until <= now) recentMail.delete(id);
+    const slot = recentMail.get(sender) ?? { count: 0, until: now + 60000 };
+    if (slot.count >= 30) fail(429, 'Слишком много сообщений от этой сессии за минуту');
+    slot.count++;
+    recentMail.set(sender, slot);
+  }
+
+  function mailMetadata(sender, kind, subtype, extra = {}) {
+    const plan = sender.plan && scheduler.get(sender.plan.planId, sender.plan.nodeId);
+    const revision = plan?.node.sessionId === sender.id && plan.node.attemptId === sender.plan.attemptId
+      ? plan.node.attemptRevision : nativeWork(sender) ? native.state(sender).revision : scheduler.ownerPlan(sender.id)?.revision ?? null;
+    return { kind, subtype, priority: subtype === 'info' || subtype === 'ordinary_report' || subtype === 'optional_question' ? 'normal' : 'important',
+      senderSessionId: sender.id, senderRole: sender.role, taskId: sender.taskId ?? null, revision, ...extra };
+  }
+
+  const mailClosed = (target) => !target || target.kind !== 'chat' || target.virtual || target.archived ||
+    target.continuedTo || target.continuityRootId || target.stopping || target.status === 'stopped';
+  const blindRoundOpen = (session) => session?.blindReview && tasks.find(session.taskId)?.review?.state === 'reviewing';
+
+  function relatedMail(sender, target) {
+    return !!(sender && target && (sender.parentId === target.id || target.parentId === sender.id ||
+      sender.plan && sender.plan.planId === target.plan?.planId ||
+      sender.taskId && sender.taskId === target.taskId));
+  }
+
+  function queueAgentMail(target, sender, text, metadata, id, fields = {}) {
+    return sessions.deliver(target.id, { from: sender?.id ?? 'user', text, agentMessage: metadata,
+      internalDeliveryId: id, ...fields });
+  }
+
+  function reportMail(sender, target, text, { subtype = 'ordinary_report', event = 'report', status, report = true } = {}) {
+    if (!target || target.kind !== 'chat' || target.virtual || target.continuedTo || target.continuityRootId ||
+        blindRoundOpen(sender) || target.blindReview) return;
+    if (!report && (mailClosed(target) || target.report)) return;
+    const kind = report ? 'report' : 'escalation';
+    const id = mailId(sender.id, sender.turnCount, event, target.id);
+    try {
+      return queueAgentMail(target, sender, clipResult(text, sender.id), mailMetadata(sender, kind, subtype, status ? { status } : {}), id, { report });
+    } catch (error) {
+      sessions.note(sender.id, `Сообщение координатору не принято. Результат сохранён: ${error.message}`);
+    }
+  }
+
   /** A child that asked its parent mid-run reports its result as a message: the parent's call already returned. */
   function reportToAsker(s, { status, summary }) {
     if (!s?.askedParent || !s.parentId || !sessions.find(s.parentId)) return;
+    reportMail(s, sessions.find(s.parentId), summary, { status });
     sessions.update(s.id, { askedParent: false });
-    sessions.deliver(s.parentId, { from: s.id, options: { midTurn: () => wake(s.parentId) }, report: true, text: fromSession(s, `Result (${status}):\n${clipResult(summary, s.id)}`) });
   }
   // ---- harness review loop (orchestration.reviewMode "harness") ----
 
@@ -1363,8 +1965,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       });
       return { ok: true, review: 'started', taskStatus: task.status, readyTasks: ready.map((t) => t.id) };
     }
+    if (task && !port && status === 'done' && c.role === 'worker' && managedDelivery(task)) {
+      return startLegacyDelivery(task, c, { args: { summary: report } }, task.checks?.state === 'passed' ? task.checks.evidence : null);
+    }
     const parent = c.parentId && sessions.find(c.parentId);
-    if (parent) sessions.deliver(parent.id, { from: c.id, text: fromSession(c, report), report: true });
+    if (parent) reportMail(c, parent, report, { status, subtype: c.plan ? 'dependency_result' : 'ordinary_report' });
     notify({ kind: status, sessionId: c.id, taskId: task?.id ?? null, text: `${c.title}: ${summary}` });
     return { ok: true, taskStatus: port ? null : task?.status ?? null, readyTasks: ready.map((t) => t.id) };
   }
@@ -1373,6 +1978,106 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   const checkCfg = () => ({ maxRounds: 2, timeoutMin: 15, ...config.checks });
   const checkOf = (wsId) => (wsId && (projectSettings?.configuredCheck(wsId) ?? db.prefs?.checksByWorkspace?.[wsId])) || null;
+
+  async function commitDeliveryCandidates(task, worker, evidence, approved) {
+    const exclude = gitCfg().excludeFromCommit;
+    const node = worker.plan && scheduler.get(worker.plan.planId, worker.plan.nodeId)?.node;
+    const scope = JSON.stringify([task.targets, task.publishTargets, task.description, task.workspaceId]);
+    const items = [];
+    for (const candidate of evidence) {
+      const { cwd, head, fingerprint } = candidate;
+      const workspaceId = candidate.workspaceId ?? task.worktrees?.find((tree) => samePath(tree.path, cwd))?.workspaceId ?? worker.workspaceId ?? task.workspaceId;
+      const { repoId, branch } = await portSource(task, { workspaceId, cwd });
+      const saved = portSources[portSourceKey(task, repoId)];
+      const verify = async () => {
+        const current = await candidateEvidence(cwd, exclude);
+        if (task.assigneeSessionId !== worker.id || current.head !== head || current.fingerprint !== fingerprint ||
+            scope !== JSON.stringify([task.targets, task.publishTargets, task.description, task.workspaceId]) ||
+            await git.currentBranch(cwd) !== branch) fail(409, 'Проверенный исходный снимок изменился перед коммитом');
+      };
+      await verify();
+      const st = await git.status(cwd, exclude);
+      if (!st.files.some((file) => !file.service)) {
+        items.push(candidate);
+        continue;
+      }
+      if (!approved(candidate) || !saved?.anchor || !samePath(saved.cwd, cwd) || saved.branch !== branch) {
+        fail(409, 'Для фиксации изменений нужна проверка в исходном рабочем дереве задачи');
+      }
+      const staged = await git.git(cwd, ['diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD', '--']);
+      const unapproved = staged.stdout.split('\0').filter((file) => file && !git.isService(file, exclude) && !node?.writePaths?.includes(file));
+      if (unapproved.length) fail(409, `Сверьте индекс перед фиксацией результата. Нет точного допуска к файлам: ${unapproved.slice(0, 5).join(', ')}`);
+      if (st.files.some(({ x, y, service }) => !service && (x === 'U' || y === 'U' || (x !== ' ' && x !== '?' && y !== ' ')))) {
+        fail(409, 'Сверьте конфликтующие или частично индексированные файлы перед фиксацией результата');
+      }
+      const { stdout } = await git.git(cwd, ['diff', '--name-only', '--no-renames', '-z', 'HEAD', '--']);
+      const untracked = await git.git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
+      const files = [...new Set((stdout + untracked.stdout).split('\0').filter((file) => file && !git.isService(file, exclude)))];
+      assertTransferablePaths(files, exclude);
+      if (node?.writePaths && files.some((file) => !node.writePaths.includes(file))) fail(409, 'В исходном снимке есть файлы за пределами допущенной области записи');
+      await git.commit(cwd, render(gitCfg().commitTitleTemplate, { key: tasks.key(task), title: task.title }), files, exclude,
+        { approved: { head, verify: async () => {
+          await verify();
+          if (!approved(candidate)) fail(409, 'Приёмка снимка изменилась');
+        } }, onCommit: (result) => recordPortCommit(cwd, result) });
+      items.push({ ...candidate, ...await candidateEvidence(cwd, exclude) });
+    }
+    return items;
+  }
+  const delivery = createTaskDelivery({ config, mcp, store, tasks, sessions, checkFor: checkOf, recordCheck: projectSettings?.recordCheck,
+    capture: (...args) => capturePortManifest(...args), port, savePort, prefill: gitSuggest,
+    approved(task, run) {
+      const worker = sessions.find(run.owner);
+      if (run.completion.nativeId) {
+        const workflow = native.state(worker);
+        return ['verified', 'reviewing', 'done'].includes(workflow.phase) && workflow.verification?.passed &&
+          workflow.verification.id === run.completion.nativeId;
+      }
+      if (run.completion.reviewAttempt || worker?.plan?.access === 'write' || config.orchestration?.reviewMode === 'harness') {
+        return task.review?.state === 'approved' && task.review.attempt === run.completion.reviewAttempt;
+      }
+      return true;
+    },
+    async complete(task, run) {
+      const worker = sessions.find(run.owner);
+      if (!worker || task.assigneeSessionId !== worker.id) fail(409, 'Сессия больше не владеет задачей');
+      const { nativeId, args, candidate, checks, review } = run.completion;
+      if (nativeId) {
+        const current = native.state(worker);
+        if (current.phase !== 'done') {
+          const confirmed = await native.readyToFinish(worker);
+          if (confirmed.verification.id !== nativeId) fail(409, 'Приёмка оригинала изменилась');
+          commitNativeFinish(args, worker, task, confirmed);
+        }
+      } else {
+        sessions.update(worker.id, { report: { status: 'done', summary: args.summary, turn: worker.turnCount, at: Date.now() } });
+        settlePlan(worker, 'accepted', { summary: args.summary, candidates: candidate, review, checks });
+        const coordinator = worker.parentId && sessions.find(worker.parentId);
+        if (coordinator) reportMail(worker, coordinator, args.summary, { status: 'done', event: 'targets-verified-' + run.sources.map(s => s.fingerprint).join('.'),
+          subtype: worker.plan ? 'dependency_result' : 'ordinary_report' });
+      }
+      tasks.update(task.id, { agentState: 'done' }, 'harness');
+      notify({ kind: 'done', sessionId: worker.id, taskId: task.id, text: `${tasks.key(task)}: все цели проверены` });
+    },
+  });
+
+  const legacyDeliveryStarts = new Set();
+  function startLegacyDelivery(task, worker, completion, evidence) {
+    if (legacyDeliveryStarts.has(task.id)) return { ok: true, state: 'targets_pending', duplicate: true };
+    legacyDeliveryStarts.add(task.id);
+    const check = task.checks;
+    const checks = check?.state === 'passed' ? check.evidence ?? [] : [];
+    Promise.resolve(evidence ?? reviewCandidates(task, worker))
+      .then((candidates) => commitDeliveryCandidates(task, worker, candidates, (item) =>
+        completion.review === 'APPROVED' ? task.review?.state === 'approved' && task.review.attempt === completion.reviewAttempt :
+          task.checks === check && checks.some((proof) => proof.fingerprint === item.fingerprint && samePath(proof.cwd, item.cwd))))
+      .then((candidate) => delivery.start(task, worker, candidate, { ...completion, candidate, checks }))
+      .catch((error) => {
+        tasks.update(task.id, { agentState: 'failed' }, 'harness');
+        sessions.note(worker.id, error.message);
+      }).finally(() => legacyDeliveryStarts.delete(task.id));
+    return { ok: true, state: 'targets_pending', taskStatus: task.status };
+  }
   /** Where to check: the worker's own worktree; a worker in the projects folder — the worktrees it made for the task. */
   function checkTargets(task, worker) {
     const list = worker.atRoot ? (task.worktrees || []).map((w) => ({ cwd: w.path, wsId: w.workspaceId })) : [{ cwd: worker.cwd, wsId: worker.workspaceId }];
@@ -1411,7 +2116,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       let result;
       try {
         result = await sessions.integrationExecution(worker, `project-check:${worker.id}:${round}`,
-          () => currentRound() && !stopped(),
+          () => currentRound() && !stopped() && !openWorkConflict(worker),
           () => runCheck({ cwd: t.cwd, command: t.command, timeoutMs: checkCfg().timeoutMin * 60000 }));
       } catch { return interrupt(); }
       if (stopped()) return interrupt();
@@ -1424,13 +2129,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     if (!results.length) results.push({ command: 'проверка проекта', cwd: null, ok: false, state: 'not_run', code: null, ms: 0, output: 'Нет доступной обязательной команды' });
     const fresh = tasks.find(task.id);
-    if (stopped()) return interrupt();
+    if (stopped() || openWorkConflict(worker)) return interrupt();
     if (!currentRound()) return;
     const failed = results.filter((r) => !r.ok);
     const line = (r) => `${r.command} (${r.cwd ? path.basename(r.cwd) : 'без рабочего дерева'}): ${r.ok ? 'ок' : r.state === 'not_run' || r.state === 'stale' ? r.output : r.timedOut ? `не уложилась в ${checkCfg().timeoutMin} мин` : `код ${r.code}`}, ${Math.round(r.ms / 1000)} с`;
     tasks.addLog(task.id, 'harness', `Проверка, раунд ${round}: ${failed.length ? 'не прошла' : 'пройдена'}`, 'checks', { round, ok: !failed.length, results: results.map(({ command, cwd, ok, code, ms, state, evidence }) => ({ command, cwd, ok, code, ms, state, evidence })) });
     if (!failed.length) {
-      tasks.update(task.id, { checks: { ...fresh.checks, state: 'passed', at: Date.now(), evidence: results.map(({ cwd, evidence }) => ({ cwd, ...evidence })) }, agentState: 'done' }, 'harness');
+      tasks.update(task.id, { checks: { ...fresh.checks, state: 'passed', at: Date.now(), evidence: results.map(({ cwd, evidence }) => ({ cwd, ...evidence })) },
+        agentState: managedDelivery(task) ? 'checking' : 'done' }, 'harness');
       sessions.note(worker.id, `Проверка пройдена:\n${results.map(line).join('\n')}`);
       return afterDone(sessions.get(worker.id), tasks.get(task.id), { status: 'done', summary, report: `${report}\nПроверка проекта: пройдена (${results.map((r) => r.command).join('; ')})` });
     }
@@ -1445,7 +2151,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     notify({ kind: 'failed', sessionId: worker.id, taskId: task.id, text: `${key}: проверка проекта не прошла за ${round} раунд(а): ${failed.map(line).join('; ')}` });
     // the coordinator must not wait forever: it gets the report with what failed
     const parent = worker.parentId && sessions.find(worker.parentId);
-    if (parent) sessions.deliver(parent.id, { from: worker.id, text: fromSession(worker, `${report}\nПроверка проекта не прошла за ${round} раунд(а):\n${failed.map(line).join('\n')}`) });
+    if (parent) reportMail(worker, parent, `${report}\nПроверка проекта не прошла за ${round} раунд(а):\n${failed.map(line).join('\n')}`,
+      { subtype: 'blocking_finding', event: 'failed-checks', status: 'failed' });
   }
 
   /** A stopped harness cannot establish the previous command's outcome. Keep its evidence for inspection. */
@@ -1549,6 +2256,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       fail(409, 'отчёт относится к неактивному раунду ревью');
     }
     const worker = sessions.find(rv.workerSessionId);
+    assertWorkUnblocked(worker);
     if (nativeWork(worker) && (native.state(worker).phase !== 'reviewing' || !rv.nativePolicy || native.state(worker).review?.policy !== rv.nativePolicy ||
         reviewer.parentId !== worker.id || reviewer.role !== 'reviewer' || !reviewer.readOnly ||
         !rv.reviewerTurn || (reviewer.turnCount ?? 0) < rv.reviewerTurn)) fail(409, 'Чужая или устаревшая попытка native review');
@@ -1573,6 +2281,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (verdict === 'APPROVED' && nativeWork(worker)) {
       try {
         const { approved } = await native.acceptReview(worker, report.criteria, () => {
+          assertWorkUnblocked(worker);
           if (tasks.find(task.id)?.review !== rv) fail(409, 'раунд ревью уже завершён');
           const model = reviewer.cliModel ?? null;
           const family = reviewModelFamily(model);
@@ -1618,9 +2327,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         sessions.deliver(worker.id, { from: reviewer.id, report: true, text: 'Независимое ревью подтвердило пункты. Теперь вызови workflow_begin_verify для финальной проверки этого снимка.' });
         return { ok: true, verdict, verificationPending: true };
       }
+      if (managedDelivery(task) && worker) return startLegacyDelivery(task, worker,
+        { args: { summary: rv.report }, review: verdict, reviewAttempt: rv.attempt }, rv.candidates);
       settlePlan(worker, 'accepted', { summary: worker?.report?.summary, candidates: rv.candidates, review: verdict, checks: task.checks?.evidence ?? [] });
       if (worker) sessions.note(worker.id, `Ревью (раунд ${rv.round}): APPROVED\n\n${summary}`);
-      if (coordinator) sessions.deliver(coordinator.id, { from: worker.id, text: fromSession(worker, `${rv.report}\nревью: APPROVED`) });
+      if (coordinator) reportMail(worker, coordinator, `${rv.report}\nревью: APPROVED`,
+        { event: rv.attempt, subtype: worker.plan ? 'dependency_result' : 'ordinary_report' });
       notify({ kind: 'done', sessionId: worker?.id ?? reviewer.id, taskId: task.id, text: `${key}: ревью пройдено (раунд ${rv.round})` });
       return { ok: true, verdict };
     }
@@ -1633,7 +2345,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const parent = current?.parentId && sessions.find(current.parentId);
       const eligible = current === worker && !worker.stopping && worker.status !== 'stopped' && !worker.continuityRootId &&
         (!worker.archived || worker.archiveSource === 'inactivity') && !parent?.archived && parent?.status !== 'stopped' &&
-        (!task.assigneeSessionId || task.assigneeSessionId === worker.id) && !sessions.isRunning(worker.id);
+        (!task.assigneeSessionId || task.assigneeSessionId === worker.id) && !sessions.isRunning(worker.id) && !openWorkConflict(worker);
       if (eligible && actual && rv.candidates && JSON.stringify(actual) === JSON.stringify(rv.candidates)) {
         if (nativeWork(worker)) {
           if (report.findings?.some(finding => finding.severity === 'CRITICAL') || /(?:^|\n)\s*CRITICAL\b/i.test(summary)) native.criticalReview(worker);
@@ -1653,7 +2365,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (nativeWork(worker)) native.mark(worker, 'failed', 'Замечания ревью остались открыты');
     notify({ kind: 'failed', sessionId: worker?.id ?? reviewer.id, taskId: task.id, text: `${key}: ревью не сошлось за ${rv.round} раунд(а)\n\n${summary}` });
     // the coordinator must not wait forever: it gets the report with the open findings
-    if (coordinator) sessions.deliver(coordinator.id, { from: worker.id, text: fromSession(worker, `${rv.report}\nревью не сошлось за ${rv.round} раунд(а):\n${summary}`) });
+    if (coordinator) reportMail(worker, coordinator, `${rv.report}\nревью не сошлось за ${rv.round} раунд(а):\n${summary}`,
+      { event: rv.attempt, subtype: 'blocking_finding', status: 'failed' });
     return { ok: true, verdict };
   }
 
@@ -1670,7 +2383,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (!r || r.archived) { stopReview(task, r ? 'чат ревьюера в архиве' : 'ревьюер не запущен или удалён'); continue; }
       }
       const reviewer = rv?.state === 'reviewing' && rv.reviewerSessionId && sessions.find(rv.reviewerSessionId);
-      if (!reviewer || reviewer.status === 'running' || sessions.isRunning(reviewer.id) || reviewer.queue?.length) continue;
+      if (!reviewer || reviewer.status === 'running' || sessions.isRunning(reviewer.id) || reviewer.queue?.length ||
+          planRecoveryOwner(reviewer) && (reviewer.acpRecovery || reviewer.interrupted)) continue;
       const since = rv.startedAt || 0;
       if (rv.attempt && reviewer.report?.reviewAttempt === rv.attempt && reviewer.report.at >= since) {
         reviewerDone(reviewer.report, reviewer).catch(() => {});
@@ -1766,7 +2480,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         '- After starting workers END YOUR TURN. The harness wakes you with a message for every worker report, question or escalation. Do not poll.',
         '- Use question_list and worker_inspect for technical questions. Answer through answer_question with the observed value, exact question ID, turn and plan_revision. User confirmations and conflicting evidence require a user decision.',
         '- Several repositories: one task per repository. Call workspace_list, then create one subtask per repo with task_create({ parent_id, workspace, ... }). Subtasks share the parent key, so every repo gets the same branch.',
-        '- Several target branches (task.targets): the work happens on targets[0]; once its commits exist call task_port({ task_id, target }) for every other target. One PR per repo per target.',
+        '- Several target branches (task.targets): work on targets[0]. Harness handles approved committed changes in the remaining targets after verification.',
         ...(parentTask ? [planSection(parentTask)] : []),
       ].join('\n');
     }
@@ -1819,8 +2533,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         `Task: ${key} - ${task.title} (task id ${task.id}). Commits from ${task.branch} are being cherry-picked onto ${portRec.branch} (target ${portRec.target}).`,
         `Working directory: ${s.cwd}.`,
         'Steps: run git status; resolve every conflict keeping the intent of the original change; git add the files;',
-        'run `git -c core.editor=true cherry-pick --continue` (repeat until the cherry-pick finishes; never abort or skip commits without asking);',
-        `run the project checks if any. Stay on this branch; do not push, merge or create pull requests. If you must write a commit message yourself, ${commitFormat}.`,
+        'call worker_done with what you changed. Harness verifies the staged paths and records the commit.',
+        'Stay on this branch and leave the cherry-pick in progress. Do not commit, push, merge, or create pull requests.',
         ...common,
       ].join('\n');
     }
@@ -1833,7 +2547,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       `Working directory: ${s.cwd}. Branch: ${s.branch || task.branch || '(current)'}. Base branch (primary target): ${task.targets[0]}.`,
       // started in the projects folder: the agent (/full-task) picks the repositories and makes the worktrees itself
       ...(s.atRoot
-        ? [`Ты — главный агент задачи в папке со всеми проектами (${s.cwd}). Определи затронутые репозитории по SDD/описанию задачи (или спроси через ask). Код правят разработчики, не ты: для каждого репозитория вызови mcp__harness__agent({ subagent_type: <агент-разработчик>, workspace: "<имя репозитория>", prompt: <самодостаточное задание> }) — harness создаст (или возьмёт готовое) рабочее дерево задачи в этом репозитории (<repo>-worktrees\\${key}, ветка ${git.sanitizeBranch(render(gitCfg().branchTemplate, { key, id: task.id }))} от ${task.targets[0]}), откроет там чат разработчика и вернёт его отчёт. Ревьюера запускай так же, с тем же workspace: он попадёт в то же дерево. Сам рабочие деревья не создавай и файлы в папке проектов не правь.${task.targets.length > 1 ? ` Другие целевые ветки (${task.targets.slice(1).join(', ')}) — task_port({ task_id: "${task.id}", target }) после того, как основная готова; не делай их отдельной разработкой.` : ''} После финального сообщения — worker_done.`]
+        ? [`Ты — главный агент задачи в папке со всеми проектами (${s.cwd}). Определи затронутые репозитории по SDD/описанию задачи (или спроси через ask). Код правят разработчики, не ты: для каждого репозитория вызови mcp__harness__agent({ subagent_type: <агент-разработчик>, workspace: "<имя репозитория>", prompt: <самодостаточное задание> }) — harness создаст (или возьмёт готовое) рабочее дерево задачи в этом репозитории (<repo>-worktrees\\${key}, ветка ${git.sanitizeBranch(render(gitCfg().branchTemplate, { key, id: task.id }))} от ${task.targets[0]}), откроет там чат разработчика и вернёт его отчёт. Ревьюера запускай так же, с тем же workspace: он попадёт в то же дерево. Сам рабочие деревья не создавай и файлы в папке проектов не правь. После финального сообщения — worker_done.`]
         : []),
       // for task commands that make their own worktree (/full-task): this one is it
       ...(s.inWorktree
@@ -1873,6 +2587,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       scheduler.note({ ...managed.plan, sessionId: managed.id }, s.acpRecovery ? 'Нужна сверка ACP' : 'Сверка ACP завершена, ожидается продолжение работы');
       return;
     }
+    if (managed && !stopped && (s.interrupted || s.startBlocked === 'reconciliation') && !reported) return;
     if (reviving) return; // the harness continues it by itself in a moment (sessions: revive)
     if (s.ephemeral && !reported && s.status === 'error') {
       const why = sessions.messages(s.id).filter((m) => m.kind === 'error').at(-1)?.text.split('\n')[0] || 'ошибка';
@@ -1928,7 +2643,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       // the agent-oriented hint goes only to a coordinator agent
       const lastError = sessions.messages(s.id).filter((m) => m.kind === 'error').at(-1)?.text.split('\n')[0];
       const text = `Агент ${label(s)} закончил ход, не вызвав worker_done (статус: ${s.status}${lastError ? `; причина: ${lastError}` : ''}).\nПоследний вывод: ${s.preview || '(нет)'}\nЧто можно: send_message(to: "${s.id}") — уточнить и продолжить; worker_inspect — посмотреть состояние; worker_stop + worker_retry — перезапустить; или сообщить пользователю (send_message to "user").`;
-      sessions.deliver(parent.id, { from: s.id, text: fromSession(s, text) });
+      reportMail(s, parent, text, { subtype: s.status === 'error' ? 'critical_error' : 'blocking_finding', event: 'no-report', report: false });
       return;
     }
     if (userFollowUp) return; // the user's own follow-up: they are in the chat already
@@ -1965,6 +2680,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   };
   sessions.hooks.turnStarted = (s) => {
     delete s.claimedFiles;
+    if (s.plan && !s.acpRecovery && s.startBlocked !== 'reconciliation' && sessions.hooks.delegationOwner(s)) {
+      scheduler.resume({ ...s.plan, sessionId: s.id });
+    }
+    if (scheduler.ownerPlan(s.id)) scheduler.wake();
     const p = s.worktreePath || s.cwd;
     if (p && db.worktreeMeta?.[wtKey(p)]?.sleeping) markWorktree(p, { sleeping: false }); // an agent at work wakes it
   };
@@ -2009,7 +2728,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (stillAuthorized && !stillAuthorized()) fail(401, 'Попытка MCP уже завершилась');
     const id = questionId || [...asking].find(([, ask]) => ask.sid === sid)?.[0];
     const record = store.messages(sid).find((m) => m.id === id && m.question?.source === 'harness');
-    if (record?.question.answer != null) return { done: true, answer: record.question.answer };
+    if (record?.question.answer != null) return { done: true, answer: record.question.answer,
+      ...(record.question.agentMessage ? { agentMessage: record.question.agentMessage } : {}) };
     if (record?.question.answered) return { done: true, answer: null, resolution: record.question.resolved };
     if (record && !record.question.optional && sessions.questionDeadline(record) <= Date.now()) {
       sessions.expireQuestion(sid, id);
@@ -2027,17 +2747,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           return;
         }
         const answer = ask.answer;
-        resolve({ done: answer !== null || !asking.has(id), answer, ...(ask.resolution ? { resolution: ask.resolution } : {}) });
+        resolve({ done: answer !== null || !asking.has(id), answer,
+          ...(ask.agentMessage ? { agentMessage: ask.agentMessage } : {}), ...(ask.resolution ? { resolution: ask.resolution } : {}) });
       };
       const timer = setTimeout(finish, Math.min(Math.max(Number(timeoutMs) || 0, 0), 60000));
       ask.waiters.add(finish);
     }));
   }
 
-  sessions.hooks.takeAnswer = (s, { questionId, text }) => {
+  sessions.hooks.takeAnswer = (s, { questionId, text, agentMessage }) => {
     const ask = asking.get(questionId);
     if (!ask || ask.sid !== s.id || ask.answer !== null || Date.now() >= ask.until) return false;
     ask.answer = text;
+    ask.agentMessage = agentMessage;
     asking.delete(questionId);
     for (const finish of [...ask.waiters]) finish();
     return true;
@@ -2058,17 +2780,26 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     });
   }
 
+  function deliverQuestion(target, origin, msg, { planRevision, subtype = 'blocking_question' } = {}) {
+    if (mailClosed(target) || target.report || blindRoundOpen(origin) || target.blindReview) return;
+    const metadata = mailMetadata(origin, 'question', subtype, { originSessionId: origin.id, questionId: msg.id,
+      expectedTurn: msg.turn, planRevision, options: msg.question.options?.map((option) => option.label),
+      deadlineAt: sessions.questionDeadline(msg) });
+    return queueAgentMail(target, origin, msg.question.text, metadata, mailId('question', msg.id, target.id),
+      { question: true, questionWake: msg.id });
+  }
+
   function forwardQuestion(s, msg, restoring = false) {
     if (msg.question.source === 'routing') return false;
     const parent = s.parentId && sessions.find(s.parentId);
-    const activeParent = parent && !parent.archived;
+    const activeParent = !mailClosed(parent) && !parent.report && !blindRoundOpen(s) && !parent.blindReview;
     const authority = msg.question.authority ?? (s.plan && { kind: 'user' });
     if (msg.question.optional) {
       if (activeParent) sessions.mirrorQuestion(parent.id, msg);
       if (!activeParent || authority?.kind === 'user') notifyQuestionOwner(s, msg);
       return Boolean(activeParent && authority?.kind !== 'user');
     }
-    if (questionTimers.has(msg.id)) return Boolean(activeParent);
+    if (questionTimers.has(msg.id)) return Boolean(activeParent && authority?.kind !== 'user');
     const deadlineAt = sessions.questionDeadline(msg);
     if (deadlineAt <= Date.now()) {
       sessions.expireQuestion(s.id, msg.id);
@@ -2095,14 +2826,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const deliver = () => {
       const currentParent = sessions.find(parent.id);
       try {
-        if (!currentParent || currentParent.archived) notifyQuestionOwner(s, msg);
-        else {
-          const options = question.options?.length ? `\nOptions: ${question.options.join(', ')}` : '';
-          sessions.deliver(parent.id, {
-            from: s.id, question: true, questionWake: msg.id,
-            text: fromSession(s, `Question: ${question.text}${options}\nAnswer through answer_question with session_id=${s.id}, question_id=${question.id}, expected_turn=${question.turn}.`),
-          });
-        }
+        if (!deliverQuestion(currentParent, s, msg)) notifyQuestionOwner(s, msg);
       } catch {
         if (!currentParent?.questionWakes?.[msg.id]) notifyQuestionOwner(s, msg);
       }
@@ -2159,9 +2883,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
    * A call of another session waits for this one (worker_run / agent): a message to it ends that call now, the sender
    * reads the reply next turn, not after a whole run — the same thing a person's own writing does to a coordinator.
    */
-  function releaseCall(s) {
+  function releaseCall(s, childId) {
     // nothing reports within the turn: the call has no result left to hand over, its end is only the turn's own
-    const kids = db.sessions.filter((x) => x.awaitedBy === s.id && !x.report);
+    const kids = db.sessions.filter((x) => x.id === childId && x.awaitedBy === s.id && !x.report);
     if (s.report || !kids.length) return false;
     for (const k of kids) {
       sessions.update(k.id, { awaitedBy: null, askedParent: true, released: true });
@@ -2525,9 +3249,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_read_source',
-      description: 'Read a bound task, PR or document, or use operations to list grants and operation to run one by ID. An MCP resource read requires an exact URL in the grant scope. A verification returns a literal passed boolean when the result is conclusive.',
+      description: 'Read a bound task, PR or exact document with the existing approved connection. For standalone approved resources, pass the exact URL as kind=document. Use operations to list grants and operation for an explicit grant ID or verification.',
       inputSchema: { ...obj({ kind: str('Source kind', { enum: ['task', 'pr', 'document', 'operations', 'operation'] }),
-        address: str('Exact document URL from the task inventory, or the exact resource URL for a standalone grant'),
+        address: str('Exact document URL from the task inventory or a standalone resource grant'),
         operation: str('Approved operation ID, only for kind=operation') }, ['kind']), additionalProperties: false },
       run: workflowReadSource,
     },
@@ -2565,20 +3289,21 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         status: str('new status', { enum: ['backlog', 'todo', 'in_progress', 'review', 'done'] }),
         priority: str('low | medium | high', { enum: ['low', 'medium', 'high'] }), comment: str('text appended to the task log'),
       }, ['id']),
-      run: (a, c) => {
+      run: async (a, c) => {
         const task = tasks.get(a.id);
         const w = activeWorker(task);
         if (c && w && w.id !== c.id && w.parentId !== c.id) fail(409, `задача ${task.id} занята её активным агентом ${w.id}`);
         const patch = {};
         for (const k of ['title', 'description', 'status', 'priority', 'comment']) if (a[k] != null) patch[k] = a[k];
+        if (patch.status === 'done' && managedDelivery(task)) await delivery.canMarkDone(task);
         return tasks.update(task.id, patch, c?.id || 'user');
       },
     },
     {
       name: 'task_port',
-      description: 'Cherry-pick the task branch into another target branch (new worktree). Clean: done. Conflict: a worker is started to resolve it and reports like any worker.',
-      inputSchema: obj({ task_id: str('task id'), target: str('target branch, one of task.targets[1..]'), agent: str('agent for a conflict-resolving worker') }, ['task_id', 'target']),
-      run: (a, c) => port(tasks.get(a.task_id), a.target, { agent: a.agent }, c),
+      description: 'Cherry-pick the exact task commits into another target branch. A clean pick still requires target verification.',
+      inputSchema: obj({ task_id: str('task id'), target: str('target branch, one of task.targets[1..]'), workspace_id: str('task repository workspace ID'), agent: str('agent for a conflict-resolving worker') }, ['task_id', 'target']),
+      run: (a, c) => port(tasks.get(a.task_id), a.target, { agent: a.agent, workspaceId: a.workspace_id }, c),
     },
     {
       name: 'worker_start',
@@ -2652,52 +3377,85 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       name: 'worker_list',
       description: 'Your workers (direct children, also in other worktrees): status, task, worktree, persistent flag and last output. Do not poll it in a loop: the harness wakes you.',
       inputSchema: obj({}),
-      run: (_, c) => (c ? sessions.children(c.id) : sessions.list().filter((s) => s.role === 'worker')).map(sessionInfo),
+      run: (_, c) => (c ? sessions.children(c.id).filter((child) => !blindRoundOpen(child)) : sessions.list().filter((s) => s.role === 'worker')).map(sessionInfo),
     },
     {
       name: 'send_message',
-      description: 'Send a message to a session id, "parent", "user" or a group of your workers: "@all" (live), "@idle", "@worktree:<path>" (every session in that worktree). Any chat is reachable, not only your own workers — a session of another person or worktree gets it as a message from you. Wakes the target; a working one gets it at the end of its turn — at once when it only waits for its sub-agents.',
-      inputSchema: obj({ to: str('session id | "parent" | "user" | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text') }, ['to', 'body']),
-      run: (a, c) => {
-        if (c) sessions.flag(c.id, 'communicated');
-        // more work for its own settled helper: the next result goes to the parent as a message, as the first one did
-        // (it had no caller left to hear it: a re-tasked reviewer's answer reached nobody). A helper still waited for by
-        // a call of the parent keeps the mark: the message to it ends that call (sessions.deliver)
-        const retask = (t) => { if (c && t.parentId === c.id && t.report) sessions.update(t.id, { report: null, askedParent: true }); };
-        if (String(a.to).startsWith('@')) {
-          if (c?.plan || c?.role === 'reviewer' || c?.readOnly) fail(403, 'групповые сообщения запрещены в этой роли');
-          const targets = groupTargets(a.to, c);
-          const recipients = c ? targets.filter((t) => !t.blindReview) : targets;
-          for (const t of recipients) { retask(t); sessions.deliver(t.id, { from: c?.id ?? 'user', text: c ? fromSession(c, a.body) : a.body }); }
-          return { delivered: recipients.map((t) => t.id) };
-        }
+      description: 'Queue an agent message or publish to the user inbox. Returns acceptance and current receipts, one per broadcast target. Informational messages follow FIFO. Structured findings, dependencies and proposals in the same work can reach the next safe boundary. This does not grant write or decision authority. To answer a question use answer_question with its origin session, question and turn.',
+      inputSchema: { ...obj({ to: str('session id | "parent" | "user" | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
+        subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries') }, ['to', 'body']),
+        additionalProperties: false },
+      run: (a, c, scoped) => {
+        if (Object.keys(a).some((key) => !['to', 'body', 'subtype', 'client_op_id'].includes(key))) fail(400, 'Неизвестный параметр сообщения');
+        if (!a.body.trim() || Buffer.byteLength(a.body) > 16000) fail(400, 'Нужен текст сообщения до 16000 байт');
+        if (a.client_op_id != null && !/^[\w.:-]{1,100}$/.test(a.client_op_id)) fail(400, 'Некорректный client_op_id');
+        const subtype = a.subtype ?? 'info';
+        if (!c && subtype !== 'info') fail(403, 'Для служебного типа сообщения нужна сессия агента');
+        const sender = c?.id ?? 'user';
+        const metadata = c && mailMetadata(c, 'message', subtype);
+        const op = a.client_op_id ?? newId('m');
+        const idFor = (target) => mailId(sender, op, target);
+        const routeKey = mailId('payload', subtype, a.body);
         const parent = a.to === 'parent' && c?.parentId ? sessions.find(c.parentId) : null;
         if (a.to === 'user' || (a.to === 'parent' && !parent)) {
-          notify({ kind: 'info', sessionId: c?.id ?? null, taskId: c?.taskId ?? null, text: a.body });
-          return { delivered: 'user' };
+          if (a.to === 'parent' && c?.parentId) fail(409, 'Чат координатора закрыт');
+          const id = idFor('user');
+          let entry = db.notifications.find((item) => item.id === id);
+          if (entry && (entry.text !== a.body || (entry.agentMessage?.subtype ?? 'info') !== subtype)) fail(409, 'client_op_id уже занят другим сообщением');
+          if (!entry) {
+            if (c) countMail(sender);
+            entry = notify({ id, kind: subtype === 'critical_error' ? 'error' : 'info', sessionId: c?.id ?? null,
+              taskId: c?.taskId ?? null, text: a.body, agentMessage: metadata, durable: true });
+          }
+          if (c) sessions.flag(c.id, 'communicated');
+          return { accepted: true, target: 'user', receipt: { id: entry.id, state: 'published', at: entry.at } };
         }
-        const target = parent || sessions.find(a.to) || fail(404, `сессия ${a.to} не найдена`);
-        if ((c?.plan || c?.role === 'reviewer' || c?.readOnly) && target.id !== c.parentId &&
-            (!c.plan || target.plan?.planId !== c.plan.planId)) fail(403, 'адресат вне области текущей работы');
-        if (c && target.blindReview) fail(403, 'Независимый ревьюер получает только постановку, критерии и снимок');
-        // a session the caller did not start: another person's chat, a sibling's, a nested one. Writing to it is not
-        // running work in its name — it gets the text as a message from the sender, whoever that is. Only a hidden
-        // sub-agent cannot be written to directly (the rule is the parent chat's).
-        if (!c || target.id !== c.id) {
-          if (target.virtual && target.parentId !== c?.id) fail(409, `${target.id} — внутренний субагент, писать можно в его родительский чат`);
-          if (target.kind === 'terminal') fail(400, `${target.id} — терминал, а не чат агента`);
-          retask(target);
-          const r = sessions.deliver(target.id, { from: c?.id ?? 'user', text: c ? fromSession(c, a.body) : a.body, options: { midTurn: () => (target.awaitedBy && sessions.find(target.awaitedBy) ? releaseCall(sessions.find(target.awaitedBy)) : false) } });
-          return { delivered: target.id, queued: r.queued };
+        const send = (target, group = false) => {
+          if (target.id === c?.id) fail(400, 'нельзя написать самому себе');
+          if (target.blindReview || blindRoundOpen(c)) fail(403, 'Обмен с независимым ревьюером закрыт');
+          if ((c?.plan || c?.role === 'reviewer' || c?.readOnly) && target.id !== c.parentId &&
+              (!c.plan || target.plan?.planId !== c.plan.planId)) fail(403, 'адресат вне области текущей работы');
+          if (subtype !== 'info' && !relatedMail(c, target)) fail(403, 'Служебное сообщение должно относиться к общей работе');
+          const id = idFor(target.id);
+          const previous = sessions.readDelivery(target.id, id);
+          if (previous) {
+            if (!sessions.readDelivery(target.id, id, routeKey)) fail(409, 'client_op_id уже занят другим сообщением');
+            return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued };
+          }
+          const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
+          if (mailClosed(target) || target.report && !retask) fail(409, 'Адресат завершил работу или чат закрыт');
+          if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
+          if (c) countMail(sender);
+          const result = c ? queueAgentMail(target, c, a.body, metadata, id, { routeKey })
+            : sessions.deliver(target.id, { from: 'user', text: a.body, clientMessageId: id, routeKey, deliveryMode: 'queue' });
+          if (retask) sessions.update(target.id, { report: null, askedParent: true });
+          if (metadata?.priority === 'important' && target.awaitedBy === c?.id) releaseCall(c, target.id);
+          return { accepted: true, target: target.id, receipt: result.receipt, queued: result.queued };
+        };
+        if (a.to.startsWith('@')) {
+          if (c?.plan || c?.role === 'reviewer' || c?.readOnly) fail(403, 'групповые сообщения запрещены в этой роли');
+          const team = scoped ? new Set(descendants(c).map((session) => session.id)) : null;
+          const targets = groupTargets(a.to, c).filter((target) => !team || team.has(target.id)).map((target) => {
+            try { return send(target, true); }
+            catch (error) { return { accepted: false, target: target.id, state: 'rejected', code: error.status ?? 500, reason: error.status ? error.message : 'Не удалось сохранить сообщение' }; }
+          });
+          if (targets.some((target) => target.accepted) && c) sessions.flag(c.id, 'communicated');
+          return { accepted: targets.some((target) => target.accepted), target: a.to, targets };
         }
-        fail(400, 'нельзя написать самому себе');
+        const result = send(parent || sessions.find(a.to) || fail(404, `сессия ${a.to} не найдена`));
+        if (c) sessions.flag(c.id, 'communicated');
+        return result;
       },
     },
     {
       name: 'worker_inspect',
       description: 'State of one of your workers without waiting: status, activity, branch, dirty files, commits ahead, diff stat vs its base, last answer, worker_done report. Use it instead of polling worker_list.',
       inputSchema: obj({ session_id: str('worker session id') }, ['session_id']),
-      run: (a, c) => inspectWorker(ownDescendant(c, a.session_id)),
+      run: (a, c) => {
+        const worker = ownDescendant(c, a.session_id);
+        if (c && blindRoundOpen(worker)) fail(403, 'Отчёт независимого ревьюера закрыт до завершения раунда');
+        return inspectWorker(worker);
+      },
     },
     {
       name: 'worker_stop',
@@ -2736,6 +3494,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const scope = c?.plan && scheduler.assert({ ...c.plan, sessionId: c.id });
         const ownedPlan = c && scheduler.ownerPlan(c.id);
         return db.sessions.flatMap((session) => {
+          if (c && session.id !== c.id && blindRoundOpen(session)) return [];
           const direct = !c || session.parentId === c.id || session.id === c.id;
           const sameScope = scope && session.plan?.planId === scope.plan.id && session.workspaceId === scope.node.workspaceId;
           const currentPlan = scope?.plan || ownedPlan || (!c && scheduler.get(session.plan?.planId, session.plan?.nodeId)?.plan);
@@ -2763,9 +3522,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (!worker || (c && worker.parentId !== c.id)) fail(403, 'На вопрос может ответить пользователь или координатор этого чата');
         const msg = store.messages(worker.id).find((m) => m.id === a.question_id && m.question);
         if (!msg) fail(404, 'Вопрос не найден');
-        if (a.expected_turn == null && !worker.plan) fail(400, 'Нужен expected_turn');
+        if (c && blindRoundOpen(worker)) fail(403, 'На вопрос независимого ревьюера отвечает пользователь');
         const duplicate = !!msg.question.answered;
         if (c && (msg.question.authority?.kind === 'user' || (!msg.question.authority && worker.plan))) fail(403, 'Решение должен подтвердить пользователь');
+        if (a.expected_turn == null && (c || !worker.plan)) fail(400, 'Нужен expected_turn');
         if (c && msg.question.authority?.kind === 'technical') {
           const { plan } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
           if (a.plan_revision !== plan.revision || a.plan_revision !== msg.question.authority.revision) fail(409, 'Нужна актуальная ревизия плана');
@@ -2778,19 +3538,44 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             }
           }
         }
-        const result = sessions.answerQuestion(worker.id, { questionId: a.question_id, answer: a.answer, expectedTurn: a.expected_turn ?? msg.turn, skip: a.skip }, c?.id ?? 'user');
+        const agentMessage = c && mailMetadata(c, 'answer', 'addressed_answer', { originSessionId: worker.id,
+          questionId: msg.id, expectedTurn: msg.turn, planRevision: msg.question.authority?.revision });
+        const result = sessions.answerQuestion(worker.id, { questionId: a.question_id, answer: a.answer, expectedTurn: a.expected_turn ?? msg.turn, skip: a.skip },
+          c?.id ?? 'user', { agentMessage });
         return worker.plan ? { id: a.question_id, state: 'queued', ...(duplicate ? { duplicate: true } : {}) } : result;
       },
     },
     {
       name: 'ask',
-      description: 'Ask your coordinator or user. Use blocking:false for an optional question, get its ID immediately and continue independent work. With blocking:true (default), wait for the addressed answer.',
+      description: 'Ask your coordinator or user. Use blocking:false for an optional question. For a confirmed requirements conflict in managed work use subtype=requirements_conflict and the current expected_revision of the work owner. Only the addressed user answer releases that hold.',
       inputSchema: obj({ question: str('the question'), options: strArr('suggested answers'), blocking: { type: 'boolean', description: 'false sends an optional question and returns immediately' },
+        subtype: str('requirements conflict, requires the owner decision', { enum: ['requirements_conflict'] }),
+        expected_revision: { type: 'number', description: 'current native work revision of the coordinator or this chat' },
         answer_authority: str('user confirmation or evidence-based technical answer', { enum: ['user', 'technical'] }),
         fact_key: str('literal report key; each source reports one line key: value'), source_nodes: strArr('DAG IDs of independent evidence sources') }, ['question']),
       run: (a, c) => {
-        if (typeof a.question !== 'string' || !a.question.trim()) fail(400, 'question: the question text is required');
+        if (typeof a.question !== 'string' || !a.question.trim() || Buffer.byteLength(a.question) > 16000) fail(400, 'Нужен вопрос до 16000 байт');
         const optional = a.blocking === false;
+        if (a.subtype === 'requirements_conflict') {
+          if (optional || a.answer_authority === 'technical') fail(400, 'Противоречие требует решения пользователя');
+          const owner = conflictOwner(c);
+          if (!owner) fail(403, 'У сессии нет текущей управляемой постановки');
+          const record = native.state(owner);
+          if (!Number.isSafeInteger(a.expected_revision) || a.expected_revision !== record.revision ||
+              ['done', 'failed'].includes(record.phase)) fail(409, 'Нужна актуальная ревизия постановки');
+          let msg = record.conflict?.questionId && sessions.messages(owner.id).find((item) => item.id === record.conflict.questionId && !item.question?.answered);
+          if (msg) {
+            if (msg.question.text !== a.question.trim()) fail(409, 'У постановки уже есть открытое противоречие');
+          } else {
+            countMail(c.id);
+            msg = sessions.openQuestion(owner.id, a.question, a.options, { authority: { kind: 'user' } });
+            native.holdConflict(owner, msg, record.revision);
+          }
+          forwardQuestion(owner, msg);
+          sessions.flag(c.id, 'communicated');
+          return { accepted: true, target: 'user', delivered: 'user', originSessionId: owner.id, questionId: msg.id,
+            expectedTurn: msg.turn, waitMs: 0, note: 'Дождись адресного решения пользователя. Управляемые записи и приёмка приостановлены.' };
+        }
         if (!optional && routedCoordinator(c) && c.launcherId === 'gigacode' && !scheduler.ownerPlan(c.id)) {
           const messages = sessions.messages(c.id);
           if (inspectBrief(c, messages) && messages.some((m) => m.kind === 'question' && m.question?.source === 'harness' &&
@@ -2819,6 +3604,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           }
           authority = { kind: 'technical', key, sourceNodes, revision: plan.revision };
         } else if (a.answer_authority === 'user' || c.plan) authority = { kind: 'user' };
+        countMail(c.id);
         const msg = sessions.openQuestion(c.id, a.question, options, { optional, authority });
         const deadlineAt = msg.questionDeadlineAt;
         const pendingSource = authority?.kind === 'technical' && authority.sourceNodes.some((id) =>
@@ -2826,7 +3612,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const waitMs = optional || pendingSource || !askWaitMs() ? 0 : Math.max(0, deadlineAt - Date.now());
         if (waitMs) asking.set(msg.id, { sid: c.id, until: deadlineAt, answer: null, waiters: new Set() });
         const delivered = forwardQuestion(c, msg) ? c.parentId : 'user';
-        return { delivered, note, waitMs, ...(deadlineAt ? { deadlineAt } : {}), questionId: msg.id, ...(optional ? { blocking: false, expectedTurn: msg.turn } : {}) };
+        return { delivered, note, waitMs, ...(deadlineAt ? { deadlineAt } : {}), questionId: msg.id, expectedTurn: msg.turn,
+          ...(optional ? { blocking: false } : {}) };
 
       },
     },
@@ -2836,6 +3623,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       inputSchema: obj({ summary: str('what changed, evidence, open blockers'), status: str('done | failed', { enum: ['done', 'failed'] }), attemptId: str('assigned plan attempt'), criteria: strArr('completed acceptance criteria'), reviewAttempt: str('assigned review round'), verdict: str('review verdict'), findings: { type: 'array', items: { type: 'object' } } }, ['summary', 'status']),
       run: async (a, c) => {
         if (!c) fail(400, 'worker_done вызывается только из сессии harness (заголовок x-harness-session)');
+        if (a.status === 'done') assertWorkUnblocked(c);
         if (!sessions.isRunning(c.id) && (sessions.executionQueued(c.id) || c.status === 'stopped' && !c.turnCount && c.queue?.length)) {
           fail(409, 'Исполнитель ещё не начал рабочий ход');
         }
@@ -2845,29 +3633,41 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (a.status === 'done' && ownedPlan?.nodes.some((node) => node.state !== 'accepted')) fail(409, 'у плана остались непринятые узлы');
         if (c.ephemeral && !c.plan) {
           const earlier = c.report;
+          if (earlier?.turn != null && earlier.turn === c.turnCount) return { ok: true, duplicate: true };
           sessions.flag(c.id, 'reported');
           sessions.setStatus(c.id, a.status);
           if (earlier) {
             // reported again (a short probe first, the full result now): the caller's wait is over — the update comes as a message
-            sessions.update(c.id, { report: { status: a.status, summary: a.summary, at: Date.now() } });
+            sessions.update(c.id, { report: { status: a.status, summary: a.summary, turn: c.turnCount, at: Date.now() } });
             const parent = c.parentId && sessions.find(c.parentId);
-            if (parent) sessions.deliver(parent.id, { from: c.id, text: fromSession(c, `Updated result (${a.status}):\n${clipResult(a.summary, c.id)}`), report: true });
-            return { ok: true, note: 'the updated result was sent to the caller as a message' };
+            const receipt = parent && reportMail(c, parent, a.summary, { status: a.status });
+            return { ok: true, ...(receipt?.receipt ? { receipt: receipt.receipt } : {}) };
           }
           settleRun(sessions.get(c.id), { status: a.status, summary: a.summary });
           return { ok: true };
         }
         if (c.role === 'reviewer') return reviewerDone(a, c);
         const assigned = c.taskId && tasks.find(c.taskId);
+        const assertTaskOwner = () => {
+          const current = assigned && tasks.find(assigned.id);
+          if (assigned && (!current || current.assigneeSessionId !== c.id && !current.ports.some((port) => port.sessionId === c.id))) {
+            fail(409, 'сессия больше не владеет задачей');
+          }
+        };
+        assertTaskOwner();
+        const duplicate = c.report?.turn != null && c.report.turn === c.turnCount && !(assigned && delivery.sourceChanged(assigned));
+        if (!c.plan && duplicate) return { ok: true, duplicate: true };
         if (c.plan) {
           const { node } = scheduler.assert({ ...c.plan, sessionId: c.id });
           if (a.attemptId !== c.plan.attemptId) fail(409, 'отчёт не относится к текущей попытке плана');
+          if (duplicate) return { ok: true, duplicate: true };
           if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) return { ok: true, duplicate: true, state: node.state };
           if (a.status === 'done' && !node.acceptance.every((rule) => a.criteria?.includes(rule))) fail(409, 'в отчёте отсутствуют обязательные критерии');
           if (a.status === 'failed') settlePlan(c, 'failed', null, a.summary);
           else if (node.access === 'read') {
-            sessions.flag(c.id, 'reported');
             const current = await candidateEvidence(c.cwd, gitCfg().excludeFromCommit).catch(() => null);
+            assertTaskOwner();
+            sessions.flag(c.id, 'reported');
             if (current?.fingerprint !== c.plan.baseline?.fingerprint) {
               settlePlan(c, 'blocked', null, 'Снимок чтения изменился во время работы');
               return { ok: true, state: 'blocked' };
@@ -2886,33 +3686,45 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
               try {
                 await scopedCandidate(c, node, { cwd: c.cwd, ...await candidateEvidence(c.cwd, gitCfg().excludeFromCommit) });
               } catch (error) {
+                assertTaskOwner();
                 sessions.flag(c.id, 'reported');
                 settlePlan(c, 'blocked', null, error.message);
                 return { ok: true, state: 'blocked', reason: error.message };
               }
             }
+            assertTaskOwner();
             settlePlan(c, 'verifying');
           }
         }
-        if (assigned && !assigned.ports.some((port) => port.sessionId === c.id) && assigned.assigneeSessionId !== c.id) {
-          fail(409, 'сессия больше не владеет задачей');
-        }
+        assertTaskOwner();
         if (assigned?.checks?.state === 'running' && assigned.checks.workerSessionId === c.id) {
           return { ok: true, checks: 'running', duplicate: true };
         }
         if (assigned && (reviewStarts.has(assigned.id) || (assigned.review?.state === 'reviewing' && assigned.review.workerSessionId === c.id))) {
           return { ok: true, review: 'reviewing', duplicate: true };
         }
-        sessions.update(c.id, { report: { status: a.status, summary: a.summary, at: Date.now() } }); // picked up after a restart
-        reportToAsker(c, a);
+        const pendingDelivery = assigned && managedDelivery(assigned) && a.status === 'done';
+        sessions.update(c.id, { report: pendingDelivery ? null : { status: a.status, summary: a.summary, turn: c.turnCount, at: Date.now() } });
         const status = a.status;
         sessions.flag(c.id, 'reported');
         sessions.setStatus(c.id, status);
         const task = c.taskId ? tasks.find(c.taskId) : null;
         const portRec = task?.ports.find((p) => p.sessionId === c.id);
         if (portRec) {
-          savePort(task, { ...portRec, status });
-          tasks.addLog(task.id, c.id, `Перенос в ${portRec.target}: ${status === 'done' ? 'конфликты разобраны' : 'не удалось'}`, 'port', { target: portRec.target, status, summary: a.summary });
+          let settled = { ...portRec, status: 'failed' };
+          if (status === 'done') {
+            try { settled = await verifyPortResult(task, portRec); }
+            catch (error) {
+              sessions.setStatus(c.id, 'failed');
+              savePort(task, { repoId: portRec.repoId, target: portRec.target, fingerprint: portRec.fingerprint, status: 'blocked', reason: error.message });
+              throw error;
+            }
+          }
+          savePort(task, settled);
+          const outcome = settled.status === 'clean' ? 'конфликты разобраны' : settled.status === 'conflict' ? 'следующий конфликт' : 'не удалось';
+          tasks.addLog(task.id, c.id, `Перенос в ${portRec.target}: ${outcome}`, 'port', { target: portRec.target, status: settled.status, summary: a.summary });
+          if (managedDelivery(task) && settled.status === 'clean') delivery.portSettled(task);
+          if (managedDelivery(task) && status === 'done') return { ok: true, state: settled.status === 'clean' ? 'targets_pending' : settled.status };
         } else if (task) {
           // board.onWorkerDone "stay" (default): the card keeps its column, the agent badge shows the outcome
           if (config.board?.onWorkerDone === 'review') tasks.update(task.id, { status: status === 'done' ? 'review' : 'todo' }, c.id);
@@ -2936,10 +3748,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   ];
 
   function assertVerificationScope(worker) {
+    assertWorkUnblocked(worker);
     if (worker.archived || worker.stopping || worker.status === 'stopped' || worker.continuityRootId) fail(409, 'Попытка исполнителя остановлена');
     if (worker.plan) {
       const { node } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
-      if (!['running', 'verifying'].includes(node.state)) fail(409, 'Попытка узла уже завершена');
+      if (!['running', 'verifying'].includes(node.state) &&
+          !(node.state === 'recovering' && ['verification', 'interrupted', 'queued'].includes(node.recovery?.kind))) {
+        fail(409, 'Попытка узла уже завершена');
+      }
     }
     const task = worker.taskId && tasks.find(worker.taskId);
     if (task?.assigneeSessionId && task.assigneeSessionId !== worker.id) fail(409, 'Исполнитель больше не владеет задачей');
@@ -2966,6 +3782,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   sessions.hooks.stopRequested = (worker) => {
+    if (worker.plan && !sessions.isRunning(worker.id) && sessions.hooks.delegationOwner(worker)) {
+      settlePlan(worker, 'cancelled', null, 'Исполнитель остановлен пользователем');
+    }
     if (documentCycle(worker) || worker.sddParticipant) sdd.stop(worker);
     if (!nativeWork(worker)) return;
     const repair = native.repair(worker);
@@ -3072,6 +3891,21 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const confirmed = await native.readyToFinish(worker);
     if (confirmed !== record) fail(409, 'Попытка изменилась во время приёмки');
     if (node && !node.acceptance.every((criterion) => args.criteria?.includes(criterion))) fail(409, 'В отчёте отсутствуют критерии узла');
+    if (task && managedDelivery(task)) {
+      const proof = confirmed.verification;
+      const originals = proof.candidate ? [proof.candidate] : proof.trees ?? [];
+      const committed = await commitDeliveryCandidates(task, worker, originals, () => native.state(worker) === confirmed);
+      if (committed.some((item, index) => item.head !== originals[index].head)) {
+        native.committed(worker, confirmed);
+        return { ok: true, state: 'implementation_committed', nextAction: 'Повтори workflow_begin_verify и проверку на зафиксированном HEAD, затем worker_done.' };
+      }
+      await delivery.start(task, worker, committed, { nativeId: proof.id, args });
+      return { ok: true, state: 'targets_pending', verification: proof.trust };
+    }
+    return commitNativeFinish(args, worker, task, confirmed);
+  }
+
+  function commitNativeFinish(args, worker, task, confirmed) {
     sessions.flag(worker.id, 'reported');
     sessions.update(worker.id, { report: { status: 'done', summary: args.summary, at: Date.now() } });
     native.mark(worker, 'done');
@@ -3080,7 +3914,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     settlePlan(worker, 'accepted', { summary: args.summary, candidates: [confirmed.verification.candidate].filter(Boolean),
       checks: confirmed.verification.items, trust: confirmed.verification.trust });
     const leader = worker.parentId && sessions.find(worker.parentId);
-    if (leader) sessions.deliver(leader.id, { from: worker.id, report: true, text: fromSession(worker, args.summary) });
+    if (leader) reportMail(worker, leader, args.summary, { subtype: worker.plan ? 'dependency_result' : 'ordinary_report', status: 'done' });
     return { ok: true, state: 'done', verification: confirmed.verification.trust };
   }
 
@@ -3104,8 +3938,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (!(own || directTask || childOwns || workspaceTask)) fail(403, 'MCP task is outside this session scope');
     }
     if (name === 'task_create' && args.parent_id && args.parent_id !== actor.taskId) fail(403, 'MCP parent task is outside this session scope');
-    if (name === 'mcp_enable' && (!canRequestMcp(config, actor, args.server) || config.orchestration?.subagentMcpExclude?.includes(args.server))) fail(403, 'MCP server is unavailable for this session');
-    if (name === 'send_message' && !['parent', 'user', '@all', '@idle'].includes(args.to)) {
+    if (name === 'mcp_enable' && !canRequestMcp(config, actor, args.server)) fail(403, 'MCP server is unavailable for this session');
+    if (name === 'send_message' && !['parent', 'user', '@all', '@idle'].includes(args.to) && !args.to.startsWith('@worktree:')) {
       const recipients = descendants(actor);
       const parent = actor.parentId && sessions.find(actor.parentId);
       if (!(args.to === parent?.id || recipients.some((child) => child.id === args.to) ||
@@ -3126,7 +3960,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     let task = null;
     let portRec = null;
     for (const t of db.tasks) {
-      portRec = t.ports.find((p) => samePath(p.cwd, dir) || (st.branch && p.branch === st.branch));
+      portRec = t.ports.findLast((p) => p.cwd && samePath(p.cwd, dir));
       if (portRec) {
         task = t;
         break;
@@ -3160,6 +3994,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       taskId: task?.id ?? null,
       key,
       branch: st.branch,
+      ...(task && managedDelivery(task) ? { head: await git.resolveCommit(dir, 'HEAD') } : {}),
       base,
       // no task key: empty (the agent writes the message, /api/git/generate) — never the branch name and a file list
       commit: task ? { title: title(g.commitTitleTemplate), body: [summary, files].filter(Boolean).join('\n\n') } : { title: '', body: '' },
@@ -3188,13 +4023,25 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     preamble,
     resumeReviews,
     resumeChecks,
-    wakePlans: () => scheduler.wake(),
-    resumePlans: () => {
-      native.recover();
-      sdd.recover();
-      scheduler.recover((node) => node.sessionId && !sessions.find(node.sessionId) ? 'missing' : null);
-      for (const worker of db.sessions.filter(nativeWork)) deliverWorkflowRepair(worker);
+    delivery,
+    resumeTargetDelivery() {
+      delivery.resume();
+      for (const task of db.tasks) {
+        const worker = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
+        if (!managedDelivery(task) || delivery.hasRun(task) || !worker || nativeWork(worker) || worker.status === 'stopped') continue;
+        const reviewRequired = worker.plan?.access === 'write' || config.orchestration?.reviewMode === 'harness';
+        const review = task.review;
+        if (reviewRequired) {
+          if (review?.state === 'approved' && review.workerSessionId === worker.id) {
+            startLegacyDelivery(task, worker, { args: { summary: review.report }, review: 'APPROVED', reviewAttempt: review.attempt }, review.candidates);
+          }
+        } else if (task.checks?.state === 'passed' && task.checks.workerSessionId === worker.id) {
+          startLegacyDelivery(task, worker, { args: { summary: task.checks.summary } }, task.checks.evidence);
+        }
+      }
     },
+    wakePlans: () => scheduler.wake(),
+    resumePlans: () => sessions.hooks.reconcilePlanRecovery(),
     setApprovalDelegation(id, enabled) {
       const s = sessions.get(id);
       if (s.parentId || s.kind !== 'chat' || s.archived) fail(400, 'делегирование доступно в ведущем чате');
@@ -3213,6 +4060,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     /** The first message a task worker would get (no preamble): the handoff preview. */
     previewTaskPrompt: (task, { agent, cwd, notes = '' }) => taskPrompt(task, { id: '', agent, cwd, branch: '', workspaceId: task.workspaceId ?? null, settingsPath: '', approvalMode: null }, { notes }),
     port: (taskId, target, o) => port(tasks.get(taskId), target, o, null),
+    recordPortCommit,
     waitRun,
     askWait,
     resumeWaits,
@@ -3247,6 +4095,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (caller?.continuityRootId) fail(409, 'Эта попытка закрыта. Используйте текущую сессию чата');
       const a = args ?? {};
       checkArgs(tool.inputSchema, a);
+      if (['worker_start', 'worker_run', 'agent', 'submit_plan', 'revise_plan', 'worktree_claim', 'task_port'].includes(name)) {
+        assertWorkUnblocked(caller);
+      }
       if (nativeWork(caller) && ['task_update', 'task_create', 'mcp_enable'].includes(name)) fail(403, 'Автоматические побочные действия вне нативного workflow запрещены');
       if (nativeWork(caller) && ['worker_start', 'worker_run', 'agent', 'submit_plan', 'revise_plan', 'worktree_claim', 'task_port'].includes(name)) {
         const flow = native.state(caller);
@@ -3268,7 +4119,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
       }
       if (scoped) authorizeTool(name, caller, a);
-      return tool.run(a, caller);
+      return tool.run(a, caller, scoped);
     },
 
     /** POST /api/tasks/:id/assign */

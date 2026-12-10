@@ -68,7 +68,15 @@ if (prompt === '/models' && process.env.MOCK_AGENT_MODELS_SILENT) await sleep(12
 
 const delivered = prompt.startsWith('[harness] Message from');
 // harness preamble lines (they may quote chat titles, i.e. other prompts) are not directives
-const lines = delivered ? [] : prompt.split(/\r?\n/).filter((l) => !l.startsWith('[harness]'));
+const lines = delivered ? [] : prompt.split(/\r?\n/).flatMap((line, index, input) => {
+  if (line.startsWith('[harness]')) return [];
+  if (input[index - 1] !== '[harness] Сообщение агента:') return [line];
+  try {
+    const mail = JSON.parse(line);
+    if (mail?.role === 'agent' && typeof mail.text === 'string') return mail.kind === 'message' ? mail.text.split(/\r?\n/) : [];
+  } catch { /* a literal header is not a Harness envelope */ }
+  return [line];
+});
 const has = (re) => lines.some((l) => re.test(l));
 
 // like GigaCode: /models lists «X-262k», the CLI takes «X» (the listed id itself is accepted too, for older tests)

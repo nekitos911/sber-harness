@@ -120,7 +120,7 @@ function UserMessage({ m }: { m: Message }) {
     <div className="msg msg-user" data-tip={fullTime(m.at)}>
       {fromOther && (
         <div className="msg-from">
-          от{' '}
+          {m.agentMessage?.priority === 'important' ? 'Важное сообщение от ' : 'от '}
           {sender
             ? <button type="button" className="chip" onClick={() => openSession(sender.id)}>{sender.title}</button>
             : fromHarness ? <span className="chip">харнесса</span> : <span className="chip chip-mono">{m.from}</span>}

@@ -39,8 +39,8 @@ async function fixture(t, transport, { atRoot = false } = {}) {
   const restart = async () => {
     await h.srv.close();
     reopened = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides });
-    return async (method, endpoint, body) => {
-      const response = await fetch(reopened.url + endpoint, { method, headers: { 'x-harness-token': reopened.token, 'content-type': 'application/json' },
+    return async (method, endpoint, body, headers = {}) => {
+      const response = await fetch(reopened.url + endpoint, { method, headers: { 'x-harness-token': reopened.token, 'content-type': 'application/json', ...headers },
         body: body === undefined ? undefined : JSON.stringify(body) });
       return response.json();
     };
@@ -69,7 +69,9 @@ for (const transport of ['acp', 'headless']) test(`${transport} delivers two cor
   assert.equal(f.records('prompts').length, 1);
   assert.deepEqual(f.records('operations'), ['A', first, next, 'B']);
   const second = 'Проверь C.';
-  await f.send(second, 'steer-003');
+  const pending = await f.send(second, 'steer-003');
+  assert.equal((await f.h.api('POST', f.route + '/queue/send',
+    { interrupt: true, targetId: pending.id, expectedTurn: 1 })).status, 200);
   f.gate('second.open');
   await waitFor(() => f.records('mcp')[1]);
   f.gate('second.publish');
@@ -91,6 +93,78 @@ for (const transport of ['acp', 'headless']) test(`${transport} delivers two cor
     assert.deepEqual([receipt.id, receipt.state, receipt.via], [firstReceipt.id, 'completed', 'mcp']);
     assert.equal(f.records('prompts').length, 2);
   }
+});
+
+async function mailSender(f) {
+  const started = await f.h.api('POST', '/api/agent/worker_run', { spec: '#linger-child', profile: 'Explore', background: true },
+    { 'x-harness-session': f.chat.id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const sender = started.body.sessionId;
+  return async (text, subtype, client_op_id) => {
+    const sent = await f.h.api('POST', '/api/agent/send_message', { to: 'parent', body: text, subtype, client_op_id },
+      { 'x-harness-session': sender });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    return { sender, receipt: sent.body.receipt };
+  };
+}
+
+for (const transport of ['headless', 'acp']) test(`${transport} confirms important agent mail alongside human steer and holds info in FIFO`, async t => {
+  const f = await fixture(t, transport);
+  await f.send('#steer-flow', 'agent-role-original');
+  await f.tool('first');
+  const send = await mailSender(f);
+  const info = await send('Обычная информация.', 'info', 'test-info');
+  const finding = 'Блокер от исполнителя.';
+  const important = await send(finding, 'blocking_finding', 'test-finding');
+  const human = 'Уточнение человека.';
+  assert.equal((await f.h.api('POST', f.route + '/messages', {
+    text: human, clientMessageId: 'human-role-steer', agentMessage: { role: 'agent', senderSessionId: important.sender },
+  })).status, 200);
+  f.gate('first.open');
+  const reply = await waitFor(() => f.records('mcp')[0]);
+  const { messages } = JSON.parse(reply.content[1].text.trim().split('\n').at(-1));
+  assert.deepEqual(messages.map(m => [m.role, m.text]), [['agent', finding], ['user', human]]);
+  assert.equal(messages[0].senderSessionId, important.sender);
+  assert.equal(messages[0].senderRole, 'worker');
+  assert.equal(messages[0].kind, 'message');
+  assert.equal((await f.receipt(important.receipt.clientMessageId)).state, 'dispatching');
+  assert.equal((await f.receipt(info.receipt.clientMessageId)).state, 'queued');
+  f.gate('first.publish');
+  await f.tool('second');
+  assert.deepEqual(f.records('operations'), ['A', finding, human, 'B']);
+  const records = (await f.messages()).filter(m => m.clientMessageId === important.receipt.clientMessageId);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].text, finding);
+  assert.equal(records[0].agentMessage.senderSessionId, important.sender);
+  assert.deepEqual((await send(finding, 'blocking_finding', 'test-finding')).receipt,
+    await f.receipt(important.receipt.clientMessageId));
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('second.open');
+  f.gate('second.publish');
+  await waitFor(async () => (await f.receipt(info.receipt.clientMessageId))?.state === 'completed');
+  assert.equal(f.records('prompts').length, 2);
+  f.gate('child.finish');
+});
+
+test('important agent mail preserves an active ACP shell and waits for the next eligible turn', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-shell', 'active-shell-original');
+  await f.tool('shell');
+  const send = await mailSender(f);
+  const text = 'Проверь результат команды перед продолжением.';
+  const { receipt } = await send(text, 'blocking_finding', 'active-shell-finding');
+  assert.equal(receipt.state, 'queued');
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('shell.finish');
+  await waitFor(() => f.records('operations').includes('shell effect'));
+  assert.deepEqual(f.records('operations'), ['shell effect']);
+  assert.equal((await f.receipt(receipt.clientMessageId)).state, 'queued');
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('shell.end');
+  await waitFor(async () => (await f.receipt(receipt.clientMessageId))?.state === 'completed');
+  assert.equal(f.records('prompts').length, 2);
+  assert.equal((await f.messages()).filter((message) => message.text === text).length, 1);
+  f.gate('child.finish');
 });
 
 test('implicit continuation stays addressed to a running chat in the projects root', async t => {
@@ -116,6 +190,8 @@ test('a different ACP tool result cannot confirm an MCP receipt across restart',
   await f.tool('first');
   const text = 'Уточнение с неизвестной доставкой';
   const queued = await f.send(text, 'unknown-inband');
+  const send = await mailSender(f);
+  const agent = await send('Результат без подтверждения.', 'dependency_result', 'unknown-agent');
   f.gate('first.spoof');
   f.gate('first.open');
   await waitFor(async () => (await f.messages()).some(m => m.tool?.id === 'other' && m.tool.status === 'ok'));
@@ -132,19 +208,27 @@ test('a different ACP tool result cannot confirm an MCP receipt across restart',
   assert.equal(record.queueId, queued.id);
   assert.equal(record.deliveryState, 'unknown_delivery');
   assert.deepEqual(duplicates, []);
+  const agentReceipt = (await api('GET', f.route + '/delivery/' + agent.receipt.clientMessageId)).receipt;
+  assert.deepEqual([agentReceipt.id, agentReceipt.state], [agent.receipt.id, 'unknown_delivery']);
+  const replayedAgent = await api('POST', '/api/agent/send_message', { to: 'parent', body: 'Результат без подтверждения.',
+    subtype: 'dependency_result', client_op_id: 'unknown-agent' }, { 'x-harness-session': agent.sender });
+  assert.deepEqual(replayedAgent.receipt, agentReceipt);
+  const agentRecord = transcript.filter(m => m.clientMessageId === agentReceipt.clientMessageId);
+  assert.equal(agentRecord.length, 1);
+  assert.equal(agentRecord[0].agentMessage.senderSessionId, agent.sender);
   assert.equal(f.records('prompts').length, 1);
 });
 
-test('a released Harness worker wait carries the user input in the parent turn and leaves the worker running', async t => {
-  const f = await fixture(t, 'acp');
+for (const transport of ['headless', 'acp']) test(`${transport}: a late Harness worker wait carries pending input before the deadline and leaves the worker running`, async t => {
+  const f = await fixture(t, transport);
   await f.send('#steer-wait', 'original-wait');
   await f.tool('first');
-  f.gate('first.open');
   const state = async () => (await f.h.api('GET', '/api/state')).body.sessions;
-  const child = await waitFor(async () => (await state()).find(s => s.awaitedBy === f.chat.id && s.status === 'running'));
   const text = 'Проверь B, пока исполнитель читает A.';
   await f.send(text, 'steer-wait-child');
-  const response = await waitFor(() => f.records('mcp')[0]);
+  f.gate('first.open');
+  const response = await waitFor(() => f.records('mcp')[0], { timeout: 5000, what: 'released MCP result without waiting for the steer deadline' });
+  const child = await waitFor(async () => (await state()).find(s => s.parentId === f.chat.id && s.status === 'running'));
   assert.equal(JSON.parse(response.content[0].text).status, 'background');
   assert.equal(response.content.length, 2);
   f.gate('first.publish');
@@ -154,5 +238,31 @@ test('a released Harness worker wait carries the user input in the parent turn a
   assert.equal(retained.status, 'running');
   assert.equal(retained.awaitedBy, null);
   assert.equal((await f.messages()).find(m => m.clientMessageId === 'steer-wait-child').turn, 1);
+  f.gate('child.finish');
+});
+
+test('important agent mail wakes the real coordinator wait before the worker finishes', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-wait', 'agent-wait-original');
+  await f.tool('first');
+  f.gate('first.open');
+  const state = async () => (await f.h.api('GET', '/api/state')).body.sessions;
+  const worker = await waitFor(async () => (await state()).find(s => s.awaitedBy === f.chat.id && s.status === 'running'));
+  const text = 'Нужна сверка результата B.';
+  const sent = await f.h.api('POST', '/api/agent/send_message', { to: 'parent', body: text,
+    subtype: 'blocking_finding', client_op_id: 'agent-wait' }, { 'x-harness-session': worker.id });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const result = await waitFor(() => f.records('mcp')[0], { timeout: 5000, what: 'released MCP result with important mail' });
+  assert.equal(JSON.parse(result.content[0].text).status, 'background');
+  const [delivered] = JSON.parse(result.content[1].text.trim().split('\n').at(-1)).messages;
+  assert.deepEqual([delivered.role, delivered.senderSessionId, delivered.text], ['agent', worker.id, text]);
+  assert.equal((await f.receipt(sent.body.receipt.clientMessageId)).state, 'dispatching');
+  f.gate('first.publish');
+  await waitFor(async () => (await f.receipt(sent.body.receipt.clientMessageId))?.state === 'completed');
+  assert.deepEqual(f.records('operations'), ['A', text, 'B']);
+  const child = (await state()).find(s => s.id === worker.id);
+  assert.equal(child.status, 'running');
+  assert.equal(child.awaitedBy, null);
+  assert.equal(f.records('prompts').length, 1);
   f.gate('child.finish');
 });

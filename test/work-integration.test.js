@@ -197,7 +197,7 @@ test('restart during integration verification leaves its candidate path and neve
     records: { run: plan }, save() {}, allowedWorkspace: () => true,
     launch: () => { launches++; },
   });
-  scheduler.recover();
+  await scheduler.recover();
   await scheduler.drain();
   assert.equal(launches, 0);
   assert.equal(node.state, 'blocked');
@@ -290,7 +290,7 @@ test('restart fences a checkpoint whose dispatch did not settle', async () => {
   const records = { plan: { id: 'plan', owner: 'owner', revision: 1, nodes: [node, sibling] } };
   let launches = 0;
   const scheduler = createScheduler({ records, allowedWorkspace: () => true, save() {}, launch() { launches++; } });
-  scheduler.recover();
+  await scheduler.recover();
   await scheduler.drain();
   assert.equal(launches, 0);
   assert.equal(node.state, 'blocked');

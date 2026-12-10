@@ -165,7 +165,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   function humanAnswer(s, conflict) {
     return sessions.messages(s.id).some((message) => {
       const question = message.question;
-      return message.kind === 'question' && message.at >= conflict.at && !question?.originSessionId && !question?.optional &&
+      return message.kind === 'question' && (!conflict.questionId || message.id === conflict.questionId) &&
+        message.at >= conflict.at && !question?.originSessionId && !question?.optional &&
         question?.answeredBy === 'user' && question.answeredAt >= conflict.at && typeof question.answer === 'string' && question.answer.trim() && !question.answer.trim().endsWith('?') &&
         !statusIntent({ from: 'user', text: question.answer });
     });
@@ -507,8 +508,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const onlyStatus = local && items.every((item) => statusIntent(item) === 'status');
       const conflict = unresolved(s, previous, fresh);
       const answered = conflict && humanAnswer(s, conflict);
-      if (conflict && !answered && !requirements.some((item) => !item.answerTo && item.text?.trim() &&
-        !item.text.trim().endsWith('?') && !conflict.prior.includes(clarificationDigest(item.text)))) {
+      if (conflict && !answered && (conflict.questionId || !requirements.some((item) => !item.answerTo && item.text?.trim() &&
+        !item.text.trim().endsWith('?') && !conflict.prior.includes(clarificationDigest(item.text))))) {
         const waiting = previous.conflict ? previous : { ...previous, conflict, requirements: [], verification: null, carried: null };
         if (waiting !== previous) publish(s, waiting);
         if (local) return statusReply(waiting);
@@ -574,6 +575,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             lastVerification: { ...verifyScope(session, record, record.verification, session), outcome: 'unknown', reason } });
         } else if (session && (session.nativeWorkflow?.phase !== record.phase || session.nativeWorkflow?.revision !== record.revision)) publish(session, record);
       }
+    },
+    holdConflict(s, question, expectedRevision) {
+      const record = current(s);
+      if (record.revision !== expectedRevision || ['done', 'failed'].includes(record.phase)) fail(409, 'Ревизия постановки изменилась');
+      publish(s, { ...record, phase: 'blocked', conflict: { ...captureConflict(s), at: question.at, questionId: question.id },
+        requirements: [], verification: null, carried: null,
+        reason: conflictPrefix + redactHistory(question.question.text).slice(0, 240) });
     },
     async prepare(s, args) {
       let record = current(s);
@@ -1315,6 +1323,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     mark(s, phase, reason) {
       const record = current(s);
       publish(s, { ...record, phase, reason });
+    },
+    committed(s, record) {
+      if (v(s) !== record) fail(409, 'Приёмка оригинала изменилась');
+      publish(s, { ...record, phase: 'implementing', reason: 'Проверьте точный HEAD после фиксации проверенных файлов',
+        previousVerification: previousVerification(record), verification: null, review: null });
     },
     reserveDirect(s, key) {
       const record = current(s);

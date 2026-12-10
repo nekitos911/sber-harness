@@ -64,10 +64,10 @@ test('worker_inspect: diff stat, last answer, report; worker_list shows other wo
 
   const other = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root })).body;
   assert.equal((await tool('worker_inspect', { session_id: w.id }, other.id)).status, 403, 'only own workers');
-  const idleKids = (await tool('send_message', { to: '@idle', body: 'статус?' })).body.delivered;
-  assert.ok(idleKids.includes(w.id));
-  const inWt = (await tool('send_message', { to: `@worktree:${w.cwd}`, body: 'привет' })).body.delivered;
-  assert.deepEqual(inWt, [w.id]);
+  const idleKids = (await tool('send_message', { to: '@idle', body: 'статус?' })).body.targets;
+  assert.equal(idleKids.find((target) => target.target === w.id).code, 409);
+  const inWt = (await tool('send_message', { to: `@worktree:${w.cwd}`, body: 'привет' })).body.targets;
+  assert.deepEqual(inWt.map(({ target, accepted }) => [target, accepted]), [[w.id, false]]);
   assert.equal((await tool('send_message', { to: '@nobody', body: 'x' })).status, 400);
   await idle(w.id);
 });

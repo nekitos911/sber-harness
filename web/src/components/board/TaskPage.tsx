@@ -236,7 +236,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             )}
           </section>
           <TaskPrs task={task} />
-          {task.targets.length > 1 && <Ports task={task} />}
+          {(task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
           {hasKids && <Subtasks task={task} ctx={ctx} />}
 
           <Disclosure className="drawer-more dp-fold" summary={<h3>Настроить запуск</h3>}>
@@ -612,14 +612,37 @@ function TrackerLinks({ task, links }: { task: Task; links: NonNullable<External
 }
 
 const PORT_STATUS: Record<TaskPort['status'], { label: string; cls: string }> = {
+  applying: { label: 'переносится', cls: 'chip chip-run' },
   clean: { label: 'перенесено', cls: 'chip chip-done' },
   conflict: { label: 'конфликт', cls: 'chip chip-run' },
+  blocked: { label: 'заблокировано', cls: 'chip chip-fail' },
   done: { label: 'готово', cls: 'chip chip-done' },
   failed: { label: 'ошибка', cls: 'chip chip-fail' },
 }
 
+const CHECK_STATUS: Record<NonNullable<TaskPort['check']>['state'], string> = {
+  running: 'проверяется', passed: 'проверено', failed: 'проверка не прошла',
+  awaiting: 'нет команды проверки', stale: 'проверка устарела', interrupted: 'проверка прервана',
+}
+
+function currentPorts(task: Task, target: string) {
+  const active = new Map(task.ports.filter((row) => row.primary).map((row) => [row.repoId, row.fingerprint]))
+  const rows = new Map<string, TaskPort>()
+  for (const row of task.ports) {
+    if (row.target === target && (!active.has(row.repoId) || active.get(row.repoId) === row.fingerprint)) {
+      rows.set(row.repoId ?? '', row)
+    }
+  }
+  return [...rows.values()]
+}
+
 function Ports({ task }: { task: Task }) {
   const [busy, setBusy] = useState<string | null>(null)
+  const retry = async () => {
+    setBusy('checks')
+    await tryApi('POST', `/tasks/${encodeURIComponent(task.id)}/target-checks`, {})
+    setBusy(null)
+  }
   const port = async (target: string) => {
     setBusy(target)
     const res = await tryApi<TaskPort>('POST', `/tasks/${encodeURIComponent(task.id)}/port`, { target })
@@ -631,32 +654,37 @@ function Ports({ task }: { task: Task }) {
   }
   return (
     <section className="dp-card">
-      <h3 className="dp-card-head">Портирование</h3>
+      <h3 className="dp-card-head">Перенос и проверки</h3>
       {!task.branch && <p className="field-hint">Перенос станет доступен, когда у задачи появится рабочая ветка.</p>}
       <div className="ports">
-        {task.targets.slice(1).map((target) => {
-          const p = task.ports.find((x) => x.target === target)
-          return (
-            <div key={target} className="port-row">
+        {task.targets.flatMap((target, index) => {
+          const rows = currentPorts(task, target)
+          return (rows.length ? rows : [null]).map((p) => (
+            <div key={`${target}:${p?.repoId ?? ''}`} className="port-row">
               <GitMerge aria-hidden />
               <span className="mono ellipsis" data-tip={target}>{target}</span>
-              {p ? <span className={PORT_STATUS[p.status].cls}>{PORT_STATUS[p.status].label}</span> : <span className="chip">не перенесено</span>}
+              <span className={p && index ? PORT_STATUS[p.status].cls : 'chip'} title={p?.reason}>
+                {index === 0 ? 'основная' : p ? PORT_STATUS[p.status].label : 'ожидает оригинал'}
+              </span>
+              {p?.check && <span className="chip" title={p.check.reason ?? p.check.output}>{CHECK_STATUS[p.check.state]}</span>}
+              {p?.head && <span className="mono muted" title={p.head}>{p.head.slice(0, 8)}</span>}
               <span className="grow" />
               {p?.sessionId && (
                 <button type="button" className="icon-btn icon-btn-sm" aria-label="Открыть чат портирования" data-tip="Открыть чат" onClick={() => openSession(p.sessionId!)}>
                   <SquareArrowOutUpRight />
                 </button>
               )}
-              {(!p || p.status === 'failed') && (
+              {index > 0 && !task.ports.some((row) => row.primary) && (!p || p.status === 'failed') && (
                 <button type="button" className="btn btn-sm" disabled={!task.branch || busy !== null} onClick={() => void port(target)}>
                   {busy === target ? 'Переносим…' : `Портировать в ${target}`}
                 </button>
               )}
-              {p && <span className="port-branch"><Branch name={p.branch} /></span>}
+              {p?.branch && <span className="port-branch"><Branch name={p.branch} /></span>}
             </div>
-          )
+          ))
         })}
       </div>
+      {task.ports.some((row) => row.primary) && <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => void retry()}>Повторить проверки</button>}
     </section>
   )
 }
@@ -845,14 +873,42 @@ function TaskPrs({ task }: { task: Task }) {
         <div className="pr-off"><span className="muted">PR-сервис не подключён.</span><button type="button" className="btn btn-sm" onClick={openPrSettings}>Настроить</button></div>
       ) : (
         <div className="ports">
-          <PrRow target={task.targets[0]} cwd={mainCwd} branch={task.branch} known={task.pr ?? null} />
-          {task.targets.slice(1).map((t) => {
-            const p = task.ports.find((x) => x.target === t)
-            return <PrRow key={t} target={t} cwd={p?.cwd ?? null} branch={p?.branch ?? null} known={null} />
-          })}
+          {task.targets.length > 1 || task.publishTargets?.length
+            ? task.targets.flatMap((target) => {
+                const rows = currentPorts(task, target)
+                return (rows.length ? rows : [null]).map((row) =>
+                  <TargetPrRow key={`${target}:${row?.repoId ?? ''}`} task={task} target={target} row={row} />)
+              })
+            : <PrRow target={task.targets[0]} cwd={mainCwd} branch={task.branch} known={task.pr ?? null} />}
         </div>
       )}
     </section>
+  )
+}
+
+function TargetPrRow({ task, target, row }: { task: Task; target: string; row: TaskPort | null }) {
+  const [busy, setBusy] = useState(false)
+  const read = async () => {
+    setBusy(true)
+    await tryApi('POST', `/tasks/${encodeURIComponent(task.id)}/target-pr-status`, { cwd: row?.cwd, base: target })
+    setBusy(false)
+  }
+  const pull = row?.pull
+  const requested = task.publishTargets?.includes(target)
+  const unknown = pull?.state === 'unknown' || pull?.state === 'pending'
+  const found = pull?.url && pull.index && (pull.state === 'open' || pull.state === 'merged' || pull.state === 'declined')
+  return (
+    <div className="port-row">
+      <GitMerge aria-hidden />
+      <span className="mono ellipsis" title={row?.branch ?? target}>{target}</span>
+      <span className="grow" />
+      {found && <PrChip pr={{ index: pull.index!, url: pull.url!, state: pull.state as 'open' | 'merged' | 'declined', updatedAt: 0 }} />}
+      {!requested ? <span className="muted">PR не запрошен</span> :
+        row?.check?.state !== 'passed' ? <span className="muted">ожидает проверки</span> :
+          (unknown || found) && row.cwd ? (
+            <button type="button" className="btn btn-sm" title={pull?.reason} disabled={busy} onClick={() => void read()}>{busy ? 'Сверяем…' : 'Сверить PR'}</button>
+          ) : !found && <span className="muted" title={pull?.reason}>{pull?.state === 'failed' ? 'Публикация заблокирована' : 'ожидает публикации'}</span>}
+    </div>
   )
 }
 

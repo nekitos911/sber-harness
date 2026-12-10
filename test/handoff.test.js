@@ -121,18 +121,19 @@ test('integrations check: the tracker\'s server answers with the tools the harne
   await h.api('PUT', '/api/settings', { integrations: { pr: { server: 'sourcecontrol' } } });
 });
 
-test('dryRun: the exact first message (slash first, no preamble), targets and the warning — nothing imported or created', async () => {
+test('dryRun previews tracked task targets and the agent prompt without importing or creating work', async () => {
   const before = (await h.api('GET', '/api/state')).body;
   const link = 'https://tracker.example/swtr/units/all/unit/PROJ-15430';
-  const r = await h.api('POST', '/api/handoff', { input: `${link} поправь кеш в релиз 54`, notes: 'срочно', dryRun: true });
+  const input = `${link} поправь кеш и в релиз 54`;
+  const r = await h.api('POST', '/api/handoff', { input, notes: 'срочно', dryRun: true });
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.deepEqual([r.body.taskKey, r.body.targets, r.body.releaseWarning, r.body.location, r.body.agent], ['PROJ-15430', ['develop', 'release/1.54.0'], null, 'root', 'mock']);
-  const [first, second] = r.body.prompt.split('\n');
-  assert.equal(first, `${link} поправь кеш в релиз 54 срочно`);
-  assert.match(second, /^Целевые ветки: develop и release\/1\.54\.0 \(из «релиз 54»\)\. .*feature\/PROJ-15430-rel154 → PR в release\/1\.54\.0\.$/);
+  assert.deepEqual([r.body.taskKey, r.body.targets, r.body.releaseWarning, r.body.location, r.body.agent], ['PROJ-15430', ['develop', 'release/1.54.0'], null, 'repo', 'mock']);
+  const [first, second] = r.body.prompt.split('\n').filter(Boolean);
+  assert.equal(first, `${input} срочно`);
+  assert.match(second, /^Основная ветка: develop\. Перенос по порядку: release\/1\.54\.0\. Автоматическое слияние запрещено\.$/);
   const after = (await h.api('GET', '/api/state')).body;
   assert.deepEqual([after.sessions.length, after.tasks.length], [before.sessions.length, before.tasks.length]);
-  const real = (await h.api('POST', '/api/handoff', { input: `${link} поправь кеш в релиз 54`, notes: 'срочно' })).body;
+  const real = (await h.api('POST', '/api/handoff', { input, notes: 'срочно' })).body;
   assert.equal((await firstUser(real.session.id)).text, r.body.prompt, 'preview == the sent text');
   await settle(real.session.id);
   const free = (await h.api('POST', '/api/handoff', { input: 'сделай Y', dryRun: true })).body;

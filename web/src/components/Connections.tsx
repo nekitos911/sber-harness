@@ -38,7 +38,9 @@ type Editor = { kind: 'add' } | { kind: 'address' | 'auth'; server: Connection }
 type Exclusions = { off: string[]; set: (list: string[]) => void }
 type Role = 'tasks' | 'pr'
 const ROLE_LABEL = { tasks: 'OneWork', pr: 'SourceControl' }
-const ROLE_TITLE: Record<string, string> = { reviewer: 'ревьюер', worker: 'исполнитель', coordinator: 'координатор' }
+const ROLE_TITLE: Record<string, string> = {
+  reviewer: 'ревьюер', analyst: 'аналитик', researcher: 'исследователь', worker: 'исполнитель', coordinator: 'координатор',
+}
 
 export function McpServers({ scope, agentLabel, agents, subagents, searching, tasks, pr, tasksEnabled, prEnabled, entries, refreshCatalog, refreshing, onOpenGlobalMcp }: {
   scope: 'all' | 'services' | 'agents'

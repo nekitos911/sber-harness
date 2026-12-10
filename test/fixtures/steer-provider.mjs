@@ -10,6 +10,7 @@ const mode = process.argv.includes('--acp') ? 'acp' : 'headless';
 const sessionId = 'steer-fixture-session';
 let cwd = process.cwd();
 let env = process.env;
+let cancelled = false;
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const update = data => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: data } });
 const append = (file, value) => fs.appendFileSync(path.join(cwd, file), JSON.stringify(value) + '\n');
@@ -55,8 +56,18 @@ async function tool(id, name, args) {
 }
 
 async function prompt(text) {
-  if (text.includes('#linger-child')) return gate('child.finish');
+  if (env.HARNESS_PARENT_SESSION_ID && text.includes('#linger-child')) return gate('child.finish');
   append('prompts.jsonl', text);
+  if (text.endsWith('#steer-shell')) {
+    const rawInput = { command: 'append shell effect' };
+    update({ sessionUpdate: 'tool_call', toolCallId: 'shell', title: 'Shell', status: 'in_progress', rawInput,
+      _meta: { toolName: 'run_shell_command', provenance: 'builtin' } });
+    await gate('shell.finish');
+    append('operations.jsonl', 'shell effect');
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'shell', status: 'completed', rawOutput: 'shell effect' });
+    while (!cancelled && !fs.existsSync(path.join(cwd, 'shell.end'))) await pause(25);
+    return;
+  }
   if (!text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
   append('operations.jsonl', 'A');
   const first = text.endsWith('#steer-wait')
@@ -85,9 +96,9 @@ if (mode === 'headless') {
     return reply({ sessionId });
   }
   if (method === 'session/prompt') {
-    try { await prompt(params.prompt[0].text); return reply({ stopReason: 'end_turn' }); }
+    try { cancelled = false; await prompt(params.prompt[0].text); return reply({ stopReason: cancelled ? 'cancelled' : 'end_turn' }); }
     catch (error) { emit({ jsonrpc: '2.0', id, error: { code: -32603, message: error.message } }); }
   }
-  if (method === 'session/cancel') return append('operations.jsonl', 'cancel');
+  if (method === 'session/cancel') { cancelled = true; return append('operations.jsonl', 'cancel'); }
   if (id !== undefined) reply({});
 });

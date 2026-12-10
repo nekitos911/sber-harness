@@ -106,7 +106,9 @@ test('coordinator spawns a worker; worker_done moves the task to review and wake
   assert.equal(task.assigneeSessionId, worker.id);
   assert.ok(task.log.some((l) => l.type === 'agent_done' && l.text === 'Агент закончил' && l.data.summary));
   const delivered = await waitFor(async () => (await messages(coord.id)).find((m) => m.kind === 'user' && m.from === worker.id), { what: 'delivery to parent' });
-  assert.match(delivered.text, /^\[harness\] Message from .*finished task/s);
+  assert.match(delivered.text, /^Worker .*finished task/s);
+  assert.equal(delivered.agentMessage.kind, 'report');
+  assert.equal(delivered.agentMessage.priority, 'normal');
   assert.ok((await state()).notifications.some((n) => n.kind === 'done' && n.sessionId === worker.id));
   assert.equal((await state()).sessions.find((s) => s.id === worker.id).status, 'done');
   // the coordinator wakes for the report (turn 2) and goes back to idle
@@ -252,7 +254,9 @@ test('a sub-agent in the background: the call returns at once, its own chat work
   assert.equal(r.body.background, true);
   const helper = (await state()).sessions.find((s) => s.id === r.body.sessionId);
   assert.deepEqual([helper.parentId, helper.awaitedBy ?? null, helper.askedParent], [main.id, null, true], 'nobody waits inside a call');
-  const result = await waitFor(async () => (await messages(main.id)).find((m) => m.kind === 'user' && m.from === helper.id && /Result \(done\)/.test(m.text)), { what: 'the result as a message' });
+  const result = await waitFor(async () => (await messages(main.id)).find((m) => m.kind === 'user' && m.from === helper.id && m.agentMessage?.kind === 'report'), { what: 'the result as a message' });
+  assert.equal(result.agentMessage.senderSessionId, helper.id);
+  assert.equal(result.agentMessage.status, 'done');
   assert.match(result.text, /нашёл 3 места/);
   await waitFor(async () => (await state()).sessions.find((s) => s.id === main.id && !s.pid && s.status !== 'running'), { what: 'main settled' });
 });
@@ -270,7 +274,11 @@ test('the person writes while the agent waits for its sub-agent: the wait ends, 
   const helper = (await state()).sessions.find((s) => s.id === run.sessionId);
   assert.deepEqual([helper.awaitedBy ?? null, helper.askedParent, helper.released ?? null], [null, true, null]);
   // its result still reaches the caller, as a message
-  await waitFor(async () => (await messages(main.id)).some((m) => m.kind === 'user' && m.from === run.sessionId && /Result \(done\)/.test(m.text)) || (await state()).sessions.find((s) => s.id === main.id).queue?.some((q) => q.from === run.sessionId), { timeout: 30000, what: 'the result as a message' });
+  await waitFor(async () => {
+    const incoming = [...await messages(main.id), ...((await state()).sessions.find((s) => s.id === main.id).queue ?? [])];
+    return incoming.some((message) => message.from === run.sessionId && message.agentMessage?.kind === 'report' &&
+      message.agentMessage.senderSessionId === run.sessionId && message.agentMessage.status === 'done' && message.text === 'нашёл');
+  }, { timeout: 30000, what: 'the result as a message' });
   await h.api('POST', `/api/sessions/${main.id}/stop`);
   await waitFor(async () => (await state()).sessions.find((s) => s.id === main.id && !s.pid && s.status !== 'running'), { what: 'main settled' });
 });
@@ -279,7 +287,9 @@ test('the CLI cuts a call that waits for a sub-agent («Request timed out»): th
   const main = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#cutagent Explore разведка #slow #done нашёл 5 мест' })).body;
   const helper = await waitFor(async () => (await state()).sessions.find((s) => s.parentId === main.id && !s.virtual), { what: 'the sub-agent' });
   await waitFor(async () => { const x = (await state()).sessions.find((s) => s.id === helper.id); return x.askedParent && !x.awaitedBy; }, { what: 'released when the call was cut' });
-  const result = await waitFor(async () => (await messages(main.id)).find((m) => m.kind === 'user' && m.from === helper.id && /Result \(done\)/.test(m.text)), { timeout: 30000, what: 'the result as a message' });
+  const result = await waitFor(async () => (await messages(main.id)).find((m) => m.kind === 'user' && m.from === helper.id && m.agentMessage?.kind === 'report'), { timeout: 30000, what: 'the result as a message' });
+  assert.equal(result.agentMessage.senderSessionId, helper.id);
+  assert.equal(result.agentMessage.status, 'done');
   assert.match(result.text, /нашёл 5 мест/);
   await waitFor(async () => (await state()).sessions.find((s) => s.id === main.id && !s.pid && s.status !== 'running'), { what: 'main settled' });
 });

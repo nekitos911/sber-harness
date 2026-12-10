@@ -165,7 +165,7 @@ test('ambiguous routed assignment asks once before planning and sends no worker'
 });
 
 test('paired ACP runtime delivers the full original in one coordinator prompt', async (t) => {
-  const { open, alpha, beta, idle, messages, records, stateDir } = await setup(t, 'acp');
+  const { h, open, alpha, beta, idle, messages, records, stateDir } = await setup(t, 'acp');
   const res = await open(INPUT, [alpha.id, beta.id]);
   assert.equal(res.status, 200, JSON.stringify(res.body));
   const owner = await idle(res.body.id);
@@ -177,4 +177,19 @@ test('paired ACP runtime delivers the full original in one coordinator prompt', 
   assert.equal(history[0].includes('sourceRefs'), !baseline);
   assert.equal(records().length, 1);
   t.diagnostic(JSON.stringify({ baseline: !!baseline, acpProcesses: records().length, acpPrompts: history.length, acpPromptBytes: bytes(history[0]) }));
+  if (baseline) return;
+  const correction = 'Посмотри, что ещё не готово, и закончи';
+  const delivery = await h.api('POST', `/api/sessions/${owner.id}/messages`, {
+    text: correction, clientMessageId: 'acp-remaining-work', deliveryMode: 'queue',
+  });
+  assert.equal(delivery.status, 200);
+  await waitFor(async () => {
+    const transcript = await messages(owner.id);
+    return transcript.some((m) => m.kind === 'user' && m.text === correction && m.deliveryState === 'completed');
+  });
+  const followup = JSON.parse(fs.readFileSync(path.join(stateDir, `acp-${external}.json`), 'utf8')).history;
+  assert.equal(followup.length, 2);
+  assert.equal(followup[1].split(correction).length, 2);
+  assert.match(followup[1], /\[harness\] Контекст хода/);
+  assert.equal(records().length, 1);
 });

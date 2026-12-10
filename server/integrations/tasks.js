@@ -42,7 +42,7 @@ import { createHash } from 'node:crypto';
 import { redactHistory } from '../acp-recovery.js';
 import { configuredTaskKey } from '../task-intent.js';
 import { toolResultValue } from '../mcp-client.js';
-import { STATUSES, PRIORITIES } from '../tasks.js';
+import { STATUSES, PRIORITIES, managedDelivery } from '../tasks.js';
 import { fillTemplate } from './pr.js';
 import { jobStep } from '../jobs.js';
 import { runMutation } from './mutations.js';
@@ -72,7 +72,7 @@ function settleClosed(tasks, t) {
     tasks.addLog(t.id, 'harness', 'Закрыта в трекере — скрыта с доски', 'status', { externalStatus: t.externalStatus });
     return 'updated';
   }
-  if (t.status === 'done') return null;
+  if (t.status === 'done' || managedDelivery(t)) return null;
   tasks.update(t.id, { status: 'done' }, 'harness');
   tasks.addLog(t.id, 'harness', 'Закрыта в трекере — перенесена в «Готово»', 'status', { externalStatus: t.externalStatus });
   return 'updated';
@@ -207,7 +207,7 @@ function upsert(config, tasks, source, externalId, fields, closed, createExtra =
   const existing = tasks.all().find((t) => t.source === source && t.externalId === externalId);
   if (existing) {
     const patch = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
-    if (!existing.statusManual && STATUSES.includes(mapped)) patch.status = mapped;
+    if (!existing.statusManual && STATUSES.includes(mapped) && !(mapped === 'done' && managedDelivery(existing))) patch.status = mapped;
     let changed = null;
     if (Object.entries(patch).some(([k, v]) => existing[k] !== v)) {
       tasks.update(existing.id, patch, 'harness');
@@ -538,7 +538,8 @@ export async function getTransitions({ config, mcp, tasks, task }) {
   const meta = parseIssueMeta(await callText(mcp, cfg, toolOf(cfg, 'meta'), { key: trackerKey(task), include_fields: false, include_transitions: true }));
   if (meta.current && meta.current !== task.externalStatus) {
     const mapped = statusFor(config, meta.current);
-    tasks.update(task.id, { externalStatus: meta.current, ...(!task.statusManual && STATUSES.includes(mapped) ? { status: mapped } : {}) }, 'harness');
+    tasks.update(task.id, { externalStatus: meta.current, ...(!task.statusManual && STATUSES.includes(mapped) &&
+      !(mapped === 'done' && managedDelivery(task)) ? { status: mapped } : {}) }, 'harness');
   }
   return meta;
 }
@@ -573,7 +574,7 @@ export async function transitionTask({ config, mcp, tasks, task, transition, sta
   const mapped = statusFor(config, target);
   return tasks.update(task.id, {
     externalStatus: target,
-    ...(!task.statusManual && STATUSES.includes(mapped) ? { status: mapped } : {}),
+    ...(!task.statusManual && STATUSES.includes(mapped) && !(mapped === 'done' && managedDelivery(task)) ? { status: mapped } : {}),
     comment: `tracker status -> ${target}${comment ? `: ${comment}` : ''}`,
   }, 'user');
 }

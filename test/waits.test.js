@@ -144,7 +144,7 @@ test('restart hands off a missed coordinator poll once and preserves the questio
       return childSession.status === 'idle' && childSession.pendingQuestion;
     });
     live = await restart(h, options);
-    const wakeCount = async (server) => (await history(server, parent.id)).filter((m) => m.kind === 'user' && m.from === id && m.text.includes('question_id=' + q.id)).length;
+    const wakeCount = async (server) => (await history(server, parent.id)).filter((m) => m.kind === 'user' && m.from === id && m.agentMessage?.questionId === q.id).length;
     await waitFor(async () => await wakeCount(live) === 1 && (await session(live, parent.id)).status === 'idle');
 
     const polled = await tools(live, parent.id, 'worker_run', { spec: '#ask Second branch?' });
@@ -156,7 +156,7 @@ test('restart hands off a missed coordinator poll once and preserves the questio
 
     live = await restart(live, options);
     assert.deepEqual((await workerWait(live, parent.id, polledId)).body, first.body);
-    assert.equal((await history(live, parent.id)).filter((m) => m.kind === 'user' && m.from === polledId && m.text.includes('question_id=')).length, 0);
+    assert.equal((await history(live, parent.id)).filter((m) => m.kind === 'user' && m.from === polledId && m.agentMessage?.kind === 'question').length, 0);
     assert.equal((await session(live, id)).waitingFor, 'answer');
     assert.equal(await wakeCount(live), 1);
     assert.equal((await history(live, parent.id)).filter((m) => m.question?.originQuestionId === q.id).length, 1);

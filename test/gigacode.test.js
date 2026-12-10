@@ -404,14 +404,42 @@ test('managed MCP hard deny wins over legacy agent definitions', () => {
   assert.deepEqual(Object.keys(agentMcpServersFor(config)), ['keep']);
 });
 
-test('read-only profiles preserve the review MCP deny even when a session requested the server', () => {
+test('MCP exclusions follow responsibility while read-only mode prevents a direct connection', () => {
   const config = {
     root: CODE_ROOT, agents: { mock: {} }, agentMcpServers: { heavy: { command: 'mock' } },
-    orchestration: { mcpRoleExclude: { reviewer: ['heavy', 'harness'] } },
+    orchestration: { mcpRoleExclude: { reviewer: ['heavy', 'harness'], researcher: ['research-only'], analyst: ['analyst-only'] } },
   };
   const worker = { agent: 'mock', role: 'worker', mcpInclude: ['heavy'] };
-  const reviewer = { ...worker, readOnly: true };
+  const reviewer = { ...worker, role: 'reviewer' };
   assert.deepEqual(roleMcpExclusions(config, reviewer), ['heavy']);
+  assert.deepEqual(roleMcpExclusions(config, { ...worker, readOnly: true }), []);
+  assert.deepEqual(roleMcpExclusions(config, { ...reviewer, sddParticipant: { stage: 'research' } }), ['research-only']);
+  assert.deepEqual(roleMcpExclusions(config, { ...worker, workflow: { intent: 'draft-sdd' } }), ['analyst-only']);
   assert.equal(canRequestMcp(config, reviewer, 'heavy'), false);
+  assert.equal(canRequestMcp(config, { ...worker, readOnly: true }, 'heavy'), false);
+  assert.equal(canRequestMcp(config, { ...worker, approvalMode: 'plan' }, 'heavy'), false);
   assert.equal(canRequestMcp(config, worker, 'heavy'), true);
+});
+
+test('direct MCP requests and run settings keep exclusions from all settings layers', (t) => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const userSettingsPath = path.join(dir, 'user.json');
+  fs.writeFileSync(userSettingsPath, JSON.stringify({
+    mcpServers: { disabled: { enabled: false }, userDenied: {} },
+    excludeMCPServers: ['userDenied'],
+  }));
+  fs.mkdirSync(path.join(dir, '.gigacode'));
+  fs.writeFileSync(path.join(dir, '.gigacode/settings.json'), JSON.stringify({
+    mcpServers: { projectDenied: {} }, mcp: { excluded: ['projectDenied'] },
+  }));
+  const agentCfg = { userSettingsPath, settings: { mcp: { excluded: ['profileDenied'] } } };
+  const config = { root: dir, agents: { fixture: agentCfg }, agentMcpServers: { profileDenied: { command: 'mock' }, keep: { command: 'mock' } } };
+  const session = { agent: 'fixture', role: 'worker', cwd: dir };
+  for (const name of ['disabled', 'userDenied', 'profileDenied', 'projectDenied']) assert.equal(canRequestMcp(config, session, name), false);
+  assert.equal(canRequestMcp(config, session, 'keep'), true);
+  const projected = agentMcpServersFor(config, { agentCfg, session, cwd: dir });
+  const settings = sessionSettings({ agentCfg, session, agentMcpServers: projected, harnessMcp: { command: 'node' } });
+  assert.deepEqual(settings.mcp.excluded.sort(), ['profileDenied', 'projectDenied', 'userDenied']);
+  assert.deepEqual(Object.keys(settings.mcpServers).sort(), ['harness', 'keep']);
 });

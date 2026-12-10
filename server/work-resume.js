@@ -8,12 +8,57 @@ const FILLER = new Set(('продолжи продолжить продолжа�
 const CAP = 128;
 const DAY = 24 * 60 * 60 * 1000;
 
+const wordsOf = (text = '') => text.match(/[\p{L}\p{N}_-]+/gu) ?? [];
+const requestLead = (text) => text.trim().split(/\r?\n/u, 1)[0].toLowerCase().replaceAll('ё', 'е')
+  .replace(/^(?:пожалуйста|please)[,\s]+/u, '');
+const resembles = (word, forms) => !!word && forms.some((form) => word === form || near(word, form));
+const actionWord = (word, forms) => resembles(word, forms) &&
+  !/^(?:продолж|возобнов|додела|доработа|закончи?|заверши?|поправ|исправ)(?:[ую]|и?л[аи]?|[еи]м|[еи]т|ишь)$/u.test(word);
+const continueForms = ['продолжи', 'продолжаем', 'продолжить', 'возобнови', 'возобновить', 'доработай', 'доработать'];
+const finishForms = ['доделай', 'закончи', 'заверши'];
+const repairForms = ['поправь', 'исправь', 'доработай'];
+const remainderForms = ['оставшееся', 'оставшуюся', 'остальное', 'недостающее'];
+
+export function continuationTail(text) {
+  const firstLine = requestLead(text);
+  const word = /^[\p{L}]+(?=$|[\s,.:!?])/u.exec(firstLine)?.[0];
+  if (firstLine.endsWith('?') || !word || !(word === 'resume' || word === 'continue' || actionWord(word, continueForms))) return null;
+  return firstLine.slice(word.length).replace(/^[\s,.:!-]+/u, '');
+}
+
 export function remainingWorkRequest(text) {
-  const firstLine = text.trim().split(/\r?\n/u, 1)[0].replace(/^пожалуйста[,\s]+/iu, '');
-  if (/^посмотри\s+задачу(?=$|\s|[,.:!?])/iu.test(firstLine)) {
-    return /(?:\sи\s+|,\s*)(?:(?:поправь|исправь|доделай)\s+оставшееся|сделай\s*,?\s+что\s+(?:надо|нужно))(?=$|\s|[,.!?])/iu.test(firstLine);
+  const firstLine = requestLead(text);
+  if (!/^\p{L}/u.test(firstLine) || firstLine.endsWith('?')) return false;
+  if (/^(?:(?:возьми|выполни|реализуй|сделай)\s+(?:(?:эту|текущую)\s+)?(?:задачу|работу)|(?:сделай|поправь)\s*,?\s+(?:что\s+(?:надо|нужно)|как\s+договорились))[.!…]*$/u.test(firstLine)) return true;
+  const tail = continuationTail(firstLine);
+  if (tail !== null && /^(?:(?:эту|текущую)\s+)?(?:задачу|работу|дальше)[.!…]*$/u.test(tail)) return true;
+  const startsWithRepair = actionWord(wordsOf(firstLine)[0], repairForms);
+  const request = (tail !== null && !startsWithRepair ? tail : firstLine).split(/[`"«]/u, 1)[0].trim();
+  const clauses = request.split(/(?:[,;.!]+\s*(?:(?:и|затем|потом)\s+)?|\s+(?:и|затем|потом)\s+)/u).map((clause) => clause.trim()).filter(Boolean);
+  const [verb, object] = wordsOf(clauses[0] ?? '');
+  const finishes = (clause) => actionWord(wordsOf(clause)[0], finishForms);
+  const refersToRemainder = (clause) => wordsOf(clause).slice(1).some((word) => resembles(word, remainderForms));
+  if (finishes(clauses[0]) && (!object || ['там', 'это', 'ее', 'все'].includes(object) ||
+      resembles(object, ['задачу', 'работу']) || refersToRemainder(clauses[0]))) return true;
+  if (startsWithRepair || actionWord(verb, repairForms)) {
+    const target = ['эту', 'текущую', 'нашу'].includes(object) ? wordsOf(clauses[0])[2] : object;
+    return resembles(target, ['задачу', 'работу', 'замечания']) || refersToRemainder(clauses[0]);
   }
-  return /^(?:(?:там\s+)?(?:уже\s+)?часть\s+(?:задачи|работы)\s+(?:уже\s+)?(?:сделали|сделана|выполнили)[,\s]+(?:доделай|закончи)|исправь\s+замечания\s+после\s+ревью)(?=$|\s|[,.:!?])/iu.test(firstLine);
+  if (resembles(verb, ['посмотри', 'проверь'])) {
+    const words = wordsOf(request);
+    const review = resembles(object, ['задачу']) || words.some((word, index) => {
+      if (word !== 'что' && word !== 'где') return false;
+      const after = index + (['еще', 'еше'].includes(words[index + 1]) ? 2 : 1);
+      return resembles(words[after], ['осталось']) || words[after] === 'не' && resembles(words[after + 1], ['готово', 'сделано']);
+    });
+    return review && clauses.slice(1).some((clause, index) => {
+      const [action] = wordsOf(clause);
+      return finishes(clause) || actionWord(action, repairForms) && refersToRemainder(clause) ||
+        /^сделай(?:\s+что\s+(?:надо|нужно)$|$)/u.test(clause) && (clause !== 'сделай' || /^что\s+(?:надо|нужно)/u.test(clauses[index + 2] ?? ''));
+    });
+  }
+  const partial = /^(?:там\s+)?(?:уже\s+)?часть\s+(?:задачи|работы)\s+(?:уже\s+)?(?:сделали|сделана|выполнили)[,\s]+/u.exec(request);
+  return !!partial && finishes(request.slice(partial[0].length));
 }
 
 export function resumeTerms(text, limit = 80) {

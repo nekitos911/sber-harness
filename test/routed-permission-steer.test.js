@@ -215,6 +215,38 @@ for (const transport of ['headless', 'acp']) {
   });
 }
 
+for (const transport of ['headless', 'acp']) test(`${transport}: sendQueue targets one pending correction and fences retries`, async t => {
+  const h = await setup(t, transport);
+  const chat = await h.open();
+  const route = `/api/sessions/${chat.id}`;
+  await h.post(chat.id, '#effecttool', 'target-run');
+  await waitFor(async () => (await h.messages(chat.id)).some(m => m.tool?.id === 'effect_1' && m.tool.status === 'running'));
+  const first = (await h.post(chat.id, 'Первое уточнение', 'target-first')).body.receipt;
+  const removed = (await h.post(chat.id, 'Снятое уточнение', 'target-removed')).body.receipt;
+  const chosen = (await h.post(chat.id, 'Выбранное уточнение', 'target-chosen')).body.receipt;
+  const request = targetId => h.api('POST', route + '/queue/send', { interrupt: true, targetId, expectedTurn: 1 });
+  assert.equal((await request(removed.id)).status, 200);
+  assert.equal((await h.api('DELETE', route + '/queue/' + removed.id)).status, 200);
+  assert.equal((await request(removed.id)).status, 409);
+  assert.equal((await request(chosen.id)).status, 200);
+  assert.equal((await request(chosen.id)).status, 200);
+  assert.equal((await request(first.id)).status, 409);
+  assert.equal((await h.session(chat.id)).queue[0].id, chosen.id);
+  assert.equal((await h.receipt(chat.id, 'target-chosen')).state, 'queued');
+  assert.equal((await h.providerPrompts(chat.id)).length, 1);
+  await waitFor(async () => (await h.receipt(chat.id, 'target-first'))?.state === 'completed');
+  const inputs = (await h.messages(chat.id)).filter(m => m.kind === 'user');
+  assert.deepEqual(inputs.map(m => m.clientMessageId), ['target-run', 'target-chosen', 'target-first']);
+  assert.equal(inputs[1].turn, 2);
+  assert.equal(inputs[2].turn, 3);
+  assert.equal((await request(chosen.id)).status, 409);
+  assert.equal(fs.readFileSync(path.join(chat.cwd, 'effect-tool.log'), 'utf8'), 'once\n');
+  const prompts = await h.providerPrompts(chat.id);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /Выбранное уточнение/);
+  assert.match(prompts[1], /сверь[\s\S]*не повторяй/i);
+});
+
 for (const transport of ['headless', 'acp']) test(`${transport}: routed coordinator stays restricted and its writer inherits the trusted mode across turns and restart`, async t => {
   const h = await setup(t, transport, { defaultMode: 'auto' });
   const owner = await h.routed(transport === 'headless' ? 'auto' : undefined);

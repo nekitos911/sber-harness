@@ -71,4 +71,8 @@ test('reports from a previous task owner are rejected', async () => {
   task.assigneeSessionId = 'new';
   await assert.rejects(orchestration.call('worker_done', { status: 'done', summary: 'old' }, old.id), { status: 409 });
   assert.equal(old.report, undefined);
+  old.turnCount = 1;
+  old.report = { status: 'done', summary: 'earlier report', turn: 1 };
+  await assert.rejects(orchestration.call('worker_done', { status: 'done', summary: 'replay' }, old.id), { status: 409 });
+  assert.equal(old.report.summary, 'earlier report');
 });

@@ -32,11 +32,12 @@ test('доступность каталога совпадает с настро
   ].join('\n'));
   const h = await startTestServer({
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, userSettingsPath,
-      transport: 'acp', approvalMode: 'default', approvalModes: ['default'], env: { MOCK_AGENT_ARGV_FILE: argvLog } } },
+      transport: 'acp', approvalMode: 'default', approvalModes: ['default', 'plan'], env: { MOCK_AGENT_ARGV_FILE: argvLog } } },
     mcpServersFrom: userSettingsPath, mcpSecretsFile: secrets,
     mcpServers: { cache: endpoint('cache'), audit: { ...endpoint('audit'), agentEnabled: false },
       sourcecontrol: { ...endpoint('app-code'), headers: { Authorization: '$secret:local/sourcecontrol/Authorization' } } },
     integrations: { tasks: { server: 'onework', enabled: false }, pr: { server: 'sourcecontrol', active: false } },
+    orchestration: { mcpRoleExclude: { reviewer: ['shared'] } },
     workspaces: { repos: [repo] },
   });
   t.after(async () => { await h.close(); rmrf(temp); });
@@ -62,6 +63,13 @@ test('доступность каталога совпадает с настро
   assert.deepEqual(frame.mcpServers.map(server => server.name), ['harness']);
   assert.deepEqual(runMcpNames({ settingsPath: settings.file, userSettingsPath, cwd: repo }).filter(name => name !== 'harness').sort(),
     rows.filter(row => row.available).map(row => row.name).sort());
+
+  const plan = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo, approvalMode: 'plan' });
+  assert.equal(plan.status, 200);
+  const limited = await h.api('GET', '/api/agents/fixture/workflow-tools?extensions=1&sessionId=' + plan.body.id);
+  const shared = limited.body.extensions.mcp.find(row => row.name === 'shared' && row.catalogScope === 'agent');
+  assert.equal(shared.available, false);
+  assert.match(shared.reason, /режимом сессии/);
 });
 
 test('каталог читает настройки выбранного проекта без запуска CLI и отделяет одноимённые MCP', async (t) => {

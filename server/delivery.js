@@ -7,6 +7,7 @@ export function deliveryKey(id) {
   return `m:${id}`;
 }
 
-export const deliveryHash = (text, cut, mode) => createHash('sha256').update(JSON.stringify([text, cut, mode])).digest('hex');
+export const deliveryHash = (text, cut, mode, agentMessage) =>
+  createHash('sha256').update(JSON.stringify(agentMessage ? [text, cut, mode, agentMessage] : [text, cut, mode])).digest('hex');
 
 export const deliveryReceipt = ({ id, clientMessageId, state, at, via }) => ({ id, clientMessageId, state, at, ...(via ? { via } : {}) });

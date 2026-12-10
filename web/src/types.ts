@@ -7,10 +7,30 @@ export interface TaskLogEntry { at: number; by: string; text: string; type?: str
 
 export interface TaskPort {
   target: string
-  branch: string
-  cwd: string
-  status: 'clean' | 'conflict' | 'done' | 'failed'
+  branch?: string | null
+  cwd?: string | null
+  status: 'applying' | 'clean' | 'conflict' | 'blocked' | 'done' | 'failed'
   sessionId: string | null
+  repoId?: string
+  workspaceId?: string
+  fingerprint?: string
+  head?: string
+  primary?: boolean
+  reason?: string
+  check?: {
+    state: 'running' | 'passed' | 'failed' | 'awaiting' | 'stale' | 'interrupted'
+    head: string
+    command?: string
+    reason?: string
+    output?: string
+  }
+  pull?: {
+    state: 'open' | 'merged' | 'declined' | 'pending' | 'unknown' | 'failed'
+    head?: string
+    index?: number
+    url?: string
+    reason?: string
+  }
 }
 
 export interface Task {
@@ -30,6 +50,7 @@ export interface Task {
   worktrees?: { workspaceId: string | null; path: string; branch: string | null; dirty?: number | null }[]
   parentId: string | null
   targets: string[] // [0] = primary base (work happens here), rest = cherry-pick ports
+  publishTargets?: string[]
   branch: string | null
   ports: TaskPort[]
   assigneeSessionId: string | null
@@ -245,7 +266,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string
@@ -289,8 +310,23 @@ export interface BackgroundShell {
   tail: string // the last lines of its output
 }
 
+export interface AgentMessage {
+  kind: 'message' | 'question' | 'answer' | 'report' | 'escalation'
+  priority: 'normal' | 'important'
+  senderSessionId: string
+  senderRole: SessionRole
+  taskId: string | null
+  revision: number | null
+  subtype?: string
+  originSessionId?: string
+  questionId?: string
+  expectedTurn?: number
+  planRevision?: number
+  status?: string
+}
+
 export interface Message {
-  systemInfo?: 'provider' | 'work-run'
+  systemInfo?: 'provider' | 'work-run' | 'closed-plan'
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
   sessionId: string
@@ -298,6 +334,7 @@ export interface Message {
   answerTo?: string
   deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'cancelled'
   deliveryVia?: 'mcp'
+  agentMessage?: AgentMessage
   at: number
   kind: MessageKind
   text: string
@@ -597,6 +634,7 @@ export interface GitStatus {
 }
 export interface GitCommit { hash: string; subject: string; author: string; at: number }
 export interface GitSuggest {
+  head?: string
   taskId: string | null
   key: string | null
   branch: string | null

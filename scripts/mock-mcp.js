@@ -14,12 +14,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { execFileSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 const opt = (n) => (argv.includes(n) ? argv[argv.indexOf(n) + 1] : null);
 const fixtures = opt('--fixtures');
 const serverName = opt('--server');
 const stateFile = opt('--state');
+const gitDir = opt('--git-dir');
+const hideHead = opt('--hide-head-file');
 let memState = { pulls: [] };
 const loadState = () => { try { return stateFile ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : memState; } catch { return { pulls: [] }; } };
 const saveState = (st) => {
@@ -108,7 +111,15 @@ function pullRequests(name, value, args) {
     const key = `${repo}#${index}`;
     const pr = pulls.get(key);
     if (!pr) throw new Error(`pull request ${key} not found`);
-    if (action === 'get') return pr;
+    if (action === 'get') {
+      if (!gitDir) return pr;
+      const headAt = (name) => {
+        try { return execFileSync('git', ['--git-dir=' + gitDir, 'rev-parse', '--verify', 'refs/heads/' + name], { encoding: 'utf8' }).trim(); }
+        catch { return undefined; }
+      };
+      return { ...pr, head: { ...pr.head, sha: hideHead && fs.existsSync(hideHead) ? '0'.repeat(40) : headAt(pr.head.name) },
+        base: { ...pr.base, sha: headAt(pr.base.name) } };
+    }
     if (pr.state !== 'open') throw new Error(`pull request ${key} is not open`);
     if (action === 'merge' && pr.mergeable === false) throw new Error(`pull request ${key} has conflicts`);
     const updated = { ...pr, state: action === 'merge' ? 'merged' : 'declined', updated_at: new Date().toISOString() };

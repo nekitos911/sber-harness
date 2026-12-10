@@ -5,7 +5,7 @@ import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { remainingWorkRequest } from './work-resume.js';
+import { continuationTail, remainingWorkRequest } from './work-resume.js';
 import { outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -44,20 +44,23 @@ function textIntent(text) {
 
 export function workControlIntent(text) {
   const clean = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!?…]+$/, '');
-  if (/^(?:статус|как статус|какой статус|как дела|покажи (?:текущий )?статус|что уже сделано|status|what is the status|show status)$/.test(clean)) return 'status';
+  if (/^(?:статус|как статус|какой статус|как дела|покажи (?:текущий )?статус|что уже сделано|что осталось|что ещ[её] не готово|status|what is the status|show status)$/.test(clean)) return 'status';
   if (/^(?:продолжай|продолжи|продолжить|продолжай работу|продолжи работу|continue|keep going)$/.test(clean)) return 'continue';
   return null;
 }
 
-export function turnBriefIntent(text, { bound, crossRepo } = {}) {
+export function turnBriefIntent(text, { crossRepo } = {}) {
   const clean = outsideClipboard(text).replace(/(?:^|\r?\n\r?\n)Вложения:\r?\n[\s\S]*$/u, '').trim();
   if (!clean || /^(?:[\/!`$]|#[\p{L}\p{N}_])/u.test(clean) || workControlIntent(clean) || investigationRequest(clean)) return null;
   if (remainingWorkRequest(clean)) return 'remaining';
   const request = clean.replace(/^(?:пожалуйста|please)[\s,]+/iu, '').replace(/^(?:#{1,6}\s+[^\n]+\n\s*)+/u, '');
-  const action = /^(?:исправь|почини|добавь|реализуй|сделай|обнови|доработай|продолжи|выполни|посмотри|разберись|нужно|требуется|implement|fix|add|update|continue|resume)(?=$|[\s,.:!?])/iu;
-  if (bound && /^(?:(?:возьми|выполни|реализуй|сделай|доделай|доработай)\s+(?:(?:эту|текущую)\s+)?(?:задачу|работу)|(?:сделай|поправь)\s*,?\s+что\s+(?:надо|нужно)|продолжи\s+(?:эту|текущую)\s+работу)[.!…]*$/iu.test(request)) return 'bound';
-  if (!action.test(request)) return null;
-  if (crossRepo || request.length >= 1000 || request.split(/\r?\n/u).filter((line) => /^\s*(?:[-*]|\d+\.)\s/u.test(line)).length >= 4) return 'complex';
+  if (continuationTail(request) !== null && !/^доработа/u.test(request)) return 'remaining';
+  const action = /^(?:исправь|почини|добавь|реализуй|сделай|обнови|доработай|выполни|посмотри|разберись|нужно|требуется|implement|fix|add|update)(?=$|[\s,.:!])/iu;
+  if (!action.test(request) || /\?$/u.test(request)) return null;
+  const dependencies = /(?:^|[^\p{L}])(?:зависимост[ьи]|совместимост[ьи]|смежн\p{L}*|контракт\p{L}*|нескольк\p{L}*\s+(?:репозитор\p{L}*|сервис\p{L}*))(?=$|[^\p{L}])/iu;
+  const constraints = /(?:^|[^\p{L}])(?:сохрани|не\s+меняй|учти|preserve)(?=$|[^\p{L}])/iu;
+  const validation = /(?:^|[^\p{L}])(?:проверь|протестируй|verify)(?=$|[^\p{L}])/iu;
+  if (crossRepo || dependencies.test(request) || constraints.test(request) && validation.test(request)) return 'complex';
   return null;
 }
 

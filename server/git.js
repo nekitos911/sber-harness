@@ -2,7 +2,9 @@
 import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { expandHome } from './config.js';
 import { killTree, spawnOptions } from './runner.js';
 
@@ -37,11 +39,13 @@ const gitEnv = () => ({
 const AUTH_RE = /could not read (Username|Password)|terminal prompts disabled|Authentication failed|Permission denied \(publickey|Access denied|HTTP Basic|returned error: 40[13]|Host key verification failed/i;
 
 /** timeoutSec: network operations (push/fetch/...) are killed (whole tree) after it, with a clear message. */
-export function git(cwd, args, { ok = [0], timeoutSec = 0 } = {}) {
+export function git(cwd, args, { ok = [0], timeoutSec = 0, indexFile } = {}) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !fs.existsSync(cwd)) fail(400, `cwd должен быть существующей абсолютной папкой: ${cwd}`);
   if (timeoutSec > 0) return gitNetwork(cwd, args, ok, timeoutSec);
   return new Promise((resolve, reject) => {
-    execFile('git', args, spawnOptions({ cwd, maxBuffer: 64 * 1024 * 1024, env: gitEnv() }), (err, stdout, stderr) => {
+    const env = gitEnv();
+    if (indexFile) env.GIT_INDEX_FILE = indexFile;
+    execFile('git', args, spawnOptions({ cwd, maxBuffer: 64 * 1024 * 1024, env }), (err, stdout, stderr) => {
       const code = err ? err.code : 0;
       if (err && typeof code !== 'number') return reject(Object.assign(new Error(`ошибка запуска git: ${err.message}`), { status: 500 }));
       if (!ok.includes(code)) return reject(Object.assign(new Error((stderr || stdout || err.message).trim()), { status: 400 }));
@@ -276,9 +280,53 @@ export async function onelines(cwd, range) {
   return r.code ? [] : r.stdout.split('\n').filter(Boolean);
 }
 
-async function commitFiles(cwd, message, paths, exclude = [], { staged = false } = {}) {
+async function commitApprovedFiles(cwd, message, paths, { head, verify }) {
+  const ref = await out(cwd, ['symbolic-ref', 'HEAD']);
+  const index = await out(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+  const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'harness-approved-'));
+  let lock, replaced = false;
+  try {
+    lock = await fs.promises.open(index + '.lock', 'wx');
+    const isolated = { indexFile: path.join(temp, 'content') };
+    const specs = paths.map((file) => ':(literal)' + file);
+    await git(cwd, ['read-tree', head], isolated);
+    await git(cwd, ['add', '-A', '--', ...specs], isolated);
+    const tree = (await git(cwd, ['write-tree'], isolated)).stdout.trim();
+    if (tree === await commitTree(cwd, head)) fail(409, 'Проверенный снимок не содержит изменений для коммита');
+    const { stdout } = await git(cwd, ['commit-tree', tree, '-p', head, '-m', message]);
+    const hash = stdout.trim();
+    const preserved = { indexFile: path.join(temp, 'preserved') };
+    await fs.promises.copyFile(index, preserved.indexFile);
+    await git(cwd, ['reset', '-q', hash, '--', ...specs], preserved);
+    await lock.writeFile(await fs.promises.readFile(preserved.indexFile));
+    await verify();
+    if (ref !== await out(cwd, ['symbolic-ref', 'HEAD'])) fail(409, 'Рабочая ветка изменилась');
+    await git(cwd, ['update-ref', '-m', 'commit: ' + message.split('\n')[0], ref, hash, head]);
+    await lock.close();
+    try { await fs.promises.rename(index + '.lock', index); }
+    catch (error) {
+      await git(cwd, ['update-ref', '-m', 'rollback approved commit: index update failed', ref, head, hash]);
+      throw error;
+    }
+    replaced = true;
+    return hash;
+  } finally {
+    await lock?.close().catch(() => {});
+    if (lock && !replaced) await fs.promises.rm(index + '.lock', { force: true });
+    await fs.promises.rm(temp, { recursive: true, force: true });
+  }
+}
+
+async function commitFiles(cwd, message, paths, exclude = [], { staged = false, onCommit, approved } = {}) {
   if (typeof message !== 'string' || !message.trim()) fail(400, 'нужно сообщение коммита');
-  if (staged) {
+  const before = onCommit && await resolveCommit(cwd, 'HEAD');
+  const branch = onCommit && await currentBranch(cwd);
+  if (approved) {
+    if (!paths?.length || paths.some((file) => isService(file, exclude))) fail(409, 'Не подтверждены точные пути коммита');
+    const hash = await commitApprovedFiles(cwd, message, paths, approved);
+    if (before && branch && onCommit) await onCommit({ before, branch, hash });
+    return { hash };
+  } else if (staged) {
     // only what is in the index, nothing added here
     const stagedPaths = (await git(cwd, ['diff', '--cached', '--no-renames', '--no-relative', '--name-only', '-z'])).stdout.split('\0').filter(Boolean);
     if (!stagedPaths.length) fail(400, 'нет проиндексированных изменений');
@@ -300,7 +348,9 @@ async function commitFiles(cwd, message, paths, exclude = [], { staged = false }
     await git(cwd, ['add', '-A']);
     await git(cwd, ['commit', '-m', message]);
   }
-  return { hash: await out(cwd, ['rev-parse', 'HEAD']) };
+  const hash = await out(cwd, ['rev-parse', 'HEAD']);
+  if (before && branch && onCommit) await onCommit({ before, branch, hash });
+  return { hash };
 }
 
 /** → { summary: «Отправлено в origin/x» | «Новая ветка x в origin» | «Уже в origin/x — нечего отправлять», output: raw git }. */
@@ -623,32 +673,110 @@ export function targetSlug(target) {
   return m ? `rel${m[1]}${m[2]}` : sanitizeBranch(target).replace(/\//g, '-');
 }
 
-/** Commits of `branch` whose change is not in `target` yet (patch-id aware), oldest first; null if a ref is missing. */
-export async function missingCommits(cwd, target, branch) {
-  const r = await git(cwd, ['log', '--cherry-pick', '--right-only', '--no-merges', '--reverse', '--format=%H', `${target}...${branch}`], { ok: [0, 128] });
-  return r.code ? null : r.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-}
-
 export async function revList(cwd, range) {
   const r = await git(cwd, ['rev-list', '--reverse', range], { ok: [0, 128] });
   return r.code ? null : r.stdout.split('\n').filter(Boolean);
 }
 
-/** @returns {'clean'|'conflict'} ; a conflicted cherry-pick is left in progress */
-async function pickCommits(cwd, commits) {
-  if (!commits.length) return 'clean';
-  const r = await git(cwd, ['cherry-pick', '-x', ...commits], { ok: [0, 1] });
-  if (r.code === 0) return 'clean';
-  if (await refExists(cwd, 'CHERRY_PICK_HEAD')) return 'conflict';
-  fail(400, `cherry-pick не удался: ${(r.stderr || r.stdout).trim()}`);
+export const isCommitId = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+
+export async function resolveCommit(cwd, ref) {
+  const r = await git(cwd, ['rev-parse', '--verify', '-q', '--end-of-options', `${ref}^{commit}`], { ok: [0, 1, 128] });
+  return r.code === 0 ? r.stdout.trim() : null;
 }
+
+export async function commitParents(cwd, sha) {
+  if (!isCommitId(sha) || await resolveCommit(cwd, sha) !== sha) fail(409, `Коммит недоступен: ${sha}`);
+  const raw = await out(cwd, ['cat-file', 'commit', sha]);
+  return raw.split('\n\n', 1)[0].split('\n').filter((line) => line.startsWith('parent ')).map((line) => line.slice(7));
+}
+
+export async function isAncestor(cwd, ancestor, head) {
+  return (await git(cwd, ['merge-base', '--is-ancestor', ancestor, head], { ok: [0, 1] })).code === 0;
+}
+
+export async function portTarget(cwd, target, timeoutSec) {
+  const localRef = `refs/heads/${target}`;
+  if ((await git(cwd, ['check-ref-format', localRef], { ok: [0, 1] })).code) fail(400, `Недопустимая ветка: ${target}`);
+  const remoteRef = `refs/remotes/origin/${target}`;
+  const local = await resolveCommit(cwd, localRef);
+  const origin = await git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] });
+  if (origin.code !== 0) return { ref: localRef, head: local };
+  const advertised = await git(cwd, ['ls-remote', '--exit-code', '--refs', 'origin', localRef], { ok: [0, 2], timeoutSec });
+  if (advertised.code === 2) {
+    if (await resolveCommit(cwd, remoteRef)) fail(409, `Ветка origin/${target} удалена на сервере`);
+    return { ref: localRef, head: local };
+  }
+  const expected = advertised.stdout.trim().split('\t')[0];
+  if (!isCommitId(expected)) fail(409, `Не подтверждён HEAD origin/${target}`);
+  if (await resolveCommit(cwd, remoteRef) !== expected) {
+    await git(cwd, ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', `${localRef}:${remoteRef}`], { timeoutSec });
+  }
+  const head = await resolveCommit(cwd, remoteRef);
+  if (head !== expected) fail(409, `Ветка origin/${target} изменилась во время загрузки. Повторите перенос.`);
+  if (local && !await isAncestor(cwd, local, head)) fail(409, `Локальная ${target} содержит коммиты вне origin/${target}. Сверьте целевую ветку.`);
+  return { ref: remoteRef, head };
+}
+
+export const commitTree = (cwd, sha) => out(cwd, ['rev-parse', '--verify', `${sha}^{tree}`]);
+export const commitMessage = (cwd, sha) => out(cwd, ['show', '-s', '--format=%B', sha]);
+
+export async function previewPortPick(cwd, head, source) {
+  const [parent] = await commitParents(cwd, source);
+  const merge = await git(cwd, ['merge-tree', '--write-tree', '--no-messages', `--merge-base=${parent}`, head, source], { ok: [0, 1] });
+  return merge.code === 0 ? merge.stdout.trim() : null;
+}
+
+export async function portIndex(cwd) {
+  const records = (await git(cwd, ['ls-files', '--stage', '-z'])).stdout.split('\0').filter(Boolean);
+  const conflicts = new Set(records.filter((line) => !line.slice(0, line.indexOf('\t')).endsWith(' 0')).map((line) => line.slice(line.indexOf('\t') + 1)));
+  const contents = records.filter((line) => !conflicts.has(line.slice(line.indexOf('\t') + 1)));
+  const digest = (lines) => createHash('sha256').update(lines.join('\0')).digest('hex');
+  return { conflicts: [...conflicts], digest: (excluded) => digest(contents.filter((line) => !excluded.includes(line.slice(line.indexOf('\t') + 1)))) };
+}
+
+export async function assertPortIdle(cwd) {
+  const paths = ['CHERRY_PICK_HEAD', 'MERGE_HEAD', 'REVERT_HEAD', 'sequencer', 'rebase-merge', 'rebase-apply'];
+  const states = (await git(cwd, ['rev-parse', '--path-format=absolute', ...paths.flatMap((name) => ['--git-path', name])])).stdout.trim().split(/\r?\n/);
+  if (states.some((entry) => fs.existsSync(entry))) fail(409, `В ${cwd} уже выполняется операция Git.`);
+}
+
+export async function stagedPortTree(cwd) {
+  if ((await git(cwd, ['diff', '--quiet', '--ignore-submodules=none', '--'], { ok: [0, 1] })).code ||
+    (await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).stdout) {
+    fail(409, `В ${cwd} остались изменения вне индекса.`);
+  }
+  return out(cwd, ['write-tree']);
+}
+
+export const portPick = serialized(async (cwd, source, head) => {
+  await assertPortIdle(cwd);
+  if (await resolveCommit(cwd, 'HEAD') !== head || (await git(cwd, ['status', '--porcelain=v1', '-z'])).stdout) {
+    fail(409, `Рабочее дерево ${cwd} изменилось перед cherry-pick.`);
+  }
+  const r = await git(cwd, ['-c', 'rerere.enabled=false', '-c', 'commit.gpgSign=false', 'cherry-pick', '-x', source], { ok: [0, 1] });
+  if (r.code && await resolveCommit(cwd, 'CHERRY_PICK_HEAD') !== source) {
+    fail(409, `cherry-pick ${source}: ${(r.stderr || r.stdout).trim()}`);
+  }
+});
+
+export const continuePortPick = serialized(async (cwd, { head, source, expectedTree, message }) => {
+  if (await resolveCommit(cwd, 'HEAD') !== head || await resolveCommit(cwd, 'CHERRY_PICK_HEAD') !== source ||
+    await stagedPortTree(cwd) !== expectedTree) fail(409, `Рабочее дерево ${cwd} изменилось перед фиксацией разрешения.`);
+  await git(cwd, ['-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', message]);
+});
+
+export const addPortWorktree = serialized(async (repo, { cwd, branch, base }) => {
+  if (!isCommitId(base) || fs.existsSync(cwd) || await branchExists(repo, branch)) fail(409, 'Папка или ветка переноса уже занята');
+  fs.mkdirSync(path.dirname(cwd), { recursive: true });
+  await git(repo, ['worktree', 'add', '-b', branch, '--', cwd, base]);
+});
 
 export const stage = serialized(stageFiles);
 export const unstage = serialized(unstageFiles);
 export const commit = serialized(commitFiles);
 export const discard = serialized(discardFiles);
 export const checkout = serialized(checkoutBranch);
-export const cherryPick = serialized(pickCommits);
 export const addWorktree = serialized(createWorktree);
 
 export const addDetachedWorktree = serialized(async (repo, { cwd, base }) => {

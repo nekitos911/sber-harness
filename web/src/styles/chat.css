@@ -291,15 +291,12 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .composer-stop svg { width: 11px; height: 11px; fill: currentColor; }
 
 .chat-meta { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 4px; color: var(--ink-3); font-size: 11.5px; white-space: nowrap; overflow: hidden; }
-.chat-meta > * { flex-shrink: 0; }
+.chat-meta > :is(span, button) { display: block; flex: 0 1 auto; min-width: 0; padding: 0; border: 0; font: inherit; line-height: 18px; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-meta > * + *::before { content: "·"; margin-right: 8px; color: var(--ink-4); }
-.chat-meta .mono { font-size: 11px; }
-.chat-meta .chat-ref-pair { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; gap: 5px; font: 400 var(--fs-sm)/1.4 var(--font-mono); }
-.chat-ref-pair .branch-btn, .chat-ref-pair .branch, .chat-ref-pair .chat-tree-base { display: inline-flex; align-items: center; font: inherit; color: inherit; }
-.chat-meta .chat-tree-base { min-width: 0; max-width: 34ch; padding: 0; gap: 5px; border: 0; background: none; white-space: nowrap; cursor: pointer; }
-.chat-ref-from { flex: none; color: var(--ink-3); }
-.chat-base-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.chat-meta .chat-tree-base:hover { text-decoration: underline; }
+.chat-meta .chat-branch-picker { background: transparent; text-align: start; cursor: pointer; }
+.chat-meta .chat-branch-picker:hover { color: var(--ink); }
+.chat-meta svg { display: inline-block; width: 1em; height: 1em; margin-inline-end: 4px; vertical-align: -0.12em; }
+.picker-tree-origin { padding: 8px 12px; border-bottom: 1px solid var(--rule); font-size: var(--fs-sm); color: var(--ink-2); overflow-wrap: anywhere; }
 .chat-tech-info { width: min(390px, calc(100vw - 24px)); padding: 12px; }
 .chat-tech-info > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .chat-tech-info dl { margin: 8px 0; }
@@ -308,9 +305,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-tech-info dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
 .chat-tech-info summary { cursor: pointer; }
 .chat-tech-info ul { margin: 5px 0 0; padding-inline-start: 16px; max-height: 150px; overflow: auto; overflow-wrap: anywhere; }
-.chat-meta .branch { flex-shrink: 1; color: var(--ink-3); }
 .chat-bottom .chat-meta { min-height: 20px; }
-.chat-meta > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- markdown ---------- */
 
@@ -345,7 +340,6 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .mode-select.select-trigger[aria-expanded="true"] { box-shadow: 0 0 0 2px var(--focus); }
 .mode-select.mode-access { background: var(--full-access-soft); color: var(--full-access); }
 .mode-select.mode-access .select-chev { color: var(--full-access); }
-.chat-meta .branch-btn { color: var(--ink-3); flex-shrink: 1; min-width: 0; }
 
 /* Built-in sub-agent (agent/fork tool): a bordered block with its live feed and the verdict. */
 .tool-agent { border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--deck); }

@@ -62,8 +62,11 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
   `.gigacode\worktrees`, which belongs to the CLIs; give a reviewer the exact path the result reports.
 - Start every independent worker, then **end your turn**. "Report back" and "tell me when it's done" still mean end
   your turn: the harness wakes you with each report (`worker_done`), question (`ask`) or escalation.
-- To talk to a worker in any state: `send_message(to: <session_id>, body)`. A working worker gets it when its turn
-  ends; a finished one gets it as a follow-up and reports again with `worker_done`.
+- Use `send_message(to: <session_id>, body)` for worker correspondence. The receipt reports queue acceptance and state.
+  Supply a stable `client_op_id` when retrying the same send. Use a typed `subtype` for evidence, findings, clarifications,
+  proposals or critical errors in your shared work. The harness delivers important messages at a safe boundary.
+- A finished legacy helper can receive a direct follow-up from its own coordinator. Group messages and automatic reports
+  do not reopen finished workers.
 - Sub-agents may start without some MCP servers (to start faster; their preamble lists them). If the task needs one,
   pass it at start: `agent({ ..., mcp: ["onework"] })`. A sub-agent that finds out on the way calls
   `mcp_enable({ server })` and ends its turn: the harness restarts it on the same session with that server.
@@ -83,8 +86,10 @@ Never:
 ## When the harness wakes you
 
 - Each report / question / escalation arrives as its own message: act on it.
-- Answer a worker's question with `send_message` when the answer follows from the task or the user's instructions;
-  otherwise ask the user (`send_message(to: "user")`) and end your turn.
+- Answer a worker with `answer_question` and the origin session ID, question ID and expected turn.
+  For a technical decision in a plan, supply the verified answer and plan revision. A user decision stays in the user inbox.
+- For a confirmed conflict in managed requirements, use `ask` with `subtype: "requirements_conflict"` and
+  `expected_revision` from `inspect_context.workRevision`. The user resolves that exact question before managed work proceeds.
 - An escalation means the worker stopped without `worker_done`: steer it with `send_message`, stop it
   (`worker_stop`) and retry (`worker_retry`), or tell the user. Three failed starts of one task break the circuit —
   report it, do not route around it.
@@ -132,7 +137,7 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 | `inspect_context` | find the exact linked task, existing worktrees and evidence before planning |
 | `submit_plan`, `plan_status` | submit one DAG and view dispatch, verification and acceptance |
 | `question_list`, `answer_question` | Resolve an exact question ID. For a managed technical question supply its turn, current `plan_revision`, and the verified answer. |
-| `send_message` | message a session, `parent`, `user`, or a group (`@all`, `@idle`, `@worktree:<path>`); wakes it |
+| `send_message` | submit to a session, `parent`, `user` or group. Check `accepted`, `target` and `receipt` or broadcast `targets`. Inbox `published` confirms publication |
 | `ask` | ask your coordinator (or the user) a question, optionally with `options` |
 | `worker_stop`, `worker_retry` | stop a worker; retry its task (same placement unless given; circuit breaker after 3) |
 | `worker_done` | submit `summary` and `status`, plus `attemptId` and completed `criteria` for a managed node, or `reviewAttempt` and a verdict for harness review |

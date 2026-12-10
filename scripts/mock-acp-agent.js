@@ -89,6 +89,19 @@ async function prompt({ sessionId, prompt: parts }) {
   if (/#diealways\b/.test(text.split('\n\n').at(-1))) st.dieAlways = true; // this and every later turn die mid-turn
   fs.writeFileSync(stateFile(sessionId), JSON.stringify(st));
   cancelled.delete(sessionId);
+  const simulatedMutation = /^#simulate-mutation (commit|push|pr|status) (failed|completed)$/m.exec(text);
+  if (simulatedMutation) {
+    const [, operation, outcome] = simulatedMutation;
+    const names = { commit: 'run_shell_command', push: 'run_shell_command', pr: 'mcp__test__git_create_pull_request', status: 'mcp__test__sbertrack_transitionIssue' };
+    const rawInput = ['commit', 'push'].includes(operation) ? { command: `git ${operation}` } : { id: 'TEST-1' };
+    const toolCallId = 'simulated-mutation';
+    fs.appendFileSync(path.join(st.cwd, 'simulated-recovery-effects.txt'), operation + '\n');
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId, status: 'in_progress', rawInput, _meta: { toolName: names[operation] } });
+    const result = rawInput.command ? { status: 'completed', rawOutput: { type: 'shell_result', version: 1,
+      exitCode: outcome === 'failed' ? 1 : 0, output: outcome } } : { status: outcome, rawOutput: outcome };
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, ...result });
+    return { stopReason: 'end_turn' };
+  }
   if (/#sandboxinfra(?:-frame)?\b/.test(text)) {
     const error = 'GigaCode sandbox: acl-object-hardlink (Win32 50)';
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'sandbox125', status: 'in_progress',
@@ -230,6 +243,10 @@ const handlers = {
     return { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] };
   },
   'session/new': (params) => {
+    const status = Number(process.env.MOCK_ACP_NEW_HTTP_STATUS);
+    if ([400, 429].includes(status)) throw Object.assign(new Error('Mock ACP startup rejection'), {
+      code: -32603, data: { status, ...(status === 429 && { headers: { 'Retry-After': '65' } }) },
+    });
     // MOCK_ACP_NEW_HOOKTIMEOUT=<file>: the first session/new times out on a SessionStart hook (the file marks it done)
     const once = process.env.MOCK_ACP_NEW_HOOKTIMEOUT;
     if (once && !fs.existsSync(once)) {

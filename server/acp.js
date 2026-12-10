@@ -10,6 +10,7 @@ import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
+import { acpFailureDisposition } from './acp-recovery.js';
 import { acpModelCatalogue, catalogueHit } from './models.js';
 
 const PROTOCOL_VERSION = 1;
@@ -40,7 +41,7 @@ function connect(child, { onRequest, onNotify, log }) {
   };
   const write = (msg) => rpcWrite(child.stdin, { jsonrpc: '2.0', ...msg }, (error) => { if (error) failAll(error); });
   child.stdin.on('error', failAll);
-  child.stdout.on('close', () => failAll(new Error('Процесс ACP-агента завершился: канал вывода закрыт')));
+  child.stdout.on('close', () => failAll(Object.assign(new Error('Процесс ACP-агента завершился: канал вывода закрыт'), { transportClosed: true })));
   readRpcFrames(child.stdout, (line) => {
     let msg;
     try { msg = JSON.parse(line); } catch { log('[acp] non-JSON stdout\n'); return; }
@@ -55,9 +56,13 @@ function connect(child, { onRequest, onNotify, log }) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
       const details = typeof msg.error?.data?.details === 'string' ? msg.error.data.details : '';
+      const { status, headers } = msg.error?.data ?? {};
       if (msg.error) p.reject(Object.assign(new Error([msg.error.message || 'ACP error', details].filter(Boolean).join(': ')), {
         code: msg.error.code,
-        rpcFailure: { method: p.method, sessionId: p.sessionId, requestId: msg.id, code: msg.error.code, message: msg.error.message, details },
+        rpcFailure: { method: p.method, sessionId: p.sessionId, requestId: msg.id, code: msg.error.code, message: msg.error.message, details,
+          ...(Number.isInteger(status) && { httpStatus: status }),
+          ...(typeof (headers?.['retry-after'] ?? headers?.['Retry-After']) === 'string' &&
+            { retryAfter: headers['retry-after'] ?? headers['Retry-After'] }) },
       }));
       else {
         try { p.onResult?.(msg.result); } catch { log('[acp] invalid result metadata\n'); }
@@ -108,7 +113,7 @@ export function patientRequest(rpc, method, params, { idleMs, errFile, pollMs = 
       }
       if (now - last >= idleMs || now - started >= idleMs * PATIENCE) {
         clearInterval(tick);
-        reject(new Error(`ACP ${method}: нет ответа за ${Math.round((now - started) / 1000)} с`));
+        reject(Object.assign(new Error(`ACP ${method}: нет ответа за ${Math.round((now - started) / 1000)} с`), { rpcTimedOut: true }));
       }
     }, Math.min(pollMs, idleMs));
     tick.unref?.();
@@ -549,12 +554,12 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
               c.successfulPrompts = Math.max(0, (o.launcher.acpFollowupMinTurns || 1) - 1);
               break;
             } catch (e) {
-              if (c.dead || e.rpcTimedOut || o.cancelled?.() || n >= LOAD_ATTEMPTS) throw e;
+              if (c.dead || e.rpcTimedOut || o.cancelled?.() || n >= LOAD_ATTEMPTS || acpFailureDisposition({ startFailure: e.rpcFailure })) throw e;
               await new Promise((r) => setTimeout(r, LOAD_RETRY_MS));
             }
           }
         } catch (e) {
-          if (c.dead || e.rpcTimedOut || o.cancelled?.()) throw e;
+          if (c.dead || e.rpcTimedOut || o.cancelled?.() || acpFailureDisposition({ startFailure: e.rpcFailure })) throw e;
           c.note = `ACP: не удалось загрузить сессию агента (${e.message}) — начата новая; харнесс передал ей правила и краткую запись этого чата.`;
           c.lostContext = true;
         } finally {
@@ -725,6 +730,10 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
         else {
           res.promptFailed = prompting;
           if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
+          if (!prompting) {
+            res.startFailure = e.rpcFailure;
+            res.startTransportFailure = !!(e.transportClosed || e.rpcTimedOut || /^(ECONNRESET|EPIPE|ETIMEDOUT)$/.test(e.code ?? ''));
+          }
           res.error = e.message;
           if (e.credentials) res.credentials = true;
           res.action = e.action;

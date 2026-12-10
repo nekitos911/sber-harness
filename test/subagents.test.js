@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
 import { parseProfile, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, tmpDir, rmrf, waitFor, makeRepo } from './helpers.js';
 
@@ -208,7 +209,9 @@ test('a same-worktree helper keeps its chat and provider context after settling;
   const previous = await messages(child.id);
   await waitFor(async () => !(await state()).sessions.find((s) => s.id === caller.id).pid, { what: 'caller settled' });
   const sent = (await h.api('POST', '/api/agent/send_message', { to: child.id, body: 'Допзадача по ПР #done второе готово' }, { 'x-harness-session': caller.id })).body;
-  assert.equal(sent.delivered, child.id);
+  assert.equal(sent.accepted, true);
+  assert.equal(sent.target, child.id);
+  assert.ok(sent.receipt.id);
   assert.ok(!(await state()).sessions.find((s) => s.id === child.id).archived);
   await waitFor(async () => (await messages(caller.id)).some((m) => m.kind === 'user' && m.from === child.id && /второе готово/.test(m.text)), { timeout: 20000, what: 'the second result' });
   const continued = (await state()).sessions.filter(s => s.id === child.id);
@@ -293,8 +296,14 @@ test('parent archive follows settled children only, and a late helper report lea
   for (const id of ['s_live', 's_double', 's_pinned']) assert.ok(!(await by(id)).archived, id);
   assert.equal((await by('s_legacy')).archiveSource, undefined);
   await api('POST', '/api/agent/worker_done', { status: 'done', summary: 'late result' }, 's_live');
+  assert.equal((await api('POST', '/api/agent/worker_done', { status: 'done', summary: 'late result' }, 's_live')).duplicate, true);
   assert.ok((await by('s_parent')).archived, 'the report does not reopen the parent');
-  assert.ok((await api('GET', '/api/sessions/s_parent/messages')).some(message => /late result/.test(message.text)));
+  const entries = (await api('GET', '/api/sessions/s_parent/messages')).filter(message => message.text === 'late result');
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].from, 's_live');
+  assert.equal(entries[0].agentMessage.senderSessionId, 's_live');
+  assert.equal(entries[0].agentMessage.status, 'done');
+  assert.equal((await by('s_parent')).pid ?? null, null);
   await api('POST', '/api/sessions/s_live/stop', {});
   await srv.close();
   srv = await startServer({ port: 0, dataDir: data, configFile });
@@ -302,6 +311,9 @@ test('parent archive follows settled children only, and a late helper report lea
   assert.equal((await by('s_settled')).archiveSource, 'parent');
   assert.equal((await by('s_legacy')).archived, true);
   assert.ok(!(await by('s_double')).archived);
+  const saved = (await api('GET', '/api/sessions/s_parent/messages')).filter(message => message.text === 'late result');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].agentMessage.senderSessionId, 's_live');
 });
 
 test('a sub-agent asks its WAITING coordinator: the worker_run call returns the question; the answer goes on, the result comes as a message', async () => {
@@ -317,8 +329,11 @@ test('a sub-agent asks its WAITING coordinator: the worker_run call returns the 
   const q = (await messages(child.id)).find((m) => m.kind === 'question');
   const args = { session_id: child.id, question_id: q.id, expected_turn: q.turn, answer: 'develop #done проверил develop' };
   assert.equal((await h.api('POST', '/api/agent/answer_question', args, { 'x-harness-session': caller.id })).status, 200);
-  const result = await waitFor(async () => (await messages(caller.id)).find((m) => m.kind === 'user' && /Result \(done\):\nпроверил develop/.test(m.text)), { timeout: 20000, what: 'the result as a message' });
-  assert.ok(result);
+  const result = await waitFor(async () => (await messages(caller.id)).find((m) => m.kind === 'user' && m.from === child.id &&
+    m.agentMessage?.kind === 'report'), { timeout: 20000, what: 'the result as a message' });
+  assert.equal(result.agentMessage.senderSessionId, child.id);
+  assert.equal(result.agentMessage.status, 'done');
+  assert.equal(result.text, 'проверил develop');
 });
 
 test('read-only sub-agents get a read-only allow-list; the harness marks its non-mutating tools readOnlyHint', async () => {
@@ -474,9 +489,14 @@ test('a sub-agent asks for an MCP server off for sub-agents: mcp_enable, then a 
     assert.ok(!settingsOf(wanted.sessionId).mcp?.excluded.includes('confluence'));
     // found out on the way: asks, ends its turn, comes back with the server on the same CLI session
     const child = (await call(caller.id, 'agent', { subagent_type: 'general-purpose', prompt: '#silent 1500 смотрю', run_in_background: true })).body;
-    await waitFor(async () => (await state()).sessions.find((s) => s.id === child.sessionId)?.status === 'running', { what: 'helper running' });
+    const active = await waitFor(async () => (await state()).sessions.find((s) => s.id === child.sessionId &&
+      s.status === 'running' && s.pid && s.mcpLease), { what: 'helper running' });
     assert.ok(settingsOf(child.sessionId).mcp?.excluded.includes('confluence'));
-    const r = (await call(child.sessionId, 'mcp_enable', { server: 'confluence' })).body;
+    const enabled = await h.api('POST', '/api/agent/mcp_enable', { server: 'confluence' }, {
+      'x-harness-session': child.sessionId, 'x-harness-token': deriveMcpToken(h.srv.token, active.id, active.mcpLease.id),
+    });
+    assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
+    const r = enabled.body;
     assert.match(r.note, /Заверши ход сейчас/);
     const back = await waitFor(async () => (await messages(child.sessionId)).find((m) => m.kind === 'user' && /Запрошено переподключение MCP-сервера «confluence»/.test(m.text)), { timeout: 20000, what: 'continued' });
     assert.ok(back);

@@ -18,6 +18,38 @@ const configFile = path.join(root, 'config.json');
 fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
 after(() => rmrf(root));
 
+test('restart keeps the start-backoff deadline and counter and does not restore stopped or cancelled retries', async () => {
+  const data = path.join(root, 'durable-backoff');
+  let h = await harness(data, { recovery: { autoResume: true } });
+  const lookup = (id) => h.state().then(({ sessions }) => sessions.find((session) => session.id === id));
+  try {
+    const retries = await Promise.all(['resume', 'stop', 'cancel'].map(async (operation) => {
+      const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+      const text = `#busy backoff-${operation}-${Date.now()} 1 привет`;
+      const clientMessageId = 'backoff-' + operation;
+      await h.api('POST', `/api/sessions/${id}/messages`, { text, clientMessageId });
+      const state = await waitFor(async () => { const s = await lookup(id); return s.startRetryAt && s; });
+      return { id, operation, due: state.startRetryAt, count: state.startRetryCount };
+    }));
+    const [resume, stopped, cancelled] = retries;
+    await h.api('POST', `/api/sessions/${stopped.id}/stop`, {});
+    await h.api('POST', `/api/sessions/${cancelled.id}/cancel-retry`, {});
+    await h.srv.close();
+    h = await harness(data, { recovery: { autoResume: true } });
+    const restored = await lookup(resume.id);
+    assert.equal(restored.startRetryAt, resume.due);
+    assert.equal(restored.startRetryCount, resume.count);
+    await waitFor(async () => (await h.messages(resume.id)).some((message) =>
+      message.kind === 'assistant' && message.at >= resume.due), { what: 'one retry after the original deadline' });
+    assert.equal((await h.messages(resume.id)).filter((message) => message.clientMessageId === 'backoff-resume').length, 1);
+    assert.equal((await lookup(stopped.id)).status, 'stopped');
+    for (const id of [stopped.id, cancelled.id]) {
+      assert.equal((await lookup(id)).startRetryAt, null);
+      assert.equal((await h.messages(id)).some((message) => message.kind === 'assistant'), false);
+    }
+  } finally { await h.srv.close(); }
+});
+
 async function harness(dataDir, extra = {}) {
   const srv = await startServer({ dataDir, configFile, port: 0, configOverrides: { defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, agents: { mock: { modelsDiscovery: null } }, ...extra } });
   const api = async (method, p, body) => {

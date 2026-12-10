@@ -2,6 +2,7 @@
 // Locks (one active worker per task, agents editing foreign tasks) are enforced in orchestration.js.
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'review', 'done'];
+export const managedDelivery = (task) => (task?.targets?.length ?? 0) > 1 || !!task?.publishTargets?.length;
 export const PRIORITIES = ['low', 'medium', 'high'];
 const EDITABLE = ['title', 'description', 'status', 'order', 'priority', 'deps', 'labels', 'workspaceId', 'parentId',
   'targets', 'branch', 'ports', 'assigneeSessionId', 'externalId', 'externalUrl', 'source',
@@ -11,6 +12,7 @@ const DEFAULTS = { parentId: null, targets: null, branch: null, ports: [], exter
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const isStrArr = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const defined = (f) => Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined));
+const distinctTargets = (targets) => [...new Set(targets.map((branch) => branch.trim()))];
 
 const STATUS_LABEL = { backlog: 'Бэклог', todo: 'К работе', in_progress: 'В работе', review: 'На проверке', done: 'Готово' };
 export const LOG_TYPES = ['created', 'imported', 'status', 'started', 'agent_done', 'agent_failed', 'review', 'rework', 'port', 'pr_created', 'tracker_transition', 'comment', 'worktree', 'agent_gone'];
@@ -20,7 +22,8 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
   let suggest = null; // (task) -> workspace id | null, set by the server (auto-fill of the repository)
   for (const t of db.tasks) {
     for (const [k, v] of Object.entries(DEFAULTS)) t[k] ??= Array.isArray(v) ? [] : v;
-    t.targets ??= [defaultBase];
+    t.targets = t.targets?.length ? distinctTargets(t.targets) : [baseFor(t.workspaceId)];
+    if (t.publishTargets) t.publishTargets = t.targets.filter((branch) => t.publishTargets.includes(branch));
   }
   const find = (id) => db.tasks.find((t) => t.id === id);
   const get = (id) => find(id) || fail(404, `задача ${id} не найдена`);
@@ -60,7 +63,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
     return next(find(from)).some((d) => reaches(d, target, next, seen));
   }
 
-  function validate(f, selfId) {
+  function validate(f, selfId, by) {
     if ('title' in f && (typeof f.title !== 'string' || !f.title.trim())) fail(400, 'название не может быть пустым');
     for (const k of ['description', 'externalId', 'externalUrl', 'source', 'workspaceId', 'assigneeSessionId', 'parentId', 'branch', 'externalStatus']) {
       if (k in f && f[k] !== null && f[k] !== undefined && typeof f[k] !== 'string') fail(400, `${k}: нужна строка`);
@@ -72,7 +75,8 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
     if ('worktrees' in f && f.worktrees !== undefined && !Array.isArray(f.worktrees)) fail(400, 'worktrees: нужен массив');
     if ('location' in f && f.location != null && f.location !== 'root') fail(400, 'location: "root" или null');
     if ('includeDirs' in f && f.includeDirs !== undefined && !isStrArr(f.includeDirs)) fail(400, 'includeDirs: нужен массив путей к папкам');
-    if ('targets' in f && f.targets !== undefined && (!isStrArr(f.targets) || f.targets.some((t) => !t.trim()))) fail(400, 'targets: нужен массив имён веток');
+    if ('targets' in f && (!isStrArr(f.targets) || !f.targets.length || f.targets.some((t) => !t.trim()))) fail(400, 'targets: нужен непустой массив имён веток');
+    if ('publishTargets' in f && (by !== 'harness' || !isStrArr(f.publishTargets))) fail(400, 'publishTargets: требуется подтверждённый план веток');
     if ('ports' in f && !Array.isArray(f.ports)) fail(400, 'ports: нужен массив');
     for (const k of ['statusManual', 'hidden']) if (k in f && typeof f[k] !== 'boolean') fail(400, `${k}: нужно true или false`);
     if ('takenAt' in f && f.takenAt !== null && !Number.isFinite(f.takenAt)) fail(400, 'takenAt: число или null');
@@ -110,7 +114,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
 
     create(fields, by = 'user') {
       const f = defined(fields);
-      validate(f);
+      validate(f, null, by);
       if (typeof f.title !== 'string') fail(400, 'нужно название');
       const parent = f.parentId ? find(f.parentId) : null;
       const workspaceId = f.workspaceId ?? parent?.workspaceId ?? null;
@@ -127,7 +131,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
         labels: f.labels || [],
         workspaceId,
         parentId: parent?.id ?? null,
-        targets: targetsAuto ? [baseFor(workspaceId)] : f.targets?.length ? f.targets : [...parent.targets],
+        targets: targetsAuto ? [baseFor(workspaceId)] : f.targets?.length ? distinctTargets(f.targets) : [...parent.targets],
         ...(targetsAuto ? { targetsAuto: true } : {}),
         branch: f.branch ?? null,
         ports: [],
@@ -148,6 +152,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
         createdAt: now,
         updatedAt: now,
       };
+      if (f.publishTargets) task.publishTargets = task.targets.filter((branch) => f.publishTargets.includes(branch));
       task.order = endOrder(task.status);
       db.tasks.push(task);
       return emit(task);
@@ -156,15 +161,20 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
     update(id, fields, by = 'user') {
       const f = defined(fields);
       const task = get(id);
-      validate(f, id);
+      validate(f, id, by);
       const statusChanged = 'status' in f && f.status !== task.status;
       if (by === 'harness' && 'trackerMine' in f) task.trackerMine = f.trackerMine;
       if (by === 'harness' && 'trackerSpace' in f) task.trackerSpace = f.trackerSpace;
       if (by === 'harness' && 'documentSources' in f) task.documentSources = f.documentSources;
       if (by === 'harness' && 'sourceSnapshot' in f) task.sourceSnapshot = f.sourceSnapshot;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
-      if ('targets' in f) task.targetsAuto = f.targetsAuto === true && by === 'harness';
+      if ('targets' in f) {
+        task.targets = distinctTargets(task.targets);
+        task.targetsAuto = f.targetsAuto === true && by === 'harness';
+      }
       else if ('workspaceId' in f && task.targetsAuto && !task.branch) task.targets = [baseFor(task.workspaceId)];
+      const publishTargets = f.publishTargets ?? task.publishTargets;
+      if (publishTargets) task.publishTargets = task.targets.filter((branch) => publishTargets.includes(branch));
       if (statusChanged && !('order' in f)) task.order = endOrder(task.status, id);
       if (statusChanged) task.log.push({ at: Date.now(), by, type: 'status', text: `Статус: ${STATUS_LABEL[task.status] ?? task.status}`, data: { to: task.status } });
       if (f.comment) task.log.push({ at: Date.now(), by, type: 'comment', text: f.comment });

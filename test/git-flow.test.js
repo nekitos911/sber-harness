@@ -180,8 +180,8 @@ test('ports: clean cherry-pick and conflict that starts a resolver worker', asyn
     const t = (await h.api('POST', '/api/tasks', { title, workspaceId: wsA.id, targets: ['develop', 'release-1'] })).body;
     const s = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
     fs.writeFileSync(path.join(s.cwd, file), content);
-    gitIn(s.cwd, 'add', '-A');
-    gitIn(s.cwd, 'commit', '-q', '-m', `${t.id}: ${title}`);
+    const saved = await h.api('POST', '/api/git/commit', { cwd: s.cwd, message: `${t.id}: ${title}` });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
     return t;
   };
 
@@ -203,9 +203,19 @@ test('ports: clean cherry-pick and conflict that starts a resolver worker', asyn
   assert.equal(resolver.cwd, p2.cwd);
   assert.equal(resolver.taskId, conflict.id);
   assert.equal((await h.api('POST', `/api/tasks/${conflict.id}/port`, { target: 'release-1' })).status, 409);
-  await h.api('POST', '/api/agent/worker_done', { summary: 'resolved', status: 'done' }, { 'x-harness-session': resolver.id });
+  const premature = await h.api('POST', '/api/agent/worker_done', { summary: 'resolved', status: 'done' }, { 'x-harness-session': resolver.id });
+  assert.equal(premature.status, 409);
+  assert.ok(gitIn(p2.cwd, 'rev-parse', 'CHERRY_PICK_HEAD'));
+  const retry = (await h.api('POST', `/api/tasks/${conflict.id}/port`, { target: 'release-1' })).body;
+  assert.equal(retry.cwd, p2.cwd);
+  assert.notEqual(retry.sessionId, p2.sessionId);
+  fs.writeFileSync(path.join(p2.cwd, 'README.md'), 'line 1\nmerged line 2\nline 3\n');
+  gitIn(p2.cwd, 'add', '--', 'README.md');
+  const done = await h.api('POST', '/api/agent/worker_done', { summary: 'resolved', status: 'done' }, { 'x-harness-session': retry.sessionId });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
   const after = await task(conflict.id);
-  assert.equal(after.ports[0].status, 'done');
+  assert.equal(after.ports[0].status, 'clean');
+  assert.equal(after.ports[0].mapping[0].picked, gitIn(p2.cwd, 'rev-parse', 'HEAD'));
   assert.equal(after.status, 'in_progress', 'a port report does not move the task');
 });
 
@@ -278,11 +288,9 @@ test('port to release/x.y.z: rel slug branch, only the commits the target lacks;
   const s = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
   await h.api('POST', `/api/sessions/${s.id}/stop`);
   fs.writeFileSync(path.join(s.cwd, 'one.txt'), 'one\n');
-  gitIn(s.cwd, 'add', '-A');
-  gitIn(s.cwd, 'commit', '-q', '-m', `${t.id} first`);
+  assert.equal((await h.api('POST', '/api/git/commit', { cwd: s.cwd, message: `${t.id} first` })).status, 200);
   fs.writeFileSync(path.join(s.cwd, 'two.txt'), 'two\n');
-  gitIn(s.cwd, 'add', '-A');
-  gitIn(s.cwd, 'commit', '-q', '-m', `${t.id} second`);
+  assert.equal((await h.api('POST', '/api/git/commit', { cwd: s.cwd, message: `${t.id} second` })).status, 200);
   const first = gitIn(s.cwd, 'rev-parse', 'HEAD~1');
   const rel = path.join(root, 'rel-wt');
   gitIn(repoA, 'worktree', 'add', '-q', rel, 'release/1.54.0');

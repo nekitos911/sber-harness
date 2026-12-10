@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
-import { acpRecoveryReason, redactHistory } from '../server/acp-recovery.js';
+import { acpFailureDisposition, acpRecoveryReason, redactHistory } from '../server/acp-recovery.js';
 import { CODE_ROOT } from '../server/config.js';
 import { acpEvents, acpMcpServers, patientRequest, createAcp } from '../server/acp.js';
 import { makeRepo, tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
@@ -92,6 +92,8 @@ async function harness(autoResume = false) {
         // a CLI that no longer knows --experimental-acp: the harness starts it once more with --acp
         acprefuse: { launcher: 'mock', label: 'ACP refuse', transport: 'acp', acpFlag: '--experimental-acp', env: { MOCK_ACP_REFUSE: '--experimental-acp', MOCK_AGENT_ARGV_FILE: path.join(root, 'refuse-argv.jsonl') }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpmanaged: { launcher: 'mock', label: 'ACP managed', transport: 'acp', env: { MOCK_ACP_MANAGED: '1' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
+        ...Object.fromEntries([400, 429].map((status) => ['acphttp' + status, { launcher: 'mock', transport: 'acp',
+          command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], env: { MOCK_ACP_NEW_HTTP_STATUS: String(status) } }])),
         acpchatty: { launcher: 'mock', label: 'ACP chatty', transport: 'acp', firstEventTimeoutMs: 1500, command: [process.execPath, chattyAgent], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpslot: { launcher: 'mock', label: 'ACP slot', transport: 'acp', maxStarting: 1, env: { MOCK_ACP_INIT_DELAY_MS: '1800' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpidle: { launcher: 'mock', label: 'ACP idle', transport: 'acp', acpIdleMin: 0.4 / 60, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
@@ -764,6 +766,98 @@ test('only correlated ACP prompt responses classify a terminated provider sessio
   assert.equal(classify({ details: '400 Unsupported model' }), null);
   assert.equal(classify({ details: '401 session terminated' }), null);
   assert.equal(acpRecoveryReason({ promptFailed: true, sessionId: 'old', stderrTail: '400 terminated', error: 'Internal error: 400 terminated' }), null);
+});
+
+test('only pre-delivery failures retry and an actually supplied Retry-After controls the deadline', () => {
+  const now = 1_800_000_000_000;
+  assert.deepEqual(acpFailureDisposition({ startFailure: { code: 429, retryAfter: '55' } }, now),
+    { kind: 'retryable', retryAt: now + 55_000 });
+  assert.deepEqual(acpFailureDisposition({ startFailure: { httpStatus: 503 } }, now), { kind: 'retryable', retryAt: null });
+  assert.deepEqual(acpFailureDisposition({ startTransportFailure: true }, now), { kind: 'retryable', retryAt: null });
+  assert.equal(acpFailureDisposition({ promptSent: true, promptFailure: { httpStatus: 503 } }, now), null);
+  assert.equal(acpFailureDisposition({ sideEffectPossible: true, startFailure: { httpStatus: 429 } }, now), null);
+  assert.equal(acpFailureDisposition({ startFailure: { message: 'tool said 503' } }, now), null);
+  for (const [status, kind] of [[400, 'invalid'], [401, 'authorization'], [403, 'permission']]) {
+    assert.deepEqual(acpFailureDisposition({ startFailure: { httpStatus: status } }, now), { kind });
+  }
+});
+
+test('startup 429 honors the ACP Retry-After header, while 400 pauses the queue', async () => {
+  const startedAt = Date.now();
+  for (const status of [429, 400]) {
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acphttp' + status, cwd })).body;
+    await h.api('POST', `/api/sessions/${id}/messages`, { text: 'request', clientMessageId: 'startup-' + status });
+    const state = await waitFor(async () => {
+      const current = await session(id);
+      return (current.startRetryAt || current.startBlocked) && current;
+    });
+    assert.equal(state.pid, null);
+    assert.equal(state.queue.length, 1);
+    if (status === 429) {
+      assert.ok(state.startRetryAt >= startedAt + 65000);
+      assert.equal(state.startRetryCount, 1);
+      assert.equal((await h.api('POST', `/api/sessions/${id}/revive`, {})).status, 409);
+      await send(id, 'new input does not bypass the provider deadline');
+      assert.equal((await session(id)).startRetryAt, state.startRetryAt);
+      assert.equal((await session(id)).queue.length, 2);
+      await h.api('POST', `/api/sessions/${id}/cancel-retry`, {});
+    } else {
+      assert.equal(state.startRetryAt, null);
+      assert.equal(state.startBlocked, 'invalid');
+      assert.equal(state.status, 'error');
+    }
+  }
+});
+
+test('autoResume preserves unknown mock mutations, finished mutations, receipts and the working tree across restart', async () => {
+  const project = makeRepo(path.join(root, 'reconcile-recovery'));
+  const effects = path.join(project, 'simulated-recovery-effects.txt');
+  const baseline = fs.readFileSync(path.join(project, 'README.md'), 'utf8');
+  const submitted = [];
+  for (const operation of ['commit', 'push', 'pr', 'status', 'complete']) {
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: project, prompt: 'Исходная задача' })).body;
+    await idle(id);
+    const successful = operation === 'complete';
+    const text = `#simulate-mutation ${successful ? 'commit completed' : operation + ' failed'}`;
+    const clientMessageId = 'receipt-' + operation;
+    await h.api('POST', `/api/sessions/${id}/messages`, { text, clientMessageId });
+    const saved = await waitFor(async () => (await messages(id)).find((m) =>
+      m.clientMessageId === clientMessageId && m.deliveryState === (successful ? 'completed' : 'unknown_delivery')));
+    await waitFor(async () => {
+      const state = await session(id);
+      return state && !state.pid && (successful ? state.status === 'idle' : state.interrupted?.reason === 'unknown_result');
+    });
+    if (!successful) await h.api('POST', `/api/sessions/${id}/messages`, {
+      text: '#simulate-mutation commit completed', clientMessageId: 'queued-' + operation,
+    });
+    submitted.push({ id, successful, clientMessageId, messageId: saved.id });
+  }
+  const applied = fs.readFileSync(effects, 'utf8');
+  await h.srv.close();
+  h = await harness(true);
+  for (const { id, successful, clientMessageId, messageId } of submitted) {
+    const state = await session(id);
+    const history = await messages(id);
+    assert.equal(state.pid, null);
+    assert.equal(state.interrupted?.reason, successful ? undefined : 'unknown_result');
+    assert.equal(history.find((m) => m.id === messageId && m.clientMessageId === clientMessageId).deliveryState,
+      successful ? 'completed' : 'unknown_delivery');
+    assert.equal(history.filter((m) => m.clientMessageId === clientMessageId).length, 1);
+    if (!successful) assert.equal(state.queue.length, 1);
+  }
+  assert.equal(fs.readFileSync(effects, 'utf8'), applied);
+  assert.equal(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), baseline);
+  const pending = submitted.find(({ successful }) => !successful);
+  assert.deepEqual((await h.api('POST', '/api/recovery/dismiss', { sessionIds: [pending.id] })).body, { dismissed: [] });
+  assert.equal((await h.api('POST', '/api/recovery/resume', { sessionIds: [pending.id] })).status, 200);
+  await waitFor(async () => (await messages(pending.id)).some((message) =>
+    message.kind === 'user' && message.text.includes('Восстановление прерванной работы')));
+  await idle(pending.id);
+  assert.equal((await session(pending.id)).investigationOnly, true);
+  assert.equal((await session(pending.id)).queue.length, 1);
+  assert.equal(fs.readFileSync(effects, 'utf8'), applied);
+  await h.srv.close();
+  h = await harness(false);
 });
 
 test('the observed short 400 terminated frame requires recovery without replaying the prompt', async () => {

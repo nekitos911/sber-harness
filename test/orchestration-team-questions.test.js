@@ -110,7 +110,7 @@ test('a technical question and its evidence survive restart without an extra coo
   await x.begin();
   const q = await waitFor(async () => (await x.list()).find((entry) => entry.authority?.kind === 'technical'));
   const ready = () => x.history(x.owner).then((messages) => messages.filter((m) =>
-    m.teamIntent === 'question' && m.text.includes(`question_id=${q.id}`)));
+    m.teamIntent === 'question' && m.agentMessage?.questionId === q.id));
   await waitFor(async () => (await ready()).length === 1);
   await waitFor(async () => !(await x.state()).some((s) => s.pid));
   await x.h.srv.close();
@@ -127,7 +127,8 @@ test('a technical question and its evidence survive restart without an extra coo
   const after = await api('POST', '/api/agent/question_list', {}, x.owner);
   assert.equal(after.body.find((entry) => entry.id === q.id).state, 'pending');
   const input = answerArgs(q, 1, 'catalog-v2');
-  assert.equal((await api('POST', '/api/agent/answer_question', input, x.owner)).status, 200);
+  const answered = await api('POST', '/api/agent/answer_question', input, x.owner);
+  assert.equal(answered.status, 200, JSON.stringify(answered.body));
   assert.equal((await api('POST', '/api/agent/answer_question', input, x.owner)).body.duplicate, true);
   const resumed = await waitFor(async () => {
     const messages = (await api('GET', '/api/sessions/' + q.sessionId + '/messages')).body;
@@ -135,7 +136,7 @@ test('a technical question and its evidence survive restart without an extra coo
   });
   assert.match(resumed.find((m) => m.answerTo === q.id).text, /catalog-v2/);
   const ownerHistory = (await api('GET', '/api/sessions/' + x.owner + '/messages')).body;
-  assert.equal(ownerHistory.filter((m) => m.teamIntent === 'question' && m.text.includes(`question_id=${q.id}`)).length, 1);
+  assert.equal(ownerHistory.filter((m) => m.teamIntent === 'question' && m.agentMessage?.questionId === q.id).length, 1);
 });
 
 

@@ -59,7 +59,7 @@ async function setup(t) {
     integrations: { tasks: { enabled: true, scopedRead: true, server: 'onework', format: 'onework-markdown',
       urlTemplate: 'https://tracker.example.invalid/issue/{key}', tools: { get: 'sbertrack_getIssue' } },
     pr: { enabled: true, scopedRead: true, server: 'sourcecontrol', getTool: 'git_get_pull_request' }, documentReaders: readers },
-    orchestration: { mcpRoleExclude: { coordinator: ['reader'], reviewer: ['blocked'] } },
+    orchestration: { mcpRoleExclude: { coordinator: ['reader'], worker: ['blocked'], reviewer: ['blocked'] } },
     mcpServers: { onework: provider('onework', { agentEnabled: false }), sourcecontrol: provider('sourcecontrol', { agentEnabled: false }),
       blocked: provider('blocked'), disabled: provider('disabled', { backendEnabled: false }),
       failure: provider('failure') },
@@ -229,6 +229,26 @@ test('board and PR toggles do not control direct MCP or explicitly approved sour
   assert.deepEqual(f.getCalls().map(call => call.tool), ['sbertrack_getIssue', 'git_get_pull_request']);
 });
 
+test('document reads select an existing scoped read and keep reviewer exclusions out of a read-only worker', async t => {
+  const f = await setup(t);
+  const { config } = f.srv;
+  config.integrations.documentReaders = [];
+  config.orchestration.mcpRoleExclude.reviewer.push('reader');
+  const provider = JSON.parse(fs.readFileSync(path.join(f.root, 'user-settings.json'), 'utf8')).mcpServers.reader;
+  const scoped = { id: 'existing-read', mode: 'read', enabled: true, server: 'reader', roles: ['worker'],
+    profiles: ['fixture'], workspaces: ['w_fixture'], urlPrefix: 'https://docs.example.invalid/specs/', urlArg: 'pageUrl',
+    tool: 'docs_fetch_exact', connection: { transport: 'stdio', command: provider.command, args: provider.args, credentialScope: 'reader' } };
+  config.integrations.scopedOperations = [scoped];
+  const token = await f.auth();
+  const automatically = await f.read(f.analyst.id, 'document', doc, token);
+  assert.equal(automatically.body.status, 'read');
+  const named = await f.call(f.analyst.id, 'workflow_read_source', { kind: 'operation', operation: scoped.id, address: doc }, token);
+  assert.equal(automatically.body.body, named.body.body);
+  assert.equal((await f.call(f.analyst.id, 'mcp_enable', { server: 'reader' }, token)).status, 403);
+  assert.equal((await f.call(f.analyst.id, 'task_update', { id: 't_fixture', status: 'done' }, token)).status, 403);
+  assert.deepEqual(f.getCalls().map(entry => entry.tool), ['docs_fetch_exact', 'docs_fetch_exact']);
+});
+
 test('scoped grants read and verify through the same broker with fixed arguments and observed results', async (t) => {
   const f = await setup(t);
   const config = f.srv.config;
@@ -383,6 +403,8 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.equal(calls.length, 0);
   save('Bearer changed-principal');
   assert.match((await read(doc)).body.reason, /идентичность/);
+  assert.match((await f.read(f.analyst.id, 'document', doc, token)).body.reason, /идентичность/);
+  assert.deepEqual(f.getCalls(), []);
   assert.equal(calls.length, 0);
   save(auth);
 
@@ -394,11 +416,25 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.ok(calls.every(({ method, endpoint, hasExpectedPrincipal }) =>
     ['initialize', 'resources/list', 'resources/read'].includes(method) && endpoint === '/resources' && hasExpectedPrincipal));
 
+  const taskGrant = { ...grant, id: 'read-task-resource', urlPrefix: 'https://tracker.example.invalid/issue/' };
+  config.integrations.scopedOperations.push(taskGrant);
+  advertised.push(ticket);
+  const taskRead = await f.read(f.analyst.id, 'task', undefined, token);
+  assert.equal(taskRead.body.status, 'read');
+  assert.equal(taskRead.body.address, ticket);
+  assert.equal(taskRead.body.metadata.source, 'task');
+  assert.equal(taskRead.body.operation, taskGrant.id);
+  assert.deepEqual(f.getCalls(), []);
+  config.integrations.scopedOperations.pop();
+
   advertised = [alternateDoc];
   assert.match((await read(doc)).body.reason, /не объявил/);
   advertised = [doc];
   wrongUri = true;
-  assert.equal((await read(doc)).body.status, 'unavailable');
+  const beforeFailedRead = calls.length;
+  assert.equal((await f.read(f.analyst.id, 'document', doc, token)).body.status, 'unavailable');
+  assert.equal(calls.slice(beforeFailedRead).filter(({ method }) => method === 'resources/read').length, 1);
+  assert.deepEqual(f.getCalls(), []);
   wrongUri = false;
   capability = false;
   assert.match((await read(doc)).body.reason, /не подтверждена сервером/);
@@ -408,9 +444,9 @@ test('one approved MCP connection reads exact declared resources without per-too
   const reviewer = await f.call(f.verifier.id, 'workflow_read_source', { kind: 'operation', operation: grant.id, address: doc });
   assert.equal(reviewer.body.status, 'unavailable');
   assert.match(reviewer.body.reason, /role/);
-  config.orchestration.mcpRoleExclude.reviewer.push(name);
+  config.orchestration.mcpRoleExclude.worker.push(name);
   assert.equal((await read(doc)).body.status, 'unavailable');
-  config.orchestration.mcpRoleExclude.reviewer.pop();
+  config.orchestration.mcpRoleExclude.worker.pop();
   config.integrations.tasks.server = name;
   assert.equal((await read(doc)).body.status, 'unavailable');
   config.integrations.tasks.server = 'onework';
@@ -437,6 +473,7 @@ test('one approved MCP connection reads exact declared resources without per-too
   config.integrations.documentReaders = [];
   config.integrations.scopedOperations = [researchGrant];
   assert.equal((await investigate('workflow_read_source', { kind: 'operations' })).status, 403);
+  assert.equal((await investigate('workflow_read_source', { kind: 'document', address: doc })).status, 403);
   config.integrations.scopedOperations = [{ ...researchGrant, allowUnbound: true }];
 
   const catalog = await f.api('GET', '/api/agent/tools', undefined, f.researcher.id, researcherToken);
@@ -446,7 +483,7 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.equal((await investigate('mcp_enable', { server: name })).status, 403);
   assert.equal((await investigate('workflow_read_source', { kind: 'operation', operation: 'write_document', address: doc })).body.status, 'unavailable');
   assert.equal((await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: denied })).status, 403);
-  const research = await investigate('workflow_read_source', { kind: 'operation', operation: grant.id, address: doc });
+  const research = await investigate('workflow_read_source', { kind: 'document', address: doc });
   assert.equal(research.body.status, 'read');
   assert.match(research.body.body, /Confirmed document/);
   assert.doesNotMatch(JSON.stringify(research.body), /synthetic-read-only-principal|unrelated-principal/);
@@ -458,7 +495,9 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.equal((await read(standaloneDoc)).status, 403);
   config.integrations.scopedOperations.push({ ...researchGrant, id: 'overlapping-grant' });
   const beforeAmbiguous = calls.length;
-  assert.equal((await f.read(f.analyst.id, 'document', doc, token)).body.status, 'unavailable');
+  const ambiguous = await f.read(f.analyst.id, 'document', doc, token);
+  assert.equal(ambiguous.body.status, 'unavailable');
+  assert.match(ambiguous.body.reason, /несколько/i);
   assert.equal(calls.length, beforeAmbiguous);
   config.integrations.scopedOperations.pop();
 

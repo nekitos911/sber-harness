@@ -12,10 +12,29 @@ export function acpRecoveryReason(result) {
     const message400 = details ? null : message.match(status)?.[1];
     if ((failure.code === -32603 && /^terminated[.!]?$/i.test(detail400 ?? '')) ||
         sessionEnded.test(detail400 ?? message400 ?? (failure.code === 400 ? (details || message) : ''))) {
-      return 'session_terminated';
+      return result.sideEffectPossible ? 'unknown_delivery' : 'session_terminated';
     }
   }
   return result.sideEffectPossible ? 'unknown_delivery' : null;
+}
+
+export function acpFailureDisposition(result, now = Date.now()) {
+  const failure = result.promptFailure ?? result.startFailure;
+  const match = [failure?.details, failure?.message].map((value) =>
+    /^\s*(?:HTTP\s+)?([45]\d{2})(?=\s|:|$)/i.exec(String(value ?? ''))).find(Boolean);
+  const status = failure?.httpStatus ?? (failure?.code >= 400 && failure.code < 600 ? failure.code : Number(match?.[1]));
+  if (status === 401 || result.credentials) return { kind: 'authorization' };
+  if (status === 403) return { kind: 'permission' };
+  if (status === 400 || [-32600, -32601, -32602].includes(failure?.code)) return { kind: 'invalid' };
+  if (result.promptSent || result.promptActivity || result.sideEffectPossible) return null;
+  if (status === 429 || [500, 502, 503, 504].includes(status) || result.startTransportFailure) {
+    const header = failure?.retryAfter;
+    const seconds = /^\d+$/.test(String(header)) ? Number(header) : null;
+    const date = seconds === null && typeof header === 'string' ? Date.parse(header) : NaN;
+    const retryAt = seconds !== null ? now + seconds * 1000 : date;
+    return { kind: 'retryable', retryAt: Number.isSafeInteger(retryAt) ? retryAt : null };
+  }
+  return null;
 }
 
 export const RECOVERY_PROMPT = '[harness] Восстановление прерванной работы. Сверь изменения рабочего дерева, состояние запущенных инструментов и результаты внешних операций. История ниже описывает прежние намерения, а исход прерванного запроса неизвестен. На этом ходе только собери факты и кратко опиши первый подтверждённо незавершённый шаг. Не меняй файлы, не делай коммиты и не запускай операции, результат которых неизвестен.';

@@ -136,6 +136,20 @@ test('two available families give two blind independent reviews on different obs
   assert.equal((await h.begin()).body.phase, 'reviewing');
   const first = await h.review();
   assert.equal(first.seen, alternative);
+  const body = 'Private communication must not reach the reviewer';
+  assert.equal((await h.tool(h.id, 'send_message', { to: first.id, body })).status, 403);
+  for (const to of ['@all', '@worktree:' + h.repo]) {
+    const sent = await h.tool(h.id, 'send_message', { to, body });
+    assert.equal(sent.status, 200);
+    assert.equal(sent.body.targets.find((item) => item.target === first.id).code, 403);
+  }
+  assert.equal((await h.tool(first.id, 'send_message', { to: 'parent', body })).status, 403);
+  assert.equal((await h.tool(h.id, 'worker_inspect', { session_id: first.id })).status, 403);
+  const asked = await h.tool(first.id, 'ask', { question: 'Does the user require exact output?', blocking: false });
+  assert.equal(asked.body.delivered, 'user');
+  assert.ok(!(await h.tool(h.id, 'question_list', {})).body.some((item) => item.questionId === asked.body.questionId));
+  assert.equal((await h.tool(h.id, 'answer_question', { session_id: first.id, question_id: asked.body.questionId,
+    expected_turn: asked.body.expectedTurn, answer: 'yes' })).status, 403);
   assert.equal((await first.report(finding)).body.secondReviewPending, true);
   const second = await h.review(first.id);
   assert.equal(second.requested, third);

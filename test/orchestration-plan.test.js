@@ -85,11 +85,14 @@ test('restart during dispatch fences the unknown attempt and keeps independent n
   const restored = createScheduler({ records: disk, save() {}, allowedWorkspace: () => true,
     async launch(owner, node) { starts.push(node.id); return node.id + '-sid'; },
   });
-  restored.recover();
+  await restored.recover();
   await restored.drain();
   assert.deepEqual(starts, ['b']);
   assert.equal(disk[plan.id].nodes[0].state, 'blocked');
-  assert.equal(disk[plan.id].nodes[2].state, 'blocked');
+  assert.equal(disk[plan.id].nodes[0].unknown, true);
+  assert.equal(disk[plan.id].nodes[2].state, 'pending');
+  assert.equal(disk[plan.id].nodes[2].attemptId, undefined);
+  assert.throws(() => restored.revise('owner', 1, [{ ...specs[0], goal: 'Retry blindly' }, ...specs.slice(1)]), { status: 409 });
 });
 
 test('an accepted dependency with an unreleased execution lease does not consume an attempt', async () => {
