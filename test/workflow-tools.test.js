@@ -33,6 +33,7 @@ test('workflow tools expose metadata in the chosen scope, with local worktree va
   const global = write(home, '.agents/skills/openspec-explore/SKILL.md');
   const configured = write(commands, 'opsx-propose.md');
   const alpha = write(a, '.gigacode/commands/opsx-explore.md');
+  const manual = write(a, '.gigacode/commands/opsx-archive.md');
   const beta = write(b, '.gigacode/commands/opsx-update.md');
   const linkedVerify = write(linked, '.gigacode/commands/opsx/verify.md');
   write(foreign, '.gigacode/commands/opsx-apply.md');
@@ -81,6 +82,14 @@ test('workflow tools expose metadata in the chosen scope, with local worktree va
       assert.equal(session.status, 200);
       assert.equal(session.body.scopeLabel, 'child');
       assert.equal(session.body.resources.explore.file, alpha);
+      assert.equal(session.body.catalog, undefined);
+      const catalog = (await get(['sessionId', chat.id], ['catalog', '1'])).body;
+      assert.equal(catalog.resources.explore.file, alpha);
+      assert.equal(catalog.resources.archive, undefined);
+      assert.ok(catalog.catalog.some((r) => r.kind === 'command' && r.file === alpha));
+      assert.ok(catalog.catalog.some((r) => r.kind === 'skill' && r.file === global));
+      assert.ok(catalog.catalog.some((r) => r.kind === 'command' && r.name === 'opsx-archive' && r.file === manual));
+      assert.ok(!catalog.catalog.some((r) => r.file === beta || Object.hasOwn(r, 'text')));
       assert.equal(session.body.resources.update, null);
       const explicit = await get(['cwd', linked], ['workspaceId', bWs.id]);
       assert.equal(explicit.status, 200);

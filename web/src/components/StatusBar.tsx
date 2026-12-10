@@ -16,7 +16,6 @@ const PURPOSE = { tasks: 'Трекер задач', pr: 'Пулл-реквест
 function SkillStatus({ id }: { id: string | null }) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
-  const meta = useAgentMeta(id)
   const cwd = useActiveCwd()
   const session = useStore((s) => {
     const tab = activeTabOfView(s)
@@ -25,24 +24,38 @@ function SkillStatus({ id }: { id: string | null }) {
   const hasTools = useFeature('workflow-tools')
   const query = session ? `?sessionId=${encodeURIComponent(session.id)}` : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
   const missing = session?.nativeWorkflow?.missingResource
-  const toolAgent = session?.agent || id
-  const state = meta?.skills?.['harness-orchestration']
-  if (!id) return <span className="skill-status" title="Для установки нужен включённый профиль GigaCode">Навык оркестрации · недоступен</span>
+  const fallbackAgent = useStore((s) => s.agents.find((a) => a.launcher === 'gigacode')?.id
+    ?? s.defaultAgent ?? s.agents[0]?.id ?? null)
+  const loaded = useStore((s) => s.loaded)
+  const toolAgent = session?.kind === 'chat' ? session.agent : id || fallbackAgent
+  const lookup = id || (open ? toolAgent : null)
+  const meta = useAgentMeta(lookup)
+  const state = id ? meta?.skills?.['harness-orchestration'] : undefined
   const action = state === 'missing' ? 'Установить' : state === 'different' ? 'Обновить' : ''
   const label = state === 'installed' ? 'Навык установлен' : state === 'different' ? 'Другая версия навыка'
     : state === 'missing' ? 'Навык не установлен' : meta === undefined ? 'Проверяем навык…' : 'Статус навыка недоступен'
   return <>
     <button ref={anchor} type="button" className="sb-mcp skill-status" aria-haspopup="dialog" aria-expanded={open}
-      data-attention={action || missing ? true : undefined} data-tip="Навыки и команды" onClick={() => setOpen(!open)}>
-      {(action || missing) && <TriangleAlert aria-hidden />}<span className="skill-status-copy">{missing ? 'Для задачи нужен OpenSpec' : label}</span>
-      {missing ? <span className="skill-status-action">OpenSpec</span> : action && <span className="skill-status-action">{action}<span className="skill-status-noun"> навык</span></span>}
+      data-attention={action || missing ? true : undefined} data-tip={id ? label : 'Навыки и команды'} onClick={() => setOpen(!open)}>
+      {(action || missing) && <TriangleAlert aria-hidden />}<span>Навыки<span className="skill-status-long"> и команды</span></span>
+      {missing ? <span className="skill-status-action">OpenSpec<span className="skill-status-long"> недоступен</span></span>
+        : action && <span className="skill-status-action">{action}<span className="skill-status-long"> навык</span></span>}
+      {state === 'installed' && !missing && <span className="skill-installed-mark" aria-label="Навык оркестрации установлен"><Check aria-hidden /></span>}
     </button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки и команды" role="dialog" className="sb-mcp-pop sb-skill">
       <div className="sb-mcp-head"><strong>Навыки и команды</strong><button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); anchor.current?.focus() }}><X /></button></div>
-      {state ? <InstallFile key={id} id={id} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md" title="Навык оркестрации" action="Установить навык" confirmOnOpen={!missing && !!action} onCancel={() => setOpen(false)} />
-        : <><span className="muted" role="status">{label}</span>
-          {meta !== undefined && <Button size="sm" onClick={() => loadAgentMeta(id, true)}>Проверить снова</Button>}</>}
+      {id && state ? <InstallFile key={id} id={id} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md" title="Навык оркестрации" action="Установить навык" confirmOnOpen={!missing && !!action} onCancel={() => setOpen(false)} />
+        : <><span className="muted" role="status">{!loaded ? 'Загрузка профилей…' : id ? label : 'Для навыка оркестрации нужен включённый профиль GigaCode.'}</span>
+          {id && meta !== undefined && <Button size="sm" onClick={() => loadAgentMeta(id, true)}>Проверить снова</Button>}</>}
       {open && hasTools && toolAgent && <WorkflowTools key={toolAgent + query} agent={toolAgent} query={query} missing={missing} />}
+      {open && loaded && (!hasTools || !toolAgent) && <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
+        <strong>OpenSpec</strong>
+        <p className="muted">{hasTools ? 'Сервер не сообщил профиль для проверки.' : 'Запущенный сервер не поддерживает проверку инструментов проекта.'}</p>
+        {meta?.userCommands?.some((name) => /^(?:opsx|openspec)[-:]/i.test(name)) && <>
+          <small className="muted">Обнаружено в профиле агента</small>
+          <ul className="workflow-catalog">{meta.userCommands.filter((name) => /^(?:opsx|openspec)[-:]/i.test(name)).map((name) => <li key={name}><code>{name}</code></li>)}</ul>
+        </>}
+      </section>}
     </Popover>
   </>
 }

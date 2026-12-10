@@ -56,10 +56,12 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .skill-status[data-attention] { color: var(--lamp-run); }
 .skill-status[data-attention] svg { width: 13px; height: 13px; flex: none; }
 .skill-status-action { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
-.skill-status-noun { display: none; }
+.skill-installed-mark { display: inline-flex; color: var(--lamp-done); }
+.skill-installed-mark svg { width: 13px; height: 13px; }
+.workflow-catalog { margin: 0; padding: 2px 8px 6px 21px; list-style: none; }
+.workflow-catalog li { padding-block: 2px; overflow-wrap: anywhere; }
 @media (max-width: 430px) {
-  .skill-status[data-attention] .skill-status-copy { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .skill-status-noun { display: inline; }
+  .skill-status[data-attention] .skill-status-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 .popover.sb-mcp-pop { display: grid; grid-template-columns: minmax(0, 1fr); width: min(430px, calc(100vw - 24px)); overflow-y: auto; padding: 12px 14px; font-size: var(--fs-md); }
 .sb-mcp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; color: var(--ink); }

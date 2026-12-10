@@ -1326,8 +1326,8 @@ export async function startServer(opts = {}) {
       projectDirs = [cwd];
       scopeLabel = workspace.name || path.basename(cwd) || cwd;
     }
-    const { resources } = discoverSddWorkflows({ cwd, agentCfg, projectDirs });
-    return { resources, scopeLabel };
+    const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: query.catalog === '1' });
+    return { ...tools, scopeLabel };
   });
   route('POST', '/api/agents/:id/commands/install', ({ params, body }) => installShipped(params.id, 'commands', check(body, { name: 'string', force: 'boolean?' }).name, body.force));
   route('POST', '/api/agents/:id/skills/install', ({ params, body }) => installShipped(params.id, 'skills', body.name || 'harness-orchestration', check(body, { force: 'boolean?' }).force));

@@ -59,7 +59,7 @@ function candidate(location, relative) {
   } catch { return null; }
 }
 
-function lookup(group, stage, suffix) {
+function* resourcesIn(group, stage, suffix) {
   const skills = ['openspec-' + suffix, 'opsx-' + stage];
   const commands = ['opsx-' + stage, 'opsx:' + stage, 'openspec-' + suffix, 'openspec:' + suffix];
   for (const [kind, locations, names] of [['skill', group.skills, skills], ['command', group.commands, commands]]) {
@@ -73,12 +73,12 @@ function lookup(group, stage, suffix) {
           if (!selected) continue;
           const resource = Object.freeze({ kind, name, file: selected.file });
           snapshots.set(resource, { location, relative, selected, stage });
-          return resource;
+          yield resource;
+          break;
         }
       }
     }
   }
-  return null;
 }
 
 function resourceGroups({ cwd, agentCfg, projectDirs = [], homeDir = os.homedir() } = {}) {
@@ -105,14 +105,22 @@ function resourceGroups({ cwd, agentCfg, projectDirs = [], homeDir = os.homedir(
 export function discoverSddWorkflows(options) {
   const groups = resourceGroups(options);
   const resources = {};
-  for (const [stage, suffix] of Object.entries(stages)) {
-    resources[stage] = null;
+  const catalog = options?.includeCatalog ? new Map() : null;
+  const operations = catalog ? { ...stages, new: 'new-change', ff: 'ff-change', sync: 'sync-specs',
+    archive: 'archive-change', 'bulk-archive': 'bulk-archive-change', onboard: 'onboard' } : stages;
+  for (const [stage, suffix] of Object.entries(operations)) {
+    if (Object.hasOwn(stages, stage)) resources[stage] = null;
     for (const group of groups) {
-      resources[stage] = lookup(group, stage, suffix);
-      if (resources[stage]) break;
+      for (const hit of resourcesIn(group, stage, suffix)) {
+        if (Object.hasOwn(stages, stage)) resources[stage] ??= hit;
+        if (!catalog) break;
+        const key = hit.kind + '/' + hit.name;
+        if (!catalog.has(key)) catalog.set(key, { ...hit, stage });
+      }
+      if (!catalog && resources[stage]) break;
     }
   }
-  return { resources };
+  return catalog ? { resources, catalog: [...catalog.values()] } : { resources };
 }
 
 /** Match only the skills requested by the current task stage. */

@@ -546,6 +546,7 @@ GET    /api/settings            -> { agents: { <id>: { approvalMode, approvalMod
                                  `user.setupDone` — первичная настройка пройдена или пропущена (GET/PUT); `agents.<id>.freePromptTemplate`
                                  редактируется (null или строка с `{text}`): промпт для предложения вместо задачи на «Главной».
 GET    /api/agents/:id/workflow-tools  -> { resources: { explore, propose, continue, update, apply, verify }, scopeLabel }
+                                    Параметр catalog=1 добавляет catalog — найденные файлы по виду, имени и этапу. Каталог включает ручные команды. Список resources сохраняет прежний приоритет одного ресурса на этап.
                                     Флаг workflow-tools. Ресурс — { kind: 'skill'|'command', name, file } или null.
                                     Область выбирается в порядке sessionId, cwd, workspaceId. cwd — абсолютный локальный
                                     путь зарегистрированной папки или её связанного дерева. Без области видны только
