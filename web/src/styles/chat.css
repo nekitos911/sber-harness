@@ -177,7 +177,8 @@
 .diff-stat .add { color: var(--add-ink); }
 .diff-stat .del { color: var(--del-ink); }
 
-.chat-working { display: flex; align-items: center; gap: 8px; color: var(--lamp-run); font-size: 13px; font-variant-numeric: tabular-nums; animation: fade-in var(--t-base) var(--ease-out); }
+.chat-activity-slot { min-height: 24px; }
+.chat-working { display: flex; min-height: 24px; align-items: center; gap: 8px; color: var(--lamp-run); font-size: 13px; font-variant-numeric: tabular-nums; }
 .chat-working svg { width: 14px; height: 14px; flex-shrink: 0; }
 .chat-working .muted { color: var(--ink-3); }
 .working-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }

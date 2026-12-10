@@ -526,7 +526,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
           {running && session.phase === 'auth' ? <AuthCard session={session} messages={tail} />
             : compacting ? <div className="chat-compacting" role="status"><LoaderCircle className="spinner" aria-hidden />Сжимаем контекст…</div>
-              : running && <ActivityLine session={session} list={tail} starting={starting} onCurrentPage={!history} />}
+              : running && <div className="chat-activity-slot"><ActivityLine session={session} list={tail} starting={starting} onCurrentPage={!history} /></div>}
         </div>
       </div>
 
