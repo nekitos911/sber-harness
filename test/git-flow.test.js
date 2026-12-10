@@ -3,7 +3,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SUBAGENT_CONTEXT, TEMP_FILES } from '../server/orchestration.js';
+import { addWorktree } from '../server/git.js';
+import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES } from '../server/orchestration.js';
 import { launchers } from '../server/launchers.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, gitIn, waitFor } from './helpers.js';
 
@@ -29,7 +30,7 @@ before(async () => {
   gitIn(repoA, 'commit', '-q', '-m', 'release file');
   gitIn(repoA, 'checkout', '-q', 'develop');
   process.env.MOCK_AGENT_ARGV_FILE = argvFile;
-  h = await startTestServer({ agents: { mock: { taskPromptTemplate: '/full-task {key} on {branch} -> {targets}' } } });
+  h = await startTestServer({ agents: { mock: { taskPromptTemplate: '/fixture-task {key} on {branch} -> {targets}' } } });
   wsA = (await h.api('POST', '/api/workspaces', { path: repoA })).body;
   wsB = (await h.api('POST', '/api/workspaces', { path: repoB, name: 'svc-b' })).body;
 });
@@ -41,6 +42,13 @@ after(async () => {
 const q = (cwd, extra = '') => `cwd=${encodeURIComponent(cwd)}${extra}`;
 const messages = async (sid) => (await h.api('GET', `/api/sessions/${sid}/messages`)).body;
 const task = async (id) => (await h.api('GET', '/api/state')).body.tasks.find((t) => t.id === id);
+
+test('a child worktree starts at the task checkout commit', async () => {
+  const parent = await addWorktree(repoB, { branch: 'parent-task' });
+  gitIn(parent.path, 'commit', '--allow-empty', '-qm', 'task baseline');
+  const child = await addWorktree(parent.path, { branch: 'child-worker' });
+  assert.equal(child.head, gitIn(parent.path, 'rev-parse', 'HEAD').trim());
+});
 
 test('fs guard, git status/diff/commit/log', async () => {
   assert.equal(wsA.isGit, true);
@@ -103,7 +111,7 @@ test('task start: worktree from targets[0], branch from the key, task prompt tem
   assert.equal(gitIn(s.cwd, 'rev-parse', 'HEAD'), gitIn(repoA, 'rev-parse', 'release-1'));
   assert.equal((await task(t.id)).branch, `feature/${t.id}`);
   const first = await waitFor(async () => (await messages(s.id)).find((m) => m.kind === 'user'), { what: 'first prompt' });
-  assert.equal(first.text, `/full-task ${t.id} on feature/${t.id} -> release-1, develop`);
+  assert.equal(first.text, `/fixture-task ${t.id} on feature/${t.id} -> release-1, develop`);
   await h.api('POST', `/api/sessions/${s.id}/stop`);
 });
 
@@ -124,7 +132,7 @@ test('subtasks share the root key; branch gets a suffix when taken; suggest pref
   assert.equal(wB.cwd, path.join(`${repoB}-worktrees`, 'JIRA-77'));
   assert.equal((await h.api('POST', '/api/agent/whoami', {}, { 'x-harness-session': wA.id })).body.taskKey, 'JIRA-77');
   const first = await waitFor(async () => (await messages(wA.id)).find((m) => m.kind === 'user'));
-  assert.match(first.text, /^\/full-task JIRA-77 on feature\/JIRA-77/);
+  assert.match(first.text, /^\/fixture-task JIRA-77 on feature\/JIRA-77/);
 
   await h.api('POST', '/api/agent/worker_done', { summary: 'Added the A endpoint', status: 'done' }, { 'x-harness-session': wA.id });
   assert.deepEqual([(await task(subA.id)).status, (await task(subA.id)).agentState], ['in_progress', 'done'], 'board.onWorkerDone "stay": the card keeps its column');
@@ -193,7 +201,7 @@ test('concurrent starts give one worker; a live task jumps to it; port needs com
   assert.equal(workers.length, 1);
   assert.equal(gitIn(repoA, 'worktree', 'list').split('\n').filter((l) => l.includes(`[feature/${t.id}]`)).length, 1);
   const first = await waitFor(async () => (await messages(a.body.id)).find((m) => m.kind === 'user'));
-  assert.equal(first.text, `/full-task ${t.id} on feature/${t.id} -> develop, release-1`);
+  assert.equal(first.text, `/fixture-task ${t.id} on feature/${t.id} -> develop, release-1`);
 
   const again = (await h.api('POST', `/api/tasks/${t.id}/start`, {})).body;
   assert.deepEqual([again.id, again.jumped], [a.body.id, true]);
@@ -214,15 +222,15 @@ test('concurrent starts give one worker; a live task jumps to it; port needs com
   const prompt = run.argv[run.argv.indexOf('-p') + 1];
   // a slash command must be the first word: the rendered task prompt goes first, then «load the command first», the
   // preamble after them (its «find the harness tools first» once took the command's place)
-  const hint = launchers.mock.defaults.commandHint('full-task');
-  assert.match(hint, /первый шаг — загрузить её инструментом skill \(\{"skill":"full-task"\}\)/);
-  assert.ok(prompt.startsWith(`/full-task ${t.id} on feature/${t.id} -> develop, release-1\n\n${hint}\n\n${SUBAGENT_CONTEXT}\n\n${TEMP_FILES}\n\n[harness] You are a WORKER`), prompt.slice(0, 120));
+  const hint = launchers.mock.defaults.commandHint('fixture-task');
+  assert.match(hint, /первый шаг — загрузить её инструментом skill \(\{"skill":"fixture-task"\}\)/);
+  assert.ok(prompt.startsWith(`/fixture-task ${t.id} on feature/${t.id} -> develop, release-1\n\n${hint}\n\n${SUBAGENT_CONTEXT}\n\n${DELEGATION}\n\n${TEMP_FILES}\n\n[harness] You are a WORKER`), prompt.slice(0, 120));
   assert.match(prompt, /Do NOT commit, push, merge/);
   assert.match(prompt, /commit message format: "T-\d+ <summary>"/);
   assert.match(prompt, /Registry dir: .*registry/);
   assert.match(prompt, /Helpers \(implementers, reviewers, exploration\) go through mcp__harness__agent/, 'harness mode: helpers in their own chats, never «the built-in agent is fine»');
   assert.match(prompt, /Base branch \(primary target\): develop/);
-  // /full-task makes its own worktree unless told it is already in one
+  // /fixture-task makes its own worktree unless told it is already in one
   assert.match(prompt, new RegExp(`Ты уже в рабочем дереве задачи \`[^\`]+\` \\(ветка \`feature/${t.id}\`\\) — это и есть worktree задачи; не создавай другой\\. Коммиты/пуш/PR/трекер — только пользователь из UI\\. После финального сообщения твоей команды вызови worker_done с тем же текстом\\.`));
   await h.api('POST', `/api/sessions/${a.body.id}/stop`);
 });
@@ -293,7 +301,7 @@ test('take into work on a parent task starts a coordinator with the plan of its 
     }
   }, { what: 'coordinator argv' });
   const prompt = run.argv[run.argv.indexOf('-p') + 1];
-  assert.ok(prompt.startsWith(`/full-task ${parent.id} on  -> develop`), prompt.slice(0, 80));
+  assert.ok(prompt.startsWith(`/fixture-task ${parent.id} on  -> develop`), prompt.slice(0, 80));
   assert.match(prompt, /You are the COORDINATOR/);
   assert.match(prompt, new RegExp(`- ${subA.id} "A side" - workspace: svc-a - deps: none`));
   assert.match(prompt, new RegExp(`- ${subB.id} "B side" - workspace: svc-b - deps: ${subA.id}`));

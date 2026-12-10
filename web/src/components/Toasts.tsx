@@ -1,4 +1,4 @@
-import { CircleAlert, CircleCheck, Info, LoaderCircle, RotateCcw, X } from 'lucide-react'
+import { CircleAlert, CircleCheck, Info, LoaderCircle, X } from 'lucide-react'
 import { dismissToast, useStore, type Job } from '../store'
 import { endJob } from '../lib/jobs'
 import { useElapsed } from '../lib/live'
@@ -30,7 +30,7 @@ export function Toasts() {
   )
 }
 
-/** «Синхронизация с трекером · страница 2/4 · 3 с»; on failure the error and «Повторить». */
+/** «Синхронизация с трекером · страница 2/4 · 3 с»; on failure the error remains visible. */
 function JobToast({ job }: { job: Job }) {
   const sec = useElapsed(job.started, !job.error)
   return (
@@ -40,8 +40,8 @@ function JobToast({ job }: { job: Job }) {
         {job.label}
         {job.error ? <>: {job.error}</> : <span className="muted">{job.step && ` · ${job.step}`}{sec >= 1 && ` · ${sec} с`}</span>}
       </p>
-      {job.error && job.retry && <button type="button" className="btn btn-sm" onClick={job.retry}><RotateCcw />Повторить</button>}
-      {job.error && <button type="button" className="icon-btn icon-btn-sm" onClick={() => endJob(job.id)} aria-label="Закрыть уведомление"><X /></button>}
+      {job.acknowledge && <button type="button" className="btn btn-sm" onClick={job.acknowledge}>Проверил результат</button>}
+      {job.error && !job.acknowledge && <button type="button" className="icon-btn icon-btn-sm" onClick={() => endJob(job.id)} aria-label="Закрыть уведомление"><X /></button>}
     </div>
   )
 }

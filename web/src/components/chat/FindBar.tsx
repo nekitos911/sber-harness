@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import { IconButton } from '../ui'
 import { firstIndex } from '../../lib/sorted'
+import type { TranscriptSearch } from '../../lib/transcriptPages'
 
 // CSS Custom Highlight API: matches are painted without touching the DOM React renders (styles: ::highlight(chat-find))
-const NONE: string[] = []
 const hl = typeof Highlight !== 'undefined' && typeof CSS !== 'undefined' && 'highlights' in CSS ? CSS.highlights : null
 const clearMarks = (mark: string) => { hl?.delete(mark); hl?.delete(`${mark}-cur`) }
 
@@ -32,20 +32,21 @@ function findRanges(root: HTMLElement, q: string): Range[] {
 }
 
 /**
- * Ctrl/⌘+F in a chat: a find bar over the transcript — «N из M», Enter / Shift+Enter (↓ / ↑), Esc closes. Messages behind
- * «Показать ранее» that contain the text are shown first (`reveal`: their count from the end), then searched on screen.
+ * Ctrl/⌘+F: the chat can hand off matching across unloaded pages, while page-wide find uses rendered text.
  */
-export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label = 'Найти в чате', mark = 'chat-find', className = 'chat-find-anchor' }: {
+export function FindBar({ root, focusKey, search, jump, onClose, label = 'Найти в чате', mark = 'chat-find', className = 'chat-find-anchor' }: {
   root: RefObject<HTMLElement | null>
   focusKey: number // changes on each Ctrl+F: the input takes focus again
-  older?: string[] // texts of the messages not rendered yet (oldest first)
-  reveal?: (count: number) => void
+  search?: (query: string) => Promise<TranscriptSearch>
+  jump?: (id: string) => void
   onClose: () => void
   label?: string
   mark?: string // highlight name: the chat's and the page's bars paint separately
   className?: string
 }) {
   const [q, setQ] = useState('')
+  const [results, setResults] = useState<TranscriptSearch | null>(null)
+  const [searchFailed, setSearchFailed] = useState(false)
   const [ranges, setRanges] = useState<Range[]>([])
   const [cur, setCur] = useState(0)
   const [go, setGo] = useState(0) // a move to a match (new query, Enter, arrows): scroll to it; a refresh while streaming does not
@@ -54,13 +55,22 @@ export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label =
 
   useLayoutEffect(() => { input.current?.focus(); input.current?.select() }, [focusKey])
 
-  // older messages with a match come onto the page first
   useEffect(() => {
-    const needle = q.trim().toLowerCase()
-    if (!needle) return
-    const i = older.findIndex((t) => t.toLowerCase().includes(needle))
-    if (i >= 0) reveal?.(older.length - i)
-  }, [q, older, reveal])
+    const needle = q.trim()
+    setResults(null)
+    setCur(0)
+    setSearchFailed(false)
+    if (!search || !needle) return
+    let active = true
+    const timer = window.setTimeout(() => {
+      search(needle).then((value) => {
+        if (!active) return
+        setResults(value)
+        if (value.ids[0]) jump?.(value.ids[0])
+      }, () => { if (active) setSearchFailed(true) })
+    }, 180)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [q, search, jump])
 
   // what is on screen is searched again when it changes (streaming, a block unfolded, older messages shown)
   useEffect(() => {
@@ -78,6 +88,7 @@ export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label =
 
   // a new query: the first match from the top of the visible area (else the last one, the newest)
   useEffect(() => {
+    if (search) return
     if (!fresh.current || !ranges.length) { setCur((c) => Math.min(c, Math.max(0, ranges.length - 1))); return }
     fresh.current = false
     const scroller = root.current?.closest('.chat-scroll') ?? root.current
@@ -86,20 +97,21 @@ export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label =
     const i = firstIndex(ranges, (r) => r.getBoundingClientRect().top >= top)
     setCur(i >= 0 ? i : ranges.length - 1)
     setGo((g) => g + 1)
-  }, [ranges, root])
+  }, [ranges, root, search])
 
   // paint the matches, the current one stronger
   useEffect(() => {
     clearMarks(mark)
     if (!hl || !ranges.length) return
     hl.set(mark, new Highlight(...ranges))
-    hl.set(`${mark}-cur`, new Highlight(ranges[Math.min(cur, ranges.length - 1)]))
-  }, [ranges, cur, mark])
+    const selected = search ? ranges.find((r) => r.startContainer.parentElement?.closest('[data-mid]')?.getAttribute('data-mid') === results?.ids[cur]) : ranges[Math.min(cur, ranges.length - 1)]
+    if (selected) hl.set(`${mark}-cur`, new Highlight(selected))
+  }, [ranges, cur, mark, results, search])
 
   // ...and scrolled to the middle (twice: an off-screen block gets its real height once laid out)
   useEffect(() => {
     const el = ranges[cur]?.startContainer.parentElement
-    if (!go || !el) return
+    if (search || !go || !el) return
     el.scrollIntoView({ block: 'center' })
     const raf = requestAnimationFrame(() => el.scrollIntoView({ block: 'center' }))
     return () => cancelAnimationFrame(raf)
@@ -107,8 +119,16 @@ export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label =
 
   useEffect(() => () => clearMarks(mark), [mark])
 
-  const step = (d: number) => { if (ranges.length) { setCur((c) => (c + d + ranges.length) % ranges.length); setGo((g) => g + 1) } }
-  const count = !q.trim() ? '' : ranges.length ? `${cur + 1} из ${ranges.length}` : 'нет'
+  const length = search ? results?.ids.length ?? 0 : ranges.length
+  const step = (d: number) => {
+    if (!length) return
+    const next = (cur + d + length) % length
+    setCur(next)
+    if (search && results) jump?.(results.ids[next])
+    else setGo((g) => g + 1)
+  }
+  const count = !q.trim() ? '' : searchFailed ? 'Ошибка поиска' : search && !results ? 'Поиск…'
+    : length ? `${cur + 1} из ${results?.total ?? length}${(results?.total ?? 0) > length ? ` (первые ${length})` : ''}` : 'нет'
 
   return (
     <div className={className}>
@@ -127,8 +147,8 @@ export function FindBar({ root, focusKey, older = NONE, reveal, onClose, label =
           }}
         />
         <span className="chat-find-count muted num" aria-live="polite">{count}</span>
-        <IconButton size="sm" label="Предыдущее (Shift+Enter)" icon={<ChevronUp />} disabled={!ranges.length} onClick={() => step(-1)} />
-        <IconButton size="sm" label="Следующее (Enter)" icon={<ChevronDown />} disabled={!ranges.length} onClick={() => step(1)} />
+        <IconButton size="sm" label="Предыдущее (Shift+Enter)" icon={<ChevronUp />} disabled={!length} onClick={() => step(-1)} />
+        <IconButton size="sm" label="Следующее (Enter)" icon={<ChevronDown />} disabled={!length} onClick={() => step(1)} />
         <IconButton size="sm" label="Закрыть (Esc)" icon={<X />} onClick={onClose} />
       </div>
     </div>

@@ -1,0 +1,53 @@
+const EXECUTE = ['сделай', 'реализуй', 'выполни'];
+function near(word, expected) {
+  if (word === expected) return true;
+  if (Math.abs(word.length - expected.length) > 1) return false;
+  const i = [...word].findIndex((ch, index) => ch !== expected[index]);
+  if (i < 0) return true;
+  return word.slice(i + 1) === expected.slice(i + 1)
+    || word.slice(i + 1) === expected.slice(i)
+    || word.slice(i) === expected.slice(i + 1)
+    || (word[i] === expected[i + 1] && word[i + 1] === expected[i] && word.slice(i + 2) === expected.slice(i + 2));
+}
+
+export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
+  const clean = text.trimStart();
+  const marker = /^([а-яё]+)\s+([а-яё]+)\s+(?:по\s+ссылке\s+)?/iu.exec(clean);
+  const natural = marker && EXECUTE.some((word) => near(marker[1].toLowerCase(), word)) && near(marker[2].toLowerCase(), 'задачу');
+  const take = /^возьми\s+в\s+работу\s+(?:задачу\s+)?/iu.exec(clean);
+  const slash = allowExplicit && /^\/full-task(?:-harness)?\s+/.exec(clean);
+  if (!natural && !take && !allowExplicit) return null;
+  const rest = clean.slice(natural ? marker[0].length : take?.[0].length || slash?.[0].length || 0);
+  const target = /^(?:\[[^\]\r\n]+\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>]+)|([A-Z][A-Z0-9_]*-\d+))(?=$|\s)/.exec(rest);
+  if (!target) return null;
+  const ref = target.slice(1).find(Boolean)?.replace(/[.,;]$/, '');
+  if (!ref || (/^https?:/.test(ref) ? !trackedTaskUrl(ref, template) : !allowExplicit && !knownKey(ref))) return null;
+  const otherLinks = [...rest.slice(target[0].length).matchAll(/https?:\/\/[^\s<>()]+/g)]
+    .map(([url]) => url.replace(/[.,;]$/, '')).filter((url) => trackedTaskUrl(url, template));
+  const canonical = (url) => url.replace(/[?#].*$/, '').replace(/\/$/, '');
+  if (otherLinks.some((url) => canonical(url) !== canonical(ref))) {
+    throw Object.assign(new Error('Укажите одну задачу: в поручении несколько разных ссылок'), { status: 409 });
+  }
+  const notes = rest.slice(target[0].length).trim();
+  if (/^(?:[,.;—-]\s*)?не\s+(?:выполняй|реализуй|делай|запускай)(?=\s|$)/iu.test(notes)) return null;
+  return { ref, notes };
+}
+
+function trackedTaskUrl(ref, template) {
+  try {
+    const url = new URL(ref);
+    if (url.username || url.password) return false;
+    const configured = template?.includes('{key}') && template.split('{key}');
+    const comparable = configured?.[1] ? ref : ref.replace(/[?#].*$/, '');
+    const matchesTemplate = configured?.length === 2 && comparable.startsWith(configured[0]) && comparable.endsWith(configured[1]) &&
+      /^[A-Z][A-Z0-9_]+-\d+$/.test(comparable.slice(configured[0].length, comparable.length - configured[1].length));
+    return matchesTemplate || (!configured && /\/swtr\/units\/all\/unit\/[A-Z][A-Z0-9_]+-\d+\/?$/.test(url.pathname));
+  } catch { return false; }
+}
+
+export function hasTaskLink(text, template) {
+  return [...text.matchAll(/https?:\/\/[^\s<>]+/g)].some(([url]) => trackedTaskUrl(url, template));
+}
+
+export const nativeTemplate = (template) =>
+  typeof template === 'string' ? template.replace(/^\s*\/full-task(?:-harness)?(?=\s|$)\s*/, '') : template;

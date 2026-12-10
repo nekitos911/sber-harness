@@ -219,3 +219,47 @@ test('a review whose reviewer chat is deleted ends as «ревью прерва�
     await h.srv.close();
   }
 });
+
+test('verified headless reattach preserves the same attempt key and stop revokes it', async () => {
+  const dataDir = path.join(root, 'lease-reattach');
+  let h = await harness(dataDir);
+  let id;
+  try {
+    const chat = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: folder, prompt: '#silent 120000' });
+    id = chat.id;
+    const running = await waitFor(async () => {
+      const session = await h.session(id);
+      return session?.pid && session;
+    });
+    const settings = JSON.parse(fs.readFileSync(running.settingsPath, 'utf8'));
+    const token = settings.mcpServers.harness.env.HARNESS_TOKEN;
+    const whoami = () => fetch(h.srv.url + '/api/agent/whoami', { method: 'POST',
+      headers: { 'x-harness-token': token, 'x-harness-session': id, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal((await whoami()).status, 200);
+    await h.srv.close();
+    h = await harness(dataDir);
+    assert.equal((await h.session(id)).pid, running.pid);
+    assert.equal((await whoami()).status, 200);
+    await h.api('POST', '/api/sessions/' + id + '/stop');
+    assert.equal((await whoami()).status, 401);
+    await waitPidGone(running.pid);
+  } finally { await h.srv.close(); }
+});
+
+test('committing a reordered transcript keeps message revisions attached to their IDs', () => {
+  const dir = path.join(root, 'sorted-transcript');
+  const store = createStore(dir);
+  const later = { id: 'later', kind: 'assistant', text: 'later', at: 2 };
+  const earlier = { id: 'earlier', kind: 'assistant', text: 'earlier', at: 1 };
+  try {
+    store.putMessage('session', later);
+    store.putMessage('session', earlier);
+    store.commitTranscript('session', (a, b) => a.at - b.at);
+    store.putMessage('session', { ...later, text: 'updated later' });
+    assert.deepEqual(store.messages('session').map(({ id, text }) => [id, text]), [['earlier', 'earlier'], ['later', 'updated later']]);
+  } finally { store.close(); }
+  const restored = createStore(dir);
+  try {
+    assert.deepEqual(restored.messages('session').map(({ id, text }) => [id, text]), [['earlier', 'earlier'], ['later', 'updated later']]);
+  } finally { restored.close(); }
+});

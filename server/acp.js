@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
+import { delegationSource } from './delegation.js';
+import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
 
 const PROTOCOL_VERSION = 1;
@@ -20,59 +23,60 @@ const ACP_INIT_TIMEOUT_MS = 120000;
 const MCP_START_TIMEOUT_MS = 30000; // how long the agent may start one MCP server (mcpServers.<name>.timeoutMs)
 const LOAD_ATTEMPTS = 3; // session/load: tries before a new session
 const LOAD_RETRY_MS = 3000;
+const FOLLOWUP_WINDOW_MS = 15_000;
+const CANCEL_GRACE_MS = 5000;
+const PROCESS_EXIT_MS = 8000;
 
 /** JSON-RPC 2.0 over a child's stdio (newline-delimited JSON). */
 function connect(child, { onRequest, onNotify, log }) {
   let seq = 0;
   const pending = new Map(); // id -> { resolve, reject }
-  const write = (msg) => child.stdin.writable && child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
-  let buf = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        log(`[acp] non-JSON stdout: ${line.slice(0, 500)}\n`);
-        continue;
-      }
-      if (msg.method && msg.id !== undefined) {
-        // a request from the agent: answer it (possibly much later, e.g. a held permission)
-        Promise.resolve()
-          .then(() => onRequest(msg.method, msg.params || {}))
-          .then((result) => write({ id: msg.id, result: result ?? null }), (e) => write({ id: msg.id, error: { code: e.code || -32603, message: e.message } }));
-      } else if (msg.method) {
-        onNotify(msg.method, msg.params || {});
-      } else if (pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        // GigaCode puts the real reason in data.details («Request timed out waiting for hook-execution-response»)
-        const details = typeof msg.error?.data?.details === 'string' ? msg.error.data.details : '';
-        if (msg.error) p.reject(Object.assign(new Error([msg.error.message || 'ACP error', details].filter(Boolean).join(': ')), { code: msg.error.code }));
-        else p.resolve(msg.result);
+  let failure = null;
+  const failAll = (error) => {
+    failure = error;
+    for (const p of pending.values()) p.reject(error);
+    pending.clear();
+  };
+  const write = (msg) => rpcWrite(child.stdin, { jsonrpc: '2.0', ...msg }, (error) => { if (error) failAll(error); });
+  child.stdin.on('error', failAll);
+  child.stdout.on('close', () => failAll(new Error('Процесс ACP-агента завершился: канал вывода закрыт')));
+  readRpcFrames(child.stdout, (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { log('[acp] non-JSON stdout\n'); return; }
+    if (!validRpcMessage(msg)) { log('[acp] invalid JSON-RPC frame\n'); return; }
+    if (msg.method && msg.id != null) {
+      Promise.resolve()
+        .then(() => onRequest(msg.method, msg.params || {}))
+        .then((result) => write({ id: msg.id, result: result ?? null }), (e) => write({ id: msg.id, error: { code: e.code || -32603, message: e.message } }));
+    } else if (msg.method) {
+      try { onNotify(msg.method, msg.params || {}, !Object.hasOwn(msg, 'id')); } catch { log('[acp] invalid notification\n'); }
+    } else if (pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      const details = typeof msg.error?.data?.details === 'string' ? msg.error.data.details : '';
+      if (msg.error) p.reject(Object.assign(new Error([msg.error.message || 'ACP error', details].filter(Boolean).join(': ')), {
+        code: msg.error.code,
+        rpcFailure: { method: p.method, sessionId: p.sessionId, requestId: msg.id, code: msg.error.code, message: msg.error.message, details },
+      }));
+      else {
+        try { p.onResult?.(msg.result); } catch { log('[acp] invalid result metadata\n'); }
+        p.resolve(msg.result);
       }
     }
-  });
+  }, (error) => { failAll(error); endChild(child); });
   return {
-    request(method, params, timeoutMs = 0) {
+    request(method, params, timeoutMs = 3600000, onResult) {
+      if (failure) return Promise.reject(failure);
+      if (pending.size >= 64) return Promise.reject(new Error('ACP request queue is full'));
       const id = ++seq;
       return new Promise((resolve, reject) => {
-        const timer = timeoutMs ? setTimeout(() => { pending.delete(id); reject(new Error(`ACP ${method}: нет ответа за ${Math.round(timeoutMs / 1000)} с`)); }, timeoutMs) : null;
-        pending.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+        const timer = timeoutMs ? setTimeout(() => { pending.delete(id); reject(Object.assign(new Error(`ACP ${method}: нет ответа за ${Math.round(timeoutMs / 1000)} с`), { rpcTimedOut: true })); }, timeoutMs) : null;
+        pending.set(id, { method, sessionId: params?.sessionId, onResult, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
         write({ id, method, params });
       });
     },
     notify: (method, params) => write({ method, params }),
-    failAll(err) {
-      for (const p of pending.values()) p.reject(err);
-      pending.clear();
-    },
+    failAll,
   };
 }
 
@@ -170,7 +174,8 @@ export function acpToolCall(tc = {}, { label = false } = {}) {
   const input = raw ?? wrapperInput(title);
   // a bare `update` names nothing: the harness keeps the tool it announced (null = keep it)
   if (!meta.toolName) return { name: tc.title ? title : null, kind: tc.kind ?? null, input };
-  const name = String(meta.toolName);
+  const name = meta.provenance === 'mcp' && meta.serverId === 'harness' && meta.toolName === 'agent'
+    ? 'mcp__harness__agent' : String(meta.toolName);
   // a permission card names the call the way the agent titled it (`Запись out.txt`) — the person answers that, not `write_file`
   const shown = label && tc.title ? title : name;
   // `glob` / `search` / `run_shell_command`: the tool itself; `Glob: '**\/*.md'` is only its card title, and an
@@ -228,6 +233,9 @@ function wrapperInput(title) {
 export function acpEvents(update) {
   const usage = usageFrom(update);
   switch (update?.sessionUpdate) {
+    // a switch on the agent's side (a warm process, a model chosen in the chat): the bar says which model runs now
+    case 'current_model_update':
+      return update.modelId ? [{ type: 'init', model: update.modelId }] : [];
     case 'agent_message_chunk':
       return update.content?.type === 'text' ? [...usage, { type: 'text', text: update.content.text, delta: true }] : usage;
     case 'agent_thought_chunk':
@@ -236,12 +244,13 @@ export function acpEvents(update) {
       const { name, input } = acpToolCall(update);
       // a wrapper that has not named its tool yet: the card is «инструмент», not a call of ToolCall that hangs
       const known = name && name !== 'tool';
-      return [{ type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool', input: known ? input : null }];
+      return [{ type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool', input: known ? input : null, ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
     }
     case 'tool_call_update': {
       // the call came with rawInput {} (announced before the model finished it); the real input follows in an update
       const call = acpToolCall(update);
-      const out = call.input != null ? [{ type: 'tool_input', id: update.toolCallId, input: call.input, name: call.name && call.name !== 'tool' ? call.name : null }] : [];
+      const native = delegationSource(call.name, update._meta?.provenance) === 'native';
+      const out = call.input != null || native ? [{ type: 'tool_input', id: update.toolCallId, input: call.input, name: call.name && call.name !== 'tool' ? call.name : null, ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (update.status === 'completed' || update.status === 'failed') {
         out.push({ type: 'tool_result', id: update.toolCallId, output: textOf(update.content) || (update.rawOutput != null ? JSON.stringify(update.rawOutput) : ''), isError: update.status === 'failed' });
       }
@@ -259,14 +268,15 @@ export function acpEvents(update) {
  * (server `harness` in `_meta.serverId`) are pre-allowed in every mode, and in «Полный доступ» (`turn.fullAccess`)
  * everything is; a question is never — it waits for the person. null = the user answers the card.
  */
-export function autoApprove({ toolCall, options } = {}) {
+export function autoApprove({ toolCall, options, recoveryOnly = false } = {}) {
   // a question waits for the person in every mode: pre-allowing «may I ask?» would answer the question itself
-  const asks = Array.isArray(toolCall?.rawInput?.questions);
+  const call = acpToolCall(toolCall);
+  const asks = Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '');
   if (asks) return null;
   const mine = toolCall?._meta?.serverId === 'harness' || /^mcp__harness__/.test(String(toolCall?._meta?.toolName ?? ''));
+  if (recoveryOnly && (!mine || !ACP_RECOVERY_TOOLS.has(call.name?.replace(/^mcp__harness__/, '')))) return null;
   if (!mine && !toolCall?.fullAccess) return null;
-  const list = options || [];
-  const pick = ['allow_always', 'allow_once'].map((kind) => list.find((o) => o.kind === kind)).find(Boolean);
+  const pick = approvalOption(options);
   if (!pick) return null;
   return { optionId: pick.optionId, why: mine ? 'инструмент harness' : 'Полный доступ — вопросы не задаются' };
 }
@@ -276,8 +286,9 @@ export function autoApprove({ toolCall, options } = {}) {
  * An idle process (no prompt, no held permission) is unloaded after `idleMs` and reloaded with session/load on the next
  * message.
  */
-export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFullAccess = () => false } = {}) {
+export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFullAccess = () => false, blocksNative = null } = {}) {
   const conns = new Map(); // sid -> connection state
+  const retiring = new Map(); // sid -> process awaiting exit
   const idleTimers = new Map(); // sid -> timer
 
   function armIdle(c, idleMs) {
@@ -298,11 +309,13 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     const c = conns.get(sid);
     if (!c) return;
     conns.delete(sid);
-    onWarm(sid, false);
     c.dead = true;
+    retiring.set(sid, c);
+    c.rpc.failAll(new Error('ACP: соединение закрыто'));
     for (const resolve of c.held.values()) resolve({ outcome: { outcome: 'cancelled' } });
     c.held.clear();
     endChild(c.child);
+    onWarm(sid, false);
   }
 
   /** agent -> the ACP switch that worked when its default was refused (for this harness run) */
@@ -311,7 +324,6 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
   /** Starts (or reuses) the agent process + ACP session. `externalSessionId` -> session/load when supported. */
   async function ensure(o) {
     const cur = conns.get(o.sid);
-    if (cur && !cur.dead) return cur;
     if (flagFallback.has(o.agent)) o = { ...o, ctx: { ...o.ctx, agentCfg: { ...o.ctx.agentCfg, acpFlag: flagFallback.get(o.agent) } } };
     const log = (t) => {
       try {
@@ -319,6 +331,25 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       } catch {} // the session (and its run folder) may be gone by the time the process exits
     };
     const args = [...o.command.args, ...o.launcher.acpArgs(o.ctx)];
+    const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude, o.ctx.session?.allowedTools, !!o.ctx.session?.routingId]);
+    if (cur && !cur.dead) {
+      if (cur.policy === policy) return cur;
+      if (cur.keepAlive?.() || cur.helpers.size) throw new Error('ACP: изменение режима ожидает завершения фоновой работы');
+      drop(o.sid);
+    }
+    const previous = retiring.get(o.sid);
+    if (previous) {
+      let timer;
+      try {
+        await Promise.race([previous.exited, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('ACP: предыдущий процесс не завершился')), PROCESS_EXIT_MS);
+          timer.unref?.();
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (o.cancelled?.()) throw Object.assign(new Error('stopped'), { stopped: true });
     log(`\n=== ${new Date().toISOString()} ACP ${o.command.file} ${args.join(' ')}\n`);
     const errFile = path.join(path.dirname(o.logFile), 'acp.err.txt');
     const err = fs.openSync(errFile, 'a');
@@ -328,12 +359,18 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     } finally {
       fs.closeSync(err);
     }
-    const c = { sid: o.sid, agent: o.agent ?? null, keepAlive: o.keepAlive ?? null, cwd: o.cwd, mcp: acpMcpServers(o.ctx.harnessMcp, { timeoutMs: o.ctx.mcpTimeoutMs }), child, held: new Map(), helpers: new Map(), loading: false, turn: null, dead: false, errFile, sessionId: null };
+    const c = { sid: o.sid, policy, readOnly: !!o.readOnly, agent: o.agent ?? null, keepAlive: o.keepAlive ?? null, cwd: o.cwd, mcp: acpMcpServers(o.ctx.harnessMcp, { timeoutMs: o.ctx.mcpTimeoutMs }), child, held: new Map(), helpers: new Map(), loading: false, turn: null, dead: false, errFile, sessionId: null };
     conns.set(o.sid, c);
-    const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+    const exited = new Promise((resolve) => {
+      child.once('close', (code, signal) => resolve({ code, signal }));
+      child.once('error', (error) => { if (!child.pid) resolve({ error }); });
+    });
+    c.exited = exited;
     child.on('error', (e) => log(`[acp] ${e.message}\n`));
+    child.stdin.on('error', (e) => c.rpc?.failAll(e));
     exited.then(({ code, signal }) => {
       c.dead = true;
+      if (retiring.get(o.sid) === c) retiring.delete(o.sid);
       if (conns.get(o.sid) === c) {
         conns.delete(o.sid);
         onWarm(o.sid, false);
@@ -354,7 +391,38 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     };
     c.rpc = connect(child, {
       log,
-      onNotify(method, params) {
+      onNotify(method, params, withoutId) {
+        if (c.dead || conns.get(o.sid) !== c) return;
+        const offer = o.launcher.acpFollowup?.(method, params);
+        if (offer !== undefined) {
+          const followup = c.followup;
+          const own = !!offer && withoutId && offer.sessionId === c.sessionId && !c.loading;
+          const replay = own && c.followupIds?.has(offer.promptId);
+          // Remember recognizable early or stale frames too: replay must not move one across the next answer.
+          if (own) (c.followupIds ??= new Set()).add(offer.promptId);
+          const rejected = !offer || !withoutId ? 'invalid frame'
+            : offer.sessionId !== c.sessionId ? 'foreign session'
+              : replay ? 'duplicate'
+                : c.loading || !followup ? 'no completed prompt'
+                  : performance.now() > followup.expiresAt ? 'expired prompt'
+                    : followup.promptId && offer.promptId !== followup.promptId ? 'foreign prompt'
+                      : followup.delivered ? 'duplicate' : null;
+          if (rejected) {
+            const reasons = c.followupDiagnostics ??= new Set();
+            if (!reasons.has(rejected)) {
+              reasons.add(rejected);
+              log(`[acp] follow-up ignored: ${rejected}\n`);
+            }
+            return;
+          }
+          followup.delivered = true;
+          // More output may already be buffered after this notification in the same stdout read.
+          queueMicrotask(() => {
+            if (c.dead || c.followup !== followup) return;
+            try { followup.publish(offer); } catch { log('[acp] follow-up publish failed\n'); }
+          });
+          return;
+        }
         if (method === 'session/requestCredentialsRefresh') {
           // GigaCode 26.11+ treats every --acp launch as «managed» (Desktop app, IDE plugin) and parks until the client
           // publishes its credentials (session/updateCredentials) — the harness has none: say so now, not after 120 s
@@ -369,29 +437,44 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           if (params.update?.sessionUpdate === 'agent_message_chunk' && params.update.content?.type === 'text') helper.text += params.update.content.text;
           return;
         }
+        if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
+        const events = acpEvents(params.update);
+        // New output after end_turn closes this window; usage telemetry alone does not.
+        const invalidatesFollowup = events.some((event) => ['text', 'thought', 'tool_call', 'tool_result', 'init', 'session'].includes(event.type));
+        if (invalidatesFollowup) c.followup = null;
         if (!c.turn) {
-          // the agent works between our prompts: GigaCode wakes it by itself when its background sub-agent or command
-          // finishes («you will be notified»). Dropped, that work was invisible (a second reviewer started there never
-          // showed); it goes to the chat as a turn of its own
-          if (c.sessionId && params.sessionId === c.sessionId) onIdleEvents(o.sid, acpEvents(params.update));
+          onIdleEvents(o.sid, events, invalidatesFollowup);
           return;
         }
         if (c.turn.usage) c.turn.usage.push(...usageFrom(params.update));
-        for (const ev of acpEvents(params.update)) c.turn.emit(ev);
+        for (const ev of events) c.turn.emit(ev);
       },
       async onRequest(method, params) {
+        if (c.dead || conns.get(o.sid) !== c || c.turn?.cancelling || (c.sessionId && params.sessionId && params.sessionId !== c.sessionId)) {
+          throw Object.assign(new Error('ACP: запрос устарел'), { code: -32600 });
+        }
         if (method === 'session/request_permission') {
+          const call = acpToolCall(params.toolCall);
+          const source = delegationSource(call.name, params.toolCall?._meta?.provenance);
+          if ((blocksNative?.(o.sid) ?? o.ctx.noBuiltinAgent) && (source === 'native' || source === 'ambiguous')) {
+            c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
+            return { outcome: { outcome: 'cancelled' } };
+          }
+          if (c.readOnly || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
+            (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
+            const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly });
+            return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };
+          }
           if (!c.turn) {
             // its own turn (woken by the CLI): «Полный доступ» answers as in any turn; otherwise nobody can answer it now
             const yes = idleFullAccess(o.sid) && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: true } });
             return yes ? { outcome: { outcome: 'selected', optionId: yes.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
-          const call = acpToolCall(params.toolCall);
           // the card's own title: the person decides on «Запись out.txt», while the event line keeps the tool's name
           const labelled = acpToolCall(params.toolCall, { label: true });
           // the ToolCall wrapper announces {} and carries the real arguments only here: the card may still be pending
           if (params.toolCall?.toolCallId && call.input != null) c.turn.emit({ type: 'tool_input', id: params.toolCall.toolCallId, input: call.input, name: call.name });
-          const yes = autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess } });
+          const yes = autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
           if (yes) {
             c.turn.emit({ type: 'permission_auto', tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
@@ -399,7 +482,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           const id = `p_${randomBytes(4).toString('hex')}`;
           const answer = new Promise((resolve) => c.held.set(id, resolve));
           c.turn.emit({
-            type: 'permission', id, toolId: params.toolCall?.toolCallId ?? null, tool: labelled.name,
+            type: 'permission', id, toolId: params.toolCall?.toolCallId ?? null, tool: labelled.name, permissionName: call.name,
             input: call.input, options: (params.options || []).map((x) => ({ id: x.optionId, label: x.name, kind: x.kind })),
           });
           return answer;
@@ -412,8 +495,11 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           return { content: lines.slice(from, params.limit ? from + params.limit : undefined).join('\n') };
         }
         if (method === 'fs/write_text_file') {
+          if (c.readOnly) throw Object.assign(new Error('ACP: восстановление разрешает только чтение'), { code: -32600 });
+          if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
           const file = guard(params.path);
           fs.mkdirSync(path.dirname(file), { recursive: true });
+          if (c.turn) c.turn.markSideEffect();
           fs.writeFileSync(file, String(params.content ?? ''));
           return null;
         }
@@ -421,12 +507,15 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       },
     });
     try {
+      const initializingAt = performance.now();
       const init = await Promise.race([
         // files stay the agent's own business by default: with the harness as its file system, GigaCode's «read before
         // edit» guard never saw the reads and refused every edit (agents.<id>.acpClientFs: true brings it back)
-        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: !!o.clientFs }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
+        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: !!o.clientFs && !o.ctx.session?.readOnly && !o.ctx.session?.routingId && o.ctx.session?.workflow?.intent !== 'draft-sdd' }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
         exited.then(({ code }) => { throw new Error(`ACP-агент завершился при запуске (код ${exitCodeText(code)})`); }),
       ]);
+      if (o.startup) o.startup.initializeMs = Math.round(performance.now() - initializingAt);
+      const sessionStartedAt = performance.now();
       const mcpServers = acpMcpServers(o.ctx.harnessMcp, { timeoutMs: o.ctx.mcpTimeoutMs });
       c.note = null;
       if (o.externalSessionId && init?.agentCapabilities?.loadSession) {
@@ -435,15 +524,17 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           // a load right after «extension store busy» failed with «Internal error» once and worked a moment later
           for (let n = 1; ; n++) {
             try {
-              await c.rpc.request('session/load', { sessionId: o.externalSessionId, cwd: o.cwd, mcpServers });
+              await c.rpc.request('session/load', { sessionId: o.externalSessionId, cwd: o.cwd, mcpServers }, o.initTimeoutMs || ACP_INIT_TIMEOUT_MS);
               c.sessionId = o.externalSessionId;
+              c.successfulPrompts = Math.max(0, (o.launcher.acpFollowupMinTurns || 1) - 1);
               break;
             } catch (e) {
-              if (n >= LOAD_ATTEMPTS) throw e;
+              if (c.dead || e.rpcTimedOut || o.cancelled?.() || n >= LOAD_ATTEMPTS) throw e;
               await new Promise((r) => setTimeout(r, LOAD_RETRY_MS));
             }
           }
         } catch (e) {
+          if (c.dead || e.rpcTimedOut || o.cancelled?.()) throw e;
           c.note = `ACP: не удалось загрузить сессию агента (${e.message}) — начата новая; харнесс передал ей правила и краткую запись этого чата.`;
           c.lostContext = true;
         } finally {
@@ -462,9 +553,10 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
         c.sessionId = created.sessionId;
         c.models = created.models || null;
       }
+      if (o.startup) o.startup.sessionMs = Math.round(performance.now() - sessionStartedAt);
       onWarm(o.sid, true);
     } catch (e) {
-      drop(o.sid);
+      if (conns.get(o.sid) === c) drop(o.sid);
       const tail = readTail(errFile);
       // the default plain-ACP switch is gone in this CLI: once more with --acp (remembered for the agent)
       if (!o.flagRetried && args.includes('--experimental-acp') && FLAG_REFUSED.test(tail)) {
@@ -505,6 +597,8 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       try {
         await c.rpc.request('session/set_model', { sessionId: c.sessionId, modelId: hit }, o.initTimeoutMs / 4 || 30000);
         c.models = { ...models, currentModelId: hit };
+        // the switch is real, so the bar may say so (a silent agent would otherwise keep the old name)
+        o.onEvent({ type: 'init', model: hit });
       } catch (e) {
         o.onEvent({ type: 'note', text: `⚠ Не удалось переключить сессию на «${hit}» (${e.message}) — ход идёт с моделью по умолчанию` });
       }
@@ -516,6 +610,10 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     const res = { code: null, signal: null, sawResult: false, timedOut: false, stopped: false, detached: false, error: null, stderrTail: '', eventCount: 0, priorOutput: false };
     let c = null;
     let stop = false;
+    let prompting = false;
+    let answered = false;
+    let stderrStart = 0;
+    let cancelTimer;
     let settle;
     const usage = []; // per-step usage from the chunk _meta: the turn's totals for the counter
     const done = new Promise((resolve) => { settle = resolve; });
@@ -527,13 +625,30 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     };
     (async () => {
       try {
-        c = await ensure(o);
+        c = await ensure({ ...o, cancelled: () => stop });
         clearTimeout(idleTimers.get(o.sid));
-        c.turn = { emit, roots: o.roots, usage, fullAccess: !!o.fullAccess };
+        c.followup = null;
+        stderrStart = Math.max(0, sizeOf(c.errFile));
+        c.turn = {
+          emit(ev) {
+            if (prompting) {
+              if (!res.promptActivity) o.onPromptActivity?.();
+              res.promptActivity = true;
+              if (ev.type === 'text' && typeof ev.text === 'string' && ev.text.trim()) answered = true;
+              if (ev.type === 'tool_call' || ev.type === 'permission_auto') res.sideEffectPossible = true;
+            }
+            emit(ev);
+          },
+          markSideEffect: () => { res.sideEffectPossible = true; },
+          roots: o.roots, usage, fullAccess: !!o.fullAccess,
+        };
         // the model lives in the session: session/new has already told us what this account can run, so a stale id is
         // switched (or dropped to the agent's own default) HERE, without a respawn
         await fitModel(o, c).catch(() => {});
         if (c.sessionId) emit({ type: 'session', id: c.sessionId });
+        // what this session really runs: only the agent knows (its catalogue, else its current-model event). A guess from
+        // the settings would be a lie the moment the agent picks another model — the chat then says «по умолчанию».
+        if (c.models?.currentModelId) emit({ type: 'init', model: c.models.currentModelId });
         if (c.note) {
           emit({ type: 'note', text: c.note });
           c.note = null;
@@ -544,9 +659,20 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
         const recap = c.lostContext && o.recap ? o.recap() : '';
         c.lostContext = false;
         if (recap) text = text.startsWith('/') ? `${text}\n\n${recap}` : `${recap}\n\n${text}`;
-        const r = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] });
+        o.beforePrompt?.(c.sessionId);
+        prompting = true;
+        res.promptSent = true;
+        res.sessionId = c.sessionId;
+        const r = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] }, undefined, (result) => {
+          if (result?.stopReason !== 'end_turn' || stop || c.dead || !o.launcher.acpFollowup) return;
+          c.successfulPrompts = (c.successfulPrompts || 0) + 1;
+          if (!o.onFollowup || !answered || c.held.size || c.successfulPrompts < (o.launcher.acpFollowupMinTurns || 1)) return;
+          c.followup = { publish: o.onFollowup, promptId: o.launcher.acpFollowupPromptId?.(result),
+            expiresAt: performance.now() + FOLLOWUP_WINDOW_MS, delivered: false };
+        });
         res.code = 0;
         res.sawResult = true;
+        res.stopReason = r?.stopReason;
         // before the result event: the turn closes at result, an error stop reason must already be known then
         if (r?.stopReason === 'cancelled') res.stopped = true;
         else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
@@ -555,17 +681,21 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: r.usage.cachedReadTokens || 0 });
         }
         const total = [...usage].pop();
-        emit({ type: 'result', tokensIn: total?.input ?? 0, tokensOut: total?.output ?? 0 });
+        emit({ type: 'result', tokensIn: total?.input ?? 0, tokensOut: total?.output ?? 0, deliveryCompleted: !res.error && !res.stopped });
       } catch (e) {
         if (stop || e.stopped) res.stopped = true;
         else {
+          res.promptFailed = prompting;
+          if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
           res.error = e.message;
-          res.stderrTail = e.stderrTail ?? (c ? readTail(c.errFile) : '');
+          res.stderrTail = e.stderrTail ?? (c && sizeOf(c.errFile) > stderrStart ? readTail(c.errFile, Math.min(8000, sizeOf(c.errFile) - stderrStart)) : '');
         }
       } finally {
+        clearTimeout(cancelTimer);
         if (c) {
           c.turn = null;
-          if (!c.dead) armIdle(c, o.idleMs);
+          if (prompting && stop && conns.get(o.sid) === c && !c.keepAlive?.()) drop(o.sid);
+          else if (!c.dead) armIdle(c, o.idleMs);
         }
         settle(res);
       }
@@ -574,10 +704,22 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       get pid() { return c?.child.pid ?? null; },
       startedAt: null, // not re-attachable: the process cannot outlive the harness (stdio pipes)
       stop() {
+        if (stop) return;
         stop = true;
         res.stopped = true;
+        if (!prompting) {
+          drop(o.sid);
+          return;
+        }
         if (!c || c.dead) return;
+        c.turn.cancelling = true;
         c.rpc.notify('session/cancel', { sessionId: c.sessionId });
+        cancelTimer = setTimeout(() => {
+          if (conns.get(o.sid) !== c) return;
+          res.cancelUnsettled = true;
+          drop(o.sid);
+        }, CANCEL_GRACE_MS);
+        cancelTimer.unref?.();
         for (const resolve of c.held.values()) resolve({ outcome: { outcome: 'cancelled' } });
         c.held.clear();
         o.onEvent({ type: 'permission_cancelled' });
@@ -599,6 +741,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       const resolve = c?.held.get(permissionId);
       if (!resolve) return false;
       c.held.delete(permissionId);
+      c.turn?.markSideEffect();
       resolve({ outcome: { outcome: 'selected', optionId } });
       return true;
     },
@@ -612,18 +755,22 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
     pid: (sid) => conns.get(sid)?.child.pid ?? null,
     warm: (sid) => !!conns.get(sid) && !conns.get(sid).dead,
     /**
-     * A prompt in a hidden extra session on a warm process of `agent` (e.g. /models without another cold start);
-     * null when no process of that agent is warm.
+     * A prompt in a hidden extra session on a warm process of `agent` (e.g. /models without another cold start).
+     * null when no process of that agent is warm; `models` / `current` — the catalogue that session/new named, so a
+     * reply without ids (26.11 has no /models) still has one to offer.
      */
-    async helperPrompt(agent, text, timeoutMs = 120000) {
+    async helperPrompt(agent, text, timeoutMs = 120000, catalogueOnly = false) {
       const c = [...conns.values()].find((x) => x.agent === agent && !x.dead && x.sessionId);
       if (!c) return null;
-      const { sessionId } = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, timeoutMs);
+      const created = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, timeoutMs);
+      const { sessionId } = created;
+      const models = (created.models?.availableModels || []).map((m) => m.modelId ?? m.id).filter(Boolean).map((id) => ({ id }));
+      if (catalogueOnly && models.length) return { models, current: created.models.currentModelId ?? null };
       const helper = { text: '' };
       c.helpers.set(sessionId, helper);
       try {
         await c.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
-        return helper.text;
+        return Object.assign(String(helper.text ?? ''), { models, current: created.models?.currentModelId ?? null });
       } finally {
         c.helpers.delete(sessionId);
       }

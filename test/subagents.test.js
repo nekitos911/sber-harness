@@ -175,6 +175,7 @@ test('worker_run over MCP: progress notifications while waiting; past its wait t
 test('shipped command and skill install only on request; a different file is not overwritten without force', async () => {
   let info = (await h.api('GET', '/api/agents/mock/info')).body;
   assert.deepEqual([info.commands['full-task-harness'], info.skills['harness-orchestration']], ['missing', 'missing']);
+  assert.equal(info.orchestrationSkillPath, path.join(skillsDir, 'harness-orchestration', 'SKILL.md'));
   assert.equal((await h.api('POST', '/api/agents/mock/commands/install', { name: 'full-task-harness' })).body.status, 'installed');
   assert.equal((await h.api('POST', '/api/agents/mock/skills/install', {})).body.status, 'installed');
   const target = path.join(commandsDir, 'full-task-harness.md');
@@ -195,7 +196,7 @@ test('a same-worktree helper is archived once its result is in; a helper may not
   const child = (await state()).sessions.find((s) => s.parentId === caller.id && s.ephemeral);
   assert.ok(!child.persistent);
   const said = (await messages(child.id)).filter((m) => m.kind === 'assistant').map((m) => m.text).join(' ');
-  assert.match(said, /worker_run failed: Субагенты не запускают своих субагентов/);
+  assert.match(said, /worker_run failed: MCP tool is not allowed for this session/);
   assert.ok(!(await state()).sessions.some((s) => s.parentId === child.id && !s.virtual), 'no grandchild session');
   await waitFor(async () => (await state()).sessions.find((s) => s.id === child.id).archived, { what: 'child archived' });
   // its parent gives it more work: it comes back (it once worked archived, unseen) and the new result reaches the parent
@@ -215,7 +216,7 @@ test('a same-worktree helper is archived once its result is in; a helper may not
 test('a child in a new worktree is persistent: never archived, may start its own helper (archived after settling)', async () => {
   const repo = path.join(root, 'репо');
   makeRepo(repo);
-  const caller = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#runwt java-reviewer #run java-reviewer #done помощник' })).body;
+  const caller = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#runwt general-purpose #run java-reviewer #done помощник' })).body;
   await waitFor(async () => (await messages(caller.id)).some((m) => m.kind === 'assistant' && m.text.includes('worker_run result:')), { timeout: 30000, what: 'result' });
   const child = (await state()).sessions.find((s) => s.parentId === caller.id && s.ephemeral);
   assert.equal(child.persistent, true);
@@ -232,13 +233,15 @@ test('a sub-agent asks its WAITING coordinator: the worker_run call returns the 
   const caller = await chat('#run helper Сначала уточни. #ask Какую ветку проверять? | develop | release');
   const said = await waitFor(async () => (await messages(caller.id)).find((m) => m.kind === 'assistant' && m.text.includes('worker_run result:')), { timeout: 20000, what: 'the call returns' });
   assert.match(said.text, /Субагент спрашивает: Какую ветку проверять\?/);
-  assert.match(said.text, /send_message to "s_/);
+  assert.match(said.text, /answer_question/);
   const child = (await state()).sessions.find((s) => s.parentId === caller.id);
   assert.ok(!child.archived && !child.report, 'not settled while it waits for the answer');
   assert.equal(child.waitingFor, 'answer');
   await waitFor(async () => (await state()).sessions.find((s) => s.id === caller.id).status === 'idle', { what: 'caller idle' });
 
-  await h.api('POST', `/api/sessions/${child.id}/messages`, { text: 'develop #done проверил develop' }); // what send_message does
+  const q = (await messages(child.id)).find((m) => m.kind === 'question');
+  const args = { session_id: child.id, question_id: q.id, expected_turn: q.turn, answer: 'develop #done проверил develop' };
+  assert.equal((await h.api('POST', '/api/agent/answer_question', args, { 'x-harness-session': caller.id })).status, 200);
   const result = await waitFor(async () => (await messages(caller.id)).find((m) => m.kind === 'user' && /Result \(done\):\nпроверил develop/.test(m.text)), { timeout: 20000, what: 'the result as a message' });
   assert.ok(result);
 });
@@ -267,8 +270,17 @@ test('an expanded slash command (/full-task) carries the harness rules: the «[h
   fs.rmSync(path.join(commandsDir, 'probe-task.md')); // the person's own commands are listed by another test
 });
 
+async function nativeChat(prompt) {
+  await h.api('PUT', '/api/settings', { orchestration: { subagents: 'builtin' } });
+  try {
+    const caller = await chat(prompt);
+    await waitFor(async () => (await state()).sessions.some((s) => s.virtual && s.parentId === caller.id));
+    return caller;
+  } finally { await h.api('PUT', '/api/settings', { orchestration: { subagents: 'harness' } }); }
+}
+
 test('a built-in sub-agent started with run_in_background: its chat stays past the turn and settles on the result in its output file', async () => {
-  const caller = await chat('#subagentbg');
+  const caller = await nativeChat('#subagentbg');
   const kid = async () => (await state()).sessions.find((s) => s.parentId === caller.id);
   // the call answered «launched» at once: the chat is not archived with the turn and says it works in the background
   await waitFor(async () => (await kid())?.background, { what: 'the background chat' });
@@ -367,8 +379,8 @@ test('orchestration.subagentMcpExclude: helpers start without those MCP servers,
     await waitFor(async () => (await messages(caller.id)).some((m) => m.kind === 'assistant' && m.text.includes('worker_run result:')), { timeout: 20000 });
     const child = (await state()).sessions.find((s) => s.parentId === caller.id && s.ephemeral);
     const settingsOf = (id) => JSON.parse(fs.readFileSync(path.join(h.dataDir, 'runs', id, 'settings.json'), 'utf8'));
-    assert.deepEqual(settingsOf(child.id).mcp?.excluded, ['confluence']);
-    assert.equal(settingsOf(caller.id).mcp?.excluded, undefined);
+    assert.ok(settingsOf(child.id).mcp?.excluded.includes('confluence'));
+    assert.ok(!settingsOf(caller.id).mcp?.excluded.includes('confluence'));
   } finally {
     await h.api('PUT', '/api/settings', { orchestration: { subagentMcpExclude: [] } });
   }
@@ -384,25 +396,25 @@ test('a sub-agent asks for an MCP server off for sub-agents: mcp_enable, then a 
     // the caller knows the task needs it: on from the start
     const wanted = (await call(caller.id, 'agent', { subagent_type: 'java-reviewer', prompt: 'трекер нужен #done ок', mcp: ['confluence'], run_in_background: true })).body;
     await waitFor(async () => (await state()).sessions.find((s) => s.id === wanted.sessionId)?.report, { timeout: 20000, what: 'helper with mcp done' });
-    assert.equal(settingsOf(wanted.sessionId).mcp?.excluded, undefined);
+    assert.ok(!settingsOf(wanted.sessionId).mcp?.excluded.includes('confluence'));
     // found out on the way: asks, ends its turn, comes back with the server on the same CLI session
     const child = (await call(caller.id, 'agent', { subagent_type: 'java-reviewer', prompt: '#silent 1500 смотрю', run_in_background: true })).body;
     await waitFor(async () => (await state()).sessions.find((s) => s.id === child.sessionId)?.status === 'running', { what: 'helper running' });
-    assert.deepEqual(settingsOf(child.sessionId).mcp?.excluded, ['confluence']);
+    assert.ok(settingsOf(child.sessionId).mcp?.excluded.includes('confluence'));
     const r = (await call(child.sessionId, 'mcp_enable', { server: 'confluence' })).body;
     assert.match(r.note, /Заверши ход сейчас/);
-    const back = await waitFor(async () => (await messages(child.sessionId)).find((m) => m.kind === 'user' && /MCP-сервер «confluence» подключён/.test(m.text)), { timeout: 20000, what: 'continued' });
+    const back = await waitFor(async () => (await messages(child.sessionId)).find((m) => m.kind === 'user' && /Запрошено переподключение MCP-сервера «confluence»/.test(m.text)), { timeout: 20000, what: 'continued' });
     assert.ok(back);
-    await waitFor(async () => settingsOf(child.sessionId).mcp?.excluded === undefined, { what: 'the new run has the server' });
+    await waitFor(async () => !settingsOf(child.sessionId).mcp?.excluded.includes('confluence'), { what: 'the new run has the server' });
     // a server that is not off: nothing to restart
-    assert.match((await call(child.sessionId, 'mcp_enable', { server: 'onework' })).body.note, /не отключён/);
+    assert.match((await call(child.sessionId, 'mcp_enable', { server: 'onework' })).body.error, /disabled by policy/);
   } finally {
     await h.api('PUT', '/api/settings', { orchestration: { subagentMcpExclude: [] } });
   }
 });
 
 test('a background sub-agent of the CLI: its steps show as they are written; its process gone without a result — «оборвался», not «думает» forever', async () => {
-  const caller = await chat('#subagentbgsteps');
+  const caller = await nativeChat('#subagentbgsteps');
   const kid = async () => (await state()).sessions.find((s) => s.parentId === caller.id && s.background);
   await waitFor(async () => (await kid())?.background, { what: 'the background chat' });
   // the step from its file reaches its chat: the text and the tool call
@@ -415,7 +427,7 @@ test('a background sub-agent of the CLI: its steps show as they are written; its
 });
 
 test('a new message to a chat whose background sub-agent works goes at once, and the sub-agent works on', async () => {
-  const caller = await chat('#subagentbgsteps #linger');
+  const caller = await nativeChat('#subagentbgsteps #linger');
   const kid = async () => (await state()).sessions.find((s) => s.parentId === caller.id && s.background);
   await waitFor(async () => (await kid())?.status === 'running' && (await state()).sessions.find((s) => s.id === caller.id).status !== 'running', { timeout: 20000, what: 'turn over, sub-agent at work' });
   await h.api('POST', `/api/sessions/${caller.id}/messages`, { text: 'следующий шаг' });
@@ -429,7 +441,7 @@ test('a new message to a chat whose background sub-agent works goes at once, and
 });
 
 test('«Остановить» on a chat whose background sub-agents still look busy: they leave «в работе»', async () => {
-  const caller = await chat('#subagentbgsteps #linger');
+  const caller = await nativeChat('#subagentbgsteps #linger');
   const kid = async () => (await state()).sessions.find((s) => s.parentId === caller.id && s.background);
   // the process lingers after its result (the sub-agent lives inside it): the harness keeps it, the chat is «running»
   await waitFor(async () => (await kid())?.status === 'running', { what: 'background running' });

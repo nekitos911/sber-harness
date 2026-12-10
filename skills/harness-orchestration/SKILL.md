@@ -16,9 +16,16 @@ The harness is a local UI (chats, task board, agents board, git) modelled on Orc
 server `harness` with the tools below (`mcp__harness__<tool>`). Without MCP: `node <harness>/mcp/harness-mcp.js call
 <tool> '<json-args>'`.
 
-If your prompt names a Task / Session / Parent, you are a **worker**: follow "If you are a worker". To ask your
+A parentless chat started from a task card leads that task. Handle a single tightly coupled change yourself. For independent deliverables, start one worker per ready part with a scoped spec. Give parallel writers separate worktrees, then inspect and integrate their changes before verifying the task. Child worktrees start at the committed HEAD, so keep work that depends on uncommitted parent edits in the parent checkout.
+
+If another session assigned you a part, you are a **worker**: follow "If you are a worker". To ask your
 coordinator, call `ask`: the call waits for the answer and returns it. If it returns without one, end your turn; the
 harness wakes you with the answer.
+
+In Harness mode, delegate through `mcp__harness__agent` or `worker_start`. If the MCP connection is down,
+report the connection problem and keep the existing worker IDs. After reconnect, check `worker_list`,
+`worker_inspect` or `plan_status` before dispatching. Only dispatch a replacement for a verified lost or
+settled attempt through the corresponding retry or plan path.
 
 ## Recipe (coordinator / orchestrator)
 
@@ -36,10 +43,10 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
   the agent's `modelGrades` in Settings), never a model id: ids change with the backend and a hard-coded one breaks.
 - **Helpers** (explore, review, implement one step) in your own working copy: `agent` — same arguments as the built-in
   `agent` tool (`subagent_type` = profile from `~/.gigacode/agents/<name>.md`, `prompt`). It runs as its own chat and
-  returns `{ status, summary, sessionId }`. Several in parallel = several calls in one turn. Helpers do not start
+  returns `{ status, summary, sessionId }`. For parallel helpers use run_in_background: true and send one call per step. Helpers do not start
   helpers of their own; finished helpers are archived automatically.
 - **Workers** for independent or parallel work: `worker_start`, returns at once. Placement (omit `worktree` and the
-  harness picks it: `current` when you work in the task's repository, else `new-top-level` in the task's repository;
+  harness picks it: `new-child` in the same Git repository, `current` outside Git, else `new-top-level` in the task's repository;
   the result says which, e.g. `placement: "new-top-level (auto)"`; an explicit `current` in another repository fails):
   - `current` — your working copy (only when nobody else edits the same files);
   - `new-child` — a NEW git worktree of the same repository, nested under yours in the UI; give it a short `name`
@@ -77,7 +84,7 @@ Never:
 - An escalation means the worker stopped without `worker_done`: steer it with `send_message`, stop it
   (`worker_stop`) and retry (`worker_retry`), or tell the user. Three failed starts of one task break the circuit —
   report it, do not route around it.
-- A `worker_done` settles its task; start the tasks that became ready (`task_list(ready: true)`).
+- A managed `worker_done` submits evidence. Wait for the accepted state in `plan_status`. The scheduler dispatches dependencies automatically. In the legacy board flow, verify results before updating task status and use `task_list(ready: true)`.
 - When every worker has settled, report to the user per task: outcome, evidence, open blockers.
 
 ## Task spec
@@ -94,8 +101,14 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 ## If you are a worker (or a helper started with `agent`)
 
 - Do only your task, only inside your working directory (and the folders you were given).
-- Need a decision? `ask(question, options?)`: it waits and returns the answer (`{ answer }`). Do not go on before it
-  returns; if it returns without an answer, end your turn — the answer arrives as your next message.
+- Check the task, repository and accepted decisions before asking. Use `ask(question, options?)` to send a
+  blocking question to the coordinator. Include the missing decision, viable options and your recommendation.
+  Continue the affected work only after an addressed reply. If the question expires or is cancelled, report the
+  blocker. If the call ends and the question is still open, end the turn so the reply can arrive in the chat.
+- Need input while independent work can continue? Use `ask({ question, options, blocking: false })`. It returns
+  `questionId` and `expectedTurn` immediately. Continue with tasks that do not depend on the response. A reply
+  or skip arrives in your chat with the question ID. Keep default blocking `ask` for decisions needed before work
+  can continue. Optional questions do not stand in for approvals or the CLI's own held question.
 - Do not commit, push, open PRs or change the tracker unless the task says so (the user commits from the harness UI);
   when you must commit, the message is `<KEY> <summary>`.
 - Finish with exactly one `worker_done(summary, status: "done" | "failed")`: what changed, the evidence (commands and
@@ -112,9 +125,12 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 | `worktree_peers` | see running agents in this tree, including independent chats, their tasks and reserved files |
 | `worktree_claim` | before editing, claim paths relative to the worktree root; only edit on ok=true. Claims end with the turn. Coordinate a single committer when sharing a tree. |
 | `worker_list`, `worker_inspect` | see your workers: state, activity, branch, diff stat, last text, report |
+| `inspect_context` | find the exact linked task, existing worktrees and evidence before planning |
+| `submit_plan`, `plan_status` | submit one DAG and view dispatch, verification and acceptance |
+| `question_list`, `answer_question` | resolve an exact question ID, use `skip: true` only if the question is optional |
 | `send_message` | message a session, `parent`, `user`, or a group (`@all`, `@idle`, `@worktree:<path>`); wakes it |
 | `ask` | ask your coordinator (or the user) a question, optionally with `options` |
 | `worker_stop`, `worker_retry` | stop a worker; retry its task (same placement unless given; circuit breaker after 3) |
-| `worker_done` | finish your own task: `summary` + `status` |
+| `worker_done` | submit `summary` and `status`, plus `attemptId` and completed `criteria` for a managed node, or `reviewAttempt` and a verdict for harness review |
 | `whoami`, `workspace_list` | your session/role/task/cwd; registered repositories |
 | `task_list` / `task_get` / `task_create` / `task_update` / `task_port` | the board, DAG, subtasks, ports |

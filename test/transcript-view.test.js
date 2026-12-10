@@ -1,0 +1,87 @@
+import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import { once } from 'node:events';
+import WebSocket from 'ws';
+import { startTestServer, waitFor } from './helpers.js';
+import { startServer } from '../server/index.js';
+import assert from 'node:assert/strict';
+import { transcriptPage, transcriptSearch, transcriptRefs, transcriptContext } from '../server/transcript-view.js';
+
+const list = Array.from({ length: 10 }, (_, n) => ({
+  id: 'm' + n, at: n, turn: n, sessionId: 's', kind: n === 0 ? 'user' : 'assistant', text: 'line ' + n,
+}));
+list[1] = { ...list[1], kind: 'tool', tool: { name: 'write_file', input: { file_path: '/project/main.txt' }, output: 'large output', status: 'ok' } };
+list[2] = { ...list[2], kind: 'question', question: { text: 'Решение?' } };
+list[3] = { ...list[3], kind: 'tool', tool: { name: 'shell', bgShell: { state: 'running' } } };
+
+test('pages use stable message IDs across appends and give a bounded window around an old message', () => {
+  const page = (query) => transcriptPage(list, { limit: '3', ...query });
+  assert.deepEqual(page({}).items.map((m) => m.id), ['m7', 'm8', 'm9']);
+  const older = page({ before: 'm7' });
+  assert.deepEqual(older.items.map((m) => m.id), ['m4', 'm5', 'm6']);
+  assert.equal(older.before, 'm4');
+  assert.equal(older.after, 'm6');
+  assert.equal(older.offset, 4);
+  assert.deepEqual(page({ around: 'm2' }).items.map((m) => m.id), ['m1', 'm2', 'm3']);
+  assert.deepEqual(page({ after: 'm6' }).items.map((m) => m.id), ['m7', 'm8', 'm9']);
+  assert.equal(page({ before: 'missing' }), null);
+});
+
+test('references keep the original prompt, pending question, and old background shell', () => {
+  const refs = transcriptRefs(list, { bgShells: ['m3'] });
+  assert.equal(refs.first.id, 'm0');
+  assert.deepEqual(refs.refs.map((m) => m.id), ['m2', 'm3']);
+  assert.deepEqual(transcriptSearch(list, 'решение'), { ids: ['m2'], total: 1 });
+  assert.deepEqual(transcriptContext(list).map((m) => m.id), ['m0', 'm1', 'm2', 'm3']);
+  assert.deepEqual(transcriptContext(list)[1].tool.input, list[1].tool.input);
+  assert.equal(transcriptContext(list)[1].tool.output, null);
+});
+
+test('paged route preserves the old array and subscribes the tail at its cursor', async () => {
+  const h = await startTestServer();
+  const socket = new WebSocket(h.srv.url.replace('http:', 'ws:') + '/ws?streams=1&token=' + h.srv.token);
+  const frames = [];
+  socket.on('message', (raw) => frames.push(JSON.parse(raw)));
+  try {
+    await once(socket, 'open');
+    const ready = await waitFor(() => frames.find((ev) => ev.t === 'streams.ready'));
+    socket.send(JSON.stringify({ t: 'streams.limit', ids: [] }));
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', title: 'History fixture' })).body;
+    const seed = Array.from({ length: 240 }, (_, n) => ({
+      id: 'm' + n, at: Date.now() - 1000 + n, turn: n, sessionId: id,
+      kind: n === 0 ? 'user' : 'assistant', text: 'line ' + n, from: null, tool: null,
+    }));
+    seed[1] = { ...seed[1], kind: 'question', question: { id: 'q1', text: 'Old question', options: [] } };
+    fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(seed));
+    const route = '/api/sessions/' + id + '/messages';
+    assert.equal((await h.api('GET', route)).body.length, 240);
+    const page = (await h.api('GET', route + '?view=page&stream=' + ready.id)).body;
+    assert.equal(page.items.length, 100);
+    assert.equal(page.before, 'm140');
+    assert.equal(page.first.id, 'm0');
+    assert.deepEqual(page.refs.map((m) => m.id), ['m1']);
+    assert.equal((await h.api('GET', route + '?view=page&before=' + page.before)).body.offset, 40);
+    assert.equal((await h.api('GET', route + '?view=page&around=m0')).body.offset, 0);
+    assert.equal((await h.api('GET', route + '?view=page&around=missing')).status, 404);
+    assert.deepEqual((await h.api('GET', route + '?view=search&q=Old+question')).body, { ids: ['m1'], total: 1 });
+    await h.api('POST', route, { text: 'After snapshot' });
+    const frame = await waitFor(() => frames.find((f) => f.t === 'msg' && f.sessionId === id && f.msg.text === 'After snapshot'));
+    assert.equal(frame.position, 240);
+    assert.ok(frame.seq > page.cursor);
+    await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === id)?.status !== 'running');
+    socket.terminate();
+    await h.srv.close();
+    const restarted = await startServer({ configFile: h.configFile, configOverrides: h.srv.config, dataDir: h.dataDir, port: 0 });
+    try {
+      const after = await fetch(restarted.url + route + '?view=page&around=m1', { headers: { 'x-harness-token': restarted.token } });
+      assert.equal(after.status, 200);
+      const restored = await after.json();
+      assert.equal(restored.offset, 0);
+      assert.equal(restored.items.find((m) => m.id === 'm1')?.question.text, 'Old question');
+    } finally { await restarted.close(); }
+  } finally {
+    socket.terminate();
+    await h.close();
+  }
+});

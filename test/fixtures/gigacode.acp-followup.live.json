@@ -1,0 +1,44 @@
+{
+  "source": {
+    "kind": "observed_live_acp",
+    "cliVersion": "26.11.141",
+    "profile": "GLM-5.3-Flash",
+    "turn": 2
+  },
+  "frames": [
+    {
+      "jsonrpc": "2.0",
+      "id": 100,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "qwen/notify/session/prompt-suggestion",
+      "params": {
+        "v": 1,
+        "sessionId": "demo-session",
+        "suggestion": "Demo follow-up.",
+        "promptId": "demo-prompt"
+      }
+    }
+  ],
+  "suggestionLength": 21,
+  "types": {
+    "sessionId": "string",
+    "promptId": "string",
+    "suggestion": "string"
+  },
+  "anonymized": [
+    "frames[0].id",
+    "frames[1].params.sessionId",
+    "frames[1].params.suggestion",
+    "frames[1].params.promptId"
+  ],
+  "endTurnProjection": [
+    "jsonrpc",
+    "id",
+    "result.stopReason"
+  ]
+}

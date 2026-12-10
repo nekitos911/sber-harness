@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CODE_ROOT } from '../server/config.js';
-import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings } from '../server/launchers.js';
+import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings } from '../server/launchers.js';
 import { resolveShell } from '../server/config.js';
 import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, gitIn, waitFor, waitPidGone } from './helpers.js';
@@ -123,14 +123,21 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   assert.equal(second.env.GIGACODE_SYSTEM_SETTINGS_PATH, s.settingsPath, 'same settings path on resume');
 
   const settings = JSON.parse(fs.readFileSync(s.settingsPath, 'utf8'));
+  const token = settings.mcpServers.harness.env.HARNESS_TOKEN;
+  assert.notEqual(token, h.srv.token);
+  const credentials = { 'x-harness-token': token, 'x-harness-session': s.id };
+  assert.equal((await h.api('POST', '/api/agent/whoami', {}, credentials)).status, 401, 'settled attempt is revoked');
+  assert.equal((await h.api('GET', '/api/settings', undefined, credentials)).status, 401);
+  assert.equal((await h.api('GET', '/api/agent/tools', undefined, credentials)).status, 401);
   assert.deepEqual(settings, {
-    tools: { sandbox: 'workspace' }, // the CLI's own agent tool stays unless orchestration.blockBuiltinAgent
+    tools: { exclude: ['agent', 'fork'], sandbox: 'workspace' },
     chatRecording: true,
+    mcp: { excluded: ['java-lsp', 'nope', 'sourcecontrol', 'mock-tracker'] },
     mcpServers: {
       harness: {
         command: process.execPath,
         args: [path.join(CODE_ROOT, 'mcp', 'harness-mcp.js')],
-        env: { HARNESS_URL: h.srv.url, HARNESS_TOKEN: h.srv.token, HARNESS_SESSION_ID: s.id, HARNESS_SERVER_JSON: path.join(h.dataDir, 'server.json') },
+        env: { HARNESS_URL: h.srv.url, HARNESS_TOKEN: settings.mcpServers.harness.env.HARNESS_TOKEN, HARNESS_SESSION_ID: s.id, HARNESS_SERVER_JSON: path.join(h.dataDir, 'server.json') },
         timeout: 3600000,
       },
     },
@@ -191,7 +198,7 @@ test('agent info: launcher resolution (identity as a boolean only) and what the 
   const { at, auth, ...seen } = info.seen;
   assert.ok(at > 0);
   assert.deepEqual(seen, {
-    models: ['Qwen3.8-Flash-Next-262k'], // the mock reports the first id of its fixture catalogue
+    models: ['Qwen-Demo-4'], // the mock reports the first id of its fixture catalogue
     slashCommands: ['clear', 'full-task'],
     mcpServers: [{ name: 'harness', status: 'connected' }],
     agents: ['general-purpose'],
@@ -304,11 +311,11 @@ test('agent info: identity found + its source shim, never the value; effectiveAp
 test('sub-agents through the harness: the CLI own agent tool is excluded in the run settings, its own exclusions kept', () => {
   const harnessMcp = { command: 'node', args: [], env: {} };
   const run = (agentCfg, noBuiltinAgent) => sessionSettings({ agentCfg: { settings: {}, ...agentCfg }, harnessMcp, agentMcpServers: {}, noBuiltinAgent });
-  assert.deepEqual(run({}, true).tools, { exclude: ['agent'] });
+  assert.deepEqual(run({}, true).tools, { exclude: ['agent', 'fork'] });
   assert.equal(run({}, false).tools, undefined, 'built-in sub-agents allowed: nothing excluded');
-  assert.deepEqual(run({ settings: { tools: { exclude: ['web_fetch'], approvalMode: 'x' } } }, true).tools, { exclude: ['web_fetch', 'agent'], approvalMode: 'x' });
-  assert.deepEqual(run({ autoSandbox: 'workspace' }, true).tools, { exclude: ['agent'], sandbox: 'workspace' }, 'the sandbox keeps the exclusion');
-  assert.deepEqual(run({ toolsExcludeKey: 'excludeTools' }, true).excludeTools, ['agent']);
+  assert.deepEqual(run({ settings: { tools: { exclude: ['web_fetch'], approvalMode: 'x' } } }, true).tools, { exclude: ['web_fetch', 'agent', 'fork'], approvalMode: 'x' });
+  assert.deepEqual(run({ autoSandbox: 'workspace' }, true).tools, { exclude: ['agent', 'fork'], sandbox: 'workspace' }, 'the sandbox keeps the exclusion');
+  assert.deepEqual(run({ toolsExcludeKey: 'excludeTools' }, true).excludeTools, ['agent', 'fork']);
 });
 
 test('mcpExclude goes into the run settings under the configured key only', () => {
@@ -340,12 +347,12 @@ test('--model goes without the /models context suffix (GigaCode rejects «X-262k
   assert.equal(modelOf(g.buildArgs({ prompt: 'x', session, agentCfg: {} })), 'DeepSeek-V4.1-Flash-1017');
   assert.ok(!g.acpArgs({ session, agentCfg: {} }).includes('--model'));
   assert.equal(modelOf(g.acpArgs({ session, agentCfg: {}, acpModel: session.model })), 'DeepSeek-V4.1-Flash-1017');
-  assert.equal(modelOf(g.buildArgs({ prompt: 'x', session: { model: 'GigaChat-3.5-Ultra-Preview' }, agentCfg: {} })), 'GigaChat-3.5-Ultra-Preview', 'an id without a suffix is kept');
+  assert.equal(modelOf(g.buildArgs({ prompt: 'x', session: { model: 'GigaChat-3-Demo' }, agentCfg: {} })), 'GigaChat-3-Demo', 'an id without a suffix is kept');
 });
 
 test('model grades stay in the harness configuration and do not go into the GigaCode run settings', () => {
   const file = path.join(root, 'grades-settings.json');
-  launchers.gigacode.prepare({ settingsPath: file, agentCfg: { settings: { agents: { modelGrades: { review: 'GLM-5.3-Flash-262k', strong: 'GigaChat-3.5-Ultra-Preview' }, allowedGrades: ['review'] } } }, harnessMcp: { command: 'node', args: [] }, agentMcpServers: {} });
+  launchers.gigacode.prepare({ settingsPath: file, agentCfg: { settings: { agents: { modelGrades: { review: 'GLM-5.3-Flash', strong: 'GigaChat-3-Demo' }, allowedGrades: ['review'] } } }, harnessMcp: { command: 'node', args: [] }, agentMcpServers: {} });
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).agents, undefined);
 });
 
@@ -379,7 +386,25 @@ test('the user servers reach a GigaCode run through the CLI itself: only those t
   assert.deepEqual(Object.keys(agentMcpServersFor(config)).sort(), ['onework', 'sberci'], 'another CLI gets them all');
   assert.deepEqual(Object.keys(agentMcpServersFor(config, { cliReadsFile: true })), ['sberci'], 'changed in the harness: it goes');
   assert.equal(cliReadsMcpFile(config, { launcher: 'gigacode', userSettingsPath: from }), true);
+  assert.equal(cliReadsMcpFile(config, { launcher: 'qwen', userSettingsPath: from }), false);
   assert.equal(cliReadsMcpFile(config, { launcher: 'claude', userSettingsPath: from }), false);
   assert.equal(cliReadsMcpFile(config, { launcher: 'gigacode', userSettingsPath: path.join(dir, 'other.json') }), false);
   rmrf(dir);
+});
+
+test('managed MCP hard deny wins over legacy agent definitions', () => {
+  const config = { root: process.cwd(), mcpDisabled: ['block'], agentMcpServers: { block: { command: 'mock' }, keep: { command: 'mock' } } };
+  assert.deepEqual(Object.keys(agentMcpServersFor(config)), ['keep']);
+});
+
+test('read-only profiles preserve the review MCP deny even when a session requested the server', () => {
+  const config = {
+    root: CODE_ROOT, agents: { mock: {} }, agentMcpServers: { heavy: { command: 'mock' } },
+    orchestration: { mcpRoleExclude: { reviewer: ['heavy', 'harness'] } },
+  };
+  const worker = { agent: 'mock', role: 'worker', mcpInclude: ['heavy'] };
+  const reviewer = { ...worker, readOnly: true };
+  assert.deepEqual(roleMcpExclusions(config, reviewer), ['heavy']);
+  assert.equal(canRequestMcp(config, reviewer, 'heavy'), false);
+  assert.equal(canRequestMcp(config, worker, 'heavy'), true);
 });

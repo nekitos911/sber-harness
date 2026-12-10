@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react'
 import { openScreen, useFeature, useStore } from '../../store'
-import { api, errorText } from '../../api'
 import { ago } from '../../lib/format'
-import { GRADES, loadAgentMeta, loadSettings, modelLabel, sameModel, useAgentMeta, useSettings } from '../../lib/agents'
+import { GRADES, modelLabel, modelRefreshKey, refreshModels, sameModel, useAgentMeta, useSettings } from '../../lib/agents'
+import { useActionJob } from '../../lib/jobs'
 import { pickerModels } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
@@ -13,6 +13,8 @@ interface Props {
   /** Selected model id; null = the agent's default. */
   value: string | null
   onChange: (id: string | null) => void
+  /** The model the session really runs when `value` is null (what the CLI reported); null = unknown. */
+  current?: string | null
   /** 'inline' = quiet label in the composer bar, 'field' = select-like trigger (settings). */
   variant?: 'inline' | 'field'
   label: string
@@ -31,7 +33,7 @@ interface Props {
  * models seen in past sessions, «Использовать "…"» when nothing matches, and the catalogue refresh. The approval mode
  * has its own chip in the composer.
  */
-export function ModelPicker({ agentId, value, onChange, variant = 'inline', label, placement = 'top-end', allowDefault = true, emptyText = 'по умолчанию', disabled, openKey }: Props) {
+export function ModelPicker({ agentId, value, current: live, onChange, variant = 'inline', label, placement = 'top-end', allowDefault = true, emptyText = 'Модель не определена', disabled, openKey }: Props) {
   const [open, setOpen] = useState(false)
   useEffect(() => {
     if (!openKey) return
@@ -47,7 +49,10 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
   // The live catalogue (/api/state) is the list; settings only add labels. A short settings list must not hide models.
   const catalog = useMemo(() => pickerModels(agent?.models, conf?.models), [conf?.models, agent?.models])
   const grades = conf?.modelGrades ?? {}
-  const fallback = conf?.model ?? grades.default ?? null
+  // a grade («default») is the harness's own name, not a model id: it names the default only if it is a real model
+  const fallback = conf?.model ?? (grades.default && catalog.some((m) => sameModel(m.id, grades.default)) ? grades.default : null)
+  // what the chat really runs: the CLI reported it. Guessing from the settings would name a model the chat may not run.
+  const defaultModel = live?.trim() || agent?.defaultModel?.trim() || fallback
 
   const pick = (id: string | null) => {
     setOpen(false)
@@ -70,7 +75,7 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
     if (allowDefault) {
       out.push({
         key: '__default', text: 'по умолчанию агента', group: undefined,
-        node: row('По умолчанию агента', fallback ? modelLabel(fallback, catalog) : 'модель из настроек CLI', value === null),
+        node: row('По умолчанию агента', defaultModel ? `${modelLabel(defaultModel, catalog)} · модель из настроек CLI` : 'модель из настроек CLI', value === null),
         onSelect: () => pick(null),
       })
     }
@@ -78,7 +83,7 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
     for (const m of catalog) {
       const g = gradeOf(m.id)
       const off = m.available === false
-      const sub = [off ? 'недоступна' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
+      const sub = [off ? 'нет в последнем списке CLI' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
       out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: 'Модели', node: <span className="model-row" data-off={off || undefined}>{row(m.label ?? m.id, sub || m.id, value === m.id)}</span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
@@ -89,14 +94,15 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, allowDefault, fallback])
+  }, [catalog, conf, meta, value, allowDefault, defaultModel])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
     q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
       ? [{ key: `use:${q}`, text: q, node: <span className="option-main"><span className="option-label">Использовать «<span className="mono">{q}</span>»</span></span>, onSelect: () => pick(q) }]
       : []
 
-  const current = value ? modelLabel(value, catalog) : fallback ? modelLabel(fallback, catalog) : emptyText
+  // a chat on the agent's default names the model that really runs, and says it is the default
+  const current = value ? modelLabel(value, catalog) : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
   const isDefault = !value
 
   return (
@@ -108,7 +114,7 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`${label}: ${current}`}
-        data-tip={open || variant === 'field' ? undefined : label}
+        data-tip={open || variant === 'field' ? undefined : `${label}: ${current}${isDefault && defaultModel ? (live ? ' · сообщила CLI' : ' · из настроек CLI') : ''}`}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
@@ -134,22 +140,16 @@ export function ModelPicker({ agentId, value, onChange, variant = 'inline', labe
  * GigaCode… 12 с»; failed «Не удалось получить список: …» + «Повторить»; a CLI that cannot start points to Settings.
  */
 function CatalogRefresh({ agentId }: { agentId: string }) {
-  const meta = useAgentMeta(agentId)
+  const meta = useStore((s) => s.agentMeta[agentId])
   const label = useStore((s) => s.agents.find((a) => a.id === agentId)?.label ?? agentId)
-  const [busy, setBusy] = useState(false)
+  const job = useActionJob(modelRefreshKey(agentId))
   const [err, setErr] = useState<string | null>(null)
   const on = useFeature('models-refresh')
-  const running = busy || !!meta?.catalog?.running
+  const running = !!job
   const [since, setSince] = useState(0)
   if (running && !since) setSince(Date.now())
   if (!running && since) setSince(0)
   const elapsed = useElapsed(since, running)
-  // The server is still asking the CLI (another refresh, startup discovery): follow it until it answers.
-  useEffect(() => {
-    if (!meta?.catalog?.running || busy) return
-    const t = window.setInterval(() => loadAgentMeta(agentId, true), 2000)
-    return () => window.clearInterval(t)
-  }, [meta?.catalog?.running, busy, agentId])
   if (!on || !meta || meta.catalog === undefined) return null // this server does not discover models
   if (!meta.resolved.ok) {
     return (
@@ -158,26 +158,16 @@ function CatalogRefresh({ agentId }: { agentId: string }) {
       </div>
     )
   }
-  const refresh = async () => {
-    setBusy(true)
+  const refresh = () => {
     setErr(null)
-    try {
-      const r = await api<{ error?: string | null }>('POST', `/agents/${encodeURIComponent(agentId)}/models/refresh`)
-      if (r?.error) setErr(r.error)
-      loadAgentMeta(agentId, true)
-      void loadSettings(true)
-    } catch (e) {
-      setErr(errorText(e))
-    } finally {
-      setBusy(false)
-    }
+    return refreshModels(agentId, setErr)
   }
   const error = err ?? meta.catalog?.error ?? null
   const at = meta.catalog?.at
   const listed = (meta.models?.length ?? 0) > 0
   if (running) {
     return (
-      <div className="picker-refresh" data-state="running" role="status">
+      <div className="picker-refresh" data-state="running" role="status" aria-busy="true">
         <LoaderCircle className="spinner" aria-hidden />
         <span>Спрашиваем {label}…{elapsed > 0 && <span className="num"> {elapsed} с</span>}</span>
       </div>
@@ -200,7 +190,7 @@ function CatalogRefresh({ agentId }: { agentId: string }) {
         <RefreshCw />
         Обновить список
       </button>
-      <span className="muted">{!at ? 'ещё не обновлялся' : `обновлено ${ago(at)}`}</span>
+      <span className="muted">{meta.catalog?.running ? 'Есть запрос к CLI' : !at ? 'ещё не обновлялся' : `обновлено ${ago(at)}`}</span>
     </div>
   )
 }

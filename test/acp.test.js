@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
+import { acpRecoveryReason, redactHistory } from '../server/acp-recovery.js';
 import { CODE_ROOT } from '../server/config.js';
 import { acpEvents, acpMcpServers, patientRequest, createAcp } from '../server/acp.js';
-import { tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
+import { makeRepo, tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
 
 const root = tmpDir();
 const cwd = path.join(root, 'проект');
@@ -23,16 +24,55 @@ fs.writeFileSync(deadAgent, 'setInterval(() => {}, 1000);\n');
 // one that never answers initialize but keeps writing to stderr (MCP warnings): its start is waited for patiently
 const chattyAgent = path.join(root, 'chatty-agent.js');
 fs.writeFileSync(chattyAgent, "setInterval(() => process.stderr.write('Warning: MCP server still starting\\n'), 200);\n");
+const compressionAgent = path.join(root, 'compression-agent.mjs');
+const compressionLog = path.join(root, 'compression-prompts.jsonl');
+const compressionGate = path.join(root, 'compression-gate');
+fs.writeFileSync(compressionAgent, String.raw`
+  import fs from 'node:fs';
+  import { createInterface } from 'node:readline';
+  import { setTimeout as sleep } from 'node:timers/promises';
+  const [log, gate] = process.argv.slice(2);
+  const emit = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+  let cancelled = false;
+  createInterface({ input: process.stdin }).on('line', async (line) => {
+    const { id, method, params } = JSON.parse(line);
+    if (method === 'session/cancel') {
+      cancelled = true;
+      fs.appendFileSync(log, JSON.stringify('cancel') + '\n');
+      return;
+    }
+    const reply = (result) => emit({ id, result });
+    if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    if (method === 'session/new') return reply({ sessionId: 'compression-session', models: { currentModelId: 'Demo-128k', availableModels: [{ modelId: 'Demo-128k', name: 'Demo' }] } });
+    if (method === 'session/load') return reply({});
+    if (method !== 'session/prompt') return reply(null);
+    const text = params.prompt[0].text;
+    fs.appendFileSync(log, JSON.stringify(text) + '\n');
+    if (text === '/compress') {
+      while (!cancelled && !fs.existsSync(gate)) await sleep(20);
+      if (cancelled) return reply({ stopReason: 'cancelled' });
+      const outcome = fs.readFileSync(gate, 'utf8');
+      if (outcome === 'exit') process.exit(3);
+      return reply({ stopReason: outcome, usage: { inputTokens: 100, outputTokens: 0 } });
+    }
+    if (text.endsWith('#overflow-compress')) {
+      return emit({ id, error: { code: -32603, message: 'maximum context length is 128000' } });
+    }
+    return reply({ stopReason: 'end_turn', usage: { inputTokens: text.endsWith('#context-fill') ? 120000 : 100, outputTokens: 1 } });
+  });
+`);
 fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
 let h;
 
-async function harness() {
+async function harness(autoResume = false) {
   const srv = await startServer({
     dataDir, configFile, port: 0,
     configOverrides: {
       // the mock connects no MCP: a turn past 3 s says so (the «#slow» ones)
-      defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, session: { mcpGraceSec: 3 }, agents: {
+      defaultAgent: 'mock', recovery: { autoResume }, mcpServersFrom: null, history: { adopt: false }, session: { mcpGraceSec: 3 }, agents: {
         mock: { modelsDiscovery: null },
+        acpearly: { launcher: 'mock', transport: 'acp', env: { MOCK_ACP_INIT_DELAY_MS: '950' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
+        acpcompress: { launcher: 'mock', transport: 'acp', compressCommand: '/compress', command: [process.execPath, compressionAgent, compressionLog, compressionGate] },
         acpmock: { launcher: 'mock', label: 'ACP mock', transport: 'acp', acpClientFs: true, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'], modelsDiscovery: { prompt: '/models', maxAgeHours: 24 } },
         // the same mock: its hooks never answer until the run settings turn them off
         acphooks: { launcher: 'mock', label: 'ACP hooks', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
@@ -47,6 +87,7 @@ async function harness() {
         acprefuse: { launcher: 'mock', label: 'ACP refuse', transport: 'acp', acpFlag: '--experimental-acp', env: { MOCK_ACP_REFUSE: '--experimental-acp', MOCK_AGENT_ARGV_FILE: path.join(root, 'refuse-argv.jsonl') }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpmanaged: { launcher: 'mock', label: 'ACP managed', transport: 'acp', env: { MOCK_ACP_MANAGED: '1' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpchatty: { launcher: 'mock', label: 'ACP chatty', transport: 'acp', firstEventTimeoutMs: 1500, command: [process.execPath, chattyAgent], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
+        acpslot: { launcher: 'mock', label: 'ACP slot', transport: 'acp', maxStarting: 1, env: { MOCK_ACP_INIT_DELAY_MS: '1800' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpidle: { launcher: 'mock', label: 'ACP idle', transport: 'acp', acpIdleMin: 0.4 / 60, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
       },
     },
@@ -74,6 +115,7 @@ before(async () => {
   process.env.MOCK_AGENT_STATE_DIR = path.join(root, 'mock-state');
   h = await harness();
   chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'привет' })).body;
+  await idle(chat.id);
 });
 after(async () => {
   delete process.env.MOCK_AGENT_ARGV_FILE;
@@ -86,6 +128,9 @@ test('mapping helpers: session/update -> events, MCP servers in ACP shape', () =
   assert.deepEqual(acpEvents({ sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed', content: [{ type: 'diff', path: 'a.txt', oldText: 'x', newText: 'y' }] }),
     [{ type: 'tool_result', id: 't', output: '--- a.txt\n+++ a.txt\n-x\n+y', isError: false }]);
   assert.deepEqual(acpEvents({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'old' } }), []);
+  // the model the agent itself switched to is the model the bar names (the chat with «по умолчанию» learns it here)
+  assert.deepEqual(acpEvents({ sessionUpdate: 'current_model_update', modelId: 'DeepSeek-V4.1-Flash-1017' }), [{ type: 'init', model: 'DeepSeek-V4.1-Flash-1017' }]);
+  assert.deepEqual(acpEvents({ sessionUpdate: 'current_model_update' }), []);
   // the per-step usage rides in _meta of the agent's own chunks: it becomes the ring's «последний ход»
   assert.deepEqual(acpEvents({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' }, _meta: { usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 4 } } }),
     [{ type: 'usage', contextTokens: 12, input: 10, output: 2, cacheRead: 4 }, { type: 'text', text: 'x', delta: true }]);
@@ -150,7 +195,7 @@ test('tool cards carry the real tool and its arguments: «2 searches» announced
     [['call_glob1', false], ['call_glob2', false], ['call_search3', false], ['call_shell4', false], ['call_search5', false], ['call_wrapper6', false], ['call_ask7', false]]);
 });
 
-test('a call announced with rawInput {} gets its input from the later tool_call_update (card and sub-agent chat)', async () => {
+test('a late namespaced MCP tool update keeps the card without inventing a worker chat', async () => {
   const lines = fixture('gigacode.acp-late-input.ndjson');
   const evs = lines.flatMap(acpEvents);
   assert.deepEqual([...new Set(evs.filter((e) => e.type === 'tool_input').map((e) => e.id))], ['toolu_01', 'toolu_02']);
@@ -159,15 +204,11 @@ test('a call announced with rawInput {} gets its input from the later tool_call_
   assert.deepEqual(evs.filter((e) => e.type === 'tool_call').map((e) => [e.name, e.input]), [['tool_search', null], ['tool', null]], 'no card of the wrapper while the name is on its way');
 
   await send(chat.id, '#late');
-  // the wrapper's own call is finished before its tool is named; the sub-agent chat is opened by the next update
-  const agent = await waitFor(async () => (await messages(chat.id)).find((m) => m.tool?.id === 'toolu_02' && m.tool.subSessionId), { what: 'sub-agent chat' });
+  const agent = await waitFor(async () => (await messages(chat.id)).find((m) => m.tool?.id === 'toolu_02' && m.tool.status === 'ok' && m.tool.input?.subagent_type), { what: 'namespaced tool card' });
   const tool = await waitFor(async () => (await messages(chat.id)).find((m) => m.tool?.id === 'toolu_01' && m.tool.status === 'ok'), { what: 'ToolSearch done' });
   assert.deepEqual(tool.tool.input, { query: 'harness', max_results: 5 });
   assert.deepEqual([agent.tool.name, agent.tool.input.subagent_type], ['mcp__harness__agent', 'general-purpose']);
-  const sub = await session(agent.tool.subSessionId);
-  assert.equal(sub.title, 'general-purpose · Проверка оркестрации');
-  const first = (await messages(sub.id)).find((m) => m.kind === 'user');
-  assert.equal(first.text, 'Проверь, что инструменты harness видны, и ответь одной строкой.');
+  assert.equal(agent.tool.subSessionId, undefined, 'this fixture contains no scoped MCP worker ID');
   await idle(chat.id);
 });
 
@@ -185,7 +226,7 @@ test('the model is set over the ACP session: one the catalogue names, or a note 
     return messages(s.id);
   };
   // the catalogue's ids keep the context suffix the backend does not take in argv: the session gets the very id
-  assert.ok((await fit('GLM-5.3-Flash-262k')).some((m) => m.kind === 'assistant' && m.text.includes('ACP mock') && m.text.includes('[GLM-5.3-Flash-262k]')));
+  assert.ok((await fit('GLM-5.3-Flash-262k')).some((m) => m.kind === 'assistant' && m.text.includes('ACP mock') && m.text.includes('[GLM-5.3-Flash]')));
   const gone = await fit('Nope-1.0-262k');
   assert.ok(gone.some((m) => m.kind === 'system' && /Модели «Nope-1.0-262k» нет в каталоге сервера/.test(m.text)), JSON.stringify(gone.filter((m) => m.kind === 'system')));
   assert.ok(gone.some((m) => m.kind === 'assistant' && m.text.includes('ACP mock') && !m.text.includes('[')), 'the turn ran with the agent\'s own default');
@@ -205,7 +246,9 @@ test('«Полный доступ»: a permission request is allowed once by the
   assert.ok(!(await messages(full.id)).some((m) => m.kind === 'permission'), 'not a second card for the same question');
   // the card is written a moment before waitingFor: wait for the state instead of reading it at once (a flake under load)
   await waitFor(async () => { const x = await session(full.id); return x.status === 'running' && x.waitingFor === 'answer'; }, { what: 'the agent really waits' });
-  await send(full.id, 'Ответ на вопрос «Что проверяем?»: Код, и ещё тесты');
+  await send(full.id, 'Это уточнение в очередь, не ответ');
+  assert.equal((await session(full.id)).waitingFor, 'answer');
+  assert.equal((await h.api('POST', `/api/sessions/${full.id}/answer`, { questionId: q.id, expectedTurn: q.turn, answer: 'Код, и ещё тесты' })).status, 200);
   await waitFor(async () => (await said(full.id)).some((t) => t.includes('turn 3')), { what: 'the answer as the next turn' });
   await idle(full.id);
   const after = await messages(full.id);
@@ -265,6 +308,7 @@ test('permission request: held until answered (allow writes the file, reject is 
 });
 
 test('Stop cancels: a held permission is answered "cancelled", a streaming turn ends; fs reads stay inside the folders', async () => {
+  await h.api('PATCH', `/api/sessions/${chat.id}`, { approvalMode: 'default' });
   await send(chat.id, '#perm');
   const card = await waitFor(async () => (await messages(chat.id)).find((m) => m.kind === 'permission' && !m.permission.resolved), { what: 'card' });
   await h.api('POST', `/api/sessions/${chat.id}/stop`);
@@ -311,12 +355,22 @@ test('a dead agent process restarts on the next message with session/load; so do
 test('an ACP process whose MCP servers never connected is named in the chat; one that asked for the harness tools is not', async () => {
   const lone = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#slow' })).body; // the mock connects no MCP
   await idle(lone.id);
-  assert.ok((await messages(lone.id)).some((m) => m.kind === 'system' && /не подключились MCP-серверы/.test(m.text)));
-  const ok = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#slow' })).body;
-  await waitFor(async () => (await session(ok.id)).warm, { what: 'process up' });
-  await h.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': ok.id }); // what harness-mcp does when GigaCode connects it
+  assert.ok((await messages(lone.id)).some((m) => m.kind === 'system' && /MCP харнесса не подтверждена/.test(m.text)));
+  const ok = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpearly', cwd, prompt: '#slow' })).body;
+  const bridge = await waitFor(() => {
+    try { return JSON.parse(fs.readFileSync(ok.settingsPath, 'utf8')).mcpServers.harness.env.HARNESS_TOKEN; }
+    catch { return null; }
+  });
+  const lease = await h.api('POST', '/api/agent/credential', {}, { 'x-harness-session': ok.id, 'x-harness-token': bridge });
+  assert.equal(lease.status, 200);
+  assert.ok(!(await session(ok.id)).warm, 'discovery precedes ACP session/new');
+  assert.equal((await h.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': ok.id, 'x-harness-token': lease.body.token })).status, 200);
   await idle(ok.id);
-  assert.ok(!(await messages(ok.id)).some((m) => /не подключились MCP-серверы/.test(m.text)));
+  assert.ok(!(await messages(ok.id)).some((m) => /MCP харнесса не подтверждена/.test(m.text)));
+  assert.equal((await session(ok.id)).harnessLink.state, 'connected');
+  await send(ok.id, 'warm follow-up');
+  await waitFor(async () => (await said(ok.id)).some((m) => m.includes('turn 2')));
+  assert.equal((await session(ok.id)).harnessLink.state, 'connected');
 });
 
 test('a session that will not load: a few tries, then a new one that gets the harness\'s record of the chat', async () => {
@@ -352,7 +406,7 @@ test('an idle ACP process is unloaded (warm false) and reloaded with session/loa
 test('model discovery asks a warm ACP process in a hidden session (no headless cold start)', async () => {
   assert.equal((await session(chat.id)).warm, true);
   const r = (await h.api('POST', '/api/agents/acpmock/models/refresh')).body;
-  assert.ok(r.models.some((m) => m.id === 'GLM-5.3-Flash-262k' && m.available), JSON.stringify(r));
+  for (const id of ['Qwen-Demo-4', 'GigaChat-4-Demo', 'GLM-5.3-Flash']) assert.ok(r.models.some((m) => m.id === id && m.available), JSON.stringify(r));
   // (a headless run of this ACP-only mock could not answer: the catalogue came from the warm process)
   assert.ok(!(await said(chat.id)).some((t) => t.includes('GLM-5.3-Flash')), 'the helper session stays out of the chat');
 });
@@ -541,5 +595,574 @@ test('plan check off (orchestration.planCheck: false): nothing is asked', async 
     assert.ok(!(await messages(s.id)).some((m) => /В твоём плане не закрыты пункты/.test(m.text)));
   } finally {
     await h.api('PUT', '/api/settings', { orchestration: { planCheck: true } });
+  }
+});
+
+test('ACP terminated blocks queued work until an explicit fresh-session recovery', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Исходная цель' })).body;
+  await idle(id);
+  const oldId = (await session(id)).externalSessionId;
+  await send(id, '#terminated операция с неизвестным результатом');
+  const failed = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery ? current : false;
+  }, { timeout: 5000, what: 'recovery required' });
+  assert.equal(failed.acpRecovery.state, 'required');
+  assert.equal(failed.revive, null);
+  assert.equal(failed.externalSessionId, null);
+  await send(id, 'Дополнение после сбоя');
+  assert.equal((await session(id)).queue.length, 1);
+  assert.ok(!(await messages(id)).some((m) => m.text.includes('Agent transport closed before prompt completed')));
+  assert.match((await h.api('GET', `/api/sessions/${id}/log`)).body.text, /Agent transport closed before prompt completed/);
+  assert.equal((await h.api('POST', `/api/sessions/${id}/revive`)).status, 200);
+  await idle(id);
+  const recovered = await session(id);
+  assert.notEqual(recovered.externalSessionId, oldId);
+  assert.equal(recovered.acpRecovery, null);
+  assert.equal(recovered.queue.length, 0);
+  assert.equal((await messages(id)).filter((m) => m.text.startsWith('#terminated')).length, 1);
+});
+
+test('Stop settles when an ACP agent ignores cancel and keeps the queued input safe', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#ignorecancel' })).body;
+  await waitFor(async () => (await said(id)).includes('cancel ignored'), { what: 'running ACP prompt' });
+  await send(id, 'Сообщение в очереди');
+  await h.api('POST', `/api/sessions/${id}/stop`);
+  const afterStop = await h.api('POST', `/api/sessions/${id}/messages`, {
+    text: 'Уточнение до подтверждения остановки', clientMessageId: 'steer-after-stop', deliveryMode: 'steer',
+  });
+  assert.equal(afterStop.body.receipt.state, 'queued');
+  const stopped = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery?.state === 'required' ? current : false;
+  }, { timeout: 11000, what: 'ACP cancel timeout' });
+  assert.equal(stopped.revive, null);
+  assert.deepEqual(stopped.queue.map((item) => item.text), ['Уточнение до подтверждения остановки', 'Сообщение в очереди']);
+});
+
+test('client message receipts deduplicate content and reject a conflicting retry', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd })).body;
+  const message = { text: 'Одинаковый пользовательский текст', clientMessageId: 'message-unique-01' };
+  const path = `/api/sessions/${id}/messages`;
+  const [first, second] = await Promise.all([h.api('POST', path, message), h.api('POST', path, message)]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(first.body.receipt.id, second.body.receipt.id);
+  assert.equal((await h.api('POST', path, { ...message, text: 'изменённый текст' })).status, 409);
+  await idle(id);
+  const completed = await h.api('POST', path, message);
+  assert.equal(completed.body.receipt.state, 'completed');
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === message.clientMessageId).length, 1);
+});
+
+test('ACP recovery reuses an active attempt and keeps queued messages after a second failure', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Исходная работа' })).body;
+  await idle(id);
+  await send(id, '#terminated #recoveryfail');
+  await waitFor(async () => (await session(id)).acpRecovery?.state === 'required', { what: 'initial failure' });
+  await send(id, 'Входные данные для следующего хода');
+  const path = `/api/sessions/${id}/revive`;
+  const first = await h.api('POST', path);
+  const repeated = await h.api('POST', path);
+  assert.equal(first.status, 200);
+  assert.equal(repeated.body.attemptId, first.body.attemptId);
+  const state = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery?.state === 'exhausted' && current;
+  }, { what: 'exhausted recovery' });
+  assert.equal(state.queue.length, 1);
+  assert.equal(state.externalSessionId, null);
+  assert.equal(state.revive, null);
+});
+
+test('only correlated ACP prompt responses classify a terminated provider session', () => {
+  const packet = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-prompt-terminated.json', import.meta.url), 'utf8'));
+  const rpc = { method: 'session/prompt', sessionId: 'old', requestId: packet.id, code: packet.error.code,
+    message: packet.error.message, details: packet.error.data.details };
+  const classify = (changes = {}) => acpRecoveryReason({ promptFailed: true, sessionId: 'old', promptFailure: { ...rpc, ...changes } });
+  assert.equal(classify(), 'session_terminated');
+  assert.equal(classify({ details: '400 session terminated' }), 'session_terminated');
+  assert.equal(classify({ details: '', message: 'HTTP 400: Session terminated' }), 'session_terminated');
+  assert.equal(classify({ method: 'session/load' }), null);
+  assert.equal(classify({ sessionId: 'another' }), null);
+  assert.equal(classify({ requestId: undefined }), null);
+  assert.equal(classify({ details: '400 Unsupported model' }), null);
+  assert.equal(classify({ details: '401 session terminated' }), null);
+  assert.equal(acpRecoveryReason({ promptFailed: true, sessionId: 'old', stderrTail: '400 terminated', error: 'Internal error: 400 terminated' }), null);
+});
+
+test('the observed short 400 terminated frame requires recovery without replaying the prompt', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'acpmock', cwd, prompt: '#terminated-short',
+  })).body;
+  const failed = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery && current;
+  }, { what: 'the observed ACP reply requires recovery' });
+  assert.equal(failed.acpRecovery.reason, 'session_terminated');
+  assert.equal(failed.acpRecovery.state, 'required');
+  assert.equal(failed.externalSessionId, null);
+  assert.equal(failed.queue.length, 0);
+  const old = failed.providerAliases.at(-1).id;
+  assert.equal((await h.api('POST', `/api/sessions/${id}/revive`, {})).status, 200);
+  const recovered = await waitFor(async () => {
+    const current = await session(id);
+    return current.lastRecovery?.verifiedAt && !current.acpRecovery && current;
+  }, { what: 'read-only reconciliation of the same chat' });
+  assert.equal(recovered.id, id);
+  assert.notEqual(recovered.externalSessionId, old);
+  assert.equal((await messages(id)).filter((m) => m.kind === 'user' && m.text === '#terminated-short').length, 1);
+});
+
+test('ordinary continuation retains the logical chat, while an explicit branch is independent', async () => {
+  const repo = path.join(root, 'recovery-checkpoint');
+  makeRepo(repo);
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: repo, prompt: 'Исходная цель' })).body;
+  await idle(id);
+  const firstProvider = (await session(id)).externalSessionId;
+  await send(id, 'Уточнение требований');
+  await idle(id);
+  fs.writeFileSync(path.join(repo, 'local-change.txt'), 'pending work');
+  await send(id, '#terminated предыдущий эффект неизвестен');
+  await waitFor(async () => (await session(id)).acpRecovery?.state === 'required', { what: 'initial ACP failure' });
+  const sourceMessages = await messages(id);
+  const route = `/api/sessions/${id}/continue-in-new-chat`;
+  assert.equal((await h.api('POST', route)).body.id, id);
+  assert.equal((await h.api('POST', route)).body.id, id);
+  await idle(id);
+  const restored = await session(id);
+  assert.notEqual(restored.externalSessionId, firstProvider);
+  assert.ok(restored.providerAliases.some((x) => x.id === firstProvider));
+  assert.equal(restored.acpRecoveryCheckpoint.tree.changes[0].path, 'local-change.txt');
+  assert.ok(restored.lastRecovery.verifiedAt);
+  const after = await messages(id);
+  for (const before of sourceMessages) assert.equal(after.find((m) => m.id === before.id)?.at, before.at);
+  const branch = (await h.api('POST', route, { branch: true })).body;
+  assert.notEqual(branch.id, id);
+  assert.equal(branch.branchedFrom.sessionId, id);
+  assert.equal((await session(id)).continuedTo, undefined);
+  assert.equal((await messages(branch.id)).some((m) => m.kind === 'assistant'), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'local-change.txt'), 'utf8'), 'pending work');
+});
+
+test('steer waits for the active ACP tool and is delivered ahead of the explicit queue', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#holdtool' })).body;
+  await waitFor(async () => (await messages(id)).find((m) => m.tool?.id === 'hold1' && m.tool.status === 'running'), { what: 'active tool' });
+  const route = `/api/sessions/${id}/messages`;
+  await h.api('POST', route, { text: 'Обычная очередь', deliveryMode: 'queue', clientMessageId: 'steer-test-queue' });
+  const reply = await h.api('POST', route, { text: 'Срочное уточнение', deliveryMode: 'steer', clientMessageId: 'steer-test-change' });
+  assert.equal(reply.body.receipt.state, 'queued');
+  await h.api('POST', route, { text: '/другая-команда', deliveryMode: 'steer', cut: true, clientMessageId: 'steer-test-slash' });
+  const pending = await session(id);
+  assert.deepEqual(pending.queue.map((q) => [q.text, q.deliveryMode, !!q.cut]), [
+    ['Срочное уточнение', 'steer', false],
+    ['Обычная очередь', undefined, false],
+    ['/другая-команда', undefined, false],
+  ]);
+  assert.equal(pending.status, 'running');
+  await waitFor(async () => { const chat = await session(id); return chat.status === 'idle' && !chat.queue.length && !chat.turnClosing; }, { what: 'all delivered' });
+  const transcript = await messages(id);
+  assert.equal(transcript.find((m) => m.tool?.id === 'hold1').tool.status, 'ok');
+  assert.equal(transcript.find((m) => m.clientMessageId === 'steer-test-change').deliveryState, 'completed');
+  assert.ok(transcript.findIndex((m) => m.clientMessageId === 'steer-test-change') < transcript.findIndex((m) => m.clientMessageId === 'steer-test-queue'));
+  assert.ok(!transcript.some((m) => m.text === 'Остановлено пользователем'));
+});
+
+
+test('ACP bridge exchanges one process credential for fresh revocable attempt credentials', async () => {
+  const started = (await h.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'acpmock', cwd, approvalMode: 'default', prompt: '#perm',
+  })).body;
+  const bridge = () => JSON.parse(fs.readFileSync(started.settingsPath, 'utf8')).mcpServers.harness.env.HARNESS_TOKEN;
+  const headers = (key) => ({ 'x-harness-token': key, 'x-harness-session': started.id });
+  const exchange = (key) => h.api('POST', '/api/agent/credential', {}, headers(key));
+  const tools = (key) => h.api('GET', '/api/agent/tools', undefined, headers(key));
+  const permission = () => waitFor(async () => (await messages(started.id)).find((m) =>
+    m.kind === 'permission' && !m.permission.resolved));
+  const card = await permission();
+  const processKey = bridge();
+  const first = (await exchange(processKey)).body.token;
+  assert.ok(first);
+  assert.equal((await tools(processKey)).status, 401);
+  assert.equal((await tools(first)).status, 200);
+  assert.equal((await h.api('GET', '/api/integrations/mutations', undefined, headers(first))).status, 401);
+  await h.api('POST', '/api/sessions/' + started.id + '/permission', { permissionId: card.permission.id, optionId: 'reject' });
+  await waitFor(async () => {
+    const current = await session(started.id);
+    return current.status === 'idle' && current.warm && !current.turnClosing;
+  });
+  assert.equal((await tools(first)).status, 401);
+  assert.equal((await exchange(processKey)).status, 401);
+  await send(started.id, '#perm');
+  await permission();
+  assert.equal(bridge(), processKey, 'a warm ACP process keeps the exchange credential');
+  const second = (await exchange(processKey)).body.token;
+  assert.ok(second);
+  assert.notEqual(first, second);
+  assert.equal((await tools(first)).status, 401);
+  assert.equal((await tools(second)).status, 200);
+  await h.api('POST', '/api/sessions/' + started.id + '/stop');
+  assert.equal((await tools(second)).status, 401);
+});
+
+test('a change in MCP policy retires a warm ACP process on the next turn', async () => {
+  const started = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'first' })).body;
+  const settings = () => JSON.parse(fs.readFileSync(started.settingsPath, 'utf8'));
+  const key = () => settings().mcpServers.harness.env.HARNESS_TOKEN;
+  await idle(started.id);
+  const externalId = (await session(started.id)).externalSessionId;
+  const previous = key();
+  const original = (await h.api('GET', '/api/settings')).body.mcpDisabled;
+  try {
+    assert.equal((await h.api('PUT', '/api/settings', { mcpDisabled: [...original, 'new-policy-test'] })).status, 200);
+    await send(started.id, '#slow');
+    await waitFor(async () => key() !== previous);
+    const active = await h.api('POST', '/api/agent/credential', {}, { 'x-harness-token': key(), 'x-harness-session': started.id });
+    assert.equal(active.status, 200);
+    assert.ok(settings().mcp.excluded.includes('new-policy-test'));
+    assert.equal((await h.api('POST', '/api/agent/credential', {}, { 'x-harness-token': previous, 'x-harness-session': started.id })).status, 401);
+    await idle(started.id);
+    assert.equal((await session(started.id)).externalSessionId, externalId, 'the CLI session is loaded in the new process');
+  } finally { await h.api('PUT', '/api/settings', { mcpDisabled: original }); }
+});
+
+
+test('startup folds a verified legacy successor into the original route without deleting either transcript', async () => {
+  const a = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Старая цель' })).body.id;
+  const b = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Старое продолжение' })).body.id;
+  await idle(a);
+  await idle(b);
+  const aMessages = await messages(a);
+  const bMessages = await messages(b);
+  const provider = (await session(b)).externalSessionId;
+  await h.srv.close();
+  const file = path.join(dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  db.sessions.find((x) => x.id === a).continuedTo = b;
+  db.sessions.find((x) => x.id === b).continuation = { sourceSessionId: a };
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness();
+  const combined = await messages(a);
+  assert.equal((await session(b)).continuityRootId, a);
+  assert.equal((await session(a)).externalSessionId, provider);
+  assert.deepEqual(await messages(b), combined);
+  for (const original of [...aMessages, ...bMessages]) assert.equal(combined.find((m) => m.id === original.id)?.at, original.at);
+  assert.ok(fs.existsSync(path.join(dataDir, 'transcripts', b + '.json')));
+});
+
+test('restart resumes only a pre-dispatch ACP attempt and auto recovery keeps the original route', async () => {
+  const phase = async (prompt) => {
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt })).body;
+    await idle(id);
+    return id;
+  };
+  const preparing = await phase('До отправки');
+  const dispatching = await phase('После отправки');
+  await h.srv.close();
+  const file = path.join(dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const [id, stage] of [[preparing, 'preparing'], [dispatching, 'dispatching']]) {
+    const chat = db.sessions.find((x) => x.id === id);
+    chat.acpRecovery = { state: 'running', stage, attemptId: stage + '-id', reason: 'session_terminated', at: Date.now(), turn: chat.turnCount };
+    chat.status = 'running';
+    chat.pid = null;
+  }
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(true);
+  await waitFor(async () => (await session(preparing)).lastRecovery?.attemptId === 'preparing-id', { what: 'undispatched attempt resumed' });
+  assert.equal((await session(dispatching)).acpRecovery.state, 'exhausted');
+  assert.equal((await session(dispatching)).externalSessionId, null);
+  const count = (await h.api('GET', '/api/state')).body.sessions.length;
+  const provider = (await session(preparing)).externalSessionId;
+  await send(preparing, '#terminated');
+  await waitFor(async () => {
+    const chat = await session(preparing);
+    return chat.lastRecovery?.verifiedAt && chat.externalSessionId && chat.externalSessionId !== provider && !chat.acpRecovery;
+  }, { what: 'automatic recovery' });
+  assert.equal((await h.api('GET', '/api/state')).body.sessions.length, count);
+});
+
+test('own history is paged without truncating requirements and rejects a foreign session selector', async () => {
+  const initial = 'goal ' + 'x'.repeat(11000) + ' api_key=synthetic-secret';
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: initial })).body;
+  await idle(id);
+  const headers = { 'x-harness-session': id };
+  const route = '/api/agent/read_chat_history';
+  const first = await h.api('POST', route, { scope: 'requirements' }, headers);
+  assert.equal(first.status, 200);
+  assert.ok(first.body.next);
+  const second = await h.api('POST', route, { scope: 'requirements', cursor: first.body.next }, headers);
+  assert.equal(second.body.next, null);
+  const text = [...first.body.entries, ...second.body.entries].map((e) => e.text).join('');
+  assert.ok(text.includes('x'.repeat(11000)));
+  assert.ok(!text.includes('synthetic-secret'));
+  assert.equal((await h.api('POST', route, { session_id: 'any-other-chat' }, headers)).status, 400);
+  assert.equal((await h.api('POST', route, { scope: 'all' })).status, 403);
+});
+
+test('Stop during an automatic recovery takes priority across restart without losing the chat', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#slow Исходная задача' })).body;
+  await idle(id);
+  const old = await messages(id);
+  await send(id, '#terminated');
+  await waitFor(async () => (await session(id)).acpRecovery?.stage === 'dispatching', { what: 'auto recovery prompt in progress' });
+  assert.equal((await h.api('POST', `/api/sessions/${id}/stop`)).status, 200);
+  const cancelled = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery?.state === 'exhausted' && current.acpRecovery.cancelled && current;
+  }, { what: 'cancel settles' });
+  await h.srv.close();
+  h = await harness(true);
+  assert.equal((await session(id)).acpRecovery.attemptId, cancelled.acpRecovery.attemptId);
+  assert.equal((await session(id)).acpRecovery.state, 'exhausted');
+  assert.equal((await session(id)).externalSessionId, null);
+  const all = await messages(id);
+  assert.ok(old.every((m) => all.some((n) => n.id === m.id && n.at === m.at)));
+});
+
+test('retrying a worker whose provider failed retains its existing ownership', async () => {
+  await h.srv.close();
+  h = await harness(false);
+  const coordinator = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, role: 'coordinator' })).body;
+  const headers = { 'x-harness-session': coordinator.id };
+  const worker = (await h.api('POST', '/api/agent/worker_start', { spec: 'Продолжать эту работу', agent: 'acpmock', worktree: 'current' }, headers)).body;
+  await idle(worker.id);
+  await send(worker.id, '#terminated');
+  await waitFor(async () => (await session(worker.id)).acpRecovery?.state === 'required', { what: 'worker needs recovery' });
+  const result = await h.api('POST', '/api/agent/worker_retry', { session_id: worker.id }, headers);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.id, worker.id);
+  await waitFor(async () => (await session(worker.id)).lastRecovery?.verifiedAt, { what: 'worker recovered' });
+  const children = (await h.api('GET', '/api/state')).body.sessions.filter((s) => s.parentId === coordinator.id);
+  assert.deepEqual(children.map((s) => s.id), [worker.id]);
+});
+
+test('history strips quoted credentials and PKCS8 before paging', () => {
+  const clean = redactHistory('{"password":"multiple words"}\n-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----');
+  assert.match(clean, /скрыто/);
+  assert.doesNotMatch(clean, /multiple words|private-material/);
+});
+
+test('an unverified legacy successor stays visible until verified recovery of its original chat', async () => {
+  await h.srv.close();
+  h = await harness(false);
+  const a = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Исходный чат' })).body.id;
+  const b = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Отдельная история до исправления' })).body.id;
+  await idle(a);
+  await idle(b);
+  await send(b, '#terminated');
+  await waitFor(async () => (await session(b)).acpRecovery?.state === 'required', { what: 'legacy successor is unverified' });
+  await h.srv.close();
+  const file = path.join(dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  db.sessions.find((x) => x.id === a).continuedTo = b;
+  db.sessions.find((x) => x.id === b).continuation = { sourceSessionId: a };
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(false);
+  assert.equal((await session(a)).acpRecovery.state, 'required');
+  assert.equal((await session(a)).continuityRootId, undefined);
+  assert.equal((await session(b)).continuityRootId, undefined);
+  assert.ok((await messages(b)).some((m) => m.text === 'Отдельная история до исправления'));
+  assert.equal((await h.api('POST', `/api/sessions/${a}/revive`)).status, 200);
+  await waitFor(async () => (await session(b)).continuityRootId === a, { what: 'successful root confirmation' });
+  assert.ok((await messages(a)).some((m) => m.text === 'Отдельная история до исправления'));
+  assert.deepEqual(await messages(b), await messages(a));
+});
+
+test('receipt follows an ACP 400, an immediate clarification and a durable cancellation', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd })).body;
+  const path = '/api/sessions/' + id;
+  const messagesRoute = path + '/messages';
+  const delivery = (key) => path + '/delivery/' + key;
+  const broken = { text: '#terminated-short', clientMessageId: 'steer-broken-prompt', deliveryMode: 'steer' };
+  const intake = await h.api('POST', messagesRoute, broken);
+  assert.equal(intake.status, 200);
+  await waitFor(async () => (await session(id)).acpRecovery?.state === 'required');
+  assert.equal((await h.api('GET', delivery(broken.clientMessageId))).body.receipt.state, 'unknown_delivery');
+  const stale = { text: 'Не отправляй эту правку', clientMessageId: 'steer-cancelled-input', deliveryMode: 'steer' };
+  await h.api('POST', messagesRoute, stale);
+  assert.equal((await h.api('POST', path + '/queue/send', {})).status, 409);
+  assert.equal((await h.api('DELETE', delivery(stale.clientMessageId))).body.receipt.state, 'cancelled');
+  assert.equal((await h.api('POST', messagesRoute, stale)).body.receipt.state, 'cancelled');
+
+  const next = { text: 'Уточнение сразу после ошибки', clientMessageId: 'steer-immediate-new', deliveryMode: 'steer' };
+  const [a, b] = await Promise.all([h.api('POST', messagesRoute, next), h.api('POST', messagesRoute, next)]);
+  assert.equal(a.body.receipt.id, b.body.receipt.id);
+  assert.equal(a.body.receipt.state, 'queued');
+  assert.equal((await h.api('GET', delivery(next.clientMessageId))).body.wait, 'recovery');
+  assert.deepEqual((await session(id)).queue.map((item) => item.clientMessageId), [next.clientMessageId]);
+  assert.equal((await h.api('POST', path + '/revive', {})).status, 200);
+  await waitFor(async () => (await h.api('GET', delivery(next.clientMessageId))).body.receipt?.state === 'completed');
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === next.clientMessageId).length, 1);
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === stale.clientMessageId).length, 0);
+});
+
+test('cancelling an outbox ID before admission prevents a late request from sending it', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd })).body;
+  const key = 'steer-before-admission';
+  const path = '/api/sessions/' + id;
+  assert.equal((await h.api('DELETE', path + '/delivery/' + key)).body.receipt.state, 'cancelled');
+  const sent = await h.api('POST', path + '/messages', { text: 'Не должно уйти', clientMessageId: key });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.receipt.state, 'cancelled');
+  assert.deepEqual((await messages(id)).filter((m) => m.clientMessageId === key), []);
+});
+
+test('cancel during the ACP start slot cancels only that message and new input runs once', async () => {
+  const started = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpslot', cwd, prompt: 'Занимаю слот' })).body;
+  await waitFor(async () => (await session(started.id)).phase === 'starting');
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpslot', cwd })).body;
+  const path = '/api/sessions/' + id;
+  const cancelled = { text: 'Убрать до запуска', clientMessageId: 'steer-slot-cancelled', deliveryMode: 'steer' };
+  const sent = await h.api('POST', path + '/messages', cancelled);
+  assert.equal(sent.status, 200);
+  await waitFor(async () => (await session(id)).startWait > 0);
+  assert.equal((await h.api('DELETE', path + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
+  const next = { text: 'Новый ввод в слоте', clientMessageId: 'steer-slot-replacement', deliveryMode: 'steer' };
+  assert.equal((await h.api('POST', path + '/messages', next)).status, 200);
+  await waitFor(async () => (await h.api('GET', path + '/delivery/' + next.clientMessageId)).body.receipt?.state === 'completed',
+    { timeout: 10000, what: 'the new prompt after slot cancellation' });
+  assert.equal((await h.api('GET', path + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === next.clientMessageId).length, 1);
+  assert.ok(!(await said(id)).some((text) => text.includes(cancelled.text)));
+});
+
+test('restart preserves Stop and the cancellation tombstone for ACP messages not submitted', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd })).body;
+  const route = '/api/sessions/' + id;
+  await h.srv.close();
+  const file = path.join(dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const ready = { id: 'q_ready', from: 'user', text: 'Сохранено до передачи', clientMessageId: 'steer-restart-ready', deliveryMode: 'steer', at: Date.now() };
+  const cancelled = { ...ready, id: 'q_cancelled', text: 'Не отправлять после рестарта', clientMessageId: 'steer-restart-cancelled' };
+  const chat = db.sessions.find((session) => session.id === id);
+  chat.status = 'running';
+  chat.stopping = true;
+  (db.acpInFlight ||= {})[id] = { turn: 1, stage: 'preparing', items: [ready, cancelled] };
+  (db.deliveryBySession ||= {})[id] = Object.fromEntries([ready, cancelled].map((item) => {
+    const key = 'm:' + item.clientMessageId;
+    return [key, { key, hash: null, id: item.id, clientMessageId: item.clientMessageId, at: item.at, state: item === ready ? 'dispatching' : 'cancelled' }];
+  }));
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(true);
+  const paused = await session(id);
+  assert.equal(paused.acpRecovery, undefined);
+  assert.equal(paused.status, 'stopped');
+  assert.deepEqual(paused.queue.map((item) => item.clientMessageId), [ready.clientMessageId]);
+  assert.equal((await h.api('GET', route + '/delivery/' + ready.clientMessageId)).body.receipt.state, 'queued');
+  assert.equal((await h.api('GET', route + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
+  assert.equal((await h.api('POST', route + '/queue/send', {})).status, 200);
+  await waitFor(async () => (await h.api('GET', route + '/delivery/' + ready.clientMessageId)).body.receipt?.state === 'completed');
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === ready.clientMessageId).length, 1);
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === cancelled.clientMessageId).length, 0);
+});
+
+test('a disconnect after submitting a receipt-backed ACP prompt does not replay it', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd })).body;
+  const route = '/api/sessions/' + id;
+  const work = { text: '#die', clientMessageId: 'steer-provider-disconnect', deliveryMode: 'steer' };
+  const accepted = await h.api('POST', route + '/messages', work);
+  assert.equal(accepted.status, 200);
+  const state = await waitFor(async () => {
+    const current = await session(id);
+    return current.acpRecovery?.reason === 'unknown_delivery' && current;
+  });
+  assert.equal(state.queue.length, 0);
+  assert.equal((await h.api('POST', route + '/messages', work)).body.receipt.state, 'unknown_delivery');
+  assert.equal((await messages(id)).filter((m) => m.clientMessageId === work.clientMessageId).length, 1);
+});
+
+const compressionPrompts = () => fs.existsSync(compressionLog)
+  ? fs.readFileSync(compressionLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+const resetCompressionPeer = () => {
+  fs.rmSync(compressionLog, { force: true });
+  fs.rmSync(compressionGate, { force: true });
+};
+
+test('ACP compression holds steer and queue receipts, then dispatches in priority order after end_turn', async () => {
+  resetCompressionPeer();
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd })).body;
+  const route = `/api/sessions/${id}/messages`;
+  await h.api('POST', route, { text: '/compress', clientMessageId: 'explicit-compression-request' });
+  await waitFor(() => compressionPrompts().includes('/compress'), { what: 'compression submitted' });
+  const queued = { text: 'Обычная очередь', deliveryMode: 'queue', clientMessageId: 'compaction-queue-input' };
+  const steer = { text: 'Важное уточнение', deliveryMode: 'steer', cut: true, clientMessageId: 'compaction-steer-input' };
+  for (const body of [queued, steer]) {
+    const first = await h.api('POST', route, body);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.receipt.state, 'queued');
+    assert.deepEqual((await h.api('POST', route, body)).body.receipt, first.body.receipt);
+  }
+  assert.equal((await session(id)).compression.state, 'running');
+  assert.equal((await h.api('POST', `/api/sessions/${id}/restart`, { keepContext: true })).status, 409);
+  assert.deepEqual(compressionPrompts(), ['/compress']);
+  fs.writeFileSync(compressionGate, 'end_turn');
+  await waitFor(async () => { const s = await session(id); return s.turnCount === 3 && s.status === 'idle'; }, { what: 'queue drained' });
+  assert.deepEqual(compressionPrompts(), ['/compress', steer.text, queued.text]);
+});
+
+test('restart during submitted ACP compression preserves receipts without replay or automatic drain', async () => {
+  resetCompressionPeer();
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd })).body;
+  const route = `/api/sessions/${id}/messages`;
+  const manual = { text: '/compress', clientMessageId: 'compaction-restart-request' };
+  await h.api('POST', route, manual);
+  await waitFor(() => compressionPrompts().includes('/compress'), { what: 'compression dispatched before restart' });
+  const message = { text: 'После сверки', deliveryMode: 'steer', clientMessageId: 'compaction-restart-input' };
+  const receipt = (await h.api('POST', route, message)).body.receipt;
+  await h.srv.close();
+  h = await harness(true);
+  const restored = await session(id);
+  assert.equal(restored.compression.state, 'failed');
+  assert.equal(restored.queue[0].clientMessageId, message.clientMessageId);
+  assert.deepEqual((await h.api('GET', `/api/sessions/${id}/delivery/${message.clientMessageId}`)).body.receipt, receipt);
+  assert.deepEqual((await h.api('POST', route, message)).body.receipt, receipt);
+  assert.equal((await h.api('POST', route, manual)).body.receipt.state, 'unknown_delivery');
+  assert.deepEqual(compressionPrompts(), ['/compress']);
+});
+
+test('automatic ACP compression from the threshold or overflow drains later input only after end_turn', async () => {
+  for (const trigger of ['threshold', 'overflow']) {
+    resetCompressionPeer();
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd })).body;
+    const route = `/api/sessions/${id}/messages`;
+    if (trigger === 'threshold') {
+      await h.api('POST', route, { text: '#context-fill' });
+      await waitFor(async () => { const s = await session(id); return s.turnCount === 1 && s.status === 'idle'; }, { what: 'high usage reported' });
+      assert.equal((await session(id)).context.tokens, 120001);
+      await h.api('POST', route, { text: 'Работа до порога', clientMessageId: 'auto-compression-before' });
+    } else await h.api('POST', route, { text: '#overflow-compress', clientMessageId: 'overflow-compression-source' });
+    await waitFor(() => compressionPrompts().includes('/compress'), { what: `automatic compression after ${trigger}` });
+    const text = `Уточнение ${trigger}`;
+    const receipt = (await h.api('POST', route, { text, deliveryMode: 'steer', clientMessageId: 'auto-compression-steer' })).body.receipt;
+    assert.equal(receipt.state, 'queued');
+    assert.equal(compressionPrompts().at(-1), '/compress');
+    fs.writeFileSync(compressionGate, 'end_turn');
+    await waitFor(async () => { const s = await session(id); return s.status === 'idle' && !s.queue.length && compressionPrompts().includes(text); }, { what: 'automatic compression drained' });
+    const prompts = compressionPrompts();
+    assert.equal(prompts.filter((prompt) => prompt === '/compress').length, 1);
+    assert.equal(prompts[prompts.indexOf('/compress') + 1], text);
+    if (trigger === 'overflow') assert.equal(prompts.filter((prompt) => prompt.endsWith('#overflow-compress')).length, 1);
+  }
+});
+
+test('a non-end_turn compression result and Stop leave queued inputs paused', async () => {
+  for (const outcome of ['max_turn_requests', 'stop']) {
+    resetCompressionPeer();
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd })).body;
+    const route = `/api/sessions/${id}/messages`;
+    await h.api('POST', route, { text: '/compress' });
+    await waitFor(() => compressionPrompts().includes('/compress'), { what: 'compression prompt' });
+    const text = `Сохранено после ${outcome}`;
+    await h.api('POST', route, { text, deliveryMode: 'steer', clientMessageId: 'paused-compression-input' });
+    if (outcome === 'stop') await h.api('POST', `/api/sessions/${id}/stop`);
+    else fs.writeFileSync(compressionGate, outcome);
+    const expected = outcome === 'stop' ? 'stopped' : 'failed';
+    const paused = await waitFor(async () => { const s = await session(id); return s.compression?.state === expected && !s.stopping && s.status !== 'running' && s; }, { what: `compression ${expected}` });
+    assert.equal(paused.queue[0].clientMessageId, 'paused-compression-input');
+    assert.equal((await h.api('POST', route, { text, deliveryMode: 'steer', clientMessageId: 'paused-compression-input' })).body.receipt.state, 'queued');
+    assert.equal(compressionPrompts().includes(text), false);
+    assert.equal(compressionPrompts().filter((prompt) => prompt === '/compress').length, 1);
+    if (expected === 'failed') assert.ok((await messages(id)).some((m) => m.kind === 'error' && m.text.includes('Очередь сохранена')));
   }
 });

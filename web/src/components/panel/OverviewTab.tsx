@@ -1,19 +1,24 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import { Bot, ChevronRight, CircleHelp, ExternalLink, FolderGit2, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
-import { openSession, openTask, openWorktree, useStore } from '../../store'
+import { ArrowRight, Bot, ChevronRight, CircleHelp, ExternalLink, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
+import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, type RecordedEditRef } from '../../store'
 import { ensureMessages } from '../../ws'
-import { basename, fullTime, normPath, plural, ROLE, statusLabel } from '../../lib/format'
-import { openChatFileDiff } from '../../lib/git'
-import { fileEdit } from '../../lib/toolcall'
+import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } from '../../lib/format'
+import { api, errorText, qs } from '../../api'
+import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
+import { fileEdit, fileEditPath } from '../../lib/toolcall'
 import { dur, sessionVisualState } from '../../lib/sessionState'
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
-import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, type Bucket, type ChatEvent, type TreeNode } from '../../lib/overview'
-import type { Message, Session, Task } from '../../types'
-import { Branch, Skeleton, StatusIcon } from '../bits'
+import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, type ChatEvent, type TreeNode } from '../../lib/overview'
+import type { GitStatus, Message, Session, SessionPlan, SubAgent, Task } from '../../types'
+import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
+import { Disclosure } from '../ui'
+import { DiffLines } from '../DiffLines'
+import type { DiffLine } from '../../lib/diff'
 import { Markdown } from '../Markdown'
-import { SERVICE_FILE } from '../chat/Turn'
+import { editLines, SERVICE_FILE } from '../chat/Turn'
+import { PagedList } from '../PagedList'
 
 /** The chat's original task: one line (a command with its task key and title) and its full text without the preamble. */
 export function chatTask(m: Message, task?: Task | null) {
@@ -22,73 +27,209 @@ export function chatTask(m: Message, task?: Task | null) {
   return { head: head || (paths.length ? `Вложений: ${paths.length}` : ''), full: taskText(text) }
 }
 
-const WORDS: [Bucket, string, string, string][] = [
-  ['run', 'работает', 'работают', 'работают'], ['wait', 'ждёт', 'ждут', 'ждут'], ['fail', 'ошибка', 'ошибки', 'ошибок'],
-  ['stop', 'остановлен', 'остановлены', 'остановлены'], ['done', 'готов', 'готовы', 'готовы'],
-]
-
-/** «Обзор» of a chat: its task, the helpers it started (and theirs), where they worked, what changed, its key events. */
 export function OverviewTab({ sessionId }: { sessionId: string }) {
   const session = useStore((s) => s.sessions.find((x) => x.id === sessionId))
   const sessions = useStore((s) => s.sessions)
-  const list = useStore((s) => s.messages[sessionId])
-  const task = useStore((s) => (session?.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
-  useEffect(() => ensureMessages(sessionId), [sessionId])
+  const tail = useStore((s) => s.messages[sessionId])
+  const task = useStore((s) => s.tasks.find((t) => t.id === session?.taskId))
+  const registry = useStore((s) => s.subagents[sessionId])
   const nodes = useMemo(() => descendants(sessions, sessionId), [sessions, sessionId])
+  useEffect(() => ensureMessages(sessionId), [sessionId])
+  const work = useRelatedWorktrees(session?.cwd ?? '', session ? sessionId : null)
+  const evidence = work.transcripts[sessionId]
+  const list = tail || evidence?.length ? evidence ?? tail : undefined
   if (!session) return null
   const first = list && firstTask(list)
   const t = first ? chatTask(first, task) : null
-  const counts = new Map<Bucket, number>()
-  for (const n of nodes) { const b = bucket(sessionVisualState(n.s), n.s.report); counts.set(b, (counts.get(b) ?? 0) + 1) }
-  const home = normPath(session.worktreePath || session.cwd)
 
   return (
     <div className="ov">
-      <section className="wpanel-section">
-        <h3>Задача</h3>
+      <section className="wpanel-section ov-goal">
+        <h3>Цель</h3>
         {!list ? <Skeleton rows={2} label="Загрузка чата…" />
-          : t?.head ? <TaskFold head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
-            : <p className="muted">Задачи ещё нет.</p>}
+          : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
+            : <p className="muted">У чата пока нет задачи.</p>}
         {task && (
           <div className="ov-task">
-            <button type="button" className="chip chip-mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
-            <span className="ellipsis grow" data-tip={task.title} data-tip-trunc>{task.title}</span>
-            <span className="muted nowrap">{task.externalStatus ?? statusLabel(task.status)}</span>
+            <button type="button" className="link-file mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
+            <span className="muted">{task.externalStatus ?? statusLabel(task.status)}</span>
             {task.externalUrl && <a className="icon-btn icon-btn-sm" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере"><ExternalLink /></a>}
           </div>
         )}
+        <Attention session={session} nodes={nodes} messages={list} />
+        {session.nativeWorkflow && <WorkflowProgress key={session.id} sessionId={session.id} workflow={session.nativeWorkflow} />}
+        {session.orchestrationPlan && <PlanProgress plan={session.orchestrationPlan} />}
       </section>
-
-      <section className="wpanel-section">
-        <h3>Субагенты и исполнители{nodes.length > 0 && <span className="muted num">{nodes.length}</span>}</h3>
-        {nodes.length === 0 ? <p className="muted">Чат работал сам.</p> : (
-          <>
-            <p className="ov-counts">
-              {WORDS.filter(([b]) => counts.get(b)).map(([b, one, few, many]) => {
-                const c = counts.get(b)!
-                return <span key={b} data-b={b}>{c} {plural(c, one, few, many)}</span>
-              })}
-            </p>
-            <div className="ov-tree">{nodes.map((n) => <SubRow key={n.s.id} n={n} home={home} />)}</div>
-          </>
-        )}
-      </section>
-
-      <Places sessions={[session, ...nodes.map((n) => n.s)]} />
-      {list && <Changes list={list} cwd={session.cwd} />}
+      <WorkSummary session={session} work={work} />
+      <WorkerSections nodes={nodes} session={session} registry={registry} />
+      <Changes list={work.messages} cwd={session.cwd} sessions={work.here} />
       {list && <Timeline list={list} kids={nodes.filter((n) => n.depth === 0).map((n) => n.s)} sessionId={sessionId} sessions={sessions} />}
     </div>
   )
 }
 
+type NativeWorkflow = NonNullable<Session['nativeWorkflow']>
+type Requirement = { id: string; text: string; verified: boolean; evidence?: string }
+const WORKFLOW_PHASE: Record<NativeWorkflow['phase'], string> = {
+  preparing: 'Разбор задачи', implementing: 'Выполнение', verifying: 'Проверка требований',
+  verified: 'Требования проверены', reviewing: 'Независимое ревью', done: 'Задача выполнена',
+  failed: 'Проверка не пройдена', blocked: 'Работа приостановлена',
+}
+const VERIFICATION_SOURCE: Record<string, string> = {
+  'agent-report': 'Отчёт исполнителя', 'local-check': 'Проверка проекта',
+  'observed-tools': 'Результаты инструментов', 'accepted-results': 'Принятые результаты исполнителей',
+  'observed-verify': 'Отдельная проверка OpenSpec',
+}
+
+function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow: NativeWorkflow }) {
+  const [open, setOpen] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const [items, setItems] = useState<Requirement[] | null>(null)
+  const [error, setError] = useState('')
+  const { phase, revision, required, verified, reason } = workflow
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    setError('')
+    setItems(null)
+    api<{ requirements: Requirement[] }>('GET', `/sessions/${encodeURIComponent(sessionId)}/workflow`)
+      .then((result) => { if (active) setItems(result.requirements) })
+      .catch((e) => { if (active) setError(errorText(e)) })
+    return () => { active = false }
+  }, [open, sessionId, phase, revision, required, verified, retry])
+  return <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
+    <strong>{WORKFLOW_PHASE[phase] ?? 'Ход задачи'}</strong>
+    {required > 0 && <span className="muted num">Проверено {verified} из {required}</span>}
+  </>}>
+    {reason && <p className="ov-plan-row">{reason}</p>}
+    {workflow.trust && VERIFICATION_SOURCE[workflow.trust] && <p className="ov-plan-row muted">{VERIFICATION_SOURCE[workflow.trust]}</p>}
+    {workflow.reviewRequired && (phase === 'preparing' || phase === 'implementing') && <p className="ov-plan-row muted">Перед завершением требуется независимое ревью.</p>}
+    {error ? <div className="ov-plan-row" role="status">{error}<button type="button" className="link-file" onClick={() => setRetry((n) => n + 1)}>Повторить загрузку</button></div>
+      : items === null ? <Skeleton rows={2} label="Загрузка требований" />
+      : items.length ? <PagedList size={8} items={items} render={(item) =>
+        <div className="ov-plan-row" key={item.id}><span>{item.text}</span>
+          <span className="muted">{item.verified ? 'Проверено' : 'Ожидает проверки'}{item.evidence && ` · ${item.evidence}`}</span>
+        </div>} />
+      : <p className="ov-plan-row muted">Пунктов для проверки пока нет.</p>}
+  </Disclosure>
+}
+
+const PLAN_STATE: Record<SessionPlan['nodes'][number]['state'], string> = {
+  pending: 'ожидает запуска', dispatching: 'запускается', running: 'в работе', verifying: 'проверяется',
+  accepted: 'принято', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'остановлено',
+}
+const PLAN_ISSUE = new Set(['blocked', 'failed', 'cancelled'])
+
+function PlanProgress({ plan }: { plan: SessionPlan }) {
+  const accepted = plan.nodes.filter((node) => node.state === 'accepted').length
+  const issues = plan.nodes.filter((node) => PLAN_ISSUE.has(node.state)).length
+  return <Disclosure className="ov-plan" summary={<>
+    <strong>План</strong>
+    <span className="muted num">Принято {accepted} из {plan.nodes.length}</span>
+    {issues > 0 && <span className="muted num">Требуют проверки: {issues}</span>}
+  </>}>
+    <PagedList size={8} items={plan.nodes} render={({ id, goal, sessionId, workspace, state, reason, integrationPath }) => (
+      <div className="ov-plan-row" data-state={state} key={id}>
+        {sessionId ? <button type="button" className="link-file" onClick={() => openSession(sessionId)}>{goal}</button> : <strong>{goal}</strong>}
+        <span className="muted">{[PLAN_STATE[state], workspace].filter(Boolean).join(' · ')}</span>
+        {integrationPath && <button className="link-file" type="button" title={integrationPath}
+          onClick={() => { openWorktreeOverview(integrationPath); showPanel('changes') }}>Открыть объединённые изменения</button>}
+        {reason && <p className="muted">{reason}</p>}
+      </div>
+    )} />
+  </Disclosure>
+}
+
+function Attention({ session, nodes, messages }: { session: Session; nodes: TreeNode[]; messages?: Message[] }) {
+  const state = sessionVisualState(session)
+  const awaiting = state === 'waiting_answer' || state === 'waiting_permission' || state === 'auth'
+  const waiting = nodes.find(({ s }) => (s.waitingFor || s.phase === 'auth') && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId)
+  const failed = nodes.find(({ s }) => workerGroup(s, sessionVisualState(s)) === 'fail')
+  const ownError = state === 'error' || state === 'interrupted'
+  const helper = awaiting ? undefined : (waiting ?? (ownError ? undefined : failed))?.s
+  const target = helper || session
+  const current = sessionVisualState(target)
+  const action = current === 'waiting_answer' ? ['question', 'Ответить на вопрос']
+    : current === 'waiting_permission' ? ['permission', 'Решить запрос доступа']
+      : current === 'auth' ? ['auth', 'Войти в GigaCode']
+        : current === 'error' || current === 'interrupted' || (helper && failed?.s === helper) ? ['error', 'Посмотреть сбой хода'] : null
+  if (!action) return null
+  const message = helper ? null : messages?.findLast((m) =>
+    (m.kind === action[0] || (action[0] === 'auth' && m.link) ||
+      (action[0] === 'question' && m.options?.length && m.kind !== 'permission')) &&
+    !m.question?.answered && !m.question?.resolved && !m.question?.answer &&
+    !m.permission?.answered && !m.permission?.resolved && !m.permission?.choice,
+  )
+  const go = helper ? () => openSession(helper.id) : message ? () => gotoMessage(session.id, message.id) : undefined
+  const body = <><span className="ov-next-icon" aria-hidden>{action[0] === 'error' ? <TriangleAlert /> : <CircleHelp />}</span>
+    <span className="ov-next-text"><strong>{!go && action[0] === 'error' ? 'Ход прервался' : action[1]}</strong>
+      {helper && <span className="ellipsis">{subTitle(helper.title)?.[1] ?? helper.title}</span>}
+    </span>
+  </>
+  return go ? <button type="button" className="ov-next" onClick={go} data-tip={helper?.title}>
+    {body}<ArrowRight className="ov-next-arrow" aria-hidden />
+  </button> : <div className="ov-next">{body}</div>
+}
+
+const GROUPS = [
+  ['fail', 'Ошибки'], ['wait', 'Ждут решения'], ['run', 'В работе'], ['done', 'Завершённые'],
+] as const
+
+function registryGroup(state: SubAgent['state']): (typeof GROUPS)[number][0] {
+  switch (state) {
+    case 'failed': case 'interrupted': case 'unverifiable': return 'fail'
+    case 'waiting': case 'blocked': return 'wait'
+    case 'queued': case 'working': case 'restarting': case 'compacting': return 'run'
+    default: return 'done'
+  }
+}
+
+function WorkerSections({ nodes, session, registry }: {
+  nodes: TreeNode[]; session: Session; registry?: { items: SubAgent[]; problems: string[] }
+}) {
+  const items = registry?.items ?? []
+  if (!nodes.length && !items.length && !registry?.problems.length) return null
+  const home = normPath(session.worktreePath || session.cwd)
+  const total = nodes.length + items.length
+  const finished = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === 'done').length +
+    items.filter((s) => registryGroup(s.state) === 'done').length
+  return <section className="wpanel-section ov-workers">
+    <Disclosure summary={<><strong>Исполнители</strong><span className="muted num">{total}</span>
+      {finished > 0 && <span className="muted ov-section-end">Завершено {finished}</span>}
+    </>}>
+      {GROUPS.map(([group, label]) => {
+        const chats = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === group)
+        const internal = items.filter((s) => registryGroup(s.state) === group)
+        const rows = [...chats, ...internal]
+        if (!rows.length) return null
+        const summary = <><strong>{label}</strong> <span className="muted num">{rows.length}</span></>
+        const body = <PagedList size={8} items={rows}
+          search={group === 'done' || rows.length > 8 ? {
+            label: 'Имя или путь исполнителя',
+            text: (r) => 's' in r ? `${r.s.title} ${r.s.worktreePath || r.s.cwd} ${r.s.agent}` : r.name,
+          } : undefined}
+          render={(r) => 's' in r ? <SubRow key={r.s.id} n={r} home={home} compact /> : <div key={r.id} className="ov-registry-row">
+            <SubStateIcon state={r.state} />
+            <span tabIndex={0} className="ellipsis grow" data-tip={[r.name, r.lastText].filter(Boolean).join('\n')}>{r.name}</span>
+            <span className="muted">{subStateLabel(r.state)}</span>
+          </div>}
+        />
+        return group === 'done' ? <Disclosure key={group} className="ov-worker-group" summary={summary}>{body}</Disclosure>
+          : <div key={group} className="ov-worker-group" data-group={group}><h4>{summary}</h4>{body}</div>
+      })}
+      {!!registry?.problems.length && <p className="muted" tabIndex={0} data-tip={registry.problems.join('\n')}>Пропущено записей: {registry.problems.length}</p>}
+    </Disclosure>
+  </section>
+}
+
 /** One line of the task; unfolded: the whole text (scrolls past ~40vh) and «К началу». Shared with the chat's bar. */
-export function TaskFold({ head, full, onTop, open: controlled, onToggle }: { head: string; full: string; onTop: () => void; open?: boolean; onToggle?: (open: boolean) => void }) {
+export function TaskFold({ head, full, onTop, open: controlled, onToggle, overview }: { head: string; full: string; onTop: () => void; open?: boolean; onToggle?: (open: boolean) => void; overview?: boolean }) {
   const [own, setOwn] = useState(false)
   const open = controlled ?? own
   const toggle = () => { setOwn(!open); onToggle?.(!open) }
   return (
     <div className="task-fold" data-open={open || undefined}>
-      <button type="button" className="task-fold-head" aria-expanded={open} onClick={toggle} data-tip={open ? 'Свернуть' : 'Показать задачу целиком'}>
+      <button type="button" className="task-fold-head" aria-expanded={open} onClick={toggle} data-tip={overview ? head : open ? 'Свернуть' : 'Показать задачу целиком'}>
         <ChevronRight className="chev" aria-hidden />
         <span className="ellipsis">{head}</span>
       </button>
@@ -103,7 +244,7 @@ export function TaskFold({ head, full, onTop, open: controlled, onToggle }: { he
 }
 
 /** A helper: state, model, time, where it worked; its report (or last answer) folds out under it; the title opens it. */
-export function SubRow({ n, home }: { n: TreeNode; home: string }) {
+export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string; compact?: boolean }) {
   const s = n.s
   const line = useStateLine(s)
   const now = useNow()
@@ -124,14 +265,14 @@ export function SubRow({ n, home }: { n: TreeNode; home: string }) {
   const role = s.virtual ? 'GigaCode' : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
   return (
     // archived (a settled one-off helper leaves the sidebar): still here, muted, its chat opens read-only
-    <div className="ov-sub" data-archived={s.archived || undefined} style={{ '--depth': n.depth } as CSSProperties}>
+    <div className="ov-sub" data-archived={s.archived || undefined} style={{ '--depth': compact ? 0 : n.depth } as CSSProperties}>
       <div className="ov-sub-row">
         <button type="button" className="ov-fold" aria-expanded={open} aria-label={open ? 'Скрыть отчёт' : 'Показать отчёт'} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
         <StatusIcon session={s} />
-        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={`Открыть чат «${s.title}»`}>
-          {role && <span className="role-tag">{role}</span>}{s.title}{s.archived && <span className="muted"> · в архиве</span>}
+        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={compact ? s.title : `Открыть чат «${s.title}»`}>
+          {!compact && role && <span className="role-tag">{role}</span>}{compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
         </button>
-        <span className="muted num nowrap">{line || dur(Math.max(0, end - s.createdAt))}</span>
+        <span className="muted num nowrap">{compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? dur(Math.max(0, end - s.createdAt)) : line || dur(Math.max(0, end - s.createdAt))}</span>
       </div>
       {open && (
         <div className="ov-sub-body">
@@ -141,7 +282,7 @@ export function SubRow({ n, home }: { n: TreeNode; home: string }) {
             {normPath(place) !== home && <button type="button" className="link-file mono" onClick={() => openWorktree(place)} data-tip={place}>{basename(place)}</button>}
             {s.branch && <Branch name={s.branch} />}
             <span className="grow" />
-            <button type="button" className="link-file" onClick={() => openSession(s.id)}>Открыть чат</button>
+            {!compact && <button type="button" className="link-file" onClick={() => openSession(s.id)}>Открыть чат</button>}
           </div>
           {result ? <div className="ov-report"><Markdown text={result} /></div> : <p className="muted">Отчёта пока нет.</p>}
         </div>
@@ -150,56 +291,153 @@ export function SubRow({ n, home }: { n: TreeNode; home: string }) {
   )
 }
 
-function Places({ sessions }: { sessions: Session[] }) {
-  const list = places(sessions)
-  return (
-    <section className="wpanel-section">
-      <h3>Где работали</h3>
-      <div className="ov-list">
-        {list.map((p) => (
-          <button key={p.path} type="button" className="ov-row" onClick={() => openWorktree(p.path)} data-tip={`${p.path}\nОткрыть рабочее дерево`}>
-            <FolderGit2 aria-hidden />
-            <span className="mono ellipsis">{basename(p.path)}</span>
-            {p.branch && <Branch name={p.branch} />}
-            <span className="grow" />
-            <span className="muted num nowrap">{p.sessions} {plural(p.sessions, 'чат', 'чата', 'чатов')}</span>
-          </button>
-        ))}
-      </div>
-    </section>
-  )
+function WorkSummary({ session, work }: { session: Session; work: ReturnType<typeof useRelatedWorktrees> }) {
+  const { here, list: trees, workspaces, seen } = work
+  const refreshed = useGit(session.cwd)
+  const rows = new Map(trees.map((tree) => [normPath(tree.path), tree]))
+  for (const p of places(here)) {
+    const key = normPath(p.path)
+    const project = workspaces.find((w) => normPath(w.path) === key)
+    if (!rows.has(key) && (project ? project.isGit : p.branch)) rows.set(key, { ...p, repo: project?.name })
+  }
+  for (const project of seen) {
+    const key = normPath(project.path)
+    if (!rows.has(key)) rows.set(key, { path: project.path, branch: project.branch ?? null, repo: project.name })
+  }
+  const list = [...rows.values()]
+  const revision = here.map((s) => `${s.id}:${s.status}:${s.finishedAt ?? ''}`).join(',')
+  if (!list.length) return null
+  return <section className="wpanel-section ov-repos">
+    <Disclosure summary={<><strong>Рабочие деревья</strong><span className="muted num">{list.length}</span></>}>
+      <PagedList items={list} size={8}
+        search={list.length > 8 ? { label: 'Репозиторий, ветка или путь', text: (w) => `${w.repo ?? ''} ${w.branch ?? ''} ${w.path}` } : undefined}
+        render={(tree) => <TreeChanges key={tree.path} path={tree.path} name={tree.repo ?? basename(tree.path)} branch={tree.branch}
+          twins={list.filter((w) => w.repo && w.repo === tree.repo).length > 1} revision={revision} refreshed={refreshed} />}
+      />
+    </Disclosure>
+  </section>
 }
 
-/** Files the chat's edit tools changed (as in «Изменено N файлов»), each once with its +/−; click opens the diff. */
-export function Changes({ list, cwd }: { list: Message[]; cwd: string }) {
+function TreeChanges({ path, name, branch, revision, refreshed, twins }: {
+  refreshed: ReturnType<typeof useGit>; path: string; name: string; branch: string | null; revision: string; twins: boolean
+}) {
+  const [status, setStatus] = useState<GitStatus | null>(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let live = true
+    setError(false)
+    api<GitStatus>('GET', `/git/status${qs({ cwd: path })}`).then((result) => { if (live) setStatus(result) }, () => { if (live) setError(true) })
+    return () => { live = false }
+  }, [path, revision, refreshed])
+  const files = useMemo(() => status?.files.filter((f) => !f.service) ?? [], [status])
+  const ref = status ? status.branch : branch
+  return <Disclosure className="ov-repo"
+    label={`${name}, ${ref ?? 'ветка не указана'}, ${error ? 'Git недоступен' : status ? `изменено ${files.length}` : 'чтение Git'}`}
+    tip={[path, ref].filter(Boolean).join('\n')}
+    summary={<>
+      <span className="ov-repo-name">
+        <strong className="ellipsis">{name}</strong>
+        <span className="ov-repo-ref">
+          {twins && <span className="mono ellipsis">{basename(path)}</span>}
+          <Branch name={ref} />
+        </span>
+      </span>
+      <span className="ov-git-count muted num">{error ? 'Ошибка Git' : status ? files.length ? `Изменено ${files.length}` : 'Чисто' : '…'}</span>
+    </>}
+    actions={<button type="button" className="icon-btn icon-btn-sm ov-go" aria-label={`Перейти к изменениям в ${path}`}
+      data-tip={`Перейти к изменениям\n${path}`} onClick={() => { openWorktreeOverview(path); showPanel('changes') }}><ArrowRight /></button>}>
+    {error ? <p className="muted">Не удалось прочитать состояние Git.</p> : !status ? <Skeleton rows={1} label="Чтение Git…" />
+      : files.length ? <PagedList items={files} search={{ label: 'Имя или путь файла', text: (f) => `${path}/${f.path}` }} render={(f) => (
+        <button type="button" key={f.path} className="ov-row" onClick={() => void openChatFileDiff(path, f.path)} data-tip={`${path}/${f.path}`}>
+          <span className="gs" data-s={f.status} aria-hidden>{gsLetter(f.status)}</span><FileLabel file={f.path} />
+        </button>
+      )} /> : <p className="muted">Нет изменений для коммита.</p>}
+    {!error && status && status.files.length > files.length && <p className="muted">Исключено из коммита: {status.files.length - files.length}.</p>}
+  </Disclosure>
+}
+
+function FileLabel({ file }: { file: string }) {
+  const { name, dir } = splitPath(file)
+  const parts = dir.split('/')
+  const tail = parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : dir
+  return <span className="ov-file-label">
+    <strong className="ellipsis">{name}</strong>
+    {tail && <span className="muted ov-path-tail"><bdi dir="ltr">{tail}</bdi></span>}
+  </span>
+}
+
+const PREVIEW_ROWS = 6
+
+type RecordedFile = { file: string; path: string; edits: (RecordedEditRef & { input: unknown })[] }
+
+function FileHistory({ entry, cwd }: { entry: RecordedFile; cwd: string }) {
+  const { file, path, edits } = entry
+  const [open, setOpen] = useState(false)
+  const { added, removed, lines } = useMemo(() => {
+    const lines: DiffLine[] = []
+    let added = 0
+    let removed = 0
+    for (const { input } of edits) {
+      const edit = fileEdit(input)
+      if (!edit) continue
+      added += edit.added
+      removed += edit.removed
+      for (const line of editLines(edit.lines)) lines.push(line)
+    }
+    return { added, removed, lines }
+  }, [edits])
+  const count = `${lines.length} ${plural(lines.length, 'строка', 'строки', 'строк')}`
+  return <div className="ov-history-file" data-open={open}>
+    <div className="ov-history-row">
+      <button type="button" className="ov-fold" aria-label={`Превью правки: ${file}`} aria-expanded={open} data-tip={path} onClick={() => setOpen(!open)}>
+        <ChevronRight className="chev" aria-hidden />
+      </button>
+      <button type="button" className="ov-history-name" aria-label={`Открыть файл: ${file}`} data-tip={path} onClick={() => void openChatFile(cwd, path)}>
+        <FileLabel file={file} />
+      </button>
+      {(added > 0 || removed > 0) && <span className="diff-stat num">
+        {added > 0 && <span className="add">+{added}</span>}
+        {added > 0 && removed > 0 && ' '}
+        {removed > 0 && <span className="del">−{removed}</span>}
+      </span>}
+    </div>
+    {open && <div className="ov-history-preview">
+      {lines.length > 0 && <DiffLines lines={lines.slice(0, PREVIEW_ROWS)} numbers={false} label={file} />}
+      <div className="ov-history-more">
+        <span className="muted num">{lines.length > PREVIEW_ROWS ? `${PREVIEW_ROWS} из ${count}` : count}</span>
+        <button type="button" className="link-file" onClick={() => void openRecordedFileDiff(cwd, path, edits.map(({ sessionId, messageId }) => ({ sessionId, messageId })))}>
+          Дифф на момент правки
+        </button>
+      </div>
+    </div>}
+  </div>
+}
+
+export function Changes({ list, cwd, sessions }: { list: Message[]; cwd: string; sessions?: Session[] }) {
   const files = useMemo(() => {
-    const map = new Map<string, { file: string; added: number; removed: number }>()
+    const map = new Map<string, RecordedFile>()
+    const dirs = new Map(sessions?.map((s) => [s.id, s.cwd]))
+    const root = normPath(cwd)
     for (const m of list) {
-      const e = m.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
-      if (!e || SERVICE_FILE.test(e.file)) continue
-      const k = normPath(e.file)
-      const cur = map.get(k) ?? { file: e.file, added: 0, removed: 0 }
-      map.set(k, { ...cur, added: cur.added + e.added, removed: cur.removed + e.removed })
+      const input = m.kind === 'tool' && m.tool?.status !== 'error' ? m.tool?.input : null
+      const name = fileEditPath(input)
+      if (!name || SERVICE_FILE.test(name)) continue
+      const absolute = /^(?:[A-Za-z]:|[\\/])/.test(name) ? name : `${dirs.get(m.sessionId) ?? cwd}/${name}`
+      const key = normPath(absolute)
+      const file = key.startsWith(`${root}/`) ? absolute.slice(cwd.replace(/[\\/]+$/, '').length + 1) : absolute
+      const entry = map.get(key) ?? { file, path: absolute, edits: [] }
+      entry.edits.push({ input, sessionId: m.sessionId, messageId: m.id })
+      map.set(key, entry)
     }
     return [...map.values()]
-  }, [list])
-  const root = normPath(cwd)
-  const rel = (f: string) => (normPath(f).startsWith(`${root}/`) ? f.slice(cwd.replace(/[\\/]+$/, '').length + 1) : f)
-  return (
-    <section className="wpanel-section">
-      <h3>Изменения{files.length > 0 && <span className="muted num">{files.length}</span>}</h3>
-      {files.length === 0 ? <p className="muted">Файлы не менялись.</p> : (
-        <div className="ov-list">
-          {files.map((f) => (
-            <button key={f.file} type="button" className="ov-row" onClick={() => void openChatFileDiff(cwd, f.file)} data-tip={`Открыть дифф ${f.file}`}>
-              <span className="ellipsis grow"><span className="muted">{rel(f.file).slice(0, -basename(f.file).length)}</span>{basename(f.file)}</span>
-              <span className="diff-stat num"><span className="add">+{f.added}</span> <span className="del">−{f.removed}</span></span>
-            </button>
-          ))}
-        </div>
-      )}
-    </section>
-  )
+  }, [list, cwd, sessions])
+  return <section className="wpanel-section ov-history">
+    <Disclosure summary={<><strong>История правок чата</strong><span className="muted num">{files.length}</span></>}>
+      {files.length ? <PagedList items={files} search={{ label: 'Имя или путь файла', text: (f) => f.path }}
+        render={(f) => <FileHistory key={f.path} entry={f} cwd={cwd} />} />
+        : <p className="muted">В чате нет записей о правках.</p>}
+    </Disclosure>
+  </section>
 }
 
 const EVENT_ICON: Record<ChatEvent['kind'], typeof User> = {
@@ -210,7 +448,7 @@ const HHMM = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digi
 const hhmm = (at: number) => HHMM.format(at)
 
 function Timeline({ list, kids, sessionId, sessions }: { list: Message[]; kids: Session[]; sessionId: string; sessions: Session[] }) {
-  const events = useMemo(() => timeline(list, kids), [list, kids])
+  const events = useMemo(() => timeline(list, kids).reverse(), [list, kids])
   const who = (e: ChatEvent) => {
     switch (e.kind) {
       case 'user': return 'Вы'
@@ -228,13 +466,11 @@ function Timeline({ list, kids, sessionId, sessions }: { list: Message[]; kids: 
     }
   }
   return (
-    <section className="wpanel-section">
-      <h3>Хронология</h3>
-      {events.length === 0 ? <p className="muted">Пока пусто.</p> : (
-        <ol className="ov-events">
-          {events.map((e) => <TimelineRow key={e.key} e={e} who={who(e)} sessionId={sessionId} />)}
-        </ol>
-      )}
+    <section className="wpanel-section ov-timeline">
+      <Disclosure summary={<><strong>Хронология</strong><span className="muted num">{events.length}</span></>}>
+        <PagedList items={events} search={{ label: 'Поиск по событиям', text: (e) => `${who(e)} ${e.text} ${hhmm(e.at)}` }}
+          render={(e) => <TimelineRow key={e.key} e={e} who={who(e)} sessionId={sessionId} />} />
+      </Disclosure>
     </section>
   )
 }
@@ -244,13 +480,11 @@ const TimelineRow = memo(function TimelineRow({ e, who, sessionId }: { e: ChatEv
   const Icon = EVENT_ICON[e.kind]
   const go = () => (e.messageId ? gotoMessage(sessionId, e.messageId) : e.sessionId && openSession(e.sessionId))
   return (
-    <li>
-      <button type="button" className="ov-event" data-k={e.kind} onClick={go} data-tip={fullTime(e.at)}>
+      <button type="button" className="ov-event" data-k={e.kind} onClick={go} data-tip={`${fullTime(e.at)} · ${who}${e.text ? `\n${e.text}` : ''}`}>
         <span className="muted num">{hhmm(e.at)}</span>
         <Icon aria-hidden />
         <span className="ellipsis"><strong>{who}</strong>{e.text && <span className="muted"> · {e.text}</span>}</span>
       </button>
-    </li>
   )
 }, (p, n) => p.who === n.who && p.sessionId === n.sessionId && p.e.key === n.e.key && p.e.kind === n.e.kind && p.e.at === n.e.at &&
   p.e.text === n.e.text && p.e.messageId === n.e.messageId && p.e.sessionId === n.e.sessionId) // events are rebuilt on each change: compare what is drawn

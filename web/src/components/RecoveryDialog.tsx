@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react'
 import { api, errorText, tryApi } from '../api'
-import { closeDialog, setState, toast, useStore } from '../store'
+import { closeDialog, openSession, setState, toast, useStore } from '../store'
 import { ago, basename, plural } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
+import { loadRecovery } from '../lib/recovery'
 import type { RecoveryItem } from '../types'
 import { StatusIcon } from './bits'
 import { Modal } from './ui/Dialog'
-import { Button, Checkbox, MenuButton } from './ui'
+import { Checkbox, MenuButton } from './ui'
 import { Ellipsis } from 'lucide-react'
 
 const REASON: Record<RecoveryItem['reason'], string> = { reboot: 'Перезагрузка ПК', harness_restart: 'Перезапуск harness', crash: 'Сбой' }
@@ -19,7 +20,7 @@ export function RecoveryDialog() {
   const tasks = useStore((s) => s.tasks)
   // The rows as the dialog opened: resumed ones stay (their status turns «работает» live), dismissed ones go.
   const [items, setItems] = useState(() => recovery?.sessions ?? [])
-  const [picked, setPicked] = useState<Set<string>>(() => new Set(items.filter(preChecked).map((s) => s.id)))
+  const [picked, setPicked] = useState<Set<string>>(() => new Set((items.length === 1 ? items : items.filter(preChecked)).map((s) => s.id)))
   const [message, setMessage] = useState(() => loadDraft<string>('recovery:message') ?? recovery?.message ?? '')
   const [resumed, setResumed] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
@@ -41,12 +42,20 @@ export function RecoveryDialog() {
       const { resumed: ids } = await api<{ resumed: string[] }>('POST', '/recovery/resume', { sessionIds: rows.map((s) => s.id), message: message.trim() || undefined })
       setResumed((r) => new Set([...r, ...ids]))
       saveDraft('recovery:message', null)
-      toast(`Продолжено ${ids.length} ${plural(ids.length, 'сессия', 'сессии', 'сессий')}`, 'ok')
+      if (!ids.length) {
+        closeDialog()
+        await loadRecovery(false)
+        if (rows.length === 1) openSession(rows[0].id)
+        toast('Состояние уже изменилось. Проверьте последний ход в чате.', 'info')
+        return
+      }
       setState((s) => {
-        const rest = s.recovery?.sessions.filter((x) => !rows.some((c) => c.id === x.id)) ?? []
+        const rest = s.recovery?.sessions.filter((x) => !ids.includes(x.id)) ?? []
         return { recovery: rest.length ? { ...s.recovery!, sessions: rest } : null }
       })
       closeDialog() // the rest (if any) stays under «Прерванные» in the inbox
+      if (ids.length === 1) openSession(ids[0])
+      else toast(`Передано на продолжение: ${ids.length}`, 'ok')
     } catch (e) {
       toast(`Не удалось продолжить: ${errorText(e)}`, 'error')
     } finally {
@@ -56,10 +65,9 @@ export function RecoveryDialog() {
 
   return (
     <Modal
-      title="Восстановление сессий"
-      submitLabel={left.length ? `Продолжить выбранные (${chosen.length})` : 'Готово'}
-      cancelLabel="Закрыть"
-      extraAction={left.length > 0 && <Button size="lg" disabled={busy} onClick={() => void resume(left)}>Продолжить все</Button>}
+      title="Вернуться к работе"
+      submitLabel={left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
+      cancelLabel="Позже"
       focusSubmit
       busy={busy}
       disabled={left.length > 0 && !chosen.length}
@@ -67,7 +75,8 @@ export function RecoveryDialog() {
       onClose={closeDialog}
       onSubmit={() => (left.length ? void resume(chosen) : closeDialog())}
     >
-      <p className="muted" style={{ marginTop: -6 }}>{reasons ? `${reasons}: ` : ''}эти агенты прервались посреди хода. Сообщение ниже уйдёт всем в списке или только отмеченным; прерванных субагентов каждый агент продолжит или остановит сам. Через «…» можно убрать строку из списка.</p>
+      <p className="muted">{reasons ? `${reasons}. ` : ''}В этих чатах осталась незавершённая работа. История и рабочие деревья сохранены.</p>
+      {left.length > 1 && <Checkbox checked={chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map((it) => it.id) : []))}>Выбрать все</Checkbox>}
       <ul className="recovery-list">
         {items.map((it) => {
           const s = sessions.find((x) => x.id === it.id)
@@ -78,32 +87,35 @@ export function RecoveryDialog() {
               <Checkbox checked={done || picked.has(it.id)} disabled={done} onChange={(v) => toggle(it.id, v)}>
                 <span className="recovery-title">
                   {s ? <StatusIcon session={s} /> : null}
-                  <strong className="ellipsis">{it.title}</strong>
+                  <strong className="ellipsis" title={it.title}>{task?.title || it.title}</strong>
                   {task && <span className="chip chip-mono">{task.externalId ?? task.id}</span>}
                 </span>
               </Checkbox>
               <span className="recovery-meta">
-                <span className="mono ellipsis" data-tip={it.cwd}>{basename(it.cwd)}</span>
+                <span className="mono ellipsis" data-tip={it.cwd}>{basename(s?.worktreePath || it.cwd)}{s?.branch ? ` · ${s.branch}` : ''}</span>
                 {it.interrupted === false ? <span className="ellipsis">сам не прерван</span>
                   : it.lastActivity && <span className="ellipsis">прервано на: <span className="mono">{it.lastActivity}</span></span>}
                 <span className="num">{ago(it.at)}</span>
               </span>
               {!!it.subagents?.length && (
                 <span className="recovery-meta muted" data-tip={it.subagents.map((x) => x.title).join('\n')}>
-                  +{it.subagents.length} {plural(it.subagents.length, 'прерванный субагент', 'прерванных субагента', 'прерванных субагентов')}: продолжит или остановит сам агент
+                  {it.subagents.length} {plural(it.subagents.length, 'исполнитель', 'исполнителя', 'исполнителей')} у координатора
                 </span>
               )}
               {done ? <span className="recovery-state">продолжена</span>
-                : <MenuButton label={`Действия: ${it.title}`} icon={<Ellipsis />} align="right" items={[{ label: 'Не продолжать, убрать из списка', onSelect: () => void dismiss(it.id) }]} />}
+                : <MenuButton label={`Действия: ${it.title}`} icon={<Ellipsis />} align="right" items={[
+                  { label: 'Посмотреть переписку', onSelect: () => { closeDialog(); openSession(it.id) } },
+                  { label: 'Убрать из восстановления', onSelect: () => void dismiss(it.id) },
+                ]} />}
             </li>
           )
         })}
       </ul>
       {left.length > 0 && (
-        <label className="field">
-          <span>Сообщение агентам</span>
-          <textarea className="textarea" rows={3} value={message} onChange={(e) => edit(e.target.value)} />
-        </label>
+        <details className="recovery-instruction">
+          <summary>Инструкция при продолжении</summary>
+          <textarea aria-label="Инструкция при продолжении" className="textarea" rows={3} value={message} onChange={(e) => edit(e.target.value)} />
+        </details>
       )}
     </Modal>
   )

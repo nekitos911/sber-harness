@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Square, Trash2, TriangleAlert } from 'lucide-react'
+import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
-import { closeTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, toast, useFeature, useStore, upsertSession } from '../store'
-import { loadMessages, loadSubagents } from '../ws'
+import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
+import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
+import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
 import { basename, normPath, plural, ROLE } from '../lib/format'
 import { useGit } from '../lib/git'
 import { useCliLive, useCountdown, useElapsed, useStartingLabel } from '../lib/live'
@@ -14,27 +15,31 @@ import { Branch, Loading, Skeleton, StatusIcon, statusText } from '../components
 import { MenuButton, PointMenu, type MenuItem } from '../components/ui/Menu'
 import { openFile, REVEAL } from '../components/WorktreeMenu'
 import { isMac } from '../lib/keys'
-import { Button, Chip, IconButton, Popover } from '../components/ui'
+import { Button, Dialog, IconButton, Popover } from '../components/ui'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
 import { BranchPicker } from '../components/pickers/BranchPicker'
+import { ChatFailure } from '../components/chat/ChatFailure'
 import { MessageItem } from '../components/chat/MessageItem'
 import { ActivityLine, buildItems, StallBanner, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { isMcpStatus, mcpServers } from '../lib/toolRun'
 import { sessionVisualState } from '../lib/sessionState'
 import { ownerWorkspace } from '../lib/actions'
-import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, unseenDone, unseenReply } from '../lib/sessionActions'
+import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
+import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { Composer } from '../components/chat/Composer'
+import { QuestionDock, questionSettled } from '../components/chat/Attention'
 import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
 import { Markdown } from '../components/Markdown'
-import { arrived, dropOutgoing, retryOutgoing, useOutbox, type Outgoing } from '../lib/outbox'
+import { arrived, cancelOutgoing, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
 import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
-import { descendants, firstTask } from '../lib/overview'
+import { useCompact } from '../lib/useMedia'
+import { chatDisplayTitle, descendants } from '../lib/overview'
 import { chatTask, TaskFold } from '../components/panel/OverviewTab'
 
-const PAGE = 100 // messages drawn at first; scrolling up brings the next page (opening a 800-message chat drew 200 at once)
+type ScrollAnchor = { id: string; offset: number }
 const PLACEHOLDER = { status: 'idle', phase: null, lastActivityAt: 0 } as Session // hooks run before the session is known
 const EMPTY: Message[] = []
 
@@ -60,13 +65,35 @@ function InterruptedBar({ session }: { session: Session }) {
 }
 
 export function ChatView({ id, active }: { id: string; active: boolean }) {
+  const rootId = useStore((s) => sessionContinuityId(s.sessions, id))
+  return <LogicalChatView key={rootId} id={rootId} active={active} />
+}
+
+function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const session = useStore((s) => s.sessions.find((x) => x.id === id))
+  const conn = useStore((s) => s.conn)
+  const compressCommand = useStore((s) => s.agents.find((agent) => agent.id === session?.agent)?.compressCommand) ?? '/compress'
   const messages = useStore((s) => s.messages[id])
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [limit, setLimit] = useState(PAGE)
+  const meta = useStore((s) => s.transcripts[id])
+  const [history, setHistory] = useState<MessagePage | null>(null)
+  const [paging, setPaging] = useState(false)
+  const [pageError, setPageError] = useState<string | null>(null)
+  const operation = useRef(0)
+  const initialScroll = useRef<ScrollAnchor | null | undefined>(undefined)
+  if (initialScroll.current === undefined) initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
+  const [jumpTarget, setJumpTarget] = useState<{ id: string } | null>(null)
   const [log, setLog] = useState<string | null>(null)
   const outbox = useOutbox()
   const chatRoot = useRef<HTMLDivElement>(null)
+  const focusAfterRecovery = useRef(false)
+  const recoveryState = session?.acpRecovery?.state
+  useEffect(() => {
+    if (!active || recoveryState === 'running' || recoveryState === 'required' || !focusAfterRecovery.current) return
+    focusAfterRecovery.current = false
+    const target = recoveryState === 'exhausted' ? '.chat-failure-main button' : '.composer-input'
+    chatRoot.current?.querySelector<HTMLElement>(target)?.focus()
+  }, [active, recoveryState])
   const [find, setFind] = useState(0) // 0: no find bar; each Ctrl+F counts up (the bar's input takes focus again)
   // Ctrl/⌘+F finds in this chat when the focus is in it (or nowhere); elsewhere the key stays the browser's / the panel's
   useEffect(() => {
@@ -98,7 +125,7 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
   }, [])
   // Opening (or coming back to) a chat starts at «Новое» when something unread is there, else at the bottom.
   const restored = useRef(false)
-  const anchor = useRef<number | null>(null) // distance from the bottom kept while older messages are added on top
+  const anchor = useRef<ScrollAnchor | null>(null)
   const seenKey = `seen:${id}`
   // «НОВОЕ» marks what arrived while the chat was not on screen: last read time, taken when it is shown.
   const [mark, setMark] = useState(() => ({ since: loadDraft<number>(seenKey), at: Date.now() }))
@@ -112,18 +139,21 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
     const el = scroller.current
     if (!active || !el || !transcript.current) return
     const ro = new ResizeObserver(() => {
-      if (stick.current) el.scrollTop = el.scrollHeight
+      if (stick.current && !history && !initialScroll.current) el.scrollTop = el.scrollHeight
       syncBottom(el)
     })
     ro.observe(el)
     ro.observe(transcript.current)
     return () => ro.disconnect()
-  }, [active, session?.id, syncBottom])
+  }, [active, session?.id, history, syncBottom])
   // Sending always goes to the bottom, wherever the user had scrolled.
   useEffect(() => {
     const on = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== id) return
       const el = scroller.current
+      operation.current++
+      setPaging(false)
+      setHistory(null)
       stick.current = true
       setAtBottom(true)
       if (el) el.scrollTop = el.scrollHeight
@@ -137,29 +167,52 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
   useEffect(() => { if (subagentsOn) void loadSubagents(id) }, [id, subagentsOn])
 
   useEffect(() => {
-    if (messages) return
+    if (messages || !active) return
     setLoadError(null)
     loadMessages(id).catch((e) => setLoadError(errorText(e)))
-  }, [id, messages])
+  }, [id, messages, active])
 
-  const list = messages ?? EMPTY
+  const tail = messages ?? EMPTY
+  const list = useMemo(() => {
+    if (!history) return tail
+    const live = new Map([...(meta?.refs ?? []), ...tail].map((m) => [m.id, m]))
+    return history.items.map((m) => live.get(m.id) ?? m)
+  }, [tail, history, meta?.refs])
+  const questions = useMemo(() => [...new Map([...(meta?.refs ?? []), ...tail]
+    .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && !questionSettled(m.question)), [meta?.refs, tail])
+  const before = history ? history.before : meta?.before ?? null
+  const after = history && (history.after ?? (history.items.at(-1)?.id !== tail.at(-1)?.id ? history.items.at(-1)?.id : null))
+  const idSet = useMemo(() => new Set(list.map((m) => m.id)), [list])
+  const detachedRefs = (meta?.refs ?? []).filter((m) => !idSet.has(m.id) &&
+    (pendingMessage(m) || (session?.waitingFor === 'answer' && isHistoryAsk(m))))
+  useEffect(() => { if (active && conn === 'open') reconcileOutbox(id) }, [id, conn, active])
+  const routingPending = outbox.some((o) => outboxSessionId(o) === id && watchesRouting(o))
+  useEffect(() => {
+    if (!routingPending || !active || conn !== 'open') return
+    const timer = window.setInterval(() => reconcileOutbox(id), 3500)
+    return () => window.clearInterval(timer)
+  }, [id, conn, active, routingPending])
+  useEffect(() => { if (session) syncOutbox(tail, session) }, [tail, session, outbox])
   // A turn whose answer is complete (turnClosing) reads as finished: no activity line, the header says «Работал».
   const running = session?.status === 'running' && !session.turnClosing
+  const compacting = isContextCompacting(session)
   const starting = useStartingLabel(session ?? PLACEHOLDER)
   const lastText = list.length ? list[list.length - 1].text.length : 0
-  const lastAt = list.length ? list[list.length - 1].at : 0
-  const hidden = Math.max(0, list.length - limit)
-  const visible = useMemo(() => (hidden ? list.slice(hidden) : list), [list, hidden])
-  const runningTurn = running && list.length ? list[list.length - 1].turn : null
+  const lastAt = tail.at(-1)?.at ?? 0
+  const runningTurn = compacting ? session?.compression?.turn ?? tail.at(-1)?.turn ?? null : running ? tail.at(-1)?.turn ?? null : null
+  const quietTurns = useMemo(() => quietCompactionTurns(list, compressCommand), [list, compressCommand])
   // Messages that arrive while you watch are not «new»: no mark unless something unread was already there.
-  const newSince = mark.since !== null && visible.some((m) => m.kind !== 'user' && m.at > mark.since! && m.at <= mark.at) ? mark.since : null
-  const items = useMemo(() => buildItems(visible, runningTurn, newSince, session?.lastActivityAt), [visible, runningTurn, newSince, session?.lastActivityAt])
-  const older = useMemo(() => list.slice(0, hidden).map((m) => m.text), [list, hidden]) // what the find bar may need to show
-  const reveal = useCallback((n: number) => setLimit((l) => l + n), [])
+  const newSince = mark.since !== null && list.some((m) => m.kind !== 'user' && m.at > mark.since! && m.at <= mark.at) ? mark.since : null
+  const items = useMemo(() => buildItems(list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression), [list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression])
   const cliLive = useCliLive(session ?? PLACEHOLDER) && !!session
   const [takenOver, setTakenOver] = useState(false) // «Перехватить» confirmed: this chat's messages go with force
   if (takenOver && !cliLive) setTakenOver(false) // the terminal let go: next time it takes the chat, ask again
-  const retryIn = useCountdown(session?.status === 'error' ? session.startRetryAt : null)
+  const retryIn = useCountdown(session?.startRetryAt ?? session?.revive?.due)
+  const lastError = !history && session?.status === 'error' ? tail.findLast((m) => m.kind === 'error') : null
+  const compactError = !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
+    && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryIn
+  const errorToDisplay = lastError && (quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError)
+  const dockedError = !compactError && !jumpTarget && errorToDisplay && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
   const reconnectOn = useFeature('agent-reconnect')
   const closeFind = useCallback(() => {
     setFind(0)
@@ -176,57 +229,126 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
     return () => document.removeEventListener('visibilitychange', look)
   }, [active, unseen, id])
   // Read up to here: remembered for the next «НОВОЕ» mark.
-  useEffect(() => { if (active && atBottom && stick.current && lastAt) saveDraft(seenKey, lastAt) }, [active, atBottom, lastAt, seenKey])
-  // «Показать ранее» adds messages on top: keep what the user was looking at in place.
-  useLayoutEffect(() => {
-    const el = scroller.current
-    if (el && anchor.current !== null) { el.scrollTop = el.scrollHeight - anchor.current; anchor.current = null }
-  }, [limit])
-
-  // A message to show (the task bar's «К началу», «Обзор» → «Хронология»): unfold «Показать ранее» if it is behind it,
-  // then scroll to it — or to the nearest message before it that has its own block (tool steps fold into runs).
-  const pendingGoto = useRef<string | null>(null)
-  const showMsg = (mid: string) => {
+  useEffect(() => { if (active && !history && atBottom && stick.current && lastAt) saveDraft(seenKey, lastAt) }, [active, history, atBottom, lastAt, seenKey])
+  // Keep the first visible message in place even if live output changes below it while a page is in flight.
+  const readAnchor = (el: HTMLDivElement): ScrollAnchor | null => {
+    const top = el.getBoundingClientRect().top
+    const node = [...el.querySelectorAll<HTMLElement>('[data-mid]')].find((item) => !item.closest('[inert]') && item.getBoundingClientRect().bottom > top)
+    return node?.dataset.mid ? { id: node.dataset.mid, offset: node.getBoundingClientRect().top - top } : null
+  }
+  const pendingGoto = useRef<{ id: string; offset?: number } | null>(null)
+  const showMsg = (mid: string, offset?: number) => {
     const el = scroller.current
     const col = transcript.current
     if (!el || !col) return
     let target: HTMLElement | null = null
-    for (let i = list.findIndex((m) => m.id === mid); i >= 0 && !target; i--) target = col.querySelector<HTMLElement>(`[data-mid="${CSS.escape(list[i].id)}"]`)
+    for (let i = list.findIndex((m) => m.id === mid); i >= 0 && !target; i--) {
+      const row = col.querySelector<HTMLElement>(`[data-mid="${CSS.escape(list[i].id)}"]`)
+      if (row && !row.closest('[inert]')) target = row
+    }
     if (!target) { el.scrollTop = 0; return }
     const t = target
-    t.scrollIntoView({ block: 'start' })
-    requestAnimationFrame(() => t.scrollIntoView({ block: 'start' })) // off-screen blocks get their real height on the first jump
-    t.dataset.flash = ''
-    window.setTimeout(() => { delete t.dataset.flash }, 1200)
+    const token = operation.current
+    const move = () => {
+      if (token !== operation.current || !el.contains(t)) return
+      if (t.closest('.tool-steps')) t.scrollIntoView({ block: 'nearest' })
+      el.scrollTop += t.getBoundingClientRect().top - el.getBoundingClientRect().top - (offset ?? 0)
+      syncBottom(el)
+    }
+    move()
+    // Off-screen message blocks replace their estimated height on the next layout.
+    requestAnimationFrame(() => { move(); requestAnimationFrame(move) })
+    if (offset === undefined) {
+      t.dataset.flash = ''
+      window.setTimeout(() => { delete t.dataset.flash }, 1200)
+    }
   }
-  const jump = (mid: string) => {
-    const i = list.findIndex((m) => m.id === mid)
-    if (i < 0) return
+  const jump = async (mid: string, offset?: number) => {
     stick.current = false
     setAtBottom(false)
-    if (i < hidden) { pendingGoto.current = mid; setLimit(list.length - i) } else showMsg(mid)
+    restored.current = true
+    const token = ++operation.current
+    if (list.some((m) => m.id === mid)) {
+      setPaging(false)
+      pendingGoto.current = { id: mid, offset }
+      setJumpTarget({ id: mid })
+      return
+    }
+    setPaging(true)
+    setPageError(null)
+    try {
+      const page = await fetchMessagePage(id, { around: mid })
+      if (token !== operation.current) return
+      pendingGoto.current = { id: mid, offset }
+      setJumpTarget({ id: mid })
+      setHistory(page)
+    } catch (e) {
+      if (token === operation.current && offset === undefined) toast(errorText(e), 'error')
+      if (token === operation.current && offset !== undefined) {
+        setHistory(null)
+        stick.current = true
+        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
+      }
+    } finally {
+      if (token === operation.current) setPaging(false)
+    }
   }
   const jumpRef = useRef(jump)
   jumpRef.current = jump
+  const jumpToMessage = useCallback((mid: string) => { void jumpRef.current(mid) }, [])
+  const findInHistory = useCallback((query: string) => searchTranscript(id, query), [id])
   useLayoutEffect(() => {
-    if (pendingGoto.current === null) return
-    const mid = pendingGoto.current
+    const target = pendingGoto.current
+    const saved = anchor.current
     pendingGoto.current = null
-    showMsg(mid)
-  }, [limit]) // eslint-disable-line react-hooks/exhaustive-deps
+    anchor.current = null
+    if (target) showMsg(target.id, target.offset)
+    else if (saved) showMsg(saved.id, saved.offset)
+  }, [history, jumpTarget]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const on = (e: Event) => {
       const d = (e as CustomEvent<{ sessionId: string; messageId: string }>).detail
-      if (d?.sessionId === id) jumpRef.current(d.messageId)
+      if (d?.sessionId === id) jumpToMessage(d.messageId)
     }
     window.addEventListener('harness:goto', on)
-    return () => window.removeEventListener('harness:goto', on)
-  }, [id])
+    return () => { operation.current++; window.removeEventListener('harness:goto', on) }
+  }, [id, jumpToMessage])
+
+  useEffect(() => {
+    if (active) return
+    operation.current++
+    if (history) {
+      initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
+      setHistory(null)
+    }
+    setPaging(false)
+  }, [active, history, id])
+
+  useEffect(() => {
+    if (!active || !messages || !initialScroll.current) return
+    const saved = initialScroll.current
+    initialScroll.current = null
+    if (typeof saved.id === 'string') void jumpRef.current(saved.id, saved.offset)
+  }, [active, messages])
+
+  const persistScroll = (el: HTMLDivElement) => {
+    if (el.clientHeight && !initialScroll.current) {
+      saveDraft(`scroll:${id}`, stick.current && !after ? null : readAnchor(el))
+    }
+  }
+  const persistRef = useRef(persistScroll)
+  persistRef.current = persistScroll
+  const scrollTimer = useRef(0)
+  useEffect(() => {
+    const pagehide = () => { if (active && scroller.current) persistRef.current(scroller.current) }
+    window.addEventListener('pagehide', pagehide)
+    return () => { window.clearTimeout(scrollTimer.current); window.removeEventListener('pagehide', pagehide) }
+  }, [active])
 
   // Follow new output unless the user scrolled up to read.
   useLayoutEffect(() => {
     const el = scroller.current
-    if (!el || !active) return
+    if (!el || !active || initialScroll.current || history) return
     if (!restored.current && list.length) {
       restored.current = true
       const mark = el.querySelector<HTMLElement>('.new-divider')
@@ -239,19 +361,19 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
       stick.current = true
     }
     if (stick.current) el.scrollTop = el.scrollHeight
-  }, [list.length, lastText, active, running, id, newSince, syncBottom])
+  }, [list.length, lastText, active, running, id, newSince, history, syncBottom])
 
   // scrolled near the top: the next page comes by itself (the button stays for the keyboard and screen readers)
   const olderBtn = useRef<HTMLButtonElement>(null)
-  const more = hidden > 0
+  const more = !!before
   useEffect(() => {
     const el = olderBtn.current
     const root = scroller.current
-    if (!active || !more || !el || !root) return
+    if (!active || !more || paging || pageError || !el || !root) return
     const io = new IntersectionObserver((es) => { if (restored.current && es.some((e) => e.isIntersecting)) olderBtn.current?.click() }, { root, rootMargin: '400px 0px 0px 0px' })
     io.observe(el)
     return () => io.disconnect()
-  }, [active, more, limit])
+  }, [active, more, before, paging, pageError])
 
   // the chat's right-click menu (hooks before the early return below)
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null)
@@ -259,13 +381,18 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
 
   if (!session) return <Loading label="Загрузка сессии…" />
   // sent from this chat and not in it yet (or refused): shown at the end at once
-  const outgoing = outbox.filter((o) => o.sessionId === id && (!!o.error || !arrived(o, list, session)))
+  const outgoing = outbox.filter((o) => outboxSessionId(o) === id && (o.cancelling || !arrived(o, tail, session)))
 
   const toBottom = () => {
     const el = scroller.current
     if (!el) return
+    operation.current++
+    setPaging(false)
+    setHistory(null)
+    setPageError(null)
+    stick.current = true
+    setAtBottom(true)
     el.scrollTop = el.scrollHeight
-    syncBottom(el)
   }
 
   const showLog = async () => {
@@ -281,7 +408,6 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
   const chatMenu = (): MenuItem[] => {
     const picked = window.getSelection()?.toString() ?? ''
     const copyText = (text: string, what: string) => void navigator.clipboard.writeText(text).then(() => toast(`Скопировано: ${what}`, 'ok'), () => toast('Буфер обмена недоступен', 'error'))
-    const tab = `s:${session.id}`
     return [
       ...(picked.trim() ? [{ label: 'Копировать', icon: <Copy />, onSelect: () => copyText(picked, 'выделенное') }] : []),
       { label: 'Найти в чате', icon: <Search />, hint: `${isMac ? '⌘' : 'Ctrl'}+F`, onSelect: () => setFind((n) => n + 1) },
@@ -292,7 +418,7 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
       { label: 'Копировать ID сессии', icon: <Copy />, divider: true, onSelect: () => copyText(session.id, session.id) },
       { label: 'Копировать путь папки', icon: <Copy />, onSelect: () => copyText(session.cwd, session.cwd) },
       ...(openOn ? [{ label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(session.cwd, 'reveal') }] : []),
-      { label: 'Закрыть вкладку', icon: <X />, danger: true, divider: true, hint: `${isMac ? '⌘' : 'Ctrl'}+W`, onSelect: () => { closeTab(session.worktreePath || session.cwd, tab); closeTab(session.cwd, tab) } },
+      { label: 'Закрыть вкладку', icon: <X />, danger: true, divider: true, hint: `${isMac ? '⌘' : 'Ctrl'}+W`, onSelect: () => closeSessionTab(session.id) },
     ]
   }
   const takeOver = () => openDialog({
@@ -301,10 +427,25 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
     onConfirm: () => setTakenOver(true),
   })
 
-  const showOlder = () => {
-    const el = scroller.current
-    anchor.current = el ? el.scrollHeight - el.scrollTop : null
-    setLimit(limit + PAGE)
+  const showPage = async (direction: 'before' | 'after') => {
+    const edge = direction === 'before' ? before : after
+    if (!edge || paging) return
+    const token = ++operation.current
+    setPaging(true)
+    setPageError(null)
+    try {
+      const page = await fetchMessagePage(id, { [direction]: edge })
+      if (token !== operation.current) return
+      const el = scroller.current
+      anchor.current = el ? readAnchor(el) : null
+      stick.current = false
+      setAtBottom(false)
+      setHistory(mergePages(history ?? { items: list, offset: meta?.offset ?? 0, before, after: null }, page, direction))
+    } catch (e) {
+      if (token === operation.current) setPageError(errorText(e))
+    } finally {
+      if (token === operation.current) setPaging(false)
+    }
   }
 
   return (
@@ -319,11 +460,16 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
       )}
 
       {/* its own row above the find bar's anchor: the bar never covers the find bar or the messages */}
-      <TaskBar session={session} list={list} onTop={() => list[0] && jump(list[0].id)} />
-      {find > 0 && <FindBar root={transcript} focusKey={find} older={older} reveal={reveal} onClose={closeFind} />}
+      <TaskBar session={session} first={meta?.first ?? null} onTop={() => meta?.first && jumpToMessage(meta.first.id)} />
+      {active && find > 0 && <FindBar root={transcript} focusKey={find} search={findInHistory} jump={jumpToMessage} onClose={closeFind} />}
       <PointMenu at={menuAt} onClose={() => setMenuAt(null)} items={menuAt ? chatMenu() : []} label="Чат" />
       {/* right click in the chat (as in Orca): an inner card with its own menu (a file) has handled it already */}
-      <div className="chat-scroll" ref={scroller} tabIndex={-1} onScroll={(e) => syncBottom(e.currentTarget)}
+      <div className="chat-scroll" ref={scroller} tabIndex={-1} onScroll={(e) => {
+        const el = e.currentTarget
+        syncBottom(el)
+        window.clearTimeout(scrollTimer.current)
+        scrollTimer.current = window.setTimeout(() => { if (el.isConnected) persistRef.current(el) }, 180)
+      }}
         onContextMenu={(e) => { if (e.defaultPrevented || (e.target as HTMLElement).closest('a, input, textarea')) return; e.preventDefault(); setMenuAt({ x: e.clientX, y: e.clientY }) }}>
         <div className="chat-col" ref={transcript} role="log" aria-live="polite" aria-relevant="additions">
           {!messages && !loadError && <Skeleton rows={6} label="Загрузка истории…" />}
@@ -335,55 +481,59 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
           )}
           {messages && list.length === 0 && (
             <div className="empty chat-empty">
-              <MessageSquare className="empty-icon" aria-hidden />
-              <h2>Опишите задачу агенту</h2>
-              <p><kbd>Enter</kbd> отправляет, <kbd>Shift</kbd>+<kbd>Enter</kbd> переносит строку. Файлы добавляются через @, команды через /.</p>
+              <h2>{session.virtual ? 'Сообщений пока нет' : 'Опишите задачу агенту'}</h2>
+              {!session.virtual && (!cliLive || takenOver) && (
+                <Button size="sm" onClick={() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus()}>
+                  Написать сообщение
+                </Button>
+              )}
             </div>
           )}
-          {hidden > 0 && (
-            <button ref={olderBtn} type="button" className="btn btn-ghost btn-sm chat-older" onClick={showOlder}>
-              Показать ранее ({hidden})
+          {detachedRefs.map((m) => <MessageItem key={m.id} m={m} />)}
+          {pageError && <p className="muted" role="status">{pageError}</p>}
+          {before && (
+            <button ref={olderBtn} type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('before')}>
+              {paging ? 'Загрузка…' : 'Показать ранее'}
             </button>
           )}
           {items.map((it) => {
             switch (it.kind) {
-              case 'msg': return <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
-              case 'tools': return <ToolRun key={it.key} msgs={it.msgs} cwd={session.cwd} live={running} />
+              case 'msg': return dockedError?.id === it.m.id ? null :
+                <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
+              case 'tools': return <ToolRun key={it.key} msgs={it.msgs} cwd={session.cwd} live={running} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
               case 'files': return <TurnFiles key={it.key} msgs={it.msgs} cwd={session.cwd} />
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
+              case 'compacted': return <div key={it.key} className="chat-compacted">Команда сжатия завершена</div>
             }
           })}
-          {outgoing.map((o) => <OutgoingItem key={o.id} o={o} />)}
-          {running && session.phase === 'auth' ? <AuthCard session={session} messages={list} />
-            : running && <ActivityLine session={session} list={list} starting={starting} />}
+          {after && <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('after')}>Показать следующие</button>}
+          {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
+          {running && session.phase === 'auth' ? <AuthCard session={session} messages={tail} />
+            : compacting ? <div className="chat-compacting" role="status"><LoaderCircle className="spinner" aria-hidden />Сжимаем контекст…</div>
+              : running && <ActivityLine session={session} list={tail} starting={starting} />}
         </div>
       </div>
 
       <div className="chat-bottom">
-        {!atBottom && (
+        {(!atBottom || after) && (
           <button type="button" className="btn to-bottom" onClick={toBottom}>
             <ArrowDown />
             к последнему
           </button>
         )}
         <div className="chat-col">
-          <WorkersPanel sessionId={id} />
           {sessionVisualState(session) === 'stalled' && <StallBanner session={session} />}
           <SlowStartHint session={session} />
           {session.interrupted && session.status !== 'running' && <InterruptedBar session={session} />}
-          {session.status === 'error' && (
-            <div className="chat-alert" role="alert">
-              <span className="chat-alert-text">{retryIn > 0 ? `Агент не запустился вовремя. Повторю запуск сам через ${retryIn} с` : errorLine(session, list)}</span>
-              <span className="chat-alert-actions">
-                {reviveOn && <button type="button" className="btn btn-sm btn-primary" onClick={() => void tryApi('POST', `/sessions/${session.id}/revive`)} data-tip="Продолжить с того места, где оборвался"><RotateCcw />Повторить</button>}
-                <button type="button" className="btn btn-sm" onClick={() => void showLog()}>Лог</button>
-                {reconnect && <button type="button" className="btn btn-sm" onClick={reconnect} data-tip="Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится"><PlugZap />Переподключить MCP</button>}
-                <button type="button" className="btn btn-sm" onClick={reset} data-tip={NEW_CLI_SESSION_TIP}>Новая сессия CLI</button>
-              </span>
-            </div>
+          {(session.continuedTo || session.acpRecovery || (session.status === 'error' && !compactError) || retryIn > 0) && (
+            <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError} retryIn={retryIn}
+              reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
           )}
-          {session.archived ? (
+          {!session.continuedTo && !session.archived && !session.virtual && (!cliLive || takenOver)
+            && <QuestionDock key={id} sessionId={id} questions={questions} />}
+          {active && <WorkersPanel sessionId={id} />}
+          {session.continuedTo ? null : session.archived ? (
             <div className="virtual-bar">
               <span>Чат в архиве: только чтение.</span>
               <button type="button" className="btn btn-sm" onClick={() => void archiveSession(session, false)}>Вернуть из архива</button>
@@ -407,11 +557,10 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
 }
 
 /** Above the transcript: the chat's original task in one line; unfolded (remembered per chat) its whole text. */
-function TaskBar({ session, list, onTop }: { session: Session; list: Message[]; onTop: () => void }) {
+function TaskBar({ session, first, onTop }: { session: Session; first: Message | null; onTop: () => void }) {
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
   const key = `taskbar:${session.id}`
   const [open, setOpen] = useState(() => !!loadDraft<boolean>(key))
-  const first = firstTask(list)
   const t = useMemo(() => (first ? chatTask(first, task) : null), [first, task])
   if (!t?.head) return null
   return (
@@ -422,47 +571,81 @@ function TaskBar({ session, list, onTop }: { session: Session; list: Message[]; 
 }
 
 /** A message on its way (or refused): the person's bubble at once, «Отправляется…», else the error and «Повторить». */
-function OutgoingItem({ o }: { o: Outgoing }) {
+function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
   const { text, paths } = splitAttachments(o.text)
+  const routedDelivery = useStore((s) => s.features.includes('routed-delivery'))
+  const target = useStore((s) => o.targetId && s.sessions.find((session) => session.id === sessionContinuityId(s.sessions, o.targetId!)))
+  const elsewhere = target && target.id !== outboxSessionId(o)
+  const waitsForCompaction = target ? isContextCompacting(target) : compacting
+  const routingText = o.routingStatus === 'pending' ? 'Выбираем чат для сообщения'
+    : o.routingStatus === 'selection_required' ? o.routingReason ?? 'Уточните, какую работу продолжить'
+      : o.routingStatus === 'interrupted' ? 'Выбор чата прервался до отправки'
+        : o.routingStatus === 'rejected' ? 'Маршрут отклонён'
+          : o.routingStatus === 'unknown_delivery' ? 'Исход передачи по маршруту неизвестен · требуется сверка'
+            : o.legacyAccepted ? 'Сервер принял запрос' : null
+  const canCancel = !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
+    (!o.receipt || ['queued', 'dispatching'].includes(o.receipt.state))
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
         {paths.length > 0 && <div className="msg-from">Вложений: {paths.length}</div>}
         {text && <Markdown text={text} />}
       </div>
-      {o.error ? (
-        <div className="msg-out-state" role="alert">
-          <TriangleAlert aria-hidden />
-          <span>Не отправлено: {o.error}</span>
-          <button type="button" className="btn btn-sm" onClick={() => void retryOutgoing(o.id)}><RotateCcw />Повторить</button>
-          <IconButton size="sm" label="Убрать сообщение" icon={<X />} onClick={() => dropOutgoing(o.id)} />
-        </div>
-      ) : (
-        <div className="msg-out-state" role="status">
-          {!o.sent && <LoaderCircle className="spinner" aria-hidden />}
-          <span>{o.sent ? 'Отправлено' : 'Отправляется…'}</span>
-        </div>
-      )}
+      <div className="msg-out-state">
+        {o.checking || o.cancelling ? <LoaderCircle className="spinner" aria-hidden /> : o.error && <TriangleAlert aria-hidden />}
+        <span role="status">{o.cancelling ? 'Проверяем отмену…' : o.error ?? routingText ?? (o.receipt
+          ? o.receipt.state === 'queued' ? (waitsForCompaction ? compactionWaitLabel : deliveryWaitLabel(o.wait))
+            : o.receipt.state === 'unknown_delivery' ? 'Исход передачи неизвестен · требуется сверка'
+              : o.receipt.state === 'dispatching' ? 'Принято сервером · готовится передача'
+                : o.receipt.state === 'completed' ? 'Ход с сообщением завершён' : 'CLI начал обработку'
+          : 'Проверяем приём сообщения…')}</span>
+        {elsewhere && <button type="button" className="btn btn-sm" onClick={() => openSession(target.id)}>Открыть чат назначения</button>}
+        {o.error && !o.legacyAccepted && !o.checking && !o.cancelling && (
+          <button type="button" className="btn btn-sm" onClick={() => void retryOutgoing(o.id)}><RotateCcw />
+            {routedDelivery && !o.routingStatus && !o.receipt ? 'Проверить и повторить приём' : 'Проверить приём'}
+          </button>
+        )}
+        {(o.legacyAccepted || o.receipt?.state === 'completed') && (
+          <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
+        )}
+        {canCancel && (
+          <IconButton size="sm" label="Отменить сообщение" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />
+        )}
+      </div>
     </div>
   )
 }
 
 function ChatHeader({ session, cliLive, onLog, onReset, onReconnect, onDelete }: { session: Session; cliLive: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void }) {
   const changed = useGit(session.cwd)?.status?.files.filter((f) => !f.service).length ?? 0
-  const changesOpen = useStore((s) => s.panel && s.panelTab === 'changes')
+  const compact = useCompact()
+  const panelOpen = useStore((s) => compact ? s.panelOverlay : s.panel)
+  const changesOpen = useStore((s) => s.panelTab === 'changes') && panelOpen
   const dirsOn = useFeature('include-dirs')
   const reworkOn = useFeature('rework')
   const bindOn = useFeature('bind-task')
   const [reworkOpen, setReworkOpen] = useState(false)
+  const [dirsOpen, setDirsOpen] = useState(false)
+  const moreAnchor = useRef<HTMLDivElement>(null)
   const reworkRef = useRef<HTMLButtonElement>(null)
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
   // who started it: a sub-agent's chat says whose it is (a re-tasked reviewer once read as «исполнитель» from nowhere)
   const parent = useStore((s) => (session.parentId ? s.sessions.find((x) => x.id === session.parentId) : undefined))
   const kids = useStore((s) => descendants(s.sessions, session.id).length)
   const [title, setTitle] = useState(session.title)
+  const [editing, setEditing] = useState(false)
+  const cancelTitle = useRef(false)
   useEffect(() => setTitle(session.title), [session.title])
 
+  const displayTitle = chatDisplayTitle(title, task)
+
   const saveTitle = async () => {
+    setEditing(false)
+    if (cancelTitle.current) {
+      cancelTitle.current = false
+      setTitle(session.title)
+      return
+    }
     const t = title.trim()
     if (!t || t === session.title) { setTitle(session.title); return }
     const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { title: t })
@@ -470,71 +653,85 @@ function ChatHeader({ session, cliLive, onLog, onReset, onReconnect, onDelete }:
   }
 
   return (
-    <header className="chat-head">
-      <StatusIcon session={session} />
-      <input
-        className="chat-title"
-        aria-label="Название чата"
-        value={title}
-        onChange={(e) => setTitle(e.target.value)}
-        onBlur={() => void saveTitle()}
-        onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { setTitle(session.title); e.currentTarget.blur() } }}
-      />
-      {session.role !== 'solo' && <span className="role" data-role={session.role}>{session.ephemeral ? 'субагент' : ROLE[session.role]}</span>}
-      {parent && (
-        <button type="button" className="chip chat-parent" data-tip={`Его запустил чат «${parent.title || parent.id}»: туда приходят его результаты. Открыть`} onClick={() => openSession(parent.id)}>
-          <MessageSquare aria-hidden /><span className="ellipsis">{parent.title || parent.id}</span>
-        </button>
-      )}
-      <span className="muted nowrap">{statusText(session)}</span>
-      {task && (
-        <button type="button" className="chip chip-mono" onClick={() => openTask(task.id)} data-tip={task.title}>
-          {task.externalId ?? task.id}
-        </button>
-      )}
-      {kids > 0 && (
-        <button type="button" className="chip chat-kids" onClick={() => showPanel('overview')} data-tip="Кто что делал: субагенты, исполнители, их отчёты: вкладка «Обзор»">
-          <Bot aria-hidden />{kids} {plural(kids, 'субагент', 'субагента', 'субагентов')}
-        </button>
-      )}
-      <span className="grow" />
-      <McpChip sessionId={session.id} />
-      {dirsOn && !session.virtual && <IncludeDirs session={session} />}
-      {reworkOn && task && session.status !== 'running' && session.role !== 'reviewer' && !session.virtual && (
-        <>
-          <button ref={reworkRef} type="button" className="btn btn-sm" onClick={() => setReworkOpen(true)} data-tip="Отправить задачу агенту на доработку">
-            <Wrench />
-            Доработать
+    <header className="chat-head chat-session-head">
+      <div className="chat-identity">
+        <StatusIcon session={session} />
+        <input
+          className="chat-title"
+          aria-label="Название чата"
+          data-tip={title}
+          value={editing ? title : displayTitle}
+          onFocus={() => setEditing(true)}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={() => void saveTitle()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') e.currentTarget.blur()
+            if (e.key === 'Escape') {
+              e.stopPropagation()
+              cancelTitle.current = true
+              e.currentTarget.blur()
+            }
+          }}
+        />
+      </div>
+      <div className="chat-commands" role="group" aria-label="Действия с чатом">
+        {session.status === 'running' && (
+          <StopSessionButton sessionId={session.id} />
+        )}
+        <Button size="sm" variant="ghost" icon={<GitCompareArrows />} aria-pressed={changesOpen}
+          onClick={() => changesOpen ? setState({ panel: false, panelOverlay: false }) : showPanel('changes')}
+          tip={changesOpen ? 'Скрыть панель изменений' : 'Изменения в этом рабочем дереве'}>
+          Изменения{changed > 0 && <span className="count count-run">{changed}</span>}
+        </Button>
+        <div ref={moreAnchor}>
+          <MenuButton
+            label="Ещё действия"
+            icon={<Ellipsis />}
+            align="right"
+            items={[
+              ...(dirsOn && !session.virtual ? [{ label: 'Подключить папку к чату…', icon: <FolderPlus />,
+                hint: session.includeDirs?.length ? `Подключено: ${session.includeDirs.length}` : undefined, onSelect: () => setDirsOpen(true) }] : []),
+              ...(session.allowedTools !== undefined ? [{ label: 'Разрешения этого чата…', icon: <ShieldCheck />, onSelect: () => openDialog({ kind: 'session-perms', id: session.id }) }] : []),
+              ...(bindOn && session.kind === 'chat' && !session.taskId && !session.virtual ? [{ label: 'Привязать задачу…', icon: <Link2 />, onSelect: () => openDialog({ kind: 'bind-task', id: session.id }) }] : []),
+              { label: 'Лог агента', icon: <ScrollText />, onSelect: onLog },
+              ...(onReconnect ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
+              { label: 'Новая сессия CLI', icon: <RotateCcw />, actionKey: `restart:${session.id}`,
+                disabled: session.status === 'running', tip: session.status === 'running' ? 'Дождитесь конца хода' : NEW_CLI_SESSION_TIP, onSelect: onReset },
+              { label: 'Удалить сессию', icon: <Trash2 />, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) },
+            ]}
+          />
+        </div>
+      </div>
+      <div className="chat-context" role="group" aria-label="Контекст чата">
+        <span className="muted nowrap">{statusText(session)}</span>
+        {session.role !== 'solo' && <span className="role" data-role={session.role}>{session.ephemeral ? 'субагент' : ROLE[session.role]}</span>}
+        {task && (
+          <button type="button" className="chip chat-task chip-mono" onClick={() => openTask(task.id)} data-tip={task.title}>
+            <span className="ellipsis">{task.externalId ?? task.id}</span>
           </button>
-          <ReworkPopover task={task} anchor={reworkRef} open={reworkOpen} onClose={() => setReworkOpen(false)} />
-        </>
-      )}
-      {session.status === 'running' && (
-        <button type="button" className="btn btn-sm" onClick={() => void tryApi('POST', `/sessions/${session.id}/stop`)}>
-          <Square />
-          Стоп
-        </button>
-      )}
-      {!changesOpen && ( // the panel itself is on screen: no second «Изменения N» beside it
-        <button type="button" className="btn btn-sm" onClick={() => showPanel('changes')} data-tip="Изменения в этом рабочем дереве">
-          <GitCompareArrows />
-          Изменения
-          {changed > 0 && <span className="count count-run">{changed}</span>}
-        </button>
-      )}
-      <MenuButton
-        label="Ещё"
-        icon={<Ellipsis />}
-        align="right"
-        items={[
-          ...(session.allowedTools !== undefined ? [{ label: 'Разрешения этого чата…', icon: <ShieldCheck />, onSelect: () => openDialog({ kind: 'session-perms', id: session.id }) }] : []),
-          ...(bindOn && session.kind === 'chat' && !session.taskId && !session.virtual ? [{ label: 'Привязать задачу…', icon: <Link2 />, onSelect: () => openDialog({ kind: 'bind-task', id: session.id }) }] : []),
-          { label: 'Лог агента', icon: <ScrollText />, onSelect: onLog },
-          ...(onReconnect ? [{ label: 'Переподключить MCP', icon: <PlugZap />, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
-          { label: 'Новая сессия CLI', icon: <RotateCcw />, tip: NEW_CLI_SESSION_TIP, onSelect: onReset },
-          { label: 'Удалить сессию', icon: <Trash2 />, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) },
-        ]}
-      />
+        )}
+        {parent && (
+          <button type="button" className="chip chat-parent" data-tip={`Его запустил чат «${parent.title || parent.id}»: туда приходят его результаты. Открыть`} onClick={() => openSession(parent.id)}>
+            <MessageSquare aria-hidden /><span className="ellipsis">{parent.title || parent.id}</span>
+          </button>
+        )}
+        {kids > 0 && (
+          <button type="button" className="chip chat-kids" onClick={() => showPanel('overview')} data-tip="Субагенты и их отчёты во вкладке «Обзор»">
+            <Bot aria-hidden />{kids} {plural(kids, 'субагент', 'субагента', 'субагентов')}
+          </button>
+        )}
+        {reworkOn && task && session.status !== 'running' && session.role !== 'reviewer' && !session.virtual && (
+          <>
+            <Button ref={reworkRef} size="sm" variant="ghost" icon={<Wrench />} onClick={() => setReworkOpen(true)} tip="Отправить задачу агенту на доработку">Доработать</Button>
+            <ReworkPopover task={task} anchor={reworkRef} open={reworkOpen} onClose={() => setReworkOpen(false)} />
+          </>
+        )}
+        <McpChip sessionId={session.id} />
+      </div>
+      {dirsOpen && <IncludeDirs session={session} title={displayTitle} onClose={() => {
+        setDirsOpen(false)
+        requestAnimationFrame(() => moreAnchor.current?.querySelector('button')?.focus())
+      }} />}
     </header>
   )
 }
@@ -547,6 +744,7 @@ function McpChip({ sessionId }: { sessionId: string }) {
   const parentId = useStore((s) => { const x = s.sessions.find((y) => y.id === sessionId); return x?.virtual ? x.parentId ?? null : null })
   const ownId = parentId ?? sessionId
   const status = useStore((s) => s.sessions.find((x) => x.id === ownId)?.mcpStatus)
+  const link = useStore((s) => s.sessions.find((x) => x.id === ownId)?.harnessLink)
   const line = useStore((s) => {
     const list = s.messages[ownId] ?? []
     for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === 'system' && isMcpStatus(list[i].text)) return list[i].text
@@ -560,17 +758,19 @@ function McpChip({ sessionId }: { sessionId: string }) {
   const ok = servers.filter((x) => x.ok).length
   const bad = servers.some((x) => x.ok === false)
   const unknown = servers.some((x) => x.ok === null)
-  if (!servers.length) return null // the CLI has not said yet (before the first turn)
+  if (!servers.length && !link) return null
   const whose = parentId ? 'MCP-серверы процесса родительского чата: встроенный субагент работает в нём' : 'MCP-серверы этого агента'
   return (
     <>
-      <button ref={anchor} type="button" className="btn btn-sm mcp-chip" data-bad={bad || undefined} aria-expanded={open} onClick={() => setOpen(!open)}
+      <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
+        aria-label={unknown ? `MCP-серверы чата, настроено: ${servers.length}` : `MCP-серверы чата, подключено ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
         data-tip={bad ? `Не все MCP-серверы запустились. ${whose}` : whose}>
-        MCP {unknown ? servers.length : `${ok}/${servers.length}`}
+        MCP-серверы {unknown ? servers.length : `${ok}/${servers.length}`}
       </button>
-      <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" label="MCP-серверы" className="mcp-pop">
+      <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
         <p className="field-hint">{parentId ? 'Как у родительского чата: встроенный субагент работает в его процессе.' : unknown ? 'Эти серверы переданы агенту. В режиме ACP GigaCode не сообщает, какие из них запустились, поэтому ✓ ставится, когда сервер ответил агенту; серая точка значит «ещё не пользовался», а не «не подключён».' : 'Как их сообщил CLI в начале последнего хода.'}</p>
-        <ul className="mcp-pop-list">
+        {link && link.state !== 'connected' && <p className="field-hint" role="status">{link.state === 'unavailable' ? 'MCP харнесса недоступен.' : 'Связь с MCP харнесса не подтверждена.'} Запущенные исполнители сохраняются.</p>}
+        <ul className="mcp-pop-list" tabIndex={0}>
           {servers.map((x) => (
             <li key={x.name} data-bad={x.ok === false || undefined} data-unknown={x.ok === null || undefined}>
               {x.ok ? <Check aria-hidden /> : x.ok === null ? <Circle aria-hidden /> : <X aria-hidden />}
@@ -584,36 +784,46 @@ function McpChip({ sessionId }: { sessionId: string }) {
   )
 }
 
-/** Extra directories the CLI may use (like /dir add): chips with ×, «+ папка»; applies from the next message. */
-function IncludeDirs({ session }: { session: Session }) {
+/** The CLI takes the new directory list on its next turn. */
+function IncludeDirs({ session, title, onClose }: { session: Session; title: string; onClose: () => void }) {
+  const agent = useStore((s) => s.agents.find((a) => a.id === session.agent)?.label) ?? session.agent
   const dirs = session.includeDirs ?? []
-  const [open, setOpen] = useState(false)
   const [picking, setPicking] = useState(false)
-  const anchor = useRef<HTMLButtonElement>(null)
+  const [busy, setBusy] = useState(false)
   const save = async (next: string[]) => {
-    const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { includeDirs: next })
-    if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+    if (busy) return
+    setBusy(true)
+    try {
+      const updated = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { includeDirs: next })
+      if (updated) setState((st) => ({ sessions: upsertSession(st.sessions, updated) }))
+    } finally { setBusy(false) }
   }
+  if (picking) return <FolderPicker title="Подключить папку к чату" initial={session.cwd} submitLabel="Подключить папку"
+    onClose={() => setPicking(false)}
+    onPick={(path) => {
+      setPicking(false)
+      if (![session.cwd, ...dirs].some((d) => normPath(d) === normPath(path))) void save([...dirs, path])
+    }} />
   return (
-    <>
-      <button ref={anchor} type="button" className="btn btn-sm" aria-expanded={open} onClick={() => setOpen(!open)}
-        data-tip={dirs.length ? dirs.join('\n') : 'Дать агенту доступ к другим папкам'}>
-        <FolderPlus />
-        {dirs.length ? `Доп. папки: ${dirs.length}` : 'Папки'}
-      </button>
-      <Popover anchor={anchor} open={open && !picking} onClose={() => setOpen(false)} placement="bottom-end" label="Дополнительные папки" className="dirs-pop">
-        <div className="dirs-list">
-          {dirs.map((d) => <Chip key={d} mono tip={d} onRemove={() => void save(dirs.filter((x) => x !== d))} removeLabel={`Убрать ${d}`}>{basename(d)}</Chip>)}
-          {!dirs.length && <span className="muted">Только папка чата.</span>}
+    <Dialog title="Папки этого чата" submitLabel="Подключить папку" cancelLabel="Закрыть" onClose={onClose} onSubmit={() => setPicking(true)}
+      focusSubmit busy={busy} progress="Сохраняем…">
+      <div className="chat-dirs">
+        <p><strong>{title}</strong><br /><span className="muted">{agent}</span></p>
+        <div><h3>Рабочая папка</h3><span className="mono">{session.cwd}</span></div>
+        <div>
+          <h3>Подключённые папки</h3>
+          {dirs.length ? <ul>
+            {dirs.map((dir) => <li key={dir}><span className="mono">{dir}</span>
+              <IconButton label={`Убрать папку ${dir}`} icon={<X />} disabled={busy} onClick={(event) => {
+                const dialog = event.currentTarget.closest('dialog')
+                void save(dirs.filter((d) => d !== dir)).then(() => dialog?.querySelector<HTMLButtonElement>('.dialog-head button')?.focus())
+              }} />
+            </li>)}
+          </ul> : <p className="muted">Дополнительных папок пока нет.</p>}
         </div>
-        <Button size="sm" icon={<FolderPlus />} onClick={() => setPicking(true)}>Добавить папку</Button>
-        <p className="field-hint">Как /dir add в CLI: действует со следующего сообщения.</p>
-      </Popover>
-      {picking && (
-        <FolderPicker title="Дополнительная папка" onClose={() => setPicking(false)}
-          onPick={(p) => { setPicking(false); if (!dirs.includes(p)) void save([...dirs, p]) }} />
-      )}
-    </>
+        <p className="field-hint">Папки доступны агенту только в этом чате. Изменения вступят в силу со следующего сообщения.</p>
+      </div>
+    </Dialog>
   )
 }
 

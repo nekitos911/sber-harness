@@ -35,7 +35,8 @@
 .col[data-over="true"] .col-empty { border-color: var(--signal); color: var(--signal); }
 .col-head h2 { cursor: help; }
 
-.quick-add { padding: 0 2px 6px; }
+.quick-add { display: flex; align-items: center; gap: 6px; padding: 0 2px 6px; }
+.quick-add .input { min-width: 0; flex: 1; }
 
 /* ---------- task card ---------- */
 
@@ -262,12 +263,18 @@
 .import-form { display: flex; gap: 6px; }
 .import-form .input { flex: 1; min-width: 0; }
 /* empty and «nothing found»: a short note where the rows would start, not a poster in the middle of the screen */
-.board-empty { display: grid; justify-items: start; gap: 10px; max-width: 640px; padding: 20px 24px 8px; color: var(--ink-3); }
+.board-empty { display: grid; justify-items: start; gap: 10px; max-width: 640px; padding: clamp(24px, 5vh, 52px) 24px 16px; color: var(--ink-3); }
 .board-empty p { margin: 0; line-height: 1.5; text-wrap: pretty; }
-.board-empty strong { color: var(--ink); font-weight: 600; }
+.board-empty h2 { color: var(--ink); font-size: var(--fs-xl); font-weight: 600; }
 .board-area > .quick-add { max-width: 640px; padding: 12px 16px 4px; }
 /* the search gives way before «Новая задача» or the sync button wrap onto a second header line */
-.board-view > .view-head .search { width: clamp(150px, 18vw, 240px); }
+.board-view > .view-head { gap: 6px; }
+.board-view { container-type: inline-size; }
+.board-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.board-refresh { display: flex; align-items: center; gap: 6px; }
+.board-view > .view-head h1, .agents-view > .view-head h1, .prs-view > .view-head h1 {
+  margin-right: 4px;
+}
 .where-summary { font-family: var(--font-mono); font-size: 11.5px; }
 .task-wts { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .task-wt { display: flex; align-items: center; gap: 8px; width: 100%; height: 26px; padding: 0 6px; border: 0; border-radius: var(--r-1); background: none; color: var(--ink); font-size: 12.5px; text-align: left; }
@@ -275,6 +282,17 @@
 .task-wt svg { width: 13px; height: 13px; color: var(--ink-3); flex-shrink: 0; }
 
 /* the drawer opens over the columns, under the toolbar */
+.task-scope-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 16px; border-bottom: 1px solid var(--rule-soft); }
+.task-board-search { flex: 1 1 155px; min-width: 144px; max-width: 240px; }
+@container (max-width: 670px) {
+  .task-board-search { flex: 1 0 170px; }
+}
+@container (max-width: 460px) {
+  .task-board-search { flex-basis: calc(100% - 96px); max-width: none; }
+}
+.task-scope-bar .select-trigger { width: auto; min-width: 146px; }
+.task-list-priority { flex: none; margin-left: 4px; color: var(--ink-3); font-size: var(--fs-sm); }
+.task-list-priority[data-priority="high"] { color: var(--lamp-run); }
 .board-area { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .filters-body { display: grid; gap: 4px; justify-items: start; padding: 6px; }
 /* the task card's live line and next steps */
@@ -309,11 +327,11 @@
 .task-row-status { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
 .task-row-ext { min-width: 0; color: var(--ink-3); font-size: 11.5px; } /* the tracker's own word, when it differs from the column */
 .task-row-agent { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
-.task-row-agent .st { width: 14px; height: 14px; flex: none; }
+.task-row-agent > svg { width: 14px; height: 14px; flex: none; }
 /* one quiet action per row at rest (still readable: a new user must see «Передать агенту»), a real button on hover */
 .task-row-actions { display: flex; justify-content: flex-end; }
-.task-row-actions .btn { background: transparent; border-color: transparent; color: var(--ink-2); }
-.task-row:hover .task-row-actions .btn, .task-row-actions .btn:focus-visible, .task-row-actions .btn[aria-expanded="true"] { background: var(--deck); border-color: var(--rule-strong); color: var(--ink); }
+.task-row-actions .btn:not(.btn-primary) { background: transparent; border-color: transparent; color: var(--ink-2); }
+.task-row:hover .task-row-actions .btn:not(.btn-primary), .task-row-actions .btn:focus-visible:not(.btn-primary), .task-row-actions .btn[aria-expanded="true"] { background: var(--deck); border-color: var(--rule-strong); color: var(--ink); }
 /* narrower: the agent column goes first (its row still offers «Открыть чат»), then key and status */
 @container tasklist (max-width: 960px) {
   .task-row { grid-template-columns: 92px minmax(0, 1fr) 150px 144px; }

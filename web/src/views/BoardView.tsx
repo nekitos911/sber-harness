@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { runJob } from '../lib/jobs'
+import { runAction, runJob, useActionJob } from '../lib/jobs'
 import { Skeleton } from '../components/bits'
 import { ReworkPopover } from '../components/board/Rework'
 import {
@@ -10,16 +10,19 @@ import {
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { CloudOff, Columns3, Eye, EyeOff, ListFilter, Plus, RefreshCw, Search } from 'lucide-react'
-import { api, errorText, tryApi } from '../api'
+import { api, errorText } from '../api'
 import { getState, openTask, setState, toast, upsert, useFeature, useStore } from '../store'
 import { COLUMNS, statusLabel } from '../lib/format'
 import { byOrder } from '../lib/tasks'
 import type { Task, TaskStatus } from '../types'
 import { TaskCard, type BoardCtx } from '../components/board/TaskCard'
 import { TaskPage } from '../components/board/TaskPage'
-import { Button, IconButton, Popover, Segmented, Select } from '../components/ui'
+import { Button, Popover, RefreshButton, Segmented, Select } from '../components/ui'
 import { TaskList } from '../components/board/TaskList'
 import { ErrorBoundary } from '../components/ErrorBoundary'
+import { useVisibleRefresh } from '../lib/useVisibleRefresh'
+import { useNow } from '../lib/useNow'
+import { ago } from '../lib/format'
 import { IntegrationBanner } from '../components/IntegrationStatus'
 import { useSettings } from '../lib/agents'
 
@@ -39,7 +42,8 @@ export function BoardView() {
   const settings = useSettings()
   const board = settings?.board
   const notifications = useStore((s) => s.notifications)
-  const [allStatuses, setAllStatuses] = useState(false)
+  const [allStatuses, setAllStatusesState] = useState(() => !!loadDraft<boolean>('board:allStatuses'))
+  const setAllStatuses = (value: boolean) => { setAllStatusesState(value); saveDraft('board:allStatuses', value || null) }
   const [trackerSync, setTrackerSync] = useState<Record<string, { text: string; from: string | null; at: number }>>({})
   // Lanes: the team's configured columns; the other semantic statuses only on «Все статусы» (muted).
   const lanes = useMemo(() => {
@@ -49,12 +53,20 @@ export function BoardView() {
   }, [board, allStatuses])
   const hiddenStatuses = (board?.columns?.length ?? 5) < 5
 
-  const [query, setQuery] = useState('')
+  const [onlyMine, setOnlyMine] = useState(() => !!loadDraft<boolean>('board:mine'))
+  const [sort, setSort] = useState<'order' | 'priority'>(() => loadDraft<'order' | 'priority'>('board:sort') ?? 'order')
+  const mine = tasks.filter((task) => task.trackerMine === true).length
+  const filterMine = (value: boolean) => { setOnlyMine(value); saveDraft('board:mine', value || null) }
+
+  const [query, setQueryState] = useState(() => loadDraft<string>('board:query') ?? '')
+  const setQuery = (value: string) => { setQueryState(value); saveDraft('board:query', value || null) }
   // «Список · Доска»: the list by default (hand tasks to the agent), the kanban for those who want it
   const [layout, setLayoutState] = useState<'list' | 'board'>(() => loadDraft<'list' | 'board'>('board:layout') ?? 'list')
   const setLayout = (v: 'list' | 'board') => { setLayoutState(v); saveDraft('board:layout', v === 'list' ? null : v) }
-  const [repo, setRepo] = useState('')
-  const [showHidden, setShowHidden] = useState(false)
+  const [repo, setRepoState] = useState(() => loadDraft<string>('board:repo') ?? '')
+  const setRepo = (value: string) => { setRepoState(value); saveDraft('board:repo', value || null) }
+  const [showHidden, setShowHiddenState] = useState(() => !!loadDraft<boolean>('board:showHidden'))
+  const setShowHidden = (value: boolean) => { setShowHiddenState(value); saveDraft('board:showHidden', value || null) }
   const [drag, setDrag] = useState<{ id: string; cols: Cols; from: TaskStatus } | null>(null)
   const reworkOn = useFeature('rework')
   const importOn = useFeature('tracker-import')
@@ -65,7 +77,14 @@ export function BoardView() {
   const [creating, setCreating] = useState(false)
   const [reworkDrop, setReworkDrop] = useState<{ id: string; beforeId: string | null; afterId: string | null } | null>(null)
   const dropAnchor = useRef<HTMLElement | null>(null)
-  const [syncing, setSyncing] = useState(false)
+  const [manualSync, setSyncing] = useState(false)
+  const tracker = useStore((s) => s.integrations)
+  const syncing = manualSync || !!tracker.tasksSyncing
+  const now = useNow()
+  useVisibleRefresh(syncEnabled && !openId ? 'tasks' : null, () => {
+    if (syncing || Date.now() - (tracker.tasksCheckedAt ?? 0) < 60_000) return
+    void api('POST', '/tasks/sync?ifStale=1').catch(() => undefined)
+  })
 
   const byId = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
 
@@ -104,6 +123,7 @@ export function BoardView() {
     const q = query.trim().toLowerCase()
     const out = Object.fromEntries(COLUMNS.map((c) => [c.id, [] as string[]])) as Cols
     for (const t of [...tasks].sort(byOrder)) {
+      if (onlyMine && t.trackerMine !== true) continue
       if (repo && t.workspaceId !== repo) continue
       if (q && ![t.id, t.title, t.externalId ?? '', ...t.labels].some((v) => v.toLowerCase().includes(q))) continue
       // Hidden tasks stay findable by their key.
@@ -111,7 +131,7 @@ export function BoardView() {
       out[t.status]?.push(t.id)
     }
     return out
-  }, [tasks, query, repo, showHidden])
+  }, [tasks, query, repo, showHidden, onlyMine])
 
   const shown = drag?.cols ?? cols
 
@@ -173,7 +193,7 @@ export function BoardView() {
   }
 
   /** Optimistic move; the server's answer (or the WS echo) settles the final order. */
-  const move = async (id: string, status: TaskStatus, beforeId: string | null, afterId: string | null) => {
+  const move = (id: string, status: TaskStatus, beforeId: string | null, afterId: string | null) => runAction(`move-task:${id}`, 'Перемещаем задачу', async () => {
     const original = byId.get(id)
     if (!original) return
     const prev = afterId ? byId.get(afterId)?.order : undefined
@@ -188,11 +208,10 @@ export function BoardView() {
         setTrackerSync((m) => ({ ...m, [id]: { text: 'трекер: перевод…', from: original.externalStatus, at: Date.now() } }))
       }
     } catch (e) {
-      const current = getState().tasks.find((t) => t.id === id)
-      if (current) setState((s) => ({ tasks: upsert(s.tasks, original) }))
-      toast(`Не удалось переместить ${id}: ${errorText(e)}`, 'error')
+      setState((s) => ({ tasks: s.tasks.map((t) => t.id === id && t.status === status && t.order === order ? { ...t, status: original.status, order: original.order } : t) }))
+      throw e
     }
-  }
+  })
 
   const sync = async () => {
     setSyncing(true)
@@ -232,29 +251,23 @@ export function BoardView() {
   )
   const activeFilters = Number(!!repo) + Number(!!hiddenStatuses && allStatuses) + Number(showHidden)
   const listIds = lanes.flatMap((c) => shown[c.status] ?? [])
+  if (sort === 'priority') {
+    const rank = { high: 0, medium: 1, low: 2 }
+    const priority = (id: string) => {
+      const value = byId.get(id)?.priority
+      return value ? rank[value] : 3
+    }
+    listIds.sort((a, b) => priority(a) - priority(b))
+  }
 
   return (
     <>
     <div className="board-view" inert={!!openId}>
-      <header className="view-head">
+      <header className="view-head board-head">
         <h1>Задачи</h1>
-        <span className="count">{tasks.length}</span>
-        <Segmented size="sm" label="Вид" value={layout} onChange={setLayout} options={[{ value: 'list', label: 'Список' }, { value: 'board', label: 'Доска' }]} />
-        <span className="grow" />
-        <div className="search">
-          <Search aria-hidden />
-          <input className="input" type="search" placeholder="Поиск задач" aria-label="Поиск задач" value={query} onChange={(e) => setQuery(e.target.value)} />
-        </div>
-        {/* filters always in «Фильтры»: inline they pushed «Синхронизировать» onto a second line */}
-        <>
-            <button ref={filtersRef} type="button" className="btn btn-ghost" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
-              <ListFilter />
-              Фильтры{activeFilters > 0 && <span className="count">{activeFilters}</span>}
-            </button>
-            <Popover anchor={filtersRef} open={filtersOpen} onClose={() => setFiltersOpen(false)} placement="bottom-end" label="Фильтры" className="filters-pop">
-              <div className="filters-body">{filters}</div>
-            </Popover>
-        </>
+        <span className="count">{onlyMine ? mine : tasks.length}</span>
+        <div className="board-head-actions">
+          <Button size="sm" variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>
         {importOn && (
           <>
             <button ref={importRef} type="button" className="btn" aria-expanded={importOpen} onClick={() => setImportOpen(!importOpen)} data-tip="Добавить задачу из трекера по ключу или ссылке">
@@ -264,36 +277,65 @@ export function BoardView() {
             <ImportPopover anchor={importRef} open={importOpen} onClose={() => setImportOpen(false)} onImported={openTask} />
           </>
         )}
-        {/* a local task: the list had no way to create one, only the board's column «+» */}
-        <Button icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>
-        {syncEnabled && (
-          <IconButton label={syncing ? 'Синхронизация с трекером…' : 'Синхронизировать с трекером'} icon={<RefreshCw className={syncing ? 'spinner' : undefined} />} onClick={sync} disabled={syncing} />
-        )}
+          <div className="board-refresh">
+            {syncEnabled && !!tracker.tasksCheckedAt && <span className="muted num">проверено {ago(tracker.tasksCheckedAt, now)}</span>}
+            {syncEnabled && <RefreshButton compact busy={syncing} onClick={sync} tip="Синхронизировать задачи с трекером" />}
+          </div>
+        </div>
       </header>
+      <div className="task-scope-bar">
+        <div className="search task-board-search">
+          <Search aria-hidden />
+          <input className="input" type="search" placeholder="Поиск задач" aria-label="Поиск задач" value={query} onChange={(e) => setQuery(e.target.value)} />
+        </div>
+        <>
+            <button ref={filtersRef} type="button" className="btn btn-ghost" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
+              <ListFilter />
+              Фильтры{activeFilters > 0 && <span className="count">{activeFilters}</span>}
+            </button>
+            <Popover anchor={filtersRef} open={filtersOpen} onClose={() => setFiltersOpen(false)} placement="bottom-end" label="Фильтры" className="filters-pop">
+              <div className="filters-body">{filters}</div>
+            </Popover>
+        </>
+        <Segmented size="sm" label="Вид" value={layout} onChange={setLayout}
+          options={[{ value: 'list', label: 'Список' }, { value: 'board', label: 'Доска' }]} />
+        <Segmented size="sm" label="Назначение в трекере" value={onlyMine ? 'mine' : 'all'} onChange={(v) => filterMine(v === 'mine')}
+          options={[{ value: 'all', label: 'Все задачи' }, { value: 'mine', label: 'На мне в трекере' }]} />
+        {layout === 'list' && <Select size="sm" label="Порядок задач" value={sort} onChange={(value) => { setSort(value); saveDraft('board:sort', value === 'order' ? null : value) }}
+          options={[{ value: 'order', label: 'В порядке доски' }, { value: 'priority', label: 'По приоритету' }]} />}
+      </div>
       {importOn && <IntegrationBanner kind="tasks" />}
       {trackerProblem && (
         <div className="banner" role="status">
           <CloudOff aria-hidden />
-          Трекер недоступен: {trackerProblem.error}. Показан снимок от {new Date(trackerProblem.at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}
+          Трекер недоступен. {trackerProblem.error}{tracker.tasksCheckedAt ? ` Последняя успешная проверка — ${ago(tracker.tasksCheckedAt, now)}.` : ''}
         </div>
       )}
 
       <div className="board-area">
-      {tasks.length === 0 && (
+      {onlyMine && mine === 0 ? (
         <div className="board-empty">
-          <p><strong>Задач пока нет.</strong> Сюда попадают задачи, назначенные на вас в трекере, задачи от агентов и добавленные по ключу.</p>
+          <h2>Нет подтверждённых назначений</h2>
+          <p>Показаны только задачи, которые трекер подтвердил как назначенные вам.</p>
+          {syncEnabled && <Button variant="primary" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
+        </div>
+      ) : tasks.length === 0 && (
+        <div className="board-empty">
+          <h2>Задач пока нет</h2>
+          <p>{syncEnabled ? 'Загрузите задачи, назначенные вам в трекере.' : 'Создайте задачу, чтобы передать её агенту.'}</p>
           {syncEnabled
             ? <Button variant="primary" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Синхронизировать с трекером</Button>
             : <Button variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>}
         </div>
       )}
-      {layout === 'list' ? (
+      {onlyMine && mine === 0 ? null : layout === 'list' ? (
         <>
           {creating && <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />}
           {tasks.length === 0 ? null : listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} onOpen={openTask} /> : (
             <div className="board-empty">
-              <p><strong>Ничего не найдено.</strong> {query.trim() ? `Ни одна задача не подходит под «${query.trim()}».` : 'Все задачи скрыты фильтрами.'}</p>
-              <Button size="sm" onClick={() => { setQuery(''); setRepo(''); setShowHidden(false); setAllStatuses(true) }}>Показать все задачи</Button>
+              <h2>Ничего не найдено</h2>
+              <p>{query.trim() ? `Нет задач по запросу «${query.trim()}».` : 'Текущие фильтры скрывают все задачи.'}</p>
+              <Button size="sm" onClick={() => { setQuery(''); setRepo(''); setShowHidden(false); setAllStatuses(true); filterMine(false) }}>Показать все задачи</Button>
             </div>
           )}
         </>
@@ -427,33 +469,38 @@ const SortableCard = memo(function SortableCard({ task, ctx }: { task: Task; ctx
 
 function QuickAdd({ status, repo, onDone }: { status: TaskStatus; repo: string; onDone: () => void }) {
   const [title, setTitle] = useState('')
-  const [busy, setBusy] = useState(false)
-  const submit = async () => {
-    if (!title.trim() || busy) return
-    setBusy(true)
-    const t = await tryApi<Task>('POST', '/tasks', { title: title.trim(), status, workspaceId: repo || undefined })
-    setBusy(false)
-    if (t) {
+  const actionKey = `create-task:${repo}:${status}`
+  const job = useActionJob(actionKey)
+  const busy = !!job && !job.error
+  const composing = useRef(false)
+  const submit = () => {
+    if (!title.trim() || composing.current) return
+    return runAction(actionKey, 'Создаём задачу', async () => {
+      const t = await api<Task>('POST', '/tasks', { title: title.trim(), status, workspaceId: repo || undefined }, { timeoutMs: 30000 })
       setState((s) => ({ tasks: upsert(s.tasks, t) }))
       setTitle('')
-    }
+      toast(`Задача ${t.id} создана`, 'ok')
+    }, { inline: true, confirmOutcome: true })
   }
   return (
-    <div className="quick-add">
+    <form className="quick-add" onSubmit={(e) => { e.preventDefault(); void submit() }}>
       <input
         className="input"
         autoFocus
-        placeholder="Название задачи и Enter"
+        placeholder="Название задачи"
         aria-label="Название новой задачи"
         value={title}
-        disabled={busy}
+        readOnly={busy}
         onChange={(e) => setTitle(e.target.value)}
+        onCompositionStart={() => { composing.current = true }}
+        onCompositionEnd={() => { composing.current = false }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') void submit()
-          if (e.key === 'Escape') onDone()
+          if (e.key === 'Escape' && !busy && !e.nativeEvent.isComposing) onDone()
         }}
-        onBlur={() => { if (!title.trim()) onDone() }}
       />
-    </div>
+      <Button type="submit" size="sm" busy={busy} disabled={!title.trim() || !!job?.error}>
+        {busy ? 'Создаём…' : job?.error ? 'Проверьте результат' : 'Создать задачу'}
+      </Button>
+    </form>
   )
 }

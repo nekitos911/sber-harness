@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Ellipsis, ExternalLink, GitPullRequest, GitPullRequestClosed, RefreshCw } from 'lucide-react'
+import { Ellipsis, ExternalLink, GitPullRequest, GitPullRequestClosed } from 'lucide-react'
 import { tryApi } from '../api'
 import { openTask, toast, useFeature, useStore, wtKey } from '../store'
-import { loadPr, openPrSettings, PR_STATE, reviewText } from '../lib/pr'
+import { loadPr, PR_STATE, reviewText } from '../lib/pr'
+import { ConnectPullRequests } from '../components/ConnectPullRequests'
 import { IntegrationBanner } from '../components/IntegrationStatus'
 import { ago } from '../lib/format'
 import { useNow } from '../lib/useNow'
@@ -10,7 +11,7 @@ import { loadWorktrees } from '../ws'
 import type { PrInfo, Task, TaskPr } from '../types'
 import { PrGlyph } from '../components/PrChip'
 import { MinePrs } from './MinePrs'
-import { Button, Dialog, MenuButton } from '../components/ui'
+import { Dialog, MenuButton, RefreshButton } from '../components/ui'
 
 interface Row { key: string; pr: PrInfo | TaskPr; repo: string; head: string | null; task: Task | null; cwd: string | null }
 
@@ -55,16 +56,21 @@ function WorktreePrs() {
     return [...out.values()].sort((a, b) => b.pr.updatedAt - a.pr.updatedAt)
   }, [worktrees, workspaces, prs, tasks])
 
-  const refresh = () => { for (const w of paths) loadPr(w.path, true) }
+  const [refreshing, setRefreshing] = useState(false)
+  const refresh = async () => {
+    setRefreshing(true)
+    try { await Promise.all(paths.map((w) => loadPr(w.path, true))) }
+    finally { setRefreshing(false) }
+  }
   const declineOn = useFeature('pr-decline')
   const [declining, setDeclining] = useState<Row | null>(null)
   const [busy, setBusy] = useState(false)
   const decline = async (r: Row) => {
     setBusy(true)
-    const res = await tryApi('POST', '/git/pr/decline', { cwd: r.cwd, index: r.pr.index })
+    const res = await tryApi<{ ok: boolean; state?: string }>('POST', '/git/pr/decline', { cwd: r.cwd, index: r.pr.index })
     setBusy(false)
     if (res === undefined) return
-    toast(`PR #${r.pr.index} отклонён`, 'ok')
+    if (res.ok && res.state === 'declined') toast(`PR #${r.pr.index} отклонён`, 'ok')
     setDeclining(null)
     if (r.cwd) loadPr(r.cwd, true)
   }
@@ -73,19 +79,13 @@ function WorktreePrs() {
     <div className="prs-view">
       <header className="view-head">
         <h1>Пулл-реквесты</h1>
-        <span className="count">{rows.length}</span>
+        {enabled && <span className="count">{rows.length}</span>}
         <span className="grow" />
-        {enabled && <Button icon={<RefreshCw />} onClick={refresh}>Обновить</Button>}
+        {enabled && <RefreshButton busy={refreshing} onClick={refresh} tip="Обновить пулл-реквесты рабочих деревьев" />}
       </header>
       {enabled && <IntegrationBanner kind="pr" />}
       {!enabled ? (
-        <div className="empty">
-          <GitPullRequest className="empty-icon" aria-hidden />
-          <h2>PR-интеграция не настроена</h2>
-          <p>Когда она включена, здесь видны PR веток задач и рабочих деревьев: статус, ревьюеры, конфликты.</p>
-          <p>Для неё самому харнессу нужен MCP-сервер хостинга кода (по умолчанию sourcecontrol из ~/.gigacode/settings.json): «Настроить» покажет, найден ли он, и позволит выбрать другой.</p>
-          <Button variant="primary" onClick={openPrSettings}>Настроить</Button>
-        </div>
+        <ConnectPullRequests />
       ) : rows.length === 0 ? (
         <div className="empty">
           <GitPullRequest className="empty-icon" aria-hidden />

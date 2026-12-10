@@ -1,5 +1,15 @@
 /** «Параметры рабочих пространств» (the sidebar's sliders popover): defaults, filters, grouping, ordering — pure. */
 
+export function matchesProject(project: { name: string; path: string }, query: string): boolean {
+  const match = query.trim().toLowerCase().replaceAll('\\', '/')
+  return !!match && [project.name, project.path].some((value) => value.toLowerCase().replaceAll('\\', '/').includes(match))
+}
+
+export function pinnedChats<T extends { kind: string; pinnedAt?: number | null; archived?: boolean }>(sessions: T[]): T[] {
+  return sessions.filter((s) => s.kind === 'chat' && !!s.pinnedAt && !s.archived)
+    .sort((a, b) => a.pinnedAt! - b.pinnedAt!)
+}
+
 export type GroupBy = 'none' | 'status' | 'pr' | 'project'
 export type SortBy = 'activity' | 'name' | 'new' | 'changes'
 export type ProjectOrder = 'manual' | 'alpha' | 'activity'

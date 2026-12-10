@@ -17,11 +17,11 @@ function useSettled(value: string, ms: number): string {
   return shown
 }
 
-export const Markdown = memo(function Markdown({ text: live }: { text: string }) {
+export const Markdown = memo(function Markdown({ text: live, contextCompactions = false }: { text: string; contextCompactions?: boolean }) {
   const text = useSettled(live, 300)
   return (
     <div className="md">
-      <Suspense fallback={text}><MarkdownBody text={text} /></Suspense>
+      <Suspense fallback={text}><MarkdownBody text={text} contextCompactions={contextCompactions} /></Suspense>
     </div>
   )
 })

@@ -117,3 +117,22 @@ test('chat rows stay in creation order as activity changes, unless sorted by nam
   assert.deepEqual(order('activity'), ['А', 'В', 'Б'])
   assert.deepEqual(order('name'), ['А', 'Б', 'В'])
 })
+
+test('pinned chats ignore sidebar filters and keep pin order while archive removes them', async () => {
+  const { pinnedChats } = await import('./sidebarPrefs.ts')
+  const rows = [
+    { id: 'later', kind: 'chat', pinnedAt: 4, origin: 'cli' },
+    { id: 'archived', kind: 'chat', pinnedAt: 1, archived: true },
+    { id: 'old', kind: 'chat', pinnedAt: 2 },
+    { id: 'ordinary', kind: 'chat' },
+  ]
+  assert.deepEqual(pinnedChats(rows).map((s) => s.id), ['old', 'later'])
+})
+
+test('an empty project is discoverable by name or full path', async () => {
+  const { matchesProject } = await import('./sidebarPrefs.ts')
+  const project = { name: 'Search Service', path: 'D:\\Workspace\\Service' }
+  assert.equal(matchesProject(project, ' search service '), true)
+  assert.equal(matchesProject(project, 'workspace/service'), true)
+  assert.equal(matchesProject(project, 'unrelated'), false)
+})

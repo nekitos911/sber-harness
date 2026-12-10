@@ -17,6 +17,10 @@ export function demoOverrides(root, dataDir) {
   const fixtures = (server) => ({ enabled: true, transport: 'stdio', command: 'node', args: ['scripts/mock-mcp.js', '--fixtures', 'test/fixtures', '--server', server, '--state', path.join(dataDir, `mock-${server}.json`)], timeoutMs: 15000 });
   return {
     defaultAgent: 'mock',
+    agents: {
+      gigacode: { skillsDir: path.join(dataDir, 'gigacode', 'skills'), commandsDir: path.join(dataDir, 'gigacode', 'commands') },
+      mock: { skillsDir: path.join(dataDir, 'mock', 'skills'), commandsDir: path.join(dataDir, 'mock', 'commands') },
+    },
     mcpServersFrom: null,
     history: { adopt: false },
     workspaces: { root: demoProjects(dataDir), repos: [] },
@@ -24,7 +28,7 @@ export function demoOverrides(root, dataDir) {
     integrations: {
       tasks: { enabled: true, space: 'PROJ', urlTemplate: 'https://tracker.example/swtr/units/all/unit/{key}', limit: 5 },
       // the fixture stub synthesizes an open PR for whatever head it is asked about
-      pr: { enabled: true, refreshSec: 60, listArgs: { project: '{project}', repository: '{repository}', state: 'OPEN', page: 1, limit: 100, head: '{branch}' } },
+      pr: { enabled: true, refreshSec: 60, listArgs: { project: '{project}', repository: '{repository}', state: 'open', page: 1, limit: 100, head: '{branch}' } },
     },
   };
 }

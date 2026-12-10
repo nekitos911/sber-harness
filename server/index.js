@@ -1,23 +1,32 @@
 // HTTP server: security (Host + token), REST router, WebSocket, static web/dist (or Vite middleware with --dev).
 // Usage: node server/index.js [--dev] [--demo] [--print-config] [--check]
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
+import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
+import { createWorktreeCleanup } from './worktree-cleanup.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { deriveMcpToken, validMcpLease } from './mcp-lease.js';
 import { fileURLToPath } from 'node:url';
 import { spawn as spawnProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
-import { loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels } from './config.js';
+import { loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion } from './config.js';
 import { createStore, writeAtomic } from './store.js';
 import { createBus } from './bus.js';
+import { attachLiveStreams } from './live-streams.js';
+import { createProjectFolder } from './project-folder.js';
 import { createTasks, STATUSES } from './tasks.js';
 import { createSessions, newId, settledTool, titleFrom } from './sessions.js';
+import { prepareTextWorkflow } from './workflow-intent.js';
+import { discoverSddWorkflows } from './sdd-workflows.js';
+import { exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
+import { createWorkRouting, fullTaskCommand } from './work-routing.js';
 import { createOrchestration, commonDir, render } from './orchestration.js';
 import * as git from './git.js';
 import * as wfs from './fs.js';
-import { createMcpManager, loadSecrets, secretsFile, secretsSource, serverDefs, serversFromFile, setSecret, deleteSecret, customServers, connectionDefinition, connectionList, saveServerSecret } from './mcp-client.js';
-import { launchers, gigacodeCommand } from './launchers.js';
+import { createMcpManager, loadSecrets, secretsFile, secretsSource, serverDefs, serversFromFile, setSecret, deleteSecret, serverSettingsView, mcpIntegrationRoles, connectionDefinition, connectionList, credentialField, credentialScope } from './mcp-client.js';
+import { launchers, gigacodeCommand, managedMcpDeny } from './launchers.js';
 import { isAlive, resolveCommand, spawnOptions } from './runner.js';
 import { createModelCatalog, scanModelRefs, GRADES } from './models.js';
 import { pickFolder } from './pick-folder.js';
@@ -31,7 +40,8 @@ import { createHistory, historyMessages } from './history.js';
 import { runJob, jobStep, JOB_ID_RE, holdJob } from './jobs.js';
 import { DEMO_PORT, demoOverrides, seedDemoRepos, seedDemoTasks } from './demo.js';
 import { importTasks, importIssue, transitionTask, getExternal, getTransitions, importChildren, syncColumn, getPath, settleClosedTasks } from './integrations/tasks.js';
-import { fillTemplate, createPullRequest, findOpenPr, prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor } from './integrations/pr.js';
+import { pendingMutations, resolveMutation } from './integrations/mutations.js';
+import { fillTemplate, createPullRequest, findOpenPr, prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState } from './integrations/pr.js';
 
 const MAX_BODY = 1024 * 1024;
 const MIME = {
@@ -42,8 +52,8 @@ const MIME = {
 };
 const NO_BUILD_HTML = '<!doctype html><meta charset="utf-8"><title>Harness</title><body style="font-family:sans-serif;padding:2rem"><h1>UI is not built</h1><p>Run <code>npm run build</code> (or start with <code>npm run dev</code>) and reload.</p></body>';
 // optional API groups this server implements (docs/ARCHITECTURE.md "Feature flags"); a flag ships with its route
-export const FEATURES = ['branches', 'fs-search', 'pr-status', 'agent-info', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
-  'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters'];
+export const FEATURES = ['routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
+  'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters', 'pr-exact-status'];
 // titles of operations the UI may follow by sending x-job-id (WS { t: 'job' } frames)
 const JOB_TITLES = {
   'POST /api/tasks/sync': 'Синхронизация с трекером',
@@ -181,13 +191,45 @@ export async function startServer(opts = {}) {
   const settledClosed = settleClosedTasks(config, tasks);
   if (settledClosed) console.log(`[harness] closed in the tracker: ${settledClosed} task(s) hidden or done`);
   const catalog = createModelCatalog({ config, store, getUrl: () => url });
-  const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed });
+  const issueAgentToken = (sessionId, id, purpose) => deriveMcpToken(store.token, sessionId, id, purpose);
+  let resumingAttempts = true;
+  const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed, issueAgentToken });
   catalog.useAcp((agent, text) => sessions.acpPrompt(agent, text)); // /models on a warm ACP process when there is one
-  const orch = createOrchestration({ config, store, bus, tasks, sessions, addWorkspace: (p) => addWorkspace(p) });
+  const routing = createWorkRouting({ store, sessions, config });
+  const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, addWorkspace: (p) => addWorkspace(p) });
   const mcp = createMcpManager(config);
   const tokenBuf = Buffer.from(store.token);
-  const tokenOk = (t) => typeof t === 'string' && t.length === store.token.length && timingSafeEqual(Buffer.from(t), tokenBuf);
+  const sameToken = (token, expected) => {
+    if (typeof token !== 'string' || token.length > expected.length) return false;
+    const candidate = Buffer.from(token);
+    return candidate.length === expected.length && timingSafeEqual(candidate, expected);
+  };
+  const tokenOk = (token) => sameToken(token, tokenBuf);
+  const agentActor = (req) => {
+    const id = req.headers['x-harness-session'];
+    const attempt = sessions.mcpAttempt(id);
+    if (!attempt) return null;
+    const token = attempt.legacy ? createHmac('sha256', store.token).update('agent:' + id).digest('hex') : issueAgentToken(id, attempt.id);
+    return sameToken(req.headers['x-harness-token'], Buffer.from(token)) ? id : null;
+  };
+  const bridgeLease = (req) => {
+    const id = req.headers['x-harness-session'];
+    const attempt = sessions.mcpAttempt(id);
+    if (!attempt?.processId || !sameToken(req.headers['x-harness-token'], Buffer.from(issueAgentToken(id, attempt.processId, 'bridge')))) {
+      fail(401, 'Ключ процесса MCP больше не действует');
+    }
+    return { token: issueAgentToken(id, attempt.id) };
+  };
+  const pendingReattach = (req) => {
+    if (!resumingAttempts) return false;
+    const id = req.headers['x-harness-session'];
+    const session = typeof id === 'string' && sessions.find(id);
+    return session && validMcpLease(session.mcpLease) && session.pid &&
+      sameToken(req.headers['x-harness-token'], Buffer.from(issueAgentToken(id, session.mcpLease.id)));
+  };
+  const callerId = (req) => req.harnessActor || req.headers['x-harness-session'] || null;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY });
+  const streams = attachLiveStreams(wss, bus, sessions);
 
   // ---- repository auto-fill: task.suggestedWorkspaceId while workspaceId is empty ----
   const tokensOf = (text) => new Set(String(text || '').toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean));
@@ -223,16 +265,23 @@ export async function startServer(opts = {}) {
   let tasksProblem = null;
   let syncing = null;
   let syncTimer = null;
+  const syncStatus = () => ({
+    tasksCheckedAt: db.prefs?.tasksCheckedAt || 0, tasksProblem, tasksSyncing: !!syncing,
+  });
   function runSync() {
-    syncing ||= importTasks({ config, mcp, tasks })
+    if (syncing) return syncing;
+    syncing = importTasks({ config, mcp, tasks })
       .then((r) => {
         tasksProblem = null;
+        (db.prefs ??= {}).tasksCheckedAt = Date.now();
+        store.save();
         return r;
       }, (e) => {
         if (e.status !== 501) tasksProblem = { error: e.message, at: Date.now() };
         throw e;
       })
-      .finally(() => { syncing = null; });
+      .finally(() => { syncing = null; bus.send({ t: 'tracker.sync', status: syncStatus() }); });
+    bus.send({ t: 'tracker.sync', status: syncStatus() });
     return syncing;
   }
   function scheduleSync() {
@@ -316,9 +365,8 @@ export async function startServer(opts = {}) {
       const slots = limiter(4);
       const lists = await Promise.all([...first.values()].map(({ ws, project, repository, repo }) => slots(async () => {
         try {
-          const states = state === 'all' ? ['OPEN', 'MERGED', 'DECLINED'] : [state.toUpperCase()];
           const author = scope === 'mine' ? me : null;
-          const [pulls, wts] = await Promise.all([Promise.all(states.map((st) => repoPulls({ config, mcp, project, repository, author, state: st }))).then((l) => l.flat()), git.worktrees(ws.path).catch(() => [])]);
+          const [pulls, wts] = await Promise.all([repoPulls({ config, mcp, project, repository, author, state }), git.worktrees(ws.path).catch(() => [])]);
           const mine = (n) => !!n && !!me && String(n).toLowerCase() === String(me).toLowerCase();
           const keep = { mine: () => true, all: () => true, tracked: (it) => it.tracked, review: (it) => it.reviewers.some((r) => mine(r.name)) }[scope];
           return pulls.map((p) => prItem(ws, { project, repo }, p, wts)).filter(keep).map(({ tracked, ...it }) => it);
@@ -337,12 +385,12 @@ export async function startServer(opts = {}) {
 
   /**
    * One item per pull request, whichever registration (main checkout, worktree, another clone) or page of the host's
-   * list it came from: the host's own link names it, else the repository (any case) and number. The first one wins.
+   * list it came from: project/repository and number identify it even when the host changes the human link.
    */
   function dedupePrs(items) {
     const seen = new Set();
     return items.filter((it) => {
-      const key = (it.url || `${it.repo}#${it.index}`).toLowerCase();
+      const key = `${it.repo}#${it.index}`.toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -362,7 +410,7 @@ export async function startServer(opts = {}) {
     const agentWt = meta?.createdBy === 'agent';
     const sessionId = (agentWt && (meta.createdBySession || db.sessions.find((s) => !s.virtual && samePath(s.worktreePath || s.cwd, wt.path))?.id)) || task?.assigneeSessionId || null;
     return {
-      workspaceId: ws.id, repo, project, index: p.index ?? null, title: p.title ?? '', state: String(p.state ?? '').toLowerCase(),
+      workspaceId: ws.id, repo, project, index: Number(p.index), title: p.title ?? '', state: pullState(p),
       url: getPath(p, cfg.urlPath ?? 'html_url') ?? null, head, base: p.base?.name ?? null, author: prAuthor(p),
       reviewers: Array.isArray(p.reviewers) ? p.reviewers.map((r) => ({ name: r?.username ?? r?.name ?? r?.login ?? null, status: r?.status ?? null })) : [],
       mergeable: typeof p.mergeable === 'boolean' ? p.mergeable : null,
@@ -424,7 +472,6 @@ export async function startServer(opts = {}) {
       mcpDisabled: config.mcpDisabled || [],
       // servers of the agent's settings file (their setup stays there) and the ones added in this screen (a credential
       // stays a `$secret:` ref; the names the secrets file holds are a list of what exists, never the values)
-      mcpServers: customServers(config),
       mcpSecretNames: [...new Set([...(config.secretNames || []), ...[...loadSecrets(config).values()].map((s) => s.name)])].sort(),
       // the first-run setup was finished or skipped (it is not shown again)
       user: { setupDone: !!config.user?.setupDone },
@@ -458,7 +505,7 @@ export async function startServer(opts = {}) {
         subagentRetention: config.orchestration.subagentRetention, maxSubagentDepth: config.orchestration.maxSubagentDepth,
         subagentMcpExclude: config.orchestration.subagentMcpExclude || [],
         planCheck: config.orchestration.planCheck !== false,
-        blockBuiltinAgent: config.orchestration.blockBuiltinAgent === true,
+        blockBuiltinAgent: config.orchestration.subagents !== 'builtin',
       },
       integrations: {
         tasks: { enabled: !!t.enabled, space: t.space ?? null, urlTemplate: t.urlTemplate ?? '', statusMap: t.statusMap || {}, closedStatuses: t.closedStatuses || [], onStartTransition: t.onStartTransition ?? null },
@@ -497,7 +544,8 @@ export async function startServer(opts = {}) {
     if ('modelsDiscovery' in a) {
       const md = a.modelsDiscovery;
       // discovery runs headless: "auto" needs a CLI action sandbox the run file does not enable, so the mode is explicit
-      if (!isObj(md) || Object.keys(md).some((k) => !['approvalMode', 'maxAgeHours', 'timeoutMs'].includes(k))) fail(400, `${where('modelsDiscovery')}: { approvalMode?: string, maxAgeHours?: number, timeoutMs?: number }`);
+      if (!isObj(md) || Object.keys(md).some((k) => !['approvalMode', 'maxAgeHours', 'timeoutMs', 'fallbackPrompt'].includes(k))) fail(400, `${where('modelsDiscovery')}: { approvalMode?: string, maxAgeHours?: number, timeoutMs?: number, fallbackPrompt?: boolean }`);
+      if ('fallbackPrompt' in md && typeof md.fallbackPrompt !== 'boolean') fail(400, `${where('modelsDiscovery.fallbackPrompt')}: true или false`);
       p.modelsDiscovery = md;
     }
     if ('approvalModeLabels' in a) {
@@ -631,10 +679,13 @@ export async function startServer(opts = {}) {
         if (!list.length || list.some((x) => typeof x !== 'string' || !x.trim())) fail(400, 'integrations.tasks.space: код пространства или массив кодов');
         p.space = Array.isArray(t.space) ? t.space.map((x) => x.trim()) : t.space.trim();
       }
-      for (const k of ['urlTemplate']) {
-        if (!(k in t)) continue;
-        if (typeof t[k] !== 'string') fail(400, `integrations.tasks.${k}: нужна строка`);
-        p[k] = t[k].trim();
+      if ('urlTemplate' in t) {
+        if (typeof t.urlTemplate !== 'string') fail(400, 'Ссылка на задачу должна быть строкой');
+        p.urlTemplate = t.urlTemplate.trim();
+        const url = p.urlTemplate && URL.parse(p.urlTemplate.replaceAll('{key}', 'PROJ-1234'));
+        if (p.urlTemplate && (!url || !['https:', 'http:'].includes(url.protocol))) {
+          fail(400, 'Укажите ссылку на задачу с http:// или https://, либо оставьте поле пустым.');
+        }
       }
       if ('server' in t) {
         if (typeof t.server !== 'string' || !t.server.trim()) fail(400, 'integrations.tasks.server: имя MCP-сервера трекера');
@@ -816,12 +867,13 @@ export async function startServer(opts = {}) {
 
   async function saveSettings(body) {
     const patch = {};
+    const prefs = {};
     pendingMcpDisabled = null; // config-wide list: lives outside agents, written as is (deepMerge would concatenate arrays)
     if (body.agents !== undefined) {
       if (!isObj(body.agents)) fail(400, 'agents: нужен объект');
       patch.agents = Object.fromEntries(Object.entries(body.agents).map(([id, a]) => [id, agentPatch(id, a)]));
     }
-    const disabledMcp = pendingMcpDisabled;
+    let disabledMcp = pendingMcpDisabled;
     pendingMcpDisabled = null;
     if (body.defaultAgent !== undefined) {
       if (!config.agents[body.defaultAgent]) fail(400, `неизвестный агент «${body.defaultAgent}»`);
@@ -893,9 +945,8 @@ export async function startServer(opts = {}) {
       const ok = isObj(body.permissions) && Object.keys(body.permissions).every((k) => k === 'allowedToolsByWorkspace') && isObj(byWs)
         && Object.entries(byWs).every(([id, list]) => db.workspaces.some((w) => w.id === id) && isStrList(list) && list.every((x) => x.trim()));
       if (!ok) fail(400, 'permissions: { allowedToolsByWorkspace: { <id рабочей папки>: string[] } }');
-      db.prefs ||= {};
-      db.prefs.allowedToolsByWorkspace = Object.fromEntries(Object.entries(byWs).map(([id, list]) => [id, [...new Set(list.map((x) => x.trim()))]]).filter(([, list]) => list.length));
-      store.save();
+      const next = { ...db.prefs?.allowedToolsByWorkspace, ...Object.fromEntries(Object.entries(byWs).map(([id, list]) => [id, [...new Set(list.map((x) => x.trim()))]])) };
+      prefs.allowedToolsByWorkspace = Object.fromEntries(Object.entries(next).filter(([, list]) => list.length));
     }
     if (body.checks !== undefined) {
       const c = body.checks;
@@ -904,10 +955,8 @@ export async function startServer(opts = {}) {
       const n = (v, lo, hi) => v === undefined || (Number.isInteger(v) && v >= lo && v <= hi);
       if (!okKeys || !byOk || !n(c.maxRounds, 1, 5) || !n(c.timeoutMin, 1, 180)) fail(400, 'checks: { byWorkspace: { <id проекта>: команда | null }, maxRounds: 1..5, timeoutMin: 1..180 }');
       if (c.byWorkspace) {
-        db.prefs ||= {};
-        const next = { ...db.prefs.checksByWorkspace, ...Object.fromEntries(Object.entries(c.byWorkspace).map(([id, v]) => [id, v?.trim() || null])) };
-        db.prefs.checksByWorkspace = Object.fromEntries(Object.entries(next).filter(([, v]) => v));
-        store.save();
+        const next = { ...db.prefs?.checksByWorkspace, ...Object.fromEntries(Object.entries(c.byWorkspace).map(([id, v]) => [id, v?.trim() || null])) };
+        prefs.checksByWorkspace = Object.fromEntries(Object.entries(next).filter(([, v]) => v));
       }
       const cfg = { ...(c.maxRounds !== undefined ? { maxRounds: c.maxRounds } : {}), ...(c.timeoutMin !== undefined ? { timeoutMin: c.timeoutMin } : {}) };
       if (Object.keys(cfg).length) patch.checks = cfg;
@@ -938,13 +987,23 @@ export async function startServer(opts = {}) {
     const secretNames = body.mcpSecretNames !== undefined ? (isStrList(body.mcpSecretNames) ? body.mcpSecretNames.map((n) => n.trim()).filter(Boolean) : fail(400, 'mcpSecretNames: нужен массив имён секретов')) : undefined;
     const next = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, deepMerge(config[k], v)]));
     const local = deepMerge(readJsonFile(config.localConfigFile), patch);
-    if (disabledMcp) { config.mcpDisabled = disabledMcp; next.mcpDisabled = disabledMcp; local.mcpDisabled = disabledMcp; }
-    if (mcpServers) { config.mcpServers = mcpServers; next.mcpServers = mcpServers; local.mcpServers = mcpServers; }
-    if (secretNames) { config.secretNames = secretNames; next.secretNames = secretNames; local.secretNames = secretNames; }
+    // `body.mcpDisabled` is the screen's own list (agents.<id>.mcpDisabled above is the older per-agent shape)
+    if (body.mcpDisabled !== undefined) {
+      if (!isStrList(body.mcpDisabled)) fail(400, 'mcpDisabled: нужен массив имён MCP-серверов');
+      disabledMcp = body.mcpDisabled.map((x) => x.trim()).filter(Boolean);
+    }
+    if (disabledMcp) { next.mcpDisabled = disabledMcp; local.mcpDisabled = disabledMcp; }
+    if (mcpServers) { next.mcpServers = mcpServers; local.mcpServers = mcpServers; }
+    if (secretNames) { next.secretNames = secretNames; local.secretNames = secretNames; }
     writeAtomic(config.localConfigFile, `${JSON.stringify(local, null, 2)}\n`);
     Object.assign(config, next);
-    scheduleSync();
-    schedulePrs();
+    if (Object.keys(prefs).length) {
+      db.prefs = { ...db.prefs, ...prefs };
+      store.save();
+    }
+    if (mcpServers || disabledMcp || secretNames) mcp.invalidate();
+    if (patch.integrations?.tasks || mcpServers || disabledMcp) scheduleSync();
+    if (patch.integrations?.pr || mcpServers || disabledMcp) schedulePrs();
     if (patch.workspaces) {
       await registerConfiguredWorkspaces();
       syncRootWorkspace();
@@ -988,14 +1047,16 @@ export async function startServer(opts = {}) {
   }
 
   /** Launcher resolution of an agent, as --print-config shows it (no spawn; the identity value is never returned). */
-  function agentInfo(id) {
+  function agentInfo(id, discover) {
     const a = config.agents[id] || fail(404, `агент ${id} не найден`);
     const meta = db.agentMeta?.[id] ?? null;
-    catalog.ensureFresh(id);
+    if (discover) catalog.ensureFresh(id);
     const { catalog: cat, partialUnsupported, ...seen } = meta || {};
     return {
       id, resolved: resolveAgentView(a), auth: meta?.auth ?? 'unknown', seen: meta ? seen : null, catalog: catalog.info(id), models: catalog.merged(id),
+      defaultModel: catalog.running(id, null), // what a chat on «по умолчанию» really runs, for the picker's label
       commands: shippedStatus(a, 'commands'), skills: shippedStatus(a, 'skills'), userCommands: userCommands(a), identity: identityView(a), sandboxBroken: meta?.sandboxBroken ?? null,
+      orchestrationSkillPath: shippedTarget(a, 'skills', 'harness-orchestration').target,
       // what the CLI reported at its last init, for the per-agent MCP toggles
       mcpServers: (meta?.mcpServers || meta?.seen?.mcpServers || []).map((m) => ({ name: m.name, status: m.status, excluded: (a.mcpExclude || []).includes(m.name) })),
       mcpDisabled: config.mcpDisabled || [],
@@ -1137,6 +1198,17 @@ export async function startServer(opts = {}) {
     };
   }
 
+  function workflowDirectory(raw) {
+    if (typeof raw !== 'string' || !path.isAbsolute(raw) || /^[\\/]{2}/u.test(raw)) {
+      fail(400, 'Укажите абсолютный локальный путь рабочей папки');
+    }
+    try {
+      const cwd = fs.realpathSync.native(raw);
+      if (fs.statSync(cwd).isDirectory()) return cwd;
+    } catch { /* report the same error for unavailable directories */ }
+    fail(400, 'Рабочая папка недоступна');
+  }
+
   /** A registered workspace or one of its worktrees (the only folders /api/open and worktree meta accept). */
   async function registeredFolder(p) {
     for (const ws of db.workspaces) {
@@ -1171,7 +1243,13 @@ export async function startServer(opts = {}) {
 
   // ---- routes ----
   const routes = [];
-  const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler, title: JOB_TITLES[`${method} ${pattern}`] || `${method} ${pattern}` });
+  const routePatterns = new Set();
+  const route = (method, pattern, handler) => {
+    const key = method + ' ' + pattern.replace(/:\w+/g, ':param');
+    if (routePatterns.has(key)) throw new Error('Duplicate route: ' + key);
+    routePatterns.add(key);
+    routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler, title: JOB_TITLES[`${method} ${pattern}`] || `${method} ${pattern}` });
+  };
 
   const getWs = (id) => db.workspaces.find((w) => w.id === id) || fail(404, `рабочая папка ${id} не найдена`);
   const emitWorkspaces = () => {
@@ -1184,15 +1262,18 @@ export async function startServer(opts = {}) {
   }
 
   route('GET', '/api/state', () => ({
+    cursor: bus.cursor,
+    defaultProjectsDir: defaultProjectsDir(),
     tasks: db.tasks,
     workspaces: db.workspaces,
-    sessions: db.sessions,
+    sessions: db.sessions.map((s) => ({ ...s, contextLimit: s.contextLimit ?? sessions.contextLimit(s) })),
     notifications: db.notifications,
     agents: Object.entries(config.agents).map(([id, a]) => {
-      catalog.ensureFresh(id); // background, never blocks
       return {
         id, label: a.label || id, launcher: a.launcher, approvalModes: a.approvalModes || [], approvalMode: a.approvalMode || null, enabled: a.enabled !== false,
         models: catalog.merged(id), model: a.model ?? null,
+        // what a chat on «по умолчанию» runs (grade → configured model → the one the CLI calls current)
+        defaultModel: catalog.running(id, null),
         // slash commands of the CLI (gigacode defaults; VERIFY, GIGACODE-FACTS q.15): «Сжать контекст» / breakdown (unused yet)
         compressCommand: a.compressCommand ?? launchers[a.launcher]?.defaults.compressCommand ?? null,
         contextCommand: a.contextCommand ?? launchers[a.launcher]?.defaults.contextCommand ?? null,
@@ -1205,13 +1286,49 @@ export async function startServer(opts = {}) {
     features: FEATURES,
     recentFolders: db.prefs?.recentFolders || [],
     demo: !!opts.demo,
-    integrations: { tasks: !!config.integrations.tasks?.enabled, pr: prEnabled(config, mcp), tasksProblem },
+    version: appVersion(),
+    integrations: { tasks: !!config.integrations.tasks?.enabled, pr: prEnabled(config, mcp), ...syncStatus() },
   }));
   route('GET', '/api/settings', () => settingsView());
   route('GET', '/api/recovery', () => sessions.recoveryList());
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
   route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds));
-  route('GET', '/api/agents/:id/info', ({ params }) => agentInfo(params.id));
+  route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
+  route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {
+    const agentCfg = Object.hasOwn(config.agents, params.id) && config.agents[params.id];
+    if (!agentCfg) fail(404, 'Агент не найден');
+    let cwd;
+    let projectDirs;
+    let scopeLabel = 'Настройки агента и пользователя';
+    if (query.sessionId !== undefined) {
+      const session = sessions.get(query.sessionId);
+      cwd = workflowDirectory(session.cwd);
+      const workspace = db.workspaces.find((w) => w.id === session.workspaceId);
+      projectDirs = [session.worktreePath || workspace?.path].filter(Boolean);
+      scopeLabel = (workspace && samePath(cwd, physicalPath(workspace.path)) && workspace.name) || path.basename(cwd) || cwd;
+    } else if (query.cwd !== undefined) {
+      cwd = workflowDirectory(query.cwd);
+      const workspace = db.workspaces.find((w) => samePath(physicalPath(w.path), cwd));
+      if (!workspace) {
+        const tree = git.localWorktree(cwd);
+        const registered = tree?.linked && samePath(tree.root, cwd) && db.workspaces.some((w) => {
+          if (!w.isGit) return false;
+          const repo = git.localWorktree(w.path);
+          return repo && !repo.linked && samePath(repo.root, physicalPath(w.path)) && samePath(repo.commonDir, tree.commonDir);
+        });
+        if (!registered) fail(400, 'Укажите зарегистрированную папку или её рабочее дерево');
+      }
+      projectDirs = [cwd];
+      scopeLabel = workspace?.name || path.basename(cwd) || cwd;
+    } else if (query.workspaceId !== undefined) {
+      const workspace = getWs(query.workspaceId);
+      cwd = workflowDirectory(workspace.path);
+      projectDirs = [cwd];
+      scopeLabel = workspace.name || path.basename(cwd) || cwd;
+    }
+    const { resources } = discoverSddWorkflows({ cwd, agentCfg, projectDirs });
+    return { resources, scopeLabel };
+  });
   route('POST', '/api/agents/:id/commands/install', ({ params, body }) => installShipped(params.id, 'commands', check(body, { name: 'string', force: 'boolean?' }).name, body.force));
   route('POST', '/api/agents/:id/skills/install', ({ params, body }) => installShipped(params.id, 'skills', body.name || 'harness-orchestration', check(body, { force: 'boolean?' }).force));
   // «Проверить снова»: the next turn tries the sandbox again
@@ -1224,7 +1341,7 @@ export async function startServer(opts = {}) {
   route('POST', '/api/agents/:id/models/refresh', async ({ params }) => {
     if (!config.agents[params.id]) fail(404, `агент ${params.id} не найден`);
     if (!config.agents[params.id].modelsDiscovery?.prompt) fail(400, `не настроен agents.${params.id}.modelsDiscovery.prompt`);
-    jobStep('Опрос /models');
+    jobStep('Опрос каталога моделей');
     const c = await catalog.discover(params.id);
     return { models: catalog.merged(params.id), at: c?.at ?? null, ...(c?.error ? { error: c.error, timedOut: !!c.timedOut } : {}) };
   });
@@ -1238,12 +1355,26 @@ export async function startServer(opts = {}) {
     store.save();
   }
 
-  async function addWorkspace(rawPath, name, kind) {
+  function defaultProjectsDir() {
+    return db.workspaces.find((w) => w.kind === 'root')?.path || path.resolve(expandHome(config.workspaces?.root || '~/Projects'));
+  }
+
+  async function addWorkspace(rawPath, name, kind, requireGitRoot = false) {
     const p = path.resolve(rawPath);
     if (!path.isAbsolute(rawPath) || !fs.existsSync(p) || !fs.statSync(p).isDirectory()) fail(400, `не существующая абсолютная папка: ${rawPath}`);
     const existing = db.workspaces.find((w) => samePath(w.path, p));
-    if (existing) return existing;
-    const ws = { id: newId('w', 3), name: name?.trim() || path.basename(p), path: p, isGit: await git.isRepo(p), ...(kind ? { kind } : {}) };
+    const rootRepo = fs.existsSync(path.join(p, '.git'));
+    if (existing) {
+      if (!kind && existing.kind !== 'root' && (!existing.isGit || existing.kind === 'folder') && rootRepo && await git.isRepo(p)) {
+        existing.isGit = true;
+        delete existing.kind;
+        emitWorkspaces();
+        syncRootWorkspace();
+      }
+      return existing;
+    }
+    const isGit = (!requireGitRoot || rootRepo) && await git.isRepo(p);
+    const ws = { id: newId('w', 3), name: name?.trim() || path.basename(p), path: p, isGit, ...(kind ? { kind } : {}) };
     db.workspaces.push(ws);
     emitWorkspaces();
     if (!kind) syncRootWorkspace();
@@ -1279,6 +1410,27 @@ export async function startServer(opts = {}) {
     if (body.kind === 'folder') rememberFolder(ws.path);
     return ws;
   });
+  route('POST', '/api/workspaces/create', async ({ body }) => {
+    check(body, { parent: 'string?', name: 'string', initGit: 'boolean?' });
+    const dir = await createProjectFolder(body, defaultProjectsDir());
+    const workspace = await addWorkspace(dir, body.name.trim(), undefined, true);
+    rememberFolder(dir);
+    return workspace;
+  });
+  /** Clone a repository and register it: dest defaults to the projects folder, the folder name comes from the URL. */
+  route('POST', '/api/workspaces/clone', async ({ body }) => {
+    check(body, { url: 'string', dest: 'string?', name: 'string?' });
+    const folder = String(body.url).trim().replace(/\/+$/, '').replace(/\.git$/i, '').split(/[/\\:]/).pop();
+    if (!folder) fail(400, `не удалось понять имя папки из адреса: ${body.url}`);
+    const dest = path.resolve(expandHome(body.dest || config.workspaces?.root || '.'));
+    const dir = path.join(dest, folder);
+    const known = db.workspaces.find((w) => samePath(w.path, dir));
+    if (known) return known;
+    await git.clone(body.url, dir);
+    const ws = await addWorkspace(dir, body.name);
+    rememberFolder(dir);
+    return ws;
+  });
   // config.workspaces: { root, repos } — repos are names under root (or absolute paths); empty repos = every git repo directly under root
   async function registerConfiguredWorkspaces() {
     const { repos = [] } = config.workspaces || {};
@@ -1287,7 +1439,8 @@ export async function startServer(opts = {}) {
       : root && fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true })
         .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, '.git'))).map((d) => path.join(root, d.name))
         : [];
-    for (const p of list) await addWorkspace(p).catch((e) => console.warn(`workspaces: skip ${p}: ${e.message}`));
+    const stale = db.workspaces.filter((w) => !w.kind && !w.isGit && fs.existsSync(path.join(w.path, '.git')));
+    for (const p of new Set([...list, ...stale.map((w) => w.path)])) await addWorkspace(p).catch((e) => console.warn(`workspaces: skip ${p}: ${e.message}`));
   }
   await registerConfiguredWorkspaces();
   syncRootWorkspace();
@@ -1321,6 +1474,37 @@ export async function startServer(opts = {}) {
       throw e;
     }
   });
+  const physicalPath = (p) => {
+    try { return fs.realpathSync.native(p); } catch { return p; }
+  };
+  const cleanup = createWorktreeCleanup({
+    getWorkspace: getWs, samePath, keyOf: (p) => metaKey(physicalPath(p)),
+    isPrimary: (p) => db.workspaces.some((w) => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path))),
+    getMeta: (p) => db.worktreeMeta?.[metaKey(p)] || {},
+    baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || config.git.defaultBase,
+    activity: (p, ws, wt) => {
+      const here = sessionsIn(p);
+      const actual = physicalPath(p);
+      const uses = db.sessions.filter((s) => [s.cwd, ...(s.includeDirs || [])].some((dir) => insidePath(actual, physicalPath(dir))));
+      const active = (s) => sessions.isRunning(s.id) || s.status === 'running' || s.turnClosing || s.warm || sessions.cliLive(s.id) || !!s.bgShells?.length ||
+        (s.kind === 'terminal' && (!!s.pid || !['exited', 'stopped'].includes(s.status)));
+      return [
+        [...here, ...uses].some(active) && 'Работает агент, терминал или фоновый процесс',
+        here.some((s) => !s.archived && (s.waitingFor || s.awaitedBy || s.interrupted || s.startRetryAt || s.revive?.due || s.queue?.length)) &&
+          'Есть ожидание, незавершённый ход или сообщения в очереди',
+        here.some((s) => s.pinnedAt) && 'В дереве есть закреплённый чат',
+        ['in_progress', 'review'].includes(taskOf(ws, wt)?.status) && 'Рабочее дерево используется активной задачей',
+      ].filter(Boolean);
+    },
+    removed: (p) => {
+      for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
+      wtCache.delete(p);
+    },
+    sleep: (p) => orch.markWorktree(p, { sleeping: true }),
+  });
+  sessions.hooks.worktreeReserved = cleanup.reservedPath;
+  route('POST', '/api/worktrees/cleanup/preview', ({ body }) => cleanup.preview(body?.rows, body?.operation));
+  route('POST', '/api/worktrees/cleanup/apply', ({ body }) => cleanup.apply(check(body, { id: 'string' }).id));
   route('DELETE', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
     check(body, { path: 'string', force: 'boolean?', deleteBranch: 'string?', orphan: 'boolean?' });
@@ -1359,7 +1543,7 @@ export async function startServer(opts = {}) {
     await Promise.all(here.filter((s) => s.pid).map((s) => waitGone(s.pid)));
     jobStep('git worktree remove');
     try {
-      await git.removeWorktree(ws.path, wt.path);
+      await git.removeWorktree(ws.path, wt.path, { force: body.force === true });
     } catch (e) {
       orch.markWorktree(wt.path, { lastError: { text: `Не удалось удалить: ${e.message}`, at: Date.now() }, repo: ws.path }); // «Не удалось удалить» under it
       throw e;
@@ -1381,6 +1565,7 @@ export async function startServer(opts = {}) {
     check(body, { path: 'string', label: 'string?', note: 'string?', pinned: 'boolean?', sleeping: 'boolean?', force: 'boolean?' });
     const p = path.resolve(body.path);
     if (!(await registeredFolder(p))) fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${body.path}`);
+    if (cleanup.reservedPath(p)) fail(409, 'Рабочее дерево участвует в пакетной операции');
     if (body.sleeping) {
       const here = sessionsIn(p);
       const running = here.filter((s) => s.kind === 'chat' && s.status === 'running');
@@ -1455,7 +1640,12 @@ export async function startServer(opts = {}) {
   });
 
   // tasks
-  route('POST', '/api/tasks/sync', () => runSync());
+  route('POST', '/api/tasks/sync', ({ query }) => {
+    if (query.ifStale === '1' && !syncing && !tasksProblem && Date.now() - (db.prefs?.tasksCheckedAt || 0) < 60_000) {
+      return { imported: 0, updated: 0 };
+    }
+    return runSync();
+  });
   route('POST', '/api/tasks/import', ({ body }) => importIssue({ config, mcp, tasks, ref: check(body, { ref: 'string' }).ref }));
   route('POST', '/api/tasks', ({ body }) => tasks.create(pick(body, ['title', 'description', 'status', 'priority', 'deps', 'labels', 'workspaceId', 'parentId', 'targets'])));
   // a human editing the status pins the column: tracker sync no longer moves the card
@@ -1511,7 +1701,14 @@ export async function startServer(opts = {}) {
     return v.map((b) => b.trim());
   };
 
-  route('POST', '/api/handoff', async ({ body }) => {
+  const workScope = (body) => {
+    const scope = pick(check(body, { workRunId: 'string?', taskId: 'string?', sessionId: 'string?', workspaceIds: 'array?', worktree: 'string?' }),
+      ['workRunId', 'taskId', 'sessionId', 'workspaceIds', 'worktree']);
+    if (scope.workspaceIds && (scope.workspaceIds.length > 16 || scope.workspaceIds.some((id) => typeof id !== 'string'))) fail(400, 'workspaceIds: нужен список ID репозиториев');
+    return scope;
+  };
+  route('GET', '/api/work-runs/:id', ({ params }) => routing.inspect(params.id) ?? fail(404, 'WorkRun не найден'));
+  async function handoff({ body, initial }) {
     check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?' });
     notGarbled(body.input, body.notes);
     const explicit = targetsOf(body.targets); // the UI's chips override what the text says
@@ -1526,18 +1723,33 @@ export async function startServer(opts = {}) {
     const location = atRoot ? 'root' : 'repo';
     const agent = body.agent || config.defaultAgent;
     const agentCfg = config.agents[agent] || fail(400, `неизвестный агент «${agent}»`);
-    const ref = input.match(/https?:\/\/\S+/)?.[0] || input.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0];
-    // the rest of the input next to the key/link is a note for the agent («/full-task <link> поправь ещё X»)
-    const notes = [ref ? input.replace(ref, '').trim() : '', body.notes?.trim()].filter(Boolean).join(' ');
+    const original = [body.input, body.notes].filter((value) => value?.trim()).join('\n\n');
+    const prepared = !initial && prepareTextWorkflow({ config, opts: body, text: input, cwd: root.path,
+      root: atRoot ? root : null, workspaces: db.workspaces });
+    const taskRequest = initial?.target || (prepared?.workflow.intent !== 'draft-sdd' && exactTaskIntent(input, config.integrations.tasks?.urlTemplate, existingTask, true));
+    const ref = taskRequest?.ref;
+    const known = ref && (existingTask(ref) || existingTask(ref.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0]));
+    const readLink = !ref && /https?:\/\//i.test(input);
+    const notes = [taskRequest?.notes, body.notes?.trim()].filter(Boolean).join(' ');
     const relText = `${input} ${body.notes || ''}`;
-    const freePrompt = (relNotes) => render(agentCfg.freePromptTemplate ?? launchers[agentCfg.launcher]?.defaults.freePromptTemplate ?? '{text}{notes}', { text: input, notes: relNotes ? ` ${relNotes}` : '' });
+    const freePrompt = (relNotes) => render((readLink ? null : nativeTemplate(agentCfg.freePromptTemplate ?? launchers[agentCfg.launcher]?.defaults.freePromptTemplate)) ?? '{text}{notes}', { text: input, notes: relNotes ? ` ${relNotes}` : '' });
+    if (!ref && prepared) {
+      if (body.dryRun) {
+        return { prompt: original, agent, taskKey: null, location };
+      }
+      if (atRoot && prepared.workflow.harness) {
+        return { ...(await routing.open(root, original, { ...prepared, model: body.model }, workScope(body))), task: null };
+      }
+      const session = await sessions.create({ ...prepared, kind: 'chat', cwd: root.path,
+        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
+        includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
+      return { session, task: null };
+    }
     if (body.dryRun) {
       // the preview: the same templates, notes and release lines as below, nothing imported or created
-      const tracked = ref && config.integrations.tasks?.enabled;
-      const key = tracked && (ref.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || null);
-      if (tracked && key) {
+      const key = known?.externalId ?? known?.id ?? ref?.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0];
+      if (ref && key) {
         const tc = config.integrations.tasks;
-        const known = db.tasks.find((t) => t.externalId === key);
         const stand = known || { id: key, externalId: key, title: '', description: '', parentId: null, branch: null, targets: [config.git.defaultBase], externalUrl: tc.urlTemplate ? fillTemplate(tc.urlTemplate, { key }) : /^https?:\/\//.test(ref) ? ref : null };
         const p = await planReleases(relText, notes, stand, explicit);
         const prompt = orch.previewTaskPrompt({ ...stand, ...(p.targets ? { targets: p.targets } : {}) }, { agent, cwd: root.path, notes: p.notes });
@@ -1546,9 +1758,13 @@ export async function startServer(opts = {}) {
       const p = await planReleases(relText, body.notes?.trim() || '', null, explicit);
       return { prompt: freePrompt(p.notes), agent, taskKey: null, targets: p.targets, releaseWarning: p.releaseWarning, location };
     }
+    const scope = atRoot ? workScope(body) : {};
+    if (atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
+      return { ...(await routing.open(root, [input, body.notes?.trim()].filter(Boolean).join('\n\n'), pick(body, ['agent', 'model', 'approvalMode']), scope)), task: null };
+    }
     let trackerError = null;
-    let task = null;
-    if (ref && config.integrations.tasks?.enabled) {
+    let task = known || null;
+    if (!task && ref && config.integrations.tasks?.enabled) {
       jobStep('Ищу задачу в трекере');
       // not in the tracker / tracker down: the agent still gets the text as is (it can read the link itself)
       task = await importIssue({ config, mcp, tasks, ref }).catch((e) => { trackerError = e.message; return null; });
@@ -1560,12 +1776,13 @@ export async function startServer(opts = {}) {
     const key = ref?.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || null;
     if (!task && key) {
       task = db.tasks.find((t) => t.externalId === key)
-        || (config.integrations.tasks?.enabled ? tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user') : null);
+        || (taskRequest ? tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user') : null);
     }
     jobStep('Запускаю агента');
     if (task) {
+      if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
       const rel = await withReleases(relText, notes, task, explicit);
-      const s = await orch.start(task.id, { agent, notes: rel.notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), approvalMode: body.approvalMode, model: body.model });
+      const s = await orch.start(task.id, { agent, notes: rel.notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), approvalMode: body.approvalMode, model: body.model, initial, nativeStart: !fullTaskCommand(input) });
       if (!s.jumped) await trackerOnStart(tasks.get(task.id));
       return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}), ...(rel.releaseWarning ? { releaseWarning: rel.releaseWarning } : {}) };
     }
@@ -1573,13 +1790,36 @@ export async function startServer(opts = {}) {
     const prompt = freePrompt(rel.notes);
     // the API paths it names, looked up in every repository: the agent (and the person) see where to start
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
+    if (atRoot && !fullTaskCommand(input)) {
+      return { ...(await routing.open(root, [input, body.notes?.trim()].filter(Boolean).join('\n\n'),
+        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink }, scope)),
+        task: null, ...(trackerError ? { trackerError } : {}), ...(rel.releaseWarning ? { releaseWarning: rel.releaseWarning } : {}) };
+    }
     const s = await sessions.create({
       kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id }), title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
     return { session: s, task: null, ...(trackerError ? { trackerError } : {}), ...(rel.releaseWarning ? { releaseWarning: rel.releaseWarning } : {}) };
-  });
+  }
+  route('POST', '/api/handoff', handoff);
+  function existingTask(key) {
+    return key ? db.tasks.find((task) => task.id === key || task.externalId === key || task.externalUrl === key) || null : null;
+  }
+  function openTaskInput(where, text, opts, target, initialSession, delivery) {
+    return routing.open(where, text, {
+      ...pick(opts, ['agent', 'approvalMode', 'model']),
+      originalText: text,
+      startTask: ({ cancelled, send }) => handoff({
+        body: { input: text, ...(where.kind !== 'root' ? { workspaceId: where.id } : {}), ...pick(opts, ['agent', 'approvalMode', 'model']) },
+        initial: { target, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
+          ...(initialSession && fs.existsSync(sessions.attachmentsDir(initialSession.id)) ? [sessions.attachmentsDir(initialSession.id)] : [])] },
+      }),
+    }, {}, initialSession, delivery);
+  }
+  const taskEntryWorkspace = (cwd, workspaceId) => routing.rootFor(cwd, workspaceId) ||
+    db.workspaces.find((w) => !w.kind && (workspaceId ? w.id === workspaceId : cwd && samePath(cwd, w.path))) ||
+    (!cwd && !workspaceId ? db.workspaces.find((w) => w.kind === 'root') ?? (db.workspaces.length === 1 ? db.workspaces[0] : null) : null);
   route('POST', '/api/tasks/:id/start', async ({ params, body }) => {
     check(body, { agent: 'string?', notes: 'string?', workspaceId: 'string?', location: 'string?' });
     if (body.location && body.location !== 'root') fail(400, 'location: "root" или не указывать');
@@ -1617,7 +1857,29 @@ export async function startServer(opts = {}) {
   // sessions
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
-    const s = await sessions.create(pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs']));
+    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs']);
+    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string') {
+      const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
+      const root = where?.kind === 'root' ? where : null;
+      const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
+      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(opts.prompt, config.integrations.tasks?.urlTemplate, existingTask);
+      if (ref) return (await openTaskInput(where, opts.prompt, opts, ref)).session;
+      if (root && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']) }, workScope(body))).session;
+      if (prepared) return sessions.create({
+        ...opts, ...prepared, kind: 'chat', cwd: opts.cwd ?? where?.path,
+        includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
+      });
+    }
+    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string' && opts.prompt.trim() && !fullTaskCommand(opts.prompt)) {
+      const root = routing.rootFor(opts.cwd, opts.workspaceId);
+      if (root) {
+        const scope = workScope(body);
+        const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask }, scope)).session;
+      }
+    }
+    const s = await sessions.create({ ...opts, deferSetup: true });
     if (typeof body.cwd === 'string') rememberFolder(s.cwd);
     return s;
   });
@@ -1628,33 +1890,110 @@ export async function startServer(opts = {}) {
   });
   // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
   const OUTPUT_MAX = 64 * 1024;
-  route('GET', '/api/sessions/:id/messages', ({ params }) => {
+  route('GET', '/api/sessions/:id/workflow', ({ params }) =>
+    orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
+  route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const s = sessions.find(params.id);
     const live = !!s && sessions.isRunning(s.virtual ? s.parentId : s.id); // a sub-agent lives while its parent runs
-    return sessions.messages(params.id).map((m) => {
+    const list = sessions.messages(params.id);
+    if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512));
+    if (query.view === 'context') return { items: transcriptContext(list) };
+    const page = query.view === 'page';
+    const window = page ? transcriptPage(list, query, (id) => sessions.messageIndex(params.id, id)) : null;
+    if (page && !window) fail(404, 'Сообщение для перехода не найдено.');
+    if (query.stream) streams.watch(query.stream, params.id);
+    const present = (m) => {
       if (m.kind !== 'tool' || !m.tool) return m;
       // a call left «running» by a turn that is over (a restart, a lost result) shows as ended, not spinning forever
       let tool = m.tool.status === 'running' && !live ? settledTool(m.tool) : m.tool;
       if (typeof tool.output === 'string' && tool.output.length > OUTPUT_MAX) tool = { ...tool, output: tool.output.slice(0, OUTPUT_MAX), outputTruncated: true };
       return tool === m.tool ? m : { ...m, tool };
-    });
+    };
+    const items = (window?.items ?? list).map(present);
+    if (window) {
+      const refs = query.before === undefined && query.after === undefined && query.around === undefined
+        ? transcriptRefs(list, s) : { first: null, refs: [] };
+      return { ...window, items, cursor: bus.cursor, first: refs.first, refs: refs.refs.map(present) };
+    }
+    return query.withCursor === '1' ? { items, cursor: bus.cursor } : items;
   });
   route('GET', '/api/sessions/:id/messages/:mid/output', ({ params }) => {
     const m = sessions.messages(params.id).find((x) => x.id === params.mid) || fail(404, `сообщение ${params.mid} не найдено`);
     return { output: m.tool?.output ?? null };
   });
   // `cut: true` — «Сразу агенту»: the message ends the step it found (nothing is cut without it)
-  route('POST', '/api/sessions/:id/messages', ({ params, body }) => {
-    const { text, cut, force } = check(body, { text: 'string', cut: 'boolean?', force: 'boolean?' });
+  route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
+    const { text, cut, force, clientMessageId, deliveryMode } = check(body, {
+      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?',
+    });
     notGarbled(text);
+    if (!text.trim()) fail(400, 'нужен текст сообщения');
+    const session = sessions.get(params.id);
+    const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
+    const scope = workScope(body);
+    const delivery = { sourceId: session.id, clientMessageId, deliveryMode, cut: cut === true, force: force === true };
+    if (clientMessageId != null) {
+      const prior = routing.replayMessage(text, scope, delivery);
+      if (prior) return prior;
+      const local = sessions.readDelivery(session.id, clientMessageId);
+      if (local?.receipt.state === 'cancelled') return local;
+      if (local) {
+        if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
+        return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
+      }
+    }
     if (force !== true && sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    return sessions.deliver(params.id, { from: 'user', text, cut: cut === true });
+    if (!session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' &&
+        !session.queue?.length && !cut && !force && !Object.keys(scope).length) {
+      const where = taskEntryWorkspace(session.cwd, session.workspaceId);
+      const prepared = prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces });
+      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
+      if (ref) {
+        const result = await openTaskInput(where, text, session, ref, session, delivery);
+        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+      }
+      if (root && prepared?.workflow.harness) {
+        const result = await routing.open(root, text, { ...prepared, model: session.model }, scope, session, delivery);
+        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+      }
+      if (prepared && !session.routingId) {
+        sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
+          ...(prepared.workflow.intent === 'draft-sdd' ? { readOnly: true } : {}),
+          ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
+        return sessions.deliver(params.id, { from: 'user', text, clientMessageId, deliveryMode });
+      }
+    }
+    if (session.workflow?.harness && session.turnCount && !Object.keys(scope).length) {
+      return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
+    }
+    if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
+    const continuation = routing.selectsContinuation(text, scope);
+    if (root && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
+      const current = !session.turnCount ? session : null;
+      const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) }, scope, current ?? (continuation ? session : null), delivery);
+      if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
+      return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
+    }
+    return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
   });
   // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
   route('GET', '/api/sessions/:id/context', ({ params }) => sessions.contextUsage(params.id));
+  route('POST', '/api/sessions/:id/answer', ({ params, body }) => sessions.answerQuestion(params.id,
+    check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' })));
   route('POST', '/api/sessions/:id/permission', ({ params, body }) => sessions.permission(params.id, check(body, { permissionId: 'string', optionId: 'string', note: 'string?' })));
+  route('POST', '/api/sessions/:id/approval-delegation', ({ params, body }) => orch.setApprovalDelegation(params.id, check(body, { enabled: 'boolean' }).enabled));
+  route('POST', '/api/sessions/:id/cancel-retry', ({ params }) => sessions.cancelRetry(params.id));
+  route('POST', '/api/sessions/:id/continue-in-new-chat', async ({ params, body }) => {
+    const session = sessions.get(params.id);
+    if (!session.routingId || session.acpRecovery || body?.branch === true) return sessions.continueInNewChat(params.id, { branch: body?.branch === true });
+    const root = routing.rootFor(session.cwd, session.workspaceId);
+    if (!root || session.workRoute?.state === 'selection_required') fail(409, 'Укажите точный WorkRun для продолжения');
+    return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
+  });
   route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
-  route('POST', '/api/sessions/:id/revive', ({ params }) => sessions.revive(params.id)); // «Повторить»: continue a broken chat
+  route('POST', '/api/sessions/:id/revive', ({ params, body }) => sessions.revive(params.id, check(body || {}, { expectedAttemptId: 'string?' }))); // «Повторить»: continue a broken chat
   // «Привязать задачу»: a tracker key or link (imported, else a local task with that key) bound to a chat that worked without one
   route('POST', '/api/sessions/:id/task', async ({ params, body }) => {
     check(body, { ref: 'string', rename: 'boolean?' });
@@ -1669,6 +2008,14 @@ export async function startServer(opts = {}) {
   });
   route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.unqueue(params.id, params.qid));
   route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.sendQueue(params.id, { interrupt: check(body || {}, { interrupt: 'boolean?' }).interrupt === true }));
+  route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
+    sessions.get(params.id);
+    return routing.readMessage(params.id, params.clientMessageId) ?? sessions.deliveryStatus(params.id, params.clientMessageId);
+  });
+  route('DELETE', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
+    sessions.get(params.id);
+    return routing.cancelMessage(params.id, params.clientMessageId) ?? sessions.cancelDelivery(params.id, params.clientMessageId);
+  });
   route('POST', '/api/sessions/:id/restart', ({ params, body }) => sessions.restart(params.id, { keepContext: body?.keepContext === true }));
   route('GET', '/api/sessions/:id/log', ({ params }) => sessions.logTail(params.id));
   route('GET', '/api/sessions/:id/subagents', ({ params }) => sessions.subagents(params.id));
@@ -1708,14 +2055,17 @@ export async function startServer(opts = {}) {
     if (body.confirm !== true) fail(400, 'отмена изменений необратима: передайте confirm: true');
     const paths = gitPaths(body.cwd, body.paths);
     const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
-    const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
-    if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); дождитесь окончания хода, прежде чем отменять изменения.`);
+    const checkWriter = () => {
+      const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
+      if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); дождитесь окончания хода, прежде чем отменять изменения.`);
+    };
+    checkWriter();
     const st = await git.status(body.cwd);
     // an untracked / just-added file is deleted: only a file, only inside cwd
     await git.discard(body.cwd, paths, st.files, (p) => {
       const { abs } = wfs.resolveInside(body.cwd, p);
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) fs.rmSync(abs);
-    });
+    }, checkWriter);
     return { ok: true };
   });
   route('GET', '/api/git/file-target', async ({ query }) => {
@@ -1742,10 +2092,18 @@ export async function startServer(opts = {}) {
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
   route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query)));
   route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
-  route('GET', '/api/prs', ({ query }) => {
+  route('GET', '/api/prs', async ({ query }) => {
     if (!['mine', 'tracked', 'review', 'all', undefined].includes(query.scope)) fail(400, 'scope: mine, review, tracked или all');
     if (!['open', 'merged', 'declined', 'all', undefined].includes(query.state)) fail(400, 'state: open, merged, declined или all');
-    return collectPrs(query.scope || 'mine', query.state || 'open', query.refresh === '1');
+    const list = await collectPrs(query.scope || 'mine', query.state || 'open', query.refresh === '1');
+    const pending = new Map(pendingMutations(config).filter((r) =>
+      ['merge-pr', 'decline-pr'].includes(r.operation) && Array.isArray(r.target) && r.target.length === 3)
+      .map((r) => [`${r.target[0]}/${r.target[1]}#${r.target[2]}`.toLowerCase(), r.active ? 'pending' : 'unknown']));
+    if (!pending.size) return list;
+    return { ...list, items: list.items.map((it) => {
+      const mutation = pending.get(`${it.repo}#${it.index}`.toLowerCase());
+      return mutation ? { ...it, mutation } : it;
+    }) };
   });
   route('GET', '/api/git/pr-status', async ({ query }) => {
     const cwd = cwdOf(query);
@@ -1825,6 +2183,22 @@ export async function startServer(opts = {}) {
   // tasks' PR state re-read after
   // one PR in detail (the PR list's drawer): the host's diff — else the local branches' (base...head, no fetch) — and
   // its comments
+  route('GET', '/api/prs/status', async ({ query }) => {
+    check(query, { workspaceId: 'string', repo: 'string', index: 'string' });
+    const ws = db.workspaces.find((w) => w.id === query.workspaceId && w.isGit) || fail(404, 'Репозиторий не найден.');
+    const remote = await git.remoteInfo(ws.path);
+    if (!remote.project || query.repo.toLowerCase() !== remote.repo.toLowerCase()) fail(400, 'Репозиторий PR не совпадает с origin.');
+    const index = Number(query.index);
+    if (!Number.isInteger(index) || index <= 0) fail(400, 'Нужен положительный номер PR.');
+    const target = { ...remote, index };
+    try {
+      const raw = await readPullRequest({ config, mcp, ...target });
+      const { tracked, ...pr } = prItem(ws, remote, raw, await git.worktrees(ws.path).catch(() => []));
+      return { pr, mutation: prMutationState(config, target) };
+    } catch (e) {
+      return { pr: null, error: e.message, mutation: prMutationState(config, target) };
+    }
+  });
   route('GET', '/api/prs/detail', async ({ query }) => {
     check(query, { workspaceId: 'string', index: 'string' });
     if ([query.head, query.base].some((b) => typeof b === 'string' && b.startsWith('-'))) fail(400, 'head/base: имя ветки');
@@ -1842,19 +2216,20 @@ export async function startServer(opts = {}) {
   });
   route('POST', '/api/prs/:action', async ({ params, body }) => {
     if (!['merge', 'decline'].includes(params.action)) fail(404, 'действие: merge или decline');
-    check(body, { workspaceId: 'string' });
+    check(body, { workspaceId: 'string', repo: 'string?' });
     const ws = db.workspaces.find((w) => w.id === body.workspaceId && w.isGit) || fail(404, `репозиторий ${body.workspaceId} не найден`);
-    const r = await (params.action === 'merge' ? mergePullRequest : declinePullRequest)({ config, mcp, cwd: ws.path, index: body.index });
-    prsCache.clear();
-    refreshPrs().catch(() => {});
-    return r;
+    try {
+      return await (params.action === 'merge' ? mergePullRequest : declinePullRequest)({ config, mcp, cwd: ws.path, index: body.index, repo: body.repo });
+    } finally {
+      prsCache.clear();
+      refreshPrs().catch(() => {});
+    }
   });
   route('POST', '/api/git/pr/decline', async ({ body }) => {
     check(body, { cwd: 'string' });
     const r = await declinePullRequest({ config, mcp, cwd: body.cwd, index: body.index });
-    const branch = await git.currentBranch(body.cwd);
-    const task = branch && db.tasks.find((t) => t.branch === branch);
-    if (task) await refreshTaskPr({ config, mcp, tasks, task, cwd: body.cwd }).catch(() => {});
+    prsCache.clear();
+    await refreshPrs();
     return r;
   });
 
@@ -1902,74 +2277,32 @@ export async function startServer(opts = {}) {
   route('GET', '/api/fs/file', ({ query }) => wfs.readFile(cwdOf(query), check(query, { path: 'string' }).path));
   route('PUT', '/api/fs/file', ({ body }) => {
     check(body, { cwd: 'string', path: 'string', content: 'string' });
+    if (cleanup.reservedPath(wfs.resolveInside(body.cwd, body.path).abs)) fail(409, 'Рабочее дерево участвует в пакетной операции');
     return wfs.writeFile(body.cwd, body.path, body.content);
   });
 
   // mcp, notifications
-  route('GET', '/api/mcp/config', () => ({
-    servers: connectionList(config),
-    secretsFile: secretsFile(config),
-  }));
-  route('POST', '/api/mcp/servers', ({ body }) => {
-    check(body, { name: 'string', transport: 'string' });
-    const def = connectionDefinition(config, body.name, body);
-    persistConfig({ mcpServers: { [body.name]: { ...def, enabled: true, managed: true } } });
-    return { name: body.name };
-  });
-  route('PUT', '/api/mcp/servers/:name', ({ params, body }) => {
-    if (!Object.hasOwn(serverDefs(config), params.name) || params.name in Object.prototype || params.name === 'harness') fail(404, 'Сервер не найден');
-    if (body.transport) {
-      if (body.transport !== config.mcpServers[params.name]?.transport) fail(400, 'Для другого типа подключения добавьте отдельный сервер');
-      const def = connectionDefinition(config, params.name, body, true);
-      persistConfig({ mcpServers: { [params.name]: def } });
-      return { name: params.name };
-    }
-    if (typeof body?.enabled !== 'boolean') fail(400, 'Укажите, включён ли сервер');
-    persistConfig({ mcpServers: { [params.name]: { enabled: body.enabled } } });
-    return { enabled: body.enabled };
-  });
-  route('PUT', '/api/mcp/secrets/:name', ({ params, body }) => {
-    check(body, { key: 'string' });
-    if (!Object.hasOwn(serverDefs(config), params.name) || params.name in Object.prototype || params.name === 'harness') fail(404, 'Сервер не найден');
-    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,100}$/.test(body.key) || body.key in Object.prototype) fail(400, 'Некорректное имя ключа');
-    const def = serverDefs(config)[params.name];
-    const field = def?.transport === 'http' ? 'headers' : 'env';
-    const key = Object.keys(def?.[field] || {}).find((k) => field === 'headers' ? k.toLowerCase() === body.key.toLowerCase() : k === body.key) ?? body.key;
-    let reference;
-    if (body.source === 'env') {
-      if (typeof body.variable !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(body.variable)) fail(400, 'Укажите имя переменной окружения');
-      reference = (body.bearer === true && field === 'headers' ? 'Bearer ' : '') + '${env:' + body.variable + '}';
-    } else if (body.source === 'none') {
-      reference = null;
-    } else {
-      if (body.source !== undefined && body.source !== 'value') fail(400, 'Неизвестный источник значения');
-      saveServerSecret(config, params.name, key, body.value);
-      reference = '$secret:' + params.name + '/' + key;
-    }
-    persistConfig({ mcpServers: { [params.name]: { [field]: { [key]: reference } } } });
-    return { saved: true };
-  });
-  route('GET', '/api/mcp/servers', () => mcp.status());
-  /** «Переподключить» у сервиса: initialize + tools/list by the server's own config, with the secrets read now. → its row */
-  route('POST', '/api/mcp/servers/:name/reconnect', async ({ params }) => {
-    const def = serverDefs(config)[params.name] || fail(404, `MCP-сервер «${params.name}» не настроен (mcpServers)`);
-    const row = { name: params.name, enabled: def.enabled, transport: def.transport, ok: false, tools: [] };
-    if (!row.enabled) fail(400, `MCP-сервер «${params.name}» выключен (mcpServers.${params.name}.enabled)`);
-    try {
-      row.tools = (await mcp.listTools(params.name)).map((t) => ({ name: t.name, description: t.description || '' }));
-      row.ok = true;
-    } catch (e) {
-      return { ...row, error: e.message, ...(e.problem ? { problem: e.message } : {}) };
-    }
-    return row;
-  });
-  /**
-   * «MCP-серверы» in the settings screen: where the secrets file is and which names it holds (never values), which
-   * servers come from the agent's own settings and which were added here. Saved through PUT /api/settings.
-   */
   route('GET', '/api/mcp/config', () => {
     const fromFile = serversFromFile(config);
+    const defs = serverDefs(config);
+    const denied = new Set(managedMcpDeny(config));
     return {
+      system: { name: 'harness', owner: 'runtime', managed: true },
+      servers: connectionList(config).map((server) => {
+        const name = server.name;
+        const roles = mcpIntegrationRoles(config, name);
+        const globalOff = (config.mcpDisabled || []).includes(name);
+        const reason = denied.has(name) ? (defs[name].managedEnabled && roles.length ? 'integration-only' : 'disabled') : null;
+        const roleExclusions = Object.entries(config.orchestration?.mcpRoleExclude || {})
+          .filter(([, list]) => Array.isArray(list) && list.includes(name)).map(([role]) => role);
+        return { ...server, id: defs[name].origin + ':' + name, origin: defs[name].origin,
+          conflict: defs[name].conflict, roles, roleExclusions, managed: { allowed: !reason, reason },
+          backendEditable: roles.length > 0 && !globalOff, ...(defs[name].managedEnabled && roles.length ? { agentEnabled: !denied.has(name) } : {}),
+          health: roles.length === 0 ? { state: 'unknown', checkedAt: null } : server.enabled ? mcp.health(name) : { state: 'disabled', checkedAt: null } };
+      }),
+      // where they come from: the agent's own settings file is read at every start, so its servers come along by
+      // themselves; `mcpServersFrom` is null when nobody named the file — the screen then says how to name it
+      serversFrom: { configured: config.mcpServersFrom || null, path: fromFile.path, names: Object.keys(fromFile.servers).sort(), error: fromFile.error },
       secrets: {
         path: secretsFile(config),
         source: secretsSource(config), // env:HARNESS_MCP_SECRETS | env:CONSOLE_MCP_SECRETS | config:mcpSecretsFile | default
@@ -1979,23 +2312,100 @@ export async function startServer(opts = {}) {
         // how to name a secret so that a server `name` picks it up without a $secret: reference
         ownPrefix: { server: '<сервер>', meaning: 'секреты вида <сервер>/<Имя> уходят серверу в заголовках (http) или в env (stdio)' },
       },
-      serversFrom: { path: fromFile.path, names: Object.keys(fromFile.servers).sort(), error: fromFile.error },
-      custom: customServers(config), // config.mcpServers, $secret: refs as written
+      custom: serverSettingsView(config), // config.mcpServers, $secret: refs as written
     };
   });
+  route('POST', '/api/mcp/servers', ({ body }) => {
+    check(body, { name: 'string', transport: 'string' });
+    const def = connectionDefinition(config, body.name, body);
+    persistConfig({ mcpServers: { [body.name]: { ...def, enabled: true, managed: true } } });
+    schedulePrs();
+    return { name: body.name };
+  });
+  route('PUT', '/api/mcp/servers/:name', ({ params, body }) => {
+    if (!Object.hasOwn(serverDefs(config), params.name) || params.name in Object.prototype || params.name === 'harness') fail(404, 'Сервер не найден');
+    if (body.transport) {
+      if (body.transport !== config.mcpServers[params.name]?.transport) fail(400, 'Для другого типа подключения добавьте отдельный сервер');
+      const def = connectionDefinition(config, params.name, body, true);
+      const previous = config.mcpServers[params.name];
+      const changed = def.url !== previous.url || def.command !== previous.command ||
+        JSON.stringify(def.args || []) !== JSON.stringify(previous.args || []);
+      if (changed && connectionList(config).find((row) => row.name === params.name)?.credentials.length) {
+        fail(409, 'Перед сменой адреса или команды отключите ключи доступа к этому подключению.');
+      }
+      persistConfig({ mcpServers: { [params.name]: def } });
+      mcp.invalidate(params.name);
+      return { name: params.name };
+    }
+    if (typeof body?.agentEnabled === 'boolean') {
+      if (!serverDefs(config)[params.name].managedEnabled) fail(409, 'Доступ к серверу выключен в конфигурации');
+      persistConfig({ mcpServers: { [params.name]: { agentEnabled: body.agentEnabled } } });
+      return { agentEnabled: !managedMcpDeny(config).includes(params.name) };
+    }
+    if (typeof body?.backendEnabled === 'boolean') {
+      persistConfig({ mcpServers: { [params.name]: { backendEnabled: body.backendEnabled } } });
+      mcp.invalidate(params.name);
+      schedulePrs();
+      return { enabled: serverDefs(config)[params.name].enabled };
+    }
+    if (typeof body?.enabled !== 'boolean') fail(400, 'Укажите, включён ли сервер');
+    persistConfig({ mcpServers: { [params.name]: { enabled: body.enabled } } });
+    mcp.invalidate(params.name);
+    schedulePrs();
+    return { enabled: body.enabled };
+  });
+  route('GET', '/api/mcp/servers', ({ query }) => mcp.status(undefined, { probe: query.passive !== '1' }));
+  /** «Переподключить» у сервиса: initialize + tools/list by the server's own config, with the secrets read now. → its row */
+  route('POST', '/api/mcp/servers/:name/reconnect', async ({ params }) => {
+    const def = serverDefs(config)[params.name] || fail(404, `MCP-сервер «${params.name}» не настроен (mcpServers)`);
+    if (!mcpIntegrationRoles(config, params.name).length) fail(409, 'Этот MCP-сервер подключается из чата агента');
+    const row = { name: params.name, enabled: def.enabled, transport: def.transport, ok: false, tools: [] };
+    if (!row.enabled) fail(400, `MCP-сервер «${params.name}» выключен (mcpServers.${params.name}.enabled)`);
+    try {
+      mcp.invalidate(params.name);
+      row.tools = (await mcp.listTools(params.name)).map((t) => ({ name: t.name, description: t.description || '' }));
+      row.ok = true;
+      mcp.recordHealth(params.name, true);
+    } catch (e) {
+      mcp.recordHealth(params.name, false);
+      return { ...row, error: e.message, ...(e.problem ? { problem: e.message } : {}) };
+    }
+    return row;
+  });
   route('PUT', '/api/mcp/secrets/:name', ({ params, body }) => {
+    // the screen names a secret `<сервер>/<Заголовок>`; the older shape `{ key, value }` says the same with the server
+    // from the URL, so a secret stays scoped to its server either way
+    const name = typeof body?.key === 'string' && body.key.trim() && !params.name.includes('/') ? `${params.name}/${body.key.trim()}` : params.name;
+    const fileWritable = !/^env:/.test(secretsSource(config));
+    if (!fileWritable && (body.source === 'value' || body.source === undefined)) fail(403, 'MCP secrets file is managed by the operator');
+    if (body.source !== undefined) {
+      const field = credentialField(config, params.name, body);
+      const scope = credentialScope(serverDefs(config)[params.name]);
+      const scopedName = scope + '/' + body.key;
+      if (body.source === 'value') {
+        if (!setSecret(config, scopedName, body.value)) fail(400, 'Invalid secrets file');
+      }
+      persistConfig({ mcpCredentialFields: { [scope]: { [body.key]: field } } });
+      mcp.invalidate(params.name);
+      return { name: scopedName };
+    }
     const { value } = check(body, { value: 'string' });
-    if (!setSecret(config, params.name, value)) return fail(400, `файл секретов ${secretsFile(config)} — некорректный JSON, правку отклонили, чтобы его не потерять`);
-    return { name: params.name.trim(), names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
+    if (!setSecret(config, name, value)) return fail(400, `файл секретов ${secretsFile(config)} — некорректный JSON, правку отклонили, чтобы его не потерять`);
+    mcp.invalidate(name.split('/')[0]);
+    return { name: name.trim(), names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
   });
   route('DELETE', '/api/mcp/secrets/:name', ({ params }) => {
+    if (/^env:/.test(secretsSource(config))) fail(403, 'MCP secrets file is managed by the operator');
     deleteSecret(config, params.name);
+    mcp.invalidate(params.name.split('/')[0]);
     return { names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
   });
   /** «Проверить» у своего сервера: initialize + tools/list with the definition as typed (secrets resolved). */
   route('POST', '/api/mcp/check', async ({ body }) => {
     check(body, { name: 'string', transport: 'string?', url: 'string?', command: 'string?', args: 'array?', timeoutMs: 'number?' });
-    const tools = await mcp.probe({ ...body, name: body.name.trim(), transport: body.transport || (body.command ? 'stdio' : 'http') })
+    const name = body.name.trim();
+    const definition = connectionDefinition(config, name, { ...body, transport: body.transport || (body.command ? 'stdio' : 'http') });
+    const tools = await mcp.probe({ ...definition, name, timeoutMs: Math.max(1000, Math.min(15000, body.timeoutMs || 15000)) })
       .catch((e) => fail(e.status || 502, e.message));
     return { name: body.name.trim(), ok: true, tools };
   });
@@ -2009,6 +2419,12 @@ export async function startServer(opts = {}) {
     const command = body.command.trim() || fail(400, 'нужна команда проверки');
     const r = await runCheck({ cwd: ws.path, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
     return { ...r, output: r.output.slice(-6000) };
+  });
+
+  route('GET', '/api/integrations/mutations', () => ({ pending: pendingMutations(config) }));
+  route('POST', '/api/integrations/mutations/:id/resolve', ({ params, body }) => {
+    check(body, { revision: 'string', outcome: 'string', verified: 'boolean' });
+    return resolveMutation(config, params.id, body);
   });
 
   route('GET', '/api/integrations/check', async () => {
@@ -2048,13 +2464,16 @@ export async function startServer(opts = {}) {
 
   // agent-facing orchestration API
   route('GET', '/api/agent/tools', ({ req }) => {
-    sessions.mcpSeen(req.headers['x-harness-session']); // GigaCode connected the harness's MCP server for this session
-    return orch.toolsFor(req.headers['x-harness-session']); // per caller: a depth-limited sub-agent has no `agent`
+    if (req.harnessActor) sessions.mcpSeen(callerId(req));
+    return orch.toolsFor(callerId(req), !!req.harnessActor); // per caller: a depth-limited sub-agent has no `agent`
   });
-  route('GET', '/api/agent/worker_wait', ({ query, req }) => orch.waitRun(check(query, { sessionId: 'string' }).sessionId, query.timeoutMs, { release: query.release === '1', caller: req.headers['x-harness-session'] || null }));
+  route('GET', '/api/agent/worker_wait', ({ query, req }) => orch.waitRun(check(query, { sessionId: 'string' }).sessionId, query.timeoutMs, { release: query.release === '1', caller: callerId(req), scoped: !!req.harnessActor, stillAuthorized: req.harnessActor ? () => !!agentActor(req) : null }));
   // the asking session's own `ask` call waits here for the answer (harness-mcp polls it; stateless across restarts)
-  route('GET', '/api/agent/ask_wait', ({ query, req }) => orch.askWait(req.headers['x-harness-session'] || fail(400, 'нужен заголовок x-harness-session'), query.timeoutMs));
-  route('POST', '/api/agent/:tool', ({ params, body, req }) => orch.call(params.tool, body, req.headers['x-harness-session'] || null));
+  route('GET', '/api/agent/ask_wait', ({ query, req }) => orch.askWait(callerId(req) || fail(400, 'нужен заголовок x-harness-session'), query.timeoutMs, query.questionId, req.harnessActor ? () => !!agentActor(req) : null));
+  route('POST', '/api/agent/:tool', ({ params, body, req }) => {
+    if (req.harnessActor) sessions.mcpSeen(callerId(req));
+    return orch.call(params.tool, body, callerId(req), !!req.harnessActor);
+  });
 
   // ---- http ----
   let vite = null;
@@ -2154,7 +2573,16 @@ export async function startServer(opts = {}) {
       const upload = req.method === 'POST' && /^\/api\/sessions\/([^/]+)\/attachments$/.exec(u.pathname);
       if (upload) return await serveUpload(req, res, decodeURIComponent(upload[1]), u);
       if (u.pathname === '/api' || u.pathname.startsWith('/api/')) {
-        if (!tokenOk(req.headers['x-harness-token'])) return sendJson(res, 401, { error: 'нет x-harness-token или он неверный' });
+        if (u.pathname === '/api/agent/credential' && req.method === 'POST') {
+          return sendJson(res, 200, bridgeLease(req));
+        }
+        if (!tokenOk(req.headers['x-harness-token'])) {
+          if (u.pathname.startsWith('/api/agent/')) req.harnessActor = agentActor(req);
+          if (!req.harnessActor && u.pathname.startsWith('/api/agent/') && pendingReattach(req)) {
+            return sendJson(res, 503, { error: 'Сессия ещё переподключается', retryable: true });
+          }
+          if (!req.harnessActor) return sendJson(res, 401, { error: 'нет x-harness-token или он неверный' });
+        }
         const candidates = routes.map((r) => ({ r, m: u.pathname.match(r.re) })).filter((x) => x.m);
         if (!candidates.length) return sendJson(res, 404, { error: `нет такого маршрута: ${u.pathname}` });
         const hit = candidates.find((x) => x.r.method === req.method);
@@ -2162,7 +2590,13 @@ export async function startServer(opts = {}) {
         const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req);
         const decode = (v) => { try { return decodeURIComponent(v); } catch { return fail(400, `неверная %-кодировка в адресе: ${v}`); } };
         const params = Object.fromEntries(Object.entries(hit.m.groups || {}).map(([k, v]) => [k, decode(v)]));
-        const call = () => hit.r.handler({ req, body, params, query: Object.fromEntries(u.searchParams) });
+        if (params.id && /^\/api\/sessions\/[^/]+(?:\/|$)/.test(u.pathname) && req.method !== 'DELETE') {
+          params.id = sessions.continuityId(params.id);
+        }
+        const call = () => {
+          if (req.harnessActor && !agentActor(req)) fail(401, 'Попытка MCP уже завершилась');
+          return hit.r.handler({ req, body, params, query: Object.fromEntries(u.searchParams) });
+        };
         const jobId = req.headers['x-job-id'];
         const result = typeof jobId === 'string' && JOB_ID_RE.test(jobId) ? await runJob({ id: jobId, title: hit.r.title, send: bus.send }, call) : await call();
         return sendJson(res, 200, result);
@@ -2205,37 +2639,6 @@ export async function startServer(opts = {}) {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 
-  wss.on('connection', (ws) => {
-    const attached = new Set();
-    const send = (frame) => {
-      if (ws.readyState !== ws.OPEN) return;
-      try {
-        ws.send(JSON.stringify(frame));
-      } catch {} // a socket closing mid-send must not break the broadcast to the others
-    };
-    const unsubscribe = bus.subscribe((frame) => {
-      if (frame.t === 'term' && !attached.has(frame.id)) return;
-      send(frame);
-    });
-    ws.on('message', (raw) => {
-      let m;
-      try {
-        m = JSON.parse(raw.toString());
-      } catch {
-        return;
-      }
-      if (!m || typeof m.id !== 'string' || !sessions.find(m.id)) return;
-      if (m.t === 'term.attach') {
-        attached.add(m.id);
-        send({ t: 'term.replay', id: m.id, data: sessions.termReplay(m.id) });
-      } else if (m.t === 'term.detach') attached.delete(m.id);
-      else if (m.t === 'term.in') sessions.termInput(m.id, m.data);
-      else if (m.t === 'term.resize') sessions.termResize(m.id, m.cols, m.rows);
-    });
-    ws.on('close', unsubscribe);
-    ws.on('error', () => {});
-  });
-
   if (opts.dev) {
     const { createServer } = await import('vite');
     vite = await createServer({
@@ -2264,8 +2667,11 @@ export async function startServer(opts = {}) {
   schedulePrs();
   // turns that kept running while the harness was down (needs the URL for follow-up turns), queues, terminals, reviews
   await sessions.resumeRuns();
+  orch.resumeWaits();
+  resumingAttempts = false;
   orch.resumeReviews();
   orch.resumeChecks();
+  orch.resumePlans();
   scheduleSync();
   // best-effort: folders renamed to *.stale-<ts> by earlier deletions (files held by antivirus/indexer)
   for (const dir of [config.dataDir, path.join(config.dataDir, 'runs'), ...db.workspaces.map((w) => git.worktreeRootFor(w.path, config.worktreeRoot))]) {
@@ -2289,6 +2695,7 @@ export async function startServer(opts = {}) {
       clearInterval(adoptTimer);
       clearInterval(linkTimer);
       await catalog.close();
+      orch.closeWaits();
       await sessions.close(); // terminals really gone: exiting while Windows still closes one hangs the process
       mcp.close();
       for (const c of wss.clients) c.terminate();

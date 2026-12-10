@@ -36,6 +36,7 @@ test('a background shell command: its card works on, its end wakes the agent wit
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: 'запусти тесты #bgshell' })).body;
   await waitFor(async () => (await shellCard(s.id))?.state === 'running', { timeout: 10000, what: 'the running card' });
   await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === s.id)?.status === 'idle', { timeout: 10000, what: 'the turn end' });
+  await waitFor(async () => Number.isFinite((await shellCard(s.id))?.verifiedAt), { timeout: 10000, what: 'a recent live status' });
   assert.equal((await shellWakes(s.id)).length, 0, 'nothing while it runs');
   fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: completed\nexit_code: 0\n');
   await waitFor(async () => (await shellWakes(s.id)).length === 1, { timeout: 15000, what: 'the wake' });
@@ -43,6 +44,7 @@ test('a background shell command: its card works on, its end wakes the agent wit
   assert.match(wake.text, /`mvn test` закончилась, код выхода 0/);
   assert.match(wake.text, /Tests run: 42/);
   assert.equal((await shellCard(s.id)).state, 'completed');
+  assert.equal((await shellCard(s.id)).verifiedAt, null);
   rmrf(cwd);
 });
 
@@ -52,5 +54,6 @@ test('a background shell whose process is gone without a final status: «обо�
   await waitFor(async () => (await shellWakes(s.id)).length === 1, { timeout: 25000, what: 'the wake' });
   assert.match((await shellWakes(s.id))[0].text, /оборвалась/);
   assert.equal((await shellCard(s.id)).state, 'lost');
+  assert.equal((await shellCard(s.id)).verifiedAt, null);
   rmrf(cwd);
 });

@@ -1,0 +1,176 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { commandDirs, launchers } from './launchers.js';
+
+const stages = {
+  explore: 'explore',
+  propose: 'propose',
+  update: 'update-change',
+  continue: 'continue-change',
+  apply: 'apply-change',
+  verify: 'verify-change',
+};
+
+const MAX_BYTES = 64 * 1024;
+const codeOrLifecycleSkill = /^(?:openspec|opsx)[-:](?:apply|(?:bulk-)?archive|sync|onboard|ff)(?:$|-)/iu;
+const snapshots = new WeakMap();
+const gigacode = launchers.gigacode;
+const cliHome = gigacode.defaults.commandsHome;
+
+function realDir(dir) {
+  try {
+    const real = fs.realpathSync.native(dir);
+    return fs.statSync(real).isDirectory() ? real : null;
+  } catch { return null; }
+}
+
+function inside(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+function projectScopes(cwd, projectDirs) {
+  if (!cwd) return [];
+  const boundary = projectDirs.map(realDir).filter((dir) => dir && inside(dir, cwd))
+    .sort((a, b) => b.length - a.length)[0];
+  const candidates = commandDirs(cwd, cliHome).slice(0, -1).map((dir) => path.dirname(path.dirname(dir)));
+  if (boundary) return candidates.filter((dir) => inside(boundary, dir));
+  // Outside a checkout the CLI walk can reach the filesystem root. Only the exact cwd is a project source there.
+  const root = candidates.at(-1);
+  return root && fs.existsSync(path.join(root, '.git')) ? candidates : [cwd];
+}
+
+function source(dir, boundary) {
+  const root = realDir(dir);
+  return root && (!boundary || inside(boundary, root)) ? { dir, root, boundary } : null;
+}
+
+function fingerprint(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+function candidate(location, relative) {
+  try {
+    const file = fs.realpathSync.native(path.join(location.dir, relative));
+    if (!inside(location.root, file)) return null;
+    const stat = fs.statSync(file, { bigint: true });
+    return stat.isFile() ? { file, stamp: fingerprint(stat), size: stat.size } : null;
+  } catch { return null; }
+}
+
+function lookup(group, stage, suffix) {
+  const skills = ['openspec-' + suffix, 'opsx-' + stage];
+  const commands = ['opsx-' + stage, 'opsx:' + stage, 'openspec-' + suffix, 'openspec:' + suffix];
+  for (const [kind, locations, names] of [['skill', group.skills, skills], ['command', group.commands, commands]]) {
+    for (const location of locations) {
+      if (!location) continue;
+      for (const name of names) {
+        const base = name.split(':').join(path.sep);
+        const files = kind === 'skill' ? [path.join(base, 'SKILL.md')] : [base + '.md', base + '.toml'];
+        for (const relative of files) {
+          const selected = candidate(location, relative);
+          if (!selected) continue;
+          const resource = Object.freeze({ kind, name, file: selected.file });
+          snapshots.set(resource, { location, relative, selected, stage });
+          return resource;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function resourceGroups({ cwd, agentCfg, projectDirs = [], homeDir = os.homedir() } = {}) {
+  const root = realDir(cwd);
+  const scope = projectScopes(root, projectDirs);
+  const home = realDir(homeDir);
+  const configured = (dir) => {
+    if (typeof dir !== 'string' || !dir) return null;
+    if (/^~(?=[\\/]|$)/u.test(dir)) return home ? source(path.join(home, dir.slice(1))) : null;
+    if (path.isAbsolute(dir)) return source(dir);
+    return root ? source(path.resolve(root, dir), scope.at(-1)) : null;
+  };
+  const directories = (dir) => ({
+    skills: [source(path.join(dir, cliHome, 'skills'), dir), source(path.join(dir, '.agents', 'skills'), dir)],
+    commands: [source(path.join(dir, cliHome, 'commands'), dir)],
+  });
+  return [
+    ...scope.map(directories),
+    { skills: [configured(agentCfg?.skillsDir)], commands: [configured(agentCfg?.commandsDir)] },
+    ...(home ? [directories(home)] : []),
+  ];
+}
+
+export function discoverSddWorkflows(options) {
+  const groups = resourceGroups(options);
+  const resources = {};
+  for (const [stage, suffix] of Object.entries(stages)) {
+    resources[stage] = null;
+    for (const group of groups) {
+      resources[stage] = lookup(group, stage, suffix);
+      if (resources[stage]) break;
+    }
+  }
+  return { resources };
+}
+
+/** Match only the skills requested by the current task stage. */
+export function discoverTaskSkills(names, options) {
+  const requested = [...new Set(names)].filter((name) =>
+    typeof name === 'string' && /^[a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)?$/i.test(name));
+  if (!requested.length) return [];
+  const locations = resourceGroups(options).flatMap((group) => group.skills).filter(Boolean);
+  const found = [];
+  for (const name of requested) {
+    const relative = path.join(...name.split(':'), 'SKILL.md');
+    for (const location of locations) {
+      const selected = candidate(location, relative);
+      if (!selected || selected.size > BigInt(MAX_BYTES)) continue;
+      const resource = Object.freeze({ kind: 'skill', name, file: selected.file });
+      snapshots.set(resource, { location, relative, selected });
+      found.push(resource);
+      break;
+    }
+  }
+  return found;
+}
+
+/** Read one discovery result. Rediscover before reading a serialized or stale selection. */
+export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationOnly = false } = {}) {
+  const snapshot = snapshots.get(resource);
+  if (!snapshot || (documentationOnly && (snapshot.stage === 'apply' || codeOrLifecycleSkill.test(resource.name))) ||
+    !Number.isSafeInteger(maxBytes) || maxBytes < 1) return null;
+  const limit = Math.min(maxBytes, MAX_BYTES);
+  const { location, relative, selected } = snapshot;
+  const current = () => {
+    if (source(location.dir, location.boundary)?.root !== location.root) return false;
+    const found = candidate(location, relative);
+    return found?.file === selected.file && found.stamp === selected.stamp && found.size <= BigInt(limit);
+  };
+  let fd;
+  try {
+    if (!current()) return null;
+    fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    const statMatches = () => {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      return stat.isFile() && fingerprint(stat) === selected.stamp;
+    };
+    if (!statMatches()) return null;
+    const bytes = Buffer.alloc(limit + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const count = fs.readSync(fd, bytes, used, bytes.length - used, null);
+      if (!count) break;
+      used += count;
+    }
+    if (used > limit || !statMatches() || !current()) return null;
+    const text = bytes.toString('utf8', 0, used);
+    // Keep command interpolation and native slash execution in the launcher.
+    const invocation = resource.kind === 'skill'
+      ? { tool: 'skill', args: { skill: resource.name } }
+      : { command: '/' + resource.name, hint: gigacode.defaults.commandHint(resource.name) };
+    return { ...resource, text, invocation };
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}

@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { taskMethod } from '../server/task-method.js';
+
+function setup(t) {
+  const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'task-method-')));
+  t.after(() => fs.rmSync(temp, { force: true, recursive: true }));
+  const cwd = path.join(temp, 'repo');
+  fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
+  function write(relative, text = '') {
+    const file = path.resolve(cwd, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, 'utf8');
+    return file;
+  }
+  return { cwd, write, method: (options) => taskMethod({ cwd, ...options }) };
+}
+
+test('FAST requires a narrow evidenced edit and keeps verification without separate review', (t) => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"test":"node --test","typecheck":"tsc --noEmit"}}');
+  const real = write('src/format.test.js');
+  const result = method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 8 } });
+  assert.equal(result.domain, 'ts');
+  assert.equal(result.profile, 'FAST');
+  assert.equal(result.reviewCount, 0);
+  assert.equal(result.guidance.express, true);
+  assert.deepEqual(result.skillsByPhase, { requirements: [], implementation: [], review: [], completion: ['verification-before-completion'] });
+  assert.deepEqual(result.checks.find((check) => check.name === 'ts-targeted').command, ['node', '--test', real]);
+  assert.equal(result.checks.some((check) => check.name === 'ts-test'), false);
+  assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 21 } }).profile, 'STANDARD');
+  assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 8, text: 'PROJ-103' } }).profile, 'STANDARD');
+});
+
+test('STANDARD preserves an implemented capability and requests fresh checks after behavior changes', (t) => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"typecheck":"tsc --noEmit","test":"vitest run"}}');
+  const options = { paths: ['src/calc.ts'], request: { text: 'Исправь расчёт', capabilityImplemented: true, behaviorChanged: true } };
+  const result = method(options);
+  assert.equal(result.profile, 'STANDARD');
+  assert.equal(result.reviewCount, 1);
+  assert.deepEqual(result.skillsByPhase.implementation, ['systematic-debugging', 'test-driven-development']);
+  assert.deepEqual(result.skillsByPhase.review, ['requesting-code-review', 'receiving-code-review']);
+  assert.equal(result.guidance.capability, 'preserve-and-verify');
+  assert.equal(result.guidance.repeatChecks, true);
+  assert.equal(result.guidance.repeatReview, true);
+  assert.deepEqual(result.checks.filter(({ command }) => command).map(({ command }) => command.slice(1)), [['run', 'typecheck'], ['run', 'test']]);
+  assert.equal(method({ ...options, request: { behaviorChanged: false, evidenceFresh: false } }).guidance.repeatReview, false);
+  assert.equal(method({ ...options, request: { behaviorChanged: false, evidenceFresh: false } }).guidance.repeatChecks, true);
+});
+
+test('STRICT chooses a second independent review only for the explicit risk list', (t) => {
+  const { method } = setup(t);
+  const two = [
+    { risks: ['transactions'] },
+    { risks: { concurrency: true } },
+    { paths: ['db/migration/V2__data.sql'] },
+    { paths: ['src/security/permissions.ts'] },
+    { paths: ['api/openapi.yaml'] },
+    { firstCritical: true },
+    { requestedCrossReview: true },
+  ];
+  for (const options of two) {
+    const result = method(options);
+    assert.equal(result.profile, 'STRICT', JSON.stringify(options));
+    assert.equal(result.reviewCount, 2, JSON.stringify(options));
+  }
+  for (const options of [{ risks: ['data-loss', 'delivery-semantics'] }, { paths: ['deploy/config.prod.yaml'] }, { existingProfile: 'STRICT' }]) {
+    const result = method(options);
+    assert.equal(result.profile, 'STRICT');
+    assert.equal(result.reviewCount, 1);
+  }
+  assert.equal(method({ request: { mode: 'follow-up' }, existingProfile: 'FAST' }).profile, 'FAST');
+});
+
+test('SDD implementation preserves final verify and requires an audit, documentation and questions have their own method', (t) => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"test":"node --test"}}');
+  write('openspec/config.yaml');
+  const normal = method({ paths: ['src/calc.ts'] });
+  assert.equal(normal.guidance.mode, 'normal');
+  assert.equal(normal.guidance.sddVerify, false);
+  const sdd = method({ paths: ['src/calc.ts'], request: { mode: 'sdd', changeId: 'calc' } });
+  assert.equal(sdd.profile, 'STRICT');
+  assert.equal(sdd.reviewCount, 1);
+  assert.deepEqual(sdd.skillsByPhase.requirements, ['task-requirements-audit']);
+  assert.equal(sdd.skillsByPhase.implementation.includes('writing-plans'), false);
+  assert.equal(sdd.checks.at(-1).name, 'sdd-verify');
+  assert.equal(method({ request: { mode: 'follow-up', changeId: 'calc' } }).guidance.sddVerify, true);
+  const docs = method({ paths: ['src/calc.ts'], request: { documentationOnly: true, changeId: 'calc' } });
+  assert.equal(docs.domain, 'docs');
+  assert.equal(docs.guidance.mode, 'documentation-only');
+  assert.equal(docs.guidance.sddVerify, false);
+  assert.deepEqual(docs.skillsByPhase.requirements, ['task-requirements-audit']);
+  assert.deepEqual(docs.checks.map((check) => check.name), ['diff', 'documentation']);
+  assert.ok(docs.checks.every((check) => check.command === null));
+  const question = method({ paths: ['server/security/auth.ts'], request: 'Как здесь устроена авторизация?' });
+  assert.equal(question.guidance.mode, 'question');
+  assert.equal(question.reviewCount, 0);
+  assert.deepEqual(question.checks, []);
+  assert.ok(Object.values(question.skillsByPhase).every((list) => !list.length));
+});
+
+test('module boundaries raise the profile; paths outside the checkout stay out of checks', (t) => {
+  const { cwd, write, method } = setup(t);
+  write('worker/package.json', '{"scripts":{"test":"node --test"}}');
+  write('ui/package.json', '{"scripts":{"typecheck":"tsc --noEmit"}}');
+  const outside = write('../neighbor/package.json', '{"scripts":{"test":"never-use"}}');
+  const result = method({ paths: ['worker/job.ts', 'ui/view.ts', outside] });
+  assert.equal(result.profile, 'STRICT');
+  assert.equal(result.reviewCount, 1);
+  assert.ok(result.guidance.risks.includes('cross-module'));
+  assert.ok(result.guidance.scope.confirmExpansion);
+  assert.deepEqual(result.guidance.scope.outside, [outside]);
+  assert.ok(result.checks.every((check) => check.cwd.startsWith(cwd)));
+});
+
+test('Java uses present wrapper and test class; a Gradle script without evidence provides a manual check', (t) => {
+  const { cwd, write, method } = setup(t);
+  write('pom.xml', '<project></project>');
+  const wrapper = write(process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw', 'echo wrapper must not run');
+  write('src/test/java/example/CalcTest.java');
+  const result = method({ paths: ['src/main/java/example/Calc.java'], risks: ['transaction'] });
+  assert.equal(result.domain, 'java');
+  assert.equal(result.reviewCount, 2);
+  assert.deepEqual(result.checks.find((check) => check.name === 'java-targeted').command,
+    [wrapper, '-Dtest=CalcTest', '-DfailIfNoTests=false', 'test']);
+  assert.deepEqual(result.checks.find((check) => check.name === 'java-module').command, [wrapper, 'test']);
+  const dto = method({ paths: ['src/main/java/example/CalcDto.java'], request: { obvious: true, estimatedLines: 10 } });
+  assert.deepEqual(dto.checks.find((check) => check.name === 'java-test-compile').command, [wrapper, '-DskipTests', 'test-compile']);
+  fs.unlinkSync(path.join(cwd, 'pom.xml'));
+  write('build.gradle', 'plugins { id "base" }');
+  assert.ok(method({ paths: ['src/main/java/example/Calc.java'] }).checks.every((check) => check.command === null));
+  write('build.gradle', 'plugins { id "java" }');
+  const gradle = write(process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+  assert.deepEqual(method({ paths: ['src/main/java/example/Calc.java'] }).checks.find((check) => check.name === 'java-targeted').command,
+    [gradle, 'test', '--tests', 'example.CalcTest']);
+});
+
+test('Python uses a local venv and pytest only with an evidenced runner and target', (t) => {
+  const { write, method } = setup(t);
+  write('pyproject.toml', '[project]\n');
+  write('requirements.txt', 'pytest\n');
+  const python = write(process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
+  const target = write('tests/test_calculation.py');
+  const result = method({ paths: ['calculation.py', 'tests/test_calculation.py'] });
+  assert.equal(result.domain, 'python');
+  assert.deepEqual(result.checks.find((check) => check.name === 'python-targeted').command, [python, '-m', 'pytest', target]);
+  assert.ok(method({ paths: ['calculation.py'] }).checks.every((check) => check.command === null));
+});
+
+test('config and TS manifests without relevant scripts do not invent commands', (t) => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"build":"vite"}}');
+  const config = method({ paths: ['settings.yaml'] });
+  assert.equal(config.domain, 'config');
+  assert.ok(config.checks.some((check) => check.name === 'config' && check.command === null));
+  assert.ok(method({ paths: ['main.ts'] }).checks.every((check) => check.command === null));
+});

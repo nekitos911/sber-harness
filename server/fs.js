@@ -1,10 +1,8 @@
 // Workspace file browser: list/read/write; every path is resolved against cwd and must stay inside it.
 import fs from 'node:fs';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { git } from './git.js';
-import { spawnOptions } from './runner.js';
 
 const MAX_TEXT = 2 * 1024 * 1024;
 const SKIP = new Set(['.git', 'node_modules']);
@@ -173,19 +171,18 @@ export async function searchFiles(cwd, query = '', limit = 30) {
 }
 
 // ---- folder browser (GET /api/fs/dirs): any folder on the machine, directories only ----
-let rootsCache = null; // { at, roots }
+let rootsCache;
 
-/** Windows: drive letters (wmic, else probing A-Z); POSIX: / and the home folder. */
-async function fsRoots() {
+/** Keep drive discovery asynchronous and reuse one scan for simultaneous requests. */
+function fsRoots() {
   if (process.platform !== 'win32') return ['/', os.homedir()];
-  if (rootsCache && Date.now() - rootsCache.at < 60000) return rootsCache.roots;
-  const out = await new Promise((resolve) => {
-    execFile('wmic', ['logicaldisk', 'get', 'name'], spawnOptions({ timeout: 3000, encoding: 'utf8' }), (e, text) => resolve(e ? '' : text));
-  });
-  let roots = [...out.matchAll(/^([A-Z]):/gm)].map((m) => `${m[1]}:${path.sep}`);
-  if (!roots.length) roots = [...'CDEFGHIJKLMNOPQRSTUVWXYZAB'].map((l) => `${l}:${path.sep}`).filter((r) => fs.existsSync(r));
-  rootsCache = { at: Date.now(), roots };
-  return roots;
+  if (!rootsCache || Date.now() - rootsCache.at >= 60000) {
+    const drives = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter) => `${letter}:${path.sep}`);
+    const roots = Promise.all(drives.map((drive) => fs.promises.access(drive).then(() => drive, () => null)))
+      .then((list) => list.filter(Boolean));
+    rootsCache = { at: Date.now(), roots };
+  }
+  return rootsCache.roots;
 }
 
 export async function listDirs(dir, { hidden = false } = {}) {

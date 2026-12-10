@@ -12,7 +12,8 @@
 //   #cutagent <type> <prompt>  agent(), then gives up on the call; #waitagent  agent() and long-polls it like the bridge
 //   #hang <ms>      the step works on its own (no output) for that long — a command of its own
 //   #usage          an assistant step with usage   #deny <tool>    a tool call the CLI denies in headless mode   #question <q> | <option> | ...   its own question tool
-// "/models" answers with test/fixtures/gigacode.models.txt; --model outside that list fails like GigaCode (stderr, exit 1).
+// "/model <unknown-id>" answers with the catalogue of test/fixtures/mock.models.txt (GigaCode 26.11 has no /models,
+// whose text reaches the model as a prompt); --model outside that list fails like GigaCode (stderr, exit 1).
 // MOCK_AGENT_ARGV_FILE: appends { argv (incl. node flags), env (GIGACODE_*, settings path, MCP_SECRET_*) } per run.
 // Harness API through mcp/harness-mcp.js (env HARNESS_*; retries while the harness restarts). Turn counts per session id live in
 // MOCK_AGENT_STATE_DIR (default <tmp>/harness-mock-agent), so --resume answers "resumed <id>, turn N".
@@ -45,11 +46,13 @@ if (fileRef) {
 }
 const resume = opt('--resume');
 // the backend catalogue, as GigaCode's /models prints it (shared with the parser test)
-const MODELS_FILE = process.env.MOCK_AGENT_MODELS_FILE || new URL('../test/fixtures/gigacode.models.txt', import.meta.url);
+const MODELS_FILE = process.env.MOCK_AGENT_MODELS_FILE || new URL('../test/fixtures/mock.models.txt', import.meta.url);
 let modelsText = '| ID | context |\n|----|---------|\n| Mock-Model-1-128k | 128k |\n';
 try { modelsText = fs.readFileSync(MODELS_FILE, 'utf8'); } catch {}
 const catalogue = [...modelsText.matchAll(/^\|\s*([A-Za-z0-9][\w.-]*-[\w.-]*)\s*\|/gm)].map((m) => m[1]);
 const model = opt('--model') || catalogue[0] || 'mock-model';
+const baseModel = (id) => id.replace(/-\d+[km]$/i, '');
+const knownModel = (id) => catalogue.some((candidate) => baseModel(candidate) === baseModel(id));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const emit = (o) => process.stdout.write(`${JSON.stringify({ ...o, timestamp: new Date().toISOString() })}\n`);
 
@@ -67,7 +70,7 @@ const lines = delivered ? [] : prompt.split(/\r?\n/).filter((l) => !l.startsWith
 const has = (re) => lines.some((l) => re.test(l));
 
 // like GigaCode: /models lists «X-262k», the CLI takes «X» (the listed id itself is accepted too, for older tests)
-if (opt('--model') && catalogue.length && !catalogue.some((c) => c === model || c.replace(/-\d+[km]$/i, '') === model)) {
+if (opt('--model') && catalogue.length && !knownModel(model)) {
   // GigaCode's fatal error for a renamed/removed model: nothing on stdout, exit 1
   process.stderr.write(`An unexpected critical error occurred:\nError: The selected model '${model}' is not present in the current backend catalogue\n`);
   process.exit(1);
@@ -124,6 +127,13 @@ if (busy) {
     else process.stderr.write('An unexpected critical error occurred:\nExtensionStoreBusyError: Extension store is busy at C:\\Users\\u\\.gigacode\\extension-store.\n');
     process.exit(1);
   }
+}
+// #overflow: the backend refuses a prompt longer than the model's window (a retry sends the same too-long prompt again)
+const overflowSticky = resume && path.join(stickyDir, `${resume.replace(/[^\w-]/g, '_')}.overflow`);
+if (overflowSticky && has(/#overflowalways\b/)) { fs.mkdirSync(stickyDir, { recursive: true }); fs.writeFileSync(overflowSticky, '1'); }
+if (has(/#overflow\b/) || (overflowSticky && fs.existsSync(overflowSticky))) {
+  process.stderr.write('Internal error: 400 Prefill server error (400 Bad Request): {"object":"error","message":"The input (308641 tokens) is longer than the model\'s context length (262144 tokens)."}\n');
+  process.exit(1);
 }
 if (has(/#crash\b/) || (sticky && fs.existsSync(sticky))) {
   process.stderr.write('mock-agent: simulated crash (#crash)\n');
@@ -212,10 +222,31 @@ if (prompt === '/models' && process.env.MOCK_AGENT_SAFE_NO_SLASH && argv.include
   emit({ type: 'result', status: 'success', result: 'Unknown command', stats: { input_tokens: 1, output_tokens: 1 } });
   process.exit(0);
 }
-if (prompt === '/models') {
-  emit({ type: 'message', role: 'assistant', content: modelsText, delta: true });
-  emit({ type: 'result', status: 'success', result: modelsText, stats: { input_tokens: 1, output_tokens: 1 } });
+if (prompt === '/models' && !process.env.MOCK_AGENT_MODELS_SILENT) {
+  // since GigaCode 26.11 /models is not a command: the text reaches the model as a prompt and it answers prose
+  const prose = `\`/models\` isn't a valid command — use \`/model\` to pick a model. The ones I can see (${model}, ${catalogue.filter((c) => c !== model).join(', ')}) come from the backend catalogue.`;
+  emit({ type: 'message', role: 'assistant', content: prose, delta: true });
+  emit({ type: 'result', status: 'success', result: prose, stats: { input_tokens: 1, output_tokens: 1 } });
   process.exit(0);
+}
+{
+  // GigaCode 26.11: `/model` prints the current model, and an unknown id makes it print the whole catalogue
+  const want = prompt.match(/^\/model\s+(\S+)$/)?.[1];
+  if (want) {
+    const known = knownModel(want);
+    const text = known
+      ? `Model switched to ${want}.`
+      : `Model '${want}' is not available in the current backend catalogue.\nAvailable models: ${catalogue.join(', ')}.\nModels are supplied by the GigaCode backend. Run /model without arguments to choose from the available models.`;
+    emit({ type: 'message', role: 'assistant', content: text, delta: true });
+    emit({ type: 'result', status: 'success', result: text, stats: { input_tokens: 1, output_tokens: 1 } });
+    process.exit(0);
+  }
+  if (prompt === '/model') {
+    const text = `Current model: ${model}\nUse "/model <model-id>" to switch models.`;
+    emit({ type: 'message', role: 'assistant', content: text, delta: true });
+    emit({ type: 'result', status: 'success', result: text, stats: { input_tokens: 1, output_tokens: 1 } });
+    process.exit(0);
+  }
 }
 if (prompt === '/context') {
   // the shape of GigaCode's own answer (docs/GIGACODE-FACTS.md): a window line and indented categories
@@ -261,6 +292,14 @@ async function harness(tool, args) {
   }
 }
 
+if (/^#harness-offline$/m.test(prompt)) {
+  emit({ type: 'tool_use', tool_name: 'mcp__harness__agent', tool_id: 'mock_outage', parameters: {} });
+  emit({ type: 'tool_result', tool_id: 'mock_outage', status: 'error', output: 'harness is not running (restarting?)' });
+}
+if (/^#native-fork$/m.test(prompt)) {
+  emit({ type: 'tool_use', tool_name: 'fork', tool_id: 'mock_native_fork', parameters: { prompt: 'native fallback' } });
+  await sleep(500);
+}
 await say(resume ? `resumed ${sessionId}, turn ${turn}. ` : `Hello from mock agent, turn ${turn}. `);
 emit({ type: 'tool_use', tool_name: 'read_file', tool_id: 'fake_1', parameters: { path: 'README.md' } });
 emit({ type: 'tool_result', tool_id: 'fake_1', status: 'success', output: '# fake file content' });
@@ -339,6 +378,7 @@ if (question) {
 const ownWork = lines.map((l) => l.match(/^#hang\s+(\d+)/)).filter(Boolean).pop();
 if (ownWork) await sleep(Number(ownWork[1]));
 // GigaCode reports usage per model step on its assistant events (input includes the cached part)
+if (has(/#usagehigh\b/)) emit({ type: 'assistant', message: { role: 'assistant', content: [], usage: { input_tokens: 230000, total_tokens: 230000 } } });
 if (has(/#usage\b/)) emit({ type: 'assistant', message: { role: 'assistant', content: [], usage: { input_tokens: 120000, output_tokens: 500, cache_read_input_tokens: 100000, total_tokens: 120500 } } });
 if (has(/#raw\b/)) process.stdout.write('plain line 1\nplain line 2\n');
 // #say <text>: that text as the answer (e.g. «тесты идут в фоне, жду результат»)
@@ -362,12 +402,12 @@ async function runSubagent(profile, spec, extra = {}) {
 /** #cutagent <type> <prompt>: the same call, cut by the CLI before the sub-agent ends («Request timed out», as seen live). */
 async function cutAgentTool(type, prompt) {
   const id = `agent_${++toolSeq}`;
-  const args = { subagent_type: type, description: 'probe', prompt };
-  emit({ type: 'tool_use', tool_name: 'agent', tool_id: id, parameters: args });
+  const args = { subagent_type: type, description: 'probe', prompt, approvalMode: 'plan' };
+  emit({ type: 'tool_use', tool_name: 'mcp__harness__agent', tool_id: id, parameters: args });
   // started and waited for (awaitedBy) — then the CLI gives up on the call; a message to this caller ends that wait
   // first (the bridge returns at once), and a call already over is not cut once more
   const r = await api('POST', '/api/agent/agent', args);
-  const s = (await api('GET', '/api/state')).sessions.find((x) => x.id === r.sessionId);
+  const s = await api('POST', '/api/agent/worker_inspect', { session_id: r.sessionId });
   if (s && !s.awaitedBy) {
     emit({ type: 'tool_result', tool_id: id, status: 'success', output: JSON.stringify({ status: 'background', sessionId: r.sessionId }) });
     return say(' agent call ended by a message to this chat');
@@ -444,6 +484,11 @@ const rest = REST;
 const restText = rest.join('\n');
 // the last occurrence wins: a worker preamble echoes the task title before the prompt itself
 const last = (re) => [...restText.matchAll(re)].pop();
+const promptTail = restText.split(/\r?\n\s*\r?\n/).at(-1) || '';
+for (const [, question] of promptTail.matchAll(/#ask-optional\s+([^\n]+)/g)) {
+  await harness('ask', { question: question.trim(), blocking: false });
+}
+if (/#after-optional\b/.test(promptTail)) await say('continued independent work');
 const ask = last(/#ask\s+([^\n]+)/g);
 const done = last(/#done\b([^\n]*)/g);
 // harness review loop: a reviewer answers by round (approve from round M on); a worker "fixes" findings and reports again
@@ -452,6 +497,7 @@ if (review) {
   const approved = Number(review[1]) >= Number(review[2]);
   await harness('worker_done', {
     status: 'done',
+    reviewAttempt: [...prompt.matchAll(/reviewAttempt: "([^"]+)"/g)].pop()?.[1],
     summary: approved ? 'Замечаний нет.\nVERDICT: APPROVED' : `HIGH: нет проверки на null (раунд ${review[1]}).\nVERDICT: CHANGES_REQUESTED`,
   });
 } else if (/снова вызови worker_done/.test(restText)) {
@@ -461,7 +507,12 @@ if (review) {
   await harness('ask', { question, ...(options.length ? { options } : {}) });
 }
 else if (/#fail\b/.test(restText)) await harness('worker_done', { summary: 'mock failure', status: 'failed' });
-else if (done) await harness('worker_done', { summary: done[1].trim() || 'completed', status: 'done' });
+else if (done) {
+  const attemptId = [...prompt.matchAll(/attemptId: "([^"]+)"/g)].pop()?.[1];
+  const criteriaBlock = prompt.match(/Критерии приёмки:\r?\n([\s\S]*?)(?:\r?\n\r?\n|$)/)?.[1];
+  const criteria = criteriaBlock?.split(/\r?\n/).map((line) => line.replace(/^- /, ''));
+  await harness('worker_done', { summary: done[1].trim() || 'completed', status: 'done', attemptId, criteria });
+}
 
 // #hang <ms>: the step works on its own (no call, no output) and ends when it ends — a command of its own, say
 const hang = last(/#hang\s+(\d+)/g); // the caller's own work (a #hang inside a sub-agent's spec is the sub-agent's)

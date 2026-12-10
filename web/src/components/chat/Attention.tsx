@@ -1,14 +1,16 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { subTitle } from '../../lib/format'
-import { Bot, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
+import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, restoreQuestionDraft, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
+import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { mcpParts, obj, pathOf, toolKind } from '../../lib/toolRun'
 import { summarizeInput } from '../../lib/toolcall'
-import type { Message, PermissionOption, ToolCall } from '../../types'
+import type { Message, PermissionOption } from '../../types'
 import { Markdown } from '../Markdown'
-import { Button, Checkbox, Disclosure } from '../ui'
+import { Button, Disclosure } from '../ui'
 
 /** Settled per the server: permission.resolved / choice / answered (the server's word over this browser's memory). */
 export const permissionSettled = (p: NonNullable<Message['permission']>) => p.resolved ?? p.choice ?? (p.answered ? 'answered' : null)
@@ -22,160 +24,196 @@ function useAnswer(key: string, server?: string | null) {
   return [server ?? local, set] as const
 }
 
-/**
- * «Агент спрашивает»: the question, one-click options (with descriptions; several with checkboxes when multiSelect),
- * and a free-text answer. Once answered it folds to «Вы ответили: …».
- */
-export function QuestionCard({ id, text, options, multiSelect, answered, closed, send }: {
-  id: string
-  text: string
-  options: { label: string; description?: string }[]
-  multiSelect?: boolean
-  answered?: string | null
-  closed?: boolean // the server says it is over, with no answer text (cancelled, answered elsewhere)
-  send: (answer: string) => Promise<boolean>
-}) {
-  const [answer, setAnswer] = useAnswer(id, answered)
-  const [picked, setPicked] = useState<string[]>([])
-  const [free, setFree] = useState('')
-  const [busy, setBusy] = useState<string | null>(null)
-  const reply = async (v: string) => {
-    if (!v.trim() || busy) return
-    setBusy(v)
-    const ok = await send(v.trim())
-    setBusy(null)
-    if (ok) setAnswer(v.trim())
-  }
-  if (answer || closed) {
-    return <div className="ask-card ask-done" role="note"><CircleHelp aria-hidden /><span className="ellipsis">{answer ? <>Вы ответили: <strong>{answer}</strong></> : 'Вопрос закрыт'}</span></div>
-  }
-  return (
-    <section className="ask-card" aria-label="Вопрос агента">
-      <header className="ask-head"><CircleHelp aria-hidden />Агент спрашивает</header>
-      <div className="ask-text"><Markdown text={text} /></div>
-      {options.length > 0 && (multiSelect ? (
-        <div className="ask-multi">
-          {options.map((o) => (
-            <Checkbox key={o.label} checked={picked.includes(o.label)} onChange={(v) => setPicked(v ? [...picked, o.label] : picked.filter((x) => x !== o.label))}>
-              {o.label}{o.description && <span className="muted">: {o.description}</span>}
-            </Checkbox>
-          ))}
-          <Button size="sm" variant="primary" busy={busy !== null} disabled={!picked.length} onClick={() => void reply(picked.join(', '))}>Ответить</Button>
-        </div>
-      ) : (
-        <div className="ask-options" role="group" aria-label="Варианты ответа">
-          {options.map((o) => (
-            <Button key={o.label} className="ask-option" busy={busy === o.label} disabled={busy !== null && busy !== o.label} onClick={() => void reply(o.label)}>
-              <span>{o.label}</span>
-              {o.description && <span className="ask-option-desc">{o.description}</span>}
-            </Button>
-          ))}
-        </div>
-      ))}
-      <form className="ask-free" onSubmit={(e) => { e.preventDefault(); void reply(free) }}>
-        <input className="input" aria-label="Свой ответ" placeholder={options.length ? 'Или свой ответ…' : 'Ваш ответ…'} value={free} onChange={(e) => setFree(e.target.value)} />
-        <Button type="submit" size="sm" busy={busy === free && !!free} disabled={!free.trim() || busy !== null}>Ответить</Button>
-      </form>
-    </section>
-  )
-}
-
-/**
- * Several questions in one call: each with its options (or its own words), one button — the agent gets the answers
- * together, numbered, in the next message. A question may be left blank: it goes as SKIPPED (the agent decides itself),
- * never blocking the others.
- */
-const SKIPPED = 'пропущен: ответа нет, реши сам (или спроси ещё раз, если без ответа нельзя)'
-
-function QuestionsCard({ id, parts, answered, closed, send }: {
-  id: string
-  parts: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]
-  answered?: string | null
-  closed?: boolean
-  send: (answers: string[]) => Promise<boolean>
-}) {
-  const [answer, setAnswer] = useAnswer(id, answered)
-  const [picked, setPicked] = useState<string[][]>(() => parts.map(() => []))
-  const [free, setFree] = useState<string[]>(() => parts.map(() => ''))
+function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
+  const q = m.question!
+  const address = questionAddress(m)
+  const draftKey = questionDraftKey(address)
+  const parts: QuestionPart[] = q.parts?.length ? q.parts : [q]
+  const [saved, setSaved] = useState(() => loadDraft<QuestionDraft>(draftKey))
   const [busy, setBusy] = useState(false)
-  const value = (i: number) => free[i].trim() || picked[i].join(', ')
-  const left = parts.filter((_, i) => !value(i)).length
-  const ready = left < parts.length // at least one answer: the rest may be skipped
-  const pick = (i: number, label: string, multi?: boolean) => setPicked((all) => all.map((p, j) => (j !== i ? p : multi ? (p.includes(label) ? p.filter((x) => x !== label) : [...p, label]) : [label])))
-  if (answer || closed) {
-    return <div className="ask-card ask-done ask-done-many" role="note"><CircleHelp aria-hidden /><span>{answer ? <>Вы ответили:<br /><span className="ask-answers">{answer}</span></> : 'Вопросы закрыты'}</span></div>
+  const [sent, setSent] = useState(false)
+  const sending = useRef(false)
+  const composing = useRef(false)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const focusOnStep = useRef(false)
+  const fieldId = useId()
+  const draft = restoreQuestionDraft(saved, parts)
+  const { step } = draft
+  const part = parts[step]
+  const current = draft.answers[step]
+  const batch = parts.length > 1
+  const compact = !batch && !part.multiSelect && part.options.length === 2 &&
+    part.options.every((option) => !option.description && option.label.length <= 18)
+  const [customOpen, setCustomOpen] = useState(false)
+  const written = !compact || customOpen || !!current.text
+  const last = step === parts.length - 1
+  const responses = draft.answers.map(questionAnswerText)
+  const missing = responses.filter((response) => !response).length
+
+  useTextareaHeight(inputRef, current.text, 168, !sent && written)
+  useLayoutEffect(() => {
+    if (!focusOnStep.current) return
+    focusOnStep.current = false
+    inputRef.current?.focus()
+  }, [step])
+
+  const persist = (next: QuestionDraft) => {
+    saveDraft(draftKey, next)
+    setSaved(next)
   }
-  const submit = async () => {
-    if (!ready || busy) return
+  const go = (next: number) => {
+    focusOnStep.current = true
+    persist({ ...draft, step: next })
+  }
+  const edit = (value: QuestionAnswer) => persist({
+    ...draft, answers: draft.answers.map((row, i) => i === step ? value : row),
+  })
+  const select = (label: string, checked: boolean) => {
+    const selected = part.multiSelect
+      ? checked ? [...current.selected, label] : current.selected.filter((item) => item !== label)
+      : [label]
+    edit({ text: '', selected })
+  }
+  const submit = async (skip = false, explicit?: string) => {
+    if (sending.current || composing.current || (skip && !q.optional)) return
+    if (!skip && !last) { go(step + 1); return }
+    if (!skip && !explicit && missing === parts.length) return
+    sending.current = true
     setBusy(true)
-    const answers = parts.map((_, i) => value(i) || SKIPPED)
-    const ok = await send(answers)
-    setBusy(false)
-    if (ok) setAnswer(answers.map((a, i) => `${i + 1}. ${a}`).join('\n'))
+    try {
+      const result = await tryApi('POST', '/sessions/' + encodeURIComponent(address.sessionId) + '/answer', {
+        questionId: address.questionId, expectedTurn: address.turn,
+        ...(skip ? { skip: true } : { answer: formatQuestionAnswers(parts, explicit ? [explicit] : responses) }),
+      })
+      if (result !== undefined) {
+        saveDraft(draftKey, null)
+        setSent(true)
+      }
+    } finally { sending.current = false; setBusy(false) }
   }
+  if (sent) return <p className="ask-dock-sent" role="status">Решение отправлено</p>
   return (
-    <section className="ask-card" aria-label="Вопросы агента">
-      <header className="ask-head"><CircleHelp aria-hidden />Агент спрашивает · вопросов: {parts.length}</header>
-      <ol className="ask-parts">
-        {parts.map((p, i) => (
-          <li key={i} className="ask-part" data-done={!!value(i) || undefined}>
-            {p.header && <span className="ask-part-head">{p.header}</span>}
-            <div className="ask-text"><Markdown text={p.text} /></div>
-            {p.options.length > 0 && (
-              <div className="ask-options" role="group" aria-label={`Варианты ответа ${i + 1}`}>
-                {p.options.map((o) => (
-                  <button key={o.label} type="button" className="btn ask-option" aria-pressed={picked[i].includes(o.label)} onClick={() => pick(i, o.label, p.multiSelect)}>
-                    <span>{o.label}</span>
-                    {o.description && <span className="ask-option-desc">{o.description}</span>}
-                  </button>
-                ))}
-              </div>
-            )}
-            <input className="input" aria-label={`Свой ответ ${i + 1}`} placeholder={p.options.length ? 'Или свой ответ…' : 'Ваш ответ…'} value={free[i]}
-              onChange={(e) => setFree((all) => all.map((x, j) => (j === i ? e.target.value : x)))} />
-          </li>
-        ))}
-      </ol>
-      <div className="ask-submit">
-        <span className="muted">{!left ? 'Все ответы на месте' : ready ? `Без ответа: ${left} — агент решит сам` : 'Ответьте хотя бы на один вопрос, остальные можно пропустить'}</span>
-        <Button size="sm" variant="primary" busy={busy} disabled={!ready || busy} onClick={() => void submit()}>{left && ready ? `Отправить, пропустив ${left}` : 'Ответить на все'}</Button>
+    <form className="ask-card ask-wizard" data-compact-question={compact || undefined} aria-label={batch ? 'Вопросы агента' : 'Вопрос агента'}
+      onSubmit={(event) => { event.preventDefault(); void submit() }}
+      onKeyDown={(event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey || composing.current || event.nativeEvent.isComposing ||
+          busy || part.multiSelect || !/^[1-9]$/.test(event.key) || (event.target as Element).closest('textarea, select')) return
+        const option = part.options[Number(event.key) - 1]
+        if (option) {
+          event.preventDefault()
+          select(option.label, true)
+          event.currentTarget.querySelectorAll<HTMLElement>(compact ? '.ask-quick-choices button' : 'input[type="radio"]')[Number(event.key) - 1]?.focus()
+        }
+      }}>
+      <header className="ask-dock-head">
+        <CircleHelp className="ask-dock-glyph" aria-hidden />
+        <div className="ask-text" id={fieldId + '-question'}>
+          <Markdown text={part.text} />
+        </div>
+        <div className="ask-dock-nav">
+          {batch && <>
+            <span className="ask-progress num" id={fieldId + '-progress'}>{step + 1} из {parts.length}</span>
+            <button type="button" className="icon-btn icon-btn-sm" aria-label="Предыдущий вопрос" disabled={step === 0 || busy} onClick={() => go(step - 1)}><ChevronLeft aria-hidden /></button>
+            <button type="button" className="icon-btn icon-btn-sm" aria-label="Следующий вопрос" disabled={last || busy} onClick={() => go(step + 1)}><ChevronRight aria-hidden /></button>
+          </>}
+          <button type="button" className="icon-btn icon-btn-sm" aria-label="Свернуть вопрос" aria-expanded={true} disabled={busy} onClick={collapse}><ChevronDown aria-hidden /></button>
+        </div>
+      </header>
+      {batch && <span className="sr-only" aria-live="polite" aria-atomic="true">Вопрос {step + 1} из {parts.length}. {part.text}</span>}
+      <div className="ask-dock-scroll">
+        {compact && <div className="ask-quick-choices" role="group" aria-labelledby={fieldId + '-question'}>
+          {part.options.map((option) => <Button key={option.label} size="sm" type="button" disabled={busy}
+            onClick={() => { select(option.label, true); void submit(false, option.label) }}>{option.label}</Button>)}
+          {!written && <Button size="sm" variant="ghost" type="button" icon={<Pencil />} disabled={busy} onClick={() => {
+            setCustomOpen(true); requestAnimationFrame(() => inputRef.current?.focus())
+          }}>Свой ответ</Button>}
+        </div>}
+        {!compact && part.options.length > 0 && (
+          <fieldset className="ask-choices" disabled={busy} aria-describedby={fieldId + '-question'}>
+            <legend className="sr-only">Варианты ответа</legend>
+            {part.options.map((option, i) => (
+              <label key={i} className="ask-choice" data-selected={current.selected.includes(option.label) || undefined}>
+                {!part.multiSelect && i < 9 && <kbd aria-hidden>{i + 1}</kbd>}
+                <input type={part.multiSelect ? 'checkbox' : 'radio'} name={fieldId} checked={current.selected.includes(option.label)}
+                  aria-keyshortcuts={!part.multiSelect && i < 9 ? String(i + 1) : undefined}
+                  onChange={(event) => select(option.label, event.currentTarget.checked)} />
+                <span>{option.label}{option.description && <span className="ask-option-desc">{option.description}</span>}</span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {written && <label className="ask-written" data-selected={!!current.text.trim() || undefined}>
+          <Pencil aria-hidden />
+          <span className="sr-only">Свой ответ</span>
+          <textarea className="ask-input" placeholder="Свой ответ" rows={1} ref={inputRef} value={current.text} disabled={busy}
+            aria-describedby={fieldId + '-question' + (batch ? ' ' + fieldId + '-progress' : '')} aria-keyshortcuts="Enter Shift+Enter"
+            onChange={(event) => edit({ text: event.currentTarget.value, selected: [] })}
+            onCompositionStart={() => { composing.current = true }}
+            onCompositionEnd={() => { composing.current = false }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.shiftKey || composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              event.preventDefault()
+              if (!event.repeat) void submit()
+            }} />
+        </label>}
       </div>
-    </section>
+      {(!compact || written || q.optional || busy) && <footer className="ask-actions">
+        {q.optional && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void submit(true)}>Пропустить</Button>}
+        {batch && last && missing > 0 && responses.some(Boolean) && <span className="ask-unanswered muted">Без ответа: {missing}</span>}
+        {(!compact || written || busy) && <Button type="submit" size="sm" variant="primary" busy={busy} disabled={busy || (last && missing === parts.length)}>
+          {last ? 'Отправить' : 'Дальше'}
+        </Button>}
+      </footer>}
+    </form>
   )
 }
 
-/** The harness `ask` MCP tool (harness.ask / mcp__harness__ask): its question waits in the asking chat. */
-export const isAskTool = (name: string) => /^(mcp__)?harness(\.|__)ask$/.test(name)
-/** A question card only for a call that carries a question: a refused or malformed call (the agent retries) is a plain step. */
-export const isAskCard = (t: ToolCall) => isAskTool(t.name) && t.status !== 'error' && String(obj(t.input).question ?? '').trim() !== ''
-
-/** That call as a question card; answered once a later message reached this chat (the reply is delivered there). */
-export function AskToolCard({ m }: { m: Message }) {
-  const input = obj(m.tool?.input)
-  const later = useStore((s) => {
-    const list = s.messages[m.sessionId] ?? []
-    const i = list.findIndex((x) => x.id === m.id)
-    return i < 0 ? null : list.slice(i + 1).find((x) => x.kind === 'user')?.text ?? null
-  })
-  const options = Array.isArray(input.options) ? input.options.map(String) : []
-  return <QuestionCard id={m.id} text={String(input.question ?? summarizeInput(m.tool?.input))} options={options.map((label) => ({ label }))} answered={later}
-    send={async (text) => (await tryApi('POST', `/sessions/${encodeURIComponent(m.sessionId)}/messages`, { text })) !== undefined} />
+export function QuestionDock({ sessionId, questions }: { sessionId: string; questions: Message[] }) {
+  const [folded, setFolded] = useState(() => loadDraft<boolean>('questions-folded:' + sessionId) === true)
+  const [selected, setSelected] = useState(() => loadDraft<string>('question-selected:' + sessionId))
+  const toggle = useRef<HTMLButtonElement>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const focus = useRef(false)
+  const current = questions.find((m) => m.id === selected) ?? questions[0]
+  useEffect(() => {
+    if (!current) return
+    if (current.id !== selected) setSelected(current.id)
+    saveDraft('question-selected:' + sessionId, current.id)
+  }, [current?.id, selected, sessionId])
+  useLayoutEffect(() => {
+    if (!focus.current) return
+    focus.current = false
+    if (folded) toggle.current?.focus()
+    else root.current?.querySelector<HTMLElement>('input, textarea')?.focus()
+  }, [folded])
+  if (!current) return null
+  const fold = (value: boolean) => {
+    focus.current = true
+    saveDraft('questions-folded:' + sessionId, value)
+    setFolded(value)
+  }
+  return <section className="ask-dock" aria-label="Вопросы к вам">
+    {folded ? <button className="btn ask-dock-restore" type="button" ref={toggle} aria-expanded={false} onClick={() => fold(false)}>
+      <CircleHelp aria-hidden />{questions.length === 1 ? 'Вернуть вопрос' : 'Открытые вопросы · ' + questions.length}<ChevronDown aria-hidden />
+    </button> : <div ref={root}>
+      {questions.length > 1 && <label className="ask-dock-picker">
+        <span>Открытые вопросы</span>
+        <select className="input" value={current.id} onChange={(event) => setSelected(event.currentTarget.value)}>
+          {questions.map((m) => <option key={m.id} value={m.id}>{(m.question?.parts?.[0]?.text || m.question?.text || '').split('\n')[0]}</option>)}
+        </select>
+      </label>}
+      <QuestionCard key={questionDraftKey(questionAddress(current))} m={current} collapse={() => fold(true)} />
+    </div>}
+  </section>
 }
 
-/** A question in the transcript: the CLI's own question tool (kind question) or a harness `ask` with options. */
 export function MessageQuestion({ m }: { m: Message }) {
   const q = m.question
-  const to = m.from && m.from !== 'user' ? m.from : m.sessionId // an `ask` from a worker is answered in that worker
-  const post = async (text: string) => (await tryApi('POST', `/sessions/${encodeURIComponent(to)}/messages`, { text })) !== undefined
-  if (q?.parts && q.parts.length > 1) {
-    return <QuestionsCard id={m.id} parts={q.parts} answered={q.answer} closed={!!q.answered}
-      send={(answers) => post(`Ответы на вопросы:\n${q.parts!.map((p, i) => `${i + 1}. «${p.text.split('\n')[0].slice(0, 200)}» — ${answers[i]}`).join('\n')}`)} />
-  }
-  if (q) {
-    return <QuestionCard id={m.id} text={q.text} options={q.options} multiSelect={q.multiSelect} answered={q.answer} closed={!!q.answered}
-      send={(a) => post(`Ответ на вопрос «${q.text.split('\n')[0].slice(0, 200)}»: ${a}`)} />
-  }
-  return <QuestionCard id={m.id} text={m.text} options={(m.options ?? []).map((label) => ({ label }))} send={post} />
+  if (!q) return <div className="msg">{m.text}</div>
+  const label = q.parts?.length ? q.parts.length + ' вопроса' : q.text.split('\n')[0]
+  return <div className="ask-history muted" role="note"><CircleHelp aria-hidden />
+    <span className="ellipsis">{label} · {q.resolved === 'skipped' ? 'пропущен' : q.answer ? 'отвечено' : q.answered ? 'закрыто' : 'ждёт ответа'}</span>
+  </div>
 }
 
 // ---------- permissions ----------
@@ -273,6 +311,9 @@ export function PermissionCard({ m }: { m: Message }) {
             : `${resolvedText(o, choice)}: ${text}`}</span>
       </div>
     )
+  }
+  if (p.delegated && here?.delegatedPermissionId === p.id) {
+    return <div className="perm-card perm-done" role="note"><ShieldAlert aria-hidden /><span>Разрешение на чтение ждёт координатора</span></div>
   }
   const onKey = (e: KeyboardEvent) => {
     if ((e.target as Element).matches('textarea, input')) return

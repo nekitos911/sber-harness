@@ -1,25 +1,26 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, FolderOpen, GitBranch, GitCompare, GitPullRequest, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
-import { api, qs, tryApi } from '../../api'
-import { getState, openDialog, openTab, openTask, openWorktree, setState, showPanel, toast, useFeature, useStore } from '../../store'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
+import { api, qs } from '../../api'
+import { activeTabOfView, openDialog, openTab, openTask, openWorktree, setState, showPanel, toast, useFeature, useStore, wtKey } from '../../store'
 import { basename, normPath, plural, relTime, shortHash } from '../../lib/format'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { gsLetter, refreshGit, splitPath, useGit, useGitWatch } from '../../lib/git'
 import { parseDiff, type DiffFile } from '../../lib/diff'
 import { useNow } from '../../lib/useNow'
 import type { GitCommit, GitFile, GitSuggest, Settings } from '../../types'
-import { Disclosure, isMenuKey, Menu, MenuButton, type MenuItem } from '../ui'
+import { Button, Disclosure, isMenuKey, Menu, MenuButton, Segmented, type MenuItem } from '../ui'
 import { openPrSettings, usePr } from '../../lib/pr'
 import { Skeleton } from '../bits'
 import { GenerateStatus, useGenerate } from '../GenerateMessage'
 import { AgentGitLine } from '../AgentGit'
-import { currentVia, gitAction, type GitVia } from '../../lib/agentGit'
+import { currentVia, gitAction, gitActionKey, type GitVia } from '../../lib/agentGit'
+import { runAction, useActionJob } from '../../lib/jobs'
 import { BranchPicker } from '../pickers/BranchPicker'
 import { copy, openFile, openFolder, REVEAL } from '../WorktreeMenu'
+import { changedFolders } from '../../lib/changedFolders'
 import { flowState } from '../../lib/flow'
-import { touchedRoots, type Root } from '../../lib/toolRun'
+import { useRelatedWorktrees } from '../../lib/git'
 import { Changes } from './OverviewTab'
-import { loadWorktreesOf } from '../../ws'
 
 // what the agent wrote per change set: a remount (tab switch, panel toggle) shows it again without a new run
 const generatedCache = new Map<string, { title: string; body: string }>()
@@ -53,8 +54,14 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const touched = useRef(!!saved) // once the user edits, prefill never overwrites their text
   const generated = useRef(false) // the box holds the agent's text: the template prefill no longer replaces it
   const gen = useGenerate(cwd, 'commit')
-  const [busy, setBusy] = useState<'commit' | 'push' | null>(null)
+  const gitJob = useActionJob(gitActionKey(cwd))
+  const agentRunning = useStore((s) => s.agentGit[wtKey(cwd)]?.status === 'running')
+  const busy = (!!gitJob && !gitJob.error) || agentRunning
+  const gitBlocked = busy || !!gitJob?.error
+  const groupModeKey = `scm-grouped:${normPath(cwd)}`
+  const [byFolder, setByFolder] = useState(() => loadDraft<boolean>(groupModeKey) === true)
   const [query, setQuery] = useState<string | null>(null) // null = the search field is closed
+  const [showExcluded, setShowExcluded] = useState(false)
   const [menu, setMenu] = useState<'more' | 'split' | null>(null)
   const moreRef = useRef<HTMLButtonElement>(null)
   const splitRef = useRef<HTMLButtonElement>(null)
@@ -72,8 +79,8 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     if (!ready) return
     let live = true
     api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`).then((s) => {
-      if (!live) return
-      setSuggest(s)
+      if (!live || (s.branch && s.branch !== branch)) return
+      setSuggest({ ...s, branch: s.branch ?? branch ?? null })
       if (!touched.current && !generated.current) setMsg(join(s.commit))
     }, () => undefined)
     api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => undefined)
@@ -120,7 +127,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     setMsg('')
   }
 
-  const files = commitFiles
+  const files = commitFiles.sort((a, b) => pathOrder.compare(a.path, b.path))
   const service = status.files.filter((f) => f.service)
   // staging: only when the server reports it (GitFile.staged) and can change it (feature git-stage); else commit-all
   const staged = stageOn ? files.filter((f) => f.staged) : []
@@ -130,34 +137,46 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
 
   // staged: only what is in the index; push: then push (one request, the agent too)
   const commit = async (andPush = false) => {
-    setBusy('commit')
+    if (gitBlocked) return
     // through the agent (git.via «agent»): its hooks and skills run; the line under the button follows it
     const res = await gitAction<{ hash: string; push?: { summary?: string; output?: string } }>(cwd, 'commit',
       { message: join(split(msg)), ...(staged.length ? { staged: true } : {}), ...(andPush ? { push: true } : {}) }, via, committed)
-    setBusy(null)
     if (!res || res === 'agent') return
     toast(`Закоммичено ${shortHash(res.hash)}${res.push ? ` · ${res.push.summary || 'отправлено'}` : ''}`, 'ok')
     committed()
     refreshGit(cwd)
   }
   const push = async () => {
-    setBusy('push')
+    if (gitBlocked) return
     const res = await gitAction<{ summary?: string; output?: string }>(cwd, 'push', {}, via)
-    setBusy(null)
     if (!res || res === 'agent') return
     // «Новая ветка feature/T-2 в origin»; git's own words in the toast's details only
     toast(res.summary || res.output?.trim().split('\n').pop() || 'Отправлено', 'ok')
     refreshGit(cwd)
   }
   // paths, or every change at once ({ all: true }: «Добавить всё в индекс» / «Убрать всё из индекса»)
-  const stage = async (paths: string[] | 'all', on: boolean) => {
-    if ((await tryApi('POST', `/git/${on ? 'stage' : 'unstage'}`, paths === 'all' ? { cwd, all: true } : { cwd, paths })) !== undefined) refreshGit(cwd)
+  const stage = (paths: string[] | 'all', on: boolean) => {
+    if (gitBlocked) return
+    return runAction(gitActionKey(cwd), on ? 'Добавляем в индекс' : 'Убираем из индекса', async () => {
+      await api('POST', `/git/${on ? 'stage' : 'unstage'}`, paths === 'all' ? { cwd, all: true } : { cwd, paths }, { timeoutMs: 30000 })
+      await refreshGit(cwd)
+      toast(on ? 'Файлы добавлены в индекс' : 'Файлы убраны из индекса', 'ok')
+    })
+  }
+  const discardPaths = async (paths: string[]) => {
+    const ok = await runAction(gitActionKey(cwd), 'Отменяем изменения', async () => {
+      await api('POST', '/git/discard', { cwd, paths, confirm: true })
+      refreshGit(cwd)
+      toast('Изменения отменены', 'ok')
+      return true
+    }, { inline: true, confirmOutcome: true, onError: (message) => { throw new Error(message) } })
+    return ok === true
   }
   const discard = (f: GitFile) => openDialog({
     kind: 'confirm', title: `Отменить изменения в ${splitPath(f.path).name}?`, danger: true, ok: 'Отменить изменения',
     text: isNewFile(f) ? `Новый файл ${f.path} будет удалён.` : `Изменения в ${f.path} будут потеряны.`,
     // confirm: true only after this dialog — the server refuses a discard without it
-    onConfirm: () => void tryApi('POST', '/git/discard', { cwd, paths: [f.path], confirm: true }).then((r) => { if (r !== undefined) refreshGit(cwd) }),
+    wait: true, onConfirm: () => discardPaths([f.path]),
   })
   // a group's «↶» (as in Orca): new files are deleted, changed ones go back to the last commit
   const discardAll = (list: GitFile[], excluded = false) => {
@@ -168,35 +187,37 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     openDialog({
       kind: 'confirm', title: `${action} из группы «${scope}» (${list.length})?`, danger: true, ok: action,
       text: [fresh && `Новые файлы будут удалены: ${fresh}.`, list.length - fresh && `Изменённые файлы вернутся к последнему коммиту: ${list.length - fresh}.`].filter(Boolean).join(' '),
-      onConfirm: () => void tryApi('POST', '/git/discard', { cwd, paths: list.map((f) => f.path), confirm: true }).then((r) => { if (r !== undefined) refreshGit(cwd) }),
+      wait: true, onConfirm: () => discardPaths(list.map((f) => f.path)),
     })
   }
   const createPr = () => openDialog({ kind: 'pr', cwd, base: suggest?.pr.base ?? undefined })
 
   // the primary action follows the state: commit the selection, everything, or push what is ahead
   // a branch never pushed (no upstream) is published by the main button too — not hidden under the arrow
-  const unpublished = !status.upstream && !!branch && branch !== suggest?.pr.base
+  const confirmedBase = suggest && suggest.branch === branch ? suggest.pr.base : null
+  const unpublished = !status.upstream && !!branch && !!confirmedBase && branch !== confirmedBase
   const mode: 'selected' | 'all' | 'push' = staged.length ? 'selected' : files.length || (!status.ahead && !unpublished) ? 'all' : 'push'
-  const primaryLabel = busy === 'commit' ? 'Коммит…' : busy === 'push' ? 'Push…'
+  const primaryLabel = gitJob?.error ? 'Проверьте результат' : busy ? `${gitJob?.step || gitJob?.label || 'Агент выполняет операцию'}…`
     : mode === 'selected' ? `Закоммитить выбранные (${staged.length})` : mode === 'push' ? (unpublished ? 'Опубликовать ветку' : `Push ↑${status.ahead}`) : 'Закоммитить всё'
-  const primaryDisabled = !!busy || gen.running || (mode === 'push' ? false : !files.length || !title)
+  const primaryDisabled = gitBlocked || gen.running || (mode === 'push' ? false : !files.length || !title)
   const primary = () => (mode === 'push' ? void push() : void commit())
   const splitItems: MenuItem[] = [
-    { label: 'Закоммитить и отправить', disabled: !files.length || !title, onSelect: () => void commit(true) },
-    { label: 'Только push', onSelect: () => void push() },
-    { label: 'Создать PR', disabled: !prEnabled, onSelect: createPr },
+    { label: 'Закоммитить и отправить', disabled: gitBlocked || !files.length || !title, onSelect: () => void commit(true) },
+    { label: 'Только push', disabled: gitBlocked, onSelect: () => void push() },
+    { label: 'Создать PR', disabled: gitBlocked || !prEnabled, onSelect: createPr },
     ...(stageOn ? [
-      { label: 'Добавить всё в индекс', divider: true, disabled: !unstaged.length, onSelect: () => void stage('all', true) },
-      { label: 'Убрать всё из индекса', disabled: !staged.length, onSelect: () => void stage('all', false) },
+      { label: 'Добавить всё в индекс', divider: true, disabled: gitBlocked || !unstaged.length, onSelect: () => void stage('all', true) },
+      { label: 'Убрать всё из индекса', disabled: gitBlocked || !staged.length, onSelect: () => void stage('all', false) },
     ] : []),
   ]
   const moreItems: MenuItem[] = [
     { label: 'Обновить', onSelect: () => refreshGit(cwd) },
+    ...(service.length ? [{ label: showExcluded ? 'Скрыть исключённые файлы' : `Показать исключённые файлы (${service.length})`, onSelect: () => setShowExcluded(!showExcluded) }] : []),
     { label: 'Просмотреть весь дифф', disabled: !files.length, onSelect: () => openTab({ kind: 'diff', cwd, path: null }) },
     { label: 'Открыть папку', onSelect: () => openFolder(cwd) },
     ...(via ? [
-      { label: `${via === 'agent' ? '✓ ' : ''}Через агента`, divider: true, hint: 'работают хуки и навыки GigaCode', onSelect: () => void saveVia('agent') },
-      { label: `${via === 'harness' ? '✓ ' : ''}Напрямую`, hint: 'git из harness', onSelect: () => void saveVia('harness') },
+      { label: `${via === 'agent' ? '✓ ' : ''}Через агента`, divider: true, actionKey: 'settings:git-via', hint: 'работают хуки и навыки GigaCode', onSelect: () => void saveVia('agent') },
+      { label: `${via === 'harness' ? '✓ ' : ''}Напрямую`, actionKey: 'settings:git-via', hint: 'git из harness', onSelect: () => void saveVia('harness') },
     ] : []),
   ]
   const q = query?.trim().toLowerCase() ?? ''
@@ -218,17 +239,14 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         <Menu anchor={moreRef} open={menu === 'more'} onClose={() => setMenu(null)} items={moreItems} label="Изменения" placement="bottom-end" />
       </div>
 
-      <FlowStrip cwd={cwd} changed={files.length} ahead={status.ahead} upstream={!!status.upstream} branch={branch} base={suggest?.pr.base ?? null}
-        pr={prInfo} prEnabled={prEnabled} onCreatePr={createPr} />
-
-      <div className="scm-branch">
-        <BranchPicker cwd={cwd} branch={branch} placement="bottom-start" label="Сменить ветку">
+      {(inline || !branch || !!totals && (totals.added > 0 || totals.removed > 0)) && <div className="scm-branch">
+        {(inline || !branch) && <BranchPicker cwd={cwd} branch={branch} placement="bottom-start" label="Сменить ветку">
           <GitBranch aria-hidden /><span className="mono ellipsis">{branch ?? 'нет ветки'}</span><ChevronDown aria-hidden />
-        </BranchPicker>
+        </BranchPicker>}
         {totals && (totals.added > 0 || totals.removed > 0) && (
-          <span className="diff-stat num"><span className="add">+{totals.added}</span> <span className="del">−{totals.removed}</span></span>
+          <LineCounts added={totals.added} removed={totals.removed} />
         )}
-      </div>
+      </div>}
       {status.upstream && (
         <div className="scm-upstream">
           <ArrowRight aria-hidden /><span className="mono ellipsis">{status.upstream}</span>
@@ -253,7 +271,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       </>}
 
       <div className="split-btn">
-        <button type="button" className="btn btn-primary" disabled={primaryDisabled} onClick={primary}>{primaryLabel}</button>
+        <Button variant="primary" busy={busy} disabled={primaryDisabled} onClick={primary}>{primaryLabel}</Button>
         <button ref={splitRef} type="button" className="btn btn-primary split-more" aria-label="Другие действия" aria-expanded={menu === 'split'} disabled={!!busy}
           onClick={() => setMenu(menu === 'split' ? null : 'split')}><ChevronDown /></button>
         <Menu anchor={splitRef} open={menu === 'split'} onClose={() => setMenu(null)} items={splitItems} label="Коммит и отправка" placement="bottom-end" />
@@ -265,20 +283,27 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setQuery(null)} />
       )}
       {files.length === 0 && <p className="muted scm-clean">{service.length ? 'Нет изменений для коммита.' : 'Рабочая копия чистая.'}</p>}
+      {confirmedBase && <FlowStrip cwd={cwd} changed={files.length} ahead={status.ahead} upstream={!!status.upstream} branch={branch} base={confirmedBase}
+        pr={prInfo} prEnabled={prEnabled} onCreatePr={createPr} />}
+      {files.length > 0 && <div className="scm-list-view">
+        <Segmented size="sm" label="Вид изменённых файлов" value={byFolder ? 'folders' : 'list'} options={[
+          { value: 'list', label: 'Список' }, { value: 'folders', label: 'По папкам' },
+        ]} onChange={(v) => { setByFolder(v === 'folders'); saveDraft(groupModeKey, v === 'folders' ? true : null) }} />
+      </div>}
       {staged.length > 0 && (
-        <FileGroup label="Проиндексировано" files={staged.filter(match)} total={staged.length} cwd={cwd} git={git} staged stageOn={stageOn}
+        <FileGroup label="Проиндексировано" files={staged.filter(match)} total={staged.length} groupedByFolder={byFolder && !q} cwd={cwd} git={git} staged stageOn={stageOn} blocked={gitBlocked}
           onAll={() => void stage('all', false)} onStage={(f) => void stage([f.path], false)} onDiscard={discard} />
       )}
       {unstaged.length > 0 && (
-        <FileGroup label="Изменения" files={unstaged.filter(match)} total={unstaged.length} cwd={cwd} git={git} stageOn={stageOn}
+        <FileGroup label="Изменения" files={unstaged.filter(match)} total={unstaged.length} groupedByFolder={byFolder && !q} cwd={cwd} git={git} stageOn={stageOn} blocked={gitBlocked}
           onAll={() => void stage('all', true)} onStage={(f) => void stage([f.path], true)} onDiscard={discard} onDiscardAll={() => discardAll(unstaged)} />
       )}
-      {visibleService.length > 0 && (
+      {(showExcluded || q) && visibleService.length > 0 && (
         <Disclosure className="service-files" summary={<>Исключены из коммита <span className="num muted">{visibleService.length}</span></>}
           actions={stageOn && <MenuButton className="icon-btn-sm" label="Действия с исключёнными файлами" icon={<Ellipsis />} placement="bottom-end"
-            items={[{ label: visibleService.every(isNewFile) ? 'Удалить новые файлы…' : 'Сбросить изменения в файлах…', danger: true, onSelect: () => discardAll(visibleService, true) }]} />}>
+            items={[{ label: visibleService.every(isNewFile) ? 'Удалить новые файлы…' : 'Сбросить изменения в файлах…', danger: true, disabled: gitBlocked, onSelect: () => discardAll(visibleService, true) }]} />}>
           <p className="muted scm-clean">Файлы исключены правилом <code>git.excludeFromCommit</code>.</p>
-          <ul className="change-list">{visibleService.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} stageOn={stageOn} onDiscard={() => discard(f)} />)}</ul>
+          <ul className="change-list">{visibleService.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} stageOn={stageOn} blocked={gitBlocked} onDiscard={() => discard(f)} />)}</ul>
         </Disclosure>
       )}
 
@@ -329,9 +354,9 @@ function CommitRow({ cwd, c, now }: { cwd: string; c: GitCommit; now: number }) 
                     onClick={() => openTab({ kind: 'diff', cwd, path: f.path, rev: c.hash })}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTab({ kind: 'diff', cwd, path: f.path, rev: c.hash }) } }}>
                     <Icon className="change-icon" aria-hidden />
-                    <span className="change-name">{name}</span>
+                    <ChangeName name={name} />
                     {dir && <span className="change-dir"><bdi>{dir}</bdi></span>}
-                    <span className="diff-stat num"><span className="add">+{f.added}</span> <span className="del">−{f.removed}</span></span>
+                    <LineCounts added={f.added} removed={f.removed} />
                     <span className="gs" data-s={s} aria-label={STATUS_LABEL[s]}>{gsLetter(s)}</span>
                   </div>
                 </li>
@@ -346,26 +371,36 @@ function CommitRow({ cwd, c, now }: { cwd: string; c: GitCommit; now: number }) 
 }
 
 /** git.via, saved in the settings at once (the «⋯» menu). */
-async function saveVia(v: GitVia) {
-  const settings = getState().settings
-  if (!settings) return
-  try {
-    // only the changed field: a full round-trip of the settings may not validate on every server
-    await api<Settings>('PUT', '/settings', { git: { via: v } })
-    setState({ settings: { ...settings, git: { ...settings.git, via: v } } })
-  } catch (e) {
-    toast(`Не удалось сохранить: ${(e as Error).message}`, 'error')
-  }
+function saveVia(v: GitVia) {
+  return runAction('settings:git-via', 'Сохраняем способ выполнения Git', async () => {
+    const saved = await api<Settings>('PUT', '/settings', { git: { via: v } })
+    setState((s) => ({ settings: s.settings ? { ...s.settings, git: { ...s.settings.git, via: saved.git.via } } : saved }))
+    toast(v === 'agent' ? 'Операции Git выполняет агент' : 'Операции Git выполняет харнес', 'ok')
+  })
 }
 
 type GitData = ReturnType<typeof useGit>
 
 /** «ПРОИНДЕКСИРОВАНО n» / «ИЗМЕНЕНИЯ n»: collapsible, «＋/− всё» and «Просмотреть всё» in the header. */
-function FileGroup({ label, files, total, cwd, git, staged = false, stageOn, onAll, onStage, onDiscard, onDiscardAll }: {
-  label: string; files: GitFile[]; total: number; cwd: string; git: GitData; staged?: boolean; stageOn: boolean
+function FileGroup({ label, files, total, groupedByFolder, cwd, git, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+  label: string; files: GitFile[]; total: number; groupedByFolder: boolean; cwd: string; git: GitData; staged?: boolean; stageOn: boolean; blocked: boolean
   onAll: () => void; onStage: (f: GitFile) => void; onDiscard: (f: GitFile) => void; onDiscardAll?: () => void
 }) {
   const [open, setOpen] = useState(true)
+  const folderKey = `scm-folders:${normPath(cwd)}:${staged ? 'staged' : 'unstaged'}`
+  const [expanded, setExpanded] = useState(() => loadDraft<string[]>(folderKey) ?? [])
+  const grouped = groupedByFolder ? changedFolders(files) : null
+  const toggleFolder = (dir: string) => {
+    const next = expanded.includes(dir) ? expanded.filter((d) => d !== dir) : [...expanded, dir]
+    setExpanded(next)
+    saveDraft(folderKey, next.length ? next : null)
+  }
+  const rows = (items: GitFile[], showDir: boolean) => (
+    <ul className="change-list">
+      {items.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} staged={staged} stageOn={stageOn} blocked={blocked} showDir={showDir}
+        onStage={() => onStage(f)} onDiscard={() => onDiscard(f)} />)}
+    </ul>
+  )
   return (
     <section className="scm-group">
       <div className="scm-group-head-row">
@@ -373,16 +408,24 @@ function FileGroup({ label, files, total, cwd, git, staged = false, stageOn, onA
           <ChevronRight className="chev" aria-hidden />{label}<span className="num muted">{total}</span>
         </button>
         <span className="scm-group-actions">
-          {stageOn && onDiscardAll && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить все изменения" data-tip="Отменить все изменения" onClick={onDiscardAll}><RotateCcw /></button>}
-          {stageOn && <button type="button" className="icon-btn icon-btn-sm" aria-label={staged ? 'Убрать всё из индекса' : 'Добавить всё в индекс'} data-tip={staged ? 'Убрать всё из индекса' : 'Добавить всё в индекс'} onClick={onAll}>{staged ? <Minus /> : <Plus />}</button>}
-          <button type="button" className="link" onClick={() => openTab({ kind: 'diff', cwd, path: null })}>Просмотреть всё</button>
+          {stageOn && onDiscardAll && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить все изменения" data-tip="Отменить все изменения" disabled={blocked} onClick={onDiscardAll}><RotateCcw /></button>}
+          {stageOn && <button type="button" className="icon-btn icon-btn-sm" aria-label={staged ? 'Убрать всё из индекса' : 'Добавить всё в индекс'} data-tip={staged ? 'Убрать всё из индекса' : 'Добавить всё в индекс'} disabled={blocked} onClick={onAll}>{staged ? <Minus /> : <Plus />}</button>}
+          <button type="button" className="link" onClick={() => { openTab({ kind: 'diff', cwd, path: null }); setState({ panelOverlay: false }) }}>Просмотреть всё</button>
         </span>
       </div>
-      {open && (
-        <ul className="change-list">
-          {files.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} staged={staged} stageOn={stageOn} onStage={() => onStage(f)} onDiscard={() => onDiscard(f)} />)}
-        </ul>
-      )}
+      {open && (!files.length ? <p className="muted scm-clean">Файлы не найдены.</p> : grouped ? <ul className="scm-dirs">
+        {grouped.map(({ dir, label, files }) => {
+          const unfolded = expanded.includes(dir)
+          return <li key={dir}>
+            <button type="button" className="scm-dir-trigger" aria-expanded={unfolded} aria-label={`${dir || label}: файлов ${files.length}`}
+              data-tip={dir || label} onClick={() => toggleFolder(dir)}>
+              <ChevronRight className="chev" aria-hidden /><Folder aria-hidden />
+              <span className="ellipsis">{label}</span><span className="num muted">{files.length}</span>
+            </button>
+            {unfolded && rows(files, false)}
+          </li>
+        })}
+      </ul> : rows(files, true))}
     </section>
   )
 }
@@ -392,8 +435,26 @@ const iconOf = (path: string) => ICONS.find(([re]) => re.test(path))?.[1] ?? Fil
 const stop = (fn: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn() }
 
 /** A changed file: type icon, name strong + dir muted, +N −M, the coloured status letter; a click opens its diff. */
-function ChangeRow({ cwd, f, git, staged = false, stageOn = false, onStage, onDiscard }: {
-  cwd: string; f: GitFile; git: GitData; staged?: boolean; stageOn?: boolean; onStage?: () => void; onDiscard?: () => void
+const pathOrder = new Intl.Collator('ru', { numeric: true })
+
+function ChangeName({ name }: { name: string }) {
+  const ending = name.length > 24
+    ? /\d+(?:\.[\p{L}\p{N}]{1,7})?$|[-_][\p{L}\p{N}]{1,14}(?:\.[\p{L}\p{N}]{1,7})?$|[A-Z][a-z]+(?:\.[\p{L}\p{N}]{1,7})?$|\.[\p{L}\p{N}]{1,7}$/u.exec(name)?.[0] ?? ''
+    : ''
+  return <span className="change-name" title={name}><span>{ending ? name.slice(0, -ending.length) : name}</span>{ending && <span>{ending}</span>}</span>
+}
+
+function LineCounts({ added, removed }: { added?: number | null; removed?: number | null }) {
+  if (!added && !removed) return null
+  return <span className="diff-stat num">
+    {!!added && <span className="add">+{added}</span>}
+    {!!added && !!removed && ' '}
+    {!!removed && <span className="del">−{removed}</span>}
+  </span>
+}
+
+function ChangeRow({ cwd, f, git, staged = false, stageOn = false, blocked = false, showDir = true, onStage, onDiscard }: {
+  cwd: string; f: GitFile; git: GitData; staged?: boolean; stageOn?: boolean; blocked?: boolean; showDir?: boolean; onStage?: () => void; onDiscard?: () => void
 }) {
   const { dir, name } = splitPath(f.path)
   const diff = git?.files?.find((d) => d.path === f.path)
@@ -413,13 +474,16 @@ function ChangeRow({ cwd, f, git, staged = false, stageOn = false, onStage, onDi
       { label: 'Открыть приложением по умолчанию', icon: <ExternalLink />, divider: true, onSelect: () => openFile(f.path, 'file', cwd), ...gone },
       { label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(f.path, 'reveal', cwd), ...gone },
     ] : []),
-    ...(stageOn && onStage ? [{ label: staged ? 'Убрать из индекса' : 'Добавить в индекс', icon: staged ? <Minus /> : <Plus />, divider: true, onSelect: onStage }] : []),
-    ...(stageOn && onDiscard ? [{ label: 'Отменить изменения…', icon: <RotateCcw />, danger: true, divider: !onStage, onSelect: onDiscard }] : []),
+    ...(stageOn && onStage ? [{ label: staged ? 'Убрать из индекса' : 'Добавить в индекс', icon: staged ? <Minus /> : <Plus />, divider: true, onSelect: onStage, disabled: blocked }] : []),
+    ...(stageOn && onDiscard ? [{ label: 'Отменить изменения…', icon: <RotateCcw />, danger: true, divider: !onStage, onSelect: onDiscard, disabled: blocked }] : []),
   ]
-  const show = () => openTab({ kind: 'diff', cwd, path: f.path })
+  const show = () => {
+    openTab({ kind: 'diff', cwd, path: f.path })
+    setState({ panelOverlay: false })
+  }
   return (
     <li className="change">
-      <div ref={row} className="change-row" role="button" tabIndex={0} data-tip={`${f.path}: ${STATUS_LABEL[f.status]}`} data-tip-trunc
+      <div ref={row} className="change-row" data-file-state={f.status} role="button" tabIndex={0} aria-label={`Показать изменения: ${f.path}`} data-tip={`${f.path}: ${STATUS_LABEL[f.status]}`}
         onClick={show} onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) return
@@ -427,14 +491,14 @@ function ChangeRow({ cwd, f, git, staged = false, stageOn = false, onStage, onDi
           if (isMenuKey(e)) { e.preventDefault(); setMenu(true) }
         }}>
         <Icon className="change-icon" aria-hidden />
-        <span className="change-name">{name}</span>
-        {dir && <span className="change-dir"><bdi>{dir}</bdi></span>}
+        <ChangeName name={name} />
+        {showDir && dir && <span className="change-dir" data-deep={dir.split('/').length > 2 || undefined}>
+          {dir.includes('/') ? <><span>{dir.slice(0, dir.indexOf('/') + 1)}</span><bdi>{dir.slice(dir.indexOf('/') + 1)}</bdi></> : <bdi>{dir}</bdi>}
+        </span>}
         <span className="change-actions">
-          <button type="button" className="icon-btn icon-btn-sm" aria-label={`Открыть ${name}`} data-tip="Открыть файл" onClick={stop(() => openTab({ kind: 'file', cwd, path: f.path }))}><File /></button>
-          {stageOn && onDiscard && <button type="button" className="icon-btn icon-btn-sm" aria-label={`Отменить изменения в ${name}`} data-tip="Отменить изменения" onClick={stop(onDiscard)}><RotateCcw /></button>}
-          {stageOn && onStage && <button type="button" className="icon-btn icon-btn-sm" aria-label={staged ? `Убрать ${name} из индекса` : `Добавить ${name} в индекс`} data-tip={staged ? 'Убрать из индекса' : 'Добавить в индекс'} onClick={stop(onStage)}>{staged ? <Minus /> : <Plus />}</button>}
+          <button type="button" className="icon-btn icon-btn-sm" aria-haspopup="menu" aria-expanded={menu} aria-label={`Действия с файлом ${f.path}`} data-tip="Действия с файлом" onClick={stop(() => setMenu(true))}><Ellipsis /></button>
         </span>
-        <span className="diff-stat num">{(f.added ?? diff?.added) !== undefined ? <><span className="add">+{f.added ?? diff!.added}</span> <span className="del">−{f.removed ?? diff!.removed}</span></> : ''}</span>
+        <LineCounts added={f.added !== undefined ? f.added : diff?.added} removed={f.removed !== undefined ? f.removed : diff?.removed} />
         <span className="gs" data-s={f.status} aria-label={STATUS_LABEL[f.status]}>{gsLetter(f.status)}</span>
       </div>
       <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={items} label={`Файл ${name}`} placement="bottom-end" />
@@ -447,53 +511,12 @@ function ChangeRow({ cwd, f, git, staged = false, stageOn = false, onStage, onDi
  * the ones created by its agents — each with its changes; a click shows that worktree's changes.
  */
 function LinkedWorktrees({ cwd }: { cwd: string }) {
-  const sessions = useStore((s) => s.sessions)
-  const tasks = useStore((s) => s.tasks)
-  const workspaces = useStore((s) => s.workspaces)
-  const lists = useStore((s) => s.worktrees)
   const [pick, setPick] = useState<string | null>(null)
-  // the chat on screen (and its helpers): the folder holds every chat's work, the panel shows this one's
-  const activeTab = useStore((s) => s.wt[normPath(cwd)]?.active ?? null)
-  const inFolder = sessions.filter((x) => normPath(x.cwd) === normPath(cwd))
+  const activeTab = useStore(activeTabOfView)
   const focus = activeTab?.startsWith('s:') ? activeTab.slice(2) : null
-  // its helpers wherever they work (a helper is often in its worktree, not in the folder): their edits are this work too
-  const here = focus && inFolder.some((x) => x.id === focus) ? sessions.filter((x) => x.id === focus || x.parentId === focus) : inFolder
-  // a new message of these chats (not of every chat, not a streamed word): the panel looks again
-  const msgSig = useStore((s) => here.map((x) => `${x.id}:${s.messages[x.id]?.length ?? -1}`).join())
-  const ids = new Set(here.map((x) => x.id))
-  const running = here.some((x) => x.status === 'running')
-  // every project's worktrees (an agent makes its own, e.g. <repo>-worktrees\KEY): which of them its edits are in
-  const gitIds = workspaces.filter((w) => w.isGit && !w.kind).map((w) => w.id)
-  const missing = gitIds.filter((id) => !lists[id]).join()
-  useEffect(() => { void loadWorktreesOf(missing.split(',').filter(Boolean)) }, [missing])
-  const rows = new Map<string, { path: string; branch: string | null; repo?: string; dirty?: number | null; edited?: boolean }>()
-  for (const t of tasks.filter((t) => here.some((x) => x.taskId === t.id))) {
-    for (const w of t.worktrees ?? []) rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === w.workspaceId)?.name, dirty: w.dirty })
-  }
-  for (const [wsId, list] of Object.entries(lists)) {
-    for (const w of list) {
-      if (w.meta?.createdBy !== 'agent' || !ids.has(w.meta.createdBySession ?? '')) continue
-      rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === wsId)?.name, dirty: w.dirty })
-    }
-  }
-  // what the agents here edit (also right in a project, without a worktree) and only read, from their steps
-  const roots: Root[] = [
-    ...workspaces.filter((w) => !w.kind).map((w) => ({ path: w.path, name: w.name })),
-    ...Object.entries(lists).flatMap(([wsId, list]) => list.map((w) => ({ path: w.path, name: workspaces.find((x) => x.id === wsId)?.name ?? basename(w.path), branch: w.branch }))),
-  ]
-  const rootsKey = roots.map((r) => r.path).join('|')
-  const touched = useMemo(() => touchedRoots(here.flatMap((x) => getState().messages[x.id] ?? []), roots), [msgSig, rootsKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  for (const r of touched.edited) {
-    const known = rows.get(normPath(r.path))
-    const w = Object.values(lists).flat().find((x) => normPath(x.path) === normPath(r.path))
-    rows.set(normPath(r.path), known ? { ...known, edited: true } : { path: r.path, branch: r.branch ?? w?.branch ?? null, repo: r.name, dirty: w?.dirty, edited: true })
-  }
-  // a fresh worktree of the agent is not in the lists yet: reload them when its edits land outside every known project
-  useEffect(() => { if (touched.outside) void loadWorktreesOf(gitIds) }, [touched.outside]) // eslint-disable-line react-hooks/exhaustive-deps
-  const list = [...rows.values()]
+  const { here, messages, list, running, workspaces, seen } = useRelatedWorktrees(cwd, focus)
   const current = list.find((w) => normPath(w.path) === normPath(pick ?? '')) ?? list.find((w) => (w.dirty ?? 0) > 0) ?? list[0]
   const twins = (w: { repo?: string }) => list.filter((x) => x.repo === w.repo).length > 1 // the same project twice: tell them apart by folder
-  const seen = touched.seen.filter((r) => !rows.has(normPath(r.path)))
   const seenLine = seen.length > 0 && (
     <p className="muted linked-seen" data-tip={seen.map((r) => r.path).join('\n')}>Смотрит: {[...new Set(seen.map((r) => r.name))].join(', ')}</p>
   )
@@ -502,8 +525,8 @@ function LinkedWorktrees({ cwd }: { cwd: string }) {
   if (!list.length && !holdsProjects) {
     return (
       <>
-        <p className="wpanel-note">Папка без git: здесь файлы, которые меняли агенты этого чата, по их шагам. Чтобы видеть полный diff и коммитить, сделайте её репозиторием (git init).</p>
-        <Changes list={here.flatMap((x) => getState().messages[x.id] ?? [])} cwd={cwd} />
+        <p className="wpanel-note">В этой папке нет Git. Записанные правки доступны в истории чата.</p>
+        <Changes list={messages} sessions={here} cwd={cwd} />
       </>
     )
   }
@@ -512,8 +535,8 @@ function LinkedWorktrees({ cwd }: { cwd: string }) {
       <div className="wpanel-empty">
         <strong>{running ? 'Пока без изменений' : 'Изменений нет'}</strong>
         {running
-          ? <p>Агент изучает задачу и код в папке с проектами. Рабочее дерево он создаст сам в нужном проекте, и его изменения появятся здесь.</p>
-          : <p>Это папка с проектами. Изменения появятся здесь, когда агент этого чата начнёт работу в одном из них.</p>}
+          ? <p>Изменения появятся здесь после первой правки в проекте.</p>
+          : <p>У чата пока нет связанных рабочих деревьев.</p>}
         {seenLine}
         <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'workspace', from: cwd })}>Открыть проект…</button>
       </div>
@@ -523,7 +546,6 @@ function LinkedWorktrees({ cwd }: { cwd: string }) {
     <>
     <div className="wpanel-section">
       <h3>{list.length > 1 ? 'Репозитории этой работы' : 'Репозиторий этой работы'}</h3>
-      {list.length > 1 && <p className="muted linked-hint">Ниже изменения выбранного. Нажмите другой, чтобы переключиться.</p>}
       <ul className="linked-wts">
         {list.map((w) => (
           <li key={w.path} className="linked-wt-li">
@@ -532,7 +554,7 @@ function LinkedWorktrees({ cwd }: { cwd: string }) {
               <span className="linked-wt-name"><strong className="ellipsis">{w.repo ?? basename(w.path)}</strong><span className="mono muted ellipsis">{twins(w) ? basename(w.path) : w.branch ?? basename(w.path)}</span></span>
               {(w.dirty ?? 0) > 0
                 ? <span className="num" data-tip={`${w.dirty} ${plural(w.dirty!, 'изменённый файл', 'изменённых файла', 'изменённых файлов')}`}>±{w.dirty}</span>
-                : w.edited ? <span className="muted">правит</span> : <span className="muted">без изменений</span>}
+                : w.edited ? <span className="muted">правит</span> : <span className="muted">{w.dirty == null ? '' : 'без изменений'}</span>}
             </button>
             <button type="button" className="icon-btn icon-btn-sm" aria-label={`Открыть рабочее дерево ${w.path}`} data-tip="Открыть рабочее дерево (терминал, файлы, новый чат)" onClick={() => { openWorktree(w.path); showPanel('changes') }}><ArrowRight /></button>
           </li>
@@ -541,7 +563,6 @@ function LinkedWorktrees({ cwd }: { cwd: string }) {
       {seenLine}
     </div>
     {/* its changes, commit and push right in the chat: no leaving the work to look at them */}
-    <div className="linked-current" data-tip={current.path}>Изменения в <strong>{current.repo ?? basename(current.path)}</strong> <span className="mono muted">{basename(current.path)}</span></div>
     <ChangesTab key={current.path} cwd={current.path} inline />
     </>
   )
@@ -565,7 +586,7 @@ function FlowStrip({ cwd, changed, ahead, upstream, branch, base, pr, prEnabled,
   const cleanup = place && !place.main ? { label: 'Убрать дерево…', run: () => openDialog({ kind: 'wt-delete', workspaceId: place.ws, path: cwd }) } : undefined
   const next: { text: string; action?: { label: string; run: () => void } } = {
     // review first: the diff is one click away, the commit button right below does the rest
-    commit: { text: `проверить ${changed} ${plural(changed, 'файл', 'файла', 'файлов')} и закоммитить`, action: { label: 'Посмотреть изменения', run: () => { openTab({ kind: 'diff', cwd, path: null }); setState({ panelOverlay: false }) } } }, // a narrow window: the overlay must not cover the diff
+    commit: { text: `проверить ${changed} ${plural(changed, 'файл', 'файла', 'файлов')} и закоммитить` },
     push: { text: ahead ? `отправить ${ahead} ${plural(ahead, 'коммит', 'коммита', 'коммитов')} в origin` : 'отправить ветку в origin' },
     pushed: { text: 'всё отправлено' },
     'create-pr': { text: 'открыть пулл-реквест', action: { label: 'Создать PR', run: onCreatePr } },

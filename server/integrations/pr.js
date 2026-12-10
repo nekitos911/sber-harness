@@ -25,7 +25,7 @@
  *    } }
  *  enabled: true | false | "auto" (default): "auto" = on when a console MCP server named `server` exists (and, once
  *    its tools were listed, offers `tool`).
- *  repoPulls({ config, mcp, project, repository, author?, state? = 'OPEN' }) -> raw pull requests (OPEN|MERGED|DECLINED) of one repository (author: the
+ *  repoPulls({ config, mcp, project, repository, author?, state? = 'open' }) -> raw pull requests (open|merged|declined) of one repository (author: the
  *    server's own filter, and the items' pr_creator/author checked here as well); prMe({ config, mcp }) -> my login
  *    from `meTool` (default git_get_user, called with { username: meArg ?? the OS account name }; login|username|name;
  *    cached 24 h).
@@ -39,6 +39,7 @@ import { toolResultValue, serverDefs } from '../mcp-client.js';
 import { remoteInfo } from '../git.js';
 import { getPath } from './tasks.js';
 import { jobStep } from '../jobs.js';
+import { mutationReceipt, pendingMutations, reconcileMutation, runMutation } from './mutations.js';
 
 export function fillTemplate(tpl, vars) {
   if (typeof tpl === 'string') {
@@ -51,7 +52,24 @@ export function fillTemplate(tpl, vars) {
   return tpl;
 }
 
-const LIST_ARGS = { project: '{project}', repository: '{repository}', state: 'OPEN', page: 1, limit: 100 };
+const readTool = (mcp, ...args) => (mcp.callReadTool || mcp.callTool).call(mcp, ...args);
+
+async function listPulls(cfg, mcp, args) {
+  const pulls = [];
+  let page = Number(args.page) || 1;
+  for (let count = 0; count < 20; count++, page++) {
+    const value = toolResultValue(await readTool(mcp, cfg.server, cfg.listTool, { ...args, page }));
+    const rows = getPath(value, cfg.listItemsPath ?? 'pulls');
+    if (!Array.isArray(rows)) throw Object.assign(new Error(cfg.listTool + ': invalid pull request list'), { status: 502 });
+    pulls.push(...rows);
+    const total = value?.pagination?.total_pages;
+    if (total == null || (Number.isInteger(total) && total <= page)) return pulls;
+    if (!Number.isInteger(total) || (value.pagination.current_page != null && value.pagination.current_page !== page)) break;
+  }
+  throw Object.assign(new Error(cfg.listTool + ': incomplete pull request pagination'), { status: 502 });
+}
+
+const LIST_ARGS = { project: '{project}', repository: '{repository}', state: 'open', page: 1, limit: 100 };
 
 /** Is the PR integration on? true/false force it; "auto" (the default) follows the console MCP servers. */
 export function prEnabled(config, mcp = null) {
@@ -79,7 +97,7 @@ export async function prMe({ config, mcp }) {
   const probe = cfg.meArg ? String(cfg.meArg) : osLogin;
   let who;
   try {
-    const v = toolResultValue(await mcp.callTool(cfg.server, tool, { username: probe }));
+    const v = toolResultValue(await readTool(mcp, cfg.server, tool, { username: probe }));
     const o = v?.user && typeof v.user === 'object' ? v.user : v;
     // VERIFY the real shape of git_get_user; a text answer is searched for "login: <x>"
     const me = (typeof o === 'object' && (o?.login || o?.username || o?.name)) || (typeof v === 'string' && v.match(/(?:login|username)["'\s:=]+([\w.@-]+)/i)?.[1]) || null;
@@ -99,15 +117,27 @@ export const prAuthor = (p) => {
 };
 
 /** Open pull requests of one repository; with `author` only that author's (a server that rejects the arg: filtered here). */
-export async function repoPulls({ config, mcp, project, repository, author = null, state = 'OPEN' }) {
+export async function repoPulls({ config, mcp, project, repository, author = null, state = 'open' }) {
   const cfg = config.integrations.pr;
-  const call = async (args) => getPath(toolResultValue(await mcp.callTool(cfg.server, cfg.listTool, args)), cfg.listItemsPath ?? 'pulls');
-  const args = { project, repository, state, page: 1, limit: 100 };
+  const call = (args) => listPulls(cfg, mcp, args);
+  const hostState = state === 'merged' || state === 'declined' ? 'closed' : state;
+  const args = { project, repository, state: hostState, page: 1, limit: 100 };
   let pulls = null;
   if (author) pulls = await call({ ...args, author }).catch(() => null);
   if (!Array.isArray(pulls)) pulls = await call(args);
-  if (!Array.isArray(pulls)) throw Object.assign(new Error(`${cfg.listTool}: нет списка ${cfg.listItemsPath ?? 'pulls'} в ответе`), { status: 502 });
-  return author ? pulls.filter((p) => { const a = prAuthor(p); return a == null || a === author; }) : pulls;
+  const known = knownPulls(config);
+  const repo = { project, repository };
+  const items = new Map(pulls.filter((p) => identifies(p, { ...repo, index: Number(p?.index) })).map((p) => {
+    const key = pullKey({ ...repo, index: p.index });
+    const observed = known.get(key);
+    return [key, observed ? { ...p, ...observed } : p];
+  }));
+  for (const [key, p] of known) if (key.startsWith(repoKey(repo) + '#') && !items.has(key)) items.set(key, p);
+  return [...items.values()].filter((p) => {
+    const current = pullState(p);
+    const a = prAuthor(p);
+    return !!current && (state === 'all' || current === state) && (!author || a == null || a.toLowerCase() === author.toLowerCase());
+  });
 }
 
 /**
@@ -118,15 +148,14 @@ export async function findOpenPr({ config, mcp, branch, base, ...vars }) {
   const cfg = config.integrations?.pr;
   if (!cfg?.listTool) return null;
   jobStep('Поиск существующего PR');
-  const listed = toolResultValue(await mcp.callTool(cfg.server, cfg.listTool, fillTemplate(cfg.listArgs || LIST_ARGS, { ...vars, branch, head: branch, base })));
-  const pulls = getPath(listed, cfg.listItemsPath ?? 'pulls');
-  const same = Array.isArray(pulls) && pulls.find((p) => p?.head?.name === branch && p?.base?.name === base);
+  const pulls = await listPulls(cfg, mcp, fillTemplate({ ...LIST_ARGS, ...cfg.listArgs }, { ...vars, branch, head: branch, base }));
+  const same = pulls.find((p) => p?.head?.name === branch && p?.base?.name === base);
   return (same && getPath(same, cfg.urlPath ?? 'url')) || null;
 }
 
 const creating = new Map(); // repo|branch|base -> the call in flight: a second click before the first PR exists gets that one
 export function createPullRequest(o) {
-  const key = [String(o.repo ?? '').toLowerCase(), o.branch, o.base || o.config.git?.defaultBase || 'main'].join('|');
+  const key = [o.config.dataDir, String(o.repo ?? '').toLowerCase(), o.branch, o.base || o.config.git?.defaultBase || 'main'].join('|');
   if (!creating.has(key)) creating.set(key, createPr(o).finally(() => creating.delete(key)));
   return creating.get(key);
 }
@@ -146,15 +175,21 @@ async function createPr({ config, mcp, cwd, branch, base, title, body = '', repo
   const vars = { repo, project, repository, branch, head: branch, base: base || config.git?.defaultBase || 'main', title, body, cwd };
 
   const open = await findOpenPr({ config, mcp, ...vars });
-  if (open) return { url: open, existing: true };
+  const receipt = ['create-pr', cfg.server, String(repo || [project, repository].join('/')).toLowerCase(), vars.head, vars.base];
+  if (open) {
+    reconcileMutation(config, receipt);
+    return { url: open, existing: true };
+  }
 
   jobStep('Создание PR');
-  const value = toolResultValue(await mcp.callTool(cfg.server, cfg.tool, fillTemplate(cfg.args || {}, vars)));
-  const url = getPath(value, cfg.urlPath ?? 'url');
-  if (typeof url !== 'string' || !url) {
-    throw Object.assign(new Error(`integrations.pr.urlPath «${cfg.urlPath}» не найден в ответе инструмента: ${JSON.stringify(value).slice(0, 300)}`), { status: 502 });
-  }
-  return { url, existing: false };
+  return runMutation(config, receipt, async () => {
+    const value = toolResultValue(await mcp.callTool(cfg.server, cfg.tool, fillTemplate(cfg.args || {}, vars)));
+    const url = getPath(value, cfg.urlPath ?? 'url');
+    if (typeof url !== 'string' || !url) {
+      throw Object.assign(new Error(`integrations.pr.urlPath «${cfg.urlPath}» не найден в ответе инструмента: ${JSON.stringify(value).slice(0, 300)}`), { status: 502 });
+    }
+    return { url, existing: false };
+  });
 }
 
 const disabled = (what) => Object.assign(new Error(what), { status: 501 });
@@ -162,9 +197,9 @@ const disabled = (what) => Object.assign(new Error(what), { status: 501 });
 /** sourcecontrol pull request -> the harness shape (state lower-case, html_url as url, base name, epoch ms). */
 function mapPull(p, cfg) {
   return {
-    index: p.index ?? null,
+    index: Number(p.index),
     title: p.title ?? '',
-    state: String(p.state ?? '').toLowerCase(),
+    state: pullState(p),
     url: getPath(p, cfg.urlPath ?? 'html_url') ?? null,
     mergeable: typeof p.mergeable === 'boolean' ? p.mergeable : null,
     reviewers: Array.isArray(p.reviewers) ? p.reviewers.map((r) => ({ status: r?.status ?? null })) : [],
@@ -177,14 +212,20 @@ export async function prStatus({ config, mcp, branch, project = null, repository
   const cfg = config.integrations?.pr;
   if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
   if (!cfg.listTool) throw disabled('не настроен integrations.pr.listTool');
-  const args = fillTemplate(cfg.listArgs || LIST_ARGS, { repo, project, repository, branch, head: branch });
+  const args = fillTemplate({ ...LIST_ARGS, ...cfg.listArgs }, { repo, project, repository, branch, head: branch });
   const list = async (state) => {
-    const pulls = getPath(toolResultValue(await mcp.callTool(cfg.server, cfg.listTool, { ...args, state })), cfg.listItemsPath ?? 'pulls');
-    return Array.isArray(pulls) ? pulls.filter((p) => p?.head?.name === branch) : [];
+    const pulls = await listPulls(cfg, mcp, { ...args, state });
+    const target = { project, repository };
+    const known = knownPulls(config);
+    const items = new Map(pulls.filter((p) => identifies(p, { ...target, index: Number(p?.index) }))
+      .map((p) => [pullKey({ ...target, index: p.index }), p]));
+    for (const [key, p] of known) if (key.startsWith(repoKey(target) + '#')) items.set(key, { ...items.get(key), ...p });
+    return [...items.values()].filter((p) => p?.head?.name === branch &&
+      (state === 'open' ? pullState(p) === 'open' : ['merged', 'declined'].includes(pullState(p))));
   };
-  const open = await list('OPEN');
+  const open = await list('open');
   if (open.length) return { pr: mapPull(open[0], cfg) };
-  const closed = [...(await list('MERGED')), ...(await list('DECLINED'))]
+  const closed = (await list('closed'))
     .sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
   return { pr: closed.length ? mapPull(closed[0], cfg) : null };
 }
@@ -198,18 +239,133 @@ export async function refreshTaskPr({ config, mcp, tasks, task, cwd }) {
   return true;
 }
 
-const DECLINE_ARGS = { project: '{project}', repository: '{repository}', pullRequestIndex: '{index}' };
+const reference = { project: '{project}', repository: '{repository}', pullRequestIndex: '{index}' };
+const DECLINE_ARGS = reference;
+const repoKey = ({ project, repository }) => `${project}/${repository}`.toLowerCase();
+const pullKey = (target) => `${repoKey(target)}#${target.index}`;
+const mutationKey = (config, { project, repository, index }) => ['update-pr', config.integrations.pr.server, project.toLowerCase(), repository.toLowerCase(), index];
+const oldMutationKey = (config, { project, repository, index }) => ['update-pr', config.integrations.pr.server, project, repository, index];
 
-/** Declines (closes without merging) pull request `index` of the repository at cwd: integrations.pr.declineTool. */
-export async function declinePullRequest({ config, mcp, cwd, index }) {
+function prReceiptKeys(config, target) {
+  const keys = [mutationKey(config, target), oldMutationKey(config, target)];
+  // Receipts written before normalization may have used a different clone's origin casing.
+  for (const receipt of pendingMutations(config)) {
+    if (!Array.isArray(receipt.target) || receipt.target.length !== 3) continue;
+    const [project, repository, index] = receipt.target;
+    if (typeof project !== 'string' || typeof repository !== 'string' || pullKey({ project, repository, index }) !== pullKey(target)) continue;
+    const key = oldMutationKey(config, { project, repository, index });
+    if (mutationReceipt(config, key)?.id === receipt.id) keys.push(key);
+  }
+  return keys;
+}
+
+export function prMutationState(config, target) {
+  const keys = [mutationKey(config, target), oldMutationKey(config, target)];
+  const current = keys.map((key) => mutationReceipt(config, key)).filter(Boolean);
+  if (!current.length) current.push(...prReceiptKeys(config, target).map((key) => mutationReceipt(config, key)).filter(Boolean));
+  return current.some((r) => r.active) ? 'pending' : current.length ? 'unknown' : null;
+}
+
+export function pullState(p) {
+  const state = String(p?.state ?? '').toLowerCase();
+  if (state === 'open' || state === 'merged' || state === 'declined') return state;
+  if (state === 'closed' && p.merged === true) return 'merged';
+  return null;
+}
+
+function identifies(p, target) {
+  if (!Number.isSafeInteger(target.index) || target.index <= 0 || Number(p?.index) !== target.index) return false;
+  const project = typeof p.project === 'string' ? p.project : p.project?.key;
+  const repo = typeof p.repository === 'string' ? p.repository : p.repository?.slug;
+  if (project && project.toLowerCase() !== target.project.toLowerCase()) return false;
+  if (repo && repo.toLowerCase() !== target.repository.toLowerCase()) return false;
+  const link = String(p.html_url ?? '').match(/\/([^/]+)\/([^/]+)\/(?:pulls|pull-requests)\/(\d+)(?:[/?#]|$)/i);
+  return !link || (`${link[1]}/${link[2]}`.toLowerCase() === repoKey(target) && Number(link[3]) === target.index);
+}
+
+// Keep positively observed terminal states through a stale list or an in-flight branch refresh.
+const confirmed = new WeakMap();
+const changedAt = (p) => Date.parse(p?.updated_at) || 0;
+function knownPulls(config) {
+  if (!confirmed.has(config)) confirmed.set(config, new Map());
+  return confirmed.get(config);
+}
+
+function observeExact(config, target, pull) {
+  const known = knownPulls(config);
+  const key = pullKey(target);
+  const old = known.get(key);
+  const state = pullState(pull);
+  const stale = old && (changedAt(pull) < changedAt(old) || state === 'open' && changedAt(pull) === changedAt(old));
+  const current = stale ? { ...pull, ...old } : { ...pull, state };
+  if (current.state === 'open') known.delete(key);
+  else {
+    known.set(key, current);
+    if (config.dataDir) {
+      for (const key of prReceiptKeys(config, target)) reconcileMutation(config, key);
+    }
+  }
+  return current;
+}
+
+/** Exact target only. The repository's complete all-list is a positive-match fallback, never an absence check. */
+export async function readPullRequest({ config, mcp, ...target }) {
   const cfg = config.integrations?.pr;
-  if (!prEnabled(config, mcp)) throw Object.assign(new Error('интеграция PR выключена (integrations.pr.enabled)'), { status: 501 });
+  if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
+  if (!Number.isInteger(target.index) || target.index <= 0 || !target.project || !target.repository) {
+    throw Object.assign(new Error('Нужны репозиторий и положительный номер PR.'), { status: 400 });
+  }
+  const match = (p) => identifies(p, target) && pullState(p);
+  let detailError;
+  try {
+    const value = toolResultValue(await readTool(mcp, cfg.server, cfg.getTool || 'git_get_pull_request',
+      fillTemplate(cfg.getArgs || reference, target)));
+    const p = value?.pull ?? value?.pull_request ?? value;
+    if (match(p)) return observeExact(config, target, p);
+    detailError = 'ответ не содержит подтверждённое состояние нужного PR';
+  } catch (e) { detailError = e.message; }
+  let listError;
+  if (cfg.listTool) {
+    try {
+      const pulls = await listPulls(cfg, mcp, { project: target.project, repository: target.repository, state: 'all', page: 1, limit: 100 });
+      const hit = pulls.filter(match).sort((a, b) => changedAt(b) - changedAt(a));
+      if (hit.length && !hit.some((p) => pullState(p) !== pullState(hit[0]) && changedAt(p) === changedAt(hit[0]))) {
+        return observeExact(config, target, hit[0]);
+      }
+    } catch (e) { listError = e.message; }
+  }
+  throw Object.assign(new Error(`Статус PR #${target.index} не подтверждён: ${listError || detailError}`), { status: 502 });
+}
+
+export const declinePullRequest = (o) => updatePullRequest(o, 'decline');
+export const mergePullRequest = (o) => updatePullRequest(o, 'merge');
+
+async function updatePullRequest({ config, mcp, cwd, index, repo }, action) {
+  const cfg = config.integrations?.pr;
+  if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
   if (!Number.isInteger(index) || index <= 0) throw Object.assign(new Error('index: нужно целое положительное число'), { status: 400 });
-  const { project, repository } = await remoteInfo(cwd);
-  if (!project || !repository) throw Object.assign(new Error(`не удалось определить проект/репозиторий по origin в ${cwd}`), { status: 400 });
-  jobStep('Отклонение PR');
-  const value = toolResultValue(await mcp.callTool(cfg.server, cfg.declineTool || 'git_decline_pull_request', fillTemplate(cfg.declineArgs || DECLINE_ARGS, { project, repository, index })));
-  return { ok: true, index, result: typeof value === 'string' ? value : JSON.stringify(value) };
+  const remote = await remoteInfo(cwd);
+  if (!remote.project || !remote.repository || (repo && repo.toLowerCase() !== remote.repo.toLowerCase())) {
+    throw Object.assign(new Error('Репозиторий PR не совпадает с origin рабочей папки.'), { status: 400 });
+  }
+  const target = { ...remote, index };
+  const expected = action === 'merge' ? 'merged' : 'declined';
+  if (prMutationState(config, target)) throw Object.assign(new Error('Результат предыдущей операции неизвестен. Сначала обновите статус PR.'), { status: 409 });
+  jobStep(action === 'merge' ? 'Вливание PR' : 'Отклонение PR');
+  return runMutation(config, mutationKey(config, target), async () => {
+    let before;
+    try { before = await readPullRequest({ config, mcp, ...target }); }
+    catch (e) { e.mutationOutcome = 'rejected'; throw e; }
+    if (before.state !== 'open') throw Object.assign(new Error('PR уже завершён.'), { status: 409, mutationOutcome: 'rejected' });
+    const stillLegacy = mutationReceipt(config, oldMutationKey(config, target));
+    if (stillLegacy && !stillLegacy.active) throw Object.assign(new Error('Результат предыдущей операции неизвестен.'), { status: 409, mutationOutcome: 'rejected' });
+    const tool = action === 'merge' ? cfg.mergeTool || 'git_merge_pull_request' : cfg.declineTool || 'git_decline_pull_request';
+    const args = action === 'merge' ? cfg.mergeArgs || cfg.declineArgs : cfg.declineArgs;
+    const value = toolResultValue(await mcp.callTool(cfg.server, tool, fillTemplate(args || reference, target)));
+    const pr = await readPullRequest({ config, mcp, ...target });
+    if (pr.state === 'open') throw Object.assign(new Error(`Сервис принял запрос, итог PR #${index} пока не подтверждён.`), { status: 502 });
+    return { ok: pr.state === expected, index, state: pr.state, updatedAt: changedAt(pr) || null, result: typeof value === 'string' ? value : JSON.stringify(value) };
+  }, { operation: `${action}-pr` });
 }
 
 /** Comments in whatever shape the host gives them: [{ author, text, at, path, line }] (a list, or { comments | items | values }). */
@@ -236,26 +392,10 @@ export async function pullRequestDetail({ config, mcp, cwd, index }) {
   const { project, repository } = await remoteInfo(cwd);
   if (!project || !repository) throw Object.assign(new Error(`не удалось определить проект/репозиторий по origin в ${cwd}`), { status: 400 });
   const args = fillTemplate(cfg.detailArgs || cfg.declineArgs || DECLINE_ARGS, { project, repository, index });
-  const call = (tool) => mcp.callTool(cfg.server, tool, args).then(toolResultValue);
+  const call = (tool) => readTool(mcp, cfg.server, tool, args).then(toolResultValue);
   const [diff, comments] = await Promise.all([
     call(cfg.diffTool || 'git_get_pull_request_diff').then((v) => ({ text: typeof v === 'string' ? v : String(v?.diff ?? v?.content ?? '') }), (e) => ({ error: e.message })),
     call(cfg.commentsTool || 'git_list_pull_request_comments').then((v) => ({ items: prComments(v) }), (e) => ({ error: e.message })),
   ]);
   return { diff, comments };
-}
-
-/**
- * Merges pull request `index` of the repository at cwd: integrations.pr.mergeTool (git_merge_pull_request), its args
- * integrations.pr.mergeArgs — by default those of decline (VERIFY: the tool's own schema). The host refuses an unapproved
- * or conflicting one itself; its words come back as the error.
- */
-export async function mergePullRequest({ config, mcp, cwd, index }) {
-  const cfg = config.integrations?.pr;
-  if (!prEnabled(config, mcp)) throw Object.assign(new Error('интеграция PR выключена (integrations.pr.enabled)'), { status: 501 });
-  if (!Number.isInteger(index) || index <= 0) throw Object.assign(new Error('index: нужно целое положительное число'), { status: 400 });
-  const { project, repository } = await remoteInfo(cwd);
-  if (!project || !repository) throw Object.assign(new Error(`не удалось определить проект/репозиторий по origin в ${cwd}`), { status: 400 });
-  jobStep('Вливание PR');
-  const value = toolResultValue(await mcp.callTool(cfg.server, cfg.mergeTool || 'git_merge_pull_request', fillTemplate(cfg.mergeArgs || cfg.declineArgs || DECLINE_ARGS, { project, repository, index })));
-  return { ok: true, index, result: typeof value === 'string' ? value : JSON.stringify(value) };
 }

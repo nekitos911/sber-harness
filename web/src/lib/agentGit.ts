@@ -1,6 +1,6 @@
-import { api, errorText } from '../api'
-import { getState, setState, toast, wtKey } from '../store'
-import { endJob, startJob, watchJob } from './jobs'
+import { api } from '../api'
+import { getState, setState, wtKey } from '../store'
+import { runAction, watchJob } from './jobs'
 import { refreshGit } from './git'
 import { loadPr } from './pr'
 import { loadPrsMine } from './prsMine'
@@ -34,20 +34,30 @@ const DONE_TEXT: Record<GitKind, (r: NonNullable<JobDone['result']>) => string> 
  * POST /git/<kind> with `via`. Direct (harness): resolves to the answer as before. Through the agent: the answer comes at
  * once with the session that does it; the line under the buttons follows the job; `onOk` runs when the effect is there.
  */
-export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<string, unknown>, via: GitVia | undefined, onOk?: () => void): Promise<T | 'agent' | undefined> {
-  const jobId = startJob('', true)
-  clear(cwd) // the previous action's line goes: this one is what matters now
-  try {
+export const gitActionKey = (cwd: string) => `git:${wtKey(cwd)}`
+
+export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<string, unknown>, via: GitVia | undefined, onOk?: () => void, onError?: (error: string) => void): Promise<T | 'agent' | undefined> {
+  const k = wtKey(cwd)
+  if (getState().agentGit[k]?.status === 'running') {
+    onError?.('В этом дереве уже идёт операция Git через агента.')
+    return undefined
+  }
+  const label = kind === 'commit' ? 'Создаём коммит' : kind === 'push' ? 'Отправляем ветку' : 'Создаём PR'
+  return runAction(gitActionKey(cwd), label, async (jobId, deferConfirmation) => {
     const res = await api<T & { via?: string; sessionId?: string; job?: string }>('POST', `/git/${kind}`, { cwd, ...body, ...(via ? { via } : {}) }, { jobId })
     // a new PR belongs in «Мои» at once, not after «Обновить»
     const fresh = () => { if (kind === 'pr') loadPrsMine('mine', true) }
-    if (res?.via !== 'agent') { if (res) fresh(); return res }
-    const k = wtKey(cwd)
+    if (res?.via !== 'agent') {
+      if (res) { clear(cwd); fresh() }
+      return res
+    }
     const direct = () => void gitAction(cwd, kind, body, 'harness', onOk).then((r) => { if (r && r !== 'agent') { clear(cwd); onOk?.(); refreshGit(cwd); loadPr(cwd, true); settleErrors(res.sessionId) } })
     setState((s) => ({ agentGit: { ...s.agentGit, [k]: { kind, sessionId: res.sessionId ?? null, started: Date.now(), status: 'running', direct } } }))
+    const confirmEffect = deferConfirmation()
     watchJob(typeof res.job === 'string' ? res.job : jobId, (ev: JobDone) => {
+      confirmEffect()
       const r = ev.result ?? ev
-      const ok = !ev.error && !r.error && r.ok !== false
+      const ok = !ev.error && !r.error && r.ok === true
       setState((s) => ({ agentGit: { ...s.agentGit, [k]: { ...s.agentGit[k]!, status: ok ? 'ok' : 'error', text: ok ? DONE_TEXT[kind](r) : undefined, url: r.url ?? null, error: ok ? undefined : ev.error || r.error || 'агент не подтвердил результат' } } }))
       refreshGit(cwd)
       loadPr(cwd, true)
@@ -56,12 +66,7 @@ export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<stri
       if (ok) { onOk?.(); fresh() }
     })
     return 'agent'
-  } catch (e) {
-    toast(errorText(e), 'error')
-    return undefined
-  } finally {
-    endJob(jobId)
-  }
+  }, { inline: !!onError, confirmOutcome: true, onError })
 }
 
 /** A direct retry worked: the agent attempt's red line in «Входящие» is settled, not left as an open problem. */

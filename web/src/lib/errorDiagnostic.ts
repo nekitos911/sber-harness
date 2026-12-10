@@ -1,0 +1,46 @@
+import type { Message } from '../types'
+import { obj, safeToolInput, safeToolText } from './toolRun'
+
+const LIMIT = 20_000
+const sources: Record<string, string> = { gigacode: 'GigaCode', qwen: 'Qwen', claude: 'Claude', codex: 'Codex' }
+
+const redactHeaders = (raw: string) => raw.replace(/(^|\r?\n)([\t ]*(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key)[\t ]*:[\t ]*)[^\r\n]*/giu, '$1$2[скрыто]')
+const bounded = (clean: string) => clean.length <= LIMIT ? clean : clean.slice(0, LIMIT) + '\n… вывод сокращён'
+
+export function diagnosticText(raw: string): string {
+  return bounded(safeToolText(redactHeaders(raw)))
+}
+
+function safeJson(value: Record<string, unknown>) {
+  const clean: unknown = JSON.parse(safeToolInput(value))
+  return JSON.stringify(clean, (_key, field) => typeof field === 'string' ? redactHeaders(field) : field, 2)
+}
+
+function jsonObject(raw: string) {
+  if (!raw.trimStart().startsWith('{') || raw.length > LIMIT) return null
+  try {
+    const value = JSON.parse(raw)
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? obj(value) : null
+  } catch { return null }
+}
+
+export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherId?: string | null) {
+  const [head, ...stderrParts] = message.text.split(/\r?\n\r?\nstderr:\r?\n/u)
+  const stderr = stderrParts.join('\n\nstderr:\n').trim()
+  const parsed = jsonObject(head)
+  const parsedStderr = jsonObject(stderr)
+  const [first, ...rest] = head.trim().split(/\r?\n/u)
+  const reported = obj(parsed?.error).message ?? parsed?.message
+  const summary = diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : first || 'Агент сообщил об ошибке')
+  const details = parsed || stderr || rest.some((line) => line.trim())
+    ? bounded([
+      parsed ? safeJson(parsed) : diagnosticText(head.trim()),
+      stderr && ('stderr:\n' + (parsedStderr ? safeJson(parsedStderr) : diagnosticText(stderr))),
+    ].filter(Boolean).join('\n\n'))
+    : null
+  const source = launcherId && Object.hasOwn(sources, launcherId) ? sources[launcherId] : null
+  const at = Number.isFinite(message.at) && message.at > 0 ? new Date(message.at) : null
+  const metadata = [source && 'Источник: ' + source,
+    at && !Number.isNaN(at.valueOf()) && 'Время: ' + at.toLocaleString('ru-RU')].filter(Boolean).join(' · ')
+  return { summary, details, metadata }
+}

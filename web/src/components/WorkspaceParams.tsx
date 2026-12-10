@@ -81,7 +81,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
           {p.group === 'project' && (
             <Sub id="order" label="Проекты" value={ORDER.find(([v]) => v === p.order)?.[1]} sub={sub} setSub={setSub}>
               {ORDER.map(([v, label]) => <Radio key={v} checked={p.order === v} onSelect={() => setSbPrefs({ order: v })}>{label}</Radio>)}
-              {p.order === 'manual' && <p className="sbp-hint">Перетащите проект в боковой панели или нажмите Alt+↑ / Alt+↓ на нём.</p>}
+              {p.order === 'manual' && <p className="sbp-hint">Измените порядок в меню проекта, перетащите его или нажмите Alt+↑ / Alt+↓.</p>}
               {p.order === 'activity' && <p className="sbp-hint">Проект поднимается, когда в нём начинается ход агента; пока указатель над списком, порядок не меняется.</p>}
             </Sub>
           )}

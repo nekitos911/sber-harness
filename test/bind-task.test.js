@@ -100,6 +100,10 @@ test('links in the tracker task\'s fields («Внешние ссылки»): col
     { name: 'Внешние ссылки', url: 'https://git.example/projects/P/repos/specs/browse/api/templates.md' },
     { name: 'Внешние ссылки', url: 'https://wiki.example/x' },
   ]);
+  assert.deepEqual(fieldLinks({ attributes: { 'Материалы СА': 'Согласовано;https://wiki.example/one;https://wiki.example/two' } }), [
+    { name: 'Материалы СА', url: 'https://wiki.example/one' },
+    { name: 'Материалы СА', url: 'https://wiki.example/two' },
+  ]);
   const specs = makeRepo(path.join(projects, 'specs'));
   fs.mkdirSync(path.join(specs, 'api'), { recursive: true });
   fs.writeFileSync(path.join(specs, 'api', 'templates.md'), '# templates');
@@ -108,6 +112,8 @@ test('links in the tracker task\'s fields («Внешние ссылки»): col
   assert.equal(localCopyOf('https://gitlab.example/team/specs/-/blob/main/api/templates.md', repos), path.join(specs, 'api', 'templates.md'));
   assert.equal(localCopyOf('https://git.example/team/specs.git', repos), specs, 'the repository itself');
   assert.equal(localCopyOf('https://wiki.example/x', repos), null);
+  assert.equal(localCopyOf('https://git.example/team/specs/blob/main/api/missing.md', repos), null);
+  assert.equal(localCopyOf('https://git.example/team/specs/blob/main/api/templates.md', [...repos, { name: 'specs', path: projects }]), null);
 
   // the details reach the task: links from the issue itself, and the tracker is not asked for a tool it does not have
   const task = { id: 't1', externalId: 'PROJ-2', description: '' };

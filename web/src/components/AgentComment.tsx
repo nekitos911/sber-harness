@@ -16,7 +16,7 @@ export function AgentComment({ cwd, path, from, to, snippet, onDone }: {
   cwd: string; path: string; from: number | null; to: number | null; snippet: string; onDone: () => void
 }) {
   const sessions = useStore((s) => s.sessions)
-  const active = useStore((s) => s.wt[wtKey(cwd)]?.active ?? null)
+  const active = useStore((s) => s.view.kind === 'wt' && s.view.overview ? null : s.wt[wtKey(cwd)]?.active ?? null)
   const file = `${cwd.replace(/[\\/]+$/, '')}/${path}`
   const openId = active?.startsWith('s:') ? active.slice(2) : null
   const targets = useMemo(() => commentTargets(sessions, file, openId, cwd), [sessions, file, openId, cwd])

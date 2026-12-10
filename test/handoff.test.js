@@ -12,7 +12,8 @@ const projects = path.join(root, 'проекты');
 const fixtures = path.join(root, 'fixtures');
 fs.cpSync(path.join(CODE_ROOT, 'test', 'fixtures'), fixtures, { recursive: true });
 fs.copyFileSync(path.join(fixtures, 'onework.tool-error.json'), path.join(fixtures, 'onework.sbertrack_getIssue.PROJ-99001.json'));
-const stub = (server) => ({ transport: 'stdio', command: process.execPath, args: [path.join(CODE_ROOT, 'scripts', 'mock-mcp.js'), '--fixtures', fixtures, '--server', server] });
+const trackerLog = path.join(root, 'tracker-calls.ndjson');
+const stub = (server) => ({ env: { MOCK_MCP_LOG: trackerLog }, transport: 'stdio', command: process.execPath, args: [path.join(CODE_ROOT, 'scripts', 'mock-mcp.js'), '--fixtures', fixtures, '--server', server] });
 let h;
 
 before(async () => {
@@ -34,13 +35,13 @@ after(async () => {
 const firstUser = async (sid) => waitFor(async () => (await h.api('GET', `/api/sessions/${sid}/messages`)).body.find((m) => m.kind === 'user'), { what: 'first message' });
 const settle = (sid) => waitFor(async () => { const s = (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === sid); return !s.pid && s.status !== 'running' && !s.turnClosing; }, { what: 'settled' });
 
-test('a tracker link: the task is imported and its worker starts at the projects root with "/full-task <url>"; again = jumped', async () => {
+test('a tracker link: the task is imported and its worker starts at the projects root without loading the legacy command; again = jumped', async () => {
   const link = 'https://tracker.example/swtr/units/all/unit/PROJ-14904';
   const r = await h.api('POST', '/api/handoff', { input: `${link} и проверь кеш` });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const { session, task } = r.body;
   assert.deepEqual([task.externalId, task.location, session.taskId, path.resolve(session.cwd)], ['PROJ-14904', 'root', task.id, path.resolve(projects)]);
-  assert.equal((await firstUser(session.id)).text, `/full-task ${link} и проверь кеш`);
+  assert.equal((await firstUser(session.id)).text, `${link} и проверь кеш`);
   const again = (await h.api('POST', '/api/handoff', { input: 'PROJ-14904' })).body;
   assert.deepEqual([again.session.id, again.session.jumped], [session.id, true]);
   await settle(session.id);
@@ -82,8 +83,9 @@ test('free text: a chat at the projects root named after the text, its prompt fr
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const { session, task } = r.body;
   assert.equal(task, null);
-  assert.deepEqual([session.title, session.role, session.atRoot, path.resolve(session.cwd)], ['сделай X', 'solo', true, path.resolve(projects)]);
-  assert.equal((await firstUser(session.id)).text, '/full-task сделай X быстро');
+  assert.deepEqual([session.title, session.role, session.atRoot, path.resolve(session.cwd)], ['сделай X', 'coordinator', true, path.resolve(projects)]);
+  assert.equal(session.workRoute.strategy, 'inspect');
+  assert.equal((await firstUser(session.id)).text, 'сделай X быстро');
   await settle(session.id);
 });
 
@@ -126,7 +128,7 @@ test('dryRun: the exact first message (slash first, no preamble), targets and th
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.deepEqual([r.body.taskKey, r.body.targets, r.body.releaseWarning, r.body.location, r.body.agent], ['PROJ-15430', ['develop', 'release/1.54.0'], null, 'root', 'mock']);
   const [first, second] = r.body.prompt.split('\n');
-  assert.equal(first, `/full-task ${link} поправь кеш в релиз 54 срочно`);
+  assert.equal(first, `${link} поправь кеш в релиз 54 срочно`);
   assert.match(second, /^Целевые ветки: develop и release\/1\.54\.0 \(из «релиз 54»\)\. .*feature\/PROJ-15430-rel154 → PR в release\/1\.54\.0\.$/);
   const after = (await h.api('GET', '/api/state')).body;
   assert.deepEqual([after.sessions.length, after.tasks.length], [before.sessions.length, before.tasks.length]);
@@ -134,5 +136,39 @@ test('dryRun: the exact first message (slash first, no preamble), targets and th
   assert.equal((await firstUser(real.session.id)).text, r.body.prompt, 'preview == the sent text');
   await settle(real.session.id);
   const free = (await h.api('POST', '/api/handoff', { input: 'сделай Y', dryRun: true })).body;
-  assert.deepEqual([free.prompt, free.taskKey, free.targets], ['/full-task сделай Y', null, null]);
+  assert.deepEqual([free.prompt, free.taskKey, free.targets], ['сделай Y', null, null]);
+});
+
+test('Home free text with a tracker URL does not import it, even with a full-task free template', async () => {
+  const count = () => fs.existsSync(trackerLog) ? fs.readFileSync(trackerLog, 'utf8').trim().split('\n').length : 0;
+  const before = await h.api('GET', '/api/state');
+  const calls = count();
+  const link = 'https://tracker.example/swtr/units/all/unit/PROJ-80901';
+  const input = `Объясни ${link}, ничего не делай`;
+  const preview = await h.api('POST', '/api/handoff', { input, dryRun: true });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.prompt, input);
+  assert.equal(preview.body.taskKey, null);
+  const started = await h.api('POST', '/api/handoff', { input });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.task, null);
+  assert.equal((await firstUser(started.body.session.id)).text, input);
+  await settle(started.body.session.id);
+  assert.equal(count(), calls);
+  assert.equal((await h.api('GET', '/api/state')).body.tasks.length, before.body.tasks.length);
+});
+
+test('Home explicit Markdown URL and task key resolve to the already assigned chat', async () => {
+  const link = 'https://tracker.example/swtr/units/all/unit/PROJ-14904';
+  const input = `Сделай задачу по ссылке [задача](${link}) и проверь кеш`;
+  const preview = await h.api('POST', '/api/handoff', { input, dryRun: true });
+  assert.equal(preview.status, 200);
+  assert.match(preview.body.prompt, /^https:/);
+  const task = (await h.api('GET', '/api/state')).body.tasks.find((t) => t.externalId === 'PROJ-14904');
+  for (const text of [input, 'Возьми в работу PROJ-14904']) {
+    const started = await h.api('POST', '/api/handoff', { input: text });
+    assert.equal(started.status, 200);
+    assert.equal(started.body.session.id, task.assigneeSessionId);
+    assert.equal(started.body.session.jumped, true);
+  }
 });

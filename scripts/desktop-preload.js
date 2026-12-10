@@ -1,5 +1,5 @@
 // The window has no native title bar, so the page draws the buttons itself. This preload is the only channel it has:
-// no Node, no file system — just the three window actions and the current maximised state.
+// window actions and a request to choose a folder through the main process.
 const { contextBridge, ipcRenderer } = require('electron');
 
 const maximized = () => {
@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   minimize: () => ipcRenderer.send('desktop:minimize'),
   toggleMaximize: () => ipcRenderer.send('desktop:toggle-maximize'),
   close: () => ipcRenderer.send('desktop:close'),
+  pickFolder: (initial) => ipcRenderer.invoke('desktop:pick-folder', initial),
   // a double click on the title bar maximises the window, as a system one does
   doubleClick: () => ipcRenderer.send('desktop:double-click'),
   // the shell says when the window became maximised, so the button shows the right icon

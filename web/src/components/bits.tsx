@@ -1,10 +1,12 @@
-import { Activity, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
+import { Activity, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
 import { sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness'>>
 
 export function statusText(s: StatusLike) {
+  if (s.workerLiveness?.state === 'unverifiable') return 'Процесс не подтверждён'
+  if (s.workerLiveness?.state === 'lost') return 'Попытка прервана'
   const state = sessionVisualState(s)
   if (state === 'idle' && s.preview === '' && !s.finishedAt && !s.externalSessionId) return 'Ждёт первого сообщения'
   return STATE_LABEL[state]
@@ -36,8 +38,8 @@ export function StatusIcon({ session, kidsWorking = 0 }: { session: StatusLike; 
     const label = [kidsWorking && `Работают субагенты: ${kidsWorking}`, shells && `Работают фоновые команды: ${shells}`].filter(Boolean).join(' · ')
     return <Activity className="st" data-s="kids" role="img" aria-label={label} data-tip={label} />
   }
-  const Icon = ICONS[v]
   const label = statusText(session)
+  const Icon = v === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[v]
   return <Icon className="st" data-s={v} role="img" aria-label={label} data-tip={label} />
 }
 

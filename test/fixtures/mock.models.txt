@@ -1,0 +1,12 @@
+Available models:
+
+| ID | context |
+|----|---------|
+| Qwen-Demo-4 | |
+| DeepSeek-V4.1-Flash-1017 | |
+| GLM-5.3-Flash | |
+| Qwen3.8-Flash-Next | |
+| GigaChat-4-Demo | |
+| GigaChat-3-Demo | |
+
+Available models: Qwen-Demo-4, DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash-Next, GigaChat-4-Demo, GigaChat-3-Demo.

@@ -1,21 +1,28 @@
-import { useEffect, useState } from 'react'
-import { ArrowRight, Bot, Check, Clock, Copy, ExternalLink, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
-import { api, errorText, qs, tryApi } from '../api'
+import { useEffect, useId, useState } from 'react'
+import { ArrowRight, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
+import { api, errorText, qs } from '../api'
 import { parseDiff, type DiffFile } from '../lib/diff'
 import { FileDiff } from './DiffView'
 import { Markdown } from '../components/Markdown'
-import { openDialog, openSession, openTask, openWorktree, toast, useFeature, useStore, type State } from '../store'
-import { reloadPrsMine, type PrItem } from '../lib/prsMine'
-import { ago, plural, reviewKind } from '../lib/format'
+import { openDialog, openSession, openTask, openWorktree, useFeature, useStore } from '../store'
+import { changePrState, loadPrExact, prActionBlock, reloadPrsMine, type PrItem } from '../lib/prsMine'
+import { latestPr, mergePrDetail, prIdentity, type PrDetail } from '../lib/prStateModel'
+import { useVisibleRefresh } from '../lib/useVisibleRefresh'
+import { ago, reviewKind } from '../lib/format'
 import { copy } from '../components/WorktreeMenu'
 import { useNow } from '../lib/useNow'
 import { Skeleton } from '../components/bits'
 import { PrGlyph } from '../components/PrChip'
 import { DetailBar } from '../components/DetailPage'
-import { Button, Disclosure, IconButton } from '../components/ui'
+import { Button, Disclosure, IconButton, MenuButton } from '../components/ui'
+import { RefreshButton } from '../components/ui/RefreshButton'
 
 export const REVIEW_ICON = { approved: Check, changes: X, pending: Clock }
 export const REVIEW_TIP = { approved: 'одобрил', changes: 'просит изменения', pending: 'ещё не ответил' }
+export function pendingYourReview(it: PrItem, viewer: string | null | undefined) {
+  return it.state === 'open' && !!viewer && it.reviewers.some((reviewer) =>
+    typeof reviewer.name === 'string' && reviewer.name.toLowerCase() === viewer.toLowerCase() && reviewKind(reviewer.status) === 'pending')
+}
 const STATE_WORD = { open: 'Открыт', merged: 'Влит', declined: 'Закрыт' }
 
 /** Where the PR stands, in one word: what to do next is seen without reading every reviewer chip. */
@@ -38,11 +45,7 @@ export function prAction(it: PrItem, action: 'merge' | 'decline') {
     title: merge ? `Влить PR #${it.index}?` : `Закрыть PR #${it.index} без вливания?`,
     text: `${it.title}\n${it.head} → ${it.base} (${it.repo})${merge ? '' : '\nВетка останется, PR можно будет создать заново.'}`,
     ok: merge ? 'Влить' : 'Закрыть PR',
-    onConfirm: () => void tryApi('POST', `/prs/${action}`, { workspaceId: it.workspaceId, index: it.index }).then((r) => {
-      if (r === undefined) return
-      toast(merge ? `PR #${it.index} влит` : `PR #${it.index} закрыт`, 'ok')
-      reloadPrsMine()
-    }),
+    onConfirm: () => void changePrState(it, action),
   })
 }
 
@@ -55,105 +58,121 @@ export function usePrWork(it: PrItem) {
       : null
 }
 
-/** The list's newest copy of this PR (merged / closed / reviewed since it was opened), else the one we were given. */
-const livePr = (s: State, pr: PrItem): PrItem | undefined => {
-  for (const l of Object.values(s.prsMine)) {
-    if (!l || typeof l !== 'object' || !('items' in l)) continue
-    const hit = l.items.find((i) => (pr.url ? i.url === pr.url : i.repo === pr.repo && i.index === pr.index))
-    if (hit) return hit
-  }
-}
-
-interface PrDetail { diff: { text?: string; error?: string; local?: boolean; hostError?: string | null }; comments: { items?: { author: string | null; text: string; at: number | null; path: string | null; line: number | null }[]; error?: string } }
-
 /** One PR as a page over «Пулл-реквесты»: where it stands, its comments, its changes file by file; merge, reviewers, task on the right. */
-export function PrPage({ pr }: { pr: PrItem }) {
-  const it = useStore((s) => livePr(s, pr)) ?? pr
+export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
+  const identity = prIdentity(pr)
+  const exact = useStore((s) => s.prsExact[identity])
+  const lists = useStore((s) => s.prsMine)
+  const it = latestPr(pr, lists, exact)
   const now = useNow()
-  const [d, setD] = useState<PrDetail | { error: string } | null>(null)
+  const [snapshot, setD] = useState<{ identity: string; detail: PrDetail } | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(true)
+  const d = snapshot?.identity === identity ? snapshot.detail : null
   const [attempt, setAttempt] = useState(0)
-  const [tab, setTab] = useState<'talk' | 'files'>('talk')
+  const tabsId = useId()
+  const [tab, setTab] = useState<'talk' | 'files'>('files')
   const cwd = useStore((s) => s.workspaces.find((w) => w.id === it.workspaceId)?.path ?? '')
   const task = useStore((s) => (it.taskId ? s.tasks.find((t) => t.id === it.taskId) : undefined))
-  const actionsOn = useFeature('pr-actions') && !!it.workspaceId && it.state === 'open'
+  const connected = useStore((state) => state.conn === 'open')
+  const exactOn = useFeature('pr-exact-status')
+  const actionsOn = useFeature('pr-actions') && exactOn && !!it.workspaceId && it.state === 'open'
+  const stateUnknown = exactOn && (!exact?.pr || !!exact.mutation || (!!exact.error && it.state === 'open'))
+  const statusWord = !connected ? 'Статус не подтверждён' : exact?.mutation === 'pending' ? 'Операция выполняется'
+    : exact?.checking && !exact.pr ? 'Проверяем статус…' : stateUnknown ? 'Статус не подтверждён' : STATE_WORD[it.state]
+  const blocked = !connected ? 'Нет связи с сервером.' : prActionBlock(it, exact)
+    ?? (stateUnknown ? 'Сначала обновите статус PR.' : null)
+  useVisibleRefresh(exactOn && connected ? identity : null, () => { void loadPrExact(pr) })
   const work = usePrWork(it)
   useEffect(() => {
     let live = true
-    setD(null)
+    setLoadingDetail(true)
+    const save = (next: PrDetail) => {
+      if (!live) return
+      setD((old) => ({ identity, detail: mergePrDetail(old?.identity === identity ? old.detail : null, next) }))
+      setLoadingDetail(false)
+    }
     api<PrDetail>('GET', `/prs/detail${qs({ workspaceId: it.workspaceId ?? '', index: String(it.index), head: it.head, base: it.base })}`)
-      .then((r) => { if (live) setD(r) }, (e) => { if (live) setD({ error: errorText(e) }) })
+      .then(save, (e) => save({ diff: { error: errorText(e) }, comments: { error: errorText(e) } }))
     return () => { live = false }
-  }, [it.workspaceId, it.index, it.head, it.base, attempt])
-  const refresh = () => { setAttempt((n) => n + 1); reloadPrsMine() }
+  }, [identity, it.workspaceId, it.index, it.head, it.base, attempt])
+  const refresh = () => { setAttempt((n) => n + 1); void loadPrExact(pr); reloadPrsMine() }
   const st = prStanding(it)
-  const ok = d && !('error' in d) ? d : null
-  const files: DiffFile[] = ok?.diff.text ? parseDiff(ok.diff.text) : []
-  const comments = ok?.comments.items ?? []
-  const problem = d && ('error' in d ? d.error : tab === 'files' ? d.diff.error : d.comments.error)
+  const forYou = pendingYourReview(it, viewer)
+  const ok = d
+  const files: DiffFile[] = d?.diff.text ? parseDiff(d.diff.text) : []
+  const comments = d?.comments.items ?? []
+  const problem = tab === 'files' ? d?.diff.error : d?.comments.error
+  const hasContent = tab === 'files' ? d?.diff.text !== undefined : d?.comments.items !== undefined
   const browse = () => window.open(it.url, '_blank', 'noopener,noreferrer')
 
   return (
-    <div className="detail-page" role="region" aria-label={`PR #${it.index}`} tabIndex={-1}>
-      <DetailBar back="Пулл-реквесты" crumbs={<><span>{it.repo}</span><span aria-hidden>·</span><span className="mono">#{it.index}</span></>}>
-        <IconButton label="Обновить" icon={<RefreshCw />} onClick={refresh} />
+    <div className="detail-page pr-detail" role="region" aria-label={`PR #${it.index}`} tabIndex={-1}>
+      <DetailBar back="Пулл-реквесты" crumbs={<span>{it.repo}</span>}>
+        <RefreshButton compact busy={loadingDetail || !!exact?.checking} onClick={refresh} tip="Обновить этот пулл-реквест" />
         <IconButton label="Копировать ссылку" icon={<Copy />} onClick={() => copy(it.url, 'ссылка на PR')} />
         <IconButton label="Открыть в браузере" icon={<ExternalLink />} onClick={browse} />
+        {actionsOn && <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
+          { label: 'Закрыть PR без вливания…', icon: <XCircle />, danger: true, disabled: !!blocked, tip: blocked ?? undefined, onSelect: () => prAction(it, 'decline') },
+        ]} />}
       </DetailBar>
       <div className="dp-scroll">
         <header className="dp-head">
           <h1 className="dp-title dp-title-text">{it.title} <span className="dp-key">#{it.index}</span></h1>
-          {work && (
-            <div className="dp-primary">
-              <Button variant="primary" tip={work.tip} icon={work.kind === 'chat' ? <MessageSquare /> : undefined} onClick={work.run}>
-                {work.kind === 'chat' ? 'Открыть чат' : 'Открыть рабочее дерево'}<ArrowRight />
-              </Button>
-            </div>
-          )}
           <div className="dp-sub">
-            <span className="dp-pr-state" data-state={it.state}><PrGlyph pr={{ index: it.index, state: it.state, url: it.url, updatedAt: it.updatedAt }} />{STATE_WORD[it.state]}</span>
-            {it.author && <strong>{it.author}</strong>}
-            <span className="dp-branches"><span className="chip chip-mono" data-tip="Ветка PR">{it.head}</span><ArrowRight aria-label="в" /><span className="chip chip-mono" data-tip="Целевая ветка">{it.base}</span></span>
-            <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>
+            <span className="dp-pr-state" data-state={stateUnknown || !connected ? undefined : it.state} aria-live="polite">
+              {stateUnknown || !connected ? <Clock aria-hidden /> : <PrGlyph pr={{ index: it.index, state: it.state, url: it.url, updatedAt: it.updatedAt }} />}{statusWord}
+            </span>
+            {forYou && <span className="pr-review-for-you">Нужно ваше ревью</span>}
+            <span className="dp-pr-meta">
+              {it.author && <strong>{it.author}</strong>}
+              <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>
+            </span>
+            <span className="dp-branches"><span className="chip chip-mono" data-tip={`Ветка PR: ${it.head}`}>{it.head}</span><ArrowRight aria-label="в" /><span className="chip chip-mono" data-tip={`Целевая ветка: ${it.base}`}>{it.base}</span></span>
           </div>
         </header>
 
-        <div className="dp-tabs" role="tablist" aria-label="Что показать">
-          <button type="button" role="tab" className="dp-tab" aria-selected={tab === 'talk'} onClick={() => setTab('talk')}>
-            <MessageSquare aria-hidden />Обсуждение{ok && !ok.comments.error && <span className="count">{comments.length}</span>}
+        <div className="dp-tabs" role="tablist" aria-label="Содержимое PR" onKeyDown={(event) => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+          event.preventDefault()
+          const next = event.key === 'Home' ? 'files' : event.key === 'End' ? 'talk' : tab === 'files' ? 'talk' : 'files'
+          setTab(next)
+          document.getElementById(`${tabsId}-${next}`)?.focus()
+        }}>
+          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-files`} aria-controls={tabsId} aria-selected={tab === 'files'} tabIndex={tab === 'files' ? 0 : -1} onClick={() => setTab('files')}>
+            <FileDiffIcon aria-hidden />Изменения{files.length > 1 && <span className="count">{files.length}</span>}
           </button>
-          <button type="button" role="tab" className="dp-tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>
-            <FileDiffIcon aria-hidden />Изменённые файлы{ok && !ok.diff.error && <span className="count">{files.length}</span>}
+          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-talk`} aria-controls={tabsId} aria-selected={tab === 'talk'} tabIndex={tab === 'talk' ? 0 : -1} onClick={() => setTab('talk')}>
+            <MessageSquare aria-hidden />Обсуждение{comments.length > 0 && <span className="count">{comments.length}</span>}
           </button>
         </div>
 
         <div className="dp-cols">
-          <div className="dp-main" role="tabpanel">
-            {d === null ? <Skeleton rows={6} label="Загрузка PR…" />
-              : problem ? (
+          <div className="dp-main" id={tabsId} role="tabpanel" aria-labelledby={`${tabsId}-${tab}`} tabIndex={0}>
+            {!d && loadingDetail && <Skeleton rows={6} label="Загрузка PR…" />}
+            {problem && (
                 <div className="pr-load-error" role="status">
                   <strong>{tab === 'files' ? 'Не удалось загрузить изменения' : 'Не удалось загрузить комментарии'}</strong>
                   <Button size="sm" icon={<RefreshCw />} onClick={() => setAttempt((n) => n + 1)}>Повторить</Button>
                   <Disclosure summary="Технические подробности"><p>{problem}</p></Disclosure>
                 </div>
-              ) : ok && (tab === 'files' ? (
+              )}
+            {ok && (!problem || hasContent) && (tab === 'files' ? (
                 <>
-                  {ok.diff.local && <p className="muted pr-drawer-note">Сервис кода не отдал дифф: показаны изменения по локальным веткам.</p>}
-                  {files.length > 0 && (
+                  {files.length > 1 && (
                     <nav className="dp-files" aria-label="Изменённые файлы">
-                      <span className="muted">{files.length} {plural(files.length, 'файл', 'файла', 'файлов')} <span className="diff-stat num"><span className="add">+{files.reduce((n, f) => n + f.added, 0)}</span> <span className="del">−{files.reduce((n, f) => n + f.removed, 0)}</span></span></span>
                       <ul>
                         {files.map((f, i) => (
                           <li key={`${f.path}:${i}`}>
                             <button type="button" className="dp-file" data-tip={f.path} data-tip-trunc onClick={() => document.getElementById(`prf-${i}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>
                               <span className="ellipsis mono">{f.path}</span>
-                              <span className="diff-stat num"><span className="add">+{f.added}</span> <span className="del">−{f.removed}</span></span>
                             </button>
                           </li>
                         ))}
                       </ul>
                     </nav>
                   )}
-                  {files.map((f, i) => <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff"><FileDiff cwd={cwd} f={f} open={i < 10} /></div>)}
+                  {files.map((f, i) => <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff"><FileDiff cwd={cwd} f={f} open={i < 10} hideZeroCounts /></div>)}
+                  {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Источник: локальные ветки' : 'Источник: сервис кода'}</p>}
                   {files.length === 0 && <p className="muted pr-drawer-note">Изменений нет.</p>}
                 </>
               ) : (
@@ -173,14 +192,19 @@ export function PrPage({ pr }: { pr: PrItem }) {
 
           <aside className="dp-side">
             <section className="dp-card">
-              <h3 className="dp-card-head"><GitMerge aria-hidden />Запрос на слияние <span className="pr-standing" data-k={st.k}>{st.label}</span></h3>
+              <h3 className="dp-card-head"><GitMerge aria-hidden />Запрос на слияние <span className="pr-standing" data-k={stateUnknown ? 'none' : st.k}>{stateUnknown ? statusWord : st.label}</span></h3>
+              {exact?.error && <p className="muted" role="status">{exact.error}</p>}
               {actionsOn ? (
-                <div className="dp-side-actions">
-                  <Button variant={st.k === 'approved' ? 'primary' : undefined} icon={<GitMerge />} disabled={it.mergeable === false}
-                    tip={it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить'}
-                    onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>
-                  <Button variant="ghost" icon={<XCircle />} onClick={() => prAction(it, 'decline')}>Закрыть PR</Button>
-                </div>
+                <>
+                  {it.mergeable === false && <p className="muted">Перед вливанием разрешите конфликт с веткой <code>{it.base}</code>.</p>}
+                  {it.mergeable !== false && st.k === 'changes' && <p className="muted">Ревьюеры запросили изменения.</p>}
+                  {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Возможность вливания проверит сервис кода.</p>}
+                  <div className="dp-side-actions">
+                    <Button variant={st.k === 'approved' ? 'primary' : undefined} icon={<GitMerge />} disabled={!!blocked || it.mergeable === false}
+                      tip={blocked ?? (it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить')}
+                      onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>
+                  </div>
+                </>
               ) : (
                 <p className="muted">{it.state === 'open' ? 'Влить и закрыть можно в браузере.' : it.state === 'merged' ? `Влит в ${it.base}.` : 'Закрыт без вливания.'}</p>
               )}
@@ -201,7 +225,9 @@ export function PrPage({ pr }: { pr: PrItem }) {
                   {task && <span className="ellipsis">{task.title}</span>}
                 </button>
               ) : <p className="muted">Не связан с задачей.</p>}
-              {it.sessionId && <button type="button" className="chip pr-agent" onClick={() => openSession(it.sessionId!)} data-tip="Открыть чат агента"><Bot aria-hidden />чат агента</button>}
+              {work && <Button size="sm" variant="ghost" className="dp-pr-work" icon={work.kind === 'chat' ? <MessageSquare /> : <FolderGit2 />} tip={work.tip} onClick={work.run}>
+                {work.kind === 'chat' ? 'Открыть чат' : 'Открыть рабочее дерево'}
+              </Button>}
             </section>
           </aside>
         </div>

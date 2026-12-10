@@ -1,11 +1,15 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { api, errorText, qs, tryApi } from '../api'
-import { getState, openTab, setState, useStore, wtKey, type GitInfo } from '../store'
+import { activeTabOfView, containingWorktree, getState, openTab, setState, useStore, wtKey, type GitInfo, type RecordedEditRef } from '../store'
 import type { GitStatus } from '../types'
 import { parseDiff, type DiffFile } from './diff'
-import { normPath } from './format'
+import { loadWorktreesOf } from '../ws'
+import { useTranscriptContext } from './transcriptContext'
+import { descendants, commandTaskKey, firstTask, branchHasTask } from './overview'
+import { touchedRoots, type Root } from './toolRun'
+import { basename, normPath } from './format'
 
-const inflight = new Set<string>()
+const inflight = new Map<string, Promise<void>>()
 const again = new Set<string>()
 
 export async function openChatFileDiff(cwd: string, path: string) {
@@ -17,6 +21,17 @@ export async function openChatFileDiff(cwd: string, path: string) {
 export async function openChatFile(cwd: string, path: string) {
   const target = await api<{ cwd: string; path: string }>('GET', `/git/file-target${qs({ cwd, path })}`).catch(() => null)
   openTab({ kind: 'file', ...(target ?? { cwd, path }) })
+}
+
+export async function openRecordedFileDiff(cwd: string, path: string, refs: RecordedEditRef[]) {
+  const { sessions, workspaces, worktrees } = getState()
+  const known = containingWorktree(path, [
+    ...workspaces.filter((w) => w.isGit).map((w) => w.path),
+    ...Object.values(worktrees).flatMap((list) => list.map((tree) => tree.path)),
+    ...sessions.flatMap((s) => s.worktreePath ? [s.worktreePath] : []),
+  ])
+  const target = known ? null : await api<{ cwd: string }>('GET', `/git/file-target${qs({ cwd, path })}`).catch(() => null)
+  openTab({ kind: 'recorded-diff', cwd: known ?? target?.cwd ?? cwd, path, refs })
 }
 
 async function load(cwd: string): Promise<GitInfo> {
@@ -50,24 +65,27 @@ export function refreshGit(cwd: string) {
     if (!getState().git[k]) setState((s) => ({ git: { ...s.git, [k]: { status: null, error: 'не git-репозиторий', files: null } } }))
     return
   }
-  if (inflight.has(k)) { again.add(k); return }
-  inflight.add(k)
-  void load(cwd)
-    .then((info) => setState((s) => ({ git: { ...s.git, [k]: info } })))
-    .finally(() => {
-      inflight.delete(k)
-      if (again.delete(k)) refreshGit(cwd)
-    })
+  const pending = inflight.get(k)
+  if (pending) { again.add(k); return pending }
+  const request = (async () => {
+    do {
+      again.delete(k)
+      const info = await load(cwd)
+      setState((s) => ({ git: { ...s.git, [k]: info } }))
+    } while (again.has(k))
+  })().finally(() => inflight.delete(k))
+  inflight.set(k, request)
+  return request
 }
 
 export const useGit = (cwd: string | null) => useStore((s) => (cwd ? s.git[wtKey(cwd)] : undefined))
 
 /** Keep a worktree's git state fresh: on first look and whenever a session there changes status (a turn ends). */
 export function useGitWatch(cwd: string | null) {
-  const sig = useStore((s) => (cwd ? s.sessions.filter((x) => normPath(x.cwd) === normPath(cwd)).map((x) => x.id + x.status).join() : ''))
+  const sig = useStore((s) => (cwd ? s.sessions.filter((x) => wtKey(x.worktreePath || x.cwd) === wtKey(cwd)).map((x) => x.id + x.status).join() : ''))
   const loaded = useStore((s) => s.loaded)
   // back from a terminal tab (a change made by hand) or from another window: the panel must not stay stale
-  const tab = useStore((s) => (cwd ? s.wt[wtKey(cwd)]?.active ?? '' : ''))
+  const tab = useStore(activeTabOfView)
   useEffect(() => { if (cwd) refreshGit(cwd) }, [cwd, sig, loaded, tab])
   useEffect(() => {
     if (!cwd) return
@@ -91,3 +109,53 @@ export function splitPath(path: string) {
 
 /** Letters as editors show them: untracked is U (green), a merge conflict is C (red). */
 export const gsLetter = (s: string) => (s === '?' ? 'U' : s === 'U' ? 'C' : s)
+
+export function useRelatedWorktrees(cwd: string, focus: string | null) {
+  const sessions = useStore((s) => s.sessions)
+  const tasks = useStore((s) => s.tasks)
+  const workspaces = useStore((s) => s.workspaces)
+  const lists = useStore((s) => s.worktrees)
+  // the chat on screen (and its helpers): the folder holds every chat's work, the panel shows this one's
+  const here = useMemo(() => {
+    const parent = focus && sessions.find((x) => x.id === focus)
+    return parent ? [parent, ...descendants(sessions, parent.id).map((n) => n.s)] : sessions.filter((x) => normPath(x.cwd) === normPath(cwd))
+  }, [sessions, focus, cwd])
+  const transcripts = useTranscriptContext(here, !!focus)
+  const messages = useMemo(() => here.flatMap((x) => transcripts[x.id] ?? []), [here, transcripts])
+  const keys = new Set<string>()
+  const key = focus && commandTaskKey(firstTask(transcripts[focus] ?? [])?.text ?? '')
+  if (key) keys.add(key)
+  const ids = new Set(here.map((x) => x.id))
+  const running = here.some((x) => x.status === 'running')
+  // every project's worktrees (an agent makes its own, e.g. <repo>-worktrees\KEY): which of them its edits are in
+  const gitIds = workspaces.filter((w) => w.isGit && !w.kind).map((w) => w.id)
+  const missing = gitIds.filter((id) => !lists[id]).join()
+  useEffect(() => { void loadWorktreesOf(missing.split(',').filter(Boolean)) }, [missing])
+  const rows = new Map<string, { path: string; branch: string | null; repo?: string; dirty?: number | null; edited?: boolean }>()
+  for (const t of tasks.filter((t) => here.some((x) => x.taskId === t.id))) {
+    keys.add((t.externalId || t.id).toUpperCase())
+    for (const w of t.worktrees ?? []) rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === w.workspaceId)?.name, dirty: w.dirty })
+  }
+  for (const [wsId, list] of Object.entries(lists)) {
+    for (const w of list) {
+      const own = ids.has(w.meta?.createdBySession ?? '') || here.some((x) => normPath(x.worktreePath || x.cwd) === normPath(w.path))
+      if (!own && !branchHasTask(w.branch, keys)) continue
+      rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === wsId)?.name, dirty: w.dirty })
+    }
+  }
+  // what the agents here edit (also right in a project, without a worktree) and only read, from their steps
+  const roots: Root[] = [
+    ...workspaces.filter((w) => w.isGit && !w.kind).map((w) => ({ path: w.path, name: w.name })),
+    ...Object.entries(lists).flatMap(([wsId, list]) => list.map((w) => ({ path: w.path, name: workspaces.find((x) => x.id === wsId)?.name ?? basename(w.path), branch: w.branch }))),
+  ]
+  const touched = touchedRoots(messages, roots, new Map(here.map((x) => [x.id, x.cwd])))
+  for (const r of touched.edited) {
+    const known = rows.get(normPath(r.path))
+    const w = Object.values(lists).flat().find((x) => normPath(x.path) === normPath(r.path))
+    rows.set(normPath(r.path), known ? { ...known, edited: true } : { path: r.path, branch: r.branch ?? w?.branch ?? null, repo: r.name, dirty: w?.dirty, edited: true })
+  }
+  // a fresh worktree of the agent is not in the lists yet: reload them when its edits land outside every known project
+  useEffect(() => { if (touched.outside) void loadWorktreesOf(gitIds) }, [touched.outside]) // eslint-disable-line react-hooks/exhaustive-deps
+  const list = [...rows.values()]
+  return { here, messages, transcripts, list, running, workspaces, seen: touched.seen.filter((r) => !rows.has(normPath(r.path))) }
+}

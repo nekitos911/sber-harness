@@ -1,39 +1,44 @@
 import { getState, setState, toast } from './store'
+import { gitSuggestion, settingsSections } from './lib/apiShapes'
 
 const token = document.querySelector<HTMLMetaElement>('meta[name="harness-token"]')?.content ?? ''
 
 export class ApiError extends Error {
   status: number
   data: unknown // the parsed error body (e.g. a 409 with { dirty, ahead, running })
-  constructor(message: string, status: number, data: unknown = null) {
+  readonly responseLost: boolean
+  constructor(message: string, status: number, data: unknown = null, responseLost = false) {
     super(message)
     this.status = status
     this.data = data
+    this.responseLost = responseLost
   }
 }
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
-export interface ApiOpts { jobId?: string } // x-job-id: the server reports progress of this request over WS
+export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean }
 
 export async function api<T>(method: Method, path: string, body?: unknown, opts?: ApiOpts): Promise<T> {
   // No socket = the server is down or unreachable: say so at once instead of a slow network failure.
-  if (method !== 'GET' && getState().conn === 'closed') throw new ApiError('Нет связи с сервером', 0)
+  if (method !== 'GET' && !opts?.allowDisconnected && getState().conn === 'closed') throw new ApiError('Нет связи с сервером', 0)
   const headers: Record<string, string> = { 'x-harness-token': token }
   const raw = body instanceof Blob // a pasted image goes as bytes (with its own type), not JSON
   if (body !== undefined) headers['content-type'] = raw ? body.type : 'application/json'
   if (opts?.jobId) headers['x-job-id'] = opts.jobId
   let res: Response
+  let text: string
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
+      signal: opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined,
     })
+    text = await res.text()
   } catch {
-    throw new ApiError('Сервер недоступен', 0)
+    throw new ApiError('Связь с сервером прервалась или истёк срок ожидания', 0, null, true)
   }
-  const text = await res.text()
   let data: unknown = null
   if (text) {
     try { data = JSON.parse(text) } catch { data = text }
@@ -47,6 +52,8 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts?
     const err = data && typeof data === 'object' && 'error' in data ? String(data.error) : `HTTP ${res.status}`
     throw new ApiError(err, res.status, data)
   }
+  if (path === '/settings' && data !== null) return settingsSections(data) as T
+  if (method === 'GET' && path.startsWith('/git/suggest?')) return gitSuggestion(data) as T
   return data as T
 }
 

@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startTestServer, tmpDir, rmrf, waitFor, makeRepo } from './helpers.js';
+import { startTestServer, tmpDir, rmrf, waitFor, makeRepo, gitIn } from './helpers.js';
 import { signedCode, titleFrom } from '../server/sessions.js';
 
 let h;
@@ -143,7 +143,9 @@ test('allow_project: a grant for every session of the project, on every turn; ed
 
 test('rework preview: exactly the text the rework sends', async () => {
   const t = (await h.api('POST', '/api/tasks', { title: 'доработать', workspaceId: ws.id })).body;
-  const w = (await h.api('POST', `/api/tasks/${t.id}/assign`, { agent: 'mock', cwd: repo })).body;
+  const assigned = await h.api('POST', `/api/tasks/${t.id}/assign`, { agent: 'mock', cwd: repo, worktree: 'new' });
+  assert.equal(assigned.status, 200);
+  const w = assigned.body;
   await settled(w.id);
   const notes = 'поправь {title} и 100%';
   const preview = (await h.api('GET', `/api/tasks/${t.id}/rework-preview?notes=${encodeURIComponent(notes)}`)).body;
@@ -153,14 +155,28 @@ test('rework preview: exactly the text the rework sends', async () => {
   await settled(w.id);
 });
 
-test('placement current: a worker started by an agent runs in that agent\'s worktree, never the main checkout', async () => {
+test('automatic placement isolates workers in the same repository and in another repository', async () => {
   const t = (await h.api('POST', '/api/tasks', { title: 'родитель', description: '#spawn дочерняя работа #done ок', workspaceId: ws.id })).body;
   const w = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
   assert.notEqual(path.resolve(w.cwd), path.resolve(repo), 'the task worker has its own worktree');
   const child = await waitFor(async () => (await state()).sessions.find((s) => s.parentId === w.id && !s.virtual), { what: 'child worker' });
-  assert.equal(path.resolve(child.cwd), path.resolve(w.cwd));
+  assert.equal(child.placement, 'new-child');
+  assert.notEqual(path.resolve(child.cwd), path.resolve(w.cwd));
+  assert.notEqual(path.resolve(child.cwd), path.resolve(repo));
   await settled(child.id);
   await settled(w.id);
+
+  const owner = { 'x-harness-session': w.id };
+  const request = { spec: '#done current folder', worktree: 'current' };
+  const occupied = await h.api('POST', '/api/agent/worker_start', request, owner);
+  assert.equal(occupied.status, 409);
+  assert.match(occupied.body.error, /дерево занято исполнителем/);
+  const completed = await h.api('POST', '/api/agent/worker_done', { status: 'done', summary: 'Родитель завершил работу' }, owner);
+  assert.equal(completed.status, 200, completed.body?.error);
+  const same = await h.api('POST', '/api/agent/worker_start', request, owner);
+  assert.equal(same.status, 200, same.body?.error);
+  assert.equal(path.resolve(same.body.cwd), path.resolve(w.cwd));
+  await settled(same.body.id);
 
   const other = makeRepo(path.join(root, 'другой репо'));
   const ws2 = (await h.api('POST', '/api/workspaces', { path: other })).body;
@@ -208,7 +224,9 @@ test('auto placement: a root coordinator starts a subtask worker in a new worktr
 test('the assignee chat archived or deleted: the task keeps its column, no longer points at it', async () => {
   for (const how of ['archive', 'delete']) {
     const t = (await h.api('POST', '/api/tasks', { title: `карточка ${how}`, workspaceId: ws.id })).body;
-    const w = (await h.api('POST', `/api/tasks/${t.id}/assign`, { agent: 'mock', cwd: repo })).body;
+    const assigned = await h.api('POST', `/api/tasks/${t.id}/assign`, { agent: 'mock', cwd: repo, worktree: 'new' });
+    assert.equal(assigned.status, 200);
+    const w = assigned.body;
     await settled(w.id);
     if (how === 'archive') await h.api('PATCH', `/api/sessions/${w.id}`, { archived: true });
     else await h.api('DELETE', `/api/sessions/${w.id}`);
@@ -219,12 +237,18 @@ test('the assignee chat archived or deleted: the task keeps its column, no longe
 });
 
 test('a turn in a sleeping worktree wakes it', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body;
-  assert.equal((await h.api('PATCH', '/api/worktrees/meta', { path: repo, sleeping: true })).body.sleeping, true);
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'проснись' });
-  const main = (await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body.find((w) => w.main);
-  assert.equal(main.meta.sleeping, false);
-  await settled(s.id);
+  const cwd = path.join(root, 'sleeping-worktree');
+  gitIn(repo, 'worktree', 'add', '-q', '-b', 'qa-sleeping', cwd);
+  const created = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+  assert.equal(created.status, 200, created.body?.error);
+  const { id } = created.body;
+  const sleeping = await h.api('PATCH', '/api/worktrees/meta', { path: cwd, sleeping: true });
+  assert.equal(sleeping.status, 200, sleeping.body?.error);
+  assert.equal(sleeping.body.sleeping, true);
+  assert.equal((await h.api('POST', `/api/sessions/${id}/messages`, { text: 'проснись' })).status, 200);
+  await settled(id);
+  const tree = (await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body.find((w) => w.path === cwd);
+  assert.equal(tree.meta.sleeping, false);
 });
 
 test('context ring: session.context from the latest step, contextLimit from the model context (262k); compress command in /api/state', async () => {

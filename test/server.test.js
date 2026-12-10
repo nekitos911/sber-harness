@@ -126,7 +126,7 @@ test('worker without parent: escalation and question go to notifications', async
   const q = await waitFor(async () => (await state()).notifications.find((n) => n.kind === 'question' && n.sessionId === w.id), { what: 'question' });
   assert.deepEqual([q.text, q.options], ['which db?', ['pg', 'mysql']]);
   const plain = (await h.api('POST', '/api/tasks', { title: 'silent worker' })).body;
-  const w2 = (await h.api('POST', `/api/tasks/${plain.id}/assign`, { agent: 'mock', cwd: repo })).body;
+  const w2 = (await h.api('POST', `/api/tasks/${plain.id}/assign`, { agent: 'mock', cwd: repo, worktree: 'new' })).body;
   await waitFor(async () => (await state()).notifications.some((n) => n.kind === 'escalation' && n.sessionId === w2.id), { what: 'escalation' });
   const n = (await state()).notifications[0];
   assert.equal((await h.api('POST', `/api/notifications/${n.id}/read`)).body.read, true);
@@ -233,20 +233,21 @@ test('non-JSON stdout lines become one system message; a chat without a repo get
   assert.deepEqual([done.tokensIn, done.tokensOut], [10, 5]);
 });
 
-test('ask with options reaches the parent as a user message with options', async () => {
+test('ask with options reaches the parent as an addressed question', async () => {
   const coord = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', role: 'coordinator', cwd: repo })).body;
   const w = (await h.api('POST', '/api/agent/worker_start', { spec: 'quiet work', agent: 'mock' }, { 'x-harness-session': coord.id })).body;
   assert.equal(w.parentId, coord.id);
   const r = await h.api('POST', '/api/agent/ask', { question: 'Which port?', options: ['8080', '9090'] }, { 'x-harness-session': w.id });
   assert.equal(r.body.delivered, coord.id);
-  const m = await waitFor(async () => (await messages(coord.id)).find((x) => x.kind === 'user' && x.from === w.id && x.text.includes('Which port?')), { what: 'question at parent' });
-  assert.deepEqual(m.options, ['8080', '9090']);
+  const m = await waitFor(async () => (await messages(coord.id)).find((x) => x.kind === 'question' && x.from === w.id && x.question?.text === 'Which port?'), { what: 'question at parent' });
+  assert.deepEqual(m.question.options.map((o) => o.label), ['8080', '9090']);
+  assert.equal(m.question.originQuestionId, r.body.questionId);
 });
 
 test('a sub-agent in the background: the call returns at once, its own chat works, its result comes to the caller as a message', async () => {
   const main = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: 'главный' })).body;
   await waitFor(async () => (await state()).sessions.find((s) => s.id === main.id && s.status === 'idle' && !s.pid), { what: 'main idle' });
-  const r = await h.api('POST', '/api/agent/agent', { subagent_type: 'Explore', prompt: 'разведка #done нашёл 3 места', run_in_background: true }, { 'x-harness-session': main.id });
+  const r = await h.api('POST', '/api/agent/agent', { subagent_type: 'Explore', prompt: 'разведка #done нашёл 3 места', approvalMode: 'plan', run_in_background: true }, { 'x-harness-session': main.id });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.background, true);
   const helper = (await state()).sessions.find((s) => s.id === r.body.sessionId);
@@ -259,7 +260,7 @@ test('a sub-agent in the background: the call returns at once, its own chat work
 test('the person writes while the agent waits for its sub-agent: the wait ends, the sub-agent goes on, nothing is lost', async () => {
   const main = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#silent' })).body; // a turn that runs
   await waitFor(async () => (await state()).sessions.find((s) => s.id === main.id && s.status === 'running' && s.pid), { what: 'main running' });
-  const run = (await h.api('POST', '/api/agent/agent', { subagent_type: 'Explore', prompt: 'разведка #slow #done нашёл' }, { 'x-harness-session': main.id })).body;
+  const run = (await h.api('POST', '/api/agent/agent', { subagent_type: 'Explore', prompt: 'разведка #slow #done нашёл', approvalMode: 'plan' }, { 'x-harness-session': main.id })).body;
   assert.equal((await state()).sessions.find((s) => s.id === run.sessionId).awaitedBy, main.id, 'a call waits for it');
   const waiting = h.api('GET', `/api/agent/worker_wait?sessionId=${run.sessionId}&timeoutMs=20000`); // harness-mcp's poll
   assert.deepEqual((await h.api('POST', `/api/sessions/${main.id}/messages`, { text: 'и ещё sowa поправь' })).body, { queued: true }, 'the message itself waits in the persisted queue');
@@ -314,7 +315,9 @@ test('ask waits for the answer: a reply in the chat goes into the call, the agen
   try {
     const s = (await t.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', prompt: '#ask Какой порт? | 8080 | 9090' })).body;
     await waitFor(async () => (await t.api('GET', '/api/state')).body.sessions.find((x) => x.id === s.id && x.waitingFor === 'answer' && x.status === 'running'), { what: 'asking' });
-    assert.deepEqual((await t.api('POST', `/api/sessions/${s.id}/messages`, { text: '9090' })).body, { queued: false, answered: true });
+    const q = (await t.api('GET', `/api/sessions/${s.id}/messages`)).body.find((m) => m.kind === 'question');
+    const answer = await t.api('POST', `/api/sessions/${s.id}/answer`, { questionId: q.id, expectedTurn: q.turn, answer: '9090' });
+    assert.deepEqual(answer.body, { answered: true, questionId: q.id });
     await waitFor(async () => (await t.api('GET', '/api/state')).body.sessions.find((x) => x.id === s.id && x.status === 'idle'), { what: 'turn end' });
     const msgs = (await t.api('GET', `/api/sessions/${s.id}/messages`)).body;
     const call = msgs.find((m) => m.kind === 'tool' && /ask$/.test(m.tool.name));
@@ -360,6 +363,9 @@ test('settings: read, validate, save to the local config file', async () => {
   assert.deepEqual(local.agents.mock, { approvalMode: 'plan', settings: { agents: { modelGrades: { default: 'm-big', fast: 'm-small' }, allowedGrades: ['default'] } }, taskPromptTemplate: '/full-task-ui {taskUrl}{notes}' });
   assert.equal(local.integrations.tasks.refreshSec, 30);
   const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body;
+  assert.equal(fs.existsSync(chat.settingsPath), false, 'an empty chat has no CLI settings yet');
+  assert.equal((await h.api('POST', '/api/sessions/' + chat.id + '/messages', { text: 'first turn' })).status, 200);
+  await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id)?.finishedAt);
   // grades are the harness's own table, not the CLI's: they never reach the CLI settings file
   assert.equal(JSON.parse(fs.readFileSync(chat.settingsPath, 'utf8')).agents, undefined);
   await h.api('PUT', '/api/settings', { agents: { mock: { approvalMode: 'auto', taskPromptTemplate: null } } });
@@ -402,8 +408,17 @@ test('run outcomes: silent exit 0 is an error, stderr at exit 0 is a warning, ph
   assert.equal((await state()).sessions.find((x) => x.id === slow.id).phase, null);
 });
 
+async function nativeChat(prompt) {
+  await h.api('PUT', '/api/settings', { orchestration: { subagents: 'builtin' } });
+  try {
+    const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt })).body;
+    await waitFor(async () => (await state()).sessions.some((s) => s.virtual && s.parentId === chat.id));
+    return chat;
+  } finally { await h.api('PUT', '/api/settings', { orchestration: { subagents: 'harness' } }); }
+}
+
 test('built-in sub-agent activity lands on the parent tool call, not in the main chat', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#subagent' })).body;
+  const s = await nativeChat('#subagent');
   await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id && x.status === 'idle'));
   const msgs = await messages(s.id);
   const agentCall = msgs.find((m) => m.kind === 'tool' && m.tool.id === 'call_agent_1');
@@ -493,7 +508,7 @@ test('the CLI reports the harness MCP server failed: a plain warning in the chat
 });
 
 test('a call left without a result when the turn ends stops «running» (its card and its sub-agent chat)', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#notoolresult' })).body;
+  const s = await nativeChat('#notoolresult');
   await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id).status === 'idle', { what: 'idle' });
   const call = (await messages(s.id)).find((m) => m.tool?.id === 'lost_1');
   assert.deepEqual([call.tool.status, call.tool.output], ['error', 'Ход закончился без результата этого вызова.']);
@@ -502,7 +517,7 @@ test('a call left without a result when the turn ends stops «running» (its car
 });
 
 test('a finished built-in sub-agent stays beside its working parent and is archived when the parent turn ends', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#subagent #slow' })).body;
+  const s = await nativeChat('#subagent #slow');
   const vid = `${s.id}~call_agent_1`;
   const v = await waitFor(async () => (await state()).sessions.find((x) => x.id === vid && x.status === 'done'), { what: 'sub-agent done' });
   assert.equal((await state()).sessions.find((x) => x.id === s.id).status, 'running', 'the parent still works');
@@ -584,4 +599,14 @@ test('settings round trip: PUT with exactly what GET returned is accepted (read-
   const s = (await h.api('GET', '/api/settings')).body;
   const r = await h.api('PUT', '/api/settings', s);
   assert.equal(r.status, 200, JSON.stringify(r.body));
+});
+
+test('deleting a dependency requires unlinking it first', async () => {
+  const first = (await h.api('POST', '/api/tasks', { title: 'first' })).body;
+  const next = (await h.api('POST', '/api/tasks', { title: 'next', deps: [first.id] })).body;
+  assert.equal((await h.api('DELETE', `/api/tasks/${first.id}`)).status, 409);
+  const state = (await h.api('GET', '/api/state')).body;
+  assert.deepEqual(state.tasks.find((t) => t.id === next.id).deps, [first.id]);
+  await h.api('PATCH', `/api/tasks/${next.id}`, { deps: [] });
+  assert.equal((await h.api('DELETE', `/api/tasks/${first.id}`)).status, 200);
 });

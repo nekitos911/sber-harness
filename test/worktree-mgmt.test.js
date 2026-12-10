@@ -125,11 +125,18 @@ test('a file from the chat: opened by its program, or shown in its folder; never
 
 test('listing scales: 20 worktrees list without git per worktree; enrich and per-path info on demand', async () => {
   for (let i = 0; i < 20; i++) gitIn(repo, 'worktree', 'add', '-q', '-b', `bulk/w${i}`, path.join(root, 'много', `w${i}`));
-  const t0 = performance.now();
-  const cheap = await list(false);
-  const ms = performance.now() - t0;
-  console.log(`worktree list (${cheap.length} worktrees, no enrich): ${ms.toFixed(0)} ms`);
-  assert.ok(ms < 300, `took ${ms} ms`);
+  const trace = path.join(root, 'list-worktrees.trace.jsonl');
+  const previous = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = trace;
+  let cheap;
+  try { cheap = await list(false); }
+  finally {
+    if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previous;
+  }
+  const commands = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+    .filter((event) => event.event === 'start').map((event) => event.argv.slice(1));
+  assert.deepEqual(commands, [['worktree', 'list', '--porcelain']], 'cheap listing starts one Git command regardless of worktree count');
   const bulk = cheap.filter((w) => w.branch?.startsWith('bulk/'));
   assert.equal(bulk.length, 20);
   assert.ok(bulk.every((w) => w.enriched === false && w.dirty === null && w.ahead === null && w.lastActivityAt > 0), 'no git status per worktree; activity from the git dir mtime');

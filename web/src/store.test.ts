@@ -1,0 +1,210 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import type { Session } from './types.ts'
+
+const saved = new Map<string, string>()
+const perTab = new Map<string, string>()
+const storage = (entries: Map<string, string>) => ({
+  getItem: (key: string) => entries.get(key) ?? null,
+  setItem: (key: string, value: string) => entries.set(key, value),
+})
+Object.defineProperty(globalThis, 'localStorage', { value: storage(saved), configurable: true })
+Object.defineProperty(globalThis, 'sessionStorage', { value: storage(perTab), configurable: true })
+Object.assign(globalThis, { window: {}, document: { documentElement: { dataset: {} } } })
+
+const root = 'D:/Repo'
+const sibling = 'D:/Repo-worktrees/Review'
+const chat = { id: 'chat', cwd: root + '/src', worktreePath: root } as Session
+const terminal = { id: 'term', cwd: root + '/tools', worktreePath: root, kind: 'terminal' } as Session
+const file = (cwd: string, path = 'README.md') => ({ kind: 'file' as const, cwd, path })
+let bootId = 0
+
+async function boot() {
+  const url = new URL('./store.ts', import.meta.url)
+  url.search = String(++bootId)
+  return import(url.href) as Promise<typeof import('./store.ts')>
+}
+
+test('chats and terminals use the worktree root and keep their launch cwd', async () => {
+  const store = await boot()
+  store.setState({ sessions: [chat, terminal] })
+  store.openTab(file(root))
+  store.openSession(chat.id)
+  store.openSession(terminal.id)
+  store.openTab(file(sibling))
+  store.openWorktree('d:\\repo\\')
+  const s = store.getState()
+  assert.deepEqual(s.wt[store.wtKey(root)].tabs.map(store.tabKey), ['f:README.md', 's:chat', 's:term'])
+  assert.equal(s.wt[store.wtKey(root)].active, 's:term')
+  assert.equal(s.sessions[0].cwd, root + '/src')
+  assert.equal(s.wt[store.wtKey(sibling)].active, 'f:README.md')
+  assert.notEqual(store.wtKey('/tmp/Repo'), store.wtKey('/tmp/repo'))
+})
+
+test('Back restores the worktree overview and Forward survives reload', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  store.openWorktree(root)
+  store.openTab(file(root))
+  store.openTab(file(sibling))
+  const reloaded = await boot()
+  reloaded.navigate('back')
+  assert.deepEqual(reloaded.getState().view, { kind: 'wt', cwd: root })
+  reloaded.navigate('back')
+  assert.equal(reloaded.getState().view.kind === 'wt' && reloaded.getState().view.overview, true)
+  reloaded.navigate('forward')
+  assert.equal(reloaded.getState().view.kind === 'wt' && !!reloaded.getState().view.overview, false)
+  reloaded.closeTab(root, 'f:README.md')
+  assert.equal(reloaded.canNavigate(reloaded.getState(), 'forward'), true)
+  reloaded.navigate('forward')
+  assert.deepEqual(reloaded.getState().view, { kind: 'wt', cwd: sibling })
+  assert.equal(reloaded.canNavigate(reloaded.getState(), 'forward'), false)
+})
+
+test('reload restores this window after another window changes the shared workspace and theme', async () => {
+  saved.clear()
+  perTab.clear()
+  const first = await boot()
+  first.openTab(file(root))
+  first.openScreen('settings')
+  first.setState({ settingsCategory: 'Агенты' })
+  const firstStorage = new Map(perTab)
+
+  perTab.clear()
+  const second = await boot()
+  second.openTab(file(sibling, 'SECOND.md'))
+  second.setState({ theme: 'light' })
+  first.setState({ panel: false }) // another window's navigation or layout must not overwrite the shared theme
+
+  perTab.clear()
+  for (const [key, value] of firstStorage) perTab.set(key, value)
+  const restored = await boot()
+  assert.equal(restored.getState().view.kind === 'screen' && restored.getState().view.screen, 'settings')
+  assert.equal(restored.getState().settingsCategory, 'Агенты')
+  assert.equal(restored.getState().scheme, 'light')
+  restored.leaveSettings()
+  assert.deepEqual(restored.getState().view, { kind: 'wt', cwd: root })
+  assert.equal(restored.getState().wt[restored.wtKey(root)].active, 'f:README.md')
+  assert.equal(restored.getState().wt[restored.wtKey(sibling)], undefined)
+})
+
+test('older saved buckets merge aliases, restore the active tab and reconcile deleted and moved chats', async () => {
+  saved.clear()
+  perTab.clear()
+  saved.set('harness.ui.v2', JSON.stringify({
+    view: { kind: 'wt', cwd: root + '/src' }, drafts: { chat: 'draft' },
+    wt: {
+      'D:\\Repo': { cwd: root, tabs: [file(root), null], active: 'f:missing' },
+      'd:/repo/': { cwd: 'd:/repo/', tabs: [file(root), file(root, 'other.md')], active: 'f:other.md' },
+      'd:/repo/src': { cwd: root + '/src', tabs: [{ kind: 'session', id: 'deleted' }, { kind: 'session', id: chat.id }], active: 's:chat' },
+    },
+  }))
+  const store = await boot()
+  store.setState((s) => ({ sessions: [chat], loaded: true, ...store.reconcileTabs(s, [chat]) }))
+  const s = store.getState()
+  assert.deepEqual(s.view, { kind: 'wt', cwd: root })
+  assert.deepEqual(s.wt[store.wtKey(root)].tabs.map(store.tabKey), ['f:README.md', 'f:other.md', 's:chat'])
+  assert.equal(s.wt[store.wtKey(root)].active, 's:chat')
+  assert.equal(s.drafts.chat, 'draft')
+})
+
+test('legacy relative files and commit diffs move to the deepest known tree, while CLI history keeps its cwd', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const nested = root + '/src'
+  store.setState({ loaded: true })
+  store.openTab(file(nested))
+  store.openTab({ kind: 'diff', cwd: nested, path: 'README.md', rev: 'abcdef1' })
+  store.openTab({ kind: 'history', cwd: nested, agent: 'mock', id: 'legacy', title: 'CLI history' })
+  store.setState({ worktrees: { repo: [{ path: root, head: 'a', branch: 'main', main: true }] } })
+  const s = store.getState()
+  const entry = s.wt[store.wtKey(root)]
+  assert.deepEqual(entry.tabs.map(store.tabKey), ['f:src/README.md', 'd:abcdef1:src/README.md', 'h:mock:legacy'])
+  assert.deepEqual(entry.tabs.map((t) => 'cwd' in t ? t.cwd : ''), [root, root, nested])
+  store.navigate('back')
+  assert.equal(store.activeTabOfView(store.getState()), 'd:abcdef1:src/README.md')
+  store.openTab(file(root, 'src/README.md'))
+  assert.equal(store.getState().wt[store.wtKey(root)].tabs.length, 3)
+  assert.equal(store.canNavigate(store.getState(), 'forward'), false)
+})
+
+test('discovering a real worktree leaves an unsaved editor open and reuses it on a second open', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const nested = root + '/src'
+  store.setState({ loaded: true })
+  store.openTab(file(nested))
+  store.setDirty(store.dirtyKey(nested, 'f:README.md'), true)
+  store.setState({ worktrees: { repo: [{ path: root, head: 'a', branch: 'main', main: true }] } })
+  store.openTab(file(root, 'src/README.md'))
+  assert.equal(Object.keys(store.getState().wt).length, 1)
+  assert.equal(store.getState().wt[store.wtKey(nested)].active, 'f:README.md')
+  store.closeTab(nested, 'f:README.md')
+  assert.equal(store.getState().dialog?.kind, 'confirm')
+})
+
+test('closing a tab disables Back when its remaining entry is stale', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  store.openTab(file(root))
+  store.openTab(file(sibling))
+  store.closeTab(root, 'f:README.md')
+  store.navigate('back')
+  assert.deepEqual(store.getState().view, { kind: 'screen', screen: 'home', detail: undefined })
+  assert.equal(store.canNavigate(store.getState(), 'back'), false)
+  assert.equal(store.canNavigate(store.getState(), 'forward'), true)
+})
+
+test('the first browser tab restores its global screen after F5 even with no previous local storage', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  store.openScreen('agents')
+  const reloaded = await boot()
+  assert.deepEqual(reloaded.getState().view, { kind: 'screen', screen: 'agents' })
+  perTab.clear()
+  const fresh = await boot()
+  assert.deepEqual(fresh.getState().view, { kind: 'screen', screen: 'home' })
+})
+
+test('provider continuity aliases preserve worktree tabs and navigation history', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const alias = { ...chat, id: 'legacy-successor' } as Session
+  store.setState({ sessions: [chat, alias] })
+  store.openSession(chat.id)
+  store.openSession(alias.id)
+  store.openTab(file(sibling))
+  const sessions = [chat, { ...alias, continuityRootId: chat.id }]
+  store.setState((s) => ({ sessions, ...store.reconcileTabs(s, sessions) }))
+  assert.deepEqual(store.getState().wt[store.wtKey(root)].tabs.map(store.tabKey), ['s:chat'])
+  store.navigate('back')
+  assert.equal(store.activeTabOfView(store.getState()), 's:chat')
+  store.navigate('forward')
+  assert.equal(store.activeTabOfView(store.getState()), 'f:README.md')
+  store.openSession(alias.id)
+  assert.equal(store.activeTabOfView(store.getState()), 's:chat')
+})
+
+test('recorded diff restores its worktree and source references across Back and F5', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const refs = [{ sessionId: 'archived-chat', messageId: 'edit-1' }]
+  const tab = { kind: 'recorded-diff', cwd: sibling, path: sibling + '/deleted.txt', refs } as const
+  store.openWorktree(root)
+  store.openTab(tab)
+  assert.deepEqual(store.getState().view, { kind: 'wt', cwd: sibling })
+  const reloaded = await boot()
+  assert.deepEqual(reloaded.getState().wt[store.wtKey(sibling)].tabs, [tab])
+  assert.equal(reloaded.getState().wt[store.wtKey(sibling)].active, store.tabKey(tab))
+  reloaded.navigate('back')
+  assert.equal(reloaded.getState().view.kind === 'wt' && reloaded.getState().view.cwd, root)
+  reloaded.navigate('forward')
+  assert.deepEqual(reloaded.getState().view, { kind: 'wt', cwd: sibling })
+})

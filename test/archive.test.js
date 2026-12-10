@@ -11,7 +11,7 @@ const root = tmpDir();
 after(() => rmrf(root));
 
 test('archive: refused while working unless stop; virtual sub-agents follow; unarchive; delete needs force while working', async () => {
-  const h = await startTestServer();
+  const h = await startTestServer({ orchestration: { subagents: 'builtin' } });
   try {
     const state = async () => (await h.api('GET', '/api/state')).body;
     const sub = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: '#subagent' })).body;

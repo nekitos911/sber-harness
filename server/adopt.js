@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import * as git from './git.js';
 import { historyMessages, historyFolder, globDirs, FOLDER_LINE } from './history.js';
 
-const HELPER_PROMPT = /^(\/models|\/context|\/compress|HARNESS_GENERATE_MESSAGE)\b/;
+const HELPER_PROMPT = /^(\/model|\/models|\/context|\/compress|HARNESS_GENERATE_MESSAGE)\b/;
 const HARNESS_BLOCK = /^\s*(\[harness\]|Ты работаешь внутри harness)/;
 // a helper / worker / reviewer the harness ran: its result already reached its parent — never a chat of its own again
 // (over ACP the CLI's record id is not the harness session's, so the owner match alone misses it)

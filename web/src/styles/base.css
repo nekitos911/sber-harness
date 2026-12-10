@@ -201,6 +201,7 @@ kbd {
 .dialog[open] { animation: dialog-in 180ms var(--ease-out); }
 @keyframes dialog-in { from { opacity: 0; transform: scale(0.97); } }
 .dialog form { display: grid; gap: 14px; padding: 18px 20px 20px; }
+.dialog-fields { display: contents; }
 .dialog h2 { font-size: var(--fs-lg); font-weight: 600; }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -260,10 +261,10 @@ kbd {
 @keyframes slide-in { from { opacity: 0; transform: translateX(-4px); } }
 @keyframes pop-in { from { opacity: 0; transform: scale(0.97); } }
 
-/* Reduced motion: keep fades, state colour and spinners (they carry meaning); drop movement and scale. */
+/* Reduced motion: keep visible status and the elapsed timer without spinning the indicator. */
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled), .icon-btn:active:not(:disabled) { transform: none; }
-  .spinner { animation-duration: 2.4s; }
+  .spinner { animation: none; }
   .st[data-s="running"] { animation-duration: 2.4s; } /* a slow turn still says «working»; starting keeps its opacity pulse */
   .dialog[open], .auth-card, [data-enter] { animation-name: fade-in !important; }
   .toast, .toast[data-leaving] { transform: none; }

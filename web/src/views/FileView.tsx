@@ -1,18 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
 import { EditorView, keymap } from '@codemirror/view'
-import { EditorState, Prec, type Extension } from '@codemirror/state'
-import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
-import { tags as t } from '@lezer/highlight'
-import { javascript } from '@codemirror/lang-javascript'
-import { python } from '@codemirror/lang-python'
-import { java } from '@codemirror/lang-java'
-import { json } from '@codemirror/lang-json'
-import { markdown } from '@codemirror/lang-markdown'
-import { css } from '@codemirror/lang-css'
-import { html } from '@codemirror/lang-html'
-import { sql } from '@codemirror/lang-sql'
-import { yaml } from '@codemirror/lang-yaml'
+import { EditorState, Prec, type Text } from '@codemirror/state'
+import { syntaxHighlighting } from '@codemirror/language'
 import { FileWarning, MessageSquarePlus, Save } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
 import { dirtyKey, setDirty, tabKey, toast } from '../store'
@@ -20,40 +10,14 @@ import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { AgentComment } from '../components/AgentComment'
 import { shortcut } from '../lib/keys'
+import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
+import { Markdown } from '../components/Markdown'
+import { Segmented } from '../components/ui'
 
-function language(path: string): Extension {
-  const ext = path.split('.').pop()?.toLowerCase() ?? ''
-  switch (ext) {
-    case 'js': case 'mjs': case 'cjs': return javascript()
-    case 'jsx': return javascript({ jsx: true })
-    case 'ts': case 'mts': case 'cts': return javascript({ typescript: true })
-    case 'tsx': return javascript({ typescript: true, jsx: true })
-    case 'py': return python()
-    case 'java': case 'kt': return java()
-    case 'json': case 'jsonc': return json()
-    case 'md': case 'markdown': return markdown()
-    case 'css': case 'scss': case 'less': return css()
-    case 'html': case 'htm': case 'vue': case 'svelte': return html()
-    case 'sql': return sql()
-    case 'yml': case 'yaml': return yaml()
-    default: return []
-  }
-}
-
-// Colours come from CSS tokens, so the editor follows the app theme without reconfiguring.
-const highlight = HighlightStyle.define([
-  { tag: [t.keyword, t.modifier, t.operatorKeyword, t.controlKeyword], color: 'var(--syn-keyword)' },
-  { tag: [t.string, t.special(t.string), t.regexp], color: 'var(--syn-string)' },
-  { tag: [t.number, t.bool, t.null, t.atom], color: 'var(--syn-number)' },
-  { tag: [t.comment, t.lineComment, t.blockComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
-  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: 'var(--syn-fn)' },
-  { tag: [t.typeName, t.className, t.namespace], color: 'var(--syn-type)' },
-  { tag: [t.propertyName, t.attributeName], color: 'var(--syn-prop)' },
-  { tag: [t.meta, t.annotation, t.tagName], color: 'var(--syn-meta)' },
-  { tag: t.heading, fontWeight: '600', color: 'var(--ink)' },
-  { tag: t.link, color: 'var(--signal)', textDecoration: 'underline' },
-  { tag: t.invalid, color: 'var(--lamp-fail)' },
-])
+const fileModes = [
+  { value: 'read', label: 'Чтение' },
+  { value: 'source', label: 'Исходник' },
+] as const
 
 const theme = EditorView.theme({
   '&': { height: '100%', backgroundColor: 'var(--canvas)', color: 'var(--ink)', fontSize: '13px' },
@@ -78,11 +42,18 @@ type Load = { state: 'loading' } | { state: 'error'; error: string } | { state: 
 export default function FileView({ cwd, path }: { cwd: string; path: string }) {
   const key = dirtyKey(cwd, tabKey({ kind: 'file', cwd, path }))
   const [load, setLoad] = useState<Load>({ state: 'loading' })
+  const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''
+  const isMarkdown = extension === 'md' || extension === 'markdown'
+  const [mode, setMode] = useState<'read' | 'source'>('read')
+  const reading = isMarkdown && mode === 'read'
+  const [draft, setDraft] = useState<string | null>(null)
   const [dirty, setLocalDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [ask, setAsk] = useState<{ from: number; to: number; snippet: string } | null>(null) // «Агенту»: the selected lines
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
+  const savedDoc = useRef<Text | null>(null)
+  const savePending = useRef(false)
   const saveRef = useRef<() => void>(() => undefined)
 
   useEffect(() => {
@@ -98,11 +69,18 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
 
   saveRef.current = async () => {
     const v = view.current
-    if (!v || saving) return
+    if (!v || savePending.current || v.state.doc.eq(savedDoc.current ?? v.state.doc)) return
+    const doc = v.state.doc
+    savePending.current = true
     setSaving(true)
-    const res = await tryApi('PUT', '/fs/file', { cwd, path, content: v.state.doc.toString() })
+    const res = await tryApi('PUT', '/fs/file', { cwd, path, content: doc.toString() })
+    savePending.current = false
     setSaving(false)
-    if (res !== undefined) { mark(false); toast(`Сохранено: ${path}`, 'ok') }
+    if (res !== undefined) {
+      savedDoc.current = doc
+      mark(!v.state.doc.eq(doc))
+      toast(`Сохранено: ${path}`, 'ok')
+    }
   }
 
   useEffect(() => {
@@ -113,17 +91,26 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
         doc: load.content,
         extensions: [
           basicSetup,
-          language(path),
-          syntaxHighlighting(highlight),
+          codeLanguage(extension) ?? [],
+          syntaxHighlighting(codeHighlight),
           theme,
           Prec.highest(keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { saveRef.current(); return true } }])),
-          EditorView.updateListener.of((u) => { if (u.docChanged) mark(true) }),
+          EditorView.updateListener.of((u) => {
+            if (!u.docChanged) return
+            mark(!u.state.doc.eq(savedDoc.current!))
+            if (isMarkdown) setDraft(u.state.doc.toString())
+          }),
         ],
       }),
     })
+    savedDoc.current = v.state.doc
     view.current = v
     return () => { v.destroy(); view.current = null }
-  }, [load, path])
+  }, [load, extension, isMarkdown])
+
+  useEffect(() => {
+    if (!reading) view.current?.requestMeasure()
+  }, [reading])
 
   if (load.state === 'loading') return <Loading label="Открываем файл…" />
   if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p></div>
@@ -138,12 +125,18 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
   }
 
   return (
-    <div className="file-view">
+    <div className="file-view" onKeyDown={(e) => {
+      if (reading && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveRef.current()
+      }
+    }}>
       <div className="file-bar">
         <span className="mono ellipsis" data-tip={`${cwd} / ${path}`}>{path}</span>
         {dirty && <span className="muted">· изменён</span>}
         <span className="grow" />
-        <button type="button" className="btn btn-sm" aria-pressed={!!ask} onClick={() => {
+        {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={setMode} label="Режим Markdown" size="sm" />}
+        <button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
           const v = view.current
           if (!v || ask) { setAsk(null); return }
           const { from, to } = v.state.selection.main // no selection: the line with the cursor
@@ -161,7 +154,10 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
         </button>
       </div>
       {ask && <AgentComment cwd={cwd} path={path} from={ask.from} to={ask.to} snippet={ask.snippet} onDone={() => setAsk(null)} />}
-      <div className="file-editor" ref={host} />
+      <div className="file-editor" ref={host} hidden={reading} />
+      {reading && <div className="file-reading" role="region" aria-label="Чтение Markdown" tabIndex={0}>
+        <Markdown text={draft ?? load.content} />
+      </div>}
     </div>
   )
 }

@@ -14,6 +14,7 @@ export interface TaskPort {
 }
 
 export interface Task {
+  trackerMine?: boolean | null
   id: string
   title: string
   description: string
@@ -116,7 +117,36 @@ export type SessionKind = 'chat' | 'terminal'
 export type SessionStatus = 'idle' | 'running' | 'stopped' | 'done' | 'failed' | 'exited' | 'error'
 export type SessionRole = 'solo' | 'coordinator' | 'worker' | 'reviewer' | 'subagent'
 
+export interface SessionPlan {
+  id: string
+  revision: number
+  nodes: {
+    id: string
+    goal: string
+    state: 'pending' | 'dispatching' | 'running' | 'verifying' | 'accepted' | 'blocked' | 'failed' | 'cancelled'
+    sessionId?: string
+    reason?: string
+    integrationPath?: string
+    workspace?: string
+  }[]
+}
+
 export interface Session {
+  nativeWorkflow?: {
+    phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
+    profile: 'FAST' | 'STANDARD' | 'STRICT'
+    revision: number
+    required: number
+    verified: number
+    reviewRequired: boolean
+    trust?: string
+    reason?: string
+    missingResource?: 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
+  }
+  orchestrationPlan?: SessionPlan
+  pendingPlanQuestions?: string[]
+  delegateReadApprovals?: boolean
+  delegatedPermissionId?: string | null
   id: string
   kind: SessionKind
   title: string
@@ -131,12 +161,24 @@ export interface Session {
   errorKind?: 'not_started' | 'turn' | string | null // why status is error: never produced output vs this turn failed
   status: SessionStatus
   phase?: 'starting' | 'streaming' | 'auth' | null
+  compression?: { state: 'running' | 'completed' | 'failed' | 'stopped'; turn: number } | null
   /** waits for a start slot of its agent: its place in that line (server/sessions.js spawnSlot) */
   startWait?: number
   /** while it starts: the last line the agent wrote to stderr since this start (what the start waits for) */
   startNote?: string | null
   /** failed starts in a row; at 4 the harness stops retrying by itself */
   startFailStreak?: number
+  revive?: { due?: number | null; count?: number; gaveUp?: boolean } | null
+  continuedTo?: string
+  continuityRootId?: string
+  acpRecovery?: {
+    state: 'required' | 'running' | 'exhausted'
+    attemptId?: string
+    reason: 'session_terminated' | 'cancel_unsettled' | 'unknown_delivery'
+    turn: number
+    detail?: string | null
+  } | null
+  stopping?: boolean
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
   lastEventAt?: number | null // last stdout event of the current turn (newer servers)
@@ -150,6 +192,9 @@ export interface Session {
   background?: boolean // a built-in sub-agent started with run_in_background: settled by its own output file, not by its parent's turn
   cliModel?: string | null // the model the CLI reported at the turn start (when the chat uses the default)
   cliImportedAt?: number | null // an adopted CLI chat the harness continued (null: untouched history)
+  mcpRestart?: string | null
+  harnessLink?: { state: 'connected' | 'unavailable' | 'unverifiable'; reason: string }
+  workerLiveness?: { state: 'verified_running' | 'settled' | 'lost' | 'unverifiable'; reason: string; attemptId: string } | null
   mcpStatus?: { name: string; status: string }[] // MCP servers as the CLI reported them at the turn's start
   bgShells?: string[] // ids of its messages whose background shell command still runs (the harness watches them)
   effectiveApprovalMode?: string | null // what the CLI really runs with (e.g. auto → auto-edit)
@@ -159,6 +204,7 @@ export interface Session {
   report?: { status: string; summary?: string; at: number } | null // a helper's result: done | failed | no_report (its turn ended without worker_done) | stopped | timeout
   worktreePath?: string | null // the worktree root the session runs in (its cwd may be a subfolder)
   allowedTools?: string[] // tool patterns allowed for this chat (e.g. run_shell_command(git))
+  openQuestionCount?: number
   waitingFor?: 'answer' | 'auth' | 'permission' | null // called `ask` and no reply yet, or needs a login (newer servers)
   stalled?: boolean // running, process alive, but silent for session.stallSec (newer servers)
   includeDirs?: string[] // extra directories the CLI may use (--include-directories), feature include-dirs
@@ -169,12 +215,14 @@ export interface Session {
   finishedAt?: number | null // its last turn ended (newer servers); later than dismissedAt = the answer not looked at yet
   virtual?: boolean // a built-in sub-agent of the parent's stream: read-only chat // newer servers: 'starting' = process up, no event yet (cold start)
   externalSessionId: string | null
+  turnCount?: number
+  promptSuggestion?: { turn: number; promptId: string; text: string; model: string | null }
   settingsPath: string | null
   model: string | null
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { id: string; from: string; text: string; at: number; recorded?: boolean }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; from: string; text: string; at: number; recorded?: boolean }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string
@@ -194,7 +242,10 @@ export interface ToolCall {
   name: string
   input: unknown
   output: string | null
+  outputTruncated?: boolean
   status: 'running' | 'ok' | 'error'
+  durationMs?: number | null // measured by the tool provider when available
+  exitCode?: number | null // explicitly reported subprocess exit code
   progress?: string[] // built-in sub-agent activity under this call (agent tool), last lines
   subSessionId?: string | null // the virtual chat of that sub-agent
   stillRunning?: boolean // a background sub-agent of this call is still at work after the parent's turn ended
@@ -210,12 +261,18 @@ export interface BackgroundShell {
   exitCode?: number | null
   startedAt: number
   endedAt?: number
+  goneAt?: number | null // the watcher has not confirmed how the process ended
+  verifiedAt?: number | null // watchdog saw a live PID and an explicit running status
   tail: string // the last lines of its output
 }
 
 export interface Message {
+  teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
   sessionId: string
+  clientMessageId?: string
+  answerTo?: string
+  deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'cancelled'
   at: number
   kind: MessageKind
   text: string
@@ -226,10 +283,11 @@ export interface Message {
   link?: string | null // e.g. the GigaCode login URL
   action?: 'pick-model' | null // failure the user fixes by choosing another model
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
+  runInfo?: { cliMode: string | null; sandbox?: string | null }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; text: string; options: { label: string; description?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; resolved?: string | null } | null
-  permission?: { id: string; tool: string; input: unknown; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; answered?: boolean; pattern?: string | null } | null
+  question?: { id: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; resolved?: string | null } | null
+  permission?: { id: string; tool: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; answered?: boolean; pattern?: string | null } | null
 }
 
 export type NotificationKind = 'question' | 'permission' | 'recovery' | 'done' | 'failed' | 'escalation' | 'info' | 'error'
@@ -245,6 +303,8 @@ export interface Notification {
   options?: string[] | null
   link?: string | null
   actions?: ('open' | 'rework' | 'accept' | 'retry')[] // escalations: what the person can do right from the inbox
+  questionId?: string
+  expectedTurn?: number
   answered?: boolean // a question answered (in its chat or elsewhere)
   count?: number // the same escalation again: ×N
 }
@@ -261,6 +321,7 @@ export interface AgentInfo {
   approvalModeLabels?: Record<string, string>
   enabled: boolean
   models?: (ModelEntry | string)[]
+  defaultModel?: string | null // what a chat on «по умолчанию» really runs (from /api/state)
   compressCommand?: string | null // e.g. «/compress»: what «Сжать контекст» sends
   contextCommand?: string | null // e.g. «/context»: the per-category breakdown (later)
 }
@@ -275,7 +336,9 @@ export interface AgentMeta {
   commands?: Record<string, 'installed' | 'missing' | 'different'>
   userCommands?: string[] // the person's own commands and skills in the agent's folders (the first-run setup offers them)
   skills?: Record<string, 'installed' | 'missing' | 'different'>
+  orchestrationSkillPath?: string
   models?: ModelEntry[]
+  defaultModel?: string | null // what a chat on «по умолчанию» really runs (grade → configured model → CLI's current)
   mcpServers?: { name: string; status: string; excluded?: boolean }[]
   mcpDisabled?: string[]
   seen: {
@@ -295,9 +358,13 @@ export interface Integrations {
   tasks: boolean
   pr: boolean
   tasksProblem?: { error: string; at: number } | null
+  tasksCheckedAt?: number
+  tasksSyncing?: boolean
 }
 
 export interface AppState {
+  defaultProjectsDir?: string
+  cursor?: number
   tasks: Task[]
   workspaces: Workspace[]
   sessions: Session[]
@@ -308,6 +375,7 @@ export interface AppState {
   integrations: Integrations
   features?: string[] // optional API groups this server implements (absent on old servers: none)
   recentFolders?: string[] // last folders chats ran in (feature folders)
+  version?: { version: string; build: string | null; builtAt: string | null } // the build this server runs (web/dist/build.json)
 }
 
 export type SubAgentState =
@@ -338,7 +406,7 @@ export interface AgentSettings {
   approvalModeLabels?: Record<string, string>
   models?: (ModelEntry | string)[]
   model: string | null
-  modelGrades: Partial<Record<Grade, string>>
+  modelGrades: Partial<Record<Grade, string | null>>
   allowedGrades: string[]
   taskPromptTemplate: string | null
   taskPromptPresets?: string[]
@@ -372,8 +440,9 @@ export interface McpServerSettings {
 
 /** GET /api/mcp/config: where the MCP secrets live (names only) and which servers are known. */
 export interface McpConfigInfo {
+  servers: { name: string; enabled: boolean; transport: 'http' | 'stdio'; local: boolean; editable: boolean; credentials?: { key: string; variable?: string; bearer?: boolean }[] }
+  serversFrom: { configured: string | null; path: string | null; names: string[]; error: string | null }
   secrets: { path: string; source: string; exists: boolean; names: string[]; writable: boolean; ownPrefix?: { server: string; meaning: string } }
-  serversFrom: { path: string | null; names: string[]; error: string | null }
   custom: McpServerSettings[]
 }
 
@@ -383,7 +452,7 @@ export interface Settings {
   checks?: { byWorkspace: Record<string, string>; maxRounds: number; timeoutMin: number; suggested?: Record<string, string> }
   permissions?: { allowedToolsByWorkspace?: Record<string, string[]> } // «Разрешать всегда в этом проекте»
   reworkPromptPresets?: string[] // «Доработать» templates offered for every agent
-  workspaces?: { root?: string | null } // projects folder; null = auto (deepest common parent)
+  workspaces?: { root?: string | null; rootResolved?: string | null; rootAuto?: boolean } // projects folder; null = auto (deepest common parent)
   // «нет вывода» after stallSec of silence (≥ 30); revive: a broken turn is continued by itself (attempts), a silent one woken
   session?: { stallSec?: number; revive?: { attempts: number; stallWakeMin: number } }
   recovery?: { autoResume?: boolean; message?: string } // interrupted sessions after a restart
@@ -440,6 +509,7 @@ export interface FsEntry { name: string; path: string; dir: boolean; size: numbe
 export interface FsFile { path: string; content: string; size: number; binary: boolean }
 
 export type ServerEvent =
+  | { t: 'tracker.sync'; status: Pick<Integrations, 'tasksCheckedAt' | 'tasksSyncing' | 'tasksProblem'> }
   | { t: 'task'; task: Task }
   | { t: 'task.del'; id: string }
   | { t: 'session'; session: Session }
@@ -455,6 +525,8 @@ export type ServerEvent =
   | { t: 'job'; id: string; title?: string; step?: string | null; progress?: { done: number; total: number }; done?: boolean; error?: string }
 
 export type ClientEvent =
+  | { t: 'streams.limit'; ids: string[] }
+  | { t: 'streams.unwatch'; id: string }
   | { t: 'term.attach'; id: string }
   | { t: 'term.detach'; id: string }
   | { t: 'term.in'; id: string; data: string }

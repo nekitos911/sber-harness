@@ -1,14 +1,16 @@
 import { useMemo } from 'react'
 import { HistoryList } from '../components/HistoryList'
-import { FolderOpen, FolderTree, GitBranch, GitCompareArrows, House, MessageSquarePlus, SquareTerminal } from 'lucide-react'
-import { openSession, openTask, showPanel, useFeature, useStore } from '../store'
-import { basename, normPath, relTime, statusLabel } from '../lib/format'
+import { ClipboardCopy, Ellipsis, FolderOpen, FolderTree, GitBranch, GitCompareArrows, House, MessageSquare, MessageSquarePlus, SquareTerminal } from 'lucide-react'
+import { openSession, openTask, sessionWorktree, showPanel, useFeature, useStore, wtKey } from '../store'
+import { basename, relTime, statusLabel } from '../lib/format'
 import { newChat, newTerminal, workspaceFor } from '../lib/actions'
 import { useGit } from '../lib/git'
 import { useNow } from '../lib/useNow'
-import { StatusIcon } from '../components/bits'
-import { openFolder } from '../components/WorktreeMenu'
-import { Disclosure } from '../components/ui'
+import { listedChat, taskAttentionLabel, waitsForMe } from '../lib/pending'
+import { chatDisplayTitle } from '../lib/overview'
+import { StatusIcon, statusText } from '../components/bits'
+import { copy, openFolder } from '../components/WorktreeMenu'
+import { Button, Disclosure, MenuButton } from '../components/ui'
 
 /** A worktree with no open tabs: what lives here and the quick ways to start. */
 export function WorktreeHome({ cwd }: { cwd: string }) {
@@ -21,82 +23,86 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
   const openOn = useFeature('open')
   const historyOn = useFeature('cli-history')
 
-  const p = normPath(cwd)
+  const p = wtKey(cwd)
   const wsId = workspaceFor(cwd)
   const ws = workspaces.find((w) => w.id === wsId)
-  const wt = wsId ? worktrees[wsId]?.find((w) => normPath(w.path) === p) : undefined
-  const main = wt?.main ?? (!!ws && normPath(ws.path) === p)
+  const wt = wsId ? worktrees[wsId]?.find((w) => wtKey(w.path) === p) : undefined
+  const main = wt?.main ?? (!!ws && wtKey(ws.path) === p)
   const branch = git?.status?.branch ?? wt?.branch ?? null
   const changed = git?.status?.files.filter((f) => !f.service).length ?? 0
 
-  const here = useMemo(() => sessions.filter((s) => normPath(s.cwd) === p).sort((a, b) => b.createdAt - a.createdAt), [sessions, p])
+  const here = useMemo(() => {
+    const paths = Object.values(worktrees).flatMap((list) => list.filter((w) => !w.orphan).map((w) => w.path))
+    return sessions.filter((s) => wtKey(sessionWorktree(s, paths)) === wtKey(cwd)).sort((a, b) => b.createdAt - a.createdAt)
+  }, [sessions, worktrees, cwd])
   const linked = useMemo(() => {
     const ids = new Set(here.map((s) => s.id))
     const keyIn = (t: (typeof tasks)[number]) => !!branch && !!t.externalId && new RegExp(`(^|[^A-Za-z0-9])${t.externalId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9])`, 'i').test(branch)
-    return tasks.filter((t) => (t.assigneeSessionId && ids.has(t.assigneeSessionId)) || (!!branch && t.branch === branch && (!wsId || t.workspaceId === wsId)) || (t.worktrees ?? []).some((w) => normPath(w.path) === p) || keyIn(t))
+    return tasks.filter((t) => (t.assigneeSessionId && ids.has(t.assigneeSessionId)) || (!!branch && t.branch === branch && (!wsId || t.workspaceId === wsId)) || (t.worktrees ?? []).some((w) => wtKey(w.path) === p) || keyIn(t))
   }, [tasks, here, branch, wsId, p])
 
   // chats that work in this worktree from elsewhere (a task started in the projects folder makes its worktree itself)
   const elsewhere = useMemo(() => {
     const ids = new Set(here.map((s) => s.id))
-    const mine = tasks.filter((t) => (t.worktrees ?? []).some((w) => normPath(w.path) === p))
-    const maker = sessions.find((s) => s.id === wt?.meta?.createdBySession)
-    const by = new Set([...mine.map((t) => t.assigneeSessionId), maker?.id, maker?.parentId].filter((x): x is string => !!x))
+    const mine = tasks.filter((t) => (t.worktrees ?? []).some((w) => wtKey(w.path) === p))
+    const bySession = new Map(sessions.map((s) => [s.id, s]))
+    const by = new Set<string>()
+    for (const related of [...mine.map((t) => t.assigneeSessionId), wt?.meta?.createdBySession]) {
+      for (let id = related; id && !by.has(id); id = bySession.get(id)?.parentId) by.add(id)
+    }
     return sessions.filter((s) => !ids.has(s.id) && !s.archived && s.kind === 'chat' && !s.virtual
-      && (by.has(s.id) || mine.some((t) => t.id === s.taskId) || (s.includeDirs ?? []).some((d) => normPath(d) === p)))
+      && (by.has(s.id) || mine.some((t) => t.id === s.taskId) || (s.includeDirs ?? []).some((d) => wtKey(d) === p)))
       .sort((x, y) => y.createdAt - x.createdAt)
   }, [sessions, tasks, here, p, wt])
 
   const where = { cwd, workspaceId: wsId }
+  const rank = (s: (typeof sessions)[number]) => waitsForMe(s) ? 0
+    : s.status === 'running' ? 1 : s.interrupted || s.status === 'error' ? 2 : 3
+  const next = [...here, ...elsewhere].filter((s) => listedChat(s) && (s.lastActivityAt > s.createdAt || rank(s) < 3))
+    .sort((a, b) => rank(a) - rank(b) || b.lastActivityAt - a.lastActivityAt)[0]
+  const nextTitle = next ? chatDisplayTitle(next.title || next.id, linked.find((t) => t.id === next.taskId)) : ''
+  const outside = next && elsewhere.some((s) => s.id === next.id)
 
   return (
     <div className="wt-home">
       <header className="wt-home-head">
         {main ? <House aria-hidden /> : <GitBranch aria-hidden />}
         <div>
-          <h1>{branch ?? basename(cwd)}</h1>
-          <p className="muted">
-            {ws ? `${ws.name} · ` : ''}{main ? 'основная рабочая копия' : 'рабочее дерево'}
-            <span className="mono wt-home-path" data-tip={cwd}>{cwd}</span>
-          </p>
+          <h1>{ws?.name ?? basename(cwd)}</h1>
+          {branch && <p className="wt-home-branch mono ellipsis" data-tip={branch}><GitBranch aria-hidden /><span className="ellipsis">{branch}</span></p>}
         </div>
       </header>
 
+      {next && <p className="wt-home-next" data-tip={nextTitle}>
+        <strong className="ellipsis">{nextTitle}</strong>
+        <span className="muted">{outside ? (next.role === 'coordinator' ? 'Координатор в общей папке' : 'Чат в другой папке') : statusText(next)}</span>
+      </p>}
       <div className="wt-home-actions">
-        <button type="button" className="btn btn-primary" onClick={() => void newChat(where)}>
-          <MessageSquarePlus />
-          Новый чат
-        </button>
-        <button type="button" className="btn" onClick={() => void newTerminal(where)}>
-          <SquareTerminal />
-          Терминал
-        </button>
-        <button type="button" className="btn" onClick={() => showPanel('changes')}>
-          <GitCompareArrows />
-          Изменения{changed > 0 && <span className="count count-run">{changed}</span>}
-        </button>
-        <button type="button" className="btn" onClick={() => showPanel('files')}>
-          <FolderTree />
-          Файлы
-        </button>
-        {openOn && (
-          <button type="button" className="btn" onClick={() => openFolder(cwd)}>
-            <FolderOpen />
-            Открыть папку
-          </button>
-        )}
+        <Button variant="primary" icon={next ? <MessageSquare /> : <MessageSquarePlus />} onClick={() => next ? openSession(next.id) : void newChat(where)}>
+          {next && waitsForMe(next) ? taskAttentionLabel(next) : next ? 'Продолжить работу' : 'Начать работу'}
+        </Button>
+        <Button variant="ghost" icon={<GitCompareArrows />} onClick={() => showPanel('changes')}>
+          Изменения{changed > 0 && <span className="count num">{changed}</span>}
+        </Button>
+        <MenuButton label="Действия с рабочей папкой" icon={<Ellipsis />} align="right" items={[
+          ...(next ? [{ label: 'Начать новый чат', icon: <MessageSquarePlus />, onSelect: () => void newChat(where) }] : []),
+          { label: 'Показать файлы', icon: <FolderTree />, onSelect: () => showPanel('files') },
+          { label: 'Открыть терминал', icon: <SquareTerminal />, onSelect: () => void newTerminal(where) },
+          ...(openOn ? [{ label: 'Открыть в проводнике', icon: <FolderOpen />, onSelect: () => openFolder(cwd) }] : []),
+          { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(cwd, 'путь') },
+        ]} />
       </div>
 
       {elsewhere.length > 0 && (
         <section className="wt-home-section">
-          <h2>Работу здесь ведёт</h2>
+          <h2>Работа из других папок</h2>
           <ul>
             {elsewhere.map((s) => (
               <li key={s.id}>
-                <button type="button" className="wt-home-row" onClick={() => openSession(s.id)} data-tip={`Чат в ${s.cwd}: он создал это дерево и правит в нём`}>
+                <button type="button" className="wt-home-row" onClick={() => openSession(s.id)} data-tip={`Работает с этим деревом из ${s.cwd}`}>
                   <StatusIcon session={s} />
                   <span className="ellipsis grow">{s.title || s.id}</span>
-                  <span className="muted">чат в {basename(s.cwd)}</span>
+                  <span className="muted wt-home-row-meta">{s.role === 'coordinator' ? 'координатор' : basename(s.cwd)}</span>
                   <span className="muted num">{relTime(s.lastActivityAt, now)}</span>
                 </button>
               </li>
@@ -107,19 +113,20 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
 
       {here.length > 0 && (
         <section className="wt-home-section">
-          <h2>Сессии в этом дереве</h2>
-          <ul>
-            {here.map((s) => (
-              <li key={s.id}>
-                <button type="button" className="wt-home-row" onClick={() => openSession(s.id)}>
-                  {s.kind === 'terminal' ? <SquareTerminal className="st" aria-label="терминал" /> : <StatusIcon session={s} />}
-                  <span className="ellipsis grow">{s.title || s.id}</span>
-                  <span className="mono muted">{s.kind === 'terminal' ? 'shell' : s.model ?? s.agent}</span>
-                  <span className="muted num">{relTime(s.lastActivityAt, now)}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <Disclosure summary={<h2>Сессии в дереве <span className="num">{here.length}</span></h2>}>
+            <ul>
+              {here.map((s) => (
+                <li key={s.id}>
+                  <button type="button" className="wt-home-row" onClick={() => openSession(s.id)}>
+                    {s.kind === 'terminal' ? <SquareTerminal className="st" aria-label="терминал" /> : <StatusIcon session={s} />}
+                    <span className="ellipsis grow">{s.title || s.id}</span>
+                    <span className="mono muted wt-home-row-meta">{s.kind === 'terminal' ? 'shell' : s.model ?? s.agent}</span>
+                    <span className="muted num">{relTime(s.lastActivityAt, now)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </Disclosure>
         </section>
       )}
 
@@ -141,16 +148,15 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
         </section>
       )}
 
-      {historyOn && (
-        <section className="wt-home-section">
-          <Disclosure summary={<h2>История GigaCode в этой папке</h2>} defaultOpen={here.length === 0 && linked.length === 0 && elsewhere.length === 0}>
-            <HistoryList cwd={cwd} />
-          </Disclosure>
-        </section>
-      )}
+      <section className="wt-home-section wt-home-details">
+        <Disclosure summary={<h2>Путь к папке</h2>}>
+          <div className="wt-home-path mono">{cwd}</div>
+        </Disclosure>
+        {historyOn && <Disclosure summary={<h2>История GigaCode</h2>}><HistoryList cwd={cwd} /></Disclosure>}
+      </section>
 
       {here.length === 0 && linked.length === 0 && elsewhere.length === 0 && (
-        <p className="muted wt-home-note">Здесь пока нет ни чатов, ни задач. Новый чат начнёт работу агента прямо в этой папке.</p>
+        <p className="muted wt-home-note">Здесь пока нет чатов и задач.</p>
       )}
     </div>
   )

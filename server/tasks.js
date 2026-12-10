@@ -130,6 +130,7 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
         ports: [],
         assigneeSessionId: null,
         externalId: f.externalId ?? null,
+        ...(by === 'harness' && typeof f.trackerMine === 'boolean' ? { trackerMine: f.trackerMine, trackerSpace: f.trackerSpace } : {}),
         externalUrl: f.externalUrl ?? null,
         source: f.source ?? null,
         externalStatus: f.externalStatus ?? null,
@@ -154,6 +155,8 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
       const task = get(id);
       validate(f, id);
       const statusChanged = 'status' in f && f.status !== task.status;
+      if (by === 'harness' && 'trackerMine' in f) task.trackerMine = f.trackerMine;
+      if (by === 'harness' && 'trackerSpace' in f) task.trackerSpace = f.trackerSpace;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
       if (statusChanged && !('order' in f)) task.order = endOrder(task.status, id);
       if (statusChanged) task.log.push({ at: Date.now(), by, type: 'status', text: `Статус: ${STATUS_LABEL[task.status] ?? task.status}`, data: { to: task.status } });
@@ -208,11 +211,15 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
         emit(task);
         return;
       }
+      const dependents = db.tasks.filter((t) => t.deps.includes(id));
+      if (dependents.length) fail(409, `Сначала измените зависимости задач: ${dependents.map((t) => t.id).join(', ')}`);
+      if (db.sessions?.some((s) => s.taskId === id && (s.status === 'running' || s.waitingFor || s.queue?.length))) {
+        fail(409, 'Задача выполняется. Дождитесь завершения или остановите исполнителя.');
+      }
       db.tasks = db.tasks.filter((t) => t.id !== id);
       for (const t of db.tasks) {
-        if (t.deps.includes(id) || t.parentId === id) {
-          t.deps = t.deps.filter((d) => d !== id);
-          if (t.parentId === id) t.parentId = null;
+        if (t.parentId === id) {
+          t.parentId = null;
           emit(t);
         }
       }

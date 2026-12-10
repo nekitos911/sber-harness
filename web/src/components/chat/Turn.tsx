@@ -1,6 +1,6 @@
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
-import { tryApi } from '../../api'
+import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff } from '../../lib/git'
 import { toast, useFeature } from '../../store'
 import { openFile, REVEAL } from '../WorktreeMenu'
@@ -13,9 +13,9 @@ import type { Message, Session } from '../../types'
 import { DiffLines } from '../DiffLines'
 import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
 import { isSubagentTool } from './SubagentCard'
-import { isAskCard } from './Attention'
 import { longDur, RunImages, StepList } from './ToolSteps'
-import { isMcpStatus, toolRunSummary } from '../../lib/toolRun'
+import { isMcpStatus, safeToolInput, safeToolText, shellCommand, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { compactionModelNote, type quietCompactionTurns } from './contextCompaction'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
@@ -24,39 +24,33 @@ export type Item =
   | { kind: 'head'; key: string; start: number; end: number | null }
   | { kind: 'files'; key: string; msgs: Message[] }
   | { kind: 'new'; key: string }
+  | { kind: 'compacted'; key: string }
 
-const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !m.tool.bgShell && !isSubagentTool(m.tool) && !isAskCard(m.tool) && !toPerson(m.tool)
+const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !m.tool.bgShell && !isSubagentTool(m.tool) && !toPerson(m.tool)
 
 /**
  * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
-export function buildItems(list: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0): Item[] {
+export function buildItems(list: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression']): Item[] {
   const out: Item[] = []
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
-  let asked = false // an ask card waits for its answer: the next message of the person is that answer
-  let questions = false
   for (let i = 0; i < list.length; i++) {
     const m = list[i]
-    if (m.kind === 'system' && isMcpStatus(m.text)) continue // the header chip «MCP 4/5» shows it
-    if (m.kind === 'tool' && m.tool && isAskCard(m.tool)) asked = true
-    if (m.kind === 'question') questions = true
-    // The answer given in a question card is shown there («Вы ответили: …»), not again as a bubble.
-    if (m.kind === 'user' && (!m.from || m.from === 'user')) {
-      const answer = asked || (questions && (m.text.startsWith('Ответ на вопрос «') || m.text.startsWith('Ответы на вопросы:')))
-      asked = false
-      if (answer) continue
-    }
+    const compact = quiet.get(m.turn)
+    if (compact?.repeats.has(m.id)) continue
+    if (m.kind === 'system' && (isMcpStatus(m.text) || (compact && compactionModelNote(m)))) continue
+    if (m.kind === 'user' && m.answerTo) continue
     if (m.kind === 'system' && m.text.trim().startsWith('⚠')) {
       const seen = warnings.get(m.text.trim())
       if (seen) { seen.count = (seen.count ?? 1) + 1; continue }
     }
     const prev = list[i - 1]
     const next = list[i + 1]
-    if (!newDone && m.at > newSince! && m.kind !== 'user') { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
+    if (!compact && !newDone && m.at > newSince! && m.kind !== 'user') { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
     // Turn header right after the turn's user message(s), when the turn's start is on this page.
-    if (m.kind !== 'user' && prev?.kind === 'user' && prev.turn === m.turn) out.push(...head(list, i - 1, runningTurn, lastActivity))
+    if (!compact && m.kind !== 'user' && prev?.kind === 'user' && prev.turn === m.turn) out.push(...head(list, i - 1, runningTurn, lastActivity))
     if (isGroupable(m)) {
       // A run: tool calls of one turn in a row, with the thoughts between them (not a thought that ends it).
       const run = [m]
@@ -74,6 +68,10 @@ export function buildItems(list: Message[], runningTurn: number | null, newSince
       const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m, until: m.kind === 'thought' ? (next ? next.at : m.turn === runningTurn ? null : m.at) : undefined }
       if (m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(m.text.trim(), item)
       out.push(item)
+      if (compact?.request === m && !compact.hasOutcome && m.turn !== runningTurn
+        && (m.deliveryState === 'completed' || (compression?.turn === m.turn && compression.state === 'completed'))) {
+        out.push({ kind: 'compacted', key: `compacted-${m.id}` })
+      }
     }
     const after = list[i + 1]
     const turnEnds = !after || after.turn !== list[i].turn
@@ -84,7 +82,7 @@ export function buildItems(list: Message[], runningTurn: number | null, newSince
   }
   // A running turn with only the user's message so far still shows its clock.
   const last = list[list.length - 1]
-  if (last?.kind === 'user' && last.turn === runningTurn) out.push(...head(list, list.length - 1, runningTurn, lastActivity))
+  if (last?.kind === 'user' && last.turn === runningTurn && !quiet.has(last.turn)) out.push(...head(list, list.length - 1, runningTurn, lastActivity))
   return out
 }
 
@@ -114,21 +112,30 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 // ---------- tool runs ----------
 
 /** Consecutive tool calls (and the thoughts between them) as one line; expanding lists every step in order. */
-function ToolRunView({ msgs, cwd, live }: { msgs: Message[]; cwd: string; live: boolean }) {
+function ToolRunView({ msgs, cwd, live, reveal }: { msgs: Message[]; cwd: string; live: boolean; reveal?: { id: string } | null }) {
+  const [open, setOpen] = useState(!!reveal)
+  const [previous, setPrevious] = useState(reveal)
+  if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
   const tools = msgs.filter((m) => m.tool)
   const running = tools.some((m) => m.tool!.status === 'running')
-  const failed = tools.filter((m) => m.tool!.status === 'error').length
-  const last = tools[tools.length - 1].tool!
+  const failed = tools.filter((m) => toolStatus(m.tool!) === 'error').length
+  const Icon = shellOnly(tools) ? SquareTerminal : Wrench
+  const last = tools.findLast((m) => toolKind(m.tool!.name) === 'shell')?.tool
+  const preview = last ? shellCommand(last.input).trim().replace(/\s+/g, ' ') : ''
   return (
-    <div className="tool-run-wrap">
+    <div className="tool-run-wrap" data-mid={msgs[0].id}>
       <Disclosure
         className="msg tool tool-run"
+        open={open}
+        onToggle={setOpen}
         chevron="end"
         summary={<>
-          <Wrench className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
-          <span className="tool-run-text">{toolRunSummary(tools, running)}</span>
-          {failed > 0 && <span className="tool-run-fail">{failed} с ошибкой</span>}
-          <span className="tool-sum ellipsis">{last.name} {summarizeInput(last.input)}</span>
+          <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
+          <span className="tool-run-overview">
+            <span className="tool-run-text">{toolRunSummary(tools, running, cwd)}</span>
+            {failed > 0 && <span className="tool-run-fail">С ошибками: {failed}</span>}
+          </span>
+          <span className="tool-run-preview ellipsis" title={preview || undefined}>{preview}</span>
         </>}
       >
         <StepList msgs={msgs} live={live} />
@@ -140,21 +147,28 @@ function ToolRunView({ msgs, cwd, live }: { msgs: Message[]; cwd: string; live: 
 
 // ---------- end of turn: changed files ----------
 
-const editLines = (lines: { kind: ' ' | '+' | '-'; text: string }[]): DiffLine[] =>
-  lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: l.text, old: null, new: null }))
+export const editLines = (lines: { kind: ' ' | '+' | '-'; text: string }[]): DiffLine[] =>
+  lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
 
 /** «Изменено 2 файла +12 −3»: every file the turn's edit tools touched; each expands to its diff. */
 function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
+  const [open, setOpen] = useState(false)
+  const [limit, setLimit] = useState(8)
+  const [query, setQuery] = useState('')
   const files = useMemo(() => {
-    const map = new Map<string, { added: number; removed: number; lines: DiffLine[] }>()
+    const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[] }>()
     for (const m of msgs) {
       const e = m.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
       if (!e || SERVICE_FILE.test(e.file)) continue
-      const cur = map.get(e.file) ?? { added: 0, removed: 0, lines: [] }
-      map.set(e.file, { added: cur.added + e.added, removed: cur.removed + e.removed, lines: [...cur.lines, ...editLines(e.lines)] })
+      const key = toolFileKey(e.file, cwd)
+      const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [] }
+      cur.added += e.added
+      cur.removed += e.removed
+      for (const line of editLines(e.lines)) cur.lines.push(line)
+      map.set(key, cur)
     }
-    return [...map.entries()]
-  }, [msgs])
+    return [...map.values()].map((item) => [item.file, item] as const)
+  }, [cwd, msgs])
   if (!files.length) return null
   const rel = (f: string) => {
     const a = normPath(f)
@@ -163,13 +177,20 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   }
   const added = files.reduce((a, [, c]) => a + c.added, 0)
   const removed = files.reduce((a, [, c]) => a + c.removed, 0)
+  const matches = open && query.trim() ? files.filter(([file]) => file.toLowerCase().includes(query.trim().toLowerCase())) : files
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
-      <header className="turn-files-head">
+      <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <ChevronRight className="chev" aria-hidden />
         Изменено {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}
-        <span className="diff-stat num"><span className="add">+{added}</span> <span className="del">−{removed}</span></span>
-      </header>
-      {files.map(([f, c]) => <TurnFileRow key={f} f={f} path={rel(f)} c={c} cwd={cwd} />)}
+        <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>
+      </button>
+      {open && <>
+        {files.length > 8 && <input className="input turn-file-search" type="search" aria-label="Найти изменённый файл" placeholder="Имя или путь файла" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(8) }} />}
+        {matches.slice(0, limit).map(([f, c]) => <TurnFileRow key={f} f={f} path={rel(f)} c={c} cwd={cwd} />)}
+        {!matches.length && <p className="tree-note">Файлы не найдены.</p>}
+        {matches.length > limit && <button className="btn btn-ghost btn-sm" type="button" onClick={() => setLimit(limit + 20)}>Показать ещё {Math.min(20, matches.length - limit)}</button>}
+      </>}
     </section>
   )
 }
@@ -204,8 +225,9 @@ function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added:
         className="turn-file"
         summary={<>
           {/* a click on the name opens the file; elsewhere on the row it folds the lines out (keyboard: «…») */}
-          <span className="turn-file-name ellipsis" data-tip={`Открыть ${f}`} onClick={(e) => { e.stopPropagation(); void openChatFile(cwd, f) }}><span className="muted">{dir}</span>{basename(f)}</span>
-          <span className="diff-stat num"><span className="add">+{c.added}</span> <span className="del">−{c.removed}</span></span>
+          <span className="turn-file-name ellipsis" title={f} data-tip={`Открыть ${f}`} onClick={(e) => { e.stopPropagation(); void openChatFile(cwd, f) }}>{basename(f)}</span>
+          {dir && <span className="muted ellipsis turn-file-dir" title={dir}>{dir}</span>}
+          <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>
         </>}
         actions={<>
           <IconButton size="sm" label="Открыть дифф" icon={<GitCompare />} onClick={(e: MouseEvent) => { e.preventDefault(); void openChatFileDiff(cwd, f) }} />
@@ -230,7 +252,10 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   const turn = list.length ? list[list.length - 1].turn : -1
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
-    if (list[i].kind === 'tool' && t?.status === 'running') return { text: `Выполняет: ${t.name} ${summarizeInput(t.input)}`.slice(0, 140) }
+    if (list[i].kind === 'tool' && t?.status === 'running') {
+      const args = toolKind(t.name) === 'mcp' ? safeToolInput(t.input) : safeToolText(summarizeInput(t.input))
+      return { text: `Выполняет: ${t.name} ${args}`.slice(0, 140) }
+    }
   }
   const last = list[list.length - 1]
   // a thought, or a tool just done: the next step is being worked out
@@ -256,11 +281,12 @@ export function ActivityLine({ session, list, starting }: { session: Session; li
   const lastEvent = session.lastEventAt ?? (list.length ? Math.max(list[list.length - 1].at, session.lastActivityAt) : session.lastActivityAt)
   const quiet = useElapsed(lastEvent, true)
   const [open, setOpen] = useState(false) // «Думает» unfolded
+  if (session.waitingFor === 'answer' && session.openQuestionCount) return null
   if (session.waitingFor === 'answer' || session.waitingFor === 'permission') {
     const Icon = session.waitingFor === 'answer' ? CircleHelp : ShieldAlert
     // the card may have scrolled far up while the agent kept writing: this line takes you to it
     const jump = (e: MouseEvent) => {
-      const cards = e.currentTarget.closest('.chat')?.querySelectorAll<HTMLElement>('section.perm-card, section.ask-card')
+      const cards = e.currentTarget.closest('.chat')?.querySelectorAll<HTMLElement>('section.perm-card, .ask-dock')
       const card = cards?.[cards.length - 1]
       if (!card) return
       card.scrollIntoView({ block: 'center', behavior: 'smooth' })
@@ -309,7 +335,7 @@ export function StallBanner({ session }: { session: Session }) {
       <span>Нет вывода {dur(sec * 1000)}. Процесс жив, но молчит.</span>
       <span className="grow" />
       <button type="button" className="btn btn-sm" onClick={() => setDismissed(since)}>Подождать</button>
-      <button type="button" className="btn btn-sm btn-danger" onClick={() => void tryApi('POST', `/sessions/${session.id}/stop`)}>Остановить</button>
+      <StopSessionButton sessionId={session.id} danger />
     </div>
   )
 }

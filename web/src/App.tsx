@@ -2,7 +2,8 @@ import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 
 import { HomeView } from './views/HomeView'
 import { useCompact, useRail } from './lib/useMedia'
 import { RotateCw, WifiOff } from 'lucide-react'
-import { closeTab, getState, setState, tabKey, useStore, wtKey, type Screen, type Tab } from './store'
+import { canNavigate, getState, navigate, setState, tabDomId, tabKey, useStore, wtKey, type Screen, type Tab } from './store'
+import { requestCloseTabs } from './lib/sessionActions'
 import { reconnectNow } from './ws'
 import { TopBar } from './components/TopBar'
 import { Sidebar } from './components/Sidebar'
@@ -21,7 +22,7 @@ import { PrsView } from './views/PrsView'
 import { SettingsView } from './views/SettingsView'
 import { SetupView } from './views/SetupView'
 import { ChatView } from './views/ChatView'
-import { DiffView } from './views/DiffView'
+import { DiffView, RecordedDiffView } from './views/DiffView'
 import { HistoryView } from './views/HistoryView'
 import { WorktreeHome } from './views/WorktreeHome'
 import { useGitWatch } from './lib/git'
@@ -45,11 +46,20 @@ export function App() {
   const compact = useCompact()
   const rail = useRail()
   const view = useStore((s) => s.view)
+  const settingsOpen = view.kind === 'screen' && view.screen === 'settings'
   const wt = useStore((s) => s.wt)
   const conn = useStore((s) => s.conn)
+  const hasDirtyFiles = useStore((s) => Object.values(s.dirty).some(Boolean))
   const [palette, setPalette] = useState(false)
   const [pageFind, setPageFind] = useState(0) // Ctrl/⌘+F outside a chat and the settings: each press refocuses
   const mainRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    if (!hasDirtyFiles) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [hasDirtyFiles])
 
   // No connection: actions that change something do nothing but say why (navigation and reading still work).
   useEffect(() => {
@@ -72,14 +82,21 @@ export function App() {
         e.preventDefault()
         setPageFind((n) => n + 1)
       }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+          !e.defaultPrevented && !document.querySelector('dialog[open], [role="menu"]') &&
+          !(e.target instanceof Element && e.target.closest('input, textarea, [contenteditable], .xterm'))) {
+        const direction = e.key === 'ArrowLeft' ? 'back' : 'forward'
+        e.preventDefault()
+        if (canNavigate(getState(), direction)) navigate(direction)
+      }
       // Close the active tab: Ctrl/⌘+W where the browser lets it through, Alt+W always (e.code: any keyboard layout).
       if (e.code === 'KeyW' && !e.shiftKey && ((modKey(e) && !e.altKey) || (e.altKey && !e.ctrlKey && !e.metaKey))) {
         const st = getState()
-        if (st.view.kind !== 'wt' || document.querySelector('dialog[open]')) return
+        if (st.view.kind !== 'wt' || st.view.overview || e.defaultPrevented || document.querySelector('dialog[open]')) return
         const active = st.wt[wtKey(st.view.cwd)]?.active
         if (!active) return
         e.preventDefault()
-        closeTab(st.view.cwd, active)
+        requestCloseTabs(st.view.cwd, [active])
       }
     }
     window.addEventListener('keydown', onKey)
@@ -106,7 +123,7 @@ export function App() {
 
   const here = view.kind === 'wt' ? wtKey(view.cwd) : null
   const hereTabs = here ? wt[here] : undefined
-  const showsTab = !!hereTabs?.tabs.some((t) => tabKey(t) === hereTabs.active)
+  const showsTab = view.kind === 'wt' && !view.overview && !!hereTabs?.tabs.some((t) => tabKey(t) === hereTabs.active)
   const desktop = useStore((s) => s.desktop)
 
   // The desktop window has no title bar of its own: the app's top bar is the place to drag, double-click and resize the window.
@@ -119,12 +136,12 @@ export function App() {
   }, [desktop?.maximizable]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="app" data-sidebar={rail || sidebar} data-conn={conn} data-compact={compact || undefined} data-rail={(rail && !sbOverlay) || undefined} data-sb-overlay={(rail && sbOverlay) || undefined}
+    <div className="app" data-settings={settingsOpen || undefined} data-sidebar={rail || sidebar} data-conn={conn} data-compact={compact || undefined} data-rail={(rail && !sbOverlay) || undefined} data-sb-overlay={(rail && sbOverlay) || undefined}
       data-desktop={desktop ? 'on' : undefined}
       data-platform={desktop?.platform}
       style={{ '--sb-w': rail ? '48px' : sidebar ? `${width}px` : '0px' } as CSSProperties}>
       <ErrorBoundary area="верхнюю панель"><TopBar onCommand={() => setPalette(true)} /></ErrorBoundary>
-      <ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary>
+      <div className="workspace-sidebar-slot" hidden={settingsOpen}><ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary></div>
       <main className="main" ref={mainRef}>
         {pageFind > 0 && <FindBar root={mainRef} focusKey={pageFind} label="Найти на странице" mark="page-find" className="page-find-anchor" onClose={() => setPageFind(0)} />}
         <ConnectionBanner />
@@ -137,10 +154,12 @@ export function App() {
           {/* Previously visited tabs stay mounted (terminals, scroll, drafts); only the active one of the shown worktree is visible. */}
           {Object.entries(wt).flatMap(([k, e]) => e.tabs.map((t) => {
             const key = tabKey(t)
-            const shown = k === here && e.active === key
+            const shown = showsTab && k === here && e.active === key
+            const id = tabDomId(e.cwd, key)
             return (
-              <section key={`${k}|${key}`} className="tabpanel" hidden={!shown}>
-                <ErrorBoundary area={t.kind === 'session' ? 'эту сессию' : t.kind === 'file' ? 'файл' : 'изменения'}><TabContent tab={t} active={shown} /></ErrorBoundary>
+              <section key={id} id={`panel-${id}`} className="tabpanel" role="tabpanel"
+                aria-labelledby={`tab-${id}`} tabIndex={shown ? 0 : undefined} hidden={!shown}>
+                <ErrorBoundary area={t.kind === 'session' ? 'эту сессию' : t.kind === 'file' ? 'файл' : 'изменения'}><TabContent tab={t} active={shown} owner={e.cwd} /></ErrorBoundary>
               </section>
             )
           }))}
@@ -179,7 +198,7 @@ function ScreenContent({ screen }: { screen: Screen }) {
   }
 }
 
-function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
+function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: string }) {
   const [visited, setVisited] = useState(active)
   if (active && !visited) setVisited(true)
   if (!active && !visited) return null
@@ -187,7 +206,8 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
     case 'session': return <SessionTab id={tab.id} active={active} />
     case 'file': return <Suspense fallback={<Loading />}><FileView cwd={tab.cwd} path={tab.path} /></Suspense>
     case 'diff': return <DiffView cwd={tab.cwd} path={tab.path} rev={tab.rev} />
-    case 'history': return <HistoryView tab={tab} />
+    case 'recorded-diff': return <RecordedDiffView tab={tab} active={active} />
+    case 'history': return <HistoryView tab={tab} owner={owner} />
   }
 }
 

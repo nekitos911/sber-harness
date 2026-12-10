@@ -22,7 +22,12 @@ const serverName = opt('--server');
 const stateFile = opt('--state');
 let memState = { pulls: [] };
 const loadState = () => { try { return stateFile ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : memState; } catch { return { pulls: [] }; } };
-const saveState = (st) => { if (stateFile) fs.writeFileSync(stateFile, JSON.stringify(st, null, 1)); else memState = st; };
+const saveState = (st) => {
+  if (!stateFile) { memState = st; return; }
+  const temp = `${stateFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(st, null, 1));
+  fs.renameSync(temp, stateFile);
+};
 const KEY_RE = /\b[A-Z][A-Z0-9_]*-\d+\b/;
 
 /** key -> { title, status } from every findIssues fixture ("1. **KEY** — Title [status | prio]"). */
@@ -64,14 +69,28 @@ function forKey(name, value, key) {
   return { ...value, content };
 }
 
+const sourcecontrolAction = /^git_(get|merge|decline)_pull_request$/;
+const pullRepo = (p) => p?.html_url?.match(/\/([^/]+)\/([^/]+)\/pulls\/\d+(?:[/?#]|$)/i)?.slice(1).join('/').toLowerCase();
+const targetRepo = (a) => `${a.project}/${a.repository}`.toLowerCase();
+const pullKey = (p) => `${pullRepo(p)}#${p.index}`;
+
+function fixturePulls() {
+  const pattern = /^sourcecontrol\.git_list_pull_requests(?:\.(open|merged|declined|closed|all))?\.json$/i;
+  return fs.readdirSync(fixtures).filter((file) => pattern.test(file))
+    .flatMap((file) => JSON.parse(fs.readFileSync(path.join(fixtures, file), 'utf8')).pulls ?? []);
+}
+
 function pullRequests(name, value, args) {
+  if (serverName !== 'sourcecontrol') return value;
   const st = loadState();
+  const pulls = new Map([...fixturePulls(), ...(st.pulls ?? [])].map((p) => [pullKey(p), p]));
+  const repo = targetRepo(args);
   if (/create_pull_request/.test(name)) {
     const head = args.head ?? args.source ?? args.source_branch;
-    const open = st.pulls.find((p) => p.head?.name === head && p.state === 'open' && (!args.base || p.base?.name === args.base));
+    const open = [...pulls.values()].find((p) => pullRepo(p) === repo && p.head?.name === head && p.state === 'open' && (!args.base || p.base?.name === args.base));
     if (open) return open;
-    let index = Number(value.index) || 700; // the first one is the fixture's own number
-    while (st.pulls.some((p) => p.index === index)) index++;
+    let index = Number(value.index) || 700;
+    while (pulls.has(`${repo}#${index}`)) index++;
     const where = args.project && args.repository ? `${args.project}/${args.repository}` : null;
     const url = String(value.html_url || '').replace(/\/pulls\/\d+$/, `/pulls/${index}`);
     const pr = {
@@ -82,25 +101,36 @@ function pullRequests(name, value, args) {
     saveState({ ...st, pulls: [...st.pulls, pr] });
     return pr;
   }
-  if (/decline_pull_request/.test(name)) {
-    const pr = st.pulls.find((p) => p.index === Number(args.index ?? args.pull_index ?? args.id));
-    if (pr) {
-      pr.state = 'declined';
-      saveState(st);
-    }
-    return value;
+  const action = sourcecontrolAction.exec(name)?.[1];
+  if (action) {
+    if (value?.isError) return value;
+    const index = Number(args.pullRequestIndex ?? args.index ?? args.pull_index ?? args.id);
+    const key = `${repo}#${index}`;
+    const pr = pulls.get(key);
+    if (!pr) throw new Error(`pull request ${key} not found`);
+    if (action === 'get') return pr;
+    if (pr.state !== 'open') throw new Error(`pull request ${key} is not open`);
+    if (action === 'merge' && pr.mergeable === false) throw new Error(`pull request ${key} has conflicts`);
+    const updated = { ...pr, state: action === 'merge' ? 'merged' : 'declined', updated_at: new Date().toISOString() };
+    saveState({ ...st, pulls: [...st.pulls.filter((p) => pullKey(p) !== key), updated] });
+    return value ?? { index, state: updated.state };
   }
   if (!Array.isArray(value?.pulls)) return value;
-  // the host's project keys ignore case, like sourcecontrol's (an https clone says …/scm/proj/x, ssh …/PROJ/x)
-  const repoOf = (p) => !args.project || !args.repository || !p.html_url || String(p.html_url).toLowerCase().includes(`/${args.project}/${args.repository}/pulls/`.toLowerCase());
-  const want = (p) => repoOf(p) && (!args.head || p.head?.name === args.head) && (!args.state || String(p.state).toLowerCase() === String(args.state).toLowerCase());
-  const fixtureOnes = value.pulls.filter((p) => repoOf(p) && (!args.head || p.head?.name === args.head));
-  return { ...value, pulls: [...fixtureOnes, ...st.pulls.filter(want)] };
+  const state = String(args.state ?? 'all').toLowerCase();
+  const rows = [...pulls.values()].filter((p) =>
+    (!args.project || !args.repository || pullRepo(p) === repo) &&
+    (!args.head || p.head?.name === args.head) &&
+    (state === 'all' || (state === 'closed' ? p.state === 'merged' || p.state === 'declined' : p.state === state)));
+  const page = Number(args.page) || 1;
+  const size = Number(args.limit) || 100;
+  return { ...value, pagination: { current_page: page, per_page: size, total_pages: Math.ceil(rows.length / size), total_items: rows.length },
+    pulls: rows.slice((page - 1) * size, page * size) };
 }
 
 function fixtureTools() {
   const prefix = `${serverName}.`;
   const names = fs.readdirSync(fixtures).filter((n) => n.startsWith(prefix) && n.endsWith('.json')).map((n) => n.slice(prefix.length, -5).split('.')[0]);
+  if (serverName === 'sourcecontrol') names.push('git_get_pull_request', 'git_merge_pull_request', 'git_decline_pull_request');
   return [...new Set(names)].map((name) => ({ name, description: `fixture ${name}`, inputSchema: { type: 'object' } }));
 }
 
@@ -109,9 +139,9 @@ function fixtureCall(name, args = {}) {
   const spaced = args.space_code != null && variant != null && `${serverName}.${name}.${args.space_code}.${variant}.json`; // several spaces
   const file = [spaced, variant != null && `${serverName}.${name}.${variant}.json`, `${serverName}.${name}.json`]
     .filter(Boolean).map((n) => path.join(fixtures, n)).find((p) => fs.existsSync(p));
-  if (!file) throw new Error(`no fixture for ${name}`);
-  let value = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const generic = path.basename(file) === `${serverName}.${name}.json`;
+  if (!file && !(serverName === 'sourcecontrol' && sourcecontrolAction.test(name))) throw new Error(`no fixture for ${name}`);
+  let value = file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  const generic = file && path.basename(file) === `${serverName}.${name}.json`;
   if (generic && args.key) value = forKey(name, value, String(args.key));
   value = pullRequests(name, value, args);
   return value && Array.isArray(value.content) ? { isError: false, ...value } : { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, isError: false };

@@ -56,13 +56,19 @@ export function localCopyOf(url, repos) {
   try { segs = new URL(url).pathname.split('/').filter(Boolean).map(decodeURIComponent); } catch { return null; }
   for (let i = segs.length - 1; i >= 0; i--) {
     const name = segs[i].replace(/\.git$/i, '').toLowerCase();
-    const ws = repos.find((w) => w.name.toLowerCase() === name || path.basename(w.path).toLowerCase() === name);
-    if (!ws) continue;
+    const matches = repos.filter((w) => w.name.toLowerCase() === name || path.basename(w.path).toLowerCase() === name);
+    if (!matches.length) continue;
+    if (matches.length > 1) return null;
+    const ws = matches[0];
     const rest = segs.slice(i + 1);
     const at = rest.findIndex((x) => ['browse', 'blob', 'src', 'tree', 'raw'].includes(x));
     const file = at < 0 ? [] : rest[at] === 'browse' ? rest.slice(at + 1) : rest.slice(at + 2);
-    const local = path.join(ws.path, ...file);
-    return fs.existsSync(local) ? local : ws.path;
+    if (file.some((part) => part === '..' || /[\\/\0]/.test(part))) return null;
+    try {
+      const local = fs.realpathSync(path.join(ws.path, ...file));
+      const rel = path.relative(fs.realpathSync(ws.path), local);
+      return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel) ? local : null;
+    } catch { return null; }
   }
   return null;
 }

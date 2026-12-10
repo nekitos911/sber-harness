@@ -3,13 +3,13 @@ import { useEffect } from 'react'
 import { CheckCheck, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
 import { tryApi } from '../api'
 import { openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useFeature, useStore } from '../store'
-import { doneForReview, openEscalation, pendingCount, waitsForMe } from '../lib/pending'
+import { doneForReview, openEscalation, pendingCount, questionsForMe, settledAsk, waitsForMe } from '../lib/pending'
 import { ReworkPopover } from '../components/board/Rework'
 import { fullTime, NOTIFY_KIND, relTime } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import type { Notification, NotificationKind } from '../types'
-import { LinkButton, ReplyOptions } from '../components/chat/MessageItem'
-import { AskToolCard, isAskCard, MessageQuestion, PermissionCard, permissionSettled, questionSettled } from '../components/chat/Attention'
+import { LinkButton } from '../components/chat/MessageItem'
+import { PermissionCard, permissionSettled } from '../components/chat/Attention'
 import { ensureMessages } from '../ws'
 import { Loading } from '../components/bits'
 import type { Message, Session, Task } from '../types'
@@ -37,7 +37,7 @@ function WaitingForYou() {
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
   const notifications = useStore((s) => s.notifications)
-  const waiting = useMemo(() => sessions.filter(waitsForMe), [sessions])
+  const waiting = useMemo(() => sessions.filter((s) => waitsForMe(s) || questionsForMe(s)), [sessions])
   const done = useMemo(() => tasks.filter(doneForReview), [tasks])
   const escalations = useMemo(() => notifications.filter(openEscalation), [notifications])
   const n = waiting.length + done.length + escalations.length
@@ -122,18 +122,17 @@ function DoneItem({ t, s }: { t: Task; s?: Session }) {
 export function WaitingItem({ s }: { s: Session }) {
   useEffect(() => { ensureMessages(s.id) }, [s.id])
   const open = useStore((st) => {
-    const list: Message[] = st.messages[s.id] ?? []
+    const list: Message[] = [...(st.transcripts[s.id]?.refs ?? []), ...(st.messages[s.id] ?? [])]
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i]
-      if ((m.kind === 'permission' && m.permission && !permissionSettled(m.permission)) || (m.kind === 'question' && m.question && !questionSettled(m.question))) return m
-      if (m.kind === 'tool' && m.tool && isAskCard(m.tool)) return list.slice(i + 1).some((x) => x.kind === 'user') ? null : m
+      if (m.kind === 'permission' && m.permission && !permissionSettled(m.permission)) return m
     }
     return null
   })
   return (
     <div className="inbox-wait">
       <button type="button" className="chip" onClick={() => openSession(s.id)}>{s.title}</button>
-      {open ? (open.kind === 'permission' ? <PermissionCard m={open} /> : open.kind === 'tool' ? <AskToolCard m={open} /> : <MessageQuestion m={open} />)
+      {open ? <PermissionCard m={open} />
         : <span className="muted">{s.waitingFor === 'permission' ? 'ждёт разрешения' : s.waitingFor === 'auth' ? 'нужен вход в CLI' : 'ждёт ответа'}: откройте чат</span>}
     </div>
   )
@@ -154,7 +153,7 @@ export function InboxView() {
   const tasks = useStore((s) => s.tasks)
   // What «Ждёт меня» shows is not repeated in the feed: open escalations, requests of chats still waiting, finished tasks.
   const shownAbove = useMemo(() => {
-    const waiting = new Set(sessions.filter(waitsForMe).map((s) => s.id))
+    const waiting = new Set(sessions.filter((s) => waitsForMe(s) || questionsForMe(s)).map((s) => s.id))
     const done = new Set(tasks.filter(doneForReview).map((t) => t.id))
     return (n: Notification) => openEscalation(n)
       || ((n.kind === 'question' || n.kind === 'permission') && !!n.sessionId && waiting.has(n.sessionId))
@@ -202,12 +201,9 @@ function Item({ n }: { n: Notification }) {
   const session = useStore((s) => (n.sessionId ? s.sessions.find((x) => x.id === n.sessionId) : undefined))
   const task = useStore((s) => (n.taskId ? s.tasks.find((t) => t.id === n.taskId) : undefined))
   const now = useNow()
-  const [replying, setReplying] = useState(false)
-  const [text, setText] = useState('')
   const Icon = ICON[n.kind]
-  // a question can be answered from here only while its chat still waits for it: never a stale answer
-  const live = n.kind === 'question' && !n.read && !n.answered && !!session && session.waitingFor === 'answer'
-  const moot = (n.kind === 'question' || n.kind === 'permission') && !session?.waitingFor // its chat no longer waits for it: no «new» dot
+  const live = n.kind === 'question' && !n.answered && !!session && !session.archived
+  const moot = settledAsk(n, session ? [session] : [])
 
   const read = async () => {
     if (n.read) return
@@ -219,15 +215,6 @@ function Item({ n }: { n: Notification }) {
     if (session) openSession(session.id)
     else if (task) openTask(task.id)
   }
-  const reply = async () => {
-    if (!text.trim() || !n.sessionId) return
-    const res = await tryApi<{ queued: boolean }>('POST', `/sessions/${encodeURIComponent(n.sessionId)}/messages`, { text: text.trim() })
-    if (!res) return
-    setText('')
-    setReplying(false)
-    void read()
-  }
-
   return (
     <li className="inbox-item" data-unread={!n.read && !moot} data-kind={n.kind}>
       <Icon className="inbox-icon" aria-hidden />
@@ -241,34 +228,11 @@ function Item({ n }: { n: Notification }) {
           <time className="muted num" data-tip={fullTime(n.at)}>{relTime(n.at, now)}</time>
         </div>
         <button type="button" className="inbox-text" onClick={open} disabled={!session && !task}>{n.text}</button>
-        {live && n.options?.length ? <ReplyOptions options={n.options} to={n.sessionId!} onSent={() => void read()} /> : null}
         {n.link && <LinkButton href={n.link} />}
-        {replying ? (
-          <form className="inbox-reply" onSubmit={(e) => { e.preventDefault(); void reply() }}>
-            <textarea
-              className="textarea"
-              autoFocus
-              rows={2}
-              placeholder="Ответ агенту. Enter: отправить"
-              aria-label="Ответ агенту"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void reply() }
-                if (e.key === 'Escape') setReplying(false)
-              }}
-            />
-            <div className="row">
-              <button type="submit" className="btn btn-primary btn-sm" disabled={!text.trim()}>Ответить</button>
-              <button type="button" className="btn btn-sm" onClick={() => setReplying(false)}>Отмена</button>
-            </div>
-          </form>
-        ) : (
-          <div className="inbox-actions">
-            {live && <button type="button" className="btn btn-sm" onClick={() => setReplying(true)}>Ответить</button>}
-            {!n.read && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void read()}>Прочитано</button>}
-          </div>
-        )}
+        <div className="inbox-actions">
+          {live && <button type="button" className="btn btn-sm" onClick={open}>К вопросу в чате</button>}
+          {!n.read && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void read()}>Прочитано</button>}
+        </div>
       </div>
     </li>
   )

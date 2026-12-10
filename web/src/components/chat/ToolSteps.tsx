@@ -1,12 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, Eye, LoaderCircle, Pencil, Plug, Search, Sparkles, SquareTerminal, Wrench, X } from 'lucide-react'
-import { apiBlobUrl, qs } from '../../api'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Bot, Brain, Eye, LoaderCircle, Pencil, Plug, Search, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
+import { api, apiBlobUrl, errorText, qs } from '../../api'
 import { openSession, useFeature } from '../../store'
 import { basename } from '../../lib/format'
-import { mcpParts, obj, pathOf, runImages, toolKind } from '../../lib/toolRun'
+import { mcpParts, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, toolKind } from '../../lib/toolRun'
 import { emptyInput, fileEdit, summarizeInput } from '../../lib/toolcall'
 import { useElapsed } from '../../lib/live'
-import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
 import { DiffLines } from '../DiffLines'
@@ -47,19 +46,19 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
   const file = pathOf(t.input)
   const now = t.status === 'running' // «Читает» while it runs, «Прочитано» once done
   switch (toolKind(t.name)) {
-    case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : 'Прочитано'} <span className="mono">{file ? basename(file) : summarizeInput(t.input)}</span></> }
+    case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
     case 'edit': {
       const e = fileEdit(t.input)
-      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : 'Изменено'} <span className="mono">{file ? basename(file) : summarizeInput(t.input)}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
+      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : 'Изменено'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{String(input.command ?? input.cmd ?? (summarizeInput(t.input) || t.name))}</span> } // no arguments yet: at least the tool
-    case 'search': return { icon: <Search />, text: <>Поиск <span className="mono">{String(input.pattern ?? input.query ?? summarizeInput(t.input))}</span></> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellCommand(t.input).trim().replace(/\s*\r?\n\s*/g, ' ↵ ') || 'Команда'}</span> }
+    case 'search': return { icon: <Search />, text: <>Поиск <span className="mono">{safeToolText(String(input.pattern ?? input.query ?? summarizeInput(t.input)))}</span></> }
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
-      const args = JSON.stringify(t.input ?? {})
+      const args = safeToolInput(t.input)
       return { icon: <Plug />, text: <>{server && `${server} / `}{tool} <span className="mono muted">{args === '{}' ? '' : args.slice(0, 160)}</span></> }
     }
-    default: return { icon: <Wrench />, text: <><span className="mono">{t.name}</span> <span className="muted">{summarizeInput(t.input)}</span></> }
+    default: return { icon: <Wrench />, text: <><span className="mono">{t.name}</span> <span className="muted">{safeToolText(summarizeInput(t.input))}</span></> }
   }
 }
 
@@ -68,69 +67,101 @@ const subChat = (t: ToolCall) => t.subSessionId
   ?? (/(^|__)(worker_run|worker_start|agent)$/.test(t.name) && t.output ? /"sessionId"\s*:\s*"([^"]+)"/.exec(t.output)?.[1] ?? null : null)
 
 const editLines = (e: NonNullable<ReturnType<typeof fileEdit>>): DiffLine[] =>
-  e.lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: l.text, old: null, new: null }))
+  e.lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
 
-/** What was asked (a diff for edits, the command for shells, JSON otherwise), what came back, how long, ✓/✗. */
-function StepDetails({ t, ms }: { t: ToolCall; ms: number | null }) {
-  const [all, setAll] = useState(false)
+const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово' } as const
+
+function ToolOutput({ message, output, failed }: { message: Message; output: string; failed: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const [loaded, setLoaded] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const pending = useRef(false)
+  const tool = message.tool!
+  const text = loaded ?? output
+  const preview = text.slice(0, 6000).split('\n', 30).join('\n')
+  const long = text.length > preview.length || !!tool.outputTruncated
+  const showAll = async () => {
+    if (pending.current) return
+    if (!tool.outputTruncated || loaded != null) { setExpanded(true); return }
+    pending.current = true
+    setLoading(true)
+    setError('')
+    try {
+      const { output: raw } = await api<{ output: string | null }>('GET',
+        `/sessions/${encodeURIComponent(message.sessionId)}/messages/${encodeURIComponent(message.id)}/output`)
+      if (typeof raw !== 'string') throw new Error('Полный вывод недоступен')
+      setLoaded(toolKind(tool.name) === 'shell' ? shellDetails({ ...tool, output: raw }).output : safeToolText(raw))
+      setExpanded(true)
+    } catch (e) { setError(errorText(e)) }
+    finally { pending.current = false; setLoading(false) }
+  }
+  return <>
+    <pre tabIndex={0} aria-label="Вывод" data-error={failed}>{expanded ? text : preview}</pre>
+    {long && <button type="button" className="step-link" aria-expanded={expanded} disabled={loading}
+      onClick={() => expanded ? setExpanded(false) : void showAll()}>
+      {loading ? 'Загрузка…' : expanded ? 'Свернуть вывод' : 'Показать весь вывод'}
+    </button>}
+    {error && <span className="field-error" role="status">{error}</span>}
+  </>
+}
+
+function StepDetails({ message, output, status }: { message: Message; output: string; status: ToolCall['status'] }) {
+  const t = message.tool!
   const e = toolKind(t.name) === 'edit' ? fileEdit(t.input) : null
-  const input = obj(t.input)
-  const out = t.output ?? ''
-  const lines = out.split('\n')
   return (
     <div className="step-details">
-      {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${basename(e.file)}`} />
+      {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />
         : emptyInput(t.input)
-          ? <p className="muted tool-noinput">{t.status === 'running' ? 'аргументы ещё не пришли' : 'без аргументов'}</p>
-          : <pre>{toolKind(t.name) === 'shell' && typeof input.command === 'string' ? input.command : typeof t.input === 'string' ? t.input : JSON.stringify(t.input, null, 2)}</pre>}
-      {out && <pre data-error={t.status === 'error'}>{all ? out : lines.slice(0, 40).join('\n')}</pre>}
-      {!all && lines.length > 40 && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAll(true)}>Показать всё ({lines.length} строк)</button>}
-      <div className="step-foot muted">
-        {t.status === 'error' ? <><X className="tool-st" data-s="error" aria-hidden />ошибка</> : t.status === 'running' ? 'выполняется' : <><Check className="tool-st" aria-hidden />готово</>}
-        {ms !== null && ms >= 1000 && <span className="num"> · {dur(ms)}</span>}
-      </div>
+          ? <p className="muted tool-noinput">{status === 'running' ? 'Аргументы ещё не получены' : 'Без аргументов'}</p>
+          : <pre tabIndex={0} aria-label="Аргументы">{toolKind(t.name) === 'shell' ? shellCommand(t.input) || safeToolInput(t.input, true) : safeToolInput(t.input, true)}</pre>}
+      {output || t.outputTruncated
+        ? <ToolOutput message={message} output={output} failed={status === 'error'} />
+        : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
     </div>
   )
 }
 
-function StepRow({ m, next, live }: { m: Message; next?: Message; live: boolean }) {
+export function ToolStep({ m, standalone = false }: { m: Message; standalone?: boolean }) {
   const t = m.tool!
-  const running = t.status === 'running'
-  const sec = useElapsed(m.at, running && live)
-  const ms = next ? next.at - m.at : running ? sec * 1000 : null
-  const { icon, text } = stepLine(t)
+  const shell = toolKind(t.name) === 'shell'
+  const detail = shell ? shellDetails(t) : { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
+  const { status, exitCode, durationMs } = detail
+  const { icon, text } = stepLine({ ...t, status })
   const sub = subChat(t)
+  const running = status === 'running'
+  const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
+    ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)
+    : null
   return (
-    <div className="step" data-current={running || undefined} data-error={t.status === 'error' || undefined}>
+    <div className={standalone ? 'msg step step-standalone' : 'step'} data-mid={standalone ? undefined : m.id}
+      data-current={running || undefined} data-error={status === 'error' || undefined}>
       <Disclosure
         chevron="end"
         summary={<>
-          {running ? <LoaderCircle className="step-icon spinner" aria-label="выполняется" /> : <span className="step-icon" aria-hidden>{icon}</span>}
+          <span className="step-icon" aria-hidden>{running ? <LoaderCircle className="spinner" /> : icon}</span>
           <span className="step-text ellipsis">{text}</span>
-          {t.status === 'error' && <X className="tool-st" data-s="error" aria-label="ошибка" />}
+          <span className="step-meta">
+            <span className="step-status" data-status={status}>{STATUS[status]}</span>
+            {duration && <span className="num">{duration}</span>}
+            {exitCode !== undefined && <span className="num">Код {exitCode}</span>}
+          </span>
         </>}
       >
-        <StepDetails t={t} ms={ms} />
+        <StepDetails message={m} status={status} output={shell ? detail.output : safeToolText(detail.output)} />
       </Disclosure>
-      {/* its report stays one click away after it finished (the finished chat is archived, not lost) */}
       {sub && <button type="button" className="step-link" onClick={() => openSession(sub)}>Открыть чат субагента</button>}
     </div>
   )
 }
 
-/** Every step of a run in order, thoughts included; scrolls to the newest while running. */
+/** Expanded rows stay in transcript order, with independent disclosure for each result. */
 export function StepList({ msgs, live }: { msgs: Message[]; live: boolean }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const running = msgs.some((m) => m.tool?.status === 'running')
-  useLayoutEffect(() => {
-    const el = ref.current
-    if (el && running) el.scrollTop = el.scrollHeight
-  }, [msgs.length, running])
   return (
-    <div className="tool-steps" ref={ref}>
+    <div className="tool-steps">
       {msgs.map((m, i) => m.kind === 'thought'
-        ? <div key={m.id} className="step step-thought"><ThoughtBlock m={m} until={msgs[i + 1]?.at ?? (live ? null : m.at)} /></div>
-        : <StepRow key={m.id} m={m} next={msgs[i + 1]} live={live} />)}
+        ? <div key={m.id} className="step step-thought" data-mid={m.id}><ThoughtBlock m={m} until={msgs[i + 1]?.at ?? (live ? null : m.at)} /></div>
+        : <ToolStep key={m.id} m={m} />)}
     </div>
   )
 }

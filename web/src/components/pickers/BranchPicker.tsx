@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode }
 import { Check, Copy, GitBranch, GitBranchPlus } from 'lucide-react'
 import { api, ApiError, errorText, qs } from '../../api'
 import { toast, useFeature } from '../../store'
+import { gitActionKey } from '../../lib/agentGit'
+import { runAction, useActionJob } from '../../lib/jobs'
+import { copy } from '../WorktreeMenu'
 import { refreshGit } from '../../lib/git'
 import { relTime } from '../../lib/format'
 import { workspaceFor } from '../../lib/actions'
@@ -39,7 +42,8 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<Load>('loading')
   const [err, setErr] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  const job = useActionJob(gitActionKey(cwd))
+  const busy = !!job && !job.error
   const btn = useRef<HTMLButtonElement>(null)
   const supported = useFeature('branches')
 
@@ -56,22 +60,16 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
   }, [open, cwd])
 
   const checkout = async (name: string, create = false) => {
-    if (busy) return
-    setBusy(true)
-    setErr(null)
-    try {
+    return runAction(gitActionKey(cwd), create ? 'Создаём ветку' : 'Переключаем ветку', async () => {
+      setErr(null)
       const from = typeof data === 'object' && 'branches' in data ? data.current ?? undefined : undefined
-      await api('POST', '/git/checkout', create ? { cwd, branch: name, create: true, from } : { cwd, branch: name })
+      await api('POST', '/git/checkout', create ? { cwd, branch: name, create: true, from } : { cwd, branch: name }).catch((e) => { setErr(explain(e)); throw e })
       setOpen(false)
       toast(create ? `Создана ветка ${name}` : `Ветка: ${name}`, 'ok')
       refreshGit(cwd)
       const ws = workspaceFor(cwd)
       if (ws) void loadWorktrees(ws)
-    } catch (e) {
-      setErr(explain(e))
-    } finally {
-      setBusy(false)
-    }
+    }, { inline: true, confirmOutcome: true, onError: (message) => setErr((shown) => shown ?? message) })
   }
 
   const items = useMemo<ComboItem[]>(() => {
@@ -80,15 +78,15 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
       Number(b.current) - Number(a.current) || Number(a.remote) - Number(b.remote) || b.lastCommitAt - a.lastCommitAt)
     return list.map((b) => {
       const elsewhere = !b.current && !!b.worktree
-      const copy = (e: MouseEvent) => {
+      const copyName = (e: MouseEvent) => {
         e.stopPropagation()
-        void navigator.clipboard.writeText(b.name).then(() => toast('Имя ветки скопировано', 'ok'), () => undefined)
+        void copy(b.name, 'имя ветки')
       }
       return {
         key: `${b.remote ? 'r' : 'l'}:${b.name}`,
         text: b.name,
         group: b.current ? 'Текущая' : b.remote ? 'Только на сервере' : 'Локальные',
-        disabled: elsewhere,
+        disabled: elsewhere || !!job && !b.current,
         onSelect: () => (b.current ? setOpen(false) : void checkout(b.name)),
         node: (
           <>
@@ -102,7 +100,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
             {b.remote && <span className="tag-muted">origin</span>}
             {b.current && (
               <>
-                <button type="button" className="icon-btn icon-btn-sm option-action" aria-label={`Скопировать имя ${b.name}`} data-tip="Скопировать имя" onClick={copy}><Copy /></button>
+                <button type="button" className="icon-btn icon-btn-sm option-action" aria-label={`Скопировать имя ${b.name}`} data-tip="Скопировать имя" onClick={copyName}><Copy /></button>
                 <Check className="option-check" aria-hidden />
               </>
             )}
@@ -110,7 +108,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
         ),
       }
     })
-  }, [data])
+  }, [data, job])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] => {
     const name = q.trim().replace(/\s+/g, '-')
@@ -118,6 +116,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
     return [{
       key: `new:${name}`,
       text: name,
+      disabled: !!job,
       onSelect: () => void checkout(name, true),
       node: (
         <>
@@ -148,7 +147,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
             extra={extra}
             placeholder="Найти или создать ветку…"
             label="Ветки"
-            notice={(err || busy) && <p className={err ? 'combo-notice' : 'combo-progress'} role={err ? 'alert' : 'status'}>{err ?? 'Переключаем…'}</p>}
+            notice={(err || job) && <p className={err ? 'combo-notice' : 'combo-progress'} role={err || job?.error ? 'alert' : 'status'} aria-busy={busy || undefined}>{job?.error || err || `${job?.label}…`}</p>}
           />
         )}
       </Popover>

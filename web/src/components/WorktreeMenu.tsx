@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, SquareTerminal, Sun, Trash2 } from 'lucide-react'
-import { api, ApiError, errorText, tryApi } from '../api'
-import { closeDialog, getState, hasFeature, openDialog, setState, toast, upsert, useStore } from '../store'
-import { basename, COLUMNS, normPath, relTime } from '../lib/format'
+import { api, ApiError, errorText } from '../api'
+import { closeDialog, getState, hasFeature, openDialog, openWorktree, showPanel, setState, toast, upsert, useStore } from '../store'
+import { basename, COLUMNS, normPath } from '../lib/format'
 import { isMac } from '../lib/keys'
-import { newChat, newTerminal } from '../lib/actions'
+import { newChat, newTerminal, sessionActionKey } from '../lib/actions'
+import { runAction, useActionJob } from '../lib/jobs'
 import { loadWorktrees } from '../ws'
 import type { Task, TaskStatus, Workspace, Worktree } from '../types'
-import { Checkbox, Dialog, Input, Segmented, Textarea, type MenuItem } from './ui'
+import { Button, Checkbox, Dialog, Input, Segmented, Textarea, type MenuItem } from './ui'
 
 type BranchMode = 'no' | 'safe' | 'force'
 const BRANCH_OPTIONS = [
@@ -32,27 +33,37 @@ export const isUnread = (path: string) => readUnread().includes(normPath(path))
 
 // ---------- actions ----------
 
-export async function openFolder(cwd: string) {
-  if (await tryApi('POST', '/open', { cwd, target: 'explorer' })) toast(`Открываю папку ${basename(cwd)} в файловом менеджере`, 'info')
+export function openFolder(cwd: string) {
+  return openLocation('explorer', cwd)
 }
 
 export const REVEAL = isMac ? 'Показать в Finder' : /win/i.test(navigator.platform) ? 'Показать в проводнике' : 'Показать в файловом менеджере'
 
-/** A file from the chat: «file» — its own program (a program or a script: its folder instead); «reveal» — its folder, the file selected. */
+/** A program or script opens its containing folder. The API decides what the desktop can launch. */
 export function openFile(path: string, how: 'file' | 'reveal' = 'file', cwd?: string) {
-  void tryApi('POST', '/open', { path, target: how, ...(cwd ? { cwd } : {}) })
+  return openLocation(how, cwd, path)
 }
 
-/** Optimistic: pin/sleep/label show at once; the list is reloaded after (which also undoes a failed change). */
-async function patchMeta(workspaceId: string, path: string, meta: Partial<NonNullable<Worktree['meta']>>) {
-  setState((s) => ({ worktrees: { ...s.worktrees, [workspaceId]: (s.worktrees[workspaceId] ?? []).map((w) => (w.path === path ? { ...w, meta: { ...w.meta, ...meta } } : w)) } }))
-  await tryApi('PATCH', '/worktrees/meta', { path, ...meta })
-  void loadWorktrees(workspaceId)
+function openLocation(target: string, cwd?: string, path?: string) {
+  return runAction(`open:${target}:${cwd ?? ''}:${path ?? ''}`, path ? 'Открываем файл' : 'Открываем папку', async () => {
+    await api('POST', '/open', { target, cwd, path }, { timeoutMs: 30000 })
+    toast(path ? `Открытие запрошено: ${basename(path)}` : `Открытие запрошено: ${basename(cwd ?? '')}`, 'ok')
+  })
 }
 
-export const copy = (text: string, what: string) => {
-  void navigator.clipboard.writeText(text).then(() => toast(`Скопировано: ${what}`, 'ok'), () => toast('Буфер обмена недоступен', 'error'))
+const treeMetaKey = (path: string) => `tree-meta:${normPath(path)}`
+function patchMeta(workspaceId: string, path: string, meta: Partial<NonNullable<Worktree['meta']>>, onError?: (error: string) => void) {
+  return runAction(treeMetaKey(path), 'Сохраняем сведения о рабочем дереве', async () => {
+    const saved = await api<Worktree['meta']>('PATCH', '/worktrees/meta', { path, ...meta })
+    if (saved) setState((s) => ({ worktrees: { ...s.worktrees, [workspaceId]: (s.worktrees[workspaceId] ?? []).map((w) => w.path === path ? { ...w, meta: saved } : w) } }))
+    return true
+  }, { inline: !!onError, onError })
 }
+
+export const copy = (text: string, what: string) => runAction(`clipboard:${text}`, 'Копируем', async () => {
+  try { await navigator.clipboard.writeText(text) } catch { throw new Error('Буфер обмена недоступен') }
+  toast(`Скопировано: ${what}`, 'ok')
+}, { inline: true })
 
 /** Worktree context menu: the frequent actions first, the rare ones under «Ещё», delete last. */
 export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined, ide: boolean): MenuItem[] {
@@ -64,42 +75,46 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
   const more: MenuItem[] = [
     ...(canMeta ? [
       meta.sleeping
-        ? { label: 'Разбудить', icon: <Sun />, onSelect: () => void patchMeta(ws.id, wt.path, { sleeping: false }) }
-        : { label: 'Перевести в сон', icon: <Moon />, onSelect: () => void patchMeta(ws.id, wt.path, { sleeping: true }) },
+        ? { label: 'Разбудить', icon: <Sun />, actionKey: treeMetaKey(wt.path), onSelect: () => void patchMeta(ws.id, wt.path, { sleeping: false }) }
+        : { label: 'Перевести в сон', icon: <Moon />, actionKey: treeMetaKey(wt.path), onSelect: () => void patchMeta(ws.id, wt.path, { sleeping: true }) },
       meta.pinned
-        ? { label: 'Открепить', icon: <PinOff />, onSelect: () => void patchMeta(ws.id, wt.path, { pinned: false }) }
-        : { label: 'Закрепить', icon: <Pin />, onSelect: () => void patchMeta(ws.id, wt.path, { pinned: true }) },
+        ? { label: 'Открепить', icon: <PinOff />, actionKey: treeMetaKey(wt.path), onSelect: () => void patchMeta(ws.id, wt.path, { pinned: false }) }
+        : { label: 'Закрепить', icon: <Pin />, actionKey: treeMetaKey(wt.path), onSelect: () => void patchMeta(ws.id, wt.path, { pinned: true }) },
       { label: 'Изменить сведения…', icon: <Info />, onSelect: () => openDialog({ kind: 'wt-info', workspaceId: ws.id, path: wt.path }) },
     ] : []),
-    ...(task ? COLUMNS.map((c) => ({ label: `Статус задачи: ${c.label}${c.id === task.status ? ' ✓' : ''}`, icon: <ListChecks />, onSelect: () => void moveTask(task, c.id) })) : []),
-    ...(ide && canOpen ? [{ label: 'Открыть в IDE', icon: <Code />, onSelect: () => void tryApi('POST', '/open', { cwd: wt.path, target: 'ide' }) }] : []),
+    ...(task ? COLUMNS.map((c) => ({ label: `Статус задачи: ${c.label}${c.id === task.status ? ' ✓' : ''}`, icon: <ListChecks />, actionKey: `move-task:${task.id}`, onSelect: () => void moveTask(task, c.id) })) : []),
+    ...(ide && canOpen ? [{ label: 'Открыть в IDE', icon: <Code />, onSelect: () => void openLocation('ide', wt.path) }] : []),
     ...(wt.branch ? [{ label: 'Копировать ветку', icon: <ClipboardCopy />, onSelect: () => copy(wt.branch!, 'ветка') }] : []),
     { label: 'Копировать имя', icon: <ClipboardCopy />, onSelect: () => copy(meta.label || name, 'имя') },
     { label: 'Отметить непрочитанным', icon: <Mail />, onSelect: () => setUnread(wt.path, true) },
   ]
   return [
     ...(canOpen ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(wt.path) }] : []),
-    { label: 'Новый чат', icon: <MessageSquarePlus />, onSelect: () => void newChat(where) },
-    { label: 'Терминал', icon: <SquareTerminal />, onSelect: () => void newTerminal(where) },
+    { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where), onSelect: () => void newChat(where) },
+    { label: 'Показать файлы дерева', icon: <FolderOpen />, onSelect: () => { openWorktree(wt.path); showPanel('files') } },
+    { label: 'Терминал', icon: <SquareTerminal />, actionKey: sessionActionKey('terminal', where), onSelect: () => void newTerminal(where) },
     { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(wt.path, 'путь') },
     { label: 'Ещё', icon: <Ellipsis />, children: more },
     ...(!wt.main ? [{ label: 'Удалить рабочее дерево', icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
   ]
 }
 
-async function moveTask(task: Task, status: TaskStatus) {
-  const t = await tryApi<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null })
-  if (t) setState((s) => ({ tasks: upsert(s.tasks, t) }))
+function moveTask(task: Task, status: TaskStatus) {
+  return runAction(`move-task:${task.id}`, 'Меняем статус задачи', async () => {
+    const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null })
+    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
+  })
 }
 
 /** Project row menu. */
-export function projectMenu(ws: Workspace): MenuItem[] {
+export function projectMenu(ws: Workspace, reorder: MenuItem[] = []): MenuItem[] {
   return [
+    { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', { cwd: ws.path }), onSelect: () => void newChat({ cwd: ws.path, workspaceId: ws.id }) },
     ...(ws.isGit ? [{ label: 'Новое рабочее дерево…', icon: <GitBranchPlus />, onSelect: () => openDialog({ kind: 'worktree', workspaceId: ws.id }) }] : []),
     ...(hasFeature('open') ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(ws.path) }] : []),
+    ...reorder,
     ...(ws.isGit ? [{ label: 'Очистить рабочие деревья…', icon: <Trash2 />, onSelect: () => openDialog({ kind: 'wt-cleanup', workspaceId: ws.id }) }] : []),
     { label: 'Ещё', icon: <Ellipsis />, children: [
-      { label: 'Новый чат в основной копии', icon: <MessageSquarePlus />, onSelect: () => void newChat({ cwd: ws.path, workspaceId: ws.id }) },
       { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(ws.path, 'путь') },
     ] },
     ...(ws.kind !== 'root' ? [{ label: 'Убрать проект из списка…', icon: <FolderMinus />, danger: true, divider: true, onSelect: () => removeProject(ws) }] : []),
@@ -111,9 +126,12 @@ function removeProject(ws: Workspace) {
   openDialog({
     kind: 'confirm', danger: true, ok: 'Убрать проект', title: `Убрать проект ${ws.name} из списка?`,
     text: `Папка ${ws.path} и её рабочие деревья на диске не изменятся. Вернуть проект можно через «Добавить проект».`,
-    onConfirm: () => void tryApi('DELETE', `/workspaces/${encodeURIComponent(ws.id)}`).then((r) => {
-      if (r !== undefined) setState((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== ws.id) }))
-    }),
+    wait: true, onConfirm: async () => {
+      await api('DELETE', `/workspaces/${encodeURIComponent(ws.id)}`)
+      setState((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== ws.id) }))
+      toast(`Проект «${ws.name}» убран из списка`, 'ok')
+      return true
+    },
   })
 }
 
@@ -189,9 +207,18 @@ export function WorktreeInfoDialog({ workspaceId, path }: { workspaceId: string;
   const wt = useWorktree(workspaceId, path)
   const [label, setLabel] = useState(wt?.meta?.label ?? '')
   const [note, setNote] = useState(wt?.meta?.note ?? '')
+  const [error, setError] = useState<string | null>(null)
+  const busy = !!useActionJob(treeMetaKey(path))
   return (
-    <Dialog title="Сведения о рабочем дереве" submitLabel="Сохранить" onClose={closeDialog}
-      onSubmit={() => { void patchMeta(workspaceId, path, { label: label.trim(), note: note.trim() }); closeDialog() }}>
+    <Dialog title="Сведения о рабочем дереве" submitLabel="Сохранить" busy={busy} progress="Сохраняем…" lockWhileBusy onClose={closeDialog}
+      onSubmit={async () => {
+        setError(null)
+        if (await patchMeta(workspaceId, path, { label: label.trim(), note: note.trim() }, setError)) {
+          closeDialog()
+          toast('Сведения о рабочем дереве сохранены', 'ok')
+        }
+      }}>
+      {error && <p className="field-error" role="alert">{error}</p>}
       <p className="mono muted wt-path">{path}</p>
       <label className="field"><span>Название</span><Input autoFocus value={label} placeholder={wt?.branch ?? basename(path)} onChange={(e) => setLabel(e.target.value)} /></label>
       <label className="field"><span>Заметка</span><Textarea rows={3} value={note} placeholder="Зачем это дерево, что в нём проверяется" onChange={(e) => setNote(e.target.value)} /></label>
@@ -199,74 +226,133 @@ export function WorktreeInfoDialog({ workspaceId, path }: { workspaceId: string;
   )
 }
 
-/** A worktree is safe to clean when its task is done or its PR merged, nothing is uncommitted and nothing runs. */
-const cleanable = (w: Worktree) => (w.taskStatus === 'done' || w.pr?.state === 'merged') && (w.dirty ?? 0) === 0 && (w.running ?? 0) === 0
+type CleanupOperation = 'remove' | 'sleep'
+type CleanupRow = {
+  workspaceId: string; project?: string; path: string; branch?: string | null; label?: string | null
+  reasons: string[]; outcome?: 'removed' | 'hidden' | 'skipped' | 'failed'
+}
+type CleanupPreview = { id: string; operation: CleanupOperation; rows: CleanupRow[] }
 
-export function CleanupDialog({ workspaceId }: { workspaceId: string }) {
-  const ws = useStore((s) => s.workspaces.find((w) => w.id === workspaceId))
-  const list = useStore((s) => s.worktrees[workspaceId])
-  const tasks = useStore((s) => s.tasks)
-  const rows = useMemo(() => (list ?? []).filter((w) => !w.main), [list])
-  // opened from a folded project or the filters: its list may be missing or lack the git facts (dirty, ahead)
-  useEffect(() => { void loadWorktrees(workspaceId, true) }, [workspaceId])
-  // until the person ticks something, the safe ones as the list comes
-  const [choice, setPicked] = useState<Set<string> | null>(null)
-  const picked = choice ?? new Set(rows.filter(cleanable).map((w) => w.path))
-  const [branch, setBranch] = useState<BranchMode>('safe')
-  const [results, setResults] = useState<Record<string, string>>({})
-  const [busy, setBusy] = useState(false)
-  const now = Date.now()
+const cleanupOutcome = { removed: 'Удалено', hidden: 'Скрыто', skipped: 'Пропущено', failed: 'Ошибка' }
+const cleanupKey = (row: CleanupRow) => normPath(row.path)
 
-  const toggle = (p: string, on: boolean) => { const n = new Set(picked); if (on) n.add(p); else n.delete(p); setPicked(n) }
-  const run = async () => {
-    setBusy(true)
-    const out: Record<string, string> = {}
-    for (const p of picked) {
-      try {
-        await api('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees`, { path: p, deleteBranch: branch })
-        out[p] = 'удалено'
-      } catch (e) {
-        out[p] = e instanceof ApiError && e.status === 409 ? 'пропущено: есть несохранённая работа' : errorText(e)
-      }
-      setResults({ ...out })
-    }
-    setBusy(false)
-    setPicked(new Set())
-    void loadWorktrees(workspaceId)
+export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
+  const all = useStore((s) => s.workspaces)
+  const projects = useMemo(() => all.filter((w) => w.isGit && (!workspaceId || w.id === workspaceId)), [all, workspaceId])
+  const [inventory, setInventory] = useState<CleanupRow[] | null>(null)
+  const [missing, setMissing] = useState<string[]>([])
+  const [query, setQuery] = useState('')
+  const [selection, setSelection] = useState(new Set<string>())
+  const [preview, setPreview] = useState<CleanupPreview | null>(null)
+  const [results, setResults] = useState<CleanupRow[] | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const stage = useRef<HTMLHeadingElement>(null)
+  const titles = useRef(projects)
+  useEffect(() => {
+    let current = true
+    const sources = titles.current
+    void Promise.allSettled(sources.map((p) => api<Worktree[]>('GET', `/workspaces/${encodeURIComponent(p.id)}/worktrees`))).then((all) => {
+      if (!current) return
+      setMissing(sources.filter((_, i) => all[i].status === 'rejected').map((p) => p.name))
+      setInventory(all.flatMap((r, i) => r.status === 'fulfilled' ? r.value.filter((w) => !w.main && !w.orphan).map((w) => ({
+        workspaceId: sources[i].id, project: sources[i].name, path: w.path, branch: w.branch, label: w.meta?.label, reasons: [],
+      })) : []))
+    })
+    return () => { current = false }
+  }, [])
+
+  const visible = (inventory ?? []).filter((row) => [row.project, row.label, row.branch, row.path].some((v) => v?.toLowerCase().includes(query.trim().toLowerCase())))
+  const rows = results ?? preview?.rows ?? visible
+  const chosen = (inventory ?? []).filter((row) => selection.has(cleanupKey(row)))
+  const runnable = preview?.rows.filter((row) => !row.reasons.length).length ?? 0
+  const pending = results?.filter((row) => row.outcome === 'skipped' || row.outcome === 'failed') ?? []
+  useEffect(() => { if (preview || results) stage.current?.focus() }, [preview, results])
+
+  const mark = (row: CleanupRow, checked: boolean) => {
+    const next = new Set(selection)
+    if (checked && next.size < 150) next.add(cleanupKey(row))
+    else if (!checked) next.delete(cleanupKey(row))
+    setSelection(next)
   }
+  const checkRows = async (operation: CleanupOperation, selectionRows = chosen) => {
+    setBusy('Проверяем деревья…')
+    setError('')
+    try {
+      const result = await api<CleanupPreview>('POST', '/worktrees/cleanup/preview', { operation, rows: selectionRows.map(({ workspaceId, path }) => ({ workspaceId, path })) })
+      setPreview(result)
+      setResults(null)
+    } catch (e) { setError(errorText(e)) }
+    finally { setBusy(null) }
+  }
+  const run = async () => {
+    if (!preview) return
+    setBusy(preview.operation === 'remove' ? 'Удаляем деревья…' : 'Скрываем деревья…')
+    setError('')
+    try {
+      const result = await api<{ rows: CleanupRow[] }>('POST', '/worktrees/cleanup/apply', { id: preview.id })
+      setResults(result.rows)
+      const removed = new Set(result.rows.filter((row) => row.outcome === 'removed').map(cleanupKey))
+      if (removed.size) {
+        setInventory((rows) => rows?.filter((row) => !removed.has(cleanupKey(row))) ?? null)
+        setSelection((selected) => new Set([...selected].filter((key) => !removed.has(key))))
+      }
+      for (const id of new Set(result.rows.map((r) => r.workspaceId))) void loadWorktrees(id)
+    } catch (e) { setError(errorText(e)) }
+    finally { setBusy(null) }
+  }
+  const back = () => { setPreview(null); setResults(null); setError('') }
+  const groups = [...new Map(rows.map((r) => [r.workspaceId, r.project ?? r.workspaceId]))]
+  const submitLabel = results ? (pending.length ? 'Проверить оставшиеся' : 'Готово') : preview
+    ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})` : 'Проверить выбранные'
 
   return (
-    <Dialog title={`Очистить рабочие деревья ${ws?.name ?? ''}`} submitLabel={busy ? 'Удаляем…' : `Удалить выбранные (${picked.size})`} danger wide
-      busy={busy} disabled={!picked.size} onClose={closeDialog} onSubmit={() => void run()}>
-      <p className="field-hint">Отмечены деревья, чья задача готова или PR влит, без незакоммиченных изменений и работающих агентов.</p>
-      {!list ? <p className="muted">Загрузка…</p> : !rows.length ? <p className="muted">Кроме основной копии деревьев нет.</p> : (
-        <div className="cleanup" role="table" aria-label="Рабочие деревья">
-          {rows.map((w) => {
-            const task = tasks.find((t) => t.id === w.taskId)
-            const res = results[w.path]
-            return (
-              <div key={w.path} className="cleanup-row" role="row" data-done={res === 'удалено' || undefined}>
-                <Checkbox checked={picked.has(w.path)} disabled={!!res} onChange={(v) => toggle(w.path, v)}>
-                  <span className="mono">{w.meta?.label || w.branch || basename(w.path)}</span>
-                </Checkbox>
-                <span className="muted">{task ? `${task.externalId ?? task.id} · ${COLUMNS.find((c) => c.id === task.status)?.label ?? ''}` : 'нет'}</span>
-                <span>{w.pr ? <span className="pr-state" data-state={w.pr.state}>PR {w.pr.state === 'merged' ? 'влит' : w.pr.state === 'open' ? 'открыт' : 'отклонён'}</span> : <span className="muted">нет PR</span>}</span>
-                <span className="cleanup-badges">
-                  {(w.meta?.createdBy ?? w.createdBy) === 'agent' && <span className="chip">агент</span>}
-                  {(w.dirty ?? 0) > 0 && <span className="chip chip-run">{w.dirty} изм.</span>}
-                  {(w.ahead ?? 0) > 0 && <span className="chip">↑{w.ahead}</span>}
-                  {(w.running ?? 0) > 0 && <span className="chip chip-run">работает</span>}
-                </span>
-                <span className="muted num">{w.lastActivityAt ? relTime(w.lastActivityAt, now) : ''}</span>
-                {res && <span className={res === 'удалено' ? 'cleanup-ok' : 'field-error'}>{res}</span>}
+    <Dialog title={workspaceId && projects[0] ? `Рабочие деревья · ${projects[0].name}` : 'Рабочие деревья всех проектов'}
+      submitLabel={submitLabel} cancelLabel="Закрыть" wide busy={!!busy} lockWhileBusy progress={busy}
+      danger={!results && preview?.operation === 'remove'} disabled={!results && (preview ? !runnable : !chosen.length)}
+      onClose={closeDialog} onSubmit={() => results ? pending.length ? void checkRows(preview!.operation, pending) : closeDialog() : preview ? void run() : void checkRows('remove')}
+      extraAction={results || preview ? <Button disabled={!!busy} onClick={back}>К выбору</Button>
+        : <Button disabled={!!busy || !chosen.length} onClick={() => void checkRows('sleep')}>Проверить скрытие</Button>}>
+      <div className="cleanup-body">
+        {!preview && !results && <div className="cleanup-tools">
+          <label className="field"><span>Найти дерево</span><Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Проект, ветка или путь" data-initial-focus /></label>
+          <div className="row cleanup-toolbar">
+            <Button size="sm" disabled={!!busy || !visible.length} onClick={() => setSelection(new Set([...selection, ...visible.map(cleanupKey)].slice(0, 150)))}>Выбрать видимые</Button>
+            {selection.size > 0 && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setSelection(new Set())}>Снять выбор</Button>}
+            <span className="muted" role="status">Выбрано {selection.size}{selection.size === 150 ? ' из 150 за раз' : ''}</span>
+          </div>
+          <p>Перед удалением проверьте список. Ветки и история чатов сохраняются.</p>
+        </div>}
+        {preview && <div className="cleanup-stage">
+          <h3 ref={stage} tabIndex={-1}>{results ? 'Результаты операции' : preview.operation === 'remove' ? 'Проверка перед удалением' : 'Проверка перед скрытием'}</h3>
+          {!results && <p>{runnable} из {preview.rows.length} можно {preview.operation === 'remove' ? 'удалить' : 'скрыть'}.</p>}
+          {preview.operation === 'remove' && (results ?? preview.rows).some((r) => r.reasons.length > 0) && (
+            <Button size="sm" disabled={!!busy} onClick={() => void checkRows('sleep', (results ?? preview.rows).filter((r) => r.reasons.length > 0))}>Проверить скрытие остальных</Button>
+          )}
+          {preview.operation === 'sleep' && !results && <p>Папки и файлы останутся на диске. Показать деревья снова можно в боковой панели.</p>}
+        </div>}
+        {missing.length > 0 && <p role="status">Не удалось загрузить: {missing.join(', ')}</p>}
+        {error && <p className="field-error" role="alert">{error}</p>}
+        {!inventory && <p role="status">Загружаем проекты…</p>}
+        {!!inventory && !rows.length && <p>{query ? 'По этому запросу деревьев нет.' : 'Дополнительных рабочих деревьев нет.'}</p>}
+        {groups.map(([id, project]) => <section key={id} className="cleanup-project" aria-label={project}>
+          <h3>{project}</h3>
+          <ul className="cleanup-list">
+            {rows.filter((row) => row.workspaceId === id).map((row) => <li className="cleanup-entry" key={cleanupKey(row)}>
+              <div className="cleanup-identity">
+                {preview ? <strong>{row.label || row.branch || basename(row.path)}</strong> : (
+                  <Checkbox checked={selection.has(cleanupKey(row))} disabled={!!busy || (!selection.has(cleanupKey(row)) && selection.size >= 150)}
+                    onChange={(on) => mark(row, on)}>{row.label || row.branch || basename(row.path)}</Checkbox>
+                )}
+                <span className="mono muted">{row.path}</span>
               </div>
-            )
-          })}
-        </div>
-      )}
-      <div className="field">
-        <span>Ветки</span>
-        <Segmented label="Что сделать с ветками" value={branch} onChange={setBranch} options={BRANCH_OPTIONS} />
+              {preview && <div className="cleanup-verdict" data-outcome={row.outcome}>
+                <strong>{row.outcome ? cleanupOutcome[row.outcome] : row.reasons.length ? 'Недоступно' : preview.operation === 'sleep' ? 'Можно скрыть' : 'Можно удалить'}</strong>
+                {row.reasons.length > 0 && <ul>{row.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
+              </div>}
+            </li>)}
+          </ul>
+        </section>)}
       </div>
     </Dialog>
   )

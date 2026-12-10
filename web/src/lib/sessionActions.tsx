@@ -1,21 +1,95 @@
 import { Archive, ArchiveRestore, Pencil, Pin, PinOff, Square, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../api'
-import { closeSessionTab, getState, hasFeature, openDialog, setState, toast, upsertSession, without } from '../store'
-import type { MenuItem } from '../components/ui'
+import { closeSessionTab, closeTab, dirtyKey, getState, hasFeature, openDialog, openSession, setState, tabKey, toast, upsertSession, without, wtKey, type Tab } from '../store'
+import { runAction, useActionJob } from './jobs'
+import { loadDraft, saveDraft } from './draft'
+import { Button, type MenuItem } from '../components/ui'
 import type { Session } from '../types'
 import { cliLive } from './sessionState'
+
+export function requestCloseTabs(cwd: string, keys: string[], onClosed?: () => void) {
+  const state = getState()
+  const tabs = state.wt[wtKey(cwd)]?.tabs.filter((tab) => keys.includes(tabKey(tab))) ?? []
+  if (!tabs.length) return
+  const terminalOf = (tab: Tab) => tab.kind === 'session'
+    ? state.sessions.find((session) => session.id === tab.id && session.kind === 'terminal')
+    : undefined
+  const dirty = tabs.some((tab) => state.dirty[dirtyKey(cwd, tabKey(tab))])
+  const runningTerminal = tabs.some((tab) => {
+    const terminal = terminalOf(tab)
+    return terminal && terminal.status !== 'exited'
+  })
+  const close = async () => {
+    const terminals: Session[] = []
+    for (const tab of tabs) {
+      const terminal = terminalOf(tab)
+      if (terminal) { terminals.push(terminal); continue }
+      if (tab.kind === 'session' && state.sessions.some((s) => s.id === tab.id && s.status === 'running') &&
+          !loadDraft<boolean>('hint:close-running')) {
+        saveDraft('hint:close-running', true)
+        toast('Агент продолжает работать: сессия в боковой панели')
+      }
+      closeTab(cwd, tabKey(tab), true)
+    }
+    const failures: string[] = []
+    for (const terminal of terminals) {
+      if (!getState().sessions.some((s) => s.id === terminal.id)) continue
+      try {
+        await api('DELETE', `/sessions/${encodeURIComponent(terminal.id)}?force=1`)
+        closeSessionTab(terminal.id)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) closeSessionTab(terminal.id)
+        else failures.push(errorText(e))
+      }
+    }
+    if (failures.length) throw new Error(failures.join(' · '))
+    onClosed?.()
+    return true
+  }
+  if (!dirty && !runningTerminal) {
+    void close().catch((e) => toast(errorText(e), 'error'))
+    return
+  }
+  openDialog({
+    kind: 'confirm', danger: true,
+    title: tabs.length > 1 ? 'Закрыть вкладки?' : runningTerminal ? 'Закрыть терминал?' : 'Закрыть без сохранения?',
+    text: [
+      dirty && 'Несохранённые изменения в файлах пропадут.',
+      runningTerminal && 'Оболочки и всё, что в них запущено, завершатся.',
+    ].filter(Boolean).join(' '),
+    ok: tabs.length > 1 ? 'Закрыть вкладки' : runningTerminal ? 'Закрыть терминал' : 'Закрыть без сохранения',
+    wait: true, onConfirm: close,
+  })
+}
 
 /** Why delete / archive are off while GigaCode writes this chat in a terminal (the menus' tooltip, the toast). */
 export const CLI_LIVE_TIP = 'Этот чат сейчас ведёт GigaCode в терминале — удалить или убрать в архив можно, когда он закончит'
 
 /** «Переподключить MCP»: a new agent process (its MCP servers start again) on the same CLI session — context kept. */
-export async function reconnectMcp(s: Pick<Session, 'id'>) {
-  if ((await tryApi<unknown>('POST', `/sessions/${encodeURIComponent(s.id)}/restart`, { keepContext: true })) !== undefined)
-    toast('Агент перезапускается: MCP-серверы подключатся заново, контекст чата сохранится', 'ok')
+export function reconnectMcp(s: Pick<Session, 'id'>) {
+  return runAction(`restart:${s.id}`, 'Переподключаем MCP в чате', async () => {
+    await api('POST', `/sessions/${encodeURIComponent(s.id)}/restart`, { keepContext: true })
+    toast('Агент перезапускается. Контекст чата сохранится', 'ok')
+  }, { confirmOutcome: true })
 }
 
 /** «Новая сессия CLI» (was «Сбросить статус»): a fresh CLI session; the transcript stays, the agent's memory of it does not. */
-export const newCliSession = (s: Pick<Session, 'id'>) => void tryApi('POST', `/sessions/${encodeURIComponent(s.id)}/restart`)
+export function continueInNewChat(s: Session, branch = false) {
+  return runAction(`continue:${s.id}:${branch}`, branch ? 'Создаём ответвление чата' : 'Создаём продолжение чата', async () => {
+    const next = await api<Session>('POST', `/sessions/${encodeURIComponent(s.id)}/continue-in-new-chat`, branch ? { branch: true } : undefined)
+    if (next) {
+      setState((st) => ({ sessions: upsertSession(st.sessions, next) }))
+      openSession(next.id)
+    }
+  }, { confirmOutcome: true })
+}
+
+export const newCliSession = (s: Pick<Session, 'id'>) =>
+  runAction(`restart:${s.id}`, 'Перезапускаем сессию CLI', async () => {
+    const state = await api<Session>('POST', `/sessions/${encodeURIComponent(s.id)}/restart`)
+    if (state.status !== 'idle') throw new Error('Сессию CLI можно сменить после окончания хода')
+    toast('Следующее сообщение начнёт новую сессию CLI', 'ok')
+  }, { confirmOutcome: true })
 export const NEW_CLI_SESSION_TIP = 'Новый процесс и новая сессия CLI: история в чате останется, но агент забудет весь разговор. Чтобы только перезапустить MCP-серверы, есть «Переподключить MCP»'
 
 /** Still working: a turn running, or the CLI shutting down after its answer. */
@@ -76,7 +150,17 @@ export async function archiveMany(list: Session[]) {
   toast(done ? `В архиве: ${done}${skipped ? ` · пропущено ${skipped} (работают или заняты)` : ''} — вернуть можно в «Архив»` : 'Ничего не убрано: эти чаты работают или заняты', done ? 'ok' : 'info')
 }
 
-export const stopSession = (s: Session) => void tryApi('POST', `/sessions/${encodeURIComponent(s.id)}/stop`)
+export const stopSession = (s: Pick<Session, 'id'>) => runAction(`stop:${s.id}`, 'Останавливаем сессию', async () => {
+  await api('POST', `/sessions/${encodeURIComponent(s.id)}/stop`)
+  toast('Команда остановки принята', 'ok')
+})
+
+export function StopSessionButton({ sessionId, danger }: { sessionId: string; danger?: boolean }) {
+  const busy = !!useActionJob(`stop:${sessionId}`)
+  return <Button size="sm" variant={danger ? 'danger' : 'secondary'} icon={<Square />} busy={busy} onClick={() => void stopSession({ id: sessionId })}>
+    {busy ? 'Останавливаем…' : 'Остановить'}
+  </Button>
+}
 
 /** Delete with its history. Called from the confirm dialog, so a working one is stopped by the server (?force=1). */
 export async function deleteSession(s: Session) {
@@ -91,8 +175,9 @@ export async function deleteSession(s: Session) {
 export function sessionMenu(s: Session, rename?: () => void): MenuItem[] {
   const lock = cliLive(s, Date.now()) ? { disabled: true, tip: CLI_LIVE_TIP } : {} // built when the menu opens: fresh enough
   return [
+    ...(s.kind === 'chat' && !s.virtual && !isLive(s) ? [{ label: 'Создать отдельное ответвление', onSelect: () => void continueInNewChat(s, true), ...lock }] : []),
     ...(rename ? [{ label: 'Переименовать', icon: <Pencil />, onSelect: rename }] : []),
-    ...(s.status === 'running' ? [{ label: 'Остановить', icon: <Square />, onSelect: () => stopSession(s) }] : []),
+    ...(s.status === 'running' ? [{ label: 'Остановить', icon: <Square />, actionKey: `stop:${s.id}`, onSelect: () => stopSession(s) }] : []),
     ...(hasFeature('pin') && !s.archived && !s.virtual
       ? [s.pinnedAt ? { label: 'Открепить', icon: <PinOff />, onSelect: () => void pinSession(s, false) } : { label: 'Закрепить вверху', icon: <Pin />, onSelect: () => void pinSession(s, true) }]
       : []),

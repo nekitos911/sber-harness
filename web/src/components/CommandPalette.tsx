@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, FileText, FolderOpen, GitPullRequest, FolderPlus, GitBranchPlus, Inbox, MessageSquare, Moon, PanelLeft, PanelRight, Settings, SquareKanban, SquareTerminal } from 'lucide-react'
 import { getState, hasFeature, openDialog, openScreen, openSession, openTask, setState, useStore } from '../store'
+import { useActionJob } from '../lib/jobs'
 import { StatusIcon } from './bits'
-import { currentWhere, newChat, newTerminal } from '../lib/actions'
+import { currentWhere, newChat, newTerminal, sessionActionKey } from '../lib/actions'
 
 const dialogWhere = () => {
   const w = currentWhere()
@@ -13,6 +14,10 @@ interface Command { id: string; label: string; hint?: string; icon: ReactNode; r
 
 export function CommandPalette({ onClose }: { onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const where = currentWhere()
+  const chatJob = useActionJob(sessionActionKey('chat', where))
+  const termJob = useActionJob(sessionActionKey('terminal', where))
+  const jobFor = (id: string) => id === 'chat' ? chatJob : id === 'term' ? termJob : undefined
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
   const [q, setQ] = useState('')
@@ -53,7 +58,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const current = Math.min(index, shown.length - 1)
 
   const run = (c: Command | undefined) => {
-    if (!c) return
+    if (!c || jobFor(c.id)) return
     onClose()
     c.run()
   }
@@ -79,7 +84,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') { e.preventDefault(); setIndex((current + 1) % Math.max(1, shown.length)) }
           if (e.key === 'ArrowUp') { e.preventDefault(); setIndex((current - 1 + shown.length) % Math.max(1, shown.length)) }
-          if (e.key === 'Enter') { e.preventDefault(); run(shown[current]) }
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); run(shown[current]) }
         }}
       />
       <div className="palette-list" id="palette-list" role="listbox">
@@ -89,13 +94,16 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
             id={`cmd-${i}`}
             role="option"
             aria-selected={i === current}
+            aria-disabled={!!jobFor(c.id) || undefined}
+            aria-busy={!!jobFor(c.id) && !jobFor(c.id)?.error || undefined}
             className="palette-item"
             onMouseMove={() => setIndex(i)}
             onClick={() => run(c)}
           >
             {c.icon}
             <span className="ellipsis grow">{c.label}</span>
-            {c.hint && <span className="muted mono">{c.hint}</span>}
+            {jobFor(c.id) ? <span className="muted">{jobFor(c.id)?.error ? "Проверьте результат" : jobFor(c.id)?.label + "…"}</span>
+              : c.hint && <span className="muted mono">{c.hint}</span>}
           </div>
         ))}
         {shown.length === 0 && <p className="muted" style={{ padding: 12 }}>Ничего не найдено</p>}

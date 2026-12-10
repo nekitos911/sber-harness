@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { Transcript } from './transcript.js';
 
 const DEBOUNCE_MS = 200; // contract: <= 250 ms (a journal append; whole files at the turn end)
 const DB_EVERY_MS = 1000; // db.json changes with every agent event: rewritten at most once a second
@@ -15,7 +16,7 @@ export const TERM_LOG_MAX = 2 * 1024 * 1024;
 const BAK_EVERY_MS = 10000; // the .bak is the last good copy, refreshed at most this often (big transcripts stream)
 const bakAt = new Map(); // file -> last backup time
 
-export function writeAtomic(file, data, backup = false) {
+export function writeAtomic(file, data, backup = false, strict = false) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, data);
   if (backup && Date.now() - (bakAt.get(file) || 0) >= BAK_EVERY_MS) {
@@ -26,13 +27,9 @@ export function writeAtomic(file, data, backup = false) {
   }
   try {
     fs.renameSync(tmp, file);
-  } catch {
-    // Windows: rename fails while another process (AV, indexer) holds the target; plain write still keeps the data.
-    try {
-      fs.writeFileSync(file, data);
-    } finally {
-      fs.rmSync(tmp, { force: true });
-    }
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e; // keep the previous complete file; flush retries a sharing violation
   }
 }
 
@@ -75,14 +72,7 @@ export function createStore(dataDir) {
     writeAtomic(tokenFile, token);
   }
 
-  const transcripts = new Map(); // sid -> Message[]
-  // per-message JSON: a streaming update re-serializes one message, not a whole 5k-message transcript
-  const msgJson = new WeakMap(); // message object -> its JSON (dropped by putMessage)
-  const transcriptJson = (list) => `[${list.map((m) => {
-    let j = msgJson.get(m);
-    if (j === undefined) msgJson.set(m, (j = JSON.stringify(m)));
-    return j;
-  }).join(',')}]`;
+  const transcripts = new Map();
   const termLogs = new Map(); // sid -> string (ring)
   const dirty = new Set(); // 'db' | 't:<sid>' | 'term:<sid>'
   let timer = null;
@@ -91,7 +81,7 @@ export function createStore(dataDir) {
   const fileFor = (key) => {
     if (key === 'db') return [dbFile, () => JSON.stringify(db)]; // compact: rewritten often while agents stream
     const [kind, sid] = key.split(':');
-    if (kind === 't') return [path.join(dataDir, 'transcripts', `${sid}.json`), () => transcriptJson(transcripts.get(sid) || [])];
+    if (kind === 't') return [path.join(dataDir, 'transcripts', `${sid}.json`), () => transcripts.get(sid).snapshot()];
     return [path.join(dataDir, 'terms', `${sid}.log`), () => termLogs.get(sid) || ''];
   };
 
@@ -125,8 +115,11 @@ export function createStore(dataDir) {
           continue;
         }
         if (kind === 't' && !full && fs.existsSync(file) && (journalSize.get(sid) || 0) < JOURNAL_MAX) {
-          const lines = [...(changed.get(sid)?.values() ?? [])].map((m) => `${msgJson.get(m) ?? JSON.stringify(m)}\n`).join('');
+          const transcript = transcripts.get(sid);
+          const separator = transcript.needsSeparator ? '\n' : '';
+          const lines = separator + [...(changed.get(sid)?.values() ?? [])].map((m) => `${transcript.record(m)}\n`).join('');
           fs.appendFileSync(journalOf(sid), lines);
+          transcript.needsSeparator = false;
           journalSize.set(sid, (journalSize.get(sid) || 0) + Buffer.byteLength(lines));
         } else if (kind === 'term' && !full && fs.existsSync(file) && (termSize.get(sid) || 0) + (termTail.get(sid) || '').length < TERM_LOG_MAX * 2) {
           fs.appendFileSync(file, termTail.get(sid) || '');
@@ -135,9 +128,8 @@ export function createStore(dataDir) {
           const text = data();
           writeAtomic(file, text, kind !== 'term');
           if (kind === 't') {
-            // shortcut: a crash between these two lines replays older versions over the new file (a message shows older
-            // streamed text); a sequence number per line would close it if it ever matters
             fs.rmSync(journalOf(sid), { force: true });
+            transcripts.get(sid).needsSeparator = false;
             journalSize.delete(sid);
           }
           if (kind === 'term') termSize.set(sid, text.length);
@@ -162,27 +154,20 @@ export function createStore(dataDir) {
   }
 
   let keepLoaded = () => false; // sessions.js: a transcript with a running turn is never evicted
-  function messages(sid) {
-    let list = transcripts.get(sid);
-    if (list) {
+  function getTranscript(sid) {
+    let transcript = transcripts.get(sid);
+    if (transcript) {
       transcripts.delete(sid); // Map order = least recently used first
     } else {
-      list = readJson(path.join(dataDir, 'transcripts', `${sid}.json`), [], restoredNotice);
-      // the journal's messages, newest version last (a line cut off by a crash is skipped)
+      const snapshot = readJson(path.join(dataDir, 'transcripts', `${sid}.json`), [], restoredNotice);
       let journal = '';
-      try { journal = fs.readFileSync(journalOf(sid), 'utf8'); } catch {}
-      for (const line of journal.split('\n')) {
-        let m;
-        try { m = JSON.parse(line); } catch { continue; }
-        const i = list.findLastIndex((x) => x.id === m.id);
-        if (i >= 0) list[i] = m;
-        else list.push(m);
-      }
+      try { journal = fs.readFileSync(journalOf(sid), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      transcript = new Transcript(snapshot, journal);
       if (journal) journalSize.set(sid, Buffer.byteLength(journal));
       setTimeout(evict, 0).unref?.(); // not now: the caller holds this list
     }
-    transcripts.set(sid, list);
-    return list;
+    transcripts.set(sid, transcript);
+    return transcript;
   }
 
   /** At most MAX_LOADED transcripts stay in memory: the least recently used, saved and idle ones go. */
@@ -205,18 +190,29 @@ export function createStore(dataDir) {
     token,
     dataDir,
     save: () => mark('db'),
+    commitDb() {
+      writeAtomic(dbFile, JSON.stringify(db), true, true);
+      dbAt = Date.now();
+      dirty.delete('db');
+    },
+    commitTranscript(sid, compare) {
+      const transcript = getTranscript(sid);
+      if (compare) transcript.sort(compare);
+      const file = path.join(dataDir, 'transcripts', `${sid}.json`);
+      writeAtomic(file, transcript.snapshot(), true, true);
+      fs.rmSync(journalOf(sid), { force: true });
+      journalSize.delete(sid);
+      changed.delete(sid);
+      dirty.delete(`t:${sid}`);
+    },
     set onNotice(fn) { onNotice = fn; },
     set keepLoaded(fn) { keepLoaded = fn; },
     loadedTranscripts: () => transcripts.size,
     flush: () => flush(true),
-    messages,
+    messages: (sid) => getTranscript(sid).messages,
+    messageIndex: (sid, id) => getTranscript(sid).entries.get(id)?.index ?? -1,
     putMessage(sid, msg) {
-      const list = messages(sid);
-      msgJson.delete(msg); // updated in place while streaming
-      let i = list.length - 1; // updates are almost always to the newest messages
-      while (i >= 0 && list[i].id !== msg.id) i--;
-      if (i >= 0) list[i] = msg;
-      else list.push(msg);
+      getTranscript(sid).put(msg);
       if (!changed.has(sid)) changed.set(sid, new Map());
       changed.get(sid).set(msg.id, msg);
       mark(`t:${sid}`);

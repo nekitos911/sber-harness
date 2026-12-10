@@ -60,9 +60,9 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
 
 // ---------- switch, checkbox ----------
 
-export function Switch({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
+export function Switch({ checked, onChange, label, disabled, busy }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; busy?: boolean }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} className="switch" disabled={disabled} onClick={() => onChange(!checked)}>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} className="switch" disabled={disabled || busy} aria-busy={busy || undefined} onClick={() => onChange(!checked)}>
       <span className="switch-thumb" aria-hidden />
     </button>
   )
@@ -83,7 +83,7 @@ export function Checkbox({ checked, onChange, children, disabled }: { checked: b
 export interface Segment<T extends string> { value: T; label: ReactNode; hint?: string; tone?: 'access' }
 
 /** Radio group drawn as joined buttons; arrows move the selection like native radios. */
-export function Segmented<T extends string>({ value, options, onChange, label, size = 'md', disabled }: { value: T; options: Segment<T>[]; onChange: (v: T) => void; label: string; size?: 'sm' | 'md'; disabled?: boolean }) {
+export function Segmented<T extends string>({ value, options, onChange, label, size = 'md', disabled, initialFocus }: { value: T; options: Segment<T>[]; onChange: (v: T) => void; label: string; size?: 'sm' | 'md'; disabled?: boolean; initialFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const onKey = (e: KeyboardEvent) => {
     const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
@@ -102,6 +102,7 @@ export function Segmented<T extends string>({ value, options, onChange, label, s
           type="button"
           role="radio"
           aria-checked={o.value === value}
+          data-initial-focus={initialFocus && o.value === value ? true : undefined}
           tabIndex={o.value === value ? 0 : -1}
           data-tone={o.tone}
           data-tip={o.hint}

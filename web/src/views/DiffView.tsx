@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
-import { FileText, RefreshCw } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { FileText } from 'lucide-react'
 import { api, errorText, qs } from '../api'
-import { openTab, useStore, wtKey } from '../store'
-import { PR_STATE } from '../lib/pr'
-import { parseDiff, type DiffFile } from '../lib/diff'
-import { plural } from '../lib/format'
+import { getState, openTab, useStore, type Tab } from '../store'
+import { loadPr, PR_STATE, usePr } from '../lib/pr'
+import { parseDiff, type DiffFile, type DiffLine } from '../lib/diff'
+import { fullTime, plural } from '../lib/format'
+import { fileEdit } from '../lib/toolcall'
+import type { Message } from '../types'
+import { editLines } from '../components/chat/Turn'
 import { Skeleton } from '../components/bits'
 import { DiffLines } from '../components/DiffLines'
-import { Disclosure } from '../components/ui'
-import { splitPath, useGit } from '../lib/git'
+import { Disclosure, RefreshButton } from '../components/ui'
+import { openChatFile, splitPath, useGit } from '../lib/git'
 
 const FILE_LINES = 1500 // render cap per file until the user asks for the rest
 const OPEN_FILES = 25 // further files start collapsed
@@ -20,16 +23,19 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   const [diff, setDiff] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
-  const pr = useStore((s) => s.prs[wtKey(cwd)])
+  const [loading, setLoading] = useState(true)
+  const prEnabled = useStore((s) => s.integrations.pr)
+  const pr = usePr(prEnabled && !rev ? cwd : null)
   const git = useGit(cwd) // a fresh git read (a turn ended, a commit) re-reads this diff too
 
   useEffect(() => {
     let live = true
+    setLoading(true)
     setError(null)
     api<{ diff: string }>('GET', `/git/diff${qs({ cwd, path, rev })}`).then(
       (r) => { if (live) setDiff(r.diff) },
       (e) => { if (live) setError(errorText(e)) },
-    )
+    ).finally(() => { if (live) setLoading(false) })
     return () => { live = false }
   }, [cwd, path, rev, tick, rev ? null : git]) // a commit does not change with the working tree
 
@@ -53,9 +59,7 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
             Открыть файл
           </button>
         )}
-        <button type="button" className="icon-btn" aria-label="Обновить diff" data-tip="Обновить" onClick={() => setTick(tick + 1)}>
-          <RefreshCw />
-        </button>
+        <RefreshButton busy={loading} tip="Обновить изменения" onClick={() => { setTick(tick + 1); if (prEnabled && !rev) loadPr(cwd, true) }} />
       </div>
       <div className="diff-scroll">
         {error ? (
@@ -64,9 +68,9 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
           <Skeleton rows={8} label="Загрузка diff…" />
         ) : files.length === 0 ? (
           <div className="empty">
-            <p>Изменений нет{git?.status?.ahead ? ': всё закоммичено' : ''}.</p>
+            <p>{rev ? 'В этом коммите нет диффа для выбранного пути.' : 'Сейчас нет незакоммиченных изменений для выбранного пути.'}</p>
             {/* after a PR the work is not gone — it is there */}
-            {pr && typeof pr === 'object' && 'url' in pr && <p>Изменения отправлены в <a href={pr.url} target="_blank" rel="noreferrer noopener">PR #{pr.index}</a> · {PR_STATE[pr.state]}.</p>}
+            {pr && typeof pr === 'object' && 'url' in pr && <p>PR текущей ветки: <a href={pr.url} target="_blank" rel="noreferrer noopener">PR #{pr.index}</a> · {PR_STATE[pr.state]}.</p>}
           </div>
         ) : (
           files.map((f, i) => <FileDiff key={`${f.path}:${i}`} cwd={cwd} f={f} open={i < OPEN_FILES} />)
@@ -76,7 +80,64 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   )
 }
 
-export function FileDiff({ cwd, f, open }: { cwd: string; f: DiffFile; open: boolean }) {
+/** A transcript-backed diff keeps only the message references in the worktree tab. */
+export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'recorded-diff' }>; active: boolean }) {
+  const { cwd, path, refs } = tab
+  const loaded = useStore((s) => s.loaded)
+  const [record, setRecord] = useState<{ lines: DiffLine[]; count: number; missing: number } | null>(null)
+  const scroll = useRef<HTMLDivElement>(null)
+  const position = useRef(0)
+  useEffect(() => {
+    let live = true
+    if (!loaded) return
+    const state = getState()
+    const ids = [...new Set(refs.map((ref) => ref.sessionId))]
+    void Promise.all(ids.map(async (id) => {
+      const cached = new Map(state.messages[id]?.map((m) => [m.id, m]))
+      if (refs.every((r) => r.sessionId !== id || cached.has(r.messageId))) return [id, cached] as const
+      const messages = await api<Message[]>('GET', `/sessions/${encodeURIComponent(id)}/messages`).catch(() => [])
+      return [id, new Map(messages.map((m) => [m.id, m]))] as const
+    })).then((entries) => {
+      if (!live) return
+      const transcripts = new Map(entries)
+      const titles = new Map(state.sessions.map((session) => [session.id, session.title]))
+      const lines: DiffLine[] = []
+      let missing = 0
+      for (const ref of refs) {
+        const m = transcripts.get(ref.sessionId)?.get(ref.messageId)
+        const edit = m?.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
+        if (!m || !edit) { missing++; continue }
+        lines.push({ kind: 'hunk', text: `${titles.get(ref.sessionId) ?? ref.sessionId} · ${fullTime(m.at)}`, old: null, new: null })
+        for (const line of editLines(edit.lines)) lines.push(line)
+      }
+      setRecord({ lines, count: lines.length - (refs.length - missing), missing })
+    })
+    return () => { live = false }
+  }, [refs, loaded])
+  useLayoutEffect(() => {
+    if (active && scroll.current) scroll.current.scrollTop = position.current
+  }, [active, record])
+
+  if (!active) return null
+  return <div className="diff-view recorded-diff">
+    <div className="file-bar">
+      <strong>Дифф на момент правки</strong>
+      {record && record.count > 0 && <span className="muted num">{record.count} {plural(record.count, 'строка', 'строки', 'строк')}</span>}
+      <span className="mono ellipsis recorded-diff-path" tabIndex={0} data-tip={path}>{path}</span>
+      <button type="button" className="btn btn-sm" onClick={() => void openChatFile(cwd, path)}><FileText />Открыть файл</button>
+    </div>
+    <div className="diff-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Записанный дифф"
+      onScroll={(e) => { position.current = e.currentTarget.scrollTop }}>
+      {!record ? <Skeleton rows={5} label="Загрузка записанной правки…" />
+        : record.lines.length ? <>
+          {record.missing > 0 && <p className="muted">Недоступно записей: {record.missing}.</p>}
+          <DiffLines lines={record.lines} limit={record.lines.length} numbers={false} label={path} />
+        </> : <p className="muted">Запись правки недоступна.</p>}
+    </div>
+  </div>
+}
+
+export function FileDiff({ cwd, f, open, hideZeroCounts = false }: { cwd: string; f: DiffFile; open: boolean; hideZeroCounts?: boolean }) {
   const { dir, name } = splitPath(f.path)
   return (
     <Disclosure
@@ -88,7 +149,11 @@ export function FileDiff({ cwd, f, open }: { cwd: string; f: DiffFile; open: boo
         </span>
         {f.status !== 'modified' && <span className="chip">{STATUS[f.status]}</span>}
         <span className="grow" />
-        <span className="diff-stat num"><span className="add">+{f.added}</span> <span className="del">−{f.removed}</span></span>
+        <span className="diff-stat num">
+          {(!hideZeroCounts || f.added > 0) && <span className="add">+{f.added}</span>}
+          {' '}
+          {(!hideZeroCounts || f.removed > 0) && <span className="del">−{f.removed}</span>}
+        </span>
       </>}
     >
       {f.status === 'binary'

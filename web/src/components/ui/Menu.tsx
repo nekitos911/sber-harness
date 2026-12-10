@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ChevronRight } from 'lucide-react'
+import { useStore } from '../../store'
 import { Popover, type Placement } from './Popover'
 import { useListNav } from './listNav'
 
@@ -11,6 +12,8 @@ export interface MenuItem {
   tip?: string
   danger?: boolean
   disabled?: boolean
+  actionKey?: string
+  busy?: boolean
   /** A divider before this item. */
   divider?: boolean
   /** Submenu (opens to the right on hover, → or Enter). */
@@ -22,7 +25,7 @@ export interface MenuItem {
 export const isMenuKey = (e: { key: string; shiftKey: boolean }) => e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')
 
 /** Controlled dropdown/context menu: arrows/typeahead/Enter, → opens a submenu, ← or Esc closes it. */
-export function Menu({ anchor, open, onClose, items, label, placement = 'bottom-start' }: {
+export function Menu({ anchor, open, onClose, items: entries, label, placement = 'bottom-start' }: {
   anchor: RefObject<HTMLElement | null>
   open: boolean
   onClose: () => void
@@ -30,6 +33,14 @@ export function Menu({ anchor, open, onClose, items, label, placement = 'bottom-
   label: string
   placement?: Placement
 }) {
+  const jobs = useStore((s) => open ? s.jobs : null)
+  const pending = (item: MenuItem): MenuItem => {
+    const job = item.actionKey && jobs?.find((j) => j.actionKey === item.actionKey)
+    if (item.children) return { ...item, children: item.children.map(pending) }
+    if (!job) return item
+    return { ...item, disabled: true, busy: !job.error, hint: job.error ? 'Проверьте результат' : `${job.step || job.label}…` }
+  }
+  const items = jobs?.length ? entries.map(pending) : entries
   const list = useRef<HTMLDivElement>(null)
   const id = useId()
   const [sub, setSub] = useState<number | null>(null)
@@ -70,6 +81,7 @@ export function Menu({ anchor, open, onClose, items, label, placement = 'bottom-
               aria-haspopup={it.children ? 'menu' : undefined}
               aria-expanded={it.children ? sub === i : undefined}
               aria-disabled={it.disabled || undefined}
+              aria-busy={it.busy || undefined}
               className="option"
               data-danger={it.danger || undefined}
               data-tip={it.tip}
@@ -102,10 +114,11 @@ function SubMenu({ anchor, items, label, onClose, onDone }: { anchor: RefObject<
       <div ref={ref} className="menu-list" role="menu" aria-label={label} tabIndex={-1}
         onKeyDown={(e) => { if (e.key === 'ArrowLeft') { e.preventDefault(); onClose() } else nav.onKeyDown(e) }}>
         {items.map((it, i) => (
-          <div key={it.label} role="menuitem" aria-disabled={it.disabled || undefined} className="option"
+          <div key={it.label} role="menuitem" aria-disabled={it.disabled || undefined} aria-busy={it.busy || undefined} className="option"
             data-active={i === nav.active || undefined} onPointerMove={() => { if (nav.active !== i) nav.setActive(i) }} onClick={() => pick(i)}>
             {it.icon}
             <span className="option-main"><span className="option-label">{it.label}</span></span>
+            {it.hint && <kbd>{it.hint}</kbd>}
           </div>
         ))}
       </div>

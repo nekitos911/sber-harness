@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronRight, Clock, CornerLeftUp, Folder, FolderOpen, HardDrive } from 'lucide-react'
-import { api, errorText, qs } from '../api'
+import { ChevronRight, Clock, CornerLeftUp, Folder, HardDrive } from 'lucide-react'
+import { api, ApiError, errorText, qs } from '../api'
 import { useFeature, useStore } from '../store'
-import { basename, folderCrumbs } from '../lib/format'
+import { basename, folderCrumbs, isAbsolutePath } from '../lib/format'
 import { Modal } from './ui/Dialog'
 
 interface Dirs { path: string; parent: string | null; entries: { name: string; path: string }[]; roots: string[] }
@@ -14,60 +14,61 @@ interface Dirs { path: string; parent: string | null; entries: { name: string; p
  */
 type PickerProps = { title?: string; initial?: string | null; submitLabel?: string; onPick: (path: string) => void; onClose: () => void }
 
-/**
- * Choosing a folder: the system's own window (Windows Explorer's «Выбор папки», opened by the harness on this machine);
- * where there is none (an older server, no such window) — the harness's own folder browser below.
- */
+/** Use the desktop window's own picker when its preload supports it. */
 export function FolderPicker(props: PickerProps) {
-  const native = useFeature('pick-folder')
-  const [own, setOwn] = useState(!native)
-  const done = useRef(false) // «Отмена» / «Выбрать здесь» while the window is open: its late answer is ignored
-  const request = useRef<Promise<{ path: string | null }> | null>(null)
+  const native = useStore((s) => s.desktop?.pickFolder)
+  const [fallback, setFallback] = useState(false)
+  const request = useRef<Promise<string | null> | null>(null)
   useEffect(() => {
-    if (own) return
+    if (!native || fallback) return
     let mounted = true
-    request.current ??= api<{ path: string | null }>('POST', '/fs/pick-folder', { title: props.title ?? 'Выбор папки', initial: props.initial || undefined })
-    request.current.then((r) => {
-      if (!mounted || done.current) return
-      done.current = true
-      if (r?.path) props.onPick(r.path)
+    const initial = props.initial?.trim()
+    request.current ??= Promise.resolve().then(() => native(initial && isAbsolutePath(initial) ? initial : undefined))
+    request.current.then((path) => {
+      if (!mounted) return
+      if (path) props.onPick(path)
       else props.onClose()
-    }).catch(() => { if (mounted && !done.current) setOwn(true) })
+    }, () => { if (mounted) setFallback(true) })
     return () => { mounted = false }
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  if (own) return <FolderBrowser {...props} />
-  return (
-    <div className="pick-wait" role="status">
-      <FolderOpen aria-hidden />
-      <span>Выберите папку в открывшемся окне</span>
-      <button type="button" className="btn btn-sm btn-ghost" onClick={() => { done.current = true; setOwn(true) }}>Выбрать здесь</button>
-      <button type="button" className="btn btn-sm btn-ghost" onClick={() => { done.current = true; props.onClose() }}>Отмена</button>
-    </div>
-  )
+  }, [native, fallback]) // eslint-disable-line react-hooks/exhaustive-deps
+  return !native || fallback ? <FolderBrowser {...props} /> : null
 }
 
 function FolderBrowser({ title = 'Выбор папки', initial, submitLabel = 'Выбрать эту папку', onPick, onClose }: PickerProps) {
   const recent = useStore((s) => s.recentFolders)
-  const [at, setAt] = useState(initial ?? '')
-  const [dirs, setDirs] = useState<Dirs | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const folders = useFeature('folders')
+  const [at, setAt] = useState(() => ({ path: initial ?? '' }))
+  const [result, setResult] = useState<{ at: typeof at; dirs?: Dirs; error?: string; manual?: boolean }>()
   const [typed, setTyped] = useState(initial ?? '')
   const [filter, setFilter] = useState('')
   const [active, setActive] = useState(0)
   const list = useRef<HTMLDivElement>(null)
+  const filterInput = useRef<HTMLInputElement>(null)
+  const current = result?.at === at ? result : undefined
+  const dirs = current?.dirs
+  const valid = isAbsolutePath(typed)
+  const selected = !!dirs && typed.trim() === dirs.path
+  const navigate = (path: string, fromList = false) => {
+    setTyped(path)
+    setAt({ path })
+    setFilter('')
+    setActive(0)
+    if (fromList) filterInput.current?.focus()
+  }
 
   useEffect(() => {
     let live = true
-    api<Dirs>('GET', `/fs/dirs${qs({ path: at || undefined })}`).then((d) => {
+    api<Dirs>('GET', `/fs/dirs${qs({ path: at.path || undefined })}`).then((dirs) => {
       if (!live) return
-      setDirs(d)
-      setTyped(d.path)
-      setFilter('')
-      setActive(0)
-      setError(null)
-    }, (e) => { if (live) setError(errorText(e)) })
+      setResult({ at, dirs })
+      setTyped((value) => value === at.path ? dirs.path : value)
+    }, (e) => {
+      if (!live) return
+      const manual = !folders && e instanceof ApiError && (e.status === 404 || e.status === 405)
+      setResult({ at, manual, error: manual ? undefined : errorText(e) })
+    })
     return () => { live = false }
-  }, [at])
+  }, [at, folders])
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase()
@@ -77,60 +78,66 @@ function FolderBrowser({ title = 'Выбор папки', initial, submitLabel =
   const onListKey = (e: KeyboardEvent) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
-      const next = Math.max(0, Math.min(shown.length - 1, active + (e.key === 'ArrowDown' ? 1 : -1)))
+      const from = (e.target as HTMLElement).closest('.fp-up') ? -1 : active
+      const next = Math.max(0, Math.min(shown.length - 1, from + (e.key === 'ArrowDown' ? 1 : -1)))
       setActive(next)
-      list.current?.querySelectorAll<HTMLButtonElement>('.fp-item')[next]?.focus()
+      list.current?.querySelectorAll<HTMLButtonElement>('.fp-entry')[next]?.focus()
     } else if (e.key === 'Backspace' && dirs?.parent) {
       e.preventDefault()
-      setAt(dirs.parent)
+      navigate(dirs.parent, true)
     }
   }
 
   // A portal: the picker is often opened from another dialog and must not nest its <form> inside that one.
   return createPortal(
-    <Modal title={title} submitLabel={submitLabel} wide disabled={!dirs} onClose={onClose} onSubmit={() => dirs && onPick(dirs.path)}>
+    <Modal title={title} submitLabel={selected || current?.manual ? submitLabel : 'Открыть папку'} wide
+      disabled={!valid || (!current && typed.trim() === at.path)} onClose={onClose}
+      onSubmit={() => selected || current?.manual ? onPick(typed.trim()) : navigate(typed.trim())}>
       <div className="fp-path">
-        <input className="input mono" aria-label="Путь к папке" placeholder="Вставьте путь и нажмите Enter" value={typed}
+        <input className="input mono" data-initial-focus aria-label="Путь к папке" placeholder="Вставьте путь и нажмите Enter" value={typed} aria-invalid={!!typed.trim() && !valid}
           onChange={(e) => setTyped(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (typed.trim()) setAt(typed.trim()) } }} />
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); if (valid) { if (current?.manual) onPick(typed.trim()); else navigate(typed.trim()) } } }} />
       </div>
       {dirs && (
         <div className="fp-roots" role="group" aria-label="Диски и корни">
-          {dirs.roots.map((r) => <button key={r} type="button" className="chip" aria-pressed={dirs.path.toLowerCase().startsWith(r.toLowerCase())} onClick={() => setAt(r)}><HardDrive aria-hidden />{r}</button>)}
+          {dirs.roots.map((r) => <button key={r} type="button" className="chip" aria-pressed={dirs.path.toLowerCase().startsWith(r.toLowerCase())} onClick={() => navigate(r)}><HardDrive aria-hidden />{r}</button>)}
         </div>
       )}
       {dirs && (
         <nav className="fp-crumbs" aria-label="Путь">
           {folderCrumbs(dirs.path).map((c, i, all) => (
             <span key={c.path} className="fp-crumb">
-              <button type="button" className="link" aria-current={i === all.length - 1 ? 'location' : undefined} onClick={() => setAt(c.path)}>{c.name}</button>
+              <button type="button" className="link" aria-current={i === all.length - 1 ? 'location' : undefined} onClick={() => navigate(c.path)}>{c.name}</button>
               {i < all.length - 1 && <ChevronRight aria-hidden />}
             </span>
           ))}
         </nav>
       )}
-      {error && <p className="field-error">{error}</p>}
+      {current?.error && <p className="field-error" role="alert">{current.error}</p>}
+      {current?.manual && <p className="field-hint">Укажите абсолютный путь к папке.</p>}
+      {!current?.manual &&
       <div className="fp-body">
         <div className="fp-main">
-          <input className="input" type="search" aria-label="Фильтр папок" placeholder="Фильтр" value={filter}
+          <input ref={filterInput} className="input" type="search" aria-label="Фильтр папок" placeholder="Фильтр" value={filter}
             onChange={(e) => { setFilter(e.target.value); setActive(0) }}
             onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') { e.preventDefault(); list.current?.querySelector<HTMLButtonElement>('.fp-item')?.focus() }
-              if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (shown[0]) setAt(shown[0].path) }
+              if (e.key === 'ArrowDown') { e.preventDefault(); list.current?.querySelector<HTMLButtonElement>('.fp-entry')?.focus() }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); if (shown[0]) navigate(shown[0].path, true) }
             }} />
-          <div className="fp-list" ref={list} role="listbox" aria-label="Папки" onKeyDown={onListKey}>
+          <div className="fp-list" ref={list} role="group" aria-label="Папки" onKeyDown={onListKey}>
             {dirs?.parent && (
-              <button type="button" className="fp-item fp-up" onClick={() => setAt(dirs.parent!)}><CornerLeftUp aria-hidden />..</button>
+              <button type="button" className="fp-item fp-up" onClick={() => navigate(dirs.parent!, true)}><CornerLeftUp aria-hidden />На уровень выше</button>
             )}
             {shown.map((e, i) => (
-              <button key={e.path} type="button" role="option" aria-selected={i === active} className="fp-item" tabIndex={i === active ? 0 : -1}
+              <button key={e.path} type="button" className="fp-item fp-entry" tabIndex={i === active ? 0 : -1}
                 onFocus={() => setActive(i)}
-                onClick={() => setAt(e.path)}
-                onKeyDown={(k) => { if (k.key === 'Enter') { k.preventDefault(); k.stopPropagation(); setAt(e.path) } }}>
+                onClick={() => navigate(e.path, true)}
+                onKeyDown={(k) => { if (k.key === 'Enter') { k.preventDefault(); k.stopPropagation(); navigate(e.path, true) } }}>
                 <Folder aria-hidden />
                 <span className="ellipsis">{e.name}</span>
               </button>
             ))}
+            {!current && <p className="muted fp-empty" role="status">Читаем папки…</p>}
             {dirs && !shown.length && <p className="muted fp-empty">{filter ? 'Нет папок по фильтру' : 'Вложенных папок нет'}</p>}
           </div>
         </div>
@@ -138,14 +145,14 @@ function FolderBrowser({ title = 'Выбор папки', initial, submitLabel =
           <div className="fp-recent">
             <h3><Clock aria-hidden />Недавние</h3>
             {recent.map((r) => (
-              <button key={r} type="button" className="fp-item" data-tip={r} onClick={() => setAt(r)}>
+              <button key={r} type="button" className="fp-item" data-tip={r} onClick={() => navigate(r)}>
                 <Folder aria-hidden />
                 <span className="ellipsis">{basename(r)}</span>
               </button>
             ))}
           </div>
         )}
-      </div>
+      </div>}
     </Modal>,
     document.body,
   )

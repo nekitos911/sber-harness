@@ -15,7 +15,7 @@ export async function loadRecovery(open = true) {
     setState({ recovery: list.length ? { sessions: list, message: r.message ?? '' } : null })
     // «Продолжать прерванные сессии сами»: they go on without a question
     if (!open || !list.length || getState().dialog || getState().settings?.recovery?.autoResume) return
-    const batch = String(Math.max(...list.map((s) => s.at)))
+    const batch = list.map((s) => `${s.id}@${s.at}`).sort().join('|')
     if (loadDraft<string>('recovery:shown') === batch) return
     saveDraft('recovery:shown', batch)
     openDialog({ kind: 'recovery' })

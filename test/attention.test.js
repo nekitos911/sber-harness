@@ -31,13 +31,21 @@ const runs = (sid) => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((
 const modes = (sid) => runs(sid).map((r) => r.argv[r.argv.indexOf('--approval-mode') + 1]);
 const allowedIn = (argv) => argv.flatMap((a, i) => (a === '--allowed-tools' ? [argv[i + 1]] : []));
 
-test('ask: the session waits for an answer until something is delivered to it', async () => {
+test('ask: only an addressed answer closes the matching question and notification', async () => {
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: '#ask Какой порт? | 8080 | 9090' })).body;
   await idle(s.id);
   assert.equal((await session(s.id)).waitingFor, 'answer');
   const note = () => h.api('GET', '/api/state').then((r) => r.body.notifications.find((n) => n.kind === 'question' && n.sessionId === s.id));
   assert.deepEqual([(await note()).read, !!(await note()).answered], [false, false]);
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: '8080' });
+  const q = (await messages(s.id)).find((m) => m.kind === 'question');
+  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'Обычное сообщение', deliveryMode: 'steer' });
+  assert.equal((await session(s.id)).waitingFor, 'answer');
+  const answer = { questionId: q.id, expectedTurn: q.turn, answer: '8080' };
+  const path = `/api/sessions/${s.id}/answer`;
+  assert.equal((await h.api('POST', path, { ...answer, expectedTurn: q.turn + 1 })).status, 409);
+  assert.equal((await h.api('POST', path, answer)).status, 200);
+  assert.equal((await h.api('POST', path, answer)).status, 200);
+  assert.equal((await h.api('POST', path, { ...answer, answer: '9090' })).status, 409);
   assert.equal((await session(s.id)).waitingFor, null);
   assert.deepEqual([(await note()).read, (await note()).answered], [true, true], 'its Inbox entry is answered and read');
   await idle(s.id);
@@ -59,11 +67,17 @@ test("the CLI's own question tool becomes a question card; its headless tool res
   assert.deepEqual(q.question, { id: 'q_1', text: 'Какую БД?', options: [{ label: 'Postgres' }, { label: 'Oracle' }], multiSelect: false });
   assert.ok(!msgs.some((m) => m.kind === 'tool' && m.tool.id === 'q_1'), 'no tool card for the question call');
   assert.equal((await session(s.id)).waitingFor, 'answer');
+  const worker = await h.api('POST', '/api/agent/worker_start', { title: 'Review', spec: '#done Review complete', worktree: 'current' }, { 'x-harness-session': s.id });
+  assert.equal(worker.status, 200);
+  await waitFor(async () => (await session(s.id)).queue.some((item) => item.from === worker.body.id && item.text.includes('Review complete')), { what: 'child report queued behind question' });
+  assert.equal((await session(s.id)).waitingFor, 'answer');
+  assert.equal((await messages(s.id)).find((m) => m.id === q.id).question.answered, undefined);
   // answered in the chat: the card records the answer (and when)
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'Ответ на вопрос «Какую БД?»: Postgres' });
+  await h.api('POST', `/api/sessions/${s.id}/answer`, { questionId: q.id, expectedTurn: q.turn, answer: 'Postgres' });
   const answered = (await messages(s.id)).find((m) => m.kind === 'question').question;
   assert.deepEqual([answered.answered, answered.answer, typeof answered.answeredAt], [true, 'Postgres', 'number']);
   await idle(s.id);
+  assert.ok((await messages(s.id)).some((m) => m.from === worker.body.id && m.text.includes('Review complete')));
 });
 
 test('allow-list patterns from denied calls', () => {
@@ -128,6 +142,7 @@ test('headless denial: a card with the allow-list pattern; allow_once grants it 
 });
 
 test('a sub-agent denial lands in the parent chat; a repeated stderr warning is one message with a count', async () => {
+  await h.api('PUT', '/api/settings', { orchestration: { subagents: 'builtin' } });
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: '#subdeny #warn' })).body;
   await idle(s.id);
   const card = (await messages(s.id)).find((m) => m.kind === 'permission');
@@ -196,4 +211,23 @@ test('a command failing inside the sandbox (acl-object-hardlink) flags the sandb
   const next = runs(s.id)[1].argv;
   assert.equal(next[next.indexOf('--approval-mode') + 1], 'auto-edit', 'no sandbox: auto runs as auto-edit');
   await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+});
+
+test('two pending questions keep distinct answers and do not consume an ordinary delivery', async () => {
+  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root })).body;
+  const headers = { 'x-harness-session': s.id };
+  const ask = (question) => h.api('POST', '/api/agent/ask', { question }, headers);
+  const a = (await ask('Первый вопрос')).body;
+  const b = (await ask('Второй вопрос')).body;
+  assert.notEqual(a.questionId, b.questionId);
+  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'Уточнение задачи' });
+  const reply = (questionId, answer) => h.api('POST', `/api/sessions/${s.id}/answer`, { questionId, expectedTurn: 0, answer });
+  assert.equal((await reply(b.questionId, 'Ответ 2')).status, 200);
+  assert.equal((await session(s.id)).waitingFor, 'answer');
+  assert.equal((await reply(a.questionId, 'Ответ 1')).status, 200);
+  await idle(s.id);
+  const list = await messages(s.id);
+  assert.equal(list.find((m) => m.id === a.questionId).question.answer, 'Ответ 1');
+  assert.equal(list.find((m) => m.id === b.questionId).question.answer, 'Ответ 2');
+  assert.ok(list.some((m) => m.text === 'Уточнение задачи'));
 });

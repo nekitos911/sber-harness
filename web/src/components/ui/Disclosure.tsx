@@ -6,7 +6,7 @@ import { ChevronRight } from 'lucide-react'
  * (never nested inside the toggle), and a height-animated body that mounts on first open.
  * Uncontrolled by default; pass `open` + `onToggle` to drive it from outside.
  */
-export function Disclosure({ summary, actions, children, defaultOpen = false, open: controlled, onToggle, className, chevron = 'start', label }: {
+export function Disclosure({ summary, actions, children, defaultOpen = false, open: controlled, onToggle, className, chevron = 'start', label, tip }: {
   summary: ReactNode
   actions?: ReactNode
   children: ReactNode
@@ -16,6 +16,7 @@ export function Disclosure({ summary, actions, children, defaultOpen = false, op
   className?: string
   chevron?: 'start' | 'end'
   label?: string
+  tip?: string
 }) {
   const [own, setOwn] = useState(defaultOpen)
   const open = controlled ?? own
@@ -26,7 +27,7 @@ export function Disclosure({ summary, actions, children, defaultOpen = false, op
   return (
     <div className={`disclosure ${className ?? ''}`} data-open={open}>
       <div className="disclosure-head">
-        <button type="button" className="disclosure-toggle" aria-expanded={open} aria-label={label} onClick={toggle}>
+        <button type="button" className="disclosure-toggle" aria-expanded={open} aria-label={label} data-tip={tip} onClick={toggle}>
           {chevron === 'start' && chev}
           {summary}
           {chevron === 'end' && chev}

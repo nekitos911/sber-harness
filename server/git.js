@@ -7,6 +7,23 @@ import { killTree, spawnOptions } from './runner.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
+// Git locks each command separately. Keep the harness's add/commit, worktree and index operations in order,
+// including callers using a linked worktree or a subdirectory of the same repository.
+const mutations = new Map();
+function serialized(operation) {
+  return async (cwd, ...args) => {
+    const dir = await out(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const canonical = await fs.promises.realpath(dir);
+    const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+    const previous = mutations.get(key) ?? Promise.resolve();
+    const result = previous.then(() => operation(cwd, ...args));
+    const settled = result.then(() => {}, () => {});
+    mutations.set(key, settled);
+    try { return await result; }
+    finally { if (mutations.get(key) === settled) mutations.delete(key); }
+  };
+}
+
 // never a prompt nobody can answer: no terminal/GUI credential prompts, ssh in batch mode
 const gitEnv = () => ({
   ...process.env,
@@ -86,7 +103,7 @@ function fileStatus(x, y) {
 /**
  * git.excludeFromCommit: "dir/" = that folder at the repository top, "*.ext" = such files anywhere (an agent's build
  * output and logs: git's own pathspec «*» crosses folders too), "name*" = what starts so at the top (temp files of
- * other tools, e.g. .openai-logs-cleanup-<id>), otherwise a top-relative path.
+ * other tools, e.g. .tmp-logs-cleanup-<id>), otherwise a top-relative path.
  */
 export const isService = (file, patterns = []) => patterns.some((p) => (p.startsWith('*') ? file.endsWith(p.slice(1))
   : p.endsWith('*') ? file.startsWith(p.slice(0, -1))
@@ -166,13 +183,13 @@ export async function lineStats(cwd, st) {
 }
 
 /** git add for paths (or all, minus git.excludeFromCommit). */
-export async function stage(cwd, { paths, all = false }, exclude = []) {
+async function stageFiles(cwd, { paths, all = false }, exclude = []) {
   if (all) await git(cwd, ['add', '-A', '--', ':/', ...excludeSpecs(exclude)]);
   else await git(cwd, ['add', '-A', '--', ...paths]);
 }
 
 /** Back out of the index (the worktree keeps the change); before the first commit: git rm --cached. */
-export async function unstage(cwd, { paths, all = false }) {
+async function unstageFiles(cwd, { paths, all = false }) {
   const spec = all ? [':/'] : paths;
   if (await hasHead(cwd)) await git(cwd, ['restore', '--staged', '--', ...spec]);
   else await git(cwd, ['rm', '--cached', '-r', '-q', '--', ...spec], { ok: [0, 128] });
@@ -183,8 +200,16 @@ export async function unstage(cwd, { paths, all = false }) {
  * deleted, untracked → deleted. `files` = the current status files (decides which is which); `remove(path)` deletes one
  * file (the caller guards it inside cwd).
  */
-export async function discard(cwd, paths, files, remove) {
-  const byPath = new Map(files.map((f) => [f.path, f]));
+async function discardFiles(cwd, paths, files, remove, checkWriter) {
+  const current = await status(cwd);
+  const byPath = new Map(current.files.map((f) => [f.path, f]));
+  const confirmed = new Map(files.map((f) => [f.path, f]));
+  for (const p of paths) {
+    const now = byPath.get(p);
+    const before = confirmed.get(p);
+    if (now?.x !== before?.x || now?.y !== before?.y) fail(409, 'Состояние файлов изменилось. Обновите список перед отменой.');
+  }
+  checkWriter?.();
   const tracked = [];
   for (const p of paths) {
     const f = byPath.get(p);
@@ -236,17 +261,21 @@ export async function onelines(cwd, range) {
   return r.code ? [] : r.stdout.split('\n').filter(Boolean);
 }
 
-export async function commit(cwd, message, paths, exclude = [], { staged = false } = {}) {
+async function commitFiles(cwd, message, paths, exclude = [], { staged = false } = {}) {
   if (typeof message !== 'string' || !message.trim()) fail(400, 'нужно сообщение коммита');
   if (staged) {
     // only what is in the index, nothing added here
-    if ((await git(cwd, ['diff', '--cached', '--quiet'], { ok: [0, 1] })).code === 0) fail(400, 'нет проиндексированных изменений');
+    const stagedPaths = (await git(cwd, ['diff', '--cached', '--no-renames', '--no-relative', '--name-only', '-z'])).stdout.split('\0').filter(Boolean);
+    if (!stagedPaths.length) fail(400, 'нет проиндексированных изменений');
+    const blocked = stagedPaths.filter((p) => isService(p, exclude));
+    if (blocked.length) fail(409, `Снимите с индекса исключённые файлы: ${blocked.join(', ')}`);
     await git(cwd, ['commit', '-m', message]);
   } else if (paths?.length) {
     const keep = paths.filter((p) => !isService(p, exclude));
     if (!keep.length) fail(400, `выбраны только служебные файлы (git.excludeFromCommit: ${exclude.join(', ')}); harness их не коммитит`);
-    await git(cwd, ['add', '-A', '--', ...keep]);
-    await git(cwd, ['commit', '-m', message, '--', ...keep]);
+    const specs = [...keep.map((p) => `:(literal)${p}`), ...excludeSpecs(exclude)];
+    await git(cwd, ['add', '-A', '--', ...specs]);
+    await git(cwd, ['commit', '-m', message, '--', ...specs]);
   } else if (exclude.length) {
     // commit-all minus service files; the pathspec form also skips service files staged earlier
     const spec = [':/', ...excludeSpecs(exclude)];
@@ -286,6 +315,18 @@ export async function isRepo(cwd) {
   }
 }
 
+/** Clones `url` into dir (which must not exist yet); needs an existing parent. Returns the clone path. */
+export async function clone(url, dir, { timeoutSec = 600 } = {}) {
+  const src = String(url).trim();
+  if (!src || /^-/.test(src)) fail(400, `не похоже на адрес репозитория: ${url}`);
+  if (fs.existsSync(dir)) fail(400, `папка уже существует: ${dir}`);
+  const parent = path.dirname(dir);
+  if (!fs.existsSync(parent)) fail(400, `папка назначения не существует: ${parent}`);
+  // `--` so a URL can never be read as an option
+  await git(parent, ['clone', '--', src, dir], { timeoutSec });
+  return dir;
+}
+
 export const refExists = async (cwd, ref) => (await git(cwd, ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { ok: [0, 1, 128] })).code === 0;
 export const branchExists = async (cwd, b) => (await git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${b}`], { ok: [0, 1] })).code === 0;
 
@@ -323,10 +364,52 @@ export async function worktrees(cwd) {
       else if (line.startsWith('HEAD ')) wt.head = line.slice(5);
       else if (line.startsWith('branch ')) wt.branch = line.slice(7).replace(/^refs\/heads\//, '');
       else if (line === 'detached') wt.detached = true;
+      else if (line === 'locked' || line.startsWith('locked ')) wt.locked = true;
     }
     wt.detached = !!wt.detached || !wt.branch;
     return wt;
   });
+}
+
+// Read worktree identity without paying for a Git executable or a worktree list.
+export function localWorktree(cwd) {
+  function gitText(file) {
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return '';
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(4097);
+      const n = fs.readSync(fd, buf);
+      return n <= 4096 ? buf.toString('utf8', 0, n).trim() : '';
+    } finally { fs.closeSync(fd); }
+  }
+  try {
+    let root = fs.realpathSync.native(cwd);
+    for (;;) {
+      const marker = path.join(root, '.git');
+      const stat = fs.statSync(marker, { throwIfNoEntry: false });
+      if (stat) {
+        const pointer = stat.isFile() && /^gitdir: (.+)$/u.exec(gitText(marker));
+        if (!stat.isDirectory() && !pointer) return null;
+        const gitDir = fs.realpathSync.native(pointer ? path.resolve(root, pointer[1]) : marker);
+        const commonFile = path.join(gitDir, 'commondir');
+        const linked = fs.existsSync(commonFile);
+        const common = linked ? gitText(commonFile) : null;
+        const backlink = linked ? gitText(path.join(gitDir, 'gitdir')) : null;
+        if (linked && (!common || !backlink || !samePath(fs.realpathSync.native(path.resolve(gitDir, backlink)),
+          fs.realpathSync.native(marker)))) return null;
+        const commonDir = linked ? fs.realpathSync.native(path.resolve(gitDir, common)) : gitDir;
+        const head = gitText(path.join(gitDir, 'HEAD'));
+        if (!head.startsWith('ref: refs/') && !/^[0-9a-f]{40,64}$/u.test(head)) return null;
+        if (!fs.statSync(path.join(commonDir, 'objects'), { throwIfNoEntry: false })?.isDirectory()) return null;
+        return { root, commonDir, linked, branch: /^ref: refs\/heads\/(.+)$/u.exec(head)?.[1] ?? null };
+      }
+      const parent = path.dirname(root);
+      if (parent === root) return null;
+      root = parent;
+    }
+  } catch {
+    return null;
+  }
 }
 
 const samePath = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
@@ -362,7 +445,7 @@ export async function branches(cwd, { allRemotes = false } = {}) {
  * Switches cwd to `branch`: create -> `git switch -c <branch> <from|HEAD>`; existing local -> `git switch`;
  * only on origin -> `git switch --track origin/<branch>`. 409 if another worktree has it checked out.
  */
-export async function checkout(cwd, { branch, create = false, from = null }) {
+async function checkoutBranch(cwd, { branch, create = false, from = null }) {
   const name = String(branch || '').replace(/^origin\//, '');
   if (!name) fail(400, 'нужна ветка');
   if ((await git(cwd, ['check-ref-format', '--branch', name], { ok: [0, 1, 128] })).code) fail(400, `недопустимое имя ветки: ${name}`);
@@ -385,20 +468,23 @@ export const worktreeRootFor = (mainRepo, worktreeRoot) => (worktreeRoot
  * Creates a worktree for `branch` in <worktreeRoot>/<dirName> (dirName defaults to the branch's last segment).
  * Existing branch: its existing worktree is reused, else it is checked out; new branch: created from `start`.
  */
-export async function addWorktree(cwd, { branch, start = null, worktreeRoot = null, dirName = null }) {
+async function createWorktree(cwd, { branch, start = null, worktreeRoot = null, dirName = null, requireNew = false }) {
   const list = await worktrees(cwd);
   const existing = list.find((w) => w.branch === branch);
-  if (existing) return existing;
+  if (existing) {
+    if (requireNew) fail(409, 'Ветка уже закреплена за другим рабочим деревом');
+    return existing;
+  }
   const main = list[0].path;
   const root = worktreeRootFor(main, worktreeRoot);
   const base = path.join(root, String(dirName || branch.split('/').pop()).replace(/[^\w.-]+/g, '-'));
   let dir = base;
   for (let n = 2; fs.existsSync(dir); n++) dir = `${base}-${n}`;
   fs.mkdirSync(root, { recursive: true });
-  const args = (await branchExists(main, branch))
+  const args = !requireNew && (await branchExists(main, branch))
     ? ['worktree', 'add', dir, branch]
     : ['worktree', 'add', '-b', branch, dir, ...(start ? [start] : [])];
-  await git(main, args);
+  await git(cwd, args);
   return { path: dir, branch, head: await out(dir, ['rev-parse', 'HEAD']).catch(() => ''), main: false };
 }
 
@@ -435,10 +521,12 @@ export async function sweepStale(parent) {
  * `worktree remove --force`, then whatever is left of the folder, then `prune --expire now`. A worktree git refused to
  * remove (locked, ...) is left as is: its folder is never deleted behind git's back.
  */
-export async function removeWorktree(cwd, wtPath) {
+async function dropWorktree(cwd, wtPath, { force = false } = {}) {
   const dir = path.resolve(wtPath);
-  const r = await git(cwd, ['worktree', 'remove', '--force', dir], { ok: [0, 1, 128, 255] });
-  if (r.code && (await worktrees(cwd)).some((w) => samePath(w.path, dir))) {
+  const target = (await worktrees(cwd)).find((wt) => samePath(wt.path, dir));
+  if (!target || target.main) fail(409, 'Удаление доступно только для зарегистрированного дополнительного рабочего дерева.');
+  const r = await git(cwd, ['worktree', 'remove', ...(force ? ['--force'] : []), dir], { ok: [0, 1, 128, 255] });
+  if (r.code) {
     fail(400, `git не удалил рабочее дерево ${dir}: ${(r.stderr || r.stdout).trim()}`);
   }
   // git unregistered it but may have left files (Windows: a file held open by another process)
@@ -487,10 +575,35 @@ export async function revList(cwd, range) {
 }
 
 /** @returns {'clean'|'conflict'} ; a conflicted cherry-pick is left in progress */
-export async function cherryPick(cwd, commits) {
+async function pickCommits(cwd, commits) {
   if (!commits.length) return 'clean';
   const r = await git(cwd, ['cherry-pick', '-x', ...commits], { ok: [0, 1] });
   if (r.code === 0) return 'clean';
   if (await refExists(cwd, 'CHERRY_PICK_HEAD')) return 'conflict';
   fail(400, `cherry-pick не удался: ${(r.stderr || r.stdout).trim()}`);
 }
+
+export const stage = serialized(stageFiles);
+export const unstage = serialized(unstageFiles);
+export const commit = serialized(commitFiles);
+export const discard = serialized(discardFiles);
+export const checkout = serialized(checkoutBranch);
+export const cherryPick = serialized(pickCommits);
+export const addWorktree = serialized(createWorktree);
+
+export const addDetachedWorktree = serialized(async (repo, { cwd, base }) => {
+  if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(base)) fail(400, 'Для интеграции нужен точный коммит');
+  if (fs.existsSync(cwd)) fail(409, 'Папка интеграции уже существует; проверьте предыдущий результат');
+  fs.mkdirSync(path.dirname(cwd), { recursive: true });
+  await git(repo, ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), 'worktree', 'add', '--detach', '--', cwd, base]);
+  return cwd;
+});
+export const removeWorktree = serialized(dropWorktree);
+
+/** Bulk cleanup revalidates under the repository mutation lock and only delegates deletion to Git. */
+export const removeCheckedWorktree = serialized(async (cwd, dir, verify) => {
+  if (!(await verify())) return false;
+  await git(cwd, ['worktree', 'remove', '--', dir]);
+  if (fs.existsSync(dir)) fail(409, 'Git снял дерево с учёта. Папка осталась на диске');
+  return true;
+});

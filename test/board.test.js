@@ -112,7 +112,7 @@ test('harness review: round 1 changes requested -> the worker fixes -> round 2 a
     assert.equal(task.status, 'in_progress');
     const st = (await h.api('GET', '/api/state')).body;
     const reviewer = st.sessions.find((s) => s.role === 'reviewer');
-    assert.deepEqual([reviewer.parentId, reviewer.approvalMode, reviewer.model, reviewer.title], [worker.id, 'plan', 'GLM-5.3-Flash-262k', `Ревью ${t.id}`]);
+    assert.deepEqual([reviewer.parentId, reviewer.approvalMode, reviewer.model, reviewer.title], [worker.id, 'default', 'GLM-5.3-Flash-262k', `Ревью ${t.id}`]);
     assert.equal(st.sessions.filter((s) => s.role === 'reviewer').length, 1, 'round 2 re-uses the same reviewer chat');
     const workerMsgs = (await h.api('GET', `/api/sessions/${worker.id}/messages`)).body;
     assert.ok(workerMsgs.some((m) => m.kind === 'user' && /Ревью, раунд 1: есть замечания[\s\S]*HIGH/.test(m.text)), 'findings delivered to the worker');

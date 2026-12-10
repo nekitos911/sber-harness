@@ -41,8 +41,8 @@ const hooksOff = () => {
   }
 };
 const loadedHere = new Set();
-// the catalogue `/models` prints: the table's first column, minus the header and the rule
-const MODELS = fs.readFileSync(new URL('../test/fixtures/gigacode.models.txt', import.meta.url), 'utf8').split('\n')
+// the catalogue `/model <unknown-id>` lists in GigaCode 26.11: the table's first column, minus the header and the rule
+const MODELS = fs.readFileSync(new URL('../test/fixtures/mock.models.txt', import.meta.url), 'utf8').split('\n')
   .map((l) => l.match(/^\|\s*([^|]+?)\s*\|/)?.[1]).filter((id) => id && id !== 'ID' && !/^-+$/.test(id));
 let clientFs = false; // initialize: does the client (the harness) offer to read and write files for us?
 const record = (params) => {
@@ -53,10 +53,25 @@ async function prompt({ sessionId, prompt: parts }) {
   const text = parts.map((p) => p.text || '').join('\n');
   // the harness's recap for a session that would not load: say it arrived (and what the chat was about)
   if (text.includes('[harness] Твоя прежняя сессия не загрузилась')) say(sessionId, `(запись чата: ${/Первое сообщение \(задача\):\n([^\n]*)/.exec(text)?.[1] ?? '?'}) `);
-  if (text.trim() === '/models') {
-    // like the headless mock: the catalogue from the fixture, in a (hidden) helper session
-    say(sessionId, fs.readFileSync(new URL('../test/fixtures/gigacode.models.txt', import.meta.url), 'utf8'));
+  if (/^\/model(\s|$)/.test(text.trim())) {
+    // like the headless mock: a switch answer, or the whole catalogue for an unknown id (in a hidden helper session)
+    const want = text.trim().match(/^\/model\s+(\S+)$/)?.[1];
+    say(sessionId, want && !MODELS.includes(want)
+      ? `Model '${want}' is not available in the current backend catalogue.\nAvailable models: ${MODELS.join(', ')}.`
+      : 'Current model: mock');
     return { stopReason: 'end_turn' };
+  }
+  if (text.split('\n\n').at(-1).startsWith('#ignorecancel')) {
+    say(sessionId, 'cancel ignored');
+    await new Promise(() => {});
+  }
+  if (text.split('\n\n').at(-1).startsWith('#terminated-short')) {
+    const { error } = JSON.parse(fs.readFileSync(new URL('../test/fixtures/gigacode.acp-prompt-terminated.json', import.meta.url), 'utf8'));
+    throw Object.assign(new Error(error.message), { code: error.code, data: error.data });
+  }
+  if (text.startsWith('#terminated') || (text.includes('Восстановление прерванной работы') ? text.includes('#recoveryfail') : text.includes('#terminate-managed'))) {
+    process.stderr.write('Agent transport closed before prompt completed\n');
+    throw Object.assign(new Error('Internal error'), { code: -32603, data: { details: '400 session terminated' } });
   }
   if (/#hooktimeout\b/.test(text) && !hooksOff()) {
     throw Object.assign(new Error('Internal error'), { code: -32603, data: { details: 'Request timed out waiting for hook-execution-response' } });
@@ -73,6 +88,12 @@ async function prompt({ sessionId, prompt: parts }) {
   update(sessionId, { sessionUpdate: 'plan', entries: [{ content: 'ответить', status: 'in_progress', priority: 'high' }] });
   // the message itself, not the harness's record of the chat before it (that one repeats old directives)
   if (/#die\b/.test(text.split('\n\n').at(-1)) || st.dieAlways) process.exit(3);
+  if (/#holdtool\b/.test(text)) {
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'hold1', title: 'Run task', kind: 'execute', status: 'in_progress' });
+    await sleep(1800);
+    if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'hold1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Task completed' } }] });
+  }
   if (/#slow\b/.test(text)) {
     for (let i = 0; i < 20; i++) {
       if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
@@ -95,6 +116,14 @@ async function prompt({ sessionId, prompt: parts }) {
     } catch (e) {
       say(sessionId, ` не прочитал: ${e.message}`);
     }
+  }
+  if (/#permread\b/.test(text)) {
+    const file = path.join(st.cwd, 'README.md');
+    const answer = await request('session/request_permission', {
+      sessionId, toolCall: { toolCallId: 'delegated-read', title: 'read_file', kind: 'read', rawInput: { path: file }, _meta: { toolName: 'read_file' } },
+      options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+    });
+    say(sessionId, ` delegated option=${answer.outcome?.optionId ?? 'cancelled'}`);
   }
   if (/#perm\b/.test(text)) {
     const file = path.join(st.cwd, 'out.txt');
@@ -119,6 +148,10 @@ async function prompt({ sessionId, prompt: parts }) {
   if (/#ask\b/.test(text)) {
     // GigaCode's own question over ACP (seen on the target): a tool call, then a permission request carrying the questions
     const input = { questions: [{ header: 'Объект', question: 'Что проверяем?', options: [{ label: 'Конфиг' }, { label: 'Код' }] }] };
+    if (/#ask-batch\b/.test(text)) input.questions.push(
+      { header: 'Проверки', question: 'Какие проверки запустить?', multiSelect: true, options: [{ label: 'Тесты' }, { label: 'Сборка' }] },
+      { header: 'Комментарий', question: 'Что учесть?', options: [] },
+    );
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'q1', title: 'AskUserQuestion', kind: 'other', status: 'pending', rawInput: {} });
     const answer = await request('session/request_permission', {
       sessionId,
@@ -160,7 +193,12 @@ async function prompt({ sessionId, prompt: parts }) {
 }
 
 const handlers = {
-  initialize: (params) => { clientFs = !!params?.clientCapabilities?.fs?.readTextFile; return { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] }; },
+  initialize: async (params) => {
+    const delay = Number(process.env.MOCK_ACP_INIT_DELAY_MS);
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    clientFs = !!params?.clientCapabilities?.fs?.readTextFile;
+    return { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] };
+  },
   'session/new': (params) => {
     // MOCK_ACP_NEW_HOOKTIMEOUT=<file>: the first session/new times out on a SessionStart hook (the file marks it done)
     const once = process.env.MOCK_ACP_NEW_HOOKTIMEOUT;

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { History, Play } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
-import { closeTab, getState, tabKey, wtKey, type Tab } from '../store'
+import { closeTab, tabKey, type Tab } from '../store'
 import { adoptSession } from '../lib/actions'
 import { loadHistory } from '../lib/history'
 import type { Message, Session } from '../types'
@@ -13,7 +13,7 @@ import { buildItems, ToolRun, TurnFiles } from '../components/chat/Turn'
 type HistoryTab = Extract<Tab, { kind: 'history' }>
 
 /** A chat the CLI recorded outside the harness: read-only, rendered like a live one; «Продолжить в harness» resumes it. */
-export function HistoryView({ tab }: { tab: HistoryTab }) {
+export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) {
   const [messages, setMessages] = useState<Message[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -32,7 +32,7 @@ export function HistoryView({ tab }: { tab: HistoryTab }) {
     if (!s) return
     loadHistory(tab.cwd, true)
     adoptSession(s) // the linked live chat opens next to this tab
-    if (getState().wt[wtKey(tab.cwd)]?.tabs.some((t) => tabKey(t) === tabKey(tab))) closeTab(tab.cwd, tabKey(tab))
+    closeTab(owner, tabKey(tab))
   }
 
   return (

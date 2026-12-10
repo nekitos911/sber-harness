@@ -156,6 +156,92 @@ test('«Переподключить MCP» while the turn still waits for its st
   assert.ok(!ms.some((m) => m.kind === 'assistant' && /turn 2/.test(m.text)), 'one turn');
 });
 
+test('cancel a scheduled start without dropping input; branch explicitly with a recap and keep the original queue', async () => {
+  const title = 'Investigate the import';
+  const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: title })).body;
+  const state = async (id) => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+  const waitIdle = (id) => waitFor(async () => { const s = await state(id); return s.status === 'idle' && !s.pid && !s.turnClosing && s.externalSessionId && s; });
+  const old = await waitIdle(chat.id);
+  const pending = `#busy transfer-${Date.now()} 1 check the parser`;
+  await h.api('POST', `/api/sessions/${chat.id}/messages`, { text: pending });
+  const due = await waitFor(async () => (await state(chat.id)).startRetryAt);
+  await h.api('POST', `/api/sessions/${chat.id}/cancel-retry`);
+  assert.equal((await state(chat.id)).queue[0].text, pending);
+  assert.equal((await h.api('POST', `/api/sessions/${chat.id}/continue-in-new-chat`)).body.id, chat.id);
+  const r = await h.api('POST', `/api/sessions/${chat.id}/continue-in-new-chat`, { branch: true });
+  assert.equal(r.status, 200);
+  const next = await state(r.body.id);
+  assert.equal(next.externalSessionId, null);
+  assert.equal(next.cwd, old.cwd);
+  const transcript = (await h.api('GET', `/api/sessions/${next.id}/messages`)).body;
+  const first = transcript.find((m) => m.kind === 'system');
+  assert.ok(first.text.includes(title) && first.text.includes(pending));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, due - Date.now()) + 250));
+  const source = await state(chat.id);
+  assert.equal(source.startRetryAt, null);
+  assert.equal(source.turnCount, 2);
+  assert.equal(source.externalSessionId, old.externalSessionId);
+});
+
+test('compression runs alone before queued work, once at high usage and once on overflow', async () => {
+  const h2 = await startTestServer({ agents: { mock: { compressCommand: '/compress' } } });
+  try {
+    const chat = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: '#usagehigh' })).body;
+    const state = async () => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id);
+    const settled = (count) => waitFor(async () => { const s = await state(); return s.turnCount === count && !s.pid && !s.turnClosing && s.status !== 'running' && s; }, { timeout: 20000 });
+    const send = (text) => h2.api('POST', `/api/sessions/${chat.id}/messages`, { text });
+    const log = async () => (await h2.api('GET', `/api/sessions/${chat.id}/messages`)).body.filter((m) => m.kind === 'user').map((m) => m.text);
+    assert.ok((await settled(1)).context.tokens >= 230000);
+    await send('second task');
+    assert.equal((await settled(3)).status, 'idle');
+    assert.deepEqual(await log(), ['#usagehigh', '/compress', 'second task']);
+    await send('#overflowalways');
+    assert.equal((await settled(5)).status, 'error');
+    assert.deepEqual((await log()).slice(-2), ['#overflowalways', '/compress']);
+  } finally { await h2.close(); }
+});
+
+test('context overflow is never retried: the chat asks for a compaction and keeps its history', async () => {
+  const h2 = await startTestServer({ session: { revive: { attempts: 10, delaysSec: [0.2] } } });
+  try {
+    const st = async (id) => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+    const s = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
+    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await h2.api('POST', `/api/sessions/${s.id}/messages`, { text: 'дальше #overflow' });
+    const said = await waitFor(async () => (await h2.api('GET', `/api/sessions/${s.id}/messages`)).body.find((m) => m.kind === 'error' && /Контекст сессии больше окна модели/.test(m.text)), { timeout: 15000, what: 'the compaction hint' });
+    assert.match(said.text, /\/compress/);
+    // a start retry would say «Повторю запуск сам через» and a mid-work one «продолжу сам через» — neither may happen
+    const ms = (await h2.api('GET', `/api/sessions/${s.id}/messages`)).body;
+    assert.ok(!ms.some((m) => /Повторю запуск сам через|продолжу сам через/.test(m.text)), JSON.stringify(ms.map((m) => m.text).slice(-6)));
+    await new Promise((r) => setTimeout(r, 2500)); // past the shortest start retry: nothing came back on its own
+    const after = await st(s.id);
+    assert.equal(after.startRetryAt ?? null, null);
+    assert.notEqual(after.status, 'running');
+  } finally {
+    await h2.close();
+  }
+});
+
+test('«Стоп» drops the scheduled continue: no turn starts after the countdown it was waiting on', async () => {
+  const h2 = await startTestServer({ session: { revive: { attempts: 5, delaysSec: [2] } } });
+  try {
+    const st = async (id) => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+    const s = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
+    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await h2.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сделай #crashalways' });
+    await waitFor(async () => (await st(s.id)).revive?.due, { timeout: 15000, what: 'a continue scheduled' });
+    await h2.api('POST', `/api/sessions/${s.id}/stop`);
+    const stopped = await st(s.id);
+    assert.equal(stopped.revive, null, 'the scheduled continue is gone');
+    await new Promise((r) => setTimeout(r, 3000)); // past the delay it was scheduled for
+    const after = await st(s.id);
+    assert.equal(after.revive, null);
+    assert.notEqual(after.status, 'running');
+  } finally {
+    await h2.close();
+  }
+});
+
 test('a chat that keeps failing to start stops retrying after 4 failed starts in a row, whatever the retry kind', async () => {
   const h2 = await startTestServer({ session: { revive: { attempts: 10, delaysSec: [0.2] } } });
   try {
@@ -171,6 +257,23 @@ test('a chat that keeps failing to start stops retrying after 4 failed starts in
     assert.ok((await h2.api('GET', '/api/state')).body.notifications.some((n) => n.sessionId === s.id && /не стартует 4 раза подряд/.test(n.text)));
   } finally {
     await h2.close();
+  }
+});
+
+test('a question left unanswered when the turn ends does not leave «ждёт ответа» behind', async () => {
+  const h4 = await startTestServer({ orchestration: { askWaitMin: 0.02 } }); // ~1.2 s: the call returns, the turn ends
+  try {
+    const st = async (id) => (await h4.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+    const s = (await h4.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
+    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await h4.api('POST', `/api/sessions/${s.id}/messages`, { text: 'спроси #ask что дальше? | да | нет' });
+    const asked = await waitFor(async () => { const x = await st(s.id); return x.waitingFor === 'answer' && x; }, { timeout: 15000, what: 'it asks' });
+    assert.equal(asked.waitingFor, 'answer');
+    // nobody answers: the call gives up and the turn ends — the badge must not outlive it
+    const after = await waitFor(async () => { const x = await st(s.id); return x.status !== 'running' && !x.waitingFor && x; }, { timeout: 20000, what: 'the wait cleared with the turn' });
+    assert.equal(after.waitingFor, null);
+  } finally {
+    await h4.close();
   }
 });
 

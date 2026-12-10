@@ -1,20 +1,26 @@
-import { useRef, useState } from 'react'
-import { MessageSquare, Play } from 'lucide-react'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { Lock, MessageSquare, Play } from 'lucide-react'
 import { openSession } from '../../store'
-import { statusLabel } from '../../lib/format'
-import { taskKey, trackerDiffers } from '../../lib/tasks'
-import { dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import { PRIORITY, statusLabel } from '../../lib/format'
+import { pendingDeps, taskKey, trackerDiffers } from '../../lib/tasks'
+import { dur } from '../../lib/sessionState'
 import { agentChip, chipStates } from '../../lib/agentChip'
 import { useNow } from '../../lib/useNow'
 import type { Session, Task } from '../../types'
-import { StatusIcon } from '../bits'
+import { StatusIcon, statusText } from '../bits'
+import { Button } from '../ui'
+import { taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
 import { HandoffPopover } from './Rework'
 import { chipChat } from './TaskCard'
 
+let taskListScroll = 0
+
 /** «Задачи» as a table: key, title, the board status (and the tracker's when it differs), the agent's state, one next step. */
 export function TaskList({ ids, byId, sessions, onOpen }: { ids: string[]; byId: Map<string, Task>; sessions: Map<string, Session>; onOpen: (id: string) => void }) {
+  const scroll = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = taskListScroll }, [])
   return (
-    <div className="task-list" role="table" aria-label="Задачи" data-tip-quiet>
+    <div ref={scroll} onScroll={(e) => { taskListScroll = e.currentTarget.scrollTop }} className="task-list" role="table" aria-label="Задачи" data-tip-quiet>
       <div className="task-row task-head" role="row">
         <span role="columnheader">Ключ</span>
         <span role="columnheader">Задача</span>
@@ -33,14 +39,17 @@ export function TaskList({ ids, byId, sessions, onOpen }: { ids: string[]; byId:
 function TaskRow({ t, byId, sessions, session, onOpen }: { t: Task; byId: Map<string, Task>; sessions: Map<string, Session>; session?: Session; onOpen: (id: string) => void }) {
   const [handing, setHanding] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
-  const v = session ? sessionVisualState(session) : null
+  const attention = taskAttentionChat(t, sessions)
+  const blocked = pendingDeps(t, byId)
+  const target = attention ?? session
   return (
     <div className="task-row" role="row" data-child={t.parentId ? true : undefined} data-status={t.status}>
       <span role="cell" className="mono task-row-key">{t.parentId ? t.externalId ?? t.id : taskKey(t, byId)}</span>
       <span role="cell" className="task-row-cell-main">
         <button type="button" className="task-row-main" onClick={() => onOpen(t.id)}>
           {t.parentId && <span className="task-row-parent mono" data-tip={`Подзадача ${taskKey(byId.get(t.parentId) ?? t, byId)}`} aria-hidden>↳</span>}
-          <span className="task-row-title">{t.title}</span>
+          <span className="task-row-title" data-tip={t.title} data-tip-trunc>{t.title}</span>
+          {t.priority && <span className="task-list-priority" data-priority={t.priority} aria-label={`Приоритет: ${PRIORITY[t.priority]}`}>{PRIORITY[t.priority]}</span>}
         </button>
       </span>
       <span role="cell" className="task-row-status">
@@ -49,16 +58,19 @@ function TaskRow({ t, byId, sessions, session, onOpen }: { t: Task; byId: Map<st
         {trackerDiffers(t) && <span className="task-row-ext ellipsis" data-tip="Статус в трекере">{t.externalStatus}</span>}
       </span>
       <span role="cell" className="task-row-agent">
-        {session && v ? (chipStates(t) ? <HarnessState t={t} session={session} sessions={sessions} /> : <><StatusIcon session={session} /><span className="ellipsis">{STATE_LABEL[v]}</span></>)
-          : null}
+        {attention ? <><StatusIcon session={attention} /><span className="ellipsis" data-tip={attention.title}>{statusText(attention)}</span></>
+          : blocked.length ? <><Lock aria-hidden /><span className="ellipsis" data-tip={blocked.join(', ')}>Ждёт зависимостей</span></>
+            : session ? (chipStates(t) ? <HarnessState t={t} session={session} sessions={sessions} /> : <><StatusIcon session={session} /><span className="ellipsis">{statusText(session)}</span></>) : null}
       </span>
       <span role="cell" className="task-row-actions">
         {/* one next step per row: the agent's chat once there is one, else the hand-off (a done task is reworked from its page) */}
-        {session ? (
-          <button type="button" className="btn btn-sm" onClick={() => openSession(session.id)}><MessageSquare />{t.status === 'done' ? 'Результат' : 'Открыть чат'}</button>
-        ) : t.status !== 'done' && (
+        {target ? (
+          <Button size="sm" variant={attention ? 'primary' : 'ghost'} icon={<MessageSquare />} onClick={() => openSession(target.id)}>
+            {attention ? taskAttentionLabel(attention) : t.status === 'done' ? 'Открыть результат' : session?.role === 'coordinator' ? 'К координатору' : 'Открыть чат'}
+          </Button>
+        ) : t.status !== 'done' && blocked.length === 0 && (
           <>
-            <button ref={btn} type="button" className="btn btn-sm" aria-expanded={handing} onClick={() => setHanding(true)}><Play />Передать агенту</button>
+            <Button ref={btn} size="sm" variant="ghost" aria-expanded={handing} icon={<Play />} onClick={() => setHanding(true)}>Передать агенту</Button>
             {handing && <HandoffPopover task={t} anchor={btn} open onClose={() => setHanding(false)} />}
           </>
         )}

@@ -89,8 +89,8 @@ test('excludeFromCommit: nested service folders (.gigacode/tmp/) are service fil
   assert.ok(!isService('src/main/java/a/Client.java', junk));
   assert.ok(!isService('docs/class-diagram.md', junk));
   // another tool's temp files at the top: «name*»
-  assert.ok(isService('.openai-logs-cleanup-8f2a', ['.openai-logs-cleanup-*']));
-  assert.ok(!isService('src/.openai-logs-cleanup-8f2a', ['.openai-logs-cleanup-*']));
+  assert.ok(isService('.tmp-logs-cleanup-8f2a', ['.tmp-logs-cleanup-*']));
+  assert.ok(!isService('src/.tmp-logs-cleanup-8f2a', ['.tmp-logs-cleanup-*']));
 });
 
 test('expandCommand: the command file\'s text with the arguments, the project\'s first; null leaves it to the CLI', () => {
@@ -131,6 +131,15 @@ test('expandCommand: a commandsDir in the settings does not hide the project\'s 
   assert.equal(x('/full-task T-1').text, 'проектная T-1', 'the project\'s own first, as in the CLI');
   assert.equal(x('/agent-only T-1').text, 'только в настройках T-1', 'the settings folder is still read');
   assert.equal(x('/agent-only').file, path.join(project, 'agents', 'commands', 'agent-only.md'));
+});
+
+test('expandCommand: a command in the tree\'s .gigacode/commands is found from a chat deep inside it, as the CLI finds it', () => {
+  const tree = path.join(dir, 'cmd-tree');
+  const deep = path.join(tree, 'repo');
+  fs.mkdirSync(deep, { recursive: true });
+  fs.mkdirSync(path.join(tree, '.gigacode', 'commands'), { recursive: true });
+  fs.writeFileSync(path.join(tree, '.gigacode', 'commands', 'full-task.md'), 'из дерева {{args}}');
+  assert.equal(expandCommand('/full-task T-1', { cwd: deep, home: '.gigacode' })?.file, path.join(tree, '.gigacode', 'commands', 'full-task.md'));
 });
 
 test('a background sub-agent call: its output file is read to the end of its line (spaces and Cyrillic are a path too)', () => {

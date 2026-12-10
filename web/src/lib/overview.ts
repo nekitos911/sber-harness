@@ -1,6 +1,6 @@
 // «Обзор» of a chat: its original task, the tree of its helpers, where they worked, its key events. Pure: types only
 // (node --test runs it as is).
-import type { Message, Session } from '../types'
+import type { Message, Session, Task } from '../types'
 import type { VisualState } from './sessionState'
 
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
@@ -91,6 +91,13 @@ export function bucket(v: VisualState, report?: Session['report']): Bucket {
   if (v === 'error' || v === 'interrupted' || report?.status === 'failed' || report?.status === 'timeout') return 'fail'
   if (v === 'stopped' || report?.status === 'stopped') return 'stop'
   return 'done'
+}
+
+/** A helper that awaits a coordinator also needs attention when the transcript itself keeps running. */
+export function workerGroup(s: Session, state: VisualState): 'fail' | 'wait' | 'run' | 'done' {
+  if (s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'wait'
+  const group = bucket(state, s.report)
+  return group === 'stop' ? 'done' : group
 }
 
 export interface Place { path: string; branch: string | null; sessions: number }
@@ -204,6 +211,71 @@ function watchedRun(m: Message): ShellRun {
   return { id: m.id, command: firstLine(command), at: sh.startedAt, background: true, last: sh.tail ? firstLine(sh.tail.split('\n').filter((l) => l.trim()).pop() ?? '') : undefined }
 }
 
+export interface BackgroundActivity {
+  id: string
+  label: string
+  verifiedAt: number | null
+}
+
+export const BACKGROUND_CONFIRM_MS = 15_000
+export function backgroundActivityRunning(command: Pick<BackgroundActivity, 'verifiedAt'>, now: number) {
+  const at = command.verifiedAt
+  return at !== null && Number.isFinite(at) && at <= now + 2000 && now - at < BACKGROUND_CONFIRM_MS
+}
+
+export function workerActivityState(s: Session): 'active' | 'waiting' | 'unknown' | 'lost' | 'inactive' {
+  if (s.archived || s.status === 'stopped' || s.status === 'exited') return 'inactive'
+  const state = s.workerLiveness?.state
+  if (state === 'lost') return 'lost'
+  if (state === 'settled' || s.turnClosing) return 'inactive'
+  if (s.waitingFor || s.phase === 'auth' || s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'waiting'
+  if (s.status !== 'running') return 'inactive'
+  return state === 'verified_running' && !s.stalled && s.phase !== 'starting' ? 'active' : 'unknown'
+}
+
+/** Use the live tail and pinned refs only. A CLI background flag is evidence of a request, not of liveness. */
+export function backgroundActivity(tail: Message[], refs: Message[], trackedIds: string[], inTurn: boolean): BackgroundActivity[] {
+  const messages = new Map([...refs, ...tail].map((m) => [m.id, m]))
+  const commands = new Map<string, BackgroundActivity>()
+  for (const run of watchedShells([...messages.values()], trackedIds)) {
+    const message = messages.get(run.id)
+    const launch = shellInvocation(message).invocation
+    const shell = message?.tool?.bgShell
+    const watched = shell?.goneAt == null
+    commands.set(run.id, { id: run.id, label: firstLine(launch || run.command).slice(0, 180),
+      verifiedAt: watched ? shell?.verifiedAt ?? null : null })
+  }
+  if (inTurn) for (const run of runningShells(tail)) {
+    const message = messages.get(run.id)
+    if (!run.background || message?.tool?.bgShell || commands.has(run.id)) continue
+    commands.set(run.id, { id: run.id, label: firstLine(shellInvocation(message).invocation || run.command).slice(0, 180), verifiedAt: null })
+  }
+  return [...commands.values()]
+}
+
+function shellInvocation(message: Message | undefined) {
+  const tool = message?.tool
+  const input = (tool?.input ?? {}) as { argv?: unknown; command?: unknown; cmd?: unknown }
+  const command = tool?.bgShell?.command ?? input.command ?? input.cmd
+  const args = input.argv ?? (Array.isArray(command) ? command : null)
+  const argv = Array.isArray(args) && args.length > 0 && args.every((arg) => typeof arg === 'string') ? args : null
+  return { invocation: argv ? JSON.stringify(argv) : typeof command === 'string' ? command : '', kind: argv ? 'argv' : 'command' }
+}
+
+export function shellActivityDetail(message: Message | undefined) {
+  const tool = message?.tool
+  if (!tool) return null
+  const watched = tool.bgShell
+  return {
+    ...shellInvocation(message),
+    output: (watched ? watched.tail ?? '' : tool.output ?? '').slice(-4000),
+    startedAt: watched?.startedAt ?? null,
+    endedAt: watched?.endedAt ?? null,
+    exitCode: watched?.exitCode ?? null,
+    state: watched?.state === 'running' && watched.goneAt != null ? null : watched?.state ?? null,
+  }
+}
+
 /** 39 с · 11 мин 39 с · 2 ч 05 мин: a running clock, finer than sessionState's dur(). */
 export function clock(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000))
@@ -211,4 +283,33 @@ export function clock(ms: number) {
   const m = Math.floor(s / 60)
   if (m < 60) return `${m} мин ${String(s % 60).padStart(2, '0')} с`
   return `${Math.floor(m / 60)} ч ${String(m % 60).padStart(2, '0')} мин`
+}
+
+/** Only the task argument of a /full-task command identifies its worktrees; notes can mention other tickets. */
+export function commandTaskKey(text: string): string | undefined {
+  const arg = taskText(text).match(/^\/full-task(?:-harness)?\s+([^\s?#]+)/i)?.[1]
+  return arg?.split('/').filter(Boolean).at(-1)?.match(/^[A-Z][A-Z0-9_]*-\d+$/i)?.[0].toUpperCase()
+}
+/** Older task chats can still have the tracker URL as their title. */
+export function chatDisplayTitle(title: string, task?: Pick<Task, 'title' | 'externalId' | 'externalUrl'>) {
+  if (!task) return title
+  const ref = title.trim().replace(/^\/?full-task(?:-harness)?\s+/i, '').split(/\s/, 1)[0].replace(/…$/, '')
+  if (!/^https?:\/\//i.test(ref)) return title
+  const key = commandTaskKey(`/full-task ${ref}`)
+  return (key && key === task.externalId?.toUpperCase()) || task.externalUrl?.startsWith(ref)
+    ? task.title : title
+}
+
+export function branchHasTask(branch: string | null, keys: Set<string>) {
+  return (branch?.toUpperCase().match(/(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![A-Z0-9_])/g) ?? []).some((key) => keys.has(key))
+}
+
+/** One bounded page, even when a query or a new turn shrinks the list. */
+export function inspectorPage<T>(items: T[], position: number, size: number, query = '', text?: (item: T) => string) {
+  const needle = query.trim().replace(/\\/g, '/').toLowerCase()
+  const matching = needle && text ? items.filter((item) => text(item).replace(/\\/g, '/').toLowerCase().includes(needle)) : items
+  const total = matching.length
+  const pages = Math.ceil(total / size)
+  const page = Math.max(0, Math.min(position, pages - 1))
+  return { rows: matching.slice(page * size, (page + 1) * size), page, pages, total }
 }

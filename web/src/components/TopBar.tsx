@@ -1,22 +1,20 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ClipboardCopy, FileText, FolderOpen, History, GitCompare, MessageSquare, MessageSquarePlus, PanelLeft, PanelRight, Pencil, Pin, PinOff, Plus, Search, SquareTerminal, X } from 'lucide-react'
-import { activateTab, closeTab, dirtyKey, hasFeature, navigate, openDialog, setState, tabKey, toast, useStore, wtKey, type Tab } from '../store'
-import { loadDraft, saveDraft } from '../lib/draft'
-import { tryApi } from '../api'
-import { archiveSession, pinSession, renameSession } from '../lib/sessionActions'
+import { activateTab, canNavigate, dirtyKey, getState, hasFeature, navigate, openDialog, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
+import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
 import { useGit } from '../lib/git'
 import type { GitStatus, Session } from '../types'
 import { StatusIcon } from './bits'
 import { isMenuKey, Menu, MenuButton, type MenuItem } from './ui/Menu'
-import { newChat, newTerminal, workspaceFor } from '../lib/actions'
+import { sessionActionKey, newChat, newTerminal, workspaceFor } from '../lib/actions'
 import { shortcut } from '../lib/keys'
 
 export function BrandMark() {
   return (
-    <svg className="brand-mark" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden>
+    <svg className="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden>
       <path d="M4.5 2.5v11M4.5 8c0-2.4 7-2 7-5.5M11.5 13.5V9.5" />
       <circle cx="11.5" cy="8" r="1.4" fill="currentColor" stroke="none" />
     </svg>
@@ -33,9 +31,11 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
   const compact = useCompact()
   const sbOn = rail ? sbOverlay : sidebar
   const panelOn = compact ? panelOverlay : panel
-  const canBack = useStore((s) => s.back.length > 0)
-  const canForward = useStore((s) => s.forward.length > 0)
+  const canBack = useStore((s) => canNavigate(s, 'back'))
+  const canForward = useStore((s) => canNavigate(s, 'forward'))
   const cwd = useStore((s) => (s.view.kind === 'wt' ? s.view.cwd : null))
+  const settings = useStore((s) => s.view.kind === 'screen' && s.view.screen === 'settings')
+  if (settings) return <header className="topbar settings-titlebar"><BrandMark /><span className="grow" /><WindowControls /></header>
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -43,10 +43,10 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
         <button type="button" className="icon-btn" aria-pressed={sbOn} aria-label="Боковая панель" data-tip="Боковая панель" onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
           <PanelLeft />
         </button>
-        <button type="button" className="icon-btn" disabled={!canBack} aria-label="Назад" data-tip="Назад" onClick={() => navigate('back')}>
+        <button type="button" className="icon-btn" disabled={!canBack} aria-label="Назад" aria-keyshortcuts="Alt+ArrowLeft" data-tip="Назад (Alt+←)" onClick={() => navigate('back')}>
           <ArrowLeft />
         </button>
-        <button type="button" className="icon-btn" disabled={!canForward} aria-label="Вперёд" data-tip="Вперёд" onClick={() => navigate('forward')}>
+        <button type="button" className="icon-btn" disabled={!canForward} aria-label="Вперёд" aria-keyshortcuts="Alt+ArrowRight" data-tip="Вперёд (Alt+→)" onClick={() => navigate('forward')}>
           <ArrowRight />
         </button>
       </div>
@@ -96,7 +96,6 @@ export function WindowControls() {
   )
 }
 
-const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 /** Browsers may keep Ctrl/⌘+W for themselves; Alt+W always reaches the app. */
 const CLOSE_KEYS = `${shortcut('W')} · Alt+W`
 
@@ -107,43 +106,36 @@ function TabBar({ cwd }: { cwd: string }) {
   const sessions = useStore((s) => s.sessions)
   const dirty = useStore((s) => s.dirty)
   const git = useGit(cwd)
-  const [closing, setClosing] = useState<string | null>(null)
+  const strip = useRef<HTMLDivElement>(null)
   const tabs = entry?.tabs ?? []
-  const active = entry?.active ?? null
+  const overview = useStore((s) => s.view.kind === 'wt' && s.view.overview === true)
+  const active = overview ? null : entry?.active ?? null
+  const tabbable = active ?? entry?.active ?? (tabs[0] && tabKey(tabs[0]))
 
   // Only tabs opened while this strip is on screen animate in; switching worktrees must not replay every tab.
   const seen = useRef<Set<string> | null>(null)
   if (!seen.current) seen.current = new Set(tabs.map((t) => `${k}|${tabKey(t)}`))
   useLayoutEffect(() => { for (const t of tabs) seen.current!.add(`${k}|${tabKey(t)}`) })
 
-  const close = (key: string, animate: boolean) => {
-    // a terminal tab: closing it ends the terminal (asked first — a dev server or a build may run there); before, the tab
-    // went and the shell stayed in the background with nothing but «⌨1» in the sidebar to tell
-    const t = tabs.find((x) => tabKey(x) === key)
-    const term = t?.kind === 'session' ? sessions.find((x) => x.id === t.id && x.kind === 'terminal') : undefined
-    if (term) {
-      const end = () => { closeTab(cwd, key); void tryApi('DELETE', `/sessions/${encodeURIComponent(term.id)}?force=1`) }
-      if (term.status === 'exited') { end(); return } // its shell is gone already: nothing to ask
-      openDialog({
-        kind: 'confirm', danger: true, title: 'Закрыть терминал?', ok: 'Закрыть терминал',
-        text: 'Оболочка и всё, что в ней запущено, завершатся. Чтобы оставить терминал работать, просто переключитесь на другую вкладку.',
-        onConfirm: end,
+  const tabButton = (key: string) => document.getElementById('tab-' + tabDomId(cwd, key))
+  const closeMany = (keys: string[]) => {
+    const restoreFocus = strip.current?.contains(document.activeElement) || document.activeElement?.closest('[role="menu"]')
+    requestCloseTabs(cwd, keys, () => {
+      if (!restoreFocus) return
+      window.requestAnimationFrame(() => {
+        if (!strip.current || document.querySelector('dialog[open]')) return
+        const state = getState()
+        if (state.view.kind !== 'wt' || wtKey(state.view.cwd) !== k) return
+        const selected = state.wt[k]?.active
+        const panel = selected ? document.getElementById('panel-' + tabDomId(cwd, selected)) : null
+        const focused = document.activeElement
+        if (focused !== document.body && !strip.current.contains(focused) && !panel?.contains(focused)) return
+        const next = selected ? tabButton(selected) : strip.current.querySelector<HTMLButtonElement>('.tabstrip > button')
+        next?.focus()
       })
-      return
-    }
-    hintRunning(key)
-    if (!animate || dirty[dirtyKey(cwd, key)] || reduceMotion()) { closeTab(cwd, key); return }
-    setClosing(key)
-    window.setTimeout(() => { setClosing(null); closeTab(cwd, key) }, 120)
+    })
   }
-  const closeMany = (keys: string[]) => { keys.forEach(hintRunning); for (const key of keys) closeTab(cwd, key) }
-  // Closing a working chat only closes the view: say so once.
-  const hintRunning = (key: string) => {
-    const t = tabs.find((x) => tabKey(x) === key)
-    if (t?.kind !== 'session' || sessions.find((x) => x.id === t.id)?.status !== 'running' || loadDraft<boolean>('hint:close-running')) return
-    saveDraft('hint:close-running', true)
-    toast('Агент продолжает работать: сессия в боковой панели')
-  }
+  const close = (key: string) => closeMany([key])
   const [menu, setMenu] = useState<{ key: string; el: HTMLElement } | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
   const menuAnchor = useRef<HTMLElement | null>(null)
@@ -156,7 +148,7 @@ function TabBar({ cwd }: { cwd: string }) {
     const s = t?.kind === 'session' ? sessions.find((x) => x.id === t.id) : undefined
     const id = t?.kind === 'session' || t?.kind === 'history' ? t.id : null
     return [
-      { label: 'Закрыть', icon: <X />, hint: CLOSE_KEYS, onSelect: () => close(key, true) },
+      { label: 'Закрыть', icon: <X />, hint: CLOSE_KEYS, onSelect: () => close(key) },
       { label: 'Закрыть другие', disabled: keys.length < 2, onSelect: () => closeMany(keys.filter((x) => x !== key)) },
       { label: 'Закрыть справа', disabled: i === keys.length - 1, onSelect: () => closeMany(keys.slice(i + 1)) },
       { label: 'Закрыть все', onSelect: () => closeMany(keys) },
@@ -175,50 +167,60 @@ function TabBar({ cwd }: { cwd: string }) {
   const where = () => ({ cwd, workspaceId: workspaceFor(cwd) })
 
   return (
-    <div className="tabstrip">
+    <div className="tabstrip" ref={strip}>
       <div className="tabbar" role="tablist" aria-label="Вкладки рабочего дерева">
         {tabs.map((t) => {
           const key = tabKey(t)
-          const { icon, title, badge, file } = describeTab(t, sessions, git?.status ?? null)
+          const { icon, title, hint, badge, file } = describeTab(t, sessions, git?.status ?? null)
           const renamed = renaming === key && t.kind === 'session' ? sessions.find((x) => x.id === t.id) : undefined
+          const id = tabDomId(cwd, key)
           return (
-            <div
-              key={`${k}|${key}`}
-              className="tab"
-              role="tab"
-              tabIndex={key === active ? 0 : -1}
-              aria-selected={key === active}
-              data-enter={!seen.current!.has(`${k}|${key}`) || undefined}
-              data-leaving={closing === key || undefined}
-              data-file={file || undefined}
-              data-tip={title} data-tip-trunc
-              onClick={() => activateTab(cwd, key)}
-              onMouseDown={(e) => { if (e.button === 1) e.preventDefault() /* no autoscroll: middle click closes */ }}
-              onAuxClick={(e) => { if (e.button === 1) close(key, true) }}
-              onContextMenu={(e) => { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return // the rename field
-                if (isMenuKey(e)) { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }
-                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateTab(cwd, key) }
-                if (e.key === 'Delete') close(key, false)
-              }}
-            >
-              {icon}
-              {renamed ? (
-                <input className="input tab-rename" autoFocus defaultValue={renamed.title} aria-label="Название вкладки"
-                  onClick={(e) => e.stopPropagation()}
-                  onBlur={(e) => { setRenaming(null); void renameSession(renamed, e.currentTarget.value) }}
-                  onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { e.currentTarget.value = renamed.title; setRenaming(null) } }} />
-              ) : <span className="tab-title">{title}</span>}
-              {badge && <span className="gs" data-s={badge}>{badge}</span>}
-              {dirty[dirtyKey(cwd, key)] && <span className="tab-dirty" aria-label="не сохранено" />}
+            <div key={id} role="presentation" className="tab" data-active={key === active || undefined}
+              data-enter={!seen.current!.has(`${k}|${key}`) || undefined} data-file={file || undefined}>
               <button
-                type="button"
-                className="icon-btn icon-btn-sm tab-close"
-                aria-label={`Закрыть «${title}»`}
-                data-tip={`Закрыть (${CLOSE_KEYS})`}
-                onClick={(e) => { e.stopPropagation(); close(key, true) }}
+                type="button" className="tab-select" role="tab" id={`tab-${id}`}
+                tabIndex={key === tabbable && !renamed ? 0 : -1}
+                aria-selected={key === active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
+                aria-label={dirty[dirtyKey(cwd, key)] ? `${title}, не сохранено` : title}
+                aria-description={hint} data-tip={hint || title}
+                onClick={() => activateTab(cwd, key)}
+                onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
+                onAuxClick={(e) => { if (e.button === 1) close(key) }}
+                onContextMenu={(e) => { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }}
+                onKeyDown={(e) => {
+                  if (isMenuKey(e)) { e.preventDefault(); setMenu({ key, el: e.currentTarget }); return }
+                  if (e.key === 'Delete') { e.preventDefault(); close(key); return }
+                  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+                  const index = tabs.findIndex((tab) => tabKey(tab) === key)
+                  const targets: Record<string, number> = {
+                    ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+                    Home: 0, End: tabs.length - 1,
+                  }
+                  const next = targets[e.key]
+                  if (next === undefined) return
+                  e.preventDefault()
+                  const target = tabKey(tabs[next])
+                  activateTab(cwd, target)
+                  tabButton(target)?.focus()
+                }}
               >
+                {icon}
+                <span className="tab-title">{title}</span>
+                {badge && <span className="gs" data-s={badge}>{badge}</span>}
+                {dirty[dirtyKey(cwd, key)] && <span className="tab-dirty" aria-hidden />}
+              </button>
+              {renamed && <input className="input tab-rename" autoFocus defaultValue={renamed.title} aria-label="Название вкладки"
+                onBlur={(e) => { setRenaming(null); void renameSession(renamed, e.currentTarget.value) }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    e.preventDefault()
+                    if (e.key === 'Escape') e.currentTarget.value = renamed.title
+                    tabButton(key)?.focus()
+                  }
+                }} />}
+              <button type="button" tabIndex={-1} className="icon-btn icon-btn-sm tab-close"
+                aria-label={`Закрыть «${title}»`} data-tip={`Закрыть (${CLOSE_KEYS})`} onClick={() => close(key)}>
                 <X />
               </button>
             </div>
@@ -230,8 +232,8 @@ function TabBar({ cwd }: { cwd: string }) {
         label="Новая вкладка в этом дереве"
         icon={<Plus />}
         items={[
-          { label: 'Новый чат', icon: <MessageSquarePlus />, onSelect: () => void newChat(where()) },
-          { label: 'Новый терминал', icon: <SquareTerminal />, onSelect: () => void newTerminal(where()) },
+          { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where()), onSelect: () => void newChat(where()) },
+          { label: 'Новый терминал', icon: <SquareTerminal />, actionKey: sessionActionKey('terminal', where()), onSelect: () => void newTerminal(where()) },
           { label: 'Новый чат с настройками…', icon: <MessageSquare />, onSelect: () => openDialog({ kind: 'chat', cwd, workspaceId: workspaceFor(cwd) ?? undefined }) },
           ...(hasFeature('folders') ? [{ label: 'Новый чат в папке…', icon: <FolderOpen />, onSelect: () => openDialog({ kind: 'folder-chat' }) }] : []),
         ]}
@@ -260,6 +262,7 @@ function describeTab(t: Tab, sessions: Session[], status: GitStatus | null) {
     case 'diff': return t.rev
       ? { icon: <GitCompare />, title: `${t.rev.slice(0, 7)} ${t.path ? basename(t.path) : 'коммит'}`, hint: `Коммит ${t.rev.slice(0, 7)}: ${t.path ?? 'все файлы'}` }
       : { icon: <GitCompare />, title: t.path ? basename(t.path) : 'Все изменения', hint: `Изменения: ${t.path ?? 'все файлы'}` }
+    case 'recorded-diff': return { icon: <History />, title: `Правка: ${basename(t.path)}`, hint: `Дифф на момент правки\n${t.path}` }
     case 'history': return { icon: <History />, title: `История: ${t.title || t.id}`, hint: `Сессия из CLI (только чтение)\n${t.title}` }
   }
 }

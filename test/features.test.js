@@ -15,14 +15,18 @@ test('each feature flag has a working route (not 404/405)', async () => {
     const st = (await h.api('GET', '/api/state')).body;
     assert.deepEqual(st.features, FEATURES);
     const q = encodeURIComponent(repo);
+    const workspace = (await h.api('POST', '/api/workspaces', { path: repo })).body;
     const task = (await h.api('POST', '/api/tasks', { title: 'probe' })).body;
     const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: 'hi' })).body;
     await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id).status === 'idle');
     const probes = {
+      'routed-delivery': ['DELETE', `/api/sessions/${chat.id}/delivery/feature-cancel-probe`, (b) => b.receipt?.state === 'cancelled'],
+      'workspace-create': ['POST', '/api/workspaces/create', null, { name: '' }],
       branches: ['GET', `/api/git/branches?cwd=${q}`],
       'fs-search': ['GET', `/api/fs/search?cwd=${q}&q=read`],
       'pr-status': ['GET', `/api/git/pr-status?cwd=${q}`],
       'agent-info': ['GET', '/api/agents/mock/info'],
+      'workflow-tools': ['GET', '/api/agents/mock/workflow-tools', (b) => typeof b.scopeLabel === 'string' && Object.hasOwn(b.resources, 'explore')],
       'models-refresh': ['POST', '/api/agents/mock/models/refresh'],
       'tracker-links': ['POST', `/api/tasks/${task.id}/import-children`],
       'board-columns': ['GET', '/api/settings', (b) => Array.isArray(b.board?.columns)],
@@ -56,6 +60,7 @@ test('each feature flag has a working route (not 404/405)', async () => {
       'cli-history': ['GET', `/api/history?cwd=${q}`, (b) => Array.isArray(b)],
       sdd: ['GET', `/api/sdd?cwd=${q}`, (b) => Array.isArray(b.plans)],
       'prs-mine': ['GET', '/api/prs?scope=mine'],
+      'pr-exact-status': ['GET', '/api/prs/status?workspaceId=' + workspace.id + '&repo=PROJ%2Frepo&index=1'], // 400: no origin configured
       'prs-filters': ['GET', '/api/prs?scope=review&state=all'], // 501 here: no PR server
       'git-generate': ['POST', '/api/git/generate', null, { cwd: repo, kind: 'commit' }], // 400 here: nothing to commit
       'git-via-agent': ['POST', '/api/git/commit', null, { cwd: repo, message: '', via: 'agent' }], // 400: no message

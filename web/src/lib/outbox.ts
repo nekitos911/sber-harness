@@ -1,64 +1,191 @@
 import { useSyncExternalStore } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { getState, setDraft, toast } from '../store'
+import { getState, sessionContinuityId } from '../store'
 import type { Message, Session } from '../types'
 
-/**
- * A message the person sent that the chat has not shown yet: it shows at the end of the chat at once («Отправляется»),
- * until the server's own copy (a user message or a queue item with this text) comes over WS. One the server refused
- * stays, «Не отправлено» with «Повторить».
- */
-export interface Outgoing { id: string; sessionId: string; text: string; cut: boolean; force?: boolean; at: number; error: string | null; sent: boolean; draft: string }
+export type DeliveryMode = 'queue' | 'steer'
+type State = NonNullable<Message['deliveryState']>
+interface Receipt { id: string; clientMessageId: string; state: State }
+type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
+interface DeliveryResponse {
+  receipt?: Receipt
+  wait?: string | null
+  sessionId?: string
+  routingStatus?: RoutingStatus
+  routing?: { state?: string; reason?: string } | null
+}
 
-let list: Outgoing[] = []
+export interface Outgoing {
+  id: string
+  sessionId: string
+  text: string
+  cut?: boolean
+  deliveryMode?: DeliveryMode
+  force?: boolean
+  error: string | null
+  checking: boolean
+  cancelling?: boolean
+  receipt?: Receipt
+  wait?: string | null
+  targetId?: string
+  routingStatus?: RoutingStatus
+  routingReason?: string
+  legacyAccepted?: boolean
+}
+
+const storageKey = 'harness.outbox'
+const requestOptions = { timeoutMs: 5000, allowDisconnected: true }
+
+export const deliveryWaitLabel = (wait?: string | null) => ({
+  recovery: 'Ждёт сверки ACP',
+  answer: 'Ждёт ответа на вопрос',
+  permission: 'Ждёт решения по разрешению',
+  auth: 'Ждёт входа в CLI',
+  stop: 'Ждёт завершения остановки',
+  retry: 'Ждёт повторного запуска',
+  start: 'Ждёт запуска агента',
+  paused: 'Очередь приостановлена',
+  turn: 'Уйдёт после текущего хода',
+}[wait ?? ''] ?? 'Сохранено в очереди')
+
+function loadOutbox(): Outgoing[] {
+  try {
+    const saved: Outgoing[] = JSON.parse(localStorage.getItem(storageKey) || '[]')
+    return saved.filter((o) => o?.id && o.sessionId && typeof o.text === 'string').map((o) => ({
+      ...o, checking: false, cancelling: false, error: o.receipt || o.routingStatus || o.legacyAccepted ? null : 'Приём сообщения не подтверждён',
+    }))
+  } catch { return [] }
+}
+
+let list: Outgoing[] = loadOutbox()
 const subs = new Set<() => void>()
-const put = (next: Outgoing[]) => { list = next; subs.forEach((f) => f()) }
-const patch = (id: string, fields: Partial<Outgoing>) => put(list.map((o) => (o.id === id ? { ...o, ...fields } : o)))
-export const dropOutgoing = (id: string) => put(list.filter((o) => o.id !== id))
+const active = new Set<string>()
+const put = (next: Outgoing[]) => {
+  list = next
+  try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch {}
+  subs.forEach((f) => f())
+}
+const find = (id: string) => list.find((o) => o.id === id)
+const patch = (id: string, fields: Partial<Outgoing>) => put(list.map((o) => o.id === id ? { ...o, ...fields } : o))
+const drop = (id: string) => put(list.filter((o) => o.id !== id))
+export const dismissOutgoing = (id: string) => { if (!active.has(id)) drop(id) }
 
 export function useOutbox(): Outgoing[] {
   return useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => list)
 }
 
-/** The server's copy is here: a user message or a queued one with the same text, not older than this send. */
+export const outboxSessionId = (o: Outgoing) => sessionContinuityId(getState().sessions, o.sessionId)
 export const arrived = (o: Outgoing, messages: Message[], session: Session) =>
-  (session.queue ?? []).some((q) => q.from === 'user' && q.text === o.text)
-  || messages.some((m) => m.kind === 'user' && m.text === o.text && m.at >= o.at - 5000)
+  (!o.targetId || sessionContinuityId(getState().sessions, o.targetId) === session.id) &&
+  ((session.queue ?? []).some((q) => q.clientMessageId === o.id) || messages.some((m) => m.clientMessageId === o.id))
 
-async function post(o: Outgoing): Promise<boolean> {
+export function syncOutbox(messages: Message[], session: Session) {
+  const next = list.filter((o) => outboxSessionId(o) !== session.id || o.cancelling || !arrived(o, messages, session))
+  if (next.length !== list.length) put(next)
+}
+
+const route = (o: Pick<Outgoing, 'id' | 'sessionId'>) => `/sessions/${encodeURIComponent(o.sessionId)}/delivery/${encodeURIComponent(o.id)}`
+
+function observed(o: Outgoing, response: DeliveryResponse | null) {
+  const current = find(o.id)
+  if (!current || current.cancelling) return
+  if (response?.routingStatus === 'cancelled' || response?.receipt?.state === 'cancelled') {
+    drop(o.id)
+    return
+  }
+  const routingStatus = response?.routingStatus ?? (response?.routing?.state === 'selection_required' ? 'selection_required' : undefined)
+  patch(o.id, { receipt: response?.receipt, wait: response?.wait, targetId: response?.sessionId,
+    routingStatus, routingReason: response?.routing?.reason,
+    legacyAccepted: !routingStatus && !response?.receipt, checking: false, error: null })
+}
+
+async function lookup(o: Outgoing): Promise<DeliveryResponse | null> {
   try {
-    await api('POST', `/sessions/${o.sessionId}/messages`, { text: o.text, ...(o.cut ? { cut: true } : {}), ...(o.force ? { force: true } : {}) })
-    patch(o.id, { sent: true, error: null })
-    // its own copy normally came over WS already; a lost one must not leave the bubble forever
-    window.setTimeout(() => dropOutgoing(o.id), 15_000)
-    return true
+    return await api<DeliveryResponse>('GET', route(o), undefined, requestOptions)
   } catch (e) {
-    if (e instanceof ApiError && e.status === 409) toast(errorText(e), 'info') // e.g. GigaCode took the chat in a terminal meanwhile
-    patch(o.id, { error: e instanceof ApiError && e.status === 401 ? 'сервер перезапущен — обновите страницу' : errorText(e) })
-    return false
+    if (e instanceof ApiError && e.status === 404) return null
+    throw e
   }
 }
 
-/**
- * `draft`: what the input held, so a retry that goes through can clear it if it was put back there unchanged.
- * `force`: sent even though GigaCode is writing this chat in a terminal (the person took it over).
- */
-export function deliver(sessionId: string, text: string, cut: boolean, draft: string, force = false): Promise<boolean> {
-  const o: Outgoing = { id: `out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, sessionId, text, cut, force, at: Date.now(), error: null, sent: false, draft }
+async function post(o: Outgoing) {
+  const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
+    text: o.text, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}), ...(o.force ? { force: true } : {}),
+  }, requestOptions)
+  observed(o, response)
+}
+
+async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
+  if (active.has(o.id) || o.cancelling) return
+  active.add(o.id)
+  patch(o.id, { checking: true, error: null })
+  try {
+    if (immediate) {
+      try { await post(o); return }
+      catch (e) {
+        if (e instanceof ApiError && e.status > 0 && e.status < 500) throw e
+      }
+    }
+    // A repeat uses the same ID and checks for prior admission before POST.
+    for (const delay of [0, 350, 1250]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+      const current = find(o.id)
+      if (!current || current.cancelling) return
+      const found = await lookup(o).catch(() => undefined)
+      if (found) {
+        observed(o, found)
+        if (found.routingStatus !== 'pending') return
+        continue
+      }
+      if (!find(o.id) || find(o.id)?.cancelling) return
+      if (found === null && retry && !o.receipt && !o.routingStatus && getState().features.includes('routed-delivery')) { await post(o); return }
+    }
+    const current = find(o.id)
+    if (current && !current.cancelling && !current.routingStatus && !current.receipt) patch(o.id, { error: 'Приём сообщения не подтверждён' })
+  } catch (e) {
+    if (!find(o.id)?.cancelling) patch(o.id, { error: errorText(e) })
+  } finally {
+    active.delete(o.id)
+    if (find(o.id)?.checking) patch(o.id, { checking: false })
+  }
+}
+
+export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false) {
+  const o: Outgoing = { id: crypto.randomUUID(), sessionId, text, deliveryMode, force, checking: true, error: null }
   put([...list, o])
-  sent(sessionId)
-  return post(o)
+  window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
+  return reconcile(o, false, true)
 }
 
-/** «Повторить» on a refused one; when it goes through, the same text put back into the input leaves it. */
+export const watchesRouting = (o: Outgoing) => o.routingStatus === 'pending' || (
+  o.routingStatus === 'routed' && !!o.receipt && ['queued', 'dispatching', 'cli_activity'].includes(o.receipt.state))
+
+export function reconcileOutbox(sessionId: string) {
+  for (const o of list) {
+    if (outboxSessionId(o) !== sessionId || o.legacyAccepted) continue
+    if (o.routingStatus && !watchesRouting(o)) continue
+    if (!['completed', 'unknown_delivery'].includes(o.receipt?.state ?? '')) void reconcile(o, false, false)
+  }
+}
+
 export async function retryOutgoing(id: string) {
-  const o = list.find((x) => x.id === id)
-  if (!o || !o.error) return
-  patch(id, { error: null })
-  if (!(await post(o))) return
-  if (getState().drafts[o.sessionId] === o.draft) setDraft(o.sessionId, '')
-  sent(o.sessionId)
+  const o = find(id)
+  if (o && !o.legacyAccepted) await reconcile(o, !o.routingStatus && !o.receipt, false)
 }
 
-/** The chat scrolls to the bottom; its input, emptied, drops the attachment cards that were put back with the text. */
-const sent = (sessionId: string) => window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
+export async function cancelOutgoing(id: string) {
+  const o = find(id)
+  if (!o || o.cancelling) return
+  patch(id, { cancelling: true, error: null })
+  try {
+    const result = await api<DeliveryResponse>('DELETE', route(o), undefined, requestOptions)
+    if (result?.routingStatus === 'cancelled' || result?.receipt?.state === 'cancelled') drop(id)
+  } catch (e) {
+    const current = await lookup(o).catch(() => null)
+    if (current?.routingStatus === 'cancelled' || current?.receipt?.state === 'cancelled') drop(id)
+    else patch(id, { receipt: current?.receipt ?? o.receipt, wait: current?.wait, routingStatus: current?.routingStatus ?? o.routingStatus,
+      targetId: current?.sessionId ?? o.targetId, error: errorText(e) })
+  } finally {
+    if (find(id)) patch(id, { cancelling: false })
+  }
+}

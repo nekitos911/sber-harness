@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Play, Wrench } from 'lucide-react'
 import { api, qs } from '../../api'
-import { runJob } from '../../lib/jobs'
+import { runAction, useActionJob } from '../../lib/jobs'
 import { getState, openDialog, setState, toast, upsert, useStore } from '../../store'
 import { taskKey } from '../../lib/tasks'
 import { plural } from '../../lib/format'
@@ -59,19 +59,19 @@ function NotesPopover({ anchor, open, onClose, label, draftKey, placeholder, req
   preview?: (notes: string) => ReactNode
   /** Under the preview, outside its line (e.g. «Куда»). */
   below?: (notes: string) => ReactNode
-  primary: { label: string; icon?: ReactNode; run: (notes: string) => Promise<boolean> }
+  primary: { label: string; icon?: ReactNode; run: (notes: string, jobId: string) => Promise<boolean> }
   extra?: ReactNode
   /** Fields above the text (e.g. «Где»). */
   before?: ReactNode
 }) {
   const [notes, setNotes] = useState(() => loadDraft<string>(draftKey) ?? '')
-  const [busy, setBusy] = useState(false)
+  const actionKey = draftKey.replace(/^handoff:/, 'start:')
+  const job = useActionJob(actionKey)
+  const busy = !!job && !job.error
   const edit = (v: string) => { setNotes(v); saveDraft(draftKey, v || null) }
   const go = async () => {
     if (busy || (required && !notes.trim())) return
-    setBusy(true)
-    const ok = await primary.run(notes.trim())
-    setBusy(false)
+    const ok = await runAction(actionKey, primary.label, (id) => primary.run(notes.trim(), id), { confirmOutcome: true })
     if (ok) { saveDraft(draftKey, null); setNotes(''); onClose() }
   }
   return (
@@ -79,14 +79,15 @@ function NotesPopover({ anchor, open, onClose, label, draftKey, placeholder, req
       {before}
       <label className="field">
         <span>{label}</span>
-        <textarea className="textarea" rows={3} autoFocus={!before} placeholder={placeholder} value={notes} onChange={(e) => edit(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void go() } }} />
+        <textarea className="textarea" rows={3} autoFocus={!before} placeholder={placeholder} value={notes} readOnly={busy} onChange={(e) => edit(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void go() } }} />
       </label>
       {preview && <p className="notes-preview mono" data-tip="Первая строка сообщения агенту">{preview(notes)}</p>}
       {below?.(notes)}
+      {job?.error && <p className="field-error" role="alert">{job.error}</p>}
       <div className="notes-actions">
-        <Button variant="primary" size="sm" icon={primary.icon} busy={busy} disabled={required && !notes.trim()} onClick={() => void go()} tip={sendKey}>{primary.label}</Button>
-        {extra}
+        <Button variant="primary" size="sm" icon={primary.icon} busy={busy} disabled={!!job?.error || required && !notes.trim()} onClick={() => void go()} tip={sendKey}>{busy ? job.step || "Выполняем…" : primary.label}</Button>
+        {!job && extra}
       </div>
     </Popover>
   )
@@ -109,9 +110,9 @@ export function ReworkPopover({ task, anchor, open, onClose, onSent, onMoveOnly 
       below={(n) => <ReworkReleases notes={n} task={task} targets={targets} />}
       primary={{
         label: 'Отправить агенту', icon: <Wrench />,
-        run: async (notes) => {
-          const res = await runJob('Доработка', (jobId) => api<{ task?: Task; session?: Session; releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(task.id)}/rework`,
-            { notes, ...(targets.current ? { targets: targets.current } : {}) }, { jobId }))
+        run: async (notes, jobId) => {
+          const res = await api<{ task?: Task; session?: Session; releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(task.id)}/rework`,
+            { notes, ...(targets.current ? { targets: targets.current } : {}) }, { jobId })
           if (res === undefined) return false
           if (res?.task) setState((s) => ({ tasks: upsert(s.tasks, res.task!) }))
           if (res?.releaseWarning) toast(res.releaseWarning, 'info')
@@ -131,22 +132,30 @@ export function ReworkPopover({ task, anchor, open, onClose, onSent, onMoveOnly 
  */
 export function HandoffPopover({ task, anchor, open, onClose }: { task: Task; anchor: RefObject<HTMLElement | null>; open: boolean; onClose: () => void }) {
   const handoffOn = useStore((s) => s.features.includes('handoff'))
+  const hasRoot = useStore((s) => s.workspaces.some((w) => w.kind === 'root'))
   const [targets, setTargets] = useState<string[]>(task.targets)
   return (
     <NotesPopover
       anchor={anchor} open={open} onClose={onClose}
       label="Заметки для агента" draftKey={`handoff:${task.id}`}
       placeholder="необязательно: например «только бэкенд» или «и в релиз 54»"
-      below={(n) => <TargetsLine targets={targets} onChange={setTargets} workspaceId={task.workspaceId} detectText={n} />}
+      below={(n) => <>
+        {hasRoot && <p className="field-hint">Запуск в общей папке проектов. Агент определит, в каких репозиториях работать.</p>}
+        <TargetsLine targets={targets} onChange={setTargets} workspaceId={task.workspaceId} detectText={n} />
+      </>}
       primary={{
         label: 'Передать агенту', icon: <Play />,
-        run: async (notes) => {
+        run: async (notes, jobId) => {
           const st = getState()
-          const r = handoffOn
-            ? await runJob('Передать агенту', (jobId) => api<{ session: Session; jumped?: boolean; releaseWarning?: string }>('POST', '/handoff',
-              { input: task.externalUrl ?? task.externalId ?? task.id, notes: notes || undefined, ...(targets.length ? { targets } : {}) }, { jobId }))
-            : await runJob('Передать агенту', (jobId) => api<Session & { jumped?: boolean }>('POST', `/tasks/${encodeURIComponent(task.id)}/start`,
-              { agent: st.defaultAgent ?? undefined, notes: notes || undefined, location: 'root' }, { jobId })).then((s) => (s ? { session: s, jumped: s.jumped } : undefined))
+          const r = handoffOn && (task.externalId || task.externalUrl)
+            ? await api<{ session: Session; jumped?: boolean; releaseWarning?: string }>('POST', '/handoff',
+              { input: task.externalUrl ?? task.externalId ?? task.id, notes: notes || undefined, ...(targets.length ? { targets } : {}) }, { jobId })
+            : await (async () => {
+              const route = `/tasks/${encodeURIComponent(task.id)}`
+              if (targets.join('\n') !== task.targets.join('\n')) await api<Task>('PATCH', route, { targets })
+              return api<Session & { jumped?: boolean }>('POST', `${route}/start`,
+                { agent: st.defaultAgent ?? undefined, notes: notes || undefined, ...(hasRoot ? { location: 'root' } : {}) }, { jobId })
+            })().then((s) => (s ? { session: s, jumped: s.jumped } : undefined))
           if (!r) return false
           if (r.jumped) toast('Задача уже в работе: открыт чат её агента')
           if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
@@ -211,10 +220,10 @@ export function StartPopover({ task, anchor, open, onClose }: { task: Task; anch
       before={kids ? <p className="field-hint">Координатор раздаст {kids} {plural(kids, 'подзадачу', 'подзадачи', 'подзадач')}, каждую в её репозиторий.</p> : where.field}
       primary={{
         label: kids ? 'Запустить координатора' : 'Взять в работу', icon: <Play />,
-        run: async (notes) => {
+        run: async (notes, jobId) => {
           if (!kids && !where.body) { toast('Выберите, где работать', 'error'); return false }
           const st = getState()
-          const s = await runJob('Взять в работу', (jobId) => api<Session & { jumped?: boolean }>('POST', `/tasks/${encodeURIComponent(task.id)}/start`, { agent: st.defaultAgent ?? undefined, notes: notes || undefined, ...(kids ? {} : where.body) }, { jobId }))
+          const s = await api<Session & { jumped?: boolean }>('POST', `/tasks/${encodeURIComponent(task.id)}/start`, { agent: st.defaultAgent ?? undefined, notes: notes || undefined, ...(kids ? {} : where.body) }, { jobId })
           if (!s) return false
           if (s.jumped) toast('Задача уже в работе: открыт чат её агента')
           adoptSession(s)

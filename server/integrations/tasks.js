@@ -42,6 +42,7 @@ import { toolResultValue } from '../mcp-client.js';
 import { STATUSES, PRIORITIES } from '../tasks.js';
 import { fillTemplate } from './pr.js';
 import { jobStep } from '../jobs.js';
+import { runMutation } from './mutations.js';
 
 export const getPath = (obj, p) => (!p ? obj : String(p).split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj));
 
@@ -185,8 +186,9 @@ export function parseIssueMeta(text) {
   return { current: cur ? cur[2] || cur[1] : null, transitions };
 }
 
-async function callText(mcp, cfg, tool, args) {
-  const value = toolResultValue(await mcp.callTool(cfg.server, tool, args));
+async function callText(mcp, cfg, tool, args, { mutation = false } = {}) {
+  const call = mutation ? mcp.callTool : mcp.callReadTool || mcp.callTool;
+  const value = toolResultValue(await call.call(mcp, cfg.server, tool, args));
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   checkToolError(text);
   return text;
@@ -228,30 +230,46 @@ export async function importTasks({ config, mcp, tasks }) {
     const find = toolOf(cfg, 'find');
     const limit = cfg.limit > 0 ? cfg.limit : Infinity;
     const found = new Map();
+    const completeSpaces = new Set();
     for (const space of spaces) {
       for (let page = 0; page < MAX_PAGES && found.size < limit; page++) {
         jobStep(`Трекер ${space}: страница ${page + 1}`);
-        const { items, hasNext } = parseFindIssues(await callText(mcp, cfg, find, { ...cfg.args, space_code: space, assignee: 'me', page_size: 100, page_number: page }));
-        for (const it of items) if (!found.has(it.key)) found.set(it.key, it);
-        if (!hasNext || !items.length) break;
+        const pageText = await callText(mcp, cfg, find, { ...cfg.args, space_code: space, assignee: 'me', page_size: 100, page_number: page });
+        const { items, hasNext } = parseFindIssues(pageText);
+        if (!items.length && (hasNext || !/\bFound\s+0\s+issues?\b/i.test(pageText))) {
+          throw Object.assign(new Error('Трекер не вернул распознаваемый список назначенных задач.'), { status: 502 });
+        }
+        for (const it of items) if (!found.has(it.key)) found.set(it.key, { ...it, space });
+        if (!hasNext) {
+          if (/has_next:\s*false/i.test(pageText)) completeSpaces.add(space);
+          break;
+        }
       }
     }
     const priorities = cfg.priorityMap || ONEWORK_PRIORITY_MAP;
     for (const it of [...found.values()].slice(0, Number.isFinite(limit) ? limit : undefined)) {
       const fields = {
         title: it.summary || it.key,
+        trackerMine: true,
+        trackerSpace: it.space,
         externalStatus: it.status,
         priority: priorities[it.priority?.toLowerCase()] ?? null,
         externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: it.key }) : null,
       };
       count(upsert(config, tasks, source, it.key, fields, closed.has(it.status.toLowerCase())));
     }
+    // A partial/limited scan cannot establish who owns a missing issue. An unsuccessful read returns before this point.
+    for (const old of tasks.all()) {
+      if (old.source !== source || old.trackerMine !== true || !completeSpaces.has(old.trackerSpace) || found.has(old.externalId)) continue;
+      tasks.update(old.id, { trackerMine: false }, 'harness');
+      counts.updated++;
+    }
     return counts;
   }
 
   const tool = toolOf(cfg, 'find');
   const args = { ...cfg.args, ...(cfg.limit ? { limit: cfg.limit } : {}) };
-  const value = toolResultValue(await mcp.callTool(cfg.server, tool, args));
+  const value = toolResultValue(await (mcp.callReadTool || mcp.callTool).call(mcp, cfg.server, tool, args));
   const items = getPath(value, cfg.itemsPath);
   if (!Array.isArray(items)) throw Object.assign(new Error(`integrations.tasks.itemsPath «${cfg.itemsPath}» — не массив в ответе ${tool}`), { status: 502 });
   const map = { externalId: 'key', title: 'summary', description: 'description', externalUrl: 'url', status: 'status', priority: 'priority', ...cfg.map };
@@ -340,8 +358,14 @@ async function fetchExternalLinks(mcp, cfg, key) {
  */
 export function fieldLinks(issue) {
   const out = [];
-  for (const [name, value] of Object.entries({ ...issue.fields, ...issue.attributes, Описание: issue.description })) {
-    for (const [url] of String(value ?? '').matchAll(/https?:\/\/[^\s)>\]"',]+/g)) if (!out.some((l) => l.url === url)) out.push({ name, url });
+  const entries = [...Object.entries(issue.fields ?? {}), ...Object.entries(issue.attributes ?? {}), ['Описание', issue.description]];
+  const seen = new Set();
+  for (const [name, value] of entries) {
+    for (const url of urlsIn(value)) {
+      if (seen.has(url)) continue;
+      seen.add(url);
+      out.push({ name, url });
+    }
   }
   return out;
 }
@@ -419,7 +443,9 @@ export async function transitionTask({ config, mcp, tasks, task, transition, sta
       transition = hit.id;
       status = hit.target || hit.label;
     }
-    await callText(mcp, cfg, toolOf(cfg, 'transition'), { key, transition, ...(comment ? { comment } : {}) });
+    const tool = toolOf(cfg, 'transition');
+    await runMutation(config, ['tracker-transition', cfg.server, key], () =>
+      callText(mcp, cfg, tool, { key, transition, ...(comment ? { comment } : {}) }, { mutation: true }));
     tasks.addLog(task.id, 'user', `Статус в трекере: ${status || transition}${comment ? ` (${comment})` : ''}`, 'tracker_transition', { transition, status: status ?? null });
     await getTransitions({ config, mcp, tasks, task }); // refresh externalStatus from the tracker
     return tasks.get(task.id);
@@ -428,7 +454,8 @@ export async function transitionTask({ config, mcp, tasks, task, transition, sta
   if (!tool || !cfg.transition) throw disabled('Смена статуса в трекере не настроена (integrations.tasks.transition, tools.transition)');
   const target = status || transition;
   if (!target) throw Object.assign(new Error('нужен статус'), { status: 400 });
-  await mcp.callTool(cfg.server, tool, fillTemplate(cfg.transition.args || { key: '{key}', status: '{status}' }, { key, id: task.id, status: target, comment }));
+  const args = fillTemplate(cfg.transition.args || { key: '{key}', status: '{status}' }, { key, id: task.id, status: target, comment });
+  await runMutation(config, ['tracker-transition', cfg.server, key], () => mcp.callTool(cfg.server, tool, args));
   const mapped = statusFor(config, target);
   return tasks.update(task.id, {
     externalStatus: target,

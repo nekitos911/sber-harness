@@ -7,6 +7,20 @@ import { fileURLToPath } from 'node:url';
 
 export const CODE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/**
+ * The harness version a person sees in the status bar: the package version `npm run build` bumps, plus the build
+ * time. Both come from files that change with each edit, so the label tells one build from another.
+ */
+export function appVersion(root = CODE_ROOT) {
+  const read = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8').replace(/^﻿/, ''));
+  let version = '0.0.0';
+  try { version = read('package.json').version || version } catch { /* no manifest: only the stamp below */ }
+  try {
+    const { version: stamped, builtAt } = read('web/dist/build.json');
+    return { version: stamped || version, build: builtAt ? new Date(builtAt).toLocaleString('ru-RU') : null, builtAt: builtAt ?? null };
+  } catch { return { version, build: null, builtAt: null } }
+}
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /** Objects merge recursively; arrays and scalars from `b` replace those in `a`. */
@@ -36,7 +50,18 @@ export const localFileFor = (file) => file.replace(/(\.json)?$/i, '.local.json')
 
 /** @returns {object} config with absolute `root`, `dataDir`, `configFile`, `localConfigFile` */
 export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFile } = {}) {
-  const file = path.resolve(root, expandHome(configFile || process.env.HARNESS_CONFIG || 'harness.config.json'));
+  const asked = configFile || process.env.HARNESS_CONFIG;
+  let file = path.resolve(root, expandHome(asked || 'harness.config.json'));
+  // the stock config is part of the product, the person's own is not: a copy that lost it (the folder was rebuilt, the
+  // file was never brought along) is served by the tracked one — with no agents and no MCP list the app only shows
+  // «Проверяем…» forever. An explicitly asked file is never substituted
+  if (!asked && !fs.existsSync(file)) {
+    const stock = path.join(CODE_ROOT, 'harness.config.json');
+    if (fs.existsSync(stock)) {
+      console.warn(`[harness] ${file} нет — беру заводской ${stock}`);
+      file = stock;
+    }
+  }
   const localFile = localFileFor(file);
   let cfg = readJsonFile(file);
   cfg = deepMerge(cfg, readJsonFile(localFile));
@@ -51,14 +76,14 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.mcpDisabled ||= [];
   cfg.mcpServers ||= {};
   cfg.integrations ||= {};
-  cfg.git = { defaultBase: 'main', excludeFromCommit: ['.superpowers/', '.gigacode/tmp/', '.openai-logs-cleanup-*', '*.class', '*.log'], networkTimeoutSec: 120, generateMessages: true, generateTimeoutSec: 120, via: 'agent', ...cfg.git };
+  cfg.git = { defaultBase: 'main', excludeFromCommit: ['.superpowers/', '.gigacode/tmp/', '.openai-logs-cleanup-*', '.tmp-logs-cleanup-*', '*.class', '*.log'], networkTimeoutSec: 120, generateMessages: true, generateTimeoutSec: 120, via: 'agent', ...cfg.git };
   cfg.session = { idleWindowSec: 90, stallSec: 300, ...cfg.session };
   cfg.sessions = { autoArchiveDays: 7, ...cfg.sessions };
   cfg.history = { adopt: true, adoptDays: 14, ...cfg.history }; // CLI chats become ordinary chats (server/adopt.js)
   cfg.terminal = { autoRespawn: true, ...cfg.terminal };
   cfg.recovery = { autoResume: false, message: 'Был перезапуск, твой предыдущий ход прервался. Продолжи с того места, где остановился — сначала проверь текущее состояние рабочего дерева.', ...cfg.recovery };
   cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1, ...cfg.orchestration };
-  cfg.orchestration.review = { grade: 'review', approvalMode: 'plan', maxRounds: 2, agent: null, ...cfg.orchestration.review };
+  cfg.orchestration.review = { grade: 'review', maxRounds: 2, agent: null, ...cfg.orchestration.review };
   cfg.board = {
     columns: [
       { status: 'todo', label: 'To do', trackerStatuses: [] },

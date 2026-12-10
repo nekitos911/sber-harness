@@ -18,13 +18,16 @@ interface Props {
   danger?: boolean
   /** Focus the primary button on open (instead of the first field). */
   focusSubmit?: boolean
+  lockWhileBusy?: boolean
   children: ReactNode
 }
 
 /** Native <dialog> modal: focus trap, Esc and top layer come from the platform. */
-export function Modal({ title, submitLabel, cancelLabel = 'Отмена', extraAction, onSubmit, onClose, busy, progress, disabled, wide, danger, focusSubmit, children }: Props) {
+export function Modal({ title, submitLabel, cancelLabel = 'Отмена', extraAction, onSubmit, onClose, busy, progress, disabled, wide, danger, focusSubmit, lockWhileBusy, children }: Props) {
   const ref = useRef<HTMLDialogElement>(null)
+  const composing = useRef(false)
   const titleId = useId()
+  const locked = busy && lockWhileBusy
 
   useEffect(() => {
     const d = ref.current
@@ -42,22 +45,25 @@ export function Modal({ title, submitLabel, cancelLabel = 'Отмена', extraA
       aria-labelledby={titleId}
       // StrictMode re-runs the mount effect (close + showModal); the stale close event must not dismiss the reopened dialog.
       onClose={(e) => { if (!e.currentTarget.open) onClose() }}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
+      onCancel={(e) => { if (locked) e.preventDefault() }}
+      onMouseDown={(e) => { if (!locked && e.target === e.currentTarget) onClose() }}
     >
       <form
+        onCompositionStart={() => { composing.current = true }}
+        onCompositionEnd={() => { composing.current = false }}
         onSubmit={(e) => {
           e.preventDefault()
           e.stopPropagation() // React bubbles through portals: a picker opened from a dialog must not submit that dialog
-          if (!busy && !disabled) onSubmit()
+          if (!busy && !disabled && !composing.current) onSubmit()
         }}
       >
         <div className="dialog-head">
           <h2 id={titleId}>{title}</h2>
-          <IconButton label="Закрыть" icon={<X />} size="sm" onClick={onClose} />
+          <IconButton label="Закрыть" icon={<X />} size="sm" disabled={locked} onClick={onClose} />
         </div>
         {children}
         <div className="dialog-actions">
-          <Button size="lg" onClick={onClose}>{cancelLabel}</Button>
+          <Button size="lg" disabled={locked} onClick={onClose}>{cancelLabel}</Button>
           {extraAction}
           <Button size="lg" type="submit" variant={danger ? 'danger' : 'primary'} className={danger ? 'btn-primary' : undefined} busy={busy} disabled={disabled}>{busy ? progress || 'Подождите…' : submitLabel}</Button>
         </div>

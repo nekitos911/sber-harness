@@ -25,7 +25,7 @@
     "subagents": "harness",
     "review": {
       "grade": "review",
-      "approvalMode": "plan",
+      "approvalMode": "inherit",
       "maxRounds": 2,
       "agent": null,
       "promptTemplate": "Ты — ревьюер задачи {key} «{title}» (раунд {round}). Рабочая папка: {cwd}, ветка {branch}, база {base}.\nПроверь изменения задачи: `git diff {base}...HEAD` плюс незакоммиченные правки (`git status`, `git diff`). Ничего не меняй и не коммить — только читай и запускай проверки.\n\nОписание задачи:\n{description}\n{previous}\nПеречисли замечания по важности: CRITICAL / HIGH / MEDIUM / LOW — файл, строка, что не так и как исправить.\nВ конце вызови worker_done(status: \"done\"); summary должен заканчиваться строкой\nVERDICT: APPROVED (если нет CRITICAL и HIGH) или VERDICT: CHANGES_REQUESTED."

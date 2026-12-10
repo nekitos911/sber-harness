@@ -222,7 +222,10 @@ test('the run settings never copy the user servers (the CLI merges them itself, 
   assert.deepEqual(Object.keys(s.mcpServers), ['harness']);
   assert.ok(!('permissions' in s));
   assert.deepEqual(s.mcp.excluded.sort(), ['java-lsp', 'sberci', 'slow']);
-  assert.deepEqual(s.tools.exclude.sort(), ['agent', 'run_shell_command', 'web_fetch']);
+  assert.deepEqual(s.tools.exclude.sort(), ['agent', 'fork', 'run_shell_command', 'web_fetch']);
+  const legacy = sessionSettings({ ...base, agentCfg: { settings: {}, userSettingsPath: user }, noBuiltinAgent: false });
+  assert.equal(legacy.tools?.exclude, undefined, 'legacy builtin mode does not inject agent/fork exclusions');
+  assert.ok(legacy.mcpServers.harness, 'the system MCP remains available in either mode');
 });
 
 test('PR status: open first, else the newest merged/declined for the branch; task.pr refreshed only on change', async () => {
@@ -311,6 +314,30 @@ test('routes: /api/git/pr-status for the current branch (501 when disabled), /ap
   }
 });
 
+test('file search keeps identical names and scopes results to the requested worktree', async () => {
+  const repo = makeRepo(path.join(dir, 'search project'));
+  const worktree = path.join(dir, 'search worktree');
+  gitIn(repo, 'worktree', 'add', '-q', '-b', 'search', worktree);
+  for (const folder of ['alpha', 'beta']) {
+    fs.mkdirSync(path.join(worktree, folder));
+    fs.writeFileSync(path.join(worktree, folder, 'shared-file.md'), folder);
+  }
+  fs.writeFileSync(path.join(repo, 'shared-file.md'), 'root only');
+
+  const h = await startTestServer();
+  try {
+    const search = async (cwd) => {
+      const result = await h.api('GET', `/api/fs/search?${new URLSearchParams({ cwd, q: 'shared-file' })}`);
+      assert.equal(result.status, 200);
+      return result.body.map((hit) => hit.path).sort();
+    };
+    assert.deepEqual(await search(worktree), ['alpha/shared-file.md', 'beta/shared-file.md']);
+    assert.deepEqual(await search(repo), ['shared-file.md']);
+  } finally {
+    await h.close();
+  }
+});
+
 test('onStartTransition: tracker transition after take-into-work, best effort', async () => {
   fs.copyFileSync(path.join(FIX, 'onework.tool-error.json'), path.join(fixtures, 'onework.sbertrack_updateIssueStatus.PROJ-99001.json'));
   const repo = makeRepo(path.join(dir, 'start repo'));
@@ -348,9 +375,16 @@ test('decline a pull request through sourcecontrol (declineTool, {project, repos
   const repo = makeRepo(path.join(dir, 'decline repo'));
   gitIn(repo, 'remote', 'add', 'origin', 'https://code.example/PROJ/demo-service.git');
   fs.writeFileSync(path.join(fixtures, 'sourcecontrol.git_decline_pull_request.json'), text('Pull request 562 declined'));
+  const listed = JSON.parse(fs.readFileSync(path.join(FIX, 'sourcecontrol.git_list_pull_requests.json'), 'utf8')).pulls[0];
+  fs.writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.open.json'), JSON.stringify({ pulls: [{
+    ...listed, index: 562, html_url: listed.html_url.replace(/561$/, '562'),
+  }] }));
   fs.rmSync(log, { force: true });
   const cfg = config();
-  const r = await declinePullRequest({ config: cfg, mcp: createMcpManager(cfg), cwd: repo, index: 562 });
+  cfg.mcpServers.sourcecontrol.args.push('--state', path.join(dir, 'decline-fixture-state.json'));
+  const mcp = createMcpManager(cfg);
+  const r = await declinePullRequest({ config: cfg, mcp, cwd: repo, index: 562 });
+  assert.equal(r.state, 'declined');
   assert.deepEqual([r.ok, r.index, r.result], [true, 562, 'Pull request 562 declined']);
   const call = calls().find((c) => c.tool === 'git_decline_pull_request' || c.name === 'git_decline_pull_request');
   assert.deepEqual(call.args, { project: 'PROJ', repository: 'demo-service', pullRequestIndex: 562 });
@@ -363,7 +397,10 @@ test('merge a pull request through sourcecontrol (mergeTool, by default the decl
   fs.writeFileSync(path.join(fixtures, 'sourcecontrol.git_merge_pull_request.json'), text('Pull request 561 merged'));
   fs.rmSync(log, { force: true });
   const cfg = config();
-  const r = await mergePullRequest({ config: cfg, mcp: createMcpManager(cfg), cwd: repo, index: 561 });
+  cfg.mcpServers.sourcecontrol.args.push('--state', path.join(dir, 'merge-fixture-state.json'));
+  const mcp = createMcpManager(cfg);
+  const r = await mergePullRequest({ config: cfg, mcp, cwd: repo, index: 561 });
+  assert.equal(r.state, 'merged');
   assert.deepEqual([r.ok, r.index, r.result], [true, 561, 'Pull request 561 merged']);
   const call = calls().find((c) => c.tool === 'git_merge_pull_request' || c.name === 'git_merge_pull_request');
   assert.deepEqual(call.args, { project: 'PROJ', repository: 'demo-service', pullRequestIndex: 561 });

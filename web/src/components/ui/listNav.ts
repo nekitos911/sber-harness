@@ -19,7 +19,7 @@ export function useListNav(texts: string[], disabled: (i: number) => boolean, on
 
   const onKeyDown = (e: KeyboardEvent, opts: { typeahead?: boolean } = {}) => {
     const n = texts.length
-    if (!n) return
+    if (!n || e.nativeEvent.isComposing || e.keyCode === 229) return
     switch (e.key) {
       case 'ArrowDown': e.preventDefault(); setActive((a) => step(Math.min(a, n - 1), 1)); return
       case 'ArrowUp': e.preventDefault(); setActive((a) => step(Math.min(a, n - 1), -1)); return

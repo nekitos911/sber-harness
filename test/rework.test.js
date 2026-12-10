@@ -52,7 +52,7 @@ test('rework into the idle worker: same session, --resume, the rendered prompt (
   await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: '/full-task {taskUrl} Задача готова, но нужны правки: {notes}' } } });
   await h.api('POST', `/api/tasks/${task.id}/rework`, { notes: 'ещё тест' });
   await waitFor(() => runs(w.id).length === 3, { what: 'second rework turn' });
-  assert.equal(promptOf(runs(w.id)[2]), `/full-task ${task.id} Задача готова, но нужны правки: ещё тест`);
+  assert.equal(promptOf(runs(w.id)[2]), `${task.id} Задача готова, но нужны правки: ещё тест`);
   assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: 'без заметок' } } })).status, 400);
   await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: null } } });
   await idle(w.id);

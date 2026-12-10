@@ -1,5 +1,5 @@
 // Helpers to present agent tool calls compactly. Tool names differ per CLI
-// (claude: Edit/MultiEdit/Write, gemini-family: replace/write_file), so we look at input shape.
+// (Edit/MultiEdit/Write, gemini-family: replace/write_file), so we look at input shape.
 
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -43,10 +43,18 @@ function hunk(oldText: string, newText: string): EditLine[] {
   ]
 }
 
+/** Index edit inputs without calculating their diffs. */
+export function fileEditPath(input: unknown): string | undefined {
+  if (!isObj(input)) return undefined
+  if (!(typeof input.old_string === 'string' && typeof input.new_string === 'string') &&
+    !Array.isArray(input.edits) && typeof input.content !== 'string') return undefined
+  return str(input.file_path) ?? str(input.path) ?? str(input.absolute_path)
+}
+
 /** If the tool call edits or writes a file, return a small line diff of it. */
 export function fileEdit(input: unknown): FileEdit | null {
   if (!isObj(input)) return null
-  const file = str(input.file_path) ?? str(input.path) ?? str(input.absolute_path)
+  const file = fileEditPath(input)
   if (!file) return null
   let lines: EditLine[] | null = null
   let created = false

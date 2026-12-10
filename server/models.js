@@ -1,8 +1,10 @@
 // Model catalogue that survives renames (docs/ARCHITECTURE.md): ids are DISCOVERED by asking the agent CLI itself
-// (agents.<id>.modelsDiscovery.prompt, gigacode "/models"), merged with ids seen in system/init events and with the
+// (agents.<id>.modelsDiscovery.prompt, gigacode "/models"; a CLI without that command answers "/model <bogus>" with the
+// whole list — modelsDiscovery.fallbackPrompt, on by default), merged with ids seen in system/init events and with the
 // config catalogue (labels/descriptions/order only). Discovery runs headless in <dataDir>/chats/helper/discovery/<agent>,
 // one at a time per agent, in the background; failures are stored, never fatal.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { launchers } from './launchers.js';
@@ -12,6 +14,7 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 const TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9.-]{3,79}/g;
 const CONTEXT_RE = /^\d{2,4}[kKmM]$/;
 const RETRY_MS = 3600000; // a failed discovery is tried again after an hour (or maxAgeHours, if shorter)
+const UNKNOWN_MODEL_ID = 'harness-catalogue-probe'; // never a real id: only a bogus one makes /model print the list
 
 /**
  * Model ids in a free-form answer (markdown table, list or plain lines). A model id has letters and digits and a
@@ -39,6 +42,30 @@ export function parseModelIds(text, pattern = null) {
   return [...found.values()];
 }
 
+/**
+ * The catalogue from what the CLI prints for `/model <unknown-id>`: «Available models: Qwen-Demo-4, GLM-5.3-Flash, …».
+ * Since CLI 26.11 /models is not a command (the text reached the model as a prompt), and /model only prints the current
+ * one — a bogus id is answered with the whole list. Context suffix: a catalogue the CLI itself supplied carries none,
+ * the backend model is known with or without it.
+ */
+export function parseCatalogue(text, context = null) {
+  const answer = String(text).match(/Available models:\s*([^\n]+)/i)?.[1];
+  if (!answer) return null;
+  const ids = answer.split(/[,;]/).map((s) => s.trim().replace(/\.$/, '')).filter((s) => s && /[A-Za-z]/.test(s) && /\d/.test(s) && s.includes('-'));
+  return ids.length ? ids.map((id) => (context ? { id, context } : { id })) : null;
+}
+
+/** The model `/models` marks as current: a `*` on its line (table row or list item), or the one named as default. */
+export function parseCurrentModel(text) {
+  const answer = String(text);
+  const marked = answer.split(/\r?\n/).find((l) => /^\s*(?:\||\*\s)[^|]*\*?[^|]*/.test(l) && /\*/.test(l) && !/^\s*[\w.]*-/.test(l));
+  const row = marked ? parseModelIds(marked)[0]?.id ?? null : null;
+  if (row) return row;
+  const named = answer.match(/(?:current|default|selected)\s*(?:model)?\s*[:=—–-]\s*([\w.-]+)/i)
+    ?? answer.match(/\(([\w.-]+)[^)]*\)\s*[—–-]{1,2}\s*(?:default|current)/i);
+  return named ? parseModelIds(named[1])[0]?.id ?? null : null;
+}
+
 /** shortcut: `<dir>/<name with *>` only (no ** or wildcard folders); enough for agents/*.md, upgrade if configs need more. */
 function globFiles(pattern) {
   const p = expandHome(pattern);
@@ -63,6 +90,17 @@ export const catalogueHit = (ids, id) => {
 
 /** Grades the harness knows (the review loop, the UI, agents.<id>.settings.agents.modelGrades). */
 export const GRADES = ['default', 'fast', 'strong', 'review', 'explore'];
+
+/** The model the CLI's own settings name (model.name): what a chat with no choice runs when nothing else says so. */
+function defaultModelOf(agentCfg) {
+  const file = agentCfg.userSettingsPath || process.env.HARNESS_USER_SETTINGS || path.join(os.homedir(), '.gigacode', 'settings.json');
+  try {
+    const name = JSON.parse(fs.readFileSync(expandHome(file), 'utf8').replace(/^\uFEFF/, ''))?.model?.name;
+    return typeof name === 'string' && name.trim() ? name.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The model grade of an agent profile by its role: reviewers get `review`, search/exploration helpers `fast` and only a
@@ -177,15 +215,21 @@ export function createModelCatalog({ config, store, getUrl }) {
     const agentCfg = config.agents[agent] || fail(404, `агент ${agent} не найден`);
     const md = agentCfg.modelsDiscovery;
     if (!md?.prompt) fail(400, `не настроен agents.${agent}.modelsDiscovery.prompt`);
+    const prompt = agentCfg.launcher === 'gigacode' && md.prompt === '/models' && !md.pattern ? `/model ${UNKNOWN_MODEL_ID}` : md.prompt;
+    const parseList = (text) => parseCatalogue(text) ?? (prompt === `/model ${UNKNOWN_MODEL_ID}` && !md.pattern ? [] : parseModelIds(text, md.pattern));
     const prev = meta(agent).catalog;
     try {
       const launcher = launchers[agentCfg.launcher] || fail(400, `неизвестный лаунчер «${agentCfg.launcher}»`);
+      const known = (catalog) => save(agent, { models: catalog.models, at: Date.now(), current: catalog.current ?? prev?.current ?? null });
       if (acpPrompt) {
-        // a warm ACP process answers /models in a hidden session: no extra cold start of the CLI and its MCP servers
-        // (null at once when no chat of this agent keeps one)
-        const answer = await acpPrompt(agent, md.prompt).catch(() => null);
-        const found = answer ? parseModelIds(answer, md.pattern) : [];
-        if (found.length) return save(agent, { models: found, at: Date.now() });
+        // a warm ACP process answers in a hidden session: no extra cold start of the CLI and its MCP servers, and its
+        // session/new already names the catalogue (acpPrompt gives that list without any ask; null — no warm process).
+        // An ask that comes back as prose (26.11 has no /models) keeps the catalogue the session named.
+        const answer = await acpPrompt(agent, prompt).catch(() => null);
+        if (answer) {
+          const found = answer.models?.length ? answer.models : parseList(answer);
+          if (found?.length) return known({ models: found, current: answer.current ?? parseCurrentModel(answer) });
+        }
       }
       // /models needs no MCP servers: the light run first (quickArgs, e.g. --safe-mode), the full one only if it answered
       // without ids — never after a timeout: a start too slow without the MCP servers is slower still with all of them
@@ -195,10 +239,12 @@ export function createModelCatalog({ config, store, getUrl }) {
       let res = null;
       for (const extraArgs of quick.length ? [quick, []] : [[]]) {
         const out = await runHelper({
-          config, store, getUrl, agent, kind: 'discovery', prompt: md.prompt, extraArgs, ...approval, firstEventTimeoutMs: timeoutMs, onHandle: (handle) => { entry.handle = handle; },
+          config, store, getUrl, agent, kind: 'discovery', prompt, extraArgs, ...approval, firstEventTimeoutMs: timeoutMs, onHandle: (handle) => { entry.handle = handle; },
         });
-        const models = parseModelIds(out.resultText || out.text, md.pattern);
-        if (models.length) return save(agent, { models, at: Date.now() });
+        // a CLI where /models is not a command handed the text to the model: its answer names no catalogue (26.11+)
+        const text = out.resultText || out.text;
+        const models = parseList(text);
+        if (models.length) return known({ models, current: parseCurrentModel(text) });
         res = out.res;
         if (res.timedOut) break;
       }
@@ -283,12 +329,22 @@ export function createModelCatalog({ config, store, getUrl }) {
     return isFresh(agent) ? new Set((m.catalog?.models || []).map((x) => x.id)) : new Set();
   }
 
+  /** The model a chat starts on when it names none: the harness's own settings (a grade resolved to a real id), else the
+   *  one the CLI's settings start with (`model.name`). This is NOT what a chat runs now — that only the agent says. */
+  function configured(agent, sessionModel) {
+    const cfg = config.agents[agent] || {};
+    const grades = cfg.settings?.agents?.modelGrades || {};
+    const chosen = sessionModel ? (GRADES.includes(sessionModel) ? grades[sessionModel] : sessionModel) : null;
+    return chosen || grades.default || cfg.model || defaultModelOf(cfg) || null;
+  }
+
   return {
     useAcp(fn) {
       acpPrompt = fn;
     },
     discover,
     ensureFresh,
+    running: configured,
     merged,
     unavailable,
     known,

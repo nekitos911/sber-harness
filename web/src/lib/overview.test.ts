@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/overview.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells } from './overview.ts'
+import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorPage, workerGroup } from './overview.ts'
 import type { Message, Session } from '../types'
 
 const s = (id: string, parentId: string | null, extra: Partial<Session> = {}) =>
@@ -100,4 +100,96 @@ test('clock', () => {
   assert.equal(clock(39_000), '39 с')
   assert.equal(clock(699_000), '11 мин 39 с')
   assert.equal(clock(7_500_000), '2 ч 05 мин')
+})
+
+test('a root /full-task finds the matching branch across repositories without a bound task', () => {
+  const cmd = '/full-task https://tracker.example/units/DEMO-15?view=full also see DEMO-16'
+  const keys = new Set([commandTaskKey(cmd)!])
+  assert.equal(commandTaskKey(cmd), 'DEMO-15')
+  assert.equal(commandTaskKey('look into DEMO-15'), undefined)
+  assert.equal(branchHasTask('feature/DEMO-15-service', keys), true)
+  assert.equal(branchHasTask('bugfix/demo-15', keys), true)
+  assert.equal(branchHasTask('feature/DEMO-155', keys), false)
+  assert.equal(branchHasTask('feature/DEMO-16', keys), false)
+})
+
+test('a bound tracker link uses the task title in chat chrome', () => {
+  const task = { title: 'Сверка лимитов', externalId: 'PROJ-9', externalUrl: 'https://tracker.example/unit/PROJ-9' }
+  assert.equal(chatDisplayTitle('https://tracker.example/project/unit/PROJ-9?from=board', task), task.title)
+  assert.equal(chatDisplayTitle('full-task https://tracker.example/unit/PRO…', task), task.title)
+  assert.equal(chatDisplayTitle('https://tracker.example/unit/PROJ-99', task), 'https://tracker.example/unit/PROJ-99')
+  assert.equal(chatDisplayTitle('Сверка / повторный запуск', task), 'Сверка / повторный запуск')
+})
+
+test('inspector pages reach the oldest item and search across all 682 paths', () => {
+  const files = Array.from({ length: 682 }, (_, i) => `service/src/Controller${i}.java`)
+  const text = (path: string) => path
+  const last = inspectorPage(files, 100, 12)
+  assert.equal(last.pages, 57)
+  assert.equal(last.rows.length, 10)
+  assert.equal(last.rows.at(-1), files.at(-1))
+  assert.deepEqual(inspectorPage(files, 100, 12, ' SRC\\Controller681 ', text).rows, [files[681]])
+  assert.equal(inspectorPage(files, 2, 12, 'absent', text).total, 0)
+})
+
+test('coordinator decisions stay discoverable among the workers who wait', () => {
+  const running = s('w', 'a', { status: 'running' })
+  assert.equal(workerGroup(running, 'running'), 'run')
+  assert.equal(workerGroup({ ...running, pendingPlanQuestions: ['q'] }, 'running'), 'wait')
+  assert.equal(workerGroup({ ...running, delegatedPermissionId: 'p' }, 'running'), 'wait')
+  assert.equal(workerGroup({ ...running, archived: true }, 'error'), 'fail')
+  assert.equal(workerGroup(running, 'stopped'), 'done')
+})
+
+test('activity keeps watched and explicitly requested background commands separate from foreground calls', () => {
+  const sh = m('watched', 'tool', '', { turn: 1, tool: {
+    id: 'tool', name: 'run_shell_command', input: {argv:['runner.exe','argument with spaces']}, output:'launch receipt', status:'ok',
+    bgShell:{id:null,command:null,outputFile:null,statusFile:'s',state:'running',startedAt:100,verifiedAt:150,tail:'last line'},
+  } })
+  const unverified = m('unverified', 'tool', '', { turn:2, tool: {
+    id:'new',name:'run_shell_command',input:{command:'check\nall',run_in_background:true},output:null,status:'ok',
+  } })
+  const foreground = m('foreground', 'tool', '', { turn:2, tool: {
+    id:'foreground',name:'run_shell_command',input:{command:'fg'},output:null,status:'running',
+  } })
+  const seen = backgroundActivity([unverified, foreground], [sh], ['watched'], true)
+  assert.deepEqual(seen.map((x) => [x.id,x.verifiedAt]), [['watched',150],['unverified',null]])
+  assert.deepEqual(backgroundActivity([unverified, foreground], [sh], ['watched'], false).map((x) => x.id), ['watched'])
+  assert.deepEqual(shellActivityDetail(sh), {
+    invocation:'["runner.exe","argument with spaces"]', kind:'argv', output:'last line',
+    startedAt:100, endedAt:null, exitCode:null, state:'running',
+  })
+  assert.equal(shellActivityDetail(unverified)?.invocation, 'check\nall')
+  assert.equal(shellActivityDetail(unverified)?.output, '')
+  assert.equal(shellActivityDetail(unverified)?.startedAt, null)
+})
+
+test('command details do not substitute a launch receipt for empty watched output and keep only its tail', () => {
+  const record = m('bg', 'tool', '', { tool: {
+    id:'bg',name:'run_shell_command',input:{command:'check'},output:'launch receipt',status:'ok',
+    bgShell:{id:null,command:'check',outputFile:null,statusFile:'s',state:'failed',startedAt:100,endedAt:350,exitCode:7,tail:''},
+  } })
+  assert.equal(shellActivityDetail(record)?.output, '')
+  assert.equal(shellActivityDetail(record)?.exitCode, 7)
+  record.tool!.bgShell!.tail = 'x'.repeat(5000) + 'end'
+  assert.equal(shellActivityDetail(record)?.output.length, 4000)
+  assert.ok(shellActivityDetail(record)?.output.endsWith('end'))
+})
+
+test('current activity counts two verified workers and does not count a lost or stale process', () => {
+  const running = s('w', 'parent', { status: 'running', phase: 'streaming', workerLiveness: { state: 'verified_running', reason: 'pid', attemptId: 'w' } })
+  const acts = [
+    running,
+    { ...running, id: 'w2' },
+    { ...running, id: 'dead', status: 'error' as const, workerLiveness: { state: 'lost' as const, reason: 'gone', attemptId: 'dead' } },
+    { ...running, id: 'stale', stalled: true },
+    { ...running, id: 'stopped', status: 'stopped' as const },
+    { ...running, id: 'waiting', waitingFor: 'answer' as const },
+  ]
+  assert.deepEqual(acts.map(workerActivityState), ['active', 'active', 'lost', 'unknown', 'inactive', 'waiting'])
+})
+test('shell activity requires recent watcher evidence', () => {
+  assert.equal(backgroundActivityRunning({ verifiedAt: 9000 }, 10000), true)
+  assert.equal(backgroundActivityRunning({ verifiedAt: null }, 10000), false)
+  assert.equal(backgroundActivityRunning({ verifiedAt: 9000 }, 30000), false)
 })

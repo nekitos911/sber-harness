@@ -13,7 +13,7 @@ import { summarizeInput } from '../../lib/toolcall'
 type Obj = Record<string, unknown>
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
-/** GigaCode's built-in `agent`/`fork` tool (claude: Task): a sub-agent run inside this call. Harness's own
+/** GigaCode's built-in `agent`/`fork` tool (a Task-style tool in another CLI): a sub-agent run inside this call. Harness's own
  *  `mcp__harness__agent` is the same thing over MCP — its call has a chat of its own, so no card here. */
 export function isSubagentTool(tool: ToolCall) {
   const input = (tool.input ?? {}) as Obj
@@ -32,7 +32,7 @@ export function SubagentCard({ tool, sessionId, at }: { tool: ToolCall; sessionI
   const lookup = !tool.subSessionId && !!sessionId && /^(mcp__harness__|harness\.)(agent|worker_run)$/.test(tool.name)
   const call = { at: at ?? 0, prompt: str(input.prompt) || str(input.spec), output: tool.output } // worker_run asks by «spec»
   const found = useStore((s) => (lookup ? childOfCall(call, s.sessions.filter((x) => x.parentId === sessionId)
-    .map((x) => ({ id: x.id, createdAt: x.createdAt, first: s.messages[x.id]?.find((m) => m.kind === 'user')?.text }))) : null))
+    .map((x) => ({ id: x.id, createdAt: x.createdAt, first: s.transcripts[x.id]?.first?.text ?? s.messages[x.id]?.find((m) => m.kind === 'user')?.text }))) : null))
   // the children started after the call: their first messages are read to match the prompt
   const unread = useStore((s) => (lookup && !found ? s.sessions.filter((x) => x.parentId === sessionId && x.createdAt >= call.at - 2000 && !s.messages[x.id]).map((x) => x.id).join(' ') : ''))
   useEffect(() => { for (const id of unread.split(' ').filter(Boolean)) ensureMessages(id) }, [unread])

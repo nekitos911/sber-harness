@@ -27,3 +27,21 @@ test('workspaces.repos picks only the listed ones and skips missing paths', asyn
     assert.deepEqual(body.workspaces.filter((w) => !w.kind).map((w) => w.name), ['ledger']);
   } finally { await h.close(); }
 });
+
+test('a saved workspace becomes a Git repository without losing its id or linked trees', async () => {
+  const projects = tmpDir();
+  const repo = path.join(projects, 'service');
+  fs.mkdirSync(repo);
+  const h = await startTestServer({ workspaces: { root: projects, repos: ['service'] } });
+  try {
+    const original = (await h.api('GET', '/api/state')).body.workspaces.find((w) => w.path === repo);
+    assert.equal(original.isGit, false);
+    makeRepo(repo);
+    const response = await h.api('PUT', '/api/settings', { workspaces: { root: projects, repos: ['service'] } });
+    assert.equal(response.status, 200);
+    const ws = (await h.api('GET', '/api/state')).body.workspaces.find((w) => w.path === repo);
+    assert.equal(ws.id, original.id);
+    assert.equal(ws.isGit, true);
+    assert.equal((await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body[0].branch, 'develop');
+  } finally { await h.close(); rmrf(projects); }
+});

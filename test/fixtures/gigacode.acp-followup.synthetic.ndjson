@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"qwen/notify/session/prompt-suggestion","params":{"v":1,"sessionId":"fixture-session","suggestion":"Покажи краткое резюме проверки","promptId":"fixture-prompt-2"}}

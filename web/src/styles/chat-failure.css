@@ -1,0 +1,83 @@
+/* Recovery uses the same danger tone as the session status. */
+.chat-failure {
+  --failure-edge: color-mix(in srgb, var(--lamp-fail) 36%, var(--rule));
+  --failure-surface: color-mix(in srgb, var(--lamp-fail) 7%, var(--canvas));
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--failure-edge);
+  border-radius: var(--r-2);
+  background: var(--failure-surface);
+  font-size: var(--fs-md);
+}
+.chat-failure .chat-failure-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px 16px;
+}
+.chat-failure .chat-failure-status { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
+.chat-failure .chat-failure-status strong { color: color-mix(in srgb, var(--lamp-fail) 80%, var(--ink)); font-size: var(--fs-base); font-weight: 650; }
+.chat-failure .chat-failure-status p { margin: 3px 0 0; color: var(--ink-2); line-height: 1.45; }
+.chat-failure .btn { max-width: 100%; height: auto; min-height: 28px; padding-block: 4px; white-space: normal; text-align: left; }
+.chat-failure .chat-failure-main .btn { flex: none; min-height: 32px; }
+:is(.chat-failure, .msg-error) .chat-failure-details { margin: 0; }
+:is(.chat-failure, .msg-error) .chat-failure-details summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-1);
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+}
+:is(.chat-failure, .msg-error) .chat-failure-details summary::-webkit-details-marker { display: none; }
+:is(.chat-failure, .msg-error) .chat-failure-details summary::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+:is(.chat-failure, .msg-error) .chat-failure-details[open] summary::before { transform: rotate(45deg); }
+:is(.chat-failure, .msg-error) .chat-failure-details summary:is(:hover, :focus-visible) { background: var(--deck-2); color: var(--ink); }
+:is(.chat-failure, .msg-error) .chat-failure-details[open] { margin: 0; padding-top: 6px; border-top: 1px solid var(--failure-edge); }
+.chat-failure .chat-failure-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; }
+:is(.chat-failure pre, .error-details pre) {
+  max-height: 10rem;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-1);
+  background: var(--well);
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+
+.hook-card[data-hook-kind="warning"] {
+  --failure-edge: color-mix(in srgb, var(--lamp-run) 32%, var(--rule));
+  --failure-surface: color-mix(in srgb, var(--lamp-run) 6%, var(--canvas));
+  --hook-tone: var(--lamp-run);
+}
+.hook-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hook-heading svg { width: 15px; height: 15px; margin-top: 2px; flex: none; color: var(--hook-tone, var(--lamp-fail)); }
+.hook-heading strong { color: var(--ink); font-size: var(--fs-base); font-weight: 650; }
+.hook-source, .hook-note { margin: 3px 0 0; color: var(--ink-2); line-height: 1.4; font-size: var(--fs-sm); }
+.hook-card .hook-note { margin-inline-start: 23px; }
+.error-details pre { max-height: min(12rem, 38vh); font-family: var(--font-mono); white-space: pre-wrap; }
+.error-details .btn { margin-top: 6px; }
+.msg-error .error-details { margin-top: 6px; font-family: var(--font-ui); }
+.error-details-meta { margin: 4px 8px; color: var(--ink-2); font-size: var(--fs-sm); }

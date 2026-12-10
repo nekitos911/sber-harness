@@ -178,10 +178,10 @@ export function parseWmicDate(text) {
 const startCache = new Map(); // pid -> { at, value }: a PowerShell query costs about a second on Windows
 
 /** Start time (ms since epoch) of a live process, or null when unknown. */
-export async function processStartTime(pid) {
+export async function processStartTime(pid, { fresh = false } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const hit = startCache.get(pid);
-  if (hit && Date.now() - hit.at < 10000) return hit.value;
+  if (!fresh && hit && Date.now() - hit.at < 10000) return hit.value;
   let value = null;
   if (process.platform === 'linux') value = procStart(pid);
   else if (isWin) {
@@ -198,10 +198,22 @@ export async function processStartTime(pid) {
 export const startStamp = (pid) => (process.platform === 'linux' && procStart(pid)) || Date.now();
 
 /** True only when `pid` is alive AND started at `startedAt` (±2 s): a reused pid is never adopted or killed. */
+export async function processIdentity(pid, startedAt, owned = false) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'unverifiable';
+  try { process.kill(pid, 0); }
+  catch (error) {
+    if (error.code === 'ESRCH') return 'lost';
+    if (error.code !== 'EPERM') return 'unverifiable';
+  }
+  if (owned) return 'verified_running';
+  if (!Number.isFinite(startedAt)) return 'unverifiable';
+  const actual = await processStartTime(pid, { fresh: true });
+  if (actual == null) return 'unverifiable';
+  return Math.abs(actual - startedAt) <= 2000 ? 'verified_running' : 'lost';
+}
+
 export async function sameProcess(pid, startedAt) {
-  if (!pid || !startedAt || !isAlive(pid)) return false;
-  const t = await processStartTime(pid);
-  return t != null && Math.abs(t - startedAt) <= 2000;
+  return await processIdentity(pid, startedAt) === 'verified_running';
 }
 
 /** Last `bytes` of a file as text ('' when missing). */

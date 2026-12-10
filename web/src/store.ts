@@ -1,25 +1,32 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
+import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
 import type { AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
+import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
-import { normPath } from './lib/format'
 import type { PrState } from './lib/pr'
 
 export type Screen = 'home' | 'board' | 'agents' | 'prs' | 'inbox' | 'settings' | 'setup'
+
+/** The build the server runs, as the status bar shows it (version + build time). */
+export type AppVersion = { version: string; build: string | null; builtAt: string | null }
+
+export type RecordedEditRef = { sessionId: string; messageId: string }
 
 /** A tab always lives in one worktree (cwd): chats and terminals by their session cwd, files and diffs by theirs. */
 export type Tab =
   | { kind: 'session'; id: string }
   | { kind: 'file'; cwd: string; path: string }
   | { kind: 'diff'; cwd: string; path: string | null; rev?: string } // rev: a commit's changes (the commits list)
+  | { kind: 'recorded-diff'; cwd: string; path: string; refs: RecordedEditRef[] }
   | { kind: 'history'; cwd: string; agent: string; id: string; title: string } // a CLI-recorded chat, read-only
 
 /** A page over a list screen: one task of «Задачи», one PR of «Пулл-реквесты» (the list stays mounted under it). */
 export type Detail = { kind: 'task'; id: string } | { kind: 'pr'; pr: PrItem }
 
 /** Main area: a full-screen global view (maybe with a detail page), or one worktree with its own tab strip. */
-export type View = { kind: 'screen'; screen: Screen; detail?: Detail } | { kind: 'wt'; cwd: string }
+export type View = { kind: 'screen'; screen: Screen; detail?: Detail } | { kind: 'wt'; cwd: string; overview?: true }
 
 export interface WtTabs { cwd: string; tabs: Tab[]; active: string | null }
 
@@ -35,19 +42,19 @@ export type DialogRequest =
   | { kind: 'start'; taskId: string }
   | { kind: 'wt-delete'; workspaceId: string; path: string }
   | { kind: 'wt-info'; workspaceId: string; path: string }
-  | { kind: 'wt-cleanup'; workspaceId: string }
+  | { kind: 'wt-cleanup'; workspaceId?: string }
   | { kind: 'folder-chat' }
   | { kind: 'recovery' }
   | { kind: 'session-delete'; id: string }
-  | { kind: 'confirm'; title: string; text: string; ok: string; danger?: boolean; onConfirm: () => void }
+  | ({ kind: 'confirm'; title: string; text: string; ok: string; danger?: boolean } & ({ wait?: false; onConfirm: () => void } | { wait: true; onConfirm: () => Promise<boolean> }))
   | { kind: 'session-archive'; id: string } // still working: confirm stopping it
   | { kind: 'session-perms'; id: string }
   | { kind: 'bind-task'; id: string } // «Привязать задачу» to a chat that worked without one
 
 export interface Toast { id: number; text: string; tone: 'info' | 'ok' | 'error'; href?: string; leaving?: boolean }
 
-/** A long operation in flight (lib/jobs): label, the server's current step, error with retry. Inline jobs show in their dialog. */
-export interface Job { id: string; label: string; step: string | null; started: number; error: string | null; retry?: () => void; inline?: boolean }
+/** A long operation in flight (lib/jobs): label, the server's current step, and error. Inline jobs show in their dialog. */
+export interface Job { id: string; label: string; step: string | null; started: number; error: string | null; acknowledge?: () => void; inline?: boolean; actionKey?: string }
 
 /** Git state of one worktree: status plus the whole-tree diff parsed once (per-file +N −M and inline diffs). */
 export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null }
@@ -67,6 +74,7 @@ interface Prefs {
 }
 
 export interface State extends Prefs {
+  defaultProjectsDir?: string
   conn: 'connecting' | 'open' | 'closed'
   loaded: boolean
   authExpired: boolean // server restarted with a new token: only a reload helps
@@ -80,14 +88,17 @@ export interface State extends Prefs {
   shell: string
   integrations: Integrations
   messages: Record<string, Message[]>
+  transcripts: Record<string, TranscriptMeta>
   subagents: Record<string, { items: SubAgent[]; problems: string[] }>
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
-  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Задачи и Git'
+  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection'
   settings: Settings | null // loaded on demand (pickers need grades; the settings screen edits it)
   prs: Record<string, PrState | undefined> // key = normPath(cwd): PR of the branch checked out there
   prsMine: Partial<Record<PrKey, PrListState>> // GET /api/prs: «Мои» / «По задачам»
+  prsLoading: Partial<Record<PrKey, boolean>>
+  prsExact: PrObservations
   sdd: Record<string, SddPlan[] | null> // key = normPath(cwd): /full-task plans and verdicts (null: server lacks it)
   recentFolders: string[]
   slowStarts: Record<string, number[]> // sessionId -> how long the last turns sat in phase «starting» (ms)
@@ -97,6 +108,7 @@ export interface State extends Prefs {
   history: Record<string, HistoryItem[]> // key = normPath(cwd): CLI-recorded chats of that folder
   recovery: RecoveryState | null // interrupted sessions waiting for «продолжить» or «не продолжать»
   features: string[] // optional API groups of this server; an optional endpoint is called only when listed
+  version: AppVersion | null // the build this server runs (old servers: none)
   dirty: Record<string, boolean>
   toasts: Toast[]
   jobs: Job[]
@@ -116,6 +128,7 @@ export interface DesktopBridge {
   minimize: () => void
   toggleMaximize: () => void
   close: () => void
+  pickFolder?: (initial?: string) => Promise<string | null>
   onMaximized: (fn: (value: boolean) => void) => (() => void) | void
 }
 
@@ -124,13 +137,36 @@ export const tabKey = (t: Tab): string => {
     case 'session': return `s:${t.id}`
     case 'file': return `f:${t.path}`
     case 'diff': return `d:${t.rev ? `${t.rev}:` : ''}${t.path ?? ''}`
+    case 'recorded-diff': {
+      const first = t.refs[0]
+      const last = t.refs.at(-1)
+      return `r:${first?.sessionId}/${first?.messageId}:${last?.sessionId}/${last?.messageId}:${t.refs.length}:${t.path}`
+    }
     case 'history': return `h:${t.agent}:${t.id}`
   }
 }
 
-export const wtKey = (cwd: string) => normPath(cwd)
+export function wtKey(cwd: string): string {
+  const windows = /^[a-z]:[/\\]|^\\\\|^\/\//i.test(cwd)
+  const key = windows ? cwd.replaceAll('\\', '/').toLowerCase() : cwd
+  return key.replace(/\/+$/, '') || '/'
+}
+
+export function containingWorktree(cwd: string, paths: string[]): string | null {
+  const here = wtKey(cwd)
+  let best: string | null = null
+  for (const path of paths) {
+    const key = wtKey(path)
+    if ((here === key || here.startsWith(key === '/' ? key : key + '/')) && (!best || key.length > wtKey(best).length)) best = path
+  }
+  return best
+}
+
+export const tabDomId = (cwd: string, key: string) => encodeURIComponent(JSON.stringify([wtKey(cwd), key]))
 
 const PREFS_KEY = 'harness.ui.v2'
+const TAB_NAV_KEY = 'harness.ui.navigation'
+const HISTORY_KEY = 'harness.navigation.v1'
 const defaultPrefs: Prefs = {
   view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, panelTab: 'changes', theme: null, drafts: {},
 }
@@ -140,26 +176,74 @@ const validView = (v: unknown): v is View => {
   const x = v as View | null
   const d = x?.kind === 'screen' ? x.detail : undefined
   const detailOk = !d || (d.kind === 'task' && typeof d.id === 'string') || (d.kind === 'pr' && typeof d.pr?.index === 'number')
-  return !!x && ((x.kind === 'screen' && SCREENS.has(x.screen) && detailOk) || (x.kind === 'wt' && typeof x.cwd === 'string'))
+  return !!x && ((x.kind === 'screen' && SCREENS.has(x.screen) && detailOk) || (x.kind === 'wt' && typeof x.cwd === 'string' && (x.overview === undefined || x.overview === true)))
 }
 
-function readPrefs(): Prefs {
+function validTab(value: unknown): value is Tab {
+  const t = value as Tab | null
+  if (!t || typeof t !== 'object') return false
+  if (t.kind === 'session') return typeof t.id === 'string'
+  if (typeof t.cwd !== 'string' || !t.cwd) return false
+  if (t.kind === 'recorded-diff') return typeof t.path === 'string' && Array.isArray(t.refs) && t.refs.length > 0 &&
+    t.refs.every((r) => r && typeof r.sessionId === 'string' && typeof r.messageId === 'string')
+  if (t.kind === 'history') return typeof t.id === 'string' && typeof t.agent === 'string' && typeof t.title === 'string'
+  if (t.kind === 'file') return typeof t.path === 'string'
+  return t.kind === 'diff' && (typeof t.path === 'string' || t.path === null) && (t.rev === undefined || typeof t.rev === 'string')
+}
+
+function mergeTabs(wt: Record<string, WtTabs>, cwd: string, tabs: Tab[], selected: string | null) {
+  const key = wtKey(cwd)
+  const old = wt[key]
+  const entries = new Map((old?.tabs ?? []).map((t) => [tabKey(t), t]))
+  for (const tab of tabs) if (!entries.has(tabKey(tab))) entries.set(tabKey(tab), tab)
+  const active = selected && entries.has(selected) ? selected : old?.active ?? entries.keys().next().value ?? null
+  wt[key] = { cwd: old?.cwd ?? cwd, tabs: [...entries.values()], active }
+}
+
+function readHistory(): Pick<State, 'back' | 'forward'> {
+  const locations = (value: unknown): Loc[] => !Array.isArray(value) ? [] : value.slice(-50).filter((l) =>
+    l && typeof l === 'object' && ('screen' in l
+      ? validView({ ...l, kind: 'screen' })
+      : typeof l.cwd === 'string' && (l.tab === null || typeof l.tab === 'string')))
   try {
-    const raw = localStorage.getItem(PREFS_KEY)
-    if (!raw) return defaultPrefs
-    const p = JSON.parse(raw) as Partial<Prefs>
-    const wt: Record<string, WtTabs> = {}
-    for (const [k, e] of Object.entries(p.wt ?? {})) {
-      if (e && typeof e.cwd === 'string' && Array.isArray(e.tabs)) wt[k] = { cwd: e.cwd, tabs: e.tabs, active: typeof e.active === 'string' ? e.active : null }
-    }
-    // a start opens «Главная», unless a chat or file was on screen (that comes back); a reload of this tab (F5) comes
-    // back to the screen it showed — the agents board one was watching
-    let reload = false
-    try { reload = sessionStorage.getItem('harness:tab') === '1'; sessionStorage.setItem('harness:tab', '1') } catch { /* storage off */ }
-    return { ...defaultPrefs, ...p, view: validView(p.view) && (p.view.kind === 'wt' || reload) ? p.view : defaultPrefs.view, wt }
+    const history = JSON.parse(sessionStorage.getItem(HISTORY_KEY) ?? 'null')
+    return { back: locations(history?.back), forward: locations(history?.forward) }
   } catch {
-    return defaultPrefs
+    return { back: [], forward: [] }
   }
+}
+
+type TabNavigation = Pick<State, 'view' | 'wt' | 'settingsCategory'>
+
+function saveTabNavigation({ view, wt, settingsCategory }: TabNavigation) {
+  try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory })) } catch { /* storage unavailable */ }
+}
+
+function readPrefs(): Prefs & Pick<State, 'settingsCategory'> {
+  // A new window inherits the latest worktree. Reloads restore this window's own navigation.
+  let shared: Partial<Prefs> = {}
+  let own: Partial<TabNavigation> = {}
+  let reload = false
+  try { shared = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') ?? {} } catch { /* storage unavailable */ }
+  try {
+    reload = sessionStorage.getItem('harness:tab') === '1'
+    sessionStorage.setItem('harness:tab', '1')
+    own = JSON.parse(sessionStorage.getItem(TAB_NAV_KEY) ?? 'null') ?? {}
+  } catch { /* storage unavailable */ }
+  const wt: Record<string, WtTabs> = {}
+  for (const e of Object.values(own.wt ?? shared.wt ?? {})) {
+    if (e && typeof e.cwd === 'string' && e.cwd && Array.isArray(e.tabs)) {
+      mergeTabs(wt, e.cwd, e.tabs.filter(validTab), typeof e.active === 'string' ? e.active : null)
+    }
+  }
+  const view = validView(own.view) ? own.view
+    : validView(shared.view) && (shared.view.kind === 'wt' || reload) ? shared.view : defaultPrefs.view
+  const category = own.settingsCategory
+  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Задачи и Git', 'pr-connection', 'tasks-connection'].includes(category)
+    ? category : 'Рабочее место'
+  const prefs: Prefs & Pick<State, 'settingsCategory'> = { ...defaultPrefs, ...shared, view, wt, settingsCategory }
+  saveTabNavigation(prefs)
+  return prefs
 }
 
 const resolveScheme = (pref: Theme | null): Theme => pref ?? 'dark'
@@ -171,7 +255,7 @@ let state: State = {
   conn: 'connecting', loaded: false, authExpired: false, scheme: resolveScheme(prefs.theme),
   tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '',
   integrations: { tasks: false, pr: false },
-  messages: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, settingsCategory: 'Рабочее место', prs: {}, prsMine: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, recovery: null, features: [], dirty: {}, toasts: [], jobs: [], dialog: null, back: [], forward: [],
+  messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, recovery: null, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
   desktop: (window as unknown as { harnessDesktop?: DesktopBridge }).harnessDesktop ?? null, // the shell's preload, if this page runs in its window
 }
 
@@ -185,9 +269,16 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   const next = typeof patch === 'function' ? patch(state) : patch
   const prev = state
   state = { ...state, ...next }
+  if (prev.loaded && (prev.worktrees !== state.worktrees || prev.workspaces !== state.workspaces) && Object.keys(state.wt).length) {
+    state = { ...state, ...reconcileTabs(state, state.sessions) }
+  }
   if (state.theme !== prev.theme) state = { ...state, scheme: resolveScheme(state.theme) }
   if (state.scheme !== prev.scheme) document.documentElement.dataset.theme = state.scheme
   savePrefs(prev)
+  if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory) saveTabNavigation(state)
+  if (prev.back !== state.back || prev.forward !== state.forward) {
+    try { sessionStorage.setItem(HISTORY_KEY, JSON.stringify({ back: state.back, forward: state.forward })) } catch { /* storage unavailable */ }
+  }
   if (batching) { changed = true; return }
   listeners.forEach((l) => l())
 }
@@ -204,8 +295,12 @@ function savePrefs(prev: State) {
   const keys = Object.keys(defaultPrefs) as (keyof Prefs)[]
   if (keys.every((k) => prev[k] === state[k])) return
   try {
-    const out: Record<string, unknown> = {}
-    for (const k of keys) out[k] = state[k]
+    let out: Record<string, unknown> = {}
+    try { out = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') ?? {} } catch { /* replace an unreadable snapshot */ }
+    const moved = prev.view !== state.view || prev.wt !== state.wt
+    for (const k of keys) {
+      if (!(k in out) || prev[k] !== state[k] || (moved && (k === 'view' || k === 'wt'))) out[k] = state[k]
+    }
     localStorage.setItem(PREFS_KEY, JSON.stringify(out))
   } catch { /* storage unavailable: prefs stay in memory */ }
 }
@@ -238,9 +333,9 @@ document.documentElement.dataset.theme = state.scheme
 
 // ---------- server features (client/server version skew) ----------
 
-export type Feature = 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
+export type Feature = 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
   | 'agent-info' | 'models-refresh' | 'tracker-links' | 'worktree-meta' | 'open' | 'board-columns' | 'review-loop' | 'skills-install' | 'demo'
-  | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
+  | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
 
 /** Whether this server implements an optional API group (no flag list = an older server = none). */
 export const hasFeature = (f: Feature) => state.features.includes(f)
@@ -273,18 +368,22 @@ export function upsertSession(list: Session[], s: Session): Session[] {
 // ---------- navigation: screens, worktrees, tabs ----------
 
 const detailKey = (d?: Detail) => (!d ? '' : d.kind === 'task' ? `/t:${d.id}` : `/p:${d.pr.url || `${d.pr.repo}#${d.pr.index}`}`)
-const locKey = (l: Loc) => ('screen' in l ? `@${l.screen}${detailKey(l.detail)}` : `${wtKey(l.cwd)}#${l.tab ?? ''}`)
+const locKey = (l: Loc) => 'screen' in l ? `@${l.screen}${detailKey(l.detail)}` : JSON.stringify([wtKey(l.cwd), l.tab])
+
+export const activeTabOfView = (s: Pick<State, 'view' | 'wt'>) =>
+  s.view.kind === 'wt' && !s.view.overview ? s.wt[wtKey(s.view.cwd)]?.active ?? null : null
 
 const currentLoc = (s: Pick<State, 'view' | 'wt'>): Loc =>
-  s.view.kind === 'screen' ? { screen: s.view.screen, detail: s.view.detail } : { cwd: s.view.cwd, tab: s.wt[wtKey(s.view.cwd)]?.active ?? null }
+  s.view.kind === 'screen' ? { screen: s.view.screen, detail: s.view.detail } : { cwd: s.view.cwd, tab: activeTabOfView(s) }
 
-/** View + per-worktree active tab for a location; tab null keeps the worktree's remembered tab. */
+/** A history location with no tab shows the worktree overview and preserves its remembered tab. */
 function applyLoc(wt: Record<string, WtTabs>, loc: Loc): Pick<State, 'view' | 'wt'> {
   if ('screen' in loc) return { view: { kind: 'screen', screen: loc.screen, detail: loc.detail }, wt }
   const k = wtKey(loc.cwd)
   const entry = wt[k] ?? { cwd: loc.cwd, tabs: [], active: null }
   const active = loc.tab ?? entry.active
-  return { view: { kind: 'wt', cwd: entry.cwd }, wt: wt[k] && entry.active === active ? wt : { ...wt, [k]: { ...entry, active } } }
+  const view: View = loc.tab ? { kind: 'wt', cwd: entry.cwd } : { kind: 'wt', cwd: entry.cwd, overview: true }
+  return { view, wt: wt[k] && entry.active === active ? wt : { ...wt, [k]: { ...entry, active } } }
 }
 
 /** Go somewhere and remember where we came from (unless it is the same place). */
@@ -296,33 +395,148 @@ function go(s: State, loc: Loc, wt = s.wt): Partial<State> {
 }
 
 export const openScreen = (screen: Screen) => setState((s) => go(s, { screen }))
-export const openWorktree = (cwd: string) => setState((s) => go(s, { cwd, tab: null }))
 
-export function tabCwd(tab: Tab, sessions: Session[]): string | null {
-  return tab.kind === 'session' ? sessions.find((s) => s.id === tab.id)?.cwd ?? null : tab.cwd
+export function leaveSettings() {
+  if (canNavigate(getState(), 'back')) navigate('back')
+  else openScreen('home')
+}
+export const openWorktree = (cwd: string) => setState((s) => {
+  const root = containingWorktree(cwd, worktreePaths(s, s.sessions)) ?? cwd
+  return go(s, { cwd: root, tab: s.wt[wtKey(root)]?.active ?? null })
+})
+export const openWorktreeOverview = (cwd: string) => setState((s) => go(s, { cwd, tab: null }))
+
+function worktreePaths(s: Pick<State, 'workspaces' | 'worktrees'>, sessions: Session[]) {
+  return [
+    ...Object.values(s.worktrees).flatMap((list) => list.filter((w) => !w.orphan).map((w) => w.path)),
+    ...sessions.flatMap((session) => session.worktreePath ? [session.worktreePath] : []),
+    ...s.workspaces.filter((w) => w.isGit && w.kind !== 'folder' && w.kind !== 'root').map((w) => w.path),
+  ]
+}
+
+export const sessionWorktree = (session: Session, paths: string[]) => session.worktreePath || containingWorktree(session.cwd, paths) || session.cwd
+
+function findContinuitySession(id: string, lookup: (id: string) => Session | undefined): Session | undefined {
+  let session = lookup(id)
+  const seen = new Set([id])
+  while (session?.continuityRootId && !seen.has(session.continuityRootId)) {
+    const next = lookup(session.continuityRootId)
+    if (!next) break
+    session = next
+    seen.add(session.id)
+  }
+  return session
+}
+
+export function sessionContinuityId(sessions: Session[], id: string): string {
+  return findContinuitySession(id, (key) => sessions.find((session) => session.id === key))?.id ?? id
+}
+
+function placeTab(tab: Tab, sessions: Map<string, Session>, paths: string[]): { cwd: string; tab: Tab } | null {
+  if (tab.kind === 'session') {
+    const s = findContinuitySession(tab.id, (id) => sessions.get(id))
+    return s ? { tab: s.id === tab.id ? tab : { ...tab, id: s.id }, cwd: sessionWorktree(s, paths) } : null
+  }
+  if (tab.kind === 'recorded-diff') return { tab, cwd: tab.cwd }
+  const cwd = containingWorktree(tab.cwd, paths) ?? tab.cwd
+  if (tab.kind === 'history') return { tab, cwd }
+  if (tab.kind === 'diff' && tab.path === null) return { tab: wtKey(cwd) === wtKey(tab.cwd) ? tab : { ...tab, cwd }, cwd }
+  const path = tab.path ?? ''
+  if (wtKey(cwd) === wtKey(tab.cwd) || /^([a-z]:|[/\\])/i.test(path) || path.split(/[/\\]/).includes('..')) return { tab, cwd: tab.cwd }
+  const relative = tab.cwd.slice(cwd.replace(/[/\\]+$/, '').length + 1).replaceAll('\\', '/')
+  return { cwd, tab: { ...tab, cwd, path: relative + '/' + path } }
+}
+
+export function reconcileTabs(s: State, sessions: Session[]): Pick<State, 'view' | 'wt' | 'back' | 'forward'> {
+  const byId = new Map(sessions.map((session) => [session.id, session]))
+  const paths = worktreePaths(s, sessions)
+  const wt: Record<string, WtTabs> = {}
+  const moved = new Map<string, Loc>()
+  const here = currentLoc(s)
+  for (const entry of Object.values(s.wt)) {
+    const staying: Tab[] = []
+    for (const tab of entry.tabs) {
+      const key = tabKey(tab)
+      const place = s.dirty[dirtyKey(entry.cwd, key)] ? { cwd: entry.cwd, tab } : placeTab(tab, byId, paths)
+      if (!place) continue
+      if (wtKey(entry.cwd) === wtKey(place.cwd) && key === tabKey(place.tab)) {
+        staying.push(tab)
+      } else {
+        const loc = { cwd: place.cwd, tab: tabKey(place.tab) }
+        moved.set(locKey({ cwd: entry.cwd, tab: key }), loc)
+        mergeTabs(wt, loc.cwd, [place.tab], locKey(here) === locKey({ cwd: entry.cwd, tab: key }) ? loc.tab : null)
+      }
+    }
+    const selected = staying.some((t) => tabKey(t) === entry.active) ? entry.active : null
+    if (staying.length || !entry.tabs.length) mergeTabs(wt, entry.cwd, staying, selected)
+  }
+  const current = moved.get(locKey(here))
+  if (current && 'cwd' in current && current.tab) wt[wtKey(current.cwd)].active = current.tab
+
+  // Keep the overview reachable after the last tab disappears and reuse unchanged buckets.
+  if ('cwd' in here && !current && !wt[wtKey(here.cwd)]) mergeTabs(wt, here.cwd, [], null)
+  for (const [key, entry] of Object.entries(wt)) {
+    const old = s.wt[key]
+    if (old && old.active === entry.active && old.tabs.length === entry.tabs.length && old.tabs.every((tab, i) => tab === entry.tabs[i])) wt[key] = old
+  }
+  const remap = (stack: Loc[]) => {
+    const next = stack.map((l) => moved.get(locKey(l)) ?? l).filter((l) => hasTab({ wt }, l))
+    return next.length === stack.length && next.every((l, i) => l === stack[i]) ? stack : next
+  }
+  const view: View = current && 'cwd' in current ? { kind: 'wt', cwd: wt[wtKey(current.cwd)].cwd } : s.view
+  return {
+    view,
+    wt: Object.keys(wt).length === Object.keys(s.wt).length && Object.keys(wt).every((key) => wt[key] === s.wt[key]) ? s.wt : wt,
+    back: remap(s.back),
+    forward: remap(s.forward),
+  }
 }
 
 /** Open a tab in its worktree (created next to the active one) and switch there. */
-export function openTab(tab: Tab) {
+export function openTab(tab: Tab, activate = true) {
   setState((s) => {
-    const cwd = tabCwd(tab, s.sessions)
-    if (!cwd) return {}
+    const sessions = new Map(s.sessions.map((session) => [session.id, session]))
+    const paths = worktreePaths(s, s.sessions)
+    const place = placeTab(tab, sessions, paths)
+    if (!place) return {}
+    const { cwd, tab: placed } = place
+    if (placed.kind === 'file') {
+      // A late worktree discovery must not replace a still-unsaved editor with a second copy.
+      for (const entry of Object.values(s.wt)) {
+        const unsaved = entry.tabs.find((t) => {
+          if (t.kind !== 'file' || !s.dirty[dirtyKey(entry.cwd, tabKey(t))]) return false
+          const same = placeTab(t, sessions, paths)
+          return same && wtKey(same.cwd) === wtKey(cwd) && tabKey(same.tab) === tabKey(placed)
+        })
+        if (unsaved) return go(s, { cwd: entry.cwd, tab: tabKey(unsaved) })
+      }
+    }
     const k = wtKey(cwd)
     const entry = s.wt[k] ?? { cwd, tabs: [], active: null }
-    const key = tabKey(tab)
+    const key = tabKey(placed)
     let tabs = entry.tabs
     if (!tabs.some((t) => tabKey(t) === key)) {
       const at = tabs.findIndex((t) => tabKey(t) === entry.active)
-      tabs = at < 0 ? [...tabs, tab] : [...tabs.slice(0, at + 1), tab, ...tabs.slice(at + 1)]
+      tabs = at < 0 ? [...tabs, placed] : [...tabs.slice(0, at + 1), placed, ...tabs.slice(at + 1)]
     }
-    return go(s, { cwd: entry.cwd, tab: key }, { ...s.wt, [k]: { ...entry, tabs } })
+    const wt = { ...s.wt, [k]: { ...entry, tabs } }
+    return activate ? go(s, { cwd: entry.cwd, tab: key }, wt) : { wt }
   })
 }
 
-export const openSession = (id: string) => openTab({ kind: 'session', id })
-export const activateTab = (cwd: string, key: string) => setState((s) => go(s, { cwd, tab: key }))
+export const openSession = (id: string, activate = true) => openTab({ kind: 'session', id }, activate)
+export const activateTab = (cwd: string, key: string) => setState((s) => hasTab(s, { cwd, tab: key }) ? go(s, { cwd, tab: key }) : {})
 
-const hasTab = (s: State, l: Loc) => 'screen' in l || !l.tab || !!s.wt[wtKey(l.cwd)]?.tabs.some((t) => tabKey(t) === l.tab)
+function hasTab(s: Pick<State, 'wt'>, l: Loc): boolean {
+  if ('screen' in l) return true
+  const entry = s.wt[wtKey(l.cwd)]
+  return !!entry && (l.tab === null || entry.tabs.some((t) => tabKey(t) === l.tab))
+}
+
+export const canNavigate = (s: State, dir: 'back' | 'forward') => {
+  const here = locKey(currentLoc(s))
+  return s[dir].some((l) => hasTab(s, l) && locKey(l) !== here)
+}
 
 /** Step through history across screens and worktree tabs, skipping tabs closed since. */
 export function navigate(dir: 'back' | 'forward') {

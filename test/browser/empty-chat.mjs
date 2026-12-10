@@ -1,0 +1,294 @@
+// node test/browser/empty-chat.mjs; HARNESS_EMPTYCHAT_BENCH=1 compares a pre-fix checkout and current code.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { CODE_ROOT } from '../../server/config.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir } from '../helpers.js';
+
+delete process.env.CONSOLE_MCP_SETTINGS;
+delete process.env.CONSOLE_MCP_SECRETS;
+delete process.env.HARNESS_MCP_SECRETS;
+const root = tmpDir('empty-chat-');
+process.env.HARNESS_USER_SETTINGS = path.join(root, 'absent-settings.json');
+const profile = path.join(root, 'browser');
+const projects = path.join(root, 'projects');
+const repos = Array.from({ length: 6 }, (_, index) => makeRepo(path.join(projects, 'repo-' + index)));
+const linked = path.join(root, 'linked');
+gitIn(repos[1], 'worktree', 'add', '-q', '-b', 'linked-test', linked);
+
+let mcpCalls = 0;
+const probe = http.createServer(async (req, res) => {
+  let text = '';
+  for await (const chunk of req) text += chunk;
+  if (req.method === 'DELETE') return res.writeHead(204).end();
+  mcpCalls++;
+  const message = JSON.parse(text);
+  if (message.id == null) return res.writeHead(202).end();
+  const result = message.method === 'initialize' ? { protocolVersion: '2025-06-18' } : { tools: [] };
+  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+});
+await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+
+const chrome = spawn(process.env.HARNESS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
+  '--headless=new', '--disable-background-networking', '--disable-component-update', '--disable-sync',
+  '--disable-extensions', '--no-default-browser-check', '--no-first-run', '--remote-debugging-port=0',
+  '--user-data-dir=' + profile, 'about:blank',
+], { stdio: 'ignore', windowsHide: true });
+let chromeError;
+chrome.on('error', (error) => { chromeError = error; });
+async function until(label, probe) {
+  for (let attempt = 0; attempt < 160; attempt++) {
+    if (chromeError) throw chromeError;
+    const value = await probe();
+    if (value) return value;
+    await pause(40);
+  }
+  throw new Error('Timed out: ' + label);
+}
+const read = (file) => fs.readFile(file, 'utf8').catch((err) => { if (err.code === 'ENOENT') return ''; throw err; });
+const records = (text) => text.split(/\r?\n/).filter(Boolean).map(JSON.parse);
+const stats = (samples) => {
+  const values = samples.map((x) => x.ms).sort((a, b) => a - b);
+  const p = (q) => values.length ? Math.round(values[Math.ceil(values.length * q) - 1] * 10) / 10 : null;
+  return { n: values.length, p50: p(0.5), p95: p(0.95),
+    git: samples.reduce((n, s) => n + s.git.length, 0),
+    worktreeLists: samples.flatMap((s) => s.git).filter((args) => args[0] === 'worktree').length,
+    remoteGit: samples.flatMap((s) => s.git).filter((args) => args.some((a) => ['fetch', 'ls-remote', 'pull', 'push'].includes(a))).length,
+    mcp: samples.reduce((n, s) => n + s.mcp, 0), files: samples.filter((s) => s.prepared).length };
+};
+
+let socket;
+let app;
+try {
+  const marker = await until('isolated Chromium', () => read(path.join(profile, 'DevToolsActivePort')));
+  const [port] = marker.trim().split(/\r?\n/);
+  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  socket = new WebSocket(targets.find((target) => target.type === 'page').webSocketDebuggerUrl);
+  const listeners = new Map();
+  let sequence = 0;
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    listeners.get(message.id)?.(message);
+  });
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timeout = setTimeout(() => { listeners.delete(id); reject(new Error(method + ' timed out')); }, 20000);
+    listeners.set(id, (reply) => {
+      clearTimeout(timeout);
+      listeners.delete(id);
+      if (reply.error) reject(new Error(reply.error.message));
+      else resolve(reply.result);
+    });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (fn, ...args) => {
+    const expression = '(' + fn.toString() + ')(...'+ JSON.stringify(args) + ')';
+    const reply = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+    return reply.result.value;
+  };
+
+  const bench = process.env.HARNESS_EMPTYCHAT_BENCH === '1';
+  const rounds = bench ? Number(process.env.HARNESS_EMPTYCHAT_ROUNDS || 5) : 1;
+  const samples = { root: { cold: [], warm: [] }, repo: { cold: [], warm: [] }, linked: { cold: [], warm: [] } };
+  let idleRuns = 0;
+  let mcpDuringTrial = 0;
+  for (let round = 0; round < rounds; round++) {
+    const argv = path.join(root, 'argv-' + round + '.jsonl');
+    const trace = path.join(root, 'git-' + round + '.jsonl');
+    process.env.MOCK_AGENT_ARGV_FILE = argv;
+    const discovery = { prompt: bench ? '/models' : '/model __harness_empty_chat__', timeoutMs: 3000 };
+    const seenBefore = mcpCalls;
+    app = await startTestServer({
+      user: { setupDone: true },
+      workspaces: { root: projects, repos },
+      agents: {
+        mock: { modelsDiscovery: discovery },
+        second: { launcher: 'mock', modelsDiscovery: discovery },
+        acpmock: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
+        missing: { launcher: 'mock', command: [path.join(root, 'missing-agent.exe')] },
+      },
+      integrations: { tasks: { enabled: false, server: 'bench' }, pr: { enabled: false } },
+      mcpServers: { bench: { url: 'http://127.0.0.1:' + probe.address().port + '/mcp' } },
+    }, { dev: true });
+
+    await call('Page.navigate', { url: app.srv.url });
+    await until('ready store', () => evaluate(async (origin) => location.origin === origin && (await import('/src/store.ts')).getState().loaded, app.srv.url).catch(() => false));
+    const workspaces = (await app.api('GET', '/api/state')).body.workspaces;
+    const ws = workspaces.find((entry) => entry.path === repos[1]);
+    const linkedList = (await app.api('GET', '/api/workspaces/' + ws.id + '/worktrees')).body;
+    await evaluate(async (id, list) => {
+      const store = await import('/src/store.ts');
+      store.setState((s) => ({ sidebar: false, panel: false, worktrees: { ...s.worktrees, [id]: list } }));
+    }, ws.id, linkedList);
+    const locations = [['root', projects], ['repo', repos[0]], ['linked', linked]];
+    let lastId;
+    for (const [kind, cwd] of locations) {
+      for (let iteration = 0; iteration < (bench ? 4 : 2); iteration++) {
+        await evaluate(async (folder) => (await import('/src/store.ts')).openWorktreeOverview(folder), cwd);
+        const useHomeButton = iteration === 0;
+        if (useHomeButton) {
+          await until('worktree home button', () => evaluate(() => [...document.querySelectorAll('button')].some((el) => el.textContent.trim() === 'Начать работу')));
+        } else {
+          await evaluate(() => document.querySelector('[aria-label="Новая вкладка в этом дереве"]').click());
+          await until('new chat menu', () => evaluate(() => [...document.querySelectorAll('[role=menuitem]')].some((el) => el.textContent.trim() === 'Новый чат')));
+        }
+        const previousTrace = await read(trace);
+        const mcpBefore = mcpCalls;
+        process.env.GIT_TRACE2_EVENT = trace;
+        let result;
+        try {
+          result = await evaluate(async (home) => {
+            const store = await import('/src/store.ts');
+            const prior = new Set(store.getState().sessions.map((s) => s.id));
+            const label = home ? 'Начать работу' : 'Новый чат';
+            const selector = home ? 'button' : '[role=menuitem]';
+            const action = [...document.querySelectorAll(selector)].find((el) => el.textContent.trim() === label);
+            const start = performance.now();
+            action.click();
+            while (performance.now() - start < 10000) {
+              await new Promise(requestAnimationFrame);
+              const state = store.getState();
+              if (state.view.kind !== 'wt') continue;
+              const active = state.wt[store.wtKey(state.view.cwd)]?.active;
+              const id = active?.startsWith('s:') ? active.slice(2) : null;
+              const created = id && !prior.has(id) && state.sessions.find((s) => s.id === id);
+              const input = document.querySelector('.tabpanel:not([hidden]) textarea.composer-input');
+              if (created && input?.getClientRects().length) return { ms: performance.now() - start, session: created };
+            }
+            throw new Error('Composer was not ready');
+          }, useHomeButton);
+        } finally { delete process.env.GIT_TRACE2_EVENT; }
+        const git = records((await read(trace)).slice(previousTrace.length)).filter((e) => e.event === 'start').map((e) => e.argv.slice(1));
+        const prepared = result.session.settingsPath && await fs.stat(result.session.settingsPath).then(() => true, () => false);
+        const expected = workspaces.find((entry) => entry.path === (kind === 'linked' ? repos[1] : cwd));
+        assert.deepEqual([result.session.cwd, result.session.workspaceId, result.session.worktreePath, result.session.status],
+          [cwd, expected.id, kind === 'root' ? null : cwd, 'idle']);
+        samples[kind][iteration ? 'warm' : 'cold'].push({ ms: result.ms, git, mcp: mcpCalls - mcpBefore, prepared });
+        if (!bench) assert.equal(prepared, false);
+        lastId = result.session.id;
+      }
+    }
+    const launches = records(await read(argv));
+    idleRuns += launches.length;
+    mcpDuringTrial += mcpCalls - seenBefore;
+    if (!bench) {
+      assert.deepEqual(launches.map((event) => event.argv), [], 'neither model discovery nor a turn has launched an agent process');
+      assert.equal(mcpCalls - seenBefore, 0, 'startup/empty chat do not probe MCP');
+      await evaluate(() => { window.beforeHarnessReload = true; });
+      await call('Page.reload');
+      await until('same empty chat after reload', () => evaluate(async (id) => {
+        if (window.beforeHarnessReload) return false;
+        const { getState, wtKey } = await import('/src/store.ts');
+        const s = getState();
+        const input = document.querySelector('.tabpanel:not([hidden]) textarea.composer-input');
+        if (s.loaded && s.view.kind === 'wt' && s.wt[wtKey(s.view.cwd)]?.active === 's:' + id && input?.getClientRects().length) {
+          input.focus();
+          return true;
+        }
+        return false;
+      }, lastId).catch(() => false));
+      await call('Input.insertText', { text: 'first real message' });
+      await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await until('first turn', async () => (await app.api('GET', '/api/state')).body.sessions.find((s) => s.id === lastId)?.finishedAt);
+      assert.equal(records(await read(argv)).filter((event) => event.env.HARNESS_SESSION_ID === lastId).length, 1);
+
+      const rootWorkspace = workspaces.find((entry) => entry.path === projects);
+      const folderInLinked = path.join(linked, 'nested');
+      await fs.mkdir(folderInLinked);
+      const traceBefore = await read(trace);
+      process.env.GIT_TRACE2_EVENT = trace;
+      let acp;
+      let missing;
+      try {
+        acp = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: folderInLinked, workspaceId: rootWorkspace.id });
+        missing = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'missing', cwd: projects, workspaceId: rootWorkspace.id });
+      } finally { delete process.env.GIT_TRACE2_EVENT; }
+      assert.equal(acp.status, 200);
+      assert.equal(missing.status, 200);
+      assert.deepEqual([acp.body.cwd, acp.body.workspaceId, acp.body.worktreePath, acp.body.branch, acp.body.status],
+        [folderInLinked, ws.id, linked, 'linked-test', 'idle']);
+      await assert.rejects(fs.stat(acp.body.settingsPath), { code: 'ENOENT' });
+      await assert.rejects(fs.stat(missing.body.settingsPath), { code: 'ENOENT' });
+      assert.equal((await read(trace)).slice(traceBefore.length), '', 'idle create API launches no Git executable even with a wrong workspace hint');
+      assert.equal(records(await read(argv)).length, 1, 'opening pending ACP does not start a child');
+      assert.equal((await app.api('POST', '/api/sessions/' + acp.body.id + '/messages', { text: 'ACP first real message' })).status, 200);
+      await until('first ACP turn', async () => (await app.api('GET', '/api/state')).body.sessions.find((s) => s.id === acp.body.id)?.finishedAt);
+      const acpStarts = records(await read(argv)).filter((event) => event.env.HARNESS_SESSION_ID === acp.body.id);
+      assert.equal(acpStarts.length, 1);
+      assert.equal(acpStarts[0].acp, true);
+
+      assert.equal((await app.api('POST', '/api/sessions/' + missing.body.id + '/messages', { text: 'try unavailable agent' })).status, 200);
+      const failure = await until('missing CLI notice', async () => (await app.api('GET', '/api/sessions/' + missing.body.id + '/messages')).body.find((m) => m.kind === 'error'));
+      assert.match(failure.text, /missing-agent[.]exe|не найден|ENOENT/u);
+      assert.equal(records(await read(argv)).length, 2, 'missing binary did not trigger a fallback');
+
+      const deferred = await evaluate(async (root, first, second) => {
+        const store = await import('/src/store.ts');
+        const { newChat } = await import('/src/lib/actions.ts');
+        store.openWorktreeOverview(root);
+        const before = new Set(store.getState().sessions.map((s) => s.id));
+        const fetch = window.fetch;
+        const releases = [];
+        window.fetch = (input, init) => {
+          if (!String(input).endsWith('/api/sessions') || init?.method !== 'POST') return fetch(input, init);
+          return new Promise((resolve) => releases.push(resolve)).then(() => fetch(input, init));
+        };
+        try {
+          const a = newChat({ cwd: first });
+          const duplicate = newChat({ cwd: first });
+          const b = newChat({ cwd: second });
+          const pending = releases.length;
+          store.openScreen('inbox');
+          for (const release of releases.reverse()) release();
+          await Promise.all([a, duplicate, b]);
+          const state = store.getState();
+          const created = state.sessions.filter((s) => !before.has(s.id));
+          return { pending, same: a === duplicate, view: state.view, locations: created.map((s) => s.cwd).sort(),
+            allTabs: created.every((s) => state.wt[store.wtKey(s.worktreePath || s.cwd)]?.tabs.some((tab) => tab.id === s.id)) };
+        } finally { window.fetch = fetch; }
+      }, projects, repos[2], linked);
+      assert.equal(deferred.pending, 2);
+      assert.equal(deferred.same, true);
+      assert.deepEqual(deferred.view, { kind: 'screen', screen: 'inbox' });
+      assert.deepEqual(deferred.locations, [repos[2], linked].sort());
+      assert.equal(deferred.allTabs, true);
+
+      const passive = await app.api('GET', '/api/mcp/servers?passive=1');
+      assert.equal(passive.body.find((m) => m.name === 'bench').checked, false);
+      assert.equal(mcpCalls - seenBefore, 0);
+      assert.equal((await app.api('GET', '/api/mcp/servers')).body.find((m) => m.name === 'bench').ok, true);
+      const afterProbe = mcpCalls;
+      const cached = await app.api('GET', '/api/mcp/servers?passive=1');
+      assert.equal(cached.body.find((m) => m.name === 'bench').ok, true);
+      assert.equal(mcpCalls, afterProbe, 'passive service status reuses the health check');
+      assert.equal((await app.api('GET', '/api/agents/second/info?discover=1')).status, 200);
+      await until('model discovery on demand', async () => (await app.api('GET', '/api/agents/second/info')).body.models.some((m) => m.available === true));
+      assert.equal(records(await read(argv)).length, 3, 'only an explicitly requested discovery adds an extra CLI run');
+    }
+    await app.close();
+    app = null;
+  }
+  for (const [kind, timings] of Object.entries(samples)) {
+    console.log(JSON.stringify({ kind, cold: stats(timings.cold), warm: stats(timings.warm) }));
+    if (!bench) assert.equal(stats([...timings.cold, ...timings.warm]).remoteGit, 0);
+  }
+  console.log(JSON.stringify({ repositories: repos.length, idleCliProcesses: idleRuns, mcpRequests: mcpDuringTrial }));
+} finally {
+  delete process.env.GIT_TRACE2_EVENT;
+  delete process.env.MOCK_AGENT_ARGV_FILE;
+  socket?.close();
+  chrome.kill();
+  if (app) await app.close();
+  probe.closeAllConnections();
+  await new Promise((resolve) => probe.close(resolve));
+  rmrf(root);
+}

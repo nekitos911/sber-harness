@@ -4,8 +4,10 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { RotateCcw } from 'lucide-react'
-import { tryApi } from '../api'
+import { api } from '../api'
 import { useStore } from '../store'
+import { runAction, useActionJob } from '../lib/jobs'
+import { Button } from '../components/ui'
 import { attachTerm, send } from '../ws'
 
 function themeFromTokens(): ITheme {
@@ -101,23 +103,24 @@ export default function TerminalView({ id, active }: { id: string; active: boole
   }, [scheme])
 
   useEffect(() => {
-    if (active) term.current?.focus()
+    if (active && !document.activeElement?.closest('.tabbar')) term.current?.focus()
   }, [active])
 
-  const restart = async () => {
-    if ((await tryApi<unknown>('POST', `/sessions/${id}/restart`)) === undefined) return
-    send({ t: 'term.attach', id }) // fresh replay of the respawned process
-  }
+  const restartKey = `restart:${id}`
+  const job = useActionJob(restartKey)
+  const restart = () => runAction(restartKey, 'Перезапускаем терминал', async () => {
+    await api('POST', `/sessions/${encodeURIComponent(id)}/restart`)
+    send({ t: 'term.attach', id })
+  }, { confirmOutcome: true })
 
   return (
     <div className="term-view">
       {session?.status === 'exited' && (
         <div className="term-bar" role="status">
           Процесс завершён.
-          <button type="button" className="btn btn-sm" onClick={() => void restart()}>
-            <RotateCcw />
-            Перезапустить
-          </button>
+          <Button size="sm" icon={<RotateCcw />} busy={!!job && !job.error} disabled={!!job?.error} onClick={() => void restart()}>
+            {job?.error ? 'Проверьте результат' : job ? 'Перезапускаем…' : 'Перезапустить'}
+          </Button>
         </div>
       )}
       <div className="term-host" ref={host} />

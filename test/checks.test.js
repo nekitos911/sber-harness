@@ -74,3 +74,24 @@ test('settings: the command per project, rounds and time; bad values are refused
   const run = (await h.api('POST', '/api/checks/run', { workspaceId: ws.id, command: 'node -e "process.exit(2)"' })).body;
   assert.deepEqual([run.ok, run.code], [false, 2]);
 });
+
+test('a configured check with no task worktree runs no command and blocks admission', async () => {
+  const projects = tmpDir();
+  const repo = makeRepo(path.join(projects, 'repo'));
+  const server = await startTestServer({ workspaces: { root: projects, repos: [repo] } });
+  try {
+    const current = async () => (await server.api('GET', '/api/state')).body;
+    const workspace = (await current()).workspaces.find((entry) => entry.path === repo);
+    const settings = await server.api('PUT', '/api/settings', { checks: { byWorkspace: { [workspace.id]: 'node -e "0"' }, maxRounds: 1 } });
+    assert.equal(settings.status, 200);
+    const t = (await server.api('POST', '/api/tasks', { title: 'Проверка вне дерева #done подготовлено', workspaceId: workspace.id })).body;
+    assert.equal((await server.api('POST', '/api/tasks/' + t.id + '/start', { location: 'root' })).status, 200);
+    const task = await waitFor(async () => {
+      const row = (await current()).tasks.find((entry) => entry.id === t.id);
+      return row.checks?.state === 'failed' && row;
+    });
+    const check = task.log.find((entry) => entry.type === 'checks');
+    assert.equal(check.data.ok, false);
+    assert.deepEqual(check.data.results.map((entry) => [entry.cwd, entry.state]), [[null, 'not_run']]);
+  } finally { await server.close(); rmrf(projects); }
+});

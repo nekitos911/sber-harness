@@ -1,24 +1,14 @@
-import { useEffect, useState } from 'react'
-import { Check, Circle, CircleAlert, FolderOpen } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, CircleAlert, FolderOpen } from 'lucide-react'
 import { api, errorText } from '../api'
 import { getState, openDialog, openScreen, setState, toast, useStore } from '../store'
 import { loadAgentMeta, useAgentMeta, useSettings } from '../lib/agents'
 import type { Settings } from '../types'
 import { FolderPicker } from '../components/FolderPicker'
-import { Button, Disclosure, Input, Segmented, Select, Switch } from '../components/ui'
+import { Button, Select, Switch } from '../components/ui'
 import { CliPathFix } from './SettingsView'
 
 const SKILL = 'harness-orchestration'
-
-/** The templates for «how the agent gets a task»: the person's own command (`/full-task …`), or the task as plain text. */
-export function taskTemplates(command: string | null) {
-  return command
-    ? { taskPromptTemplate: `/${command} {taskUrl}{notes}`, freePromptTemplate: `/${command} {text}{notes}`, reworkPromptTemplate: `/${command} {taskUrl} Задача готова, но нужны правки: {notes}` }
-    : { taskPromptTemplate: null, freePromptTemplate: null, reworkPromptTemplate: null } // the defaults: the task as its text
-}
-
-/** The command the agent's task template starts with (`/full-task {taskUrl}` → full-task), if any. */
-const commandOf = (tpl: string | null | undefined) => tpl?.match(/^\/([\w.-]+)/)?.[1] ?? null
 
 /** The agent the setup is about: the default one if enabled, else the first enabled. */
 function useSetupAgent() {
@@ -31,9 +21,9 @@ function useSetupAgent() {
 export function useSetupNeeded(): boolean | null {
   const settings = useSettings()
   const agent = useSetupAgent()
-  const meta = useAgentMeta(agent?.id)
+  const meta = useAgentMeta(settings?.user?.setupDone ? null : agent?.id)
   const projects = useStore((s) => s.workspaces.some((w) => w.kind === 'root' || !w.kind))
-  const missing = !!settings && !!agent && meta !== undefined && (!meta?.resolved.ok || !projects)
+  const missing = !!settings && !!agent && meta !== undefined && (!meta?.resolved?.ok || !projects)
   const [started, setStarted] = useState(false)
   useEffect(() => { if (missing) setStarted(true) }, [missing])
   if (settings?.user?.setupDone) return false
@@ -47,7 +37,6 @@ export function useSetupNeeded(): boolean | null {
  * all fine. Shown on «Главная» until done or skipped; «Настройки» bring it back.
  */
 export function SetupView() {
-  const settings = useSettings()
   const agents = useStore((s) => s.agents)
   const workspaces = useStore((s) => s.workspaces)
   const first = useSetupAgent()
@@ -57,22 +46,21 @@ export function SetupView() {
   const meta = useAgentMeta(id || null)
   const root = workspaces.find((w) => w.kind === 'root')
   const projects = workspaces.filter((w) => !w.kind)
-  const own = meta?.userCommands ?? []
-  // what is set now counts only if the agent really has that command; a fresh install starts with the plain text
-  const current = commandOf(settings?.agents[id]?.taskPromptTemplate) ?? commandOf(settings?.agents[id]?.freePromptTemplate)
-  const known = current && (own.includes(current) || meta?.seen?.slashCommands.includes(current)) ? current : null
-  const [how, setHow] = useState<'text' | 'command' | null>(null)
-  const [command, setCommand] = useState<string | null>(null)
-  const mode = how ?? (known ? 'command' : 'text')
-  const cmd = (command ?? known ?? own[0] ?? '').replace(/^\//, '').trim()
   const skill = meta?.skills?.[SKILL]
   const [installSkill, setInstallSkill] = useState(false)
   const [picking, setPicking] = useState(false)
   const [busy, setBusy] = useState(false)
-  const agentOk = !!meta?.resolved.ok
+  // a failed check leaves no meta — and no meta is «still checking», so the screen asks again instead of standing there
+  const [retrying, setRetrying] = useState(false)
+  const retried = useRef(false)
+  useEffect(() => {
+    if (meta !== undefined || retried.current || !id) return
+    const t = window.setTimeout(() => { retried.current = true; setRetrying(true); loadAgentMeta(id, true) }, 5000)
+    return () => window.clearTimeout(t)
+  }, [meta, id])
+  const agentOk = !!meta?.resolved?.ok
   const placesOk = !!root || projects.length > 0
-  const commandOk = mode === 'text' || /^[\w.-]+$/.test(cmd)
-  const ready = agentOk && placesOk && commandOk
+  const ready = agentOk && placesOk
 
   const setRoot = async (path: string) => {
     setPicking(false)
@@ -84,12 +72,8 @@ export function SetupView() {
   const finish = async (skip: boolean) => {
     setBusy(true)
     try {
-      // the templates change only when the command does: someone's own wording of them stays; a command the agent does
-      // not have (a default from another machine) is replaced by the plain text
-      const chosen = mode === 'command' ? cmd : null
-      const changed = !skip && chosen !== current
       if (!skip && installSkill && skill !== 'installed') await api('POST', `/agents/${encodeURIComponent(id)}/skills/install`, { name: SKILL, force: skill === 'different' || undefined })
-      const saved = await api<Settings>('PUT', '/settings', { user: { setupDone: true }, ...(!skip && id ? { defaultAgent: id } : {}), ...(changed ? { agents: { [id]: taskTemplates(chosen) } } : {}) })
+      const saved = await api<Settings>('PUT', '/settings', { user: { setupDone: true }, ...(!skip && id ? { defaultAgent: id } : {}) })
       setState({ settings: saved, ...(!skip ? { defaultAgent: id } : {}) })
       if (!skip) loadAgentMeta(id, true)
       const view = getState().view
@@ -113,11 +97,14 @@ export function SetupView() {
           <div className="firstrun-body">
             <strong>Агент</strong>
             {agents.filter((a) => a.enabled).length > 1 && (
-              <Select size="sm" label="Агент" value={id} onChange={(v) => { setAgentId(v); setHow(null); setCommand(null); setInstallSkill(false) }} options={agents.filter((a) => a.enabled).map((a) => ({ value: a.id, label: a.label }))} />
+              <Select size="sm" label="Агент" value={id} onChange={(v) => { setAgentId(v); setInstallSkill(false) }} options={agents.filter((a) => a.enabled).map((a) => ({ value: a.id, label: a.label }))} />
             )}
-            {meta === undefined ? <span className="muted">Проверяем…</span>
-              : agentOk ? <span className="muted">{agent?.label} найден{meta?.resolved.command ? <>: <span className="mono">{meta.resolved.command}</span></> : null}</span>
-                : <CliPathFix id={id} error={meta?.resolved.error || 'Укажите путь к агенту'} onChecked={() => loadAgentMeta(id, true)} />}
+            {meta === undefined ? <>
+              <span className="muted">{(retrying || retried.current) ? 'Не получили ответ от агента.' : 'Проверяем…'}</span>
+              {retrying && id && <Button size="sm" onClick={() => loadAgentMeta(id, true)}>Проверить ещё раз</Button>}
+            </>
+              : agentOk ? <span className="muted">{agent?.label} найден{meta?.resolved?.command ? <>: <span className="mono">{meta.resolved.command}</span></> : null}</span>
+                : <CliPathFix id={id} error={meta?.resolved?.error || 'Укажите путь к агенту'} onChecked={() => loadAgentMeta(id, true)} />}
             {meta?.auth === 'required' && <span className="field-warn">Агент просит войти: войдите в него в терминале или по ссылке из первого чата.</span>}
           </div>
         </li>
@@ -138,31 +125,7 @@ export function SetupView() {
           </div>
         </li>
 
-      </ol>
-      <Disclosure summary="Команда для задач и субагенты" className="firstrun-options">
-        <ul className="setup-steps">
-        <li className="firstrun-step" data-done={commandOk || undefined} data-optional>
-          {commandOk ? <Check className="setup-mark" aria-label="готово" /> : <Circle className="setup-mark" aria-label="не заполнено" />}
-          <div className="firstrun-body">
-            <strong>Команда для задач</strong>
-            <span className="muted">По умолчанию агент получает текст задачи. Можно запускать свою команду, например <span className="mono">/full-task</span>.</span>
-            <Segmented size="sm" label="Своя команда для задач" value={mode} onChange={(v) => setHow(v)}
-              options={[{ value: 'text', label: 'Нет' }, { value: 'command', label: 'Есть' }]} />
-            {mode === 'command' && (
-              <div className="firstrun-actions">
-                <Input mono aria-label="Команда" value={cmd ? `/${cmd}` : ''} placeholder="/full-task" onChange={(e) => setCommand(e.target.value)} />
-                {own.length > 0 && <span className="muted">нашлись у агента:</span>}
-                {own.slice(0, 6).map((c) => <button key={c} type="button" className="chip chip-mono" aria-pressed={c === cmd} onClick={() => setCommand(c)}>/{c}</button>)}
-              </div>
-            )}
-            <span className="muted">Так агент получит задачу PROJ-123:</span>
-            <pre className="firstrun-example mono">{mode === 'command' && commandOk
-              ? `/${cmd} https://tracker/…/PROJ-123`
-              : 'PROJ-123: Добавить фильтр по дате\n\nОписание задачи из трекера…\n\nСсылка: https://tracker/…/PROJ-123'}</pre>
-          </div>
-        </li>
-
-        {skill && skill !== 'installed' && (
+        {agent?.launcher === 'gigacode' && skill && skill !== 'installed' && (
           <li className="firstrun-step" data-optional>
             <Switch checked={installSkill} onChange={setInstallSkill} label="Показывать субагентов отдельными чатами" />
             <div className="firstrun-body">
@@ -172,8 +135,7 @@ export function SetupView() {
             </div>
           </li>
         )}
-        </ul>
-      </Disclosure>
+      </ol>
       <footer className="firstrun-foot">
         <button type="button" className="link-btn" disabled={busy} onClick={() => void finish(true)}>Пропустить</button>
         <span className="grow" />

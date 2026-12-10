@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Check, CircleAlert, RefreshCw, X } from 'lucide-react'
 import { api, tryApi } from '../api'
-import { useFeature } from '../store'
+import { openScreen, setState, useFeature } from '../store'
 import { loadSettings } from '../lib/agents'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { openPrSettings } from '../lib/pr'
@@ -47,7 +47,10 @@ export function IntegrationBanner({ kind }: { kind: 'tasks' | 'pr' }) {
         в ~/.gigacode/settings.json и подхватывается без настройки; если там он называется иначе — выберите его ниже.
       </p>
       <IntegrationStatus kind={kind} check={check} />
-      <Button size="sm" onClick={openPrSettings}>Открыть «Задачи и Git»</Button>
+      <Button size="sm" onClick={() => {
+        if (kind === 'pr') openPrSettings()
+        else { setState({ settingsCategory: 'tasks-connection' }); openScreen('settings') }
+      }}>Открыть подключения</Button>
     </div>
   )
 }

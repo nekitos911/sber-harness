@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { FolderPlus } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
 import { closeDialog, showPanel, openWorktree, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
-import { adoptSession, newChatInFolder } from '../lib/actions'
+import { adoptSession, sessionActionKey, newChatInFolder } from '../lib/actions'
 import { loadWorktrees } from '../ws'
 import { basename, isAbsolutePath, normPath } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -11,17 +11,17 @@ import { Modal } from './ui/Dialog'
 import { CleanupDialog, DeleteWorktreeDialog, WorktreeInfoDialog } from './WorktreeMenu'
 import { Button, Checkbox, Chip, Disclosure, Segmented, Select } from './ui'
 import { BranchRefPicker } from './pickers/BranchRefPicker'
-import { modeShort, useSettings } from '../lib/agents'
+import { modeHint, modeShort, useSettings } from '../lib/agents'
 import { pendingDeps, taskKey } from '../lib/tasks'
 import { loadPr } from '../lib/pr'
 import { FolderPicker } from './FolderPicker'
 import { RecoveryDialog } from './RecoveryDialog'
 import { archiveSession, deleteSession, isLive } from '../lib/sessionActions'
-import { endJob, startJob, useJobStep } from '../lib/jobs'
+import { runAction, useActionJob } from '../lib/jobs'
 import { Markdown } from './Markdown'
 import { useWhere as useStartWhere } from './board/Rework'
 import { GenerateButton, GenerateStatus, useGenerate } from './GenerateMessage'
-import { currentVia, gitAction } from '../lib/agentGit'
+import { currentVia, gitAction, gitActionKey } from '../lib/agentGit'
 
 export function Dialogs() {
   const d = useStore((s) => s.dialog)
@@ -42,7 +42,7 @@ function DialogSwitch({ d }: { d: DialogRequest }) {
     case 'wt-cleanup': return <CleanupDialog workspaceId={d.workspaceId} />
     case 'recovery': return <RecoveryDialog />
     case 'session-delete': return <SessionDeleteDialog id={d.id} />
-    case 'confirm': return <Modal title={d.title} submitLabel={d.ok} danger={d.danger} onClose={closeDialog} onSubmit={() => { closeDialog(); d.onConfirm() }}><p>{d.text}</p></Modal>
+    case 'confirm': return <ConfirmDialog request={d} />
     case 'session-archive': return <SessionArchiveDialog id={d.id} />
     case 'session-perms': return <SessionPermsDialog id={d.id} />
     case 'bind-task': return <BindTaskDialog id={d.id} />
@@ -51,59 +51,147 @@ function DialogSwitch({ d }: { d: DialogRequest }) {
 }
 
 /** Submit state of a dialog; the job id goes with the request so the server's steps show on the button. */
-function useBusy() {
-  const [job, setJob] = useState<string | null>(null)
-  const step = useJobStep(job)
-  const run = async (fn: (jobId: string) => Promise<unknown>) => {
-    const id = startJob('', true)
-    setJob(id)
-    try { await fn(id) } finally { endJob(id); setJob(null) }
+function useBusy(key?: string, label = 'Выполняем действие') {
+  const local = useId()
+  const actionKey = key ?? local
+  const job = useActionJob(actionKey)
+  const [error, setError] = useState<string | null>(null)
+  const run = (fn: (jobId: string) => Promise<unknown>) => {
+    setError(null)
+    return runAction(actionKey, label, fn, { inline: true, confirmOutcome: !!key, onError: setError })
   }
-  return [job !== null, run, step] as const
+  return [!!job && !job.error, run, job?.step, job?.error ?? error, !!job?.error] as const
+}
+
+function ConfirmDialog({ request: d }: { request: Extract<DialogRequest, { kind: 'confirm' }> }) {
+  const [busy, run, step, error] = useBusy()
+  return <Modal title={d.title} submitLabel={d.ok} danger={d.danger} busy={busy} progress={step} lockWhileBusy
+    onClose={closeDialog} onSubmit={() => {
+      if (!d.wait) { closeDialog(); d.onConfirm(); return }
+      return run(async () => { if (await d.onConfirm()) closeDialog() })
+    }}>
+    <p>{d.text}</p>
+    {error && <p className="field-error" role="alert">{error}</p>}
+  </Modal>
 }
 
 // ---------- workspace ----------
 
 function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
   const projectsRoot = useStore((s) => s.workspaces.find((w) => w.kind === 'root')?.path)
+  const defaultParent = useStore((s) => s.defaultProjectsDir) || projectsRoot || ''
+  const offline = useStore((s) => s.conn === 'closed')
+  const createOn = useFeature('workspace-create')
+  const [mode, setSrc] = useState<'folder' | 'git' | 'new'>('folder')
+  const src = mode === 'new' && !createOn ? 'folder' : mode
+  const [parentInput, setParent] = useState<string | null>(null)
+  const [newName, setNewName] = useState('')
+  const [initGit, setInitGit] = useState(false)
   const [path, setPath] = useState('')
-  const [name, setName] = useState('')
+  const [folderName, setFolderName] = useState('')
+  const [url, setUrl] = useState('')
+  const [dest, setDest] = useState('')
+  const [cloneName, setCloneName] = useState('')
   const [picking, setPicking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [busy, run, step] = useBusy()
-  const valid = isAbsolutePath(path)
-  if (picking) return <FolderPicker title="Папка проекта" initial={valid ? path : from || projectsRoot} submitLabel="Выбрать эту папку"
-    onClose={() => setPicking(false)} onPick={(p) => { setPath(p); setPicking(false) }} />
-  return (
-    <Modal
-      title="Добавить проект"
-      submitLabel="Добавить"
-      busy={busy}
-      progress={step}
-      disabled={!valid}
+  const pathId = useId()
+  const browse = useRef<HTMLButtonElement>(null)
+  const parent = parentInput ?? defaultParent
+  const destination = src === 'new' ? parent : src === 'git' ? dest : path
+  const target = isAbsolutePath(destination) ? destination.trim() : from || defaultParent
+  const validFolder = isAbsolutePath(path)
+  const validName = !!newName.trim() && !/[<>:"/\\|?*\x00-\x1f]/.test(newName.trim()) && !/[.]$/.test(newName.trim())
+  const validClone = !!url.trim() && (!dest.trim() || isAbsolutePath(dest))
+  const validNew = createOn && validName && (!parentInput || isAbsolutePath(parent))
+  const action = src === 'new' ? 'Создать проект' : src === 'git' ? 'Клонировать проект' : 'Добавить папку'
+
+  function finishPick(selected?: string) {
+    if (selected) {
+      if (src === 'new') setParent(selected)
+      else if (src === 'git') setDest(selected)
+      else setPath(selected)
+      setError(null)
+    }
+    setPicking(false)
+    requestAnimationFrame(() => browse.current?.focus())
+  }
+
+  function folderField(label: string, value: string, setValue: (text: string) => void, placeholder: string) {
+    return <div className="field">
+      <label htmlFor={pathId}>{label}</label>
+      <div className="workspace-path">
+        <input id={pathId} className="input mono" data-initial-focus={src === 'folder' || undefined}
+          placeholder={placeholder} value={value} aria-invalid={!!value && !isAbsolutePath(value)} onChange={(e) => setValue(e.target.value)} />
+        <Button ref={browse} icon={<FolderPlus aria-hidden />} onClick={() => setPicking(true)}>Выбрать…</Button>
+      </div>
+      {value && !isAbsolutePath(value) && <span className="field-error">Введите абсолютный путь.</span>}
+    </div>
+  }
+
+  return <>
+    <Modal title="Добавить проект" submitLabel={action} busy={busy} progress={step} lockWhileBusy
+      disabled={offline || picking || !(src === 'new' ? validNew : src === 'git' ? validClone : validFolder)}
       onClose={closeDialog}
       onSubmit={() => run(async () => {
-        const ws = await tryApi<Workspace>('POST', '/workspaces', { path: path.trim(), name: name.trim() || undefined })
-        if (!ws) return
-        setState((s) => ({ workspaces: s.workspaces.some((w) => w.id === ws.id) ? s.workspaces : [...s.workspaces, ws] }))
-        if (!stay) openWorktree(ws.path)
-        toast(`Проект «${ws.name}» добавлен`, 'ok')
-        closeDialog()
+        setError(null)
+        try {
+          const ws = src === 'new'
+            ? await api<Workspace>('POST', '/workspaces/create', { parent: parent.trim() || undefined, name: newName.trim(), initGit })
+            : src === 'git'
+              ? await api<Workspace>('POST', '/workspaces/clone', { url: url.trim(), dest: dest.trim() || undefined, name: cloneName.trim() || undefined })
+              : await api<Workspace>('POST', '/workspaces', { path: path.trim(), name: folderName.trim() || undefined })
+          setState((s) => ({ workspaces: s.workspaces.some((w) => w.id === ws.id) ? s.workspaces : [...s.workspaces, ws] }))
+          if (!stay) openWorktree(ws.path)
+          toast(`Проект «${ws.name}» ${src === 'new' ? 'создан' : 'добавлен'}`, 'ok')
+          closeDialog()
+        } catch (e) { setError(errorText(e)) }
       })}
     >
-      <div className="field">
-        <span>Папка проекта</span>
-        <div className="chips-row" style={{ flexWrap: 'nowrap' }}>
-          <input className="input mono" style={{ flex: 1 }} data-initial-focus aria-label="Путь к папке" placeholder="Полный путь к папке проекта" value={path} onChange={(e) => setPath(e.target.value)} />
-          <Button icon={<FolderPlus />} onClick={() => setPicking(true)}>Обзор…</Button>
-        </div>
-        {path && !valid && <span className="field-error">Нужен абсолютный путь, например C:\code\app или /home/user/code/app</span>}
-      </div>
-      <label className="field">
-        <span>Название</span>
-        <input className="input" placeholder={path ? basename(path) : 'по имени папки'} value={name} onChange={(e) => setName(e.target.value)} />
-      </label>
+      <fieldset className="workspace-form" disabled={busy || picking} onChange={() => error && setError(null)}>
+        <Segmented label="Способ добавления проекта" value={src} onChange={(mode) => { setSrc(mode); setError(null) }}
+          options={[
+            { value: 'folder', label: 'Открыть папку' },
+            ...(createOn ? [{ value: 'new' as const, label: 'Новый проект' }] : []),
+            { value: 'git', label: 'Клонировать' },
+          ]} />
+        {src === 'new' ? <>
+          <label className="field">
+            <span>Имя проекта</span>
+            <input className="input" placeholder="Например, inventory-service" value={newName} onChange={(e) => setNewName(e.target.value)} />
+            {newName.trim() && !validName && <span className="field-error">Введите имя новой папки без недопустимых символов.</span>}
+          </label>
+          {parent && <p className="field-hint workspace-location">В папке <span className="mono">{parent}</span></p>}
+          <Checkbox checked={initGit} onChange={setInitGit}>Инициализировать Git</Checkbox>
+          <Disclosure className="workspace-options" summary="Изменить папку назначения">
+            {folderField('Родительская папка', parent, setParent, 'Абсолютный путь')}
+          </Disclosure>
+        </> : src === 'git' ? <>
+          <label className="field">
+            <span>URL репозитория</span>
+            <input className="input mono" data-initial-focus aria-label="URL репозитория" placeholder="https://git.example/team/repo.git" value={url} onChange={(e) => setUrl(e.target.value)} />
+          </label>
+          <Disclosure className="workspace-options" summary="Папка назначения и название">
+            {folderField('Куда клонировать', dest, setDest, projectsRoot || 'Папка проектов')}
+            <label className="field"><span>Название в списке</span>
+              <input className="input" placeholder="По имени репозитория" value={cloneName} onChange={(e) => setCloneName(e.target.value)} />
+            </label>
+          </Disclosure>
+        </> : <>
+          {folderField('Папка проекта', path, setPath, 'Абсолютный путь')}
+          <Disclosure className="workspace-options" summary="Название в списке">
+            <label className="field"><span>Название проекта</span>
+              <input className="input" placeholder={path ? basename(path) : 'По имени папки'} value={folderName} onChange={(e) => setFolderName(e.target.value)} />
+            </label>
+          </Disclosure>
+        </>}
+        {offline && <p className="field-hint" role="status">Нет связи с сервером. Введённые данные сохранены в форме.</p>}
+        {error && <p className="field-error" role="alert">{error}</p>}
+      </fieldset>
     </Modal>
-  )
+    {picking && <FolderPicker title={src === 'folder' ? 'Папка проекта' : 'Папка назначения'}
+      initial={target} onClose={() => finishPick()} onPick={finishPick} />}
+  </>
 }
 
 // ---------- where: project + worktree ----------
@@ -188,34 +276,37 @@ function ChatDialog(init: Partial<Where>) {
   const [role, setRole] = useState<'solo' | 'coordinator'>('solo')
   const [title, setTitle] = useState('')
   const [prompt, setPrompt] = useState('')
-  const [busy, run, step] = useBusy()
+  const [busy, run, step, error, unconfirmed] = useBusy(sessionActionKey('chat', { cwd: target?.cwd }), 'Создаём чат')
 
   return (
     <Modal
       title="Новый чат с настройками"
       submitLabel={prompt.trim() ? 'Начать' : 'Создать'}
       busy={busy}
-      progress={step}
-      disabled={!agent || !target}
+      progress={step || (busy ? "Создаём чат…" : undefined)}
+      lockWhileBusy
+      disabled={unconfirmed || !agent || !target}
       wide
       onClose={closeDialog}
-      onSubmit={() => run(async () => {
+      onSubmit={() => run(async (jobId) => {
         let ws = target!.workspaceId
         if (place === 'folder') { // a folder outside the projects: registered first, like «Новый чат в папке…»
-          const created = await tryApi<Workspace>('POST', '/workspaces', { path: target!.cwd, kind: 'folder' })
+          const created = await api<Workspace>('POST', '/workspaces', { path: target!.cwd, kind: 'folder' })
           if (!created) return
           ws = created.id
         }
-        const s = await tryApi<Session>('POST', '/sessions', {
+        const s = await api<Session>('POST', '/sessions', {
           kind: 'chat', agent: agentId, cwd: target!.cwd, workspaceId: ws,
           title: title.trim() || undefined, prompt: prompt.trim() || undefined, role, approvalMode: mode || undefined,
           includeDirs: dirsOn && dirs.length ? dirs : undefined,
-        })
+        }, { jobId })
         if (!s) return
         closeDialog()
         adoptSession(s)
       })}
     >
+      <fieldset className="dialog-fields" disabled={busy}>
+      {error && <p className="field-error" role="alert">{error}</p>}
       {(rootWs || foldersOn) && (
         <div className="field">
           <span>Где</span>
@@ -268,11 +359,11 @@ function ChatDialog(init: Partial<Where>) {
         <label className="field">
           <span>Режим подтверждений</span>
           <Select
-            label="Режим подтверждений"
+            label="Режим подтверждений" compactHints
             size="lg"
             value={mode}
             onChange={setMode}
-            options={(agent?.approvalModes ?? []).map((m) => ({ value: m, label: modeShort(m), hint: agent?.approvalModeLabels?.[m] ?? m }))}
+            options={(agent?.approvalModes ?? []).map((m) => ({ value: m, label: modeShort(m), hint: modeHint(m, agent?.approvalModeLabels) }))}
           />
         </label>
       </div>
@@ -295,6 +386,7 @@ function ChatDialog(init: Partial<Where>) {
         <p className="field-hint">Координатор разбивает работу на задачи и запускает исполнителей, каждого в своём чате.</p>
       )}
       </Disclosure>
+      </fieldset>
     </Modal>
   )
 }
@@ -308,26 +400,29 @@ function TerminalDialog(init: Partial<Where>) {
   const [program, setProgram] = useState('shell')
   const [command, setCommand] = useState('')
   const [title, setTitle] = useState('')
-  const [busy, run, step] = useBusy()
+  const [busy, run, step, error, unconfirmed] = useBusy(sessionActionKey('terminal', where), 'Открываем терминал')
 
   return (
     <Modal
       title="Новый терминал"
       submitLabel="Открыть"
       busy={busy}
-      progress={step}
-      disabled={!where.cwd}
+      progress={step || (busy ? "Открываем терминал…" : undefined)}
+      lockWhileBusy
+      disabled={unconfirmed || !where.cwd}
       onClose={closeDialog}
-      onSubmit={() => run(async () => {
-        const s = await tryApi<Session>('POST', '/sessions', {
+      onSubmit={() => run(async (jobId) => {
+        const s = await api<Session>('POST', '/sessions', {
           kind: 'terminal', agent: program, cwd: where.cwd, workspaceId: where.workspaceId || undefined,
           title: title.trim() || undefined, command: command.trim() || undefined,
-        })
+        }, { jobId })
         if (!s) return
         closeDialog()
         adoptSession(s)
       })}
     >
+      <fieldset className="dialog-fields" disabled={busy}>
+      {error && <p className="field-error" role="alert">{error}</p>}
       <WhereFields value={where} onChange={setWhere} />
       <label className="field">
         <span>Программа</span>
@@ -350,6 +445,7 @@ function TerminalDialog(init: Partial<Where>) {
         <span>Название</span>
         <input className="input" placeholder="Терминал" value={title} onChange={(e) => setTitle(e.target.value)} />
       </label>
+      </fieldset>
     </Modal>
   )
 }
@@ -362,17 +458,18 @@ function WorktreeDialog({ workspaceId }: { workspaceId?: string }) {
   const [repo, setRepo] = useState(workspaceId ?? git[0]?.id ?? '')
   const [name, setName] = useState('')
   const [base, setBase] = useState('')
-  const [busy, run, step] = useBusy()
+  const [busy, run, step, error, unconfirmed] = useBusy(`worktree:${repo}:${name.trim()}`, 'Создаём рабочее дерево')
   return (
     <Modal
       title="Новое рабочее дерево"
       submitLabel="Создать"
       busy={busy}
-      progress={step}
-      disabled={!name.trim() || !repo}
+      progress={step || (busy ? "Создаём рабочее дерево…" : undefined)}
+      lockWhileBusy
+      disabled={unconfirmed || !name.trim() || !repo}
       onClose={closeDialog}
       onSubmit={() => run(async (jobId) => {
-        const wt = await tryApi<Worktree>('POST', `/workspaces/${encodeURIComponent(repo)}/worktrees`, { name: name.trim(), base: base.trim() || undefined }, { jobId })
+        const wt = await api<Worktree>('POST', `/workspaces/${encodeURIComponent(repo)}/worktrees`, { name: name.trim(), base: base.trim() || undefined }, { jobId })
         if (!wt) return
         await loadWorktrees(repo)
         openWorktree(wt.path)
@@ -380,6 +477,8 @@ function WorktreeDialog({ workspaceId }: { workspaceId?: string }) {
         closeDialog()
       })}
     >
+      <fieldset className="dialog-fields" disabled={busy}>
+      {error && <p className="field-error" role="alert">{error}</p>}
       {!git.length && <span className="field-error">Нет git-репозиториев. Сначала добавьте проект.</span>}
       <label className="field">
         <span>Проект</span>
@@ -393,6 +492,7 @@ function WorktreeDialog({ workspaceId }: { workspaceId?: string }) {
         <span>Базовая ветка</span>
         <BranchRefPicker key={repo} cwd={git.find((w) => w.id === repo)?.path} label="Базовая ветка" value={base} onChange={setBase} worktree />
       </div>
+      </fieldset>
     </Modal>
   )
 }
@@ -410,7 +510,7 @@ function StartForm({ task }: { task: Task }) {
   const enabled = useMemo(() => agents.filter((a) => a.enabled), [agents])
   const [agent, setAgent] = useState((enabled.find((a) => a.id === defaultAgent) ?? enabled[0])?.id ?? '')
   const [notes, setNotes] = useState('')
-  const [busy, run, step] = useBusy()
+  const [busy, run, step, error, unconfirmed] = useBusy(`start:${task.id}`, 'Запускаем задачу')
   const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
   const settings = useSettings()
@@ -431,17 +531,20 @@ function StartForm({ task }: { task: Task }) {
       title={`Взять в работу ${task.externalId ?? task.id}`}
       submitLabel={kids.length ? 'Запустить координатора' : 'Запустить'}
       busy={busy}
-      progress={step}
-      disabled={!agent || waiting.length > 0 || needsRepo}
+      progress={step || (busy ? "Запускаем задачу…" : undefined)}
+      lockWhileBusy
+      disabled={unconfirmed || !agent || waiting.length > 0 || needsRepo}
       onClose={closeDialog}
       onSubmit={() => run(async (jobId) => {
-        const s = await tryApi<Session & { jumped?: boolean }>('POST', `/tasks/${encodeURIComponent(task.id)}/start`, { agent, notes: notes.trim() || undefined, ...(kids.length ? {} : where.body) }, { jobId })
+        const s = await api<Session & { jumped?: boolean }>('POST', `/tasks/${encodeURIComponent(task.id)}/start`, { agent, notes: notes.trim() || undefined, ...(kids.length ? {} : where.body) }, { jobId })
         if (!s) return
         closeDialog()
         if (s.jumped) toast('Задача уже в работе: открыта её текущая сессия')
         adoptSession(s)
       })}
     >
+      <fieldset className="dialog-fields" disabled={busy}>
+      {error && <p className="field-error" role="alert">{error}</p>}
       <p className="muted" style={{ marginTop: -6 }}>{task.title}</p>
       <div className="start-plan" data-blocked={waiting.length > 0 || needsRepo || undefined}>
         {waiting.length > 0 ? (
@@ -467,6 +570,7 @@ function StartForm({ task }: { task: Task }) {
           </label>
         </Disclosure>
       )}
+      </fieldset>
     </Modal>
   )
 }
@@ -503,6 +607,8 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
   }
   const [preview, setPreview] = useState(false)
   const [busy, run, step] = useBusy()
+  const operation = useActionJob(gitActionKey(cwd))
+  const [error, setError] = useState<string | null>(null)
   // the agent writes title and description (feature git-generate): only on «✨» — no background run while the dialog sits open
   const gen = useGenerate(cwd, 'pr', base || null)
   const typed = useRef(!!saved)
@@ -535,13 +641,15 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
       title="Создать pull request"
       submitLabel="Создать PR"
       busy={busy}
-      progress={step}
-      disabled={!title.trim() || !base.trim() || over}
+      progress={operation?.step || step || "Создаём PR…"}
+      lockWhileBusy
+      disabled={!!operation || !title.trim() || !base.trim() || over}
       wide
       onClose={closeDialog}
       onSubmit={() => run(async () => {
+        setError(null)
         // through the agent (git.via «agent»): the dialog closes, the Changes panel follows the agent's turn
-        const res = await gitAction<{ url: string; existing?: boolean }>(cwd, 'pr', { title: title.trim(), body, base: base.trim() }, currentVia(), () => saveDraft(draftKey, null))
+        const res = await gitAction<{ url: string; existing?: boolean }>(cwd, 'pr', { title: title.trim(), body, base: base.trim() }, currentVia(), () => saveDraft(draftKey, null), setError)
         if (!res) return
         if (res === 'agent') { showPanel('changes'); closeDialog(); return }
         toast(res.existing ? 'PR уже открыт' : 'Pull request создан', res.existing ? 'info' : 'ok', res.url)
@@ -550,6 +658,8 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
         closeDialog()
       })}
     >
+      <fieldset className="dialog-fields" disabled={busy}>
+      {(operation?.error || error) && <p className="field-error" role="alert">{operation?.error || error}</p>}
       <p className="muted" style={{ marginTop: -6 }}>
         {suggest?.branch ? <>Из <span className="mono">{suggest.branch}</span> · {basename(cwd)}</> : basename(cwd)}
       </p>
@@ -576,6 +686,7 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
           <BranchRefPicker cwd={cwd} label="Целевая ветка PR" value={base} onChange={(v) => edit({ base: v })} suggested={[suggest?.pr.base, ...targets].filter((t): t is string => !!t)} />
         </label>
       </Disclosure>
+      </fieldset>
     </Modal>
   )
 }
@@ -587,7 +698,7 @@ function SessionDeleteDialog({ id }: { id: string }) {
   if (!s) return null
   const running = isLive(s)
   return (
-    <Modal title={`Удалить «${s.title || s.id}»?`} submitLabel={running ? 'Остановить и удалить' : 'Удалить'} danger busy={busy} progress={step}
+    <Modal title={`Удалить «${s.title || s.id}»?`} submitLabel={running ? 'Остановить и удалить' : 'Удалить'} danger busy={busy} lockWhileBusy progress={step}
       onClose={closeDialog} onSubmit={() => run(async () => { if (await deleteSession(s)) closeDialog() })}>
       <p>История чата будет удалена. {running ? 'Агент сейчас работает, он будет остановлен.' : 'Если она ещё понадобится, лучше убрать чат в архив.'}</p>
     </Modal>
@@ -600,7 +711,7 @@ function SessionArchiveDialog({ id }: { id: string }) {
   const [busy, run, step] = useBusy()
   if (!s) return null
   return (
-    <Modal title={`Убрать «${s.title || s.id}» в архив?`} submitLabel="Остановить и убрать в архив" busy={busy} progress={step}
+    <Modal title={`Убрать «${s.title || s.id}» в архив?`} submitLabel="Остановить и убрать в архив" busy={busy} lockWhileBusy progress={step}
       onClose={closeDialog} onSubmit={() => run(async () => { if (await archiveSession(s, true, { stop: true })) closeDialog() })}>
       <p>{s.turnClosing ? 'Агент заканчивает ход' : 'Агент сейчас работает'}, он будет остановлен. История чата сохранится.</p>
     </Modal>
@@ -609,6 +720,7 @@ function SessionArchiveDialog({ id }: { id: string }) {
 
 /** «Разрешения этого чата»: tool patterns allowed for this chat only (granted from permission cards); × removes one. */
 function SessionPermsDialog({ id }: { id: string }) {
+  const [savingDelegation, runDelegation] = useBusy()
   const s = useStore((st) => st.sessions.find((x) => x.id === id))
   if (!s) return null
   const list = s.allowedTools ?? []
@@ -622,6 +734,13 @@ function SessionPermsDialog({ id }: { id: string }) {
         <div className="chips-row">{list.map((p) => <Chip key={p} mono onRemove={() => void remove(p)} removeLabel={`Убрать ${p}`}>{p}</Chip>)}</div>
       ) : <p className="muted">Отдельных разрешений нет: действуют общие из настроек агента.</p>}
       <p className="field-hint">Появляются, когда в карточке разрешения выбрано «Разрешать всегда в этой сессии».</p>
+      {!s.parentId && s.kind === 'chat' && !s.archived && <>
+        <Checkbox checked={!!s.delegateReadApprovals} disabled={savingDelegation} onChange={(enabled) => void runDelegation(async () => {
+          const saved = await tryApi<Session>('POST', `/sessions/${encodeURIComponent(id)}/approval-delegation`, { enabled })
+          if (saved) setState((st) => ({ sessions: upsert(st.sessions, saved) }))
+        })}>Поручить координатору разрешения на чтение</Checkbox>
+        <p className="field-hint">Для исполнителей плана в режиме ACP. Координатор может разрешить одно чтение в рабочем дереве.</p>
+      </>}
     </Modal>
   )
 }
@@ -641,7 +760,7 @@ function BindTaskDialog({ id }: { id: string }) {
     <Modal
       title="Привязать задачу"
       submitLabel="Привязать"
-      busy={busy}
+      busy={busy} lockWhileBusy
       disabled={!key}
       onClose={closeDialog}
       onSubmit={() => run(async () => {

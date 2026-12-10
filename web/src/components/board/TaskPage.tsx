@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Ellipsis, GitBranch, ExternalLink, EyeOff, GitMerge, History, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
+import { Bot, Copy, Ellipsis, GitBranch, ExternalLink, EyeOff, GitMerge, History, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
 import { closeDetail, getState, openDialog, openSession, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
@@ -10,7 +10,7 @@ import type { Session, Task, TaskPort, TaskStatus } from '../../types'
 import { Branch, Skeleton, StatusIcon, statusText } from '../bits'
 import { Markdown } from '../Markdown'
 import { ChipsInput } from '../ChipsInput'
-import { Checkbox, Disclosure, IconButton, MenuButton, Segmented, Select, SuggestInput } from '../ui'
+import { Button, Checkbox, Disclosure, IconButton, MenuButton, Segmented, Select, SuggestInput } from '../ui'
 import { useSettings } from '../../lib/agents'
 import { HandoffPopover, ReworkPopover, StartPopover } from './Rework'
 import { TargetsLine } from '../ReleaseTargets'
@@ -19,6 +19,10 @@ import { openPrSettings, usePr } from '../../lib/pr'
 import { AgentBadge, chipChat, type BoardCtx } from './TaskCard'
 import { agentChip, chipStates } from '../../lib/agentChip'
 import { dur, sessionVisualState } from '../../lib/sessionState'
+import { runAction, useActionJob } from '../../lib/jobs'
+import { deliver } from '../../lib/outbox'
+import { copy } from '../WorktreeMenu'
+import { listedChat, taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
 import { DetailBar, Meta } from '../DetailPage'
 
 /** Optimistic: the change shows at once; the server's answer settles it, a failure rolls back (with a toast). */
@@ -73,29 +77,44 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const titleId = useId()
   const now = useNow()
   const trackerOn = useStore((s) => s.integrations.tasks)
-  const [panel, setPanel] = useState<'assign' | 'send' | null>(null)
+  const connected = useStore((s) => s.conn === 'open')
+  const [panel, setPanel] = useState<'assign' | 'send' | 'link' | null>(null)
+  const [trackerOpen, setTrackerOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   const key = taskKey(task, ctx.byId)
   const parent = task.parentId ? ctx.byId.get(task.parentId) : undefined
   const session = task.assigneeSessionId ? ctx.sessions.get(task.assigneeSessionId) : undefined
   const blocked = pendingDeps(task, ctx.byId)
+  const attention = taskAttentionChat(task, ctx.sessions)
+  const chatTarget = attention ?? session
+  const chatAction = attention ? taskAttentionLabel(attention) : session?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
+  const root = useStore((s) => s.workspaces.some((w) => w.kind === 'root'))
   const reworkOn = useFeature('rework')
   const reworkable = reworkOn && !!session && (session.status !== 'running' || task.status === 'review')
   const [pop, setPop] = useState<'start' | 'rework' | 'handoff' | null>(null)
   const startRef = useRef<HTMLButtonElement>(null)
   const primaryRef = useRef<HTMLButtonElement>(null)
   const patch = (fields: Partial<Task>) => patchTask(task.id, fields)
+  const statusKey = `move-task:${task.id}`
+  const statusJob = useActionJob(statusKey)
+  const changeStatus = (status: TaskStatus) => runAction(statusKey, 'Меняем статус задачи', async () => {
+    const saved = await api<Task>('PATCH', `/tasks/${encodeURIComponent(task.id)}`, { status })
+    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
+  })
   const hasKids = (ctx.kids.get(task.id)?.length ?? 0) > 0
 
   const imported = isImported(task)
   // Imported tasks are only hidden by DELETE (re-import keeps them hidden); local ones are deleted.
-  const remove = async () => {
-    const ok = await tryApi<unknown>('DELETE', `/tasks/${encodeURIComponent(task.id)}`)
-    if (ok === undefined) return
+  const removeKey = `remove-task:${task.id}`
+  const removeJob = useActionJob(removeKey)
+  const remove = () => runAction(removeKey, imported ? 'Скрываем задачу' : 'Удаляем задачу', async () => {
+    await api('DELETE', `/tasks/${encodeURIComponent(task.id)}`)
     setState((s) => ({ tasks: imported ? upsert(s.tasks, { ...task, hidden: true }) : without(s.tasks, task.id) }))
     closeDetail()
-  }
+    toast(imported ? 'Задача скрыта' : 'Задача удалена', 'ok')
+  }, { confirmOutcome: true })
+
 
   return (
     <div className="detail-page" role="region" aria-labelledby={titleId} tabIndex={-1}>
@@ -104,13 +123,19 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
         <span className="mono" data-tip={task.id}>{key}</span>
       </>}>
         {task.externalUrl && (
-          <a className="icon-btn" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере">
-            <ExternalLink />
-          </a>
+          <>
+            <a className="icon-btn" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере">
+              <ExternalLink />
+            </a>
+            <IconButton label="Скопировать ссылку на задачу" icon={<Copy />} onClick={() => copy(task.externalUrl!, 'ссылка на задачу')} />
+          </>
         )}
         <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
           { label: 'Назначить агенту…', icon: <UserPlus />, onSelect: () => setPanel('assign') },
-          { label: 'Отправить в чат…', icon: <Send />, onSelect: () => setPanel('send') },
+          ...(task.externalUrl ? [
+            { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
+          ] : []),
+          { label: 'Передать задачу в существующий чат…', icon: <Send />, onSelect: () => setPanel('send') },
           ...(!task.hidden ? [{ label: imported ? 'Скрыть с доски' : 'Удалить задачу', icon: imported ? <EyeOff /> : <Trash2 />, danger: !imported, divider: true, onSelect: () => setConfirmDelete(true) }] : []),
         ]} />
       </DetailBar>
@@ -121,31 +146,16 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             <TitleField id={titleId} task={task} />
           </div>
           <div className="dp-primary">
-            {/* One primary action: take into work → open the running session → send back for rework once it finished. */}
-            {!session ? (
-              <button ref={primaryRef} type="button" className="btn btn-primary" disabled={blocked.length > 0} onClick={() => setPop('handoff')}>
-                <Play />
-                Передать агенту
-              </button>
-            ) : reworkable ? (
-              <>
-                <button type="button" className="btn" onClick={() => openSession(session.id)}>
-                  <StatusIcon session={session} />
-                  Открыть чат
-                </button>
-                <button ref={primaryRef} type="button" className="btn btn-primary" onClick={() => setPop('rework')}>
-                  <Wrench />
-                  Доработать
-                </button>
-              </>
+            {chatTarget ? (
+              <Button variant="primary" icon={<StatusIcon session={chatTarget} />} onClick={() => openSession(chatTarget.id)}>{chatAction}</Button>
             ) : (
-              <button type="button" className="btn btn-primary" onClick={() => openSession(session.id)}>
-                <StatusIcon session={session} />
-                Открыть чат
-              </button>
+              <Button ref={primaryRef} variant="primary" icon={<Play />} disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}>
+                {root ? 'Запустить из папки проектов' : 'Передать агенту'}
+              </Button>
             )}
-            {!session && <HandoffPopover task={task} anchor={primaryRef} open={pop === 'handoff'} onClose={() => setPop(null)} />}
-            {reworkable && <ReworkPopover task={task} anchor={primaryRef} open={pop === 'rework'} onClose={() => setPop(null)} />}
+            {reworkable && !attention && <Button ref={primaryRef} size="sm" variant="ghost" icon={<Wrench />} onClick={() => setPop('rework')}>Доработать</Button>}
+            {!chatTarget && <HandoffPopover task={task} anchor={primaryRef} open={pop === 'handoff'} onClose={() => setPop(null)} />}
+            {reworkable && !attention && <ReworkPopover task={task} anchor={primaryRef} open={pop === 'rework'} onClose={() => setPop(null)} />}
           </div>
           <div className="dp-sub">
             <span className="dp-sub-key mono">{key}</span>
@@ -158,10 +168,30 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
           </div>
         </header>
 
+        {(attention || blocked.length > 0) && (
+          <div className="dp-task-attention">
+            {attention && <div>
+              <strong>{statusText(attention)}</strong>
+              <span className="ellipsis" data-tip={attention.title}>{attention.title}</span>
+            </div>}
+            {blocked.length > 0 && <div>
+              <Lock aria-hidden /><strong>Ждёт завершения</strong>
+              {blocked.map((id) => {
+                const dependency = ctx.byId.get(id)
+                return dependency && <Button key={id} size="sm" variant="ghost" tip={dependency.title} onClick={() => ctx.onOpen(id)}>{taskKey(dependency, ctx.byId)}</Button>
+              })}
+            </div>}
+          </div>
+        )}
         <div className="dp-meta">
-          <Meta label="Статус">
-            <Select size="sm" label="Колонка на доске" value={task.status} onChange={(v) => void patch({ status: v as TaskStatus })} options={COLUMNS.map((c) => ({ value: c.id, label: c.label }))} />
+          <Meta label="Колонка на доске">
+            <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob} value={task.status} display={statusJob ? "Меняем…" : undefined} onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map((c) => ({ value: c.id, label: c.label }))} />
           </Meta>
+          {trackerOn && task.externalId && <Meta label="Статус в трекере">
+            <Button size="sm" variant="ghost" onClick={() => setTrackerOpen((open) => !open)} aria-expanded={trackerOpen} aria-controls={`${titleId}-tracker`}>
+              {task.externalStatus ?? 'Неизвестен'} · Изменить
+            </Button>
+          </Meta>}
           <Meta label="Агент">
             {session ? <TaskAgent task={task} session={session} ctx={ctx} /> : <span className="muted">Не назначен</span>}
             {session && <span className="dp-agent-meta muted" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>}
@@ -185,16 +215,16 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             </div>
           )}
           {!session && <UnboundChat task={task} taskKey={key} />}
-          {blocked.length > 0 && <p className="drawer-blocked">Ждёт задач: {blocked.join(', ')}</p>}
           {confirmDelete && (
             <div className="drawer-note drawer-confirm">
               <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
-              <button type="button" className={imported ? 'btn btn-sm' : 'btn btn-sm btn-danger'} onClick={() => void remove()}>{imported ? 'Скрыть' : 'Удалить'}</button>
+              <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDelete(false)}>Отмена</button>
             </div>
           )}
           {panel === 'assign' && <AssignForm task={task} onDone={() => setPanel(null)} />}
-          {panel === 'send' && <SendForm task={task} onDone={() => setPanel(null)} />}
+          {(panel === 'send' || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={() => setPanel(null)} />}
+          {trackerOn && task.externalId && <div id={`${titleId}-tracker`} hidden={!trackerOpen}>{trackerOpen && <TrackerStatus task={task} />}</div>}
 
           <section className="dp-card">
             <h3 className="dp-card-head">Описание{imported && <span className="muted">из трекера</span>}</h3>
@@ -218,10 +248,9 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
               </div>
             )}
           </Disclosure>
-          {trackerOn && task.externalId && (
-            <Disclosure className="drawer-more dp-fold" summary={<h3>Статус в трекере</h3>}>
-              <TrackerStatus task={task} />
-              {imported && task.description.trim() && <ExternalCard task={task} full={false} />}
+          {trackerOn && task.externalId && imported && task.description.trim() && (
+            <Disclosure className="drawer-more dp-fold" summary={<h3>Данные из трекера</h3>}>
+              <ExternalCard task={task} full={false} />
             </Disclosure>
           )}
           <Disclosure className="drawer-more dp-fold" summary={<h3>Ещё: приоритет, зависимости, метки</h3>}>
@@ -446,6 +475,7 @@ interface Transitions { current: string; transitions: { id: string; label: strin
  * Newer servers list the allowed transitions; older ones take a free-text status.
  */
 function TrackerStatus({ task }: { task: Task }) {
+  const connected = useStore((s) => s.conn === 'open')
   const tasks = useStore((s) => s.tasks)
   const known = useMemo(() => [...new Set(tasks.map((t) => t.externalStatus).filter((x): x is string => !!x))], [tasks])
   const [list, setList] = useState<Transitions | null | 'loading'>('loading')
@@ -494,7 +524,7 @@ function TrackerStatus({ task }: { task: Task }) {
             {why && <p className="field-hint">Список переходов из трекера не загрузился ({why}). Напишите статус, как он называется в трекере: переход в него найдётся по названию.</p>}
           </>
         )}
-        <button type="button" className="btn" disabled={!status.trim() || busy} onClick={() => void submit()}>{busy ? 'Меняем…' : 'Изменить в трекере'}</button>
+        <button type="button" className="btn" disabled={!connected || !status.trim() || busy} onClick={() => void submit()}>{busy ? 'Меняем…' : 'Изменить в трекере'}</button>
         <textarea className="textarea" rows={2} placeholder="Комментарий (необязательно)" aria-label="Комментарий к смене статуса" value={comment} onChange={(e) => setComment(e.target.value)} />
       </div>
     </section>
@@ -639,12 +669,18 @@ function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const [title, setTitle] = useState('')
   const [repo, setRepo] = useState(task.workspaceId ?? '')
 
-  const add = async () => {
-    if (!title.trim()) return
-    const t = await tryApi<Task>('POST', '/tasks', { title: title.trim(), parentId: task.id, workspaceId: repo || undefined })
-    if (!t) return
-    setState((s) => ({ tasks: upsert(s.tasks, t) }))
-    setTitle('')
+  const actionKey = `create-subtask:${task.id}`
+  const job = useActionJob(actionKey)
+  const busy = !!job && !job.error
+  const composing = useRef(false)
+  const add = () => {
+    if (!title.trim() || composing.current) return
+    return runAction(actionKey, 'Создаём подзадачу', async () => {
+      const t = await api<Task>('POST', '/tasks', { title: title.trim(), parentId: task.id, workspaceId: repo || undefined })
+      setState((s) => ({ tasks: upsert(s.tasks, t) }))
+      setTitle('')
+      toast(`Подзадача ${t.id} создана`, 'ok')
+    }, { inline: true, confirmOutcome: true })
   }
 
   return (
@@ -677,9 +713,10 @@ function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
       {kids.length === 0 && !adding && <p className="field-hint">Одна подзадача на репозиторий, если спецификация затрагивает несколько сервисов.</p>}
       {adding && (
         <form className="subtask-form" onSubmit={(e) => { e.preventDefault(); void add() }}>
-          <input className="input" autoFocus placeholder="Название подзадачи" aria-label="Название подзадачи" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <input className="input" autoFocus placeholder="Название подзадачи" aria-label="Название подзадачи" value={title} readOnly={busy} onChange={(e) => setTitle(e.target.value)}
+            onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} />
           <Select label="Репозиторий подзадачи" value={repo} onChange={setRepo} placeholder="Репозиторий…" options={workspaces.map((w) => ({ value: w.id, label: w.name }))} />
-          <button type="submit" className="btn btn-sm" disabled={!title.trim()}>Добавить</button>
+          <Button type="submit" size="sm" busy={busy} disabled={!title.trim() || !!job?.error}>{busy ? "Создаём…" : job?.error ? "Проверьте результат" : "Добавить"}</Button>
         </form>
       )}
     </section>
@@ -724,16 +761,15 @@ function AssignForm({ task, onDone }: { task: Task; onDone: () => void }) {
   const [agent, setAgent] = useState(enabled[0]?.id ?? '')
   const [worktree, setWorktree] = useState<'new' | 'current'>('new')
   const [repo, setRepo] = useState(task.workspaceId ?? workspaces[0]?.id ?? '')
-  const [busy, setBusy] = useState(false)
-  const submit = async () => {
-    setBusy(true)
-    const s = await tryApi<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, { agent, workspaceId: repo || undefined, worktree })
-    setBusy(false)
-    if (!s) return
+  const actionKey = `start:${task.id}`
+  const job = useActionJob(actionKey)
+  const busy = !!job && !job.error
+  const submit = () => runAction(actionKey, 'Назначаем агента', async () => {
+    const s = await api<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, { agent, workspaceId: repo || undefined, worktree })
     setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
     onDone()
     openSession(s.id)
-  }
+  }, { confirmOutcome: true })
   return (
     <div className="drawer-form">
       <label className="field">
@@ -748,36 +784,47 @@ function AssignForm({ task, onDone }: { task: Task; onDone: () => void }) {
         <span>Рабочая копия</span>
         <Segmented label="Рабочая копия" value={worktree} onChange={setWorktree} options={[{ value: 'new', label: 'Новая ветка' }, { value: 'current', label: 'Текущая' }]} />
       </div>
-      <button type="button" className="btn btn-primary" disabled={!agent || busy} onClick={() => void submit()}>
-        {busy ? 'Запуск…' : 'Назначить'}
-      </button>
+      <Button variant="primary" busy={busy} disabled={!agent || !!job?.error} onClick={() => void submit()}>
+        {busy ? 'Назначаем…' : job?.error ? 'Проверьте результат' : 'Назначить'}
+      </Button>
     </div>
   )
 }
 
-function SendForm({ task, onDone }: { task: Task; onDone: () => void }) {
+function SendForm({ task, linkOnly, onDone }: { task: Task; linkOnly: boolean; onDone: () => void }) {
   const sessions = useStore((s) => s.sessions)
-  const chats = sessions.filter((s) => s.kind === 'chat')
-  const [target, setTarget] = useState(chats[0]?.id ?? '')
-  const [busy, setBusy] = useState(false)
-  if (!chats.length) return <p className="field-hint drawer-form">Нет чатов. Создайте чат или назначьте задачу агенту.</p>
-  const submit = async () => {
-    setBusy(true)
-    const s = await tryApi<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, { sessionId: target })
-    setBusy(false)
-    if (!s) return
-    onDone()
-    openSession(s.id)
-  }
+  const chats = sessions.filter(listedChat)
+  const [target, setTarget] = useState(linkOnly ? '' : chats[0]?.id ?? '')
+  const actionKey = linkOnly ? `send-link:${task.id}:${target}` : `start:${task.id}`
+  const job = useActionJob(actionKey)
+  const busy = !!job && !job.error
+  const link = linkOnly ? task.externalUrl : null
+  if (!chats.length) return <div className="drawer-form">
+    <p className="field-hint">Откройте чат, чтобы отправить {link ? 'ссылку' : 'задачу'}.</p>
+    {link && <Button size="sm" icon={<Copy />} onClick={() => copy(link, 'ссылка на задачу')}>Скопировать ссылку</Button>}
+  </div>
+  const submit = () => runAction(actionKey, link ? 'Передаём ссылку' : 'Передаём задачу', async () => {
+    if (link) {
+      // The chat's outbox owns the receipt and recovery if the response goes missing.
+      const delivery = deliver(target, link, 'queue')
+      onDone()
+      openSession(target)
+      await delivery
+    } else {
+      const session = await api<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, { sessionId: target })
+      setState((s) => ({ sessions: upsertSession(s.sessions, session) }))
+      onDone()
+      openSession(session.id)
+    }
+  }, { confirmOutcome: !link })
   return (
     <div className="drawer-form">
       <label className="field" style={{ gridColumn: '1 / -1' }}>
         <span>Чат</span>
         <Select label="Чат" value={target} onChange={setTarget} options={chats.map((c) => ({ value: c.id, label: c.title, hint: statusText(c) }))} />
       </label>
-      <button type="button" className="btn btn-primary" disabled={!target || busy} onClick={() => void submit()}>
-        {busy ? 'Отправка…' : 'Отправить задачу'}
-      </button>
+      {link && <p className="field-hint break-url">{link}</p>}
+      <Button variant="primary" disabled={!target || !!job?.error} busy={busy} onClick={() => void submit()}>{busy ? 'Передаём…' : job?.error ? 'Проверьте результат' : link ? 'Отправить ссылку' : 'Отправить задачу'}</Button>
     </div>
   )
 }

@@ -1,313 +1,414 @@
-import { memo, useCallback, useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react'
-import { Archive, ArchiveRestore, Bot, ChevronRight, Ellipsis, LayoutList, MessageSquarePlus, PlugZap, RotateCcw, Search, Square } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, LayoutList, MessageSquarePlus, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
-import { openDialog, openSession, openTask, setState, showPanel, useFeature, useStore, useThrottledStore } from '../store'
-import { ensureMessages } from '../ws'
-import { CliGlyph } from '../components/Sidebar'
-import { Branch, Loading, StatusIcon } from '../components/bits'
-import { Markdown } from '../components/Markdown'
-import { SubRow } from '../components/panel/OverviewTab'
-import { Checkbox, Chip, MenuButton, Select } from '../components/ui'
+import { getState, openDialog, openSession, openTask, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
+import { Loading, StatusIcon } from '../components/bits'
+import { Checkbox, Chip, MenuButton, Select, type MenuItem } from '../components/ui'
 import { WaitingItem } from './InboxView'
-import { ago, basename, fullTime, normPath } from '../lib/format'
+import { ago, basename, fullTime, plural, ROLE } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { useCurrentTool, useStateLine } from '../lib/live'
-import { waitsForMe } from '../lib/pending'
-import { descendants } from '../lib/overview'
-import { dur, sessionVisualState, STATE_LABEL } from '../lib/sessionState'
+import { doneForReview, waitsForMe } from '../lib/pending'
+import { sessionVisualState, STATE_LABEL } from '../lib/sessionState'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
-import { agentRows, archivable, CAT_LABEL, countCats, groupRows, inFilter, rowMatches, type Filter, type GroupBy, type Row } from '../lib/agentsBoard'
-import type { Session } from '../types'
+import { sidebarModel } from '../lib/sidebarAgents'
+import { agentRows, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, rowMatches, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
+import type { Session, Task, Worktree, Workspace } from '../types'
 
-const GROUPS: Record<GroupBy, string> = { project: 'Проект', status: 'Статус', none: 'Нет' }
-const FILTERS: Filter[] =['all', 'you', 'run', 'fail', 'done', 'archive']
+const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Проект', none: 'Нет' }
+const FILTERS: Filter[] = ['all', 'you', 'fail', 'run', 'review', 'done', 'archive']
 const EMPTY: Record<Filter, string> = {
-  all: 'Агентов пока нет', you: 'Никто не ждёт вас', run: 'Сейчас никто не работает', fail: 'Ошибок нет', done: 'Готовых пока нет', archive: 'Архив пуст',
+  all: 'Пока нет работ', you: 'Никто не ждёт вас', run: 'Сейчас никто не работает', fail: 'Ошибок нет',
+  done: 'Завершённых работ пока нет', review: 'Работ на проверку нет', archive: 'Архив пуст',
 }
-/** Rows mounted on the first frame; the rest follow a chunk per frame (150 rows in one go was a 0.4-0.8 s task at 4x CPU). */
-const CHUNK = 24 // a screenful at 900 px and some
-function useGrowing(total: number): number {
-  const [n, setN] = useState(CHUNK)
-  useEffect(() => {
-    if (n >= total) return
-    const id = requestAnimationFrame(() => setN((x) => x + CHUNK))
-    return () => cancelAnimationFrame(id)
-  }, [n, total])
-  return n
+const PAGE = 24
+const TEAM_PAGE = 12
+
+type Detail = { root: string; reply?: string }
+type LocationOf = (s: Session) => { name: string; repo: boolean }
+
+const openPanel = (id: string, tab: 'overview' | 'changes') => { openSession(id); showPanel(tab) }
+
+function locationOf(workspaces: Workspace[], trees: Record<string, Worktree[]>): LocationOf {
+  const projects = new Map(workspaces.map((w) => [w.id, w]))
+  const owners = new Map(Object.entries(trees).flatMap(([id, list]) => list.map((w) => [wtKey(w.path), id] as const)))
+  return (s) => {
+    const worktree = wtKey(s.worktreePath || s.cwd)
+    const project = projects.get(owners.get(worktree) || s.workspaceId || '')
+      ?? workspaces.find((w) => wtKey(w.path) === worktree)
+    return project ? { name: project.kind === 'root' ? 'Общая папка' : project.name, repo: project.isGit }
+      : { name: basename(s.worktreePath || s.cwd) || 'Вне проектов', repo: false }
+  }
 }
 
-/** «Агенты»: every chat as one dense row, its subagents folded under it; what needs the person comes first. */
+function taskLookup(tasks: Task[]) {
+  const keys = new Map(tasks.map((t) => [(t.externalId ?? t.id).toUpperCase(), t.id]))
+  return (s: Session) => s.taskId ?? keys.get(agentTaskKey(s.title) ?? '') ?? null
+}
+
+function toggle(set: Set<string>, id: string) {
+  const next = new Set(set)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  return next
+}
+
 export function AgentsView() {
-  const sessions = useThrottledStore((s) => s.sessions, 500) // a list: twice a second is enough
+  const sessions = useThrottledStore((s) => s.sessions, 300)
   const workspaces = useStore((s) => s.workspaces)
+  const trees = useStore((s) => s.worktrees)
   const tasks = useStore((s) => s.tasks)
+  const notices = useStore((s) => s.notifications)
   const filter = useStore((s) => s.agentsMode)
-  const loaded = useStore((s) => s.loaded) // before the first state, «no agents» would be a false claim
-  const archive = filter === 'archive'
-  const [query, setQuery] = useState('')
-  const [group, setGroupState] = useState<GroupBy>(() => loadDraft<GroupBy>('agents:group') ?? 'project')
-  const setGroup = (g: GroupBy) => { setGroupState(g); saveDraft('agents:group', g) }
-  const [open, setOpen] = useState<Set<string>>(new Set())
+  const loaded = useStore((s) => s.loaded)
+  const [query, setQuery] = useState(() => loadDraft<string>('agents:query') ?? '')
+  const [group, setGroup] = useState<GroupBy>(() => {
+    const saved = loadDraft<GroupBy>('agents:group')
+    return saved && GROUPS[saved] ? saved : 'status'
+  })
+  const [detail, setDetail] = useState<Detail | null>(null)
+  const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [more, setMore] = useState(0)
 
-  const project = (s: Session) => {
-    const ws = workspaces.find((w) => w.id === s.workspaceId)
-    return ws ? (ws.kind === 'root' ? basename(ws.path) : ws.name) : 'Вне проектов'
-  }
-  const taskOf = (s: Session) => (s.taskId ? tasks.find((t) => t.id === s.taskId) : undefined)
-  const fields = (s: Session) => {
-    const t = taskOf(s)
-    return [s.title, project(s), s.branch, basename(s.worktreePath ?? s.cwd), t?.externalId ?? t?.id, t?.title, s.model, s.cliModel, s.agent]
-  }
+  useLayoutEffect(() => {
+    const saved = loadDraft<Filter>('agents:filter')
+    if (getState().agentsMode === 'all' && saved && FILTERS.includes(saved)) setState({ agentsMode: saved })
+  }, [])
+  useEffect(() => saveDraft('agents:filter', filter), [filter])
+  useEffect(() => saveDraft('agents:query', query || null), [query])
+  useEffect(() => saveDraft('agents:group', group), [group])
 
-  const rows = useMemo(() => agentRows(sessions, sessionVisualState, (id) => descendants(sessions, id).map((n) => n.s), archive), [sessions, archive])
-  const active = useMemo(() => (archive ? agentRows(sessions, sessionVisualState, () => [], false) : rows), [sessions, archive, rows])
+  const archive = filter === 'archive'
+  const project = useMemo(() => locationOf(workspaces, trees), [workspaces, trees])
+  const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
+  const taskOf = useMemo(() => taskLookup(tasks), [tasks])
+  const doneNotices = useMemo(() => new Set(notices.filter((n) => n.kind === 'done' && !n.read && n.sessionId).map((n) => n.sessionId!)), [notices])
+  const options = useMemo(() => ({
+    taskOf,
+    preferred: new Map(tasks.filter((t) => t.assigneeSessionId).map((t) => [t.id, t.assigneeSessionId!])),
+    reviews: doneNotices,
+    reviewTasks: new Set(tasks.filter((t) => t.status === 'review' || doneForReview(t)).map((t) => t.id)),
+  }), [doneNotices, taskOf, tasks])
+  const active = useMemo(() => agentRows(sessions, sessionVisualState, false, options), [sessions, options])
+  const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
   const counts = countCats(active)
-  const archivedCount = useMemo(() => sessions.filter((s) => s.kind === 'chat' && !s.virtual && !s.system && s.archived).length, [sessions])
-  const shown = rows.filter((r) => inFilter(r, filter) && rowMatches(r, query, fields))
-  const groups = groupRows(shown, group, project)
-  const flat = groups.flatMap((g) => g.rows)
-  const limit = useGrowing(flat.length)
-  let mounted = 0 // rows handed out so far, across groups
-  const chosen = flat.filter((r) => picked.has(r.s.id))
-  const settled = archive ? [] : rows.filter((r) => archivable(r, sessionVisualState))
-  const running = chosen.filter((r) => r.s.status === 'running')
+  const awaitingReview = active.filter((r) => r.review).length
+  const fields = (s: Session) => {
+    const task = taskMap.get(taskOf(s) ?? '')
+    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], project(s).name, s.cwd, s.worktreePath, s.branch,
+      task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
+  }
+  const visible = (archive ? archived : active).filter((r) => inFilter(r, filter) && rowMatches(r, query, fields))
+  const groups = groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
+  const showImportant = filter === 'all' && !query.trim()
+  const offset = archive ? Math.min(more, Math.max(0, Math.ceil(visible.length / PAGE) - 1) * PAGE) : 0
+  let skip = offset
+  let remaining = archive ? PAGE : PAGE + more
+  const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: g.rows.filter((r) => {
+    if (skip > 0) { skip--; return false }
+    if (showImportant && (r.cat !== 'done' || r.review)) return true
+    if (remaining <= 0) return false
+    remaining--
+    return true
+  }) }))
+  const rendered = renderedGroups.flatMap((g) => g.rows)
+  const chosen = rendered.filter((r) => picked.has(r.s.id))
+  const canArchive = chosen.filter((r) => archivable(r, sessionVisualState))
+  const running = archive ? [] : chosen.filter((r) => r.s.status === 'running')
 
-  const toggleOpen = useCallback((id: string) => setOpen((o) => toggle(o, id)), [])
-  const togglePick = useCallback((id: string) => setPicked((p) => toggle(p, id)), [])
-  const pickAll = (on: boolean) => setPicked(on ? new Set(flat.map((r) => r.s.id)) : new Set())
-  const bulkArchive = async (list: Row[]) => { await archiveMany(list.map((r) => r.s)); setPicked(new Set()) }
-  const bulkRestore = async () => { for (const r of chosen) await archiveSession(r.s, false); setPicked(new Set()) }
+  const reset = () => { setPicked(new Set()); setDetail(null); setMore(0) }
+  const updateFilter = (f: Filter) => { setState({ agentsMode: f }); reset(); setSelecting(false) }
+  const goArchive = (next: number) => {
+    setMore(next); setDetail(null); setPicked(new Set())
+    requestAnimationFrame(() => {
+      const list = document.querySelector('.agents-view .ag-list')
+      list?.scrollTo(0, 0)
+      list?.querySelector<HTMLButtonElement>('.ag-name')?.focus({ preventScroll: true })
+    })
+  }
+  const revealMore = () => {
+    const ids = new Set(rendered.map((r) => r.s.id))
+    const first = groups.flatMap((g) => g.rows).find((r) => !ids.has(r.s.id))
+    setMore((n) => n + PAGE)
+    if (first) requestAnimationFrame(() => document.getElementById(`agent-title-${encodeURIComponent(first.s.id)}`)?.focus())
+  }
+
+  function confirmArchive(ids: string[]) {
+    openDialog({
+      kind: 'confirm', title: 'Убрать выбранные работы в архив?', text: 'Работы и их завершённые чаты исчезнут из списка. Вернуть чаты можно из раздела «Архив».',
+      ok: 'В архив', onConfirm: () => {
+        if (bulkBusy) return
+        const state = getState()
+        const fresh = new Set(state.notifications.filter((n) => n.kind === 'done' && !n.read && n.sessionId).map((n) => n.sessionId!))
+        const safe = agentRows(state.sessions, sessionVisualState, false, {
+          ...options, reviews: fresh, reviewTasks: new Set(state.tasks.filter((t) => t.status === 'review' || doneForReview(t)).map((t) => t.id)),
+        }).filter((r) => ids.includes(r.s.id) && archivable(r, sessionVisualState))
+        const sessions = new Map(safe.flatMap((r) => [r.s, ...r.kids, ...r.related])
+          .filter((s) => !s.archived && !s.virtual).map((s) => [s.id, s]))
+        setBulkBusy(true)
+        void archiveMany([...sessions.values()]).finally(() => { setPicked(new Set()); setBulkBusy(false) })
+      },
+    })
+  }
 
   return (
     <div className="agents-view">
-      <header className="view-head">
+      <header className="view-head ag-view-head">
         <h1>Агенты</h1>
-        {/* the counts live once, on the filter chips below */}
         <span className="grow" />
-        <div className="search">
+        <div className="search ag-search">
           <Search aria-hidden />
-          <input className="input" type="search" placeholder="Поиск агентов" aria-label="Поиск агентов по названию, проекту, ветке, задаче или модели" data-tip="Название, проект, ветка, задача или модель" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input className="input" type="search" placeholder="Ключ, задача, проект или агент" aria-label="Поиск работ" value={query}
+            onChange={(e) => { setQuery(e.target.value); reset() }} />
         </div>
-        <Select size="sm" label="Группировать" value={group} onChange={setGroup} display={`Группы: ${GROUPS[group]}`}
+        <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
           options={(Object.keys(GROUPS) as GroupBy[]).map((g) => ({ value: g, label: GROUPS[g] }))} />
-        <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}>
-          <MessageSquarePlus />
-          Новый чат…
-        </button>
+        <button type="button" className="btn ag-new" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus aria-hidden />Новый чат…</button>
       </header>
 
       <div className="ag-toolbar">
-        <div className="ag-chips" role="group" aria-label="Какие агенты">
+        <div className="ag-chips" role="group" aria-label="Фильтр работ">
           {FILTERS.map((f) => {
-            const n = f === 'all' ? active.length : f === 'archive' ? archivedCount : counts[f]
-            return <Chip key={f} pressed={filter === f} onClick={() => { setState({ agentsMode: f }); setPicked(new Set()) }}>
-              {f === 'all' ? 'Все' : f === 'archive' ? 'Архив' : CAT_LABEL[f]}{n > 0 && <span className="ag-chip-n num" data-c={f}>{n}</span>}
+            const n = f === 'all' ? active.length : f === 'archive' ? archived.length : f === 'review' ? awaitingReview : counts[f]
+            return <Chip key={f} pressed={filter === f} onClick={() => updateFilter(f)}>
+              {f === 'all' ? 'Все' : f === 'archive' ? 'Архив' : f === 'review' ? 'На проверку' : CAT_LABEL[f]} <span className="ag-chip-n num">{n}</span>
             </Chip>
           })}
         </div>
         <span className="grow" />
-        {chosen.length > 0 ? (
-          <div className="ag-bulk" role="group" aria-label="Действия с выбранными">
-            <span className="muted">Выбрано {chosen.length}</span>
-            {!archive && <button type="button" className="btn btn-sm" disabled={!running.length} onClick={() => running.forEach((r) => stopSession(r.s))}><Square />Остановить{running.length > 0 && ` ${running.length}`}</button>}
-            {archive
-              ? <button type="button" className="btn btn-sm" onClick={() => void bulkRestore()}><ArchiveRestore />Вернуть</button>
-              : <button type="button" className="btn btn-sm" onClick={() => void bulkArchive(chosen)} data-tip="Работающие пропускаются: сначала остановите"><Archive />В архив</button>}
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setPicked(new Set())}>Снять выбор</button>
-          </div>
-        ) : settled.length > 0 && (
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => void bulkArchive(settled)} data-tip="Только закончившие: без вопросов, очереди и работающих субагентов">
-            <Archive />Архивировать завершённые · {settled.length}
-          </button>
-        )}
+        {visible.length > 0 && <button type="button" className="btn btn-sm btn-ghost" aria-pressed={selecting}
+          onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Закончить выбор' : 'Выбрать'}</button>}
       </div>
-
-      {!loaded ? <Loading label="Загружаем список агентов…" /> : flat.length === 0 ? (
-        <div className="empty">
-          <Bot className="empty-icon" aria-hidden />
-          <h2>{query.trim() ? 'Ничего не найдено' : EMPTY[filter]}</h2>
-          {filter === 'all' && !query.trim() && <>
-            <p>Здесь видно, кто работает, кто ждёт вас и что каждый сделал.</p>
-            <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus />Новый чат…</button>
+      {selecting && rendered.length > 0 && (
+        <div className="ag-selection" role="group" aria-label="Действия с выбранными чатами">
+          <Checkbox checked={chosen.length === rendered.length} onChange={(on) => setPicked(on ? new Set(rendered.map((r) => r.s.id)) : new Set())}>
+            Выбрать показанные ({rendered.length})
+          </Checkbox>
+          <span className="muted" role="status">Выбрано {chosen.length}</span>
+          {archive ? <button type="button" className="btn btn-sm" disabled={!chosen.length || bulkBusy} onClick={() => void (async () => {
+            setBulkBusy(true)
+            try { for (const r of chosen) await archiveSession(r.s, false) }
+            finally { setPicked(new Set()); setBulkBusy(false) }
+          })()}><ArchiveRestore aria-hidden />Вернуть</button> : <>
+            {running.length > 0 && <button type="button" className="btn btn-sm" onClick={() => openDialog({
+              kind: 'confirm', danger: true, title: 'Остановить выбранные чаты?', text: 'Текущие ходы выбранных работающих агентов завершатся.',
+              ok: 'Остановить', onConfirm: () => running.forEach((r) => stopSession(r.s)),
+            })}><Square aria-hidden />Остановить {running.length}</button>}
+            <button type="button" className="btn btn-sm" disabled={!canArchive.length || bulkBusy} onClick={() => confirmArchive(canArchive.map((r) => r.s.id))}>
+              <Archive aria-hidden />В архив{canArchive.length > 0 ? ` (${canArchive.length})` : ''}
+            </button>
           </>}
+        </div>
+      )}
+
+      {!loaded ? <Loading label="Загружаем работы…" /> : !visible.length ? (
+        <div className="empty">
+          <h2>{query.trim() ? 'Ничего не найдено' : EMPTY[filter]}</h2>
+          {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset() }}>Очистить поиск</button>
+            : filter === 'all' && <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}>Новый чат…</button>}
         </div>
       ) : (
         <div className="ag-list">
-          <div className="ag-row ag-head">
-            <Checkbox checked={chosen.length === flat.length} onChange={pickAll}><span className="sr-only">Выбрать все</span></Checkbox>
-            <span />
-            <span>Агент</span>
-            <span className="ag-c-where">Где</span>
-            <span className="ag-c-task">Задача</span>
-            <span className="ag-c-subs">Субагенты</span>
-            <span className="ag-c-model">Модель</span>
-            <span className="ag-c-time">Активность</span>
-            <span />
-          </div>
-          {groups.map((g) => {
-            if (mounted >= limit) return null
-            const rows = g.rows.slice(0, limit - mounted)
-            mounted += rows.length
-            return (
-              <section key={g.key} aria-label={g.label || 'Агенты'}>
-                {g.label && <h2 className="ag-group">{g.label} <span className="num muted">{g.rows.length}</span></h2>}
-                <div role="list">
-                  {rows.map((r) => (
-                    <AgentRow key={r.s.id} r={r} project={project(r.s)} open={open.has(r.s.id)} picked={picked.has(r.s.id)}
-                      onOpen={toggleOpen} onPick={togglePick} />
-                  ))}
-                </div>
-              </section>
-            )
-          })}
+          {renderedGroups.filter((g) => g.rows.length > 0).map((g) => (
+            <section key={g.key} aria-label={g.label || (archive ? 'Архивные чаты' : 'Работы')}>
+              {g.label && <h2 className="ag-group">{g.label} <span className="num muted">{g.total}</span></h2>}
+              <ul className="ag-items">
+                {g.rows.map((r) => (
+                  <AgentRow key={r.s.id} r={r} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
+                    detail={detail?.root === r.s.id ? detail : null} onDetail={setDetail}
+                    selecting={selecting} picked={picked.has(r.s.id)} onPick={() => setPicked((p) => toggle(p, r.s.id))} />
+                ))}
+              </ul>
+            </section>
+          ))}
+          {archive && visible.length > PAGE && <nav className="ag-pagination" aria-label="Страницы архива">
+            <button type="button" className="btn btn-sm" disabled={!offset} onClick={() => goArchive(offset - PAGE)}>Предыдущая</button>
+            <span className="muted num" role="status">{offset + 1}–{offset + rendered.length} из {visible.length}</span>
+            <button type="button" className="btn btn-sm" disabled={offset + rendered.length >= visible.length} onClick={() => goArchive(offset + PAGE)}>Следующая</button>
+          </nav>}
+          {!archive && rendered.length < visible.length && (
+            <button type="button" className="btn btn-ghost ag-more" onClick={revealMore}>
+              Показать ещё {Math.min(PAGE, visible.length - rendered.length)} <span className="muted">из {visible.length - rendered.length}</span>
+            </button>
+          )}
         </div>
       )}
     </div>
   )
 }
 
-const toggle = (set: Set<string>, id: string) => { const n = new Set(set); if (n.has(id)) n.delete(id); else n.add(id); return n }
-
-/** ↑/↓ between rows, Enter opens the chat, Space selects, →/← unfold / fold. */
-function rowKeys(e: KeyboardEvent<HTMLDivElement>, s: Session, open: boolean, onOpen: () => void, onPick: () => void) {
-  if (e.target !== e.currentTarget) return
-  const move = (dir: 1 | -1) => {
-    const all = [...(e.currentTarget.closest('.ag-list')?.querySelectorAll<HTMLElement>('.ag-row[data-id]') ?? [])]
-    all[all.indexOf(e.currentTarget) + dir]?.focus()
-  }
-  const keys: Record<string, () => void> = {
-    ArrowDown: () => move(1), ArrowUp: () => move(-1), Enter: () => openSession(s.id), ' ': onPick,
-    ArrowRight: () => { if (!open) onOpen() }, ArrowLeft: () => { if (open) onOpen() },
-  }
-  const act = keys[e.key]
-  if (!act) return
-  e.preventDefault()
-  act()
+function Model({ session }: { session: Session }) {
+  const configured = useStore((s) => s.agents.find((agent) => agent.id === session.agent)?.defaultModel)
+  const { id, source } = sidebarModel(session, configured)
+  return <span className="ag-model mono" data-tip={id ? `${source}: ${id}` : source}>
+    {id ? <>{source === 'Запрошенная модель' ? <span className="muted">Выбрана </span> : <span className="sr-only">{source}: </span>}{id}</> : source}
+  </span>
 }
 
-// rows are rebuilt on every list update (twice a second while agents stream): a row redraws only when its own data changed
-const sameList = <T,>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i])
-const AgentRow = memo(AgentRowView, (p, n) => p.r.s === n.r.s && p.r.who === n.r.who && p.r.cat === n.r.cat && p.r.finished === n.r.finished &&
-  sameList(p.r.kids, n.r.kids) && p.project === n.project && p.open === n.open && p.picked === n.picked && p.onOpen === n.onOpen && p.onPick === n.onPick)
-
-function AgentRowView({ r, project, open, picked, onOpen: openId, onPick: pickId }: { r: Row; project: string; open: boolean; picked: boolean; onOpen: (id: string) => void; onPick: (id: string) => void }) {
+function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick }: {
+  r: Row; task?: Task; project: LocationOf; detail: Detail | null; onDetail: (d: Detail | null) => void
+  selecting: boolean; picked: boolean; onPick: () => void
+}) {
   const s = r.s
-  const onOpen = () => openId(s.id)
-  const onPick = () => pickId(s.id)
-  const v = sessionVisualState(s)
-  const line = useStateLine(s)
-  const tool = useCurrentTool(s)
-  const now = useNow()
-  const task = useStore((st) => (s.taskId ? st.tasks.find((t) => t.id === s.taskId) : undefined))
-  const reviveOn = useFeature('revive')
-  const reconnectOn = useFeature('agent-reconnect')
-  const recoveryOn = useFeature('recovery')
-  // what it (or its subagent) asks: the question / the command, from its notification
   const who = r.who
-  const ask = useStore((st) => {
-    const kind = who.waitingFor === 'answer' ? 'question' : who.waitingFor === 'permission' ? 'permission' : null
-    let text = '', at = 0
-    if (kind) for (const n of st.notifications) if (n.sessionId === who.id && n.kind === kind && n.at > at) { text = n.text; at = n.at }
-    return text
-  })
-  const whoState = STATE_LABEL[sessionVisualState(who)]
-  const lastLine = (s.report?.summary || s.preview).split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? ''
-  const doing = who !== s ? `субагент «${who.title}» ${whoState}${ask ? `: ${ask}` : ''}`
-    : r.cat === 'you' ? (ask || (v === 'interrupted' && s.interrupted?.lastActivity ? `прервана на: ${s.interrupted.lastActivity}` : whoState))
-      : r.cat === 'run' ? [line, tool && `выполняет ${tool}`].filter(Boolean).join(' · ')
-        : r.cat === 'fail' ? [whoState, lastLine].filter(Boolean).join(' · ')
-          : lastLine
-  const place = basename(s.worktreePath ?? s.cwd)
-  const model = s.model ?? s.cliModel
-  const kidsRunning = r.kids.filter((k) => !k.archived && k.status === 'running').length
-  const end = s.status === 'running' ? now : s.finishedAt ?? s.lastActivityAt
-  const stop = (e: MouseEvent) => e.stopPropagation()
+  const state = sessionVisualState(who)
+  const now = useNow()
+  const revive = useFeature('revive')
+  const recovery = useFeature('recovery')
+  const reconnect = useFeature('agent-reconnect')
+  const selectingTask = task ? { title: task.title, key: task.externalId ?? task.id } : undefined
+  const title = agentWorkTitle(s.title, selectingTask)
+  const key = selectingTask?.key ?? agentTaskKey(s.title)
+  const position = project(s)
+  const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
+  const waiting = !s.archived && state !== 'auth' && waitsForMe(who)
+  const open = !!detail
+  const detailId = `agents-details-${encodeURIComponent(s.id)}`
+  const toggleOpen = () => onDetail(open ? null : { root: s.id })
+  const replyTo = (id: string) => {
+    if (detail?.reply === id) { onDetail(null); return }
+    onDetail({ root: s.id, reply: id })
+    requestAnimationFrame(() => document.getElementById(detailId)?.focus())
+  }
+  const showReply = () => replyTo(who.id)
+  const checkWork = r.cat === 'done' && (r.review || !!s.finishedAt || s.status === 'done' || !!s.report?.summary)
+  let primary = 'Открыть чат'
+  let run = () => openSession(who.id)
+  if (s.archived) { primary = 'Открыть чат'; run = () => openSession(s.id) }
+  else if (waiting) { primary = state === 'waiting_permission' ? 'Решить запрос' : 'Ответить'; run = showReply }
+  else if (state === 'auth') primary = 'Открыть вход'
+  else if (state === 'interrupted') primary = 'Открыть чат'
+  else if (r.cat === 'fail') primary = 'Открыть ошибку'
+  else if (checkWork) { primary = r.review ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }
+
+  const stateLabel = s.archived ? 'В архиве' : state === 'interrupted' ? 'Прервано'
+    : state === 'error' ? who.errorKind === 'not_started' ? 'Сбой запуска' : 'Ошибка шага'
+    : r.review ? 'На проверку' : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
+    : r.cat === 'run' && catOf(state) === 'you' ? 'Ждёт решения команды' : STATE_LABEL[state]
+  const busy = r.kids.filter((x) => !x.archived && (catOf(sessionVisualState(x)) === 'run' || x.bgShells?.length)).length
+  const attention = r.kids.filter((x) => !x.archived && ['you', 'fail'].includes(catOf(sessionVisualState(x)))).length
+  const teamLabel = [`${r.finished}/${r.kids.length} готово`, busy > 0 && `${busy} в работе`, attention > 0 && `${attention} требуют внимания`].filter(Boolean).join(' · ')
+  const resume = (interrupted: boolean) => {
+    const id = encodeURIComponent(who.id)
+    openDialog({
+      kind: 'confirm', title: 'Продолжить этот чат?',
+      text: `«${who.title || who.id}» продолжит прерванную работу в том же чате.`, ok: 'Продолжить чат',
+      onConfirm: () => void (async () => {
+        const latest = getState().sessions.find((x) => x.id === who.id)
+        if (!latest || latest.archived || latest.status === 'running') return
+        const resumed = interrupted && latest.interrupted
+          ? await tryApi('POST', '/recovery/resume', { sessionIds: [who.id] })
+          : !interrupted && latest.status === 'error' ? await tryApi('POST', `/sessions/${id}/revive`) : undefined
+        if (resumed !== undefined) openSession(who.id)
+      })(),
+    })
+  }
+  const menu: MenuItem[] = [
+    { label: 'Открыть обзор', icon: <LayoutList />, onSelect: () => openPanel(s.id, 'overview') },
+    { label: 'Файлы и изменения', icon: <FolderGit2 />, onSelect: () => openPanel(s.id, 'changes') },
+    ...(who !== s ? [{ label: 'Открыть чат координатора', onSelect: () => openSession(s.id) }] : []),
+    ...(!s.archived && state === 'interrupted' && recovery ? [{ label: 'Продолжить прерванный чат…', onSelect: () => resume(true) }] : []),
+    ...(!s.archived && who.status === 'error' && revive ? [{ label: 'Продолжить этот чат…', onSelect: () => resume(false) }] : []),
+    ...(!s.archived && who.status === 'error' && reconnect ? [{ label: 'Переподключить MCP', onSelect: () => {
+      const latest = getState().sessions.find((x) => x.id === who.id)
+      if (latest?.status === 'error' && !latest.archived) void reconnectMcp(latest)
+    } }] : []),
+    ...sessionMenu(s).map((item) => (item.label === 'В архив' && s.status !== 'running' && !s.turnClosing) || item.label === 'Продолжить в новом чате' || item.label === 'Остановить'
+      ? { ...item, label: item.label + '…', onSelect: () => openDialog({
+        kind: 'confirm', title: item.label === 'В архив' ? 'Убрать чат в архив?' : `${item.label}?`, ok: item.label,
+        text: item.label === 'В архив' ? 'Чат и история останутся в разделе «Архив».'
+          : item.label === 'Остановить' ? 'Текущий ход агента будет остановлен.' : 'Будет создан новый чат со сводкой предыдущей работы.',
+        onConfirm: () => item.onSelect?.(),
+      }) } : item),
+  ]
+
+  function rowKeys(e: KeyboardEvent<HTMLButtonElement>) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const buttons = [...(e.currentTarget.closest('.ag-list')?.querySelectorAll<HTMLButtonElement>('.ag-name') ?? [])]
+      const target = buttons[buttons.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)]
+      if (target) { e.preventDefault(); target.focus() }
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault()
+      if (open !== (e.key === 'ArrowRight')) toggleOpen()
+    }
+  }
 
   return (
-    <div role="listitem" className="ag-item" data-open={open || undefined}>
-      <div className="ag-row" role="group" data-id={s.id} data-s={v} data-cat={r.cat} data-picked={picked || undefined} tabIndex={0}
-        aria-label={`${s.title || s.id}: ${whoState}. Enter: открыть, пробел: выбрать, стрелка вправо: подробности`}
-        onClick={onOpen} onKeyDown={(e) => rowKeys(e, s, open, onOpen, onPick)}>
-        <span onClick={stop}><Checkbox checked={picked} onChange={onPick}><span className="sr-only">Выбрать «{s.title || s.id}»</span></Checkbox></span>
-        <button type="button" className="ag-fold" tabIndex={-1} aria-expanded={open} aria-label={open ? 'Скрыть подробности' : 'Показать подробности'} onClick={(e) => { stop(e); onOpen() }}>
-          <ChevronRight className="chev ag-chev" aria-hidden />
-        </button>
-        <span className="ag-main">
-          <span className="ag-title">
-            <StatusIcon session={who !== s ? who : s} />
-            {s.origin === 'cli' && <CliGlyph />}
-            <button type="button" className="ag-name ellipsis" onClick={(e) => { stop(e); openSession(s.id) }} data-tip="Открыть чат">{s.title || s.id}</button>
-            {s.queued > 0 && <span className="chip chip-run">в очереди {s.queued}</span>}
-          </span>
-          {doing && <span className="ag-doing ellipsis" data-s={sessionVisualState(who)} data-tip={doing} data-tip-trunc>{doing}</span>}
-        </span>
-        <span className="ag-c-where ag-where" data-tip={s.cwd}>
-          <span className="ellipsis">{project}{place && place !== project && <span className="muted"> · {place}</span>}</span>
-          {s.branch && <Branch name={s.branch} />}
-        </span>
-        <span className="ag-c-task">
-          {task && <button type="button" className="chip chip-mono" onClick={(e) => { stop(e); openTask(task.id) }} data-tip={task.title}>{task.externalId ?? task.id}</button>}
-        </span>
-        <span className="ag-c-subs num">
-          {r.kids.length > 0 && <span data-tip={kidsRunning ? `Работают: ${kidsRunning}` : 'Готово / всего'}>{r.finished}/{r.kids.length} готово{kidsRunning > 0 && <span className="ag-run-dot" aria-label={`работают: ${kidsRunning}`} />}</span>}
-        </span>
-        <span className="ag-c-model mono ellipsis" data-tip={model ?? undefined}>{model ?? ''}</span>
-        <span className="ag-c-time muted num" data-tip={`${fullTime(s.lastActivityAt)} · длительность ${dur(Math.max(0, end - s.createdAt))}`}>{ago(s.lastActivityAt, now)}</span>
-        <span className="ag-actions" onClick={stop}>
-          {r.cat === 'you' && waitsForMe(who) && !open && <button type="button" className="btn btn-xs" onClick={onOpen}>Ответить</button>}
-          {v === 'interrupted' && recoveryOn && <button type="button" className="btn btn-xs" onClick={() => void tryApi('POST', '/recovery/resume', { sessionIds: [s.id] })}><RotateCcw />Продолжить</button>}
-          {s.status === 'error' && reviveOn && <button type="button" className="btn btn-xs" onClick={() => void tryApi('POST', `/sessions/${s.id}/revive`)} data-tip="Продолжить с того места, где оборвался"><RotateCcw />Повторить</button>}
-          {s.status === 'error' && reconnectOn && <button type="button" className="icon-btn icon-btn-sm" aria-label="Переподключить MCP" data-tip="Переподключить MCP: новый процесс агента, контекст чата сохранится" onClick={() => void reconnectMcp(s)}><PlugZap /></button>}
-          {s.status === 'running' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Остановить" data-tip="Остановить" onClick={() => stopSession(s)}><Square /></button>}
-          {!s.archived && r.cat === 'done' && <button type="button" className="icon-btn icon-btn-sm ag-quiet" aria-label="В архив" data-tip="В архив" onClick={() => void archiveSession(s)}><Archive /></button>}
-          <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" className="icon-btn-sm" items={[
-            { label: 'Открыть Обзор', icon: <LayoutList />, onSelect: () => openOverview(s.id) },
-            ...sessionMenu(s),
-          ]} />
-        </span>
+    <li className="ag-item">
+      <div className="ag-row" data-id={s.id} data-cat={s.archived ? 'archive' : r.cat} data-picked={picked || undefined}>
+        <div className="ag-leading">
+          {selecting && <Checkbox checked={picked} onChange={onPick}><span className="sr-only">Выбрать «{title}»</span></Checkbox>}
+          <button type="button" className="icon-btn icon-btn-sm ag-fold" aria-expanded={open} aria-controls={open ? detailId : undefined}
+            aria-label={`Подробности: ${title}`} onClick={toggleOpen}><ChevronRight aria-hidden /></button>
+          <span aria-hidden="true"><StatusIcon session={who} /></span>
+        </div>
+        <div className="ag-main">
+          <div className="ag-title">
+            <button type="button" className="ag-name" id={`agent-title-${encodeURIComponent(s.id)}`} aria-keyshortcuts="ArrowDown ArrowUp ArrowRight ArrowLeft" onKeyDown={rowKeys}
+              onClick={() => openSession(s.id)} data-tip={title === s.title ? title : s.title}>{title}</button>
+            {key && (task
+              ? <button type="button" className="chip chip-mono ag-key" onClick={() => openTask(task.id)} aria-label={`Открыть задачу ${key}`}>{key}</button>
+              : !title.endsWith(key) && <span className="ag-key mono">{key}</span>)}
+          </div>
+          <div className="ag-meta">
+            <span className="ag-state">{stateLabel}</span>
+            <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
+            {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{who.title || who.id}</span>}
+            {s.queued > 0 && <span>В очереди {s.queued}</span>}
+          </div>
+        </div>
+        <div className="ag-context">
+          {r.kids.length > 0 && <span className="ag-team-count" role="img" aria-label={`Исполнители: ${teamLabel}`} data-tip={teamLabel}>
+            <UsersRound aria-hidden /><span className="num">{r.finished}/{r.kids.length}</span> {busy > 0 ? `· ${busy} в работе` : 'готово'}
+          </span>}
+          <Model session={s} />
+        </div>
+        <time className="ag-time muted num" dateTime={new Date(who.lastActivityAt).toISOString()} data-tip={fullTime(who.lastActivityAt)}>{ago(who.lastActivityAt, now)}</time>
+        <div className="ag-actions">
+          <button type="button" className={`btn btn-sm ${waiting ? 'btn-primary' : 'btn-ghost'}`} onClick={run}
+            aria-expanded={waiting ? detail?.reply === who.id : undefined} aria-controls={waiting && detail?.reply === who.id ? detailId : undefined}>{primary}</button>
+          <MenuButton label={`Действия: ${title}`} icon={<Ellipsis aria-hidden />} align="right" className="icon-btn-sm" items={menu} />
+        </div>
       </div>
-      {open && <AgentDetail r={r} />}
-    </div>
+      {detail && <div id={detailId} className="ag-detail" tabIndex={-1}>
+        {detail.reply && [s, ...r.kids, ...r.related].map((x) => x.id === detail.reply && waitsForMe(x) ? <WaitingItem key={x.id} s={x} /> : null)}
+        <div className="ag-detail-foot">
+          <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => openPanel(s.id, 'changes')}><FolderGit2 aria-hidden />Файлы и изменения</button>
+          {r.related.length > 0 && <details className="ag-related"><summary>Связанные чаты ({r.related.length})</summary>
+            <ul>{r.related.map((x) => <li key={x.id}><button type="button" className="btn btn-sm btn-ghost" onClick={() => openSession(x.id)}>{agentWorkTitle(x.title)} <span className="muted">{project(x).name}</span></button></li>)}</ul>
+          </details>}
+        </div>
+        {r.team.some((n) => !n.s.archived) && <section aria-label="Команда">
+          <h3>Команда</h3>
+          <TeamList nodes={r.team.filter((n) => !n.s.archived)} project={project} onReply={replyTo} />
+        </section>}
+        {r.team.some((n) => n.s.archived) && <details className="ag-archive-team">
+          <summary>Исполнители в архиве ({r.team.filter((n) => n.s.archived).length})</summary>
+          <TeamList nodes={r.team.filter((n) => n.s.archived)} project={project} />
+        </details>}
+      </div>}
+    </li>
   )
 }
 
-const openOverview = (id: string) => { openSession(id); showPanel('overview') }
-
-/** Under an unfolded row: what waits for the person, the last report, the subagents' tree. */
-function AgentDetail({ r }: { r: Row }) {
-  const s = r.s
-  const sessions = useStore((st) => st.sessions)
-  const nodes = useMemo(() => descendants(sessions, s.id), [sessions, s.id])
-  const summary = s.report?.summary?.trim()
-  useEffect(() => { if (!summary) ensureMessages(s.id) }, [summary, s.id])
-  const last = useStore((st) => {
-    if (summary) return undefined
-    const l = st.messages[s.id]
-    for (let i = (l?.length ?? 0) - 1; i >= 0; i--) if (l![i].kind === 'assistant' && l![i].text.trim()) return l![i].text
-    return undefined
-  })
-  const result = summary || last || s.preview.trim()
-  const asking = [s, ...nodes.map((n) => n.s)].filter((x) => !x.archived && waitsForMe(x))
-  const home = normPath(s.worktreePath || s.cwd)
-  return (
-    <div className="ag-detail">
-      {asking.map((x) => <WaitingItem key={x.id} s={x} />)}
-      <section>
-        <h3>{summary ? 'Отчёт' : 'Последний ответ'}</h3>
-        {result ? <div className="ag-report"><Markdown text={result} /></div> : <p className="muted">Ответа пока нет.</p>}
-      </section>
-      {nodes.length > 0 && (
-        <section>
-          <h3>Субагенты и исполнители <span className="muted num">{nodes.length}</span></h3>
-          <div className="ov-tree">{nodes.map((n) => <SubRow key={n.s.id} n={n} home={home} />)}</div>
-        </section>
-      )}
-      <div className="ag-detail-foot">
-        <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат</button>
-        <button type="button" className="btn btn-sm btn-ghost" onClick={() => openOverview(s.id)}><LayoutList />Открыть Обзор</button>
-      </div>
-    </div>
-  )
+function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: LocationOf; onReply?: (id: string) => void }) {
+  const [limit, setLimit] = useState(TEAM_PAGE)
+  return <>
+    <ul className="ag-team">
+      {nodes.slice(0, limit).map(({ s, depth }) => (
+        <li key={s.id} className={`ag-member ag-depth-${Math.min(depth, 3)}`} data-depth={depth}>
+          <StatusIcon session={s} />
+          <div className="ag-member-main">
+            <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={s.title}>{agentWorkTitle(s.title)}</button>
+            <div className="ag-meta"><span>{project(s).name}</span><span>{STATE_LABEL[sessionVisualState(s)]}</span><Model session={s} /></div>
+          </div>
+          {!s.archived && onReply && s.waitingFor !== 'auth' && waitsForMe(s) && <button type="button" className="btn btn-sm" onClick={() => onReply(s.id)}>{s.waitingFor === 'permission' ? 'Решить запрос' : 'Ответить'}</button>}
+        </li>
+      ))}
+    </ul>
+    {limit < nodes.length && <button type="button" className="btn btn-sm btn-ghost" onClick={() => setLimit((n) => n + TEAM_PAGE)}>Показать ещё {Math.min(TEAM_PAGE, nodes.length - limit)}</button>}
+  </>
 }

@@ -46,24 +46,44 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 }
 .statusbar > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .statusbar .end { margin-left: auto; }
-.sb-skill, .sb-mcp { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
-.sb-skill { color: var(--lamp-wait); }
-.sb-skill[data-ready="true"] { color: var(--lamp-done); }
-.sb-skill:hover, .sb-mcp:hover { color: var(--ink); }
+@media (max-width: 430px) {
+  .statusbar { gap: 6px; padding-inline: 6px; }
+  .statusbar .conn > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+.sb-mcp { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-1); background: none; padding: 0 6px; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
+.sb-mcp:hover, .sb-mcp[aria-expanded="true"] { color: var(--ink); background: var(--deck-2); }
 .sb-mcp[data-bad] { color: var(--lamp-fail); }
-.popover.sb-mcp-pop { display: grid; width: min(430px, calc(100vw - 24px)); overflow-y: auto; padding: 12px 14px; font-size: var(--fs-md); }
-.sb-mcp-head { padding-bottom: 8px; color: var(--ink); }
+.skill-status[data-attention] { color: var(--lamp-run); }
+.skill-status[data-attention] svg { width: 13px; height: 13px; flex: none; }
+.skill-status-action { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.skill-status-noun { display: none; }
+@media (max-width: 430px) {
+  .skill-status[data-attention] .skill-status-copy { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .skill-status-noun { display: inline; }
+}
+.popover.sb-mcp-pop { display: grid; grid-template-columns: minmax(0, 1fr); width: min(430px, calc(100vw - 24px)); overflow-y: auto; padding: 12px 14px; font-size: var(--fs-md); }
+.sb-mcp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; color: var(--ink); }
+.sb-mcp-label { color: var(--ink-2); font-size: var(--fs-sm); }
+.sb-status-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; border-top: 1px solid var(--rule-soft); padding-top: 8px; }
+.sb-skill { padding-block: 6px 12px; }
+.sb-skill .install-cmd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.sb-skill .install-confirm { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.sb-skill .install-confirm .mono { white-space: normal; }
+.sb-workflow-tools { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.sb-workflow-tools-head, .sb-workflow-tool { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sb-workflow-tool { padding-block: 4px; flex-wrap: wrap; }
+.sb-workflow-tools p { margin: 4px 0 0; }
 .sb-mcp-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; padding: 10px 0; border-top: 1px solid var(--rule-soft); }
 .sb-mcp-row > svg { width: 15px; height: 15px; color: var(--lamp-done); }
 .sb-mcp-row[data-bad] > svg { color: var(--lamp-fail); }
 .sb-mcp-name { min-width: 0; overflow-wrap: anywhere; }
 .sb-mcp-err { grid-column: 2 / -1; color: var(--ink-2); overflow-wrap: anywhere; font-size: var(--fs-sm); }
 .sb-mcp-err p { margin: 0 0 4px; }
-.sb-mcp-pop > .link-btn { justify-self: start; margin-top: 6px; }
-.statusbar .conn::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--lamp-done); }
+.sb-mcp-head .conn { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: var(--fs-sm); }
+.statusbar .conn::after, .sb-mcp-head .conn::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--lamp-done); }
 .statusbar .conn[data-state="closed"] { color: var(--lamp-fail); }
-.statusbar .conn[data-state="closed"]::after { background: var(--lamp-fail); }
-.statusbar .conn[data-state="connecting"]::after { background: var(--lamp-run); }
+.statusbar .conn[data-state="closed"]::after, .statusbar .conn[data-bad]::after, .sb-mcp-head .conn[data-state="closed"]::after { background: var(--lamp-fail); }
+.statusbar .conn[data-state="connecting"]::after, .sb-mcp-head .conn[data-state="connecting"]::after { background: var(--lamp-run); }
 
 .main { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--canvas); }
 
@@ -110,6 +130,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 
 .tree { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 12px; }
 .tree-group { margin-bottom: 8px; }
+.tree-group:has(> .tree-project) { margin-bottom: 2px; }
+.tree-group[data-open]:has(> .tree-project) { margin-bottom: 6px; }
 .tree-row {
   position: relative; display: flex; align-items: center; gap: 7px;
   height: 26px; padding: 0 4px 0 calc(8px + var(--depth, 0) * 16px); font-size: var(--fs-md);
@@ -122,16 +144,28 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-row .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-row .meta { font-size: var(--fs-xs); color: var(--ink-3); flex-shrink: 0; font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
 .tree-row .agent { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--ink-3); flex-shrink: 0; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tree-row .actions { display: none; gap: 1px; }
-.tree-row:hover .actions, .tree-row:focus-within .actions { display: flex; }
-.tree-project > .actions { display: flex; visibility: hidden; }
-.tree-project:hover > .actions, .tree-project:focus-within > .actions { visibility: visible; }
+.tree-row .actions { display: flex; flex: none; gap: 1px; opacity: 0; pointer-events: none; }
+.tree-row:hover .actions, .tree-row:focus-within .actions { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
-  .tree-project > .actions, .tree-wt > .actions { display: flex; visibility: visible; }
+  .tree-row .actions { opacity: 1; pointer-events: auto; }
+}
+@container sidebar (max-width: 340px) {
+  .tree-wt > .actions > :not(:last-child) { display: none; }
 }
 
 /* Hierarchy: project (bold) → worktrees (16 px in) → sessions (32 px in); a guide line under an open project. */
-.tree-project { font-weight: 600; font-size: var(--fs-base); color: var(--ink); }
+.tree-project { gap: 4px; padding-left: 4px; font-weight: 600; font-size: var(--fs-base); color: var(--ink); }
+.project-target {
+  display: flex; align-items: center; flex: 1; min-width: 0; gap: 6px; align-self: stretch; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.project-target[aria-current] { color: var(--ink); }
+.tree-project:has(.project-target[aria-current]), .pinned-worktree:has(.project-target[aria-current]) { background: var(--signal-soft); }
+.project-target > svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--ink-3); }
+.tree-project .project-fold { width: 24px; height: 24px; margin: 0; }
+.project-fold .chev { transform: none; }
+.tree-group[data-open] > .tree-project .project-fold .chev { transform: rotate(90deg); }
+.pinned-worktree .tree-path { max-width: 40%; }
 .tree-group[data-root] > .tree-project { font-weight: 400; color: var(--ink-2); }
 .tree-children { position: relative; }
 .tree-children::before { content: ""; position: absolute; left: 14px; top: 0; bottom: 6px; width: 1px; background: var(--rule-strong); pointer-events: none; z-index: 1; }
@@ -141,7 +175,6 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-more .muted { color: var(--ink-3); }
 .tree-more svg { width: 13px !important; height: 13px !important; }
 .tree-project .chev { width: 12px; height: 12px; color: var(--ink-4); transition: transform var(--t-fast) var(--ease-out); }
-.tree-project[aria-expanded="true"] .chev { transform: rotate(90deg); }
 
 /* The worktree on screen (and its sessions) is highlighted. */
 .wt { border-radius: var(--r-1); transition: background-color var(--t-fast) ease; }
@@ -150,6 +183,13 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-wt .label { color: var(--ink); font-weight: 400; }
 .wt-badges { display: inline-flex; gap: 6px; flex-shrink: 0; }
 .wt-stat { display: inline-flex; align-items: center; gap: 1px; font-size: var(--fs-xs); color: color-mix(in srgb, var(--lamp-run) 70%, var(--ink-3)); }
+.sidebar-count { flex: none; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sidebar-count svg { width: 11px !important; height: 11px !important; flex: none; }
+.sidebar-count:not([data-k]) { color: var(--ink-3); }
+.sidebar-count[data-k="run"] { color: var(--lamp-run); }
+.sidebar-count[data-k="wait"] { color: var(--lamp-ask); }
+.attention-review { color: var(--signal); }
+.attention-issue { color: var(--lamp-fail); }
 .wt-stat svg { width: 10px; height: 10px; }
 
 /* Session activity rows: status, title - what it is doing, model, time. */
@@ -165,6 +205,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .attention-head { padding: 4px 8px; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-3); }
 .attention-pin .attention-head { display: flex; align-items: center; gap: 4px; }
 .attention-pin .attention-head svg { width: 11px; height: 11px; }
+.attention-row .sess-state { max-width: 42%; }
 .attention-row .label strong { font-weight: 600; }
 /* «×» on a failed / cut chat: shown on hover or focus, the chat itself stays */
 .attention-row .attention-x { flex-shrink: 0; margin-left: 2px; opacity: 0; }
@@ -179,8 +220,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .state-summary { display: block; padding: 0 8px 2px 44px; font-size: var(--fs-xs); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .state-summary [data-s] { color: var(--state-ink, var(--ink-3)); }
 .tree-sess[aria-current="true"] { background: var(--deck-3); }
-/* answered while the person was elsewhere (until opened): a green mark on a soft tint and a bold title, not a solid green disc */
-.tree-sess[data-unseen] .st { color: var(--lamp-done); fill: color-mix(in srgb, currentColor 18%, transparent); }
+/* An unseen reply marks the message, independently of task states. */
+.tree-sess[data-unseen] .st { color: var(--signal); }
 .tree-sess[data-unseen] .label strong, .tree-sess[data-unseen] .sess-title { font-weight: 600; }
 .tree-sub { cursor: default; opacity: 0.72; }
 .tree-sub:hover { background: transparent; }
@@ -214,29 +255,33 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tabstrip > .icon-btn { align-self: center; margin: 0 4px; }
 
 .tab {
-  position: relative; display: flex; align-items: center; gap: 7px; flex-shrink: 0;
-  max-width: 220px; padding: 0 4px 0 12px;
+  position: relative; display: flex; align-items: center; gap: 2px; flex-shrink: 0;
+  max-width: 220px; padding: 0 4px 0 0;
   border-right: 1px solid var(--rule-soft); color: var(--ink-3); cursor: pointer; user-select: none; font-size: var(--fs-md);
   transition: background-color var(--t-fast) ease, color var(--t-fast) ease, opacity var(--t-fast) var(--ease-in), transform var(--t-fast) var(--ease-in);
 }
 .tab:hover { color: var(--ink-2); background: var(--deck); }
 /* The active tab takes the canvas colour and covers the bar's rule: it reads as attached to the content below. */
-.tab[aria-selected="true"] { color: var(--ink); background: var(--canvas); box-shadow: 0 1px 0 var(--canvas); }
-.tab > svg { width: 14px; height: 14px; flex-shrink: 0; }
+.tab[data-active] { color: var(--ink); background: var(--canvas); box-shadow: 0 1px 0 var(--canvas); }
+.tab-select {
+  display: flex; align-items: center; gap: 7px; align-self: stretch; min-width: 0; padding: 0 2px 0 12px;
+  border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+.tab-select:focus-visible { outline-offset: -2px; }
+.tab-select > svg { width: 14px; height: 14px; flex-shrink: 0; }
 .tab .st { width: 13px; height: 13px; }
 .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab[data-file] .tab-title { font-style: italic; }
-.tab-rename { height: 20px; width: 14ch; min-width: 0; padding: 0 6px; font-size: var(--fs-md); }
+.tab-rename { position: absolute; z-index: 1; left: 5px; right: 27px; top: 50%; transform: translateY(-50%); height: 24px; width: auto; min-width: 0; padding: 0 6px; font-size: var(--fs-md); }
+.tab:has(.tab-rename) { min-width: 155px; }
 .tab .gs { width: auto; margin-left: -3px; }
-/* × like VS Code: always on the active tab, on hover or keyboard focus for the others; a 22 px hit area. */
-.tab-close { opacity: 0; flex-shrink: 0; min-width: 22px; }
-.tab:hover .tab-close, .tab[aria-selected="true"] .tab-close, .tab:focus-within .tab-close, .tab-close:focus-visible { opacity: 1; }
+/* The close control keeps its hit area when the pointer leaves the tab. */
+.tab-close { opacity: 0; flex-shrink: 0; min-width: 24px; min-height: 24px; }
+.tab:hover .tab-close, .tab[data-active] .tab-close, .tab:focus-within .tab-close, .tab-close:focus-visible { opacity: 1; }
+@media (hover: none) { .tab-close { opacity: 1; } }
 .tab-close:hover { background: var(--deck-3); color: var(--ink); }
 .tab-dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-2); flex-shrink: 0; margin: 0 8px; }
-.tab:hover .tab-dirty { display: none; }
-.tab:not(:hover) .tab-dirty + .tab-close { display: none; }
 .tab[data-enter] { animation: rise-in var(--t-base) var(--ease-out); }
-.tab[data-leaving] { opacity: 0; transform: translateY(-3px); pointer-events: none; }
 
 .panels { position: relative; flex: 1; min-height: 0; }
 .tabpanel { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; }
@@ -296,7 +341,6 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .wt-error-text { margin: 0; font-family: var(--font-mono); font-size: var(--fs-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); }
 .agent-glyph { display: inline-grid; place-items: center; width: 14px; height: 14px; flex-shrink: 0; border-radius: 3px; background: var(--deck-3); color: var(--ink-2); font-size: 9.5px; font-weight: 700; }
 .agent-glyph[data-agent="gigacode"] { background: color-mix(in srgb, var(--signal) 22%, var(--deck-3)); color: var(--ink); }
-.agent-glyph[data-agent="claude"] { background: color-mix(in srgb, var(--lamp-run) 22%, var(--deck-3)); color: var(--ink); }
 .sess-title { font-weight: 500; }
 .tree-sess[data-nested] .sess-title { font-weight: 400; }
 /* «Параметры рабочих пространств» */
@@ -344,10 +388,14 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .wt-orphan { cursor: default; }
 .wt-orphan .wt-mark svg { color: var(--signal); }
 
-/* calm session rows: title truncates first, then the activity; on the right the model gives way, the time never */
-.sess-model { flex: 0 1 auto; min-width: 0; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--ink-3); }
+/* Keep a readable model slot in each row. Compact sidebars put it below the title. */
+.sess-mainline { display: flex; min-width: 0; gap: 7px; align-items: baseline; }
+.sess-mainline > .sess-l1 { flex: 1 1 auto; min-width: 0; }
+.sess-model { flex: 0 1 auto; min-width: min(8ch, 36%); max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--ink-3); }
+.tree-sess[data-nested] .sub-glyph { color: var(--ink-3); }
+.sess-child-count { flex: none; font-size: var(--fs-xs); color: var(--ink-3); }
 .sess-time { flex: none; min-width: 3.4em; text-align: right; font-size: var(--fs-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.tree-sess .label { min-width: 50%; } /* the title keeps half the row; the model gives way first */
+
 /* nav counters: a dot and the number — grey a plain count, amber running, violet waiting for you */
 .nav-dots { display: inline-flex; gap: 8px; }
 .nav-dot { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); color: var(--ink-2); font-variant-numeric: tabular-nums; }
@@ -355,9 +403,20 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .nav-dot[data-k="run"]::before { width: 9px; height: 9px; background: none; border: 1.5px solid color-mix(in srgb, var(--lamp-run) 22%, transparent); border-top-color: var(--lamp-run); animation: spin 0.9s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .nav-dot[data-k="run"]::before { animation: none; } }
 .nav-dot[data-k="wait"]::before { background: var(--lamp-ask); }
+.nav-dot.sidebar-count::before { content: none; }
 .app[data-rail] .nav-dots { flex-direction: column; gap: 0; font-size: 9px; }
 .cli-glyph { display: inline-block; width: 12px; height: 12px; margin-right: 5px; vertical-align: -1.5px; color: var(--ink-3); }
 .topbar-right .topbar-cmd kbd { margin-left: var(--sp-1); font-size: var(--fs-xs); line-height: 15px; }
-/* the default 288 px sidebar: a model cut to «Qw…» says nothing and steals the title's room; it returns when widened */
 .sidebar { container: sidebar / inline-size; }
-@container sidebar (max-width: 340px) { .tree-sess .sess-model { display: none; } }
+@container sidebar (max-width: 340px) {
+  .tree-sess:has(.sess-model) { height: auto; min-height: 36px; padding-block: 3px; }
+  .sess-mainline { display: block; }
+  .sess-model { display: block; max-width: 100%; }
+}
+.tree-question { display: inline-flex; flex: none; color: var(--lamp-ask); }
+.tree-question svg { width: 13px; height: 13px; }
+.workspace-sidebar-slot { display: contents; }
+.workspace-sidebar-slot[hidden] { display: none; }
+.app[data-settings] > .main { grid-column: 1 / -1; }
+.app .settings-titlebar { display: flex; padding-inline-start: 14px; align-items: center; }
+.settings-titlebar > .brand-mark { width: 16px; height: 16px; flex: none; }

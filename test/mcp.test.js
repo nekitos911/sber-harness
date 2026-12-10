@@ -8,13 +8,13 @@ import tls from 'node:tls';
 import { execFile } from 'node:child_process';
 import { Agent } from 'undici';
 import { CODE_ROOT } from '../server/config.js';
-import { createMcpManager, toolResultValue, loadSecrets, secretEnv, serverDefs, setSecret, deleteSecret, secretsSource, customServers, tlsDispatcher, systemRootCertificates } from '../server/mcp-client.js';
+import { createMcpManager, toolResultValue, loadSecrets, secretEnv, serverDefs, setSecret, deleteSecret, secretsSource, customServers, mcpChildEnv, tlsDispatcher, systemRootCertificates } from '../server/mcp-client.js';
 import { createStore } from '../server/store.js';
 import { createBus } from '../server/bus.js';
 import { createTasks } from '../server/tasks.js';
 import { importTasks, transitionTask } from '../server/integrations/tasks.js';
-import { createPullRequest } from '../server/integrations/pr.js';
-import { startTestServer, tmpDir, rmrf } from './helpers.js';
+import { createPullRequest, findOpenPr, refreshTaskPr } from '../server/integrations/pr.js';
+import { startTestServer, tmpDir, rmrf, makeRepo, gitIn } from './helpers.js';
 
 const dir = tmpDir();
 after(() => rmrf(dir));
@@ -182,7 +182,10 @@ test('settings: the MCP timeouts go out and back in, a bad value is refused', as
 });
 
 test('missing secret: that server reports a problem, the others keep working', async () => {
-  const mcp = createMcpManager(baseConfig({ mcpServers: { tracker: { ...MOCK }, broken: { ...MOCK, env: { TOKEN: '$secret:broken/token' } } } }));
+  const mcp = createMcpManager(baseConfig({
+    mcpServers: { tracker: { ...MOCK }, broken: { ...MOCK, env: { TOKEN: '$secret:broken/token' } } },
+    integrations: { tasks: { server: 'tracker' }, pr: { server: 'broken' } },
+  }));
   const rows = Object.fromEntries((await mcp.status()).map((r) => [r.name, r]));
   assert.equal(rows.tracker.ok, true, rows.tracker.error);
   assert.equal(rows.broken.ok, false);
@@ -226,6 +229,12 @@ test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} ref
     assert.ok(seen.filter((s) => s.method === 'initialize').every((s) => s.session === undefined));
     assert.ok(seen.filter((s) => s.method !== 'initialize').every((s) => s.session === 'sess-1'));
     assert.ok(seen.every((s) => s.auth === 'Bearer s3cret' && s.team === 'core' && !s.foreign && !s.legacy));
+    for (let batch = 0; batch < 10; batch++) await Promise.all(Array.from({ length: 10 }, () => mcp.callReadTool('remote', 'echo')));
+    assert.equal(seen.filter((s) => s.method === 'initialize').length, 2, 'safe reads share the tools/list session');
+    mcp.invalidate('remote');
+    await mcp.listTools('remote');
+    assert.equal(seen.filter((s) => s.method === 'initialize').length, 3, 'reconnect opens a new session');
+    mcp.close();
     for (const [reference, expected] of [['Bearer ${env:HARNESS_TEST_TEAM}', 'Bearer core'], [null, undefined]]) {
       const cfg = baseConfig({ mcpSecretsFile: secrets, mcpServers: { remote: {
         url: `http://127.0.0.1:${server.address().port}/mcp`, headers: { authorization: reference },
@@ -320,12 +329,13 @@ test('scripts/mcp-call.js lists tools, calls a tool, fails clearly', async () =>
   assert.match(bad.stderr, /not configured/);
 });
 
-test('status probes only the servers the harness calls (integrations, its own config), not the rest of the user\'s', async () => {
+test('status probes only integration servers, not the rest of the user\'s', async () => {
   const from = path.join(dir, 'gigacode settings.json');
   // java-lsp from the user's GigaCode settings: an agents' server the harness never calls — must not be started
   fs.writeFileSync(from, JSON.stringify({ mcpServers: { 'java-lsp': { command: 'definitely-not-a-command-xyz' } } }));
   const mcp = createMcpManager(baseConfig({ mcpServersFrom: from }));
-  assert.deepEqual((await mcp.status()).map((r) => r.name), ['tracker']);
+  // listed, so the screen shows every server the agent has — but not checked: the harness does not call it
+  assert.deepEqual((await mcp.status()).map((r) => [r.name, r.checked]), [['java-lsp', false], ['tracker', true]]);
   assert.ok('java-lsp' in serverDefs(baseConfig({ mcpServersFrom: from })), 'still known for scripts/mcp-call.js');
 });
 
@@ -333,7 +343,7 @@ test('standalone MCP setup persists, keeps credentials write-only, and reconnect
   const secrets = path.join(dir, 'setup-secrets');
   const source = path.join(dir, 'imported-servers.json');
   const previous = { ...process.env };
-  process.env.HARNESS_MCP_SECRETS = secrets;
+  delete process.env.HARNESS_MCP_SECRETS;
   process.env.CONSOLE_MCP_SETTINGS = source;
   t.after(() => {
     for (const key of ['HARNESS_MCP_SECRETS', 'CONSOLE_MCP_SETTINGS']) {
@@ -354,27 +364,29 @@ test('standalone MCP setup persists, keeps credentials write-only, and reconnect
     assert.equal((await create({ ...add, name: 'constructor' })).status, 400);
     assert.equal((await create({ name: 'bad', transport: 'http', url: 'https://user:password@example.org' })).status, 400);
     assert.equal((await create({ name: 'remote', transport: 'http', url: 'https://example.invalid/mcp' })).status, 200);
-    const secret = { key: 'Token', value: 'demo-credential' };
-    assert.equal((await h.api('PUT', '/api/mcp/secrets/imported', secret)).status, 200);
-    assert.equal((await h.api('PUT', '/api/mcp/secrets/imported', { ...secret, value: 'bad\ninjection' })).status, 400);
-    assert.equal(loadSecrets({ mcpSecretsFile: secrets, root: dir }).get('imported_token').value, secret.value);
-    assert.match(fs.readFileSync(secrets, 'utf8'), /# keep this comment\nonework\/Authorization=existing/);
+    const secret = 'demo-credential';
+    const save = (body) => h.api('PUT', '/api/mcp/secrets/own', body);
+    assert.equal((await save({ value: secret })).status, 200);
+    assert.equal((await save({ value: 'bad\ninjection' })).status, 400);
+    // the screen's name is `<сервер>/<Заголовок>`: that is how the server gets it and how the file keeps it
+    assert.equal(loadSecrets({ mcpSecretsFile: secrets, root: dir }).get('own').value, secret);
+    assert.match(fs.readFileSync(secrets, 'utf8'), /# keep this comment\nonework\/Authorization=existing\n/);
     const meta = (await h.api('GET', '/api/mcp/config')).body;
-    assert.deepEqual(meta.servers.find((c) => c.name === 'own'), { name: 'own', local: true, editable: true, enabled: true, transport: 'stdio', credentials: [] });
-    const bind = (body) => h.api('PUT', '/api/mcp/secrets/imported', { key: 'Token', ...body });
-    assert.equal((await bind({ source: 'env', variable: 'NOT A NAME' })).status, 400);
+    const row = meta.servers.find((c) => c.name === 'own');
+    assert.equal(row.id, 'local:own');
+    assert.equal(row.health.state, 'unknown');
+    assert.equal(row.managed.allowed, true);
+    assert.deepEqual(row.credentials, []);
+    const linkEnv = await h.api('PUT', '/api/mcp/servers/remote', { transport: 'http', url: 'https://example.invalid/mcp', headers: { Authorization: '${secret:remote/Authorization}' } });
+    assert.equal(linkEnv.status, 200, JSON.stringify(linkEnv.body));
     const local = fs.readFileSync(h.configFile.replace('.json', '.local.json'), 'utf8');
     assert.doesNotMatch(JSON.stringify(meta) + local, /demo-credential|original-value/);
-    assert.equal(JSON.parse(local).mcpServers.imported.env.Token, '$secret:imported/Token');
-    assert.equal((await bind({ source: 'env', variable: 'HARNESS_TEST_TEAM' })).status, 200);
-    const bindings = async () => (await h.api('GET', '/api/mcp/config')).body.servers.find((c) => c.name === 'imported').credentials;
-    assert.deepEqual(await bindings(), [{ key: 'Token', variable: 'HARNESS_TEST_TEAM', bearer: false }]);
-    assert.equal((await bind({ source: 'none' })).status, 200);
-    assert.deepEqual(await bindings(), []);
     assert.equal(fs.readFileSync(source, 'utf8'), original);
     assert.equal((await h.api('PUT', '/api/mcp/servers/imported', MOCK)).status, 400);
     assert.equal((await h.api('PUT', '/api/mcp/servers/own', MOCK)).status, 200);
     const connect = () => h.api('POST', '/api/mcp/servers/own/reconnect');
+    assert.equal((await connect()).status, 409);
+    assert.equal((await h.api('PUT', '/api/settings', { integrations: { tasks: { server: 'own' } } })).status, 200);
     assert.equal((await connect()).body.tools.length, 3);
     await h.api('PUT', '/api/mcp/servers/own', { enabled: false });
     const off = await connect();
@@ -382,4 +394,147 @@ test('standalone MCP setup persists, keeps credentials write-only, and reconnect
     assert.match(off.body.error, /выключен/);
     assert.equal((await h.api('POST', '/api/mcp/servers/unknown/reconnect')).status, 404);
   } finally { await h.close(); }
+});
+
+test('credential source persists env metadata and none masks the inherited field', async () => {
+  const h = await startTestServer({ mcpServers: { own: { ...MOCK, env: { ACCESS_KEY: 'legacy-test-marker' } } } });
+  try {
+    const save = (source, extra = {}) => h.api('PUT', '/api/mcp/secrets/own', { key: 'ACCESS_KEY', source, ...extra });
+    assert.equal((await save('env', { variable: 'MOCK_ACCESS_KEY' })).status, 200);
+    const config = async () => (await h.api('GET', '/api/mcp/config')).body;
+    const entry = async () => (await config()).servers.find((c) => c.name === 'own');
+    assert.deepEqual((await entry()).credentials, [{ key: 'ACCESS_KEY', variable: 'MOCK_ACCESS_KEY', bearer: false }]);
+    assert.doesNotMatch(JSON.stringify(await config()), /legacy-test-marker/);
+    assert.equal((await save('value', { value: 'write-only-value' })).status, 200);
+    assert.deepEqual((await entry()).credentials, [{ key: 'ACCESS_KEY' }]);
+    assert.doesNotMatch(JSON.stringify(await config()), /write-only-value/);
+    assert.equal((await save('none')).status, 200);
+    assert.deepEqual((await entry()).credentials, []);
+  } finally { await h.close(); }
+});
+
+test('PR lookups page through the provider and preserve state when the response is malformed', async () => {
+  const config = baseConfig();
+  config.integrations.pr.listTool = 'list_pull_requests';
+  const pages = [];
+  const pull = { head: { name: 'feature' }, base: { name: 'develop' }, url: 'https://code.example/pr/42' };
+  const mcp = { callReadTool: async (_server, _tool, { page }) => {
+    pages.push(page);
+    return { structuredContent: { pulls: page === 2 ? [pull] : [], pagination: { current_page: page, total_pages: 2 } } };
+  } };
+  assert.equal(await findOpenPr({ config, mcp, branch: 'feature', base: 'develop' }), pull.url);
+  assert.deepEqual(pages, [1, 2]);
+  const task = { id: 'existing', branch: 'feature', pr: { url: pull.url } };
+  const tasks = { update() { assert.fail('an invalid reply must not replace the stored PR'); } };
+  mcp.callReadTool = async () => ({ structuredContent: { pulls: {} } });
+  const cwd = makeRepo(path.join(dir, 'pr-malformed'));
+  gitIn(cwd, 'remote', 'add', 'origin', 'https://code.example/PROJ/repo.git');
+  await assert.rejects(refreshTaskPr({ config, mcp, tasks, task, cwd }), /invalid pull request list/);
+});
+
+test('PR creation keeps an unknown receipt and reconciles it through a later read', async () => {
+  const config = baseConfig();
+  config.integrations.pr.listTool = 'list_pull_requests';
+  let creates = 0;
+  let pulls = [];
+  const mcp = {
+    callReadTool: async () => ({ structuredContent: { pulls } }),
+    callTool: async () => { creates++; throw new Error('test disconnected after submission'); },
+  };
+  const args = { config, mcp, cwd: dir, repo: 'verify/unknown', branch: 'verify', base: 'develop', title: 'Verify' };
+  await assert.rejects(createPullRequest(args), /disconnected/);
+  await assert.rejects(createPullRequest(args), { status: 409 });
+  pulls = [{ head: { name: args.branch }, base: { name: args.base }, url: 'https://code.example/pr/43' }];
+  assert.deepEqual(await createPullRequest(args), { url: pulls[0].url, existing: true });
+  assert.equal(creates, 1);
+});
+
+test('opt-in Windows DPAPI rewrites a legacy file and loads it after rotation', { skip: process.platform !== 'win32' }, () => {
+  const file = path.join(dir, 'dpapi-test.json');
+  fs.writeFileSync(file, JSON.stringify({ 'tracker/TOKEN': 'first-synthetic-value' }));
+  const config = baseConfig({ mcpSecretsFile: file, mcp: { protectSecrets: true } });
+  assert.equal(loadSecrets(config).get('tracker_token').value, 'first-synthetic-value');
+  assert.equal(setSecret(config, 'tracker/TOKEN', 'second-synthetic-value'), true);
+  assert.match(fs.readFileSync(file, 'utf8'), /^dpapi:v1\n/);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /synthetic-value/);
+  assert.equal(loadSecrets(config).get('tracker_token').value, 'second-synthetic-value');
+  deleteSecret(config, 'tracker/TOKEN');
+  assert.equal(loadSecrets(config).size, 0);
+});
+
+test('MCP children inherit GigaCode login but only an explicitly assigned credential binding', () => {
+  const config = baseConfig({ mcpServers: {
+    internal: { url: 'https://example.invalid/mcp', headers: { Authorization: 'Bearer ${env:INTERNAL_TOKEN}' } },
+  } });
+  const env = { INTERNAL_TOKEN: 'internal-value', MCP_SECRET_ANOTHER: 'another-value', GIGACODE_HOME: 'login-home' };
+  const envRef = { headers: { Authorization: 'Bearer ${env:INTERNAL_TOKEN}' } };
+  assert.deepEqual(mcpChildEnv(config, env), { GIGACODE_HOME: 'login-home' });
+  assert.deepEqual(mcpChildEnv(config, env, { unrelated: envRef }), { GIGACODE_HOME: 'login-home' });
+  assert.deepEqual(mcpChildEnv(config, env, { internal: envRef }), { INTERNAL_TOKEN: 'internal-value', GIGACODE_HOME: 'login-home' });
+});
+
+test('MCP read failures cool down and explicit reconnect clears the cooldown', async () => {
+  let starts = 0;
+  let available = false;
+  const server = http.createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const msg = JSON.parse(text);
+    if (msg.method === 'initialize') starts++;
+    if (!available) return res.writeHead(503).end();
+    if (msg.id == null) return res.writeHead(202).end();
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id, result: msg.method === 'initialize' ? { protocolVersion: '2025-06-18' } : { tools: [] },
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const remote = { url: 'http://127.0.0.1:' + server.address().port + '/mcp' };
+  const mcp = createMcpManager(baseConfig({ mcpServers: { remote } }));
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) await assert.rejects(mcp.listTools('remote'), /HTTP 503/);
+    await assert.rejects(mcp.listTools('remote'), { status: 503 });
+    assert.equal(starts, 3);
+    available = true;
+    mcp.invalidate('remote');
+    assert.deepEqual(await mcp.listTools('remote'), []);
+    assert.equal(starts, 4);
+  } finally { mcp.close(); server.close(); }
+});
+
+test('operator resolves a checked receipt and a definite rejection drops its pending marker', async () => {
+  const { pendingMutations, runMutation } = await import('../server/integrations/mutations.js');
+  const h = await startTestServer();
+  const config = { dataDir: h.dataDir };
+  const key = ['update-pr', 'mock', 'team', 'repository', 7];
+  let submits = 0;
+  const unreachable = async () => { submits++; throw new Error('unconfirmed write'); };
+  try {
+    await assert.rejects(runMutation(config, key, unreachable, { operation: 'merge-pr' }));
+    await assert.rejects(runMutation(config, key, unreachable), { status: 409 });
+    const [pending] = (await h.api('GET', '/api/integrations/mutations')).body.pending;
+    assert.equal(pending.operation, 'merge-pr');
+    const resolve = (body) => h.api('POST', '/api/integrations/mutations/' + pending.id + '/resolve', body);
+    assert.equal((await resolve({ revision: pending.revision, verified: false, outcome: 'rejected' })).status, 400);
+    assert.equal((await resolve({ revision: 'stale', verified: true, outcome: 'rejected' })).status, 409);
+    assert.equal((await resolve({ revision: pending.revision, verified: true, outcome: 'rejected' })).status, 200);
+    assert.equal(submits, 1, 'resolving a receipt never resubmits the operation');
+    await assert.rejects(runMutation(config, key, async () => {
+      throw Object.assign(new Error('permission denied before dispatch'), { mutationOutcome: 'rejected' });
+    }));
+    assert.deepEqual(pendingMutations(config), []);
+    const mcp = createMcpManager({ ...config, root: CODE_ROOT, mcpServers: {} });
+    await assert.rejects(runMutation(config, key, () => mcp.callTool('no-such-provider', 'merge')), { status: 404 });
+    assert.deepEqual(pendingMutations(config), [], 'a failed local preflight cannot leave a receipt blocked');
+    mcp.close();
+    assert.equal(await runMutation(config, key, async () => 'explicit next attempt'), 'explicit next attempt');
+  } finally { await h.close(); }
+});
+
+test('MCP attempt expiration and key purposes are deterministic', async () => {
+  const { makeMcpLease, validMcpLease, deriveMcpToken } = await import('../server/mcp-lease.js');
+  const lease = makeMcpLease({ now: 100, id: 'attempt-a', ttlMs: 20 });
+  assert.equal(validMcpLease(lease, 119), true);
+  assert.equal(validMcpLease(lease, 120), false);
+  assert.notEqual(deriveMcpToken('mock-key', 'session', lease.id), deriveMcpToken('mock-key', 'session', lease.id, 'bridge'));
+  assert.notEqual(deriveMcpToken('mock-key', 'session', lease.id), deriveMcpToken('mock-key', 'session', 'attempt-b'));
 });

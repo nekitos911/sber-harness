@@ -39,12 +39,13 @@
  *     with the user's ~/.gigacode/settings.json (verified live), same-name keys win; a `servers` key is ignored.
  *     The user's own servers are never copied there (the run file is above the workspace's settings): only those the
  *     harness adds or changes (config.mcpServers), see agentMcpServersFor.
- *   - stream-json is Qwen-Code / Claude style (test/fixtures/gigacode.*.ndjson): system/init, assistant, user
+ *   - stream-json is the system/init · assistant · user · result style (test/fixtures/gigacode.*.ndjson): system/init, assistant, user
  *     (tool results), stream_event (goal_state, ignored), result (usage = run total). Events with a non-null
  *     parent_tool_use_id belong to a built-in sub-agent and are tagged parentToolId (kept out of the main chat).
  * ============================================================================================
  */
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { CODE_ROOT } from './config.js';
@@ -53,7 +54,7 @@ import { writeAtomic } from './store.js';
 import { locate, resolveCommand } from './runner.js';
 
 // ---------------------------------------------------------------------------------------------
-// Tolerant stream-json normalizer: Claude-Code / Qwen-Code style (GigaCode, claude) and Gemini-CLI style.
+// Tolerant stream-json normalizer: the system/init · assistant · user · result style (GigaCode) and Gemini-CLI style.
 // ---------------------------------------------------------------------------------------------
 
 const asText = (v) => (typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v));
@@ -88,7 +89,7 @@ function contentText(c) {
 function tokens(o) {
   const u = o.usage || o.stats;
   if (!u) return {};
-  // Qwen/GigaCode report input_tokens including the cached part (total_tokens = in + out); Claude reports cache separately.
+  // GigaCode reports input_tokens including the cached part (total_tokens = in + out); usage-style B reports cache separately.
   const cache = u.total_tokens == null ? num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens) : 0;
   const tokensIn = num(u.input_tokens ?? u.input_token_count ?? u.prompt_token_count) + cache;
   const tokensOut = num(u.output_tokens ?? u.output_token_count ?? u.candidates_token_count);
@@ -96,15 +97,15 @@ function tokens(o) {
 }
 
 /**
- * Context size after one model step, from that step's usage. OpenAI style (GigaCode/Qwen/Gemini: input_tokens already
- * contains the cached part): input + output; Anthropic style (claude: cache reported separately): input + cache_read +
+ * Context size after one model step, from that step's usage. Usage-style A (GigaCode/Qwen/Gemini: input_tokens already
+ * contains the cached part): input + output; usage-style B (cache reported separately): input + cache_read +
  * cache_creation + output.
  */
-export function contextUsage(u, anthropic = false) {
+export function contextUsage(u, separateCache = false) {
   const input = num(u.input_tokens ?? u.prompt_token_count);
   const output = num(u.output_tokens ?? u.candidates_token_count);
   const cacheRead = num(u.cache_read_input_tokens);
-  const contextTokens = anthropic ? input + cacheRead + num(u.cache_creation_input_tokens) + output : input + output;
+  const contextTokens = separateCache ? input + cacheRead + num(u.cache_creation_input_tokens) + output : input + output;
   return { type: 'usage', contextTokens, input, output, cacheRead };
 }
 
@@ -119,7 +120,7 @@ export function normalize(o, state = {}) {
   }
   const body = [];
   switch (o.type) {
-    // --- Claude / Qwen style ---
+    // --- system/init · assistant · user · result style ---
     case 'system':
       if (o.subtype === 'init') {
         const strings = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.name)).filter((x) => typeof x === 'string') : []);
@@ -129,7 +130,7 @@ export function normalize(o, state = {}) {
           slashCommands: strings(o.slash_commands),
           mcpServers: Array.isArray(o.mcp_servers) ? o.mcp_servers.map((s) => ({ name: String(s.name), status: String(s.status) })) : [],
           agents: strings(o.agents),
-          version: o.qwen_code_version ?? o.claude_code_version ?? o.version ?? null,
+          version: o.qwen_code_version ?? o.agent_code_version ?? o.claude_code_version ?? o.version ?? null,
         });
       }
       break;
@@ -140,11 +141,11 @@ export function normalize(o, state = {}) {
         else if (b?.type === 'thinking' && b.thinking && !state.streamedText) body.push({ type: 'thought', text: b.thinking, delta: false });
         else if (b?.type === 'tool_use') {
           const call = unwrapToolCall(b.name, b.input);
-          body.push({ type: 'tool_call', id: String(b.id ?? ''), name: call.name, input: call.input ?? {} });
+          body.push({ type: 'tool_call', id: String(b.id ?? ''), name: call.name, input: call.input ?? {}, ...(b._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
         }
       }
       // the main agent's context after this step (a built-in sub-agent's steps are its own context)
-      if (o.message?.usage && !o.parent_tool_use_id) body.push(contextUsage(o.message.usage, state.usageStyle === 'anthropic'));
+      if (o.message?.usage && !o.parent_tool_use_id) body.push(contextUsage(o.message.usage, state.usageStyle === 'separate-cache' || state.usageStyle === 'anthropic'));
       break;
     }
     case 'user':
@@ -153,7 +154,7 @@ export function normalize(o, state = {}) {
       }
       break;
     case 'stream_event': {
-      // Claude --include-partial-messages deltas (the full `assistant` event that follows is then skipped);
+      // --include-partial-messages deltas (the full `assistant` event that follows is then skipped);
       // anything else (GigaCode goal_state) is ignored.
       const e = o.event || {};
       if (e.type === 'message_start') state.streamedText = false;
@@ -181,7 +182,7 @@ export function normalize(o, state = {}) {
     }
     case 'tool_use': {
       const call = unwrapToolCall(o.tool_name ?? o.name, o.parameters ?? o.input);
-      body.push({ type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name, input: call.input ?? {} });
+      body.push({ type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name, input: call.input ?? {}, ...(o._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
       break;
     }
     case 'tool_result':
@@ -231,6 +232,8 @@ function readSettings(file) {
   }
 }
 const workspaceSettings = (cwd) => (cwd ? readSettings(path.join(cwd, '.gigacode', 'settings.json')) : {});
+const settingsMcpNames = (settings) => Array.isArray(settings.mcpServers)
+  ? settings.mcpServers.filter((name) => typeof name === 'string') : Object.keys(settings.mcpServers || settings.mcp?.servers || {});
 /** The value at a dotted key («tools.exclude») of a settings object, as a list ([] when it is not one). */
 const listAt = (obj, key) => {
   const v = key.split('.').reduce((o, k) => o?.[k], obj);
@@ -256,7 +259,7 @@ export function runMcpNames({ settingsPath, cwd, userSettingsPath } = {}) {
   const ws = workspaceSettings(cwd);
   // the run file's list replaces the person's (mcpExclusion); a workspace adds its own
   const excluded = new Set([...(run.mcp?.excluded ?? [...(user.mcp?.excluded || []), ...(user.excludeMCPServers || [])]), ...(ws.mcp?.excluded || [])]);
-  return [...new Set([...Object.keys(user.mcpServers || {}), ...Object.keys(ws.mcpServers || {}), ...Object.keys(run.mcpServers || {})])]
+  return [...new Set([...settingsMcpNames(user), ...settingsMcpNames(ws), ...settingsMcpNames(run)])]
     .filter((n) => n === 'harness' || !excluded.has(n));
 }
 
@@ -300,19 +303,43 @@ function mcpExclusion(agentCfg, rest, cwd) {
  * (~/.gigacode/settings.json), the way the CLI sees them; config.mcpDisabled (or the server's own enabled: false) removes
  * one. The names travel along as `name`: the run settings override the user's definition by name, and its arguments win.
  */
+export function managedMcpDeny(config) {
+  const definitions = serverDefs(config);
+  const integrationOnly = Object.values(config.integrations || {}).map((entry) => entry?.server)
+    .filter((name) => name && definitions[name]?.agentEnabled !== true && !Object.hasOwn(config.agentMcpServers || {}, name));
+  return [...new Set([...(config.mcpDisabled || []), ...integrationOnly,
+    ...Object.keys(definitions).filter((name) => !definitions[name].managedEnabled || definitions[name].agentEnabled === false)])].filter((name) => name !== 'harness');
+}
+
+export function roleMcpExclusions(config, session) {
+  const policies = config.orchestration?.mcpRoleExclude || {};
+  const role = session.readOnly ? 'reviewer' : session.role;
+  const list = policies[role];
+  return Array.isArray(list) ? list.filter((name) => typeof name === 'string' && name !== 'harness') : [];
+}
+
+export function canRequestMcp(config, session, name) {
+  const agent = config.agents[session.agent];
+  const workspace = workspaceSettings(session.cwd);
+  const known = Object.hasOwn(serverDefs(config), name) || Object.hasOwn(config.agentMcpServers || {}, name) ||
+    settingsMcpNames(workspace).includes(name) || settingsMcpNames(readSettings(agent?.userSettingsPath || userSettingsFile())).includes(name);
+  return known && !managedMcpDeny(config).includes(name) && !roleMcpExclusions(config, session).includes(name) && !(agent?.mcpExclude || []).includes(name) &&
+    !userMcpExcluded(agent?.userSettingsPath).includes(name) && !listAt(workspace, 'mcp.excluded').includes(name);
+}
+
 export function agentMcpServersFor(config, { cliReadsFile = false } = {}) {
-  const skip = new Set(config.mcpDisabled || []);
+  const skip = new Set(managedMcpDeny(config));
   const fromFile = cliReadsFile ? serversFromFile(config).servers : {};
   const out = {};
   for (const [name, d] of Object.entries(serverDefs(config))) {
-    if (name === 'harness' || skip.has(name) || !d.enabled) continue;
+    if (name === 'harness' || skip.has(name) || !d.managedEnabled) continue;
     // the CLI reads that file itself and merges it as in a terminal (a workspace's .gigacode/settings.json over it): a
     // copy in the run file (system settings, above both) would only override the workspace — the run is not the CLI then
     if (fromFile[name] && !config.mcpServers?.[name]) continue;
-    const { name: _name, transport, url, enabled: _enabled, ...rest } = d;
+    const { name: _name, transport, url, enabled: _enabled, origin: _origin, conflict: _conflict, managed: _managed, managedEnabled: _managedEnabled, backendEnabled: _backendEnabled, agentEnabled: _agentEnabled, ...rest } = d;
     out[name] = { ...rest, name, ...(transport === 'http' ? { url } : {}) };
   }
-  return { ...out, ...(config.agentMcpServers || {}) };
+  return Object.fromEntries(Object.entries({ ...out, ...config.agentMcpServers }).filter(([name]) => name !== 'harness' && !skip.has(name)));
 }
 
 /** chatRecording false: the harness's own helper runs (model discovery, commit messages) leave no CLI chat record.
@@ -334,7 +361,7 @@ function toolExclusion(agentCfg, rest, names, cwd) {
   return { [head]: obj };
 }
 
-export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null }) {
+export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false }) {
   // `agents` (modelGrades/allowedGrades) is the HARNESS's own grade table: the CLI would validate every id against
   // its account catalogue and refuse to start on a mismatch. The harness picks the sub-agent model itself.
   const { permissions: _own, agents: _grades, mcpServers, ...rest } = agentCfg.settings || {};
@@ -343,10 +370,23 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
   // and `trust: true` on a stdio server denies every tool call headlessly.
   const harness = { ...harnessMcp };
   delete harness.trust;
-  const exclusion = mcpExclusion(agentCfg, rest, session?.cwd);
+  const coordinator = !!session?.workflowVerifier || !!session?.routingId || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
+  const recoveryExcluded = acpRecovery || coordinator ? [
+    ...Object.keys(agentMcpServers || {}),
+    ...Object.keys(mcpServers || {}),
+    ...Object.keys(readSettings(agentCfg.userSettingsPath || userSettingsFile()).mcpServers || {}),
+    ...Object.keys(workspaceSettings(session?.cwd).mcpServers || {}),
+  ].filter((name) => name !== 'harness') : [];
+  const deny = [...hardDeny, ...recoveryExcluded];
+  const exclusion = mcpExclusion(deny.length
+    ? { ...agentCfg, mcpExcludeKey: 'mcp.excluded', mcpExclude: [...deny, ...(agentCfg.mcpExclude || []), ...(rest.mcp?.excluded || [])] }
+    : agentCfg, rest, session?.cwd);
   // sub-agents through the harness (orchestration.subagents «harness»): the CLI's own `agent` tool is switched off, so
   // the agent cannot slip past the rule into an invisible, sandboxed built-in sub-agent (agents.<id>.toolsExcludeKey)
-  const blocked = noBuiltinAgent ? toolExclusion(agentCfg, rest, ['agent'], session?.cwd) : {};
+  const denied = session?.workflowVerifier ? ['agent', 'fork', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
+    : coordinator ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory'] : noBuiltinAgent ? ['agent', 'fork'] : [];
+  const blocked = denied.length ? toolExclusion(noBuiltinAgent && agentCfg.launcher === 'gigacode'
+    ? { ...agentCfg, toolsExcludeKey: 'tools.exclude' } : agentCfg, rest, denied, session?.cwd) : {};
   return {
     ...rest,
     ...blocked,
@@ -354,7 +394,7 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     ...(agentCfg.autoSandbox ? { tools: { ...rest.tools, ...blocked.tools, sandbox: agentCfg.autoSandbox } } : {}),
     chatRecording,
     mcpServers: {
-      ...agentMcpServers,
+      ...(!acpRecovery && !coordinator && Object.fromEntries(Object.entries(agentMcpServers || {}).filter(([name]) => !hardDeny.includes(name)))),
       harness: { ...harness, timeout: harnessTimeoutMs }, // worker_run waits for a whole sub-agent run
     },
     ...exclusion, // last: rest may already carry that top-level key (e.g. mcp.excluded) and must not win
@@ -499,11 +539,30 @@ export function resolveGigacode(agentCfg) {
 const INCLUDE_FLAG = '--include-directories'; // the headless form of the interactive /dir add
 
 /**
- * The id the GigaCode CLI takes for `--model`: without the context suffix. `/models` and the CLI's own catalogue list
+ * The id the GigaCode CLI takes for `--model`: without the context suffix. The `/model` menu labels rows
  * `DeepSeek-V4.1-Flash-1017-262k`, the backend knows the model as `DeepSeek-V4.1-Flash-1017`, and an id with the suffix
  * kills the process at start ("not present in the current backend catalogue") — headless turns and ACP alike.
  */
 const cliModel = (defaults, model) => (model && defaults.stripModelSuffix ? String(model).replace(/-\d+[km]$/i, '') : model);
+
+/**
+ * The folders a custom command may live in, in the CLI's own order: the project's `<cwd>/.gigacode/commands` (and those of
+ * the folders above it, as GigaCode looks) first, then the user's `~/.gigacode/commands`; agents.<id>.commandsDir in between.
+ * The walk above cwd stops at the repository root (the CLI's limit) and, outside a repository, at the user's home.
+ */
+export function commandDirs(cwd, home = null, commandsDir = null) {
+  const explicit = commandsDir?.replace(/^~(?=[\\/]|$)/, os.homedir());
+  if (!home) return explicit ? [explicit] : [];
+  const nested = [];
+  // the CLI looks for a project's commands by an absolute cwd; a relative one keeps its own folder only
+  for (let d = path.resolve(cwd); d && path.isAbsolute(cwd); d = path.dirname(d) === d ? null : path.dirname(d)) {
+    nested.push(path.join(d, home, 'commands'));
+    if (home.startsWith('.') ? isGitRoot(d) : d === os.homedir()) break;
+  }
+  return [...nested, explicit, path.join(os.homedir(), home, 'commands')].filter(Boolean);
+}
+
+const isGitRoot = (d) => { try { fs.statSync(path.join(d, '.git')); return true; } catch { return false; } };
 
 /**
  * The approval mode the CLI is given. GigaCode headless rejects `auto` without an action sandbox ("Auto approval is
@@ -520,8 +579,13 @@ export const READ_ONLY_ALLOWED_TOOLS = ['git status', 'git diff', 'git log', 'gi
 
 export const FULL_ACCESS_MODES = ['auto', 'auto-full'];
 
+export function routedApprovalMode(mode) {
+  return !mode || mode === 'auto-edit' || FULL_ACCESS_MODES.includes(mode) ? 'default' : mode;
+}
+
 /** The turn's allow-list: the agent's list (auto-edit/default turns) + the chat's + one-turn grants, deduplicated. */
 function allowedList(defaults, { session, agentCfg }) {
+  if (session.routingId || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
   const mode = cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode);
   const agentList = session.readOnly ? READ_ONLY_ALLOWED_TOOLS : agentCfg.allowedTools ?? defaults.allowedTools ?? [];
   // auto+sandbox needs none (the CLI asks nobody there), plan only reads. No `*` shorthand: whether GigaCode takes it is
@@ -601,6 +665,17 @@ function geminiFamily(id, defaults, resolve) {
     prepare(ctx) {
       writeAtomic(ctx.settingsPath, JSON.stringify(sessionSettings(ctx), null, 2));
     },
+    mcpRevision(ctx) {
+      const { mcp, mcpServers: { harness, ...run } } = sessionSettings(ctx);
+      const user = readSettings(ctx.agentCfg.userSettingsPath || userSettingsFile());
+      const workspace = workspaceSettings(ctx.session?.cwd);
+      const inputs = [
+        ctx.noBuiltinAgent, mcp, run, harness.timeout, ctx.mcpTimeoutMs,
+        user.mcpServers, user.mcp, user.excludeMCPServers,
+        workspace.mcpServers, workspace.mcp, workspace.excludeMCPServers,
+      ];
+      return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+    },
     mcpNames: (ctx) => runMcpNames({ settingsPath: ctx.settingsPath, cwd: ctx.session?.cwd, userSettingsPath: ctx.agentCfg.userSettingsPath }),
     parse: normalize,
   };
@@ -629,15 +704,16 @@ const claude = {
   prepare({ mcpConfigPath, harnessMcp, agentMcpServers }) {
     writeAtomic(mcpConfigPath, JSON.stringify({ mcpServers: { ...agentMcpServers, harness: harnessMcp } }, null, 2));
   },
-  parse: (o, state = {}) => normalize(o, Object.assign(state, { usageStyle: 'anthropic' })),
+  parse: (o, state = {}) => normalize(o, Object.assign(state, { usageStyle: 'separate-cache' })),
 };
 
 /**
- * «/name args» the way the CLI's interactive mode sends it: the text of the command file — <cwd>/<home>/commands/<name>.md
- * (the project's own) first, then agents.<id>.commandsDir, then ~/<home>/commands — frontmatter dropped, {{args}} /
- * $ARGUMENTS replaced by the arguments; a command without them gets the arguments at its own «Задача:» line, or after the
- * text when it has no such line (VERIFY: GigaCode's own rule). «a:b» is <dir>/a/b.md. null = the CLI handles it itself: no
- * such file (a built-in command, a skill), a .toml one, or shell / file injections (!{…}, @{…}) the harness does not run.
+ * «/name args» the way the CLI's interactive mode sends it: the text of the command file — the project's
+ * <cwd|ancestor>/.gigacode/commands/<name>.md first, then agents.<id>.commandsDir, then ~/.gigacode/commands — frontmatter
+ * dropped, {{args}} / $ARGUMENTS replaced by the arguments; a command without them gets the arguments at its own
+ * «Задача:» line, or after the text when it has no such line (VERIFY: GigaCode's own rule). «a:b» is <dir>/a/b.md. null =
+ * the CLI handles it itself: no such file (a built-in command, a skill), a .toml one, or shell / file injections
+ * (!{…}, @{…}) the harness does not run.
  * → { name, file, text }
  */
 export function expandCommand(prompt, { cwd, home = null, commandsDir = null }) {
@@ -647,8 +723,7 @@ export function expandCommand(prompt, { cwd, home = null, commandsDir = null }) 
   const args = prompt.slice(m[0].length).trim();
   const rel = `${name.split(':').join(path.sep)}.md`;
   // the project's own command first, then the agent's folder: a commandsDir set in the settings must not hide it
-  const dirs = [cwd && home && path.join(cwd, home, 'commands'), commandsDir?.replace(/^~(?=[\\/]|$)/, os.homedir()), home && path.join(os.homedir(), home, 'commands')];
-  const file = dirs.filter(Boolean).map((d) => path.join(d, rel)).find((f) => fs.existsSync(f));
+  const file = commandDirs(cwd, home, commandsDir).map((d) => path.join(d, rel)).find((f) => fs.existsSync(f));
   if (!file) return null;
   const body = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(\r?\n|$)/, '');
   if (/!\{|@\{/.test(body)) return null;
@@ -665,6 +740,15 @@ export function expandCommand(prompt, { cwd, home = null, commandsDir = null }) 
 // (test/fixtures/gigacode.slash.ndjson). The harness preamble behind it («find the harness tools first») once took that
 // first step's place and the command never ran: this line goes between the command and the preamble.
 const commandHint = (name) => `[harness] Это сообщение — команда /${name}. Если её инструкций ещё нет выше в твоём контексте, твой первый шаг — загрузить её инструментом skill ({"skill":"${name}"}) и дальше работать по ней. Справка харнеса ниже её не заменяет: инструменты harness ищи, когда они понадобятся.`;
+
+function gigacodeFollowup(method, params) {
+  if (method !== 'qwen/notify/session/prompt-suggestion') return;
+  if (params?.v !== 1) return null;
+  const { sessionId, promptId, suggestion } = params;
+  if (typeof sessionId !== 'string' || !sessionId.trim() || typeof promptId !== 'string' || !promptId.trim()
+    || typeof suggestion !== 'string' || !suggestion.trim() || suggestion.length > 500) return null;
+  return { sessionId, promptId, text: suggestion };
+}
 
 const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
@@ -687,7 +771,8 @@ const gigacodeLauncher = () => {
     commandsHome: '.gigacode',
   }, (cfg) => resolveGigacode(cfg));
   // a family launcher already has env/envKeys of its own: these replace them
-  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys };
+  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpFollowupMinTurns: 2,
+    acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
   return Object.assign(base, own);
 };
 
@@ -705,5 +790,6 @@ export const launchers = {
     contextCommand: '/context', // answers with a fixed breakdown, like GigaCode
     allowedToolsFlag: '--allowed-tools', // the mock behaves like GigaCode
     commandHint,
+    commandsHome: '.gigacode',
   }),
 };

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 // chat.steerAfterMs: a person's message does not wait for a step that only waits for sub-agents.
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -8,7 +9,10 @@ import { steerNotice, STEER_NOTICE } from '../server/steer.js';
 const root = tmpDir();
 const repo = makeRepo(path.join(root, 'repo'));
 const steerMs = 1500;
-const h = await startTestServer({ chat: { steerAfterMs: steerMs } });
+const agentsDir = path.join(root, 'profiles');
+fs.mkdirSync(agentsDir);
+fs.writeFileSync(path.join(agentsDir, 'Explore.md'), '---\napprovalMode: plan\ntools:\n  - read_file\n---\nRead-only exploration.\n');
+const h = await startTestServer({ chat: { steerAfterMs: steerMs }, agents: { mock: { agentsDir } } });
 const state = async () => (await h.api('GET', '/api/state')).body;
 const chat = async (sid) => (await state()).sessions.find((s) => s.id === sid);
 
@@ -101,4 +105,19 @@ test('a step working by itself is never cut: the message comes right after it', 
   assert.equal(msgs.some((m) => m.text === 'Остановлено пользователем'), false);
   assert.ok(msgs.some((m) => m.kind === 'assistant' && m.text.includes('Done.')), 'its own step ran to the end');
   await waitFor(async () => (await chat(main.id)).status !== 'running', { timeout: 20000, what: 'main settled' });
+});
+
+test('reports from multiple agents wait behind the coordinator’s ordinary work', async () => {
+  const main = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#hang 5000' })).body;
+  await waitFor(async () => (await chat(main.id))?.pid, { what: 'coordinator process' });
+  const calls = await Promise.all(['one', 'two', 'three', 'four', 'five'].map((name) =>
+    h.api('POST', '/api/agent/agent', { subagent_type: 'Explore', prompt: '#done ' + name, run_in_background: true }, { 'x-harness-session': main.id })));
+  assert.ok(calls.every((response) => response.status === 200), JSON.stringify(calls));
+  for (const { body } of calls) assert.equal((await chat(body.sessionId)).readOnly, true);
+  const result = await waitFor(async () => {
+    const { body } = await h.api('GET', '/api/sessions/' + main.id + '/messages');
+    return calls.every(({ body: child }) => body.some((m) => m.kind === 'user' && m.from === child.sessionId)) && body;
+  }, { timeout: 25000, what: 'all five reports' });
+  assert.ok(result.some((message) => message.turn === 1 && message.kind === 'assistant' && message.text.includes('Done.')));
+  assert.ok(!result.some((message) => message.text.includes(STEER_NOTICE)));
 });

@@ -30,7 +30,7 @@ test('summary: plurals, distinct files, tense', () => {
     msg('mcp__x__a', {}), msg('mcp__x__b', {}), msg('mcp__y__c', {}),
     msg('read_file', { absolute_path: '/r/b.js' }), msg('read_file', { absolute_path: '/r/c.js' }),
   ]
-  assert.equal(toolRunSummary(run, true), 'Редактирует 1 файл, выполняет 11 команд, использует 3 интеграции и читает 2 файла')
+  assert.equal(toolRunSummary(run, true), 'Редактирует 1 файл, выполняет 11 команд, делает 3 вызова MCP и читает 2 файла')
   const helpers = [{ id: 'a', tool: { name: 'mcp__harness__agent', input: {} } }, { id: 'b', tool: { name: 'harness.worker_run', input: {} } }] as never[]
   assert.equal(toolRunSummary(helpers, false), 'Запустил 2 субагента')
   assert.equal(toolRunSummary([msg('glob', {})], false), 'Сделал 1 поиск')
@@ -58,4 +58,35 @@ test('a background run of the built-in agent: its id and output file from the an
   const out = `Background agent launched successfully. task_id: Explore-1e07b28f (internal ID — do not mention to the user. Use send_message to continue this agent, or task_stop to cancel.) The agent is working in the background. You will be notified automatically when it completes. Do not duplicate this agent's work — avoid working with the same files or topics it is using. Work on non-overlapping tasks, or briefly tell the user what you launched and end your response. output_file: ${file} If asked, you can check progress before completion by using read_file or run_shell_command tail on the output file.`
   assert.deepEqual(backgroundRun(out), { taskId: 'Explore-1e07b28f', outputFile: file })
   assert.equal(backgroundRun('Готово: найдено 3 места'), null)
+})
+
+test('shell details use an explicit result, never stdout or the next call for timing', async () => {
+  const { shellDetails } = await import('./toolRun.ts')
+  const call = (output: string, extra = {}) => ({ id: 'tool', name: 'run_shell_command', input: { command: 'npm test' }, output, status: 'ok' as const, ...extra })
+  assert.deepEqual(shellDetails(call('test output\nExit Code: 0')), { output: 'test output\nExit Code: 0', status: 'ok' })
+  const framed = 'Command: npm test\nDirectory: (root)\nOutput: suite failed\nError: (none)\nExit Code: 7\nSignal: (none)\nProcess Group PGID: (none)'
+  assert.deepEqual(shellDetails(call(framed)), { output: 'suite failed', status: 'error', exitCode: 7 })
+  assert.equal(shellDetails(call('done', { durationMs: 125 })).durationMs, 125)
+  assert.equal(shellDetails(call(framed.replace('npm test', 'pwd'))).exitCode, undefined)
+})
+
+test('tool display masks credentials without obscuring ordinary arguments', async () => {
+  const { safeToolInput, safeToolText, shellCommand } = await import('./toolRun.ts')
+  const input = safeToolInput({ ticket: 'QA-12', headers: { authorization: 'synthetic secret', 'X-Api-Key': 'secret2' }, password: 'secret3' })
+  assert.match(input, /QA-12/)
+  assert.doesNotMatch(input, /synthetic secret|secret2|secret3/)
+  assert.deepEqual(runImages([msg('mcp__fixture__lookup', { token: 'private.png' })]), [])
+  assert.equal(shellCommand({ cmd: '  git status\n  git log' }), '  git status\n  git log')
+  assert.doesNotMatch(safeToolText('tool --token=value123 https://u:p@fixture.test'), /value123|u:p/)
+})
+
+test('mixed summaries count equivalent paths once and count individual MCP calls', () => {
+  const calls = [
+    msg('write_file', { path: 'src/alpha.ts' }),
+    msg('replace', { path: 'D:\\Repo\\src\\ALPHA.ts' }),
+    msg('replace', { path: './src/beta.ts' }),
+    msg('read_many_files', { paths: ['./src/gamma.ts', 'D:/Repo/src/gamma.ts'] }),
+    msg('mcp__fixture__lookup', {}), msg('mcp__fixture__lookup', {}),
+  ]
+  assert.equal(toolRunSummary(calls, false, 'D:/Repo'), 'Отредактировал 2 файла, сделал 2 вызова MCP и прочитал 1 файл')
 })

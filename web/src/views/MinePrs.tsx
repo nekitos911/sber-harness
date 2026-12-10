@@ -1,18 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { Bot, Ellipsis, ExternalLink, FolderGit2, GitMerge, GitPullRequest, ListFilter, MessageSquare, PanelRight, RefreshCw, Search, TriangleAlert, XCircle } from 'lucide-react'
-import { openPr, openTask, useFeature, useStore } from '../store'
-import { PrPage, prAction, prStanding, REVIEW_ICON, REVIEW_TIP, usePrWork } from './PrPage'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { Bot, Ellipsis, ExternalLink, FolderGit2, GitMerge, GitPullRequest, ListFilter, MessageSquare, PanelRight, Search, TriangleAlert, XCircle } from 'lucide-react'
+import { getState, openPr, openTask, useFeature, useStore } from '../store'
+import { useVisibleRefresh } from '../lib/useVisibleRefresh'
+import { PrPage, pendingYourReview, prAction, prStanding, REVIEW_ICON, REVIEW_TIP, usePrWork } from './PrPage'
 import { ErrorBoundary } from '../components/ErrorBoundary'
-import { loadPrsMine, prsKey, type PrItem, type PrScope, type PrState } from '../lib/prsMine'
+import { ConnectPullRequests } from '../components/ConnectPullRequests'
+import { loadPrsMine, prActionBlock, prsKey, type PrItem, type PrScope, type PrState } from '../lib/prsMine'
 import { activePrFilters, filterPrs, NO_PR_FILTERS, prFilterOptions, type PrFilters } from '../lib/prFilter'
 import { openPrSettings } from '../lib/pr'
+import { prIdentity } from '../lib/prStateModel'
 import { ago, plural, reviewKind } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { useNow } from '../lib/useNow'
 import { loadWorktreesOf } from '../ws'
 import { Skeleton } from '../components/bits'
 import { PrGlyph } from '../components/PrChip'
-import { Button, Disclosure, Menu, MenuButton, Segmented, type MenuItem } from '../components/ui'
+import { Button, Disclosure, Menu, MenuButton, RefreshButton, Segmented, type MenuItem } from '../components/ui'
+
+let prListScroll = 0
 
 const stop = (e: MouseEvent) => e.stopPropagation()
 
@@ -42,18 +47,25 @@ export function MinePrs() {
   const cached = useStore((s) => s.prsMine[key])
   const data = active === false ? 'off' : cached
   const now = useNow()
-  const [refreshing, setRefreshing] = useState(false)
-  useEffect(() => { if (active !== false) loadPrsMine(scope, cached === 'off', state) }, [scope, state, active])
-  useEffect(() => { if (refreshing && data && typeof data === 'object' && !('error' in data)) setRefreshing(false) }, [data, refreshing])
-  const refresh = () => { setRefreshing(true); loadPrsMine(scope, true, state) }
+  const refreshing = useStore((s) => !!s.prsLoading[key])
+  const refresh = () => loadPrsMine(scope, true, state)
   // the PR page over the list (store view): the list stays mounted under it, its filters and scroll kept
   const sel = useStore((s) => (s.view.kind === 'screen' && s.view.detail?.kind === 'pr' ? s.view.detail.pr : null))
-  const [query, setQuery] = useState('')
-  const [filters, setFilters] = useState<PrFilters>(NO_PR_FILTERS)
+  useVisibleRefresh(active !== false && !sel ? key : null, () => {
+    const prior = getState().prsMine[key]
+    if (prior && typeof prior === 'object' && 'at' in prior && Date.now() - prior.at < 60_000) return
+    loadPrsMine(scope, true, state)
+  })
+  const [query, setQueryState] = useState(() => loadDraft<string>('prs:query') ?? '')
+  const setQuery = (value: string) => { setQueryState(value); saveDraft('prs:query', value || null) }
+  const [filters, setFiltersState] = useState<PrFilters>(() => loadDraft<PrFilters>('prs:filters') ?? NO_PR_FILTERS)
+  const setFilters = (value: PrFilters) => { setFiltersState(value); saveDraft('prs:filters', activePrFilters(value) ? value : null) }
   const [filtersOpen, setFiltersOpen] = useState(false)
   const filtersRef = useRef<HTMLButtonElement>(null)
 
   const list = data && typeof data === 'object' && 'items' in data ? data : null
+  const scroll = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = prListScroll }, [!!list])
   const repoErrors = (list?.errors ?? []).filter((e): e is { repo: string; error: string } => !!e.repo)
   const all = useMemo(() => [...(list?.items ?? [])].sort((a, b) => b.updatedAt - a.updatedAt), [list])
   const rows = useMemo(() => filterPrs(all, query, filters), [all, query, filters])
@@ -80,10 +92,10 @@ export function MinePrs() {
   const scopes = [
     ...(filtersOn ? [{ value: 'all' as const, label: 'Все', hint: 'Все PR зарегистрированных репозиториев' }] : []),
     { value: 'mine' as const, label: 'Мои', hint: 'Мои PR во всех репозиториях' },
-    ...(filtersOn ? [{ value: 'review' as const, label: 'На ревью', hint: 'PR, где вы в ревьюерах' }] : []),
+    ...(filtersOn ? [{ value: 'review' as const, label: 'Я в ревьюерах', hint: 'PR, где вам назначено ревью' }] : []),
     { value: 'tracked' as const, label: 'По задачам', hint: 'PR веток задач и рабочих деревьев harness' },
   ]
-  const whose = scope === 'mine' ? 'Ваши PR во всех репозиториях' : scope === 'review' ? 'PR, где вы в ревьюерах,' : scope === 'tracked' ? 'PR веток задач' : 'PR зарегистрированных репозиториев'
+  const whose = scope === 'mine' ? 'Ваши PR во всех репозиториях' : scope === 'review' ? 'PR с вашим ревью' : scope === 'tracked' ? 'PR веток задач' : 'PR зарегистрированных репозиториев'
 
   return (
     <>
@@ -94,8 +106,9 @@ export function MinePrs() {
         {(scope === 'mine' || scope === 'review') && list?.me && <span className="muted">как <span className="mono">{list.me}</span>{list.meSource === 'os' && <> (имя пользователя ОС, <button type="button" className="link" onClick={openPrSettings}>уточнить</button>)</>}</span>}
         <span className="grow" />
         {list && <span className="muted num">обновлено {ago(list.at, now)}</span>}
-        {data !== 'off' && <Button size="sm" variant="ghost" icon={<RefreshCw className={refreshing ? 'spinner' : undefined} />} disabled={refreshing} onClick={refresh}>Обновить</Button>}
+        {data !== 'off' && <RefreshButton busy={refreshing} onClick={refresh} tip="Обновить список пулл-реквестов" />}
       </header>
+      {list?.refreshError && <p className="banner" role="status">Не удалось обновить PR. Показан предыдущий список. {list.refreshError}</p>}
       {data !== 'off' && (
         <div className="prs-toolbar">
           {filtersOn && <Segmented size="sm" label="Статус PR" value={state} onChange={setPrState} options={STATES} />}
@@ -113,21 +126,15 @@ export function MinePrs() {
       {data === undefined || data === null ? (
         <div className="prs-list"><Skeleton rows={6} label="Загрузка PR…" /></div>
       ) : data === 'off' ? (
-        <div className="empty">
-          <GitPullRequest className="empty-icon" aria-hidden />
-          <h2>PR-интеграция не настроена</h2>
-          <p>Подключите MCP-сервер sourcecontrol, и здесь появятся ваши PR во всех репозиториях: статус, ревьюеры, конфликты.</p>
-          <Button variant="primary" onClick={openPrSettings}>Настроить</Button>
-        </div>
+        <ConnectPullRequests />
       ) : 'error' in data ? (
         <div className="empty">
           <TriangleAlert className="empty-icon" aria-hidden />
           <h2>Не удалось получить PR</h2>
-          <p className="mono">{data.error}</p>
-          <Button onClick={refresh}>Повторить</Button>
+          <Disclosure summary="Технические подробности"><p className="mono">{data.error}</p></Disclosure>
         </div>
       ) : (
-        <div className="prs-list">
+        <div ref={scroll} onScroll={(e) => { prListScroll = e.currentTarget.scrollTop }} className="prs-list">
           {all.length === 0 && repoErrors.length > 0 && (
             <div className="empty">
               <TriangleAlert className="empty-icon" aria-hidden />
@@ -160,7 +167,7 @@ export function MinePrs() {
                 <span role="columnheader">Обновлено</span>
                 <span role="columnheader" aria-label="Действие" />
               </div>
-              {rows.map((it) => <PrRow key={it.url ?? `${it.repo}#${it.index}`} it={it} now={now} />)}
+              {rows.map((it) => <PrRow key={it.url ?? `${it.repo}#${it.index}`} it={it} now={now} viewer={list?.me} />)}
             </div>
           )}
           {repoErrors.length > 0 && (
@@ -171,14 +178,20 @@ export function MinePrs() {
         </div>
       )}
     </div>
-    {sel && <ErrorBoundary area="страницу PR"><PrPage key={`${sel.repo}#${sel.index}`} pr={sel} /></ErrorBoundary>}
+    {sel && <ErrorBoundary area="страницу PR"><PrPage key={`${sel.repo}#${sel.index}`} pr={sel} viewer={list?.me} /></ErrorBoundary>}
     </>
   )
 }
 
-function PrRow({ it, now }: { it: PrItem; now: number }) {
+function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string | null }) {
   const work = usePrWork(it)
-  const actionsOn = useFeature('pr-actions') && !!it.workspaceId && it.state === 'open'
+  const connected = useStore((state) => state.conn === 'open')
+  const exact = useStore((s) => s.prsExact[prIdentity(it)])
+  const exactOn = useFeature('pr-exact-status')
+  const actionsOn = useFeature('pr-actions') && exactOn && !!it.workspaceId && it.state === 'open'
+  const blocked = !connected ? 'Нет связи с сервером.' : prActionBlock(it, exact)
+  const pending = exact ? exact.mutation : it.mutation
+  const status = pending === 'pending' ? 'Операция выполняется' : pending === 'unknown' || exact?.error ? 'Статус не подтверждён' : null
   const st = prStanding(it)
   const browse = () => window.open(it.url, '_blank', 'noopener,noreferrer')
   // newer servers: the row opens the PR here (its diff, comments); the menu opens it in the browser
@@ -190,10 +203,10 @@ function PrRow({ it, now }: { it: PrItem; now: number }) {
     ...(it.taskId ? [{ label: `Задача ${it.taskKey ?? it.taskId}`, icon: <FolderGit2 />, onSelect: () => openTask(it.taskId!) }] : []),
     ...(actionsOn ? [
       {
-        label: `Влить в ${it.base}`, icon: <GitMerge />, divider: true, disabled: it.mergeable === false, onSelect: () => prAction(it, 'merge'),
-        tip: it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить',
+        label: `Влить в ${it.base}`, icon: <GitMerge />, divider: true, disabled: !!blocked || it.mergeable === false, onSelect: () => prAction(it, 'merge'),
+        tip: blocked ?? (it.mergeable === false ? 'Конфликт с базовой веткой: сначала разрешите его' : st.k === 'approved' ? undefined : 'Ревью ещё не завершено: сервис может не дать влить'),
       },
-      { label: 'Закрыть без вливания…', icon: <XCircle />, danger: true, onSelect: () => prAction(it, 'decline') },
+      { label: 'Закрыть без вливания…', icon: <XCircle />, danger: true, disabled: !!blocked, tip: blocked ?? undefined, onSelect: () => prAction(it, 'decline') },
     ] : []),
   ]
   return (
@@ -205,7 +218,7 @@ function PrRow({ it, now }: { it: PrItem; now: number }) {
         <span className="pr-row-meta">
           {it.author && <span>{it.author}</span>}
           <span>{it.repo}</span>
-          <span className="mono">{it.head} → {it.base}</span>
+          <span className="mono" data-tip={`${it.head} → ${it.base}`} data-tip-trunc>{it.head} → {it.base}</span>
           {it.taskId && <button type="button" className="chip chip-mono" onClick={(e) => { stop(e); openTask(it.taskId!) }} data-tip="Открыть задачу">{it.taskKey ?? it.taskId}</button>}
           {it.sessionId && <span className="chip pr-agent" data-tip="PR создал агент в harness"><Bot aria-hidden />агент</span>}
         </span>
@@ -217,7 +230,10 @@ function PrRow({ it, now }: { it: PrItem; now: number }) {
           return <span key={r.name} className="chip pr-reviewer" data-k={k} data-tip={`${r.name}: ${REVIEW_TIP[k]} (${r.status})`}><Icon aria-hidden />{r.name}</span>
         }) : <span className="muted">нет</span>}
       </span>
-      <span role="cell"><span className="pr-standing" data-k={st.k}>{st.label}</span></span>
+      <span role="cell" className="pr-standing-cell">
+        {pendingYourReview(it, viewer) && <span className="pr-review-for-you">Нужно ваше ревью</span>}
+        <span className="pr-standing" data-k={status ? 'none' : st.k}>{status ?? st.label}</span>
+      </span>
       <span role="cell" className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>{ago(it.updatedAt, now)}</span>
       <span role="cell" className="pr-actions" onClick={stop} onKeyDown={(e) => e.stopPropagation()}>
         {/* only the way back to the work behind the PR: opening the PR itself is the row's own click */}

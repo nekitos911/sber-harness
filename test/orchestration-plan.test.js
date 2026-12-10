@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
+
+const makeNode = (id, dependencies = []) => ({ id, dependencies, goal: id, acceptance: ['checks'], workspaceId: 'ws', access: 'read' });
+const specs = [makeNode('a'), makeNode('b'), makeNode('c', ['a', 'b'])];
+
+test('plans reject unknown dependencies, cyclic graphs, and unknown workspaces', () => {
+  const workspace = (id) => id === 'ws';
+  assert.throws(() => validatePlan([makeNode('a', ['missing'])], workspace), { status: 400 });
+  assert.throws(() => validatePlan([makeNode('a', ['b']), makeNode('b', ['a'])], workspace), { status: 400 });
+  assert.throws(() => validatePlan(specs, () => false), { status: 400 });
+  assert.deepEqual(validatePlan(specs, workspace).map((node) => node.id), ['a', 'b', 'c']);
+});
+
+test('one dispatch per attempt; dependencies wait for both accepted results', async () => {
+  const starts = [];
+  const scheduler = createScheduler({
+    records: {}, save() {}, allowedWorkspace: () => true,
+    async launch(owner, node) { starts.push(node.id); return node.id + '-sid'; },
+  });
+  const plan = scheduler.submit('owner', specs);
+  assert.equal(scheduler.submit('owner', specs), plan);
+  await scheduler.drain();
+  assert.deepEqual(starts, ['a', 'b']);
+  const a = plan.nodes[0];
+  const b = plan.nodes[1];
+  assert.throws(() => scheduler.settle({ planId: plan.id, nodeId: 'a', attemptId: 'old', sessionId: 'a-sid', outcome: 'accepted' }), { status: 409 });
+  scheduler.settle({ planId: plan.id, nodeId: 'a', attemptId: a.attemptId, sessionId: 'a-sid', outcome: 'accepted' });
+  await scheduler.drain();
+  assert.deepEqual(starts, ['a', 'b']);
+  scheduler.settle({ planId: plan.id, nodeId: 'b', attemptId: b.attemptId, sessionId: 'b-sid', outcome: 'accepted' });
+  await scheduler.drain();
+  assert.deepEqual(starts, ['a', 'b', 'c']);
+});
+
+test('a revised plan preserves unchanged accepted nodes and reopens affected descendants', async () => {
+  const starts = [];
+  const scheduler = createScheduler({
+    records: {}, save() {}, allowedWorkspace: () => true,
+    async launch(owner, node) { starts.push(node.id); return node.id + '-sid'; },
+  });
+  const plan = scheduler.submit('owner', specs);
+  await scheduler.drain();
+  for (const id of ['a', 'b']) {
+    const node = plan.nodes.find((n) => n.id === id);
+    scheduler.settle({ planId: plan.id, nodeId: id, attemptId: node.attemptId, sessionId: node.sessionId, outcome: 'accepted' });
+  }
+  await scheduler.drain();
+  const c = plan.nodes.find((node) => node.id === 'c');
+  const update = [specs[0], { ...specs[1], goal: 'updated B' }, specs[2]];
+  assert.throws(() => scheduler.revise('owner', 1, update), { status: 409 });
+  scheduler.settle({ planId: plan.id, nodeId: 'c', attemptId: c.attemptId, sessionId: c.sessionId, outcome: 'cancelled' });
+  scheduler.revise('owner', 1, update);
+  await scheduler.drain();
+  assert.equal(plan.revision, 2);
+  assert.deepEqual(starts, ['a', 'b', 'c', 'b']);
+  assert.equal(plan.nodes[0].state, 'accepted');
+  assert.equal(plan.nodes[2].state, 'pending');
+});
+
+test('a failed dispatch checkpoint prevents side effects', async () => {
+  let checkpoints = 0;
+  let launches = 0;
+  const scheduler = createScheduler({
+    records: {}, save() {}, allowedWorkspace: () => true,
+    checkpoint() { if (++checkpoints > 1) throw new Error('disk busy'); },
+    async launch() { launches++; },
+  });
+  const plan = scheduler.submit('owner', [makeNode('a')]);
+  await scheduler.drain();
+  assert.equal(launches, 0);
+  assert.equal(plan.nodes[0].state, 'blocked');
+  assert.equal(plan.nodes[0].reason, 'disk busy');
+});
+
+test('restart during dispatch fences the unknown attempt and keeps independent nodes', async () => {
+  const starts = [];
+  const records = {};
+  const initial = createScheduler({ records, save() {}, allowedWorkspace: () => true, launch: () => new Promise(() => {}) });
+  const plan = initial.submit('owner', specs);
+  plan.nodes[0].state = 'dispatching';
+  plan.nodes[0].attemptId = 'prior';
+  const disk = structuredClone(records);
+  const restored = createScheduler({ records: disk, save() {}, allowedWorkspace: () => true,
+    async launch(owner, node) { starts.push(node.id); return node.id + '-sid'; },
+  });
+  restored.recover();
+  await restored.drain();
+  assert.deepEqual(starts, ['b']);
+  assert.equal(disk[plan.id].nodes[0].state, 'blocked');
+  assert.equal(disk[plan.id].nodes[2].state, 'blocked');
+});
+
+test('an accepted dependency with an unreleased execution lease does not consume an attempt', async () => {
+  const starts = [];
+  let writerReleased = false;
+  const scheduler = createScheduler({
+    records: {}, save() {}, allowedWorkspace: () => true,
+    canLaunch: (_node, dependencies) => writerReleased || dependencies.length === 0,
+    async launch(_owner, node) { starts.push(node.id); return node.id + '-sid'; },
+  });
+  const plan = scheduler.submit('owner', [{ ...makeNode('writer'), access: 'write' }, makeNode('reader', ['writer'])]);
+  await scheduler.drain();
+  const [writer, reader] = plan.nodes;
+  scheduler.settle({ planId: plan.id, nodeId: writer.id, attemptId: writer.attemptId, sessionId: writer.sessionId, outcome: 'accepted' });
+  await scheduler.drain();
+  assert.equal(reader.state, 'pending');
+  assert.equal(reader.attemptId, undefined);
+  assert.deepEqual(starts, ['writer']);
+  writerReleased = true;
+  scheduler.wake();
+  scheduler.wake();
+  await scheduler.drain();
+  assert.equal(reader.state, 'running');
+  assert.deepEqual(starts, ['writer', 'reader']);
+});

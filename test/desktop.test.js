@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
-import { desktopDataDir, pickPort, startHarness, stopHarness } from '../scripts/desktop-app.js';
+import { desktopDataDir, pickPort, registerFolderPicker, startHarness, stopHarness } from '../scripts/desktop-app.js';
 import { bundleScript, desktopEntry, infoPlist, makeShortcuts } from '../scripts/shortcut.js';
 process.env.HARNESS_TEST_NO_REAL_CLI = '1'; // the harness these tests start never runs the real agent CLI by itself
 
@@ -288,4 +289,63 @@ test('Linux without a usable sandbox starts the window with --no-sandbox instead
   assert.deepEqual(sandboxSwitches(bin, opts({ uid: 0 })), ['--no-sandbox']); // root (a container)
   assert.deepEqual(sandboxSwitches(bin, opts({ platform: 'darwin', uid: 0 })), []);
   assert.deepEqual(sandboxSwitches(path.join(bin, 'missing'), opts({ uid: 0 })), []); // nothing to start, nothing to decide
+});
+
+test('folder chooser is owned by its window, accepts only the trusted main frame and handles cancellation', async () => {
+  const handlers = new Map();
+  const frame = { origin: 'http://127.0.0.1:4777', url: 'http://127.0.0.1:4777/' };
+  const win = { webContents: { mainFrame: frame, ipc: { handle: (name, fn) => handlers.set(name, fn) } } };
+  const calls = [];
+  let resolve;
+  const dialog = { showOpenDialog(owner, options) {
+    calls.push({ owner, options });
+    return new Promise((done) => { resolve = done; });
+  } };
+  registerFolderPicker(win, dialog, frame.url);
+  const pick = handlers.get('desktop:pick-folder');
+  const event = { sender: win.webContents, senderFrame: frame };
+  const absolute = path.resolve('project');
+  await assert.rejects(async () => pick({ ...event, sender: {} }, absolute));
+  await assert.rejects(async () => pick({ ...event, senderFrame: { ...frame } }, absolute));
+  await assert.rejects(async () => pick({ ...event, senderFrame: null }, absolute));
+  frame.origin = 'http://127.0.0.1:4778';
+  await assert.rejects(async () => pick(event, absolute));
+  frame.origin = 'http://127.0.0.1:4777';
+  frame.url = 'about:blank';
+  await assert.rejects(async () => pick(event, absolute));
+  frame.url = 'http://127.0.0.1:4777/';
+  await assert.rejects(async () => pick(event, '../outside'));
+  await assert.rejects(async () => pick(event, absolute + '\0'));
+  assert.equal(calls.length, 0);
+  const first = pick(event, absolute);
+  const second = pick(event, absolute);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].owner, win);
+  assert.deepEqual(calls[0].options.properties, ['openDirectory']);
+  assert.equal(calls[0].options.defaultPath, absolute);
+  resolve({ canceled: true, filePaths: [] });
+  assert.equal(await first, null);
+  assert.equal(await second, null);
+  const selected = pick(event);
+  resolve({ canceled: false, filePaths: [absolute] });
+  assert.equal(await selected, absolute);
+});
+
+test('the preload only allows the picker invocation supplied by the bridge', async () => {
+  let bridge;
+  const calls = [];
+  const source = fs.readFileSync(path.join(CODE_ROOT, 'scripts', 'desktop-preload.js'), 'utf8');
+  runInNewContext(source, {
+    process: { platform: process.platform },
+    require: () => ({
+      contextBridge: { exposeInMainWorld(name, api) { assert.equal(name, 'harnessDesktop'); bridge = api; } },
+      ipcRenderer: {
+        sendSync: () => false,
+        invoke: async (...args) => { calls.push(args); return null; },
+      },
+    }),
+  });
+  assert.equal(await bridge.pickFolder(os.homedir()), null);
+  assert.deepEqual(calls, [['desktop:pick-folder', os.homedir()]]);
+  assert.equal(bridge.invoke, undefined);
 });

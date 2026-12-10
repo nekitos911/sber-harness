@@ -1,220 +1,290 @@
-import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import { ChevronDown, SquareTerminal } from 'lucide-react'
-import { tryApi } from '../../api'
-import { getState, openDialog, openSession, useStore } from '../../store'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { ArrowLeft, ChevronUp, Clipboard, FolderGit2, SquareTerminal, Users, X } from 'lucide-react'
+import { openSession, openWorktree, useStore } from '../../store'
 import { ensureMessages } from '../../ws'
-import { basename, normPath, plural, tokens } from '../../lib/format'
-import { useCurrentTool, useElapsed } from '../../lib/live'
-import { stopSession } from '../../lib/sessionActions'
+import { basename, fullTime, plural } from '../../lib/format'
+import { useCurrentTool } from '../../lib/live'
 import { sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
-import { clock, dockRows, runningShells, watchedShells, type ShellRun } from '../../lib/overview'
+import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { mcpParts, toolKind } from '../../lib/toolRun'
+import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import type { Session, SubAgent } from '../../types'
+import { copy } from '../WorktreeMenu'
 import { StatusIcon, SubStateIcon, subStateLabel } from '../bits'
+import { Button, IconButton, Popover } from '../ui'
 
-const BUSY = new Set(['working', 'restarting', 'compacting'])
-const MAX_INDENT = 3
+const CURRENT_SUBAGENT = new Set(['queued', 'working', 'restarting', 'compacting', 'waiting', 'blocked', 'unverifiable'])
+const EMPTY_ITEMS: SubAgent[] = []
 
-/**
- * Above the composer, like Orca's: the sub-agents this chat started (and theirs) that work or wait right now, each with
- * its current tool, tokens, clock and «Остановить», and under it the shell commands it runs; finished ones fold into
- * «История». The agent's own registry sub-agents (no chat of their own) follow, read-only. Hidden when there is nothing.
- */
+interface Owner extends BackgroundActivity {
+  owner: string
+}
+
+type Panel = 'workers' | 'commands'
+type Team = { workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState> }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
+
+const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
+
+/** The right inspector keeps the history. These controls show current activity even when it is open. */
 export function WorkersPanel({ sessionId }: { sessionId: string }) {
-  // a key of what the dock draws, not the sessions array: any session's activity anywhere must not redraw it
-  const key = useStore((s) => {
-    const { live, done } = dockRows(s.sessions, sessionId)
-    return `${live.map((r) => `${r.s.id}:${r.indent}:${r.s.status}:${r.s.waitingFor ?? ''}`).join('|')}#${done.map((x) => x.id).join('|')}`
+  const teamKey = useStore((state) => {
+    const { live, done } = dockRows(state.sessions, sessionId)
+    const own = state.sessions.find((s) => s.id === sessionId)
+    const workers = [...live, ...done.filter((s) => workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
+      .map(({ s, indent }) => ({ id: s.id, indent, state: workerActivityState(s) })).filter(({ state }) => state !== 'inactive')
+    const family = [...live.map(({ s }) => s), ...done].filter((s) => !s.archived)
+    const sources = [...(own && !own.archived ? [own] : []), ...family]
+      .filter((s) => hasCurrentTurn(s) || s.bgShells?.length)
+      .map((s) => s.id)
+    return JSON.stringify({ workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources })
   })
-  const { live, done } = useMemo(() => dockRows(getState().sessions, sessionId), [key, sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
-  const sub = useStore((s) => s.subagents[sessionId])
-  const internal = sub?.items ?? []
-  const own = useOwnShells(sessionId)
-  const [open, setOpen] = useState(true)
-  const [showHistory, setShowHistory] = useState(false)
-  const agents = live.length + internal.length
-  const total = agents + own.length
-  if (!total && !done.length) return null
+  const { workers, family, sources } = useMemo(() => JSON.parse(teamKey) as Team, [teamKey])
+  const connected = useStore((s) => s.conn === 'open')
+  const sub = useStore((s) => s.subagents[sessionId]?.items ?? EMPTY_ITEMS)
+  const internal = useMemo(() => standaloneRegistryAgents(sub, family).filter((a) => CURRENT_SUBAGENT.has(a.state)), [sub, family])
+  const commandKey = useStore((s) => {
+    const byId = new Map(s.sessions.map((session) => [session.id, session]))
+    return JSON.stringify(sources.flatMap((id) => {
+      const owner = byId.get(id)
+      if (!owner || owner.archived) return []
+      return backgroundActivity(s.messages[id] ?? [], s.transcripts[id]?.refs ?? [], owner.bgShells ?? [], hasCurrentTurn(owner))
+        .map((command) => ({ ...command, owner: id }))
+    }))
+  })
+  const commands = useMemo(() => JSON.parse(commandKey) as Owner[], [commandKey])
+  const activityNow = useCommandClock(commands)
+  const sourceKey = JSON.stringify(sources)
+  useEffect(() => { for (const id of JSON.parse(sourceKey) as string[]) ensureMessages(id) }, [sourceKey])
 
-  const busy = live.filter((r) => r.s.status === 'running' && !r.s.waitingFor).length + internal.filter((a) => BUSY.has(a.state)).length
-  const waiting = live.filter((r) => r.s.waitingFor).length
+  const baseId = useId()
+  const workersButton = useRef<HTMLButtonElement>(null)
+  const workersList = useRef<HTMLUListElement>(null)
+  const commandsButton = useRef<HTMLButtonElement>(null)
+  const backButton = useRef<HTMLButtonElement>(null)
+  const returnTo = useRef<string | null>(null)
+  const [panel, setPanel] = useState<Panel | null>(null)
+  const [selected, setSelected] = useState<Owner | null>(null)
+  const close = () => { setPanel(null); setSelected(null) }
+  const toggle = (next: Panel) => { setPanel(panel === next ? null : next); setSelected(null); returnTo.current = null }
+  const workerCount = workers.length + internal.length
+  const commandCount = commands.length || (selected ? 1 : 0)
+  const runningWorkers = connected ? workers.filter((w) => w.state === 'active').length : 0
+  const waitingWorkers = workers.filter((w) => w.state === 'waiting').length + internal.filter((a) => ['waiting', 'blocked'].includes(a.state)).length
+  const lostWorkers = workers.filter((w) => w.state === 'lost').length
+  const unknownWorkers = workerCount - runningWorkers - waitingWorkers - lostWorkers
+  const runningCommands = connected ? commands.filter((c) => backgroundActivityRunning(c, activityNow)).length : 0
+  const unknownCommands = commands.length - runningCommands
+  const workerLabel = runningWorkers ? `Работают · ${runningWorkers}` : `Исполнители · ${workerCount}`
+  const commandLabel = runningCommands
+    ? `${runningCommands === 1 ? 'Выполняется' : 'Выполняются'} ${runningCommands} ${plural(runningCommands, 'команда', 'команды', 'команд')}`
+    : `Фоновые команды · ${commandCount}`
+  const workerNotes = [waitingWorkers && `Ждут · ${waitingWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
+  const commandNotes = unknownCommands ? `Не подтверждены · ${unknownCommands}` : ''
+  const rowId = (row: Owner) => `${baseId}-${row.owner}-${row.id}`
 
+  useEffect(() => {
+    if ((panel === 'workers' && !workerCount) || (panel === 'commands' && !commandCount)) setPanel(null)
+  }, [panel, workerCount, commandCount])
+
+  useLayoutEffect(() => {
+    if (selected) {
+      backButton.current?.focus({ preventScroll: true })
+    } else if (returnTo.current) {
+      const previous = document.getElementById(returnTo.current)
+      returnTo.current = null
+      if (previous) previous.focus({ preventScroll: true })
+      else commandsButton.current?.focus({ preventScroll: true })
+    }
+  }, [selected])
+
+  if (!workerCount && !commandCount) return null
   return (
-    <section className="dock" aria-label="Субагенты этого чата">
-      {total > 0 && (
-        <>
-          <button type="button" className="dock-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-            <ChevronDown className="chev" aria-hidden />
-            <strong>{[agents > 0 && `${agents} ${plural(agents, 'субагент', 'субагента', 'субагентов')}`, own.length > 0 && `${own.length} ${plural(own.length, 'фоновая команда', 'фоновые команды', 'фоновых команд')}`].filter(Boolean).join(' · ')}</strong>
-            {busy > 0 && <span className="dock-busy">в работе: {busy}</span>}
-            {waiting > 0 && <span className="dock-wait">ждут вас: {waiting}</span>}
-          </button>
-          {open && (
-            <div className="dock-list">
-              {own.map((r) => <ShellRow key={r.id} r={r} indent={0} />)}
-              {live.map((r) => <AgentRow key={r.s.id} id={r.s.id} indent={Math.min(r.indent, MAX_INDENT)} />)}
-              {internal.length > 0 && (
-                <>
-                  <div className="dock-sub">
-                    Встроенные субагенты агента
-                    {sub && sub.problems.length > 0 && <span data-tip={sub.problems.join('\n')}> · пропущено записей: {sub.problems.length}</span>}
-                  </div>
-                  {internal.map((a) => <InternalRow key={a.id} a={a} />)}
-                </>
-              )}
-            </div>
-          )}
-        </>
+    <div className="chat-activity" role="group" aria-label="Активность чата">
+      {workerCount > 0 && (
+        <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
+          icon={<Users aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'workers'}
+          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} onClick={() => toggle('workers')}>
+          {runningWorkers > 0 && <span className="chat-activity-live" aria-hidden />}
+          <span>{workerLabel}</span>{workerNotes && <span className="chat-activity-counts">{workerNotes}</span>}
+          <ChevronUp aria-hidden className="chat-activity-chevron" />
+        </Button>
       )}
-      {done.length > 0 && (
-        <>
-          <button type="button" className="dock-head dock-history" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>
-            <ChevronDown className="chev" aria-hidden />
-            История · {done.length}
-          </button>
-          {showHistory && <div className="dock-list">{done.map((s) => <DoneRow key={s.id} id={s.id} />)}</div>}
-        </>
+      {commandCount > 0 && (
+        <Button ref={commandsButton} size="sm" variant="ghost" className="chat-activity-toggle"
+          icon={<SquareTerminal aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'commands'}
+          aria-controls={panel === 'commands' ? `${baseId}-commands` : undefined} onClick={() => toggle('commands')}>
+          {runningCommands > 0 && <span className="chat-activity-live" aria-hidden />}
+          <span>{commandLabel}</span>{commandNotes && <span className="chat-activity-counts">{commandNotes}</span>}
+          <ChevronUp aria-hidden className="chat-activity-chevron" />
+        </Button>
       )}
-    </section>
+      <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
+        placement="top-start" label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
+        <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}>
+          {workers.map(({ id, indent }) => <AgentRow key={id} id={id} indent={indent} connected={connected} />)}
+          {internal.map((agent) => <InternalRow key={agent.id} agent={agent} />)}
+        </ul>
+      </Popover>
+      <Popover anchor={commandsButton} open={panel === 'commands' && commandCount > 0} onClose={close}
+        placement="top-start" label={selected ? 'Команда' : 'Фоновые команды'} className="chat-activity-pop">
+        <div id={`${baseId}-commands`}>
+          {selected ? <CommandView command={selected} backButton={backButton}
+            running={connected && commands.some((c) => rowId(c) === rowId(selected) && backgroundActivityRunning(c, activityNow))}
+            back={() => { returnTo.current = rowId(selected); setSelected(null) }}
+            close={() => { close(); commandsButton.current?.focus({ preventScroll: true }) }} />
+            : <ul className="chat-activity-list">
+              {commands.map((command) => <CommandRow key={rowId(command)} id={rowId(command)} command={command} running={connected && backgroundActivityRunning(command, activityNow)} select={() => setSelected(command)} />)}
+            </ul>}
+        </div>
+      </Popover>
+    </div>
   )
 }
 
-/** A GigaCode built-in sub-agent lives in its parent's process: only the whole turn stops, so ask first. */
-function stopAgent(s: Session) {
-  if (!s.virtual) return stopSession(s)
-  openDialog({
-    kind: 'confirm', title: 'Остановить весь ход чата?', danger: true, ok: 'Остановить ход',
-    text: 'Это встроенный субагент GigaCode: он работает внутри процесса родительского чата, и отдельно его не остановить. Остановится текущий ход чата вместе со всеми его субагентами.',
-    onConfirm: () => void tryApi('POST', `/sessions/${encodeURIComponent(s.parentId ?? s.id)}/stop`),
-  })
+function useCommandClock(commands: Owner[]) {
+  const [, wake] = useState(0)
+  const now = Date.now()
+  const next = Math.min(...commands.filter((c) => backgroundActivityRunning(c, now)).map((c) => c.verifiedAt! + BACKGROUND_CONFIRM_MS))
+  useEffect(() => {
+    if (!Number.isFinite(next)) return
+    const timer = window.setTimeout(() => wake((tick) => tick + 1), Math.max(0, next - Date.now()) + 4)
+    return () => window.clearTimeout(timer)
+  }, [next])
+  return now
 }
 
-/** «Bash», «read_file», «Playwright / click»: the tool as the CLI names it, an MCP one by server and tool. */
-const toolLabel = (name: string) => (toolKind(name) === 'mcp' ? mcpParts(name).filter(Boolean).join(' / ') : name)
+const toolLabel = (name: string) => toolKind(name) === 'mcp' ? mcpParts(name).filter(Boolean).join(' / ') : name
 
-/** What it does instead of a tool: its waiting state in words; nothing while it simply works. */
-function stateWords(s: Session) {
-  const v = sessionVisualState(s)
-  if (v === 'running') return ''
-  if (v === 'starting') return s.startWait ? `в очереди на запуск: ${s.startWait}-й` : 'запуск'
-  return STATE_LABEL[v]
+function workerState(s: Session, tool: string, connected: boolean): string {
+  const live = s.workerLiveness?.state
+  if (live === 'lost') return 'Попытка прервана'
+  if (live === 'unverifiable') return 'Процесс не подтверждён'
+  if (live === 'settled') return 'Попытка завершена'
+  if (s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'Ждёт координатора'
+  const state = sessionVisualState(s)
+  if (state === 'starting') return s.startWait ? `В очереди на запуск: ${s.startWait}` : STATE_LABEL[state]
+  if (state === 'running') return tool ? `Последнее действие: ${toolLabel(tool)}`
+    : connected && workerActivityState(s) === 'active' ? STATE_LABEL[state] : 'Процесс не подтверждён'
+  return STATE_LABEL[state]
 }
 
-/** Seconds since `at`, ticking by itself: only this leaf redraws every second, never the row. */
-function Since({ at }: { at: number }) {
-  return <>{clock(useElapsed(at, true) * 1000)}</>
-}
-
-// one row per session id: it reads its own session, so another agent's activity does not redraw it
-const AgentRow = memo(function AgentRow({ id, indent }: { id: string; indent: number }) {
-  const s = useStore((st) => st.sessions.find((x) => x.id === id))
-  if (!s) return null
-  return <AgentRowView s={s} indent={indent} />
+const AgentRow = memo(function AgentRow({ id, indent, connected }: { id: string; indent: number; connected: boolean }) {
+  const session = useStore((s) => s.sessions.find((x) => x.id === id))
+  return session ? <AgentRowView session={session} indent={indent} connected={connected} /> : null
 })
 
-function AgentRowView({ s, indent }: { s: Session; indent: number }) {
+function AgentRowView({ session: s, indent, connected }: { session: Session; indent: number; connected: boolean }) {
   const tool = useCurrentTool(s)
-  const shells = useShells(s)
-  const home = useStore((st) => { const p = s.parentId ? st.sessions.find((x) => x.id === s.parentId) : undefined; return p ? normPath(p.worktreePath ?? p.cwd) : null })
-  const place = normPath(s.worktreePath ?? s.cwd)
-  const doing = tool ? toolLabel(tool) : stateWords(s)
-  const used = s.tokensIn + s.tokensOut
-  const role = s.virtual ? 'GigaCode' : s.role === 'reviewer' ? 'ревью' : null
+  const title = s.title || s.id
+  const tree = s.worktreePath
+  const status = workerState(s, tool, connected)
+  const model = sidebarModel(s)
+  const activity = workerActivityState(s)
+  const uncertain = activity === 'unknown' || (!connected && activity === 'active')
+  const icon = s.workerLiveness?.state === 'lost' ? <SubStateIcon state="interrupted" />
+    : s.workerLiveness?.state === 'settled' ? <SubStateIcon state="done" />
+      : uncertain ? <SubStateIcon state="unverifiable" /> : <StatusIcon session={s} />
+  const modelName = model.id ? `${model.source}: ${model.id}` : model.source
   return (
-    <>
-      <div className="dock-row" style={{ '--indent': indent } as CSSProperties} data-state={sessionVisualState(s)}>
-        <StatusIcon session={s} />
-        <button type="button" className="dock-title" onClick={() => openSession(s.id)} data-tip={`Открыть чат «${s.title}»`}>
-          {role && <span className="role-tag">{role}</span>}
-          <span className="ellipsis">{s.title}</span>
-          {doing && <span className="dock-doing ellipsis">{doing}</span>}
-        </button>
-        {home && place !== home && <span className="dock-place mono ellipsis" data-tip={s.worktreePath ?? s.cwd}>{basename(s.worktreePath ?? s.cwd)}</span>}
-        <span className="dock-meta num">
-          {used > 0 && <span data-tip="Токены: вход и выход">{tokens(used)}</span>}
-          <span data-tip="Сколько работает"><Since at={s.createdAt} /></span>
+    <li className={`chat-activity-row chat-activity-depth-${Math.min(indent, 3)}`}>
+      <button type="button" className="chat-activity-entry" aria-label={`Открыть чат «${title}»`}
+        aria-description={`${modelName}. ${status}`} onClick={() => openSession(s.id)}>
+        {icon}
+        <span className="chat-activity-text">
+          <strong className="ellipsis" data-tip={title} data-tip-trunc>{title}</strong>
+          <span className="chat-activity-meta">
+            <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
+            <span className="ellipsis" data-tip={status} data-tip-trunc>{status}</span>
+            {tree && <span className="ellipsis" data-tip={tree}>{basename(tree)}</span>}
+          </span>
         </span>
-        {s.status === 'running'
-          ? <button type="button" className="dock-stop" onClick={() => stopAgent(s)}>Остановить</button>
-          : <span className="dock-stop-slot" aria-hidden />}
-      </div>
-      {shells.map((r) => <ShellRow key={r.id} r={r} indent={indent + 1} />)}
-    </>
-  )
-}
-
-/**
- * This chat's own background commands the harness watches (mvn test…): they run after its turn ended, so they are
- * listed here too — until their status file says they ended. A string key: output lines redraw only when they change.
- */
-function useOwnShells(sid: string): ShellRun[] {
-  const ids = useStore((st) => st.sessions.find((x) => x.id === sid)?.bgShells?.join('|') ?? '')
-  useEffect(() => { if (ids) ensureMessages(sid) }, [ids, sid])
-  const key = useStore((st) => (ids && st.messages[sid] ? JSON.stringify(watchedShells(st.messages[sid], ids.split('|'))) : '[]'))
-  return useMemo(() => JSON.parse(key) as ShellRun[], [key])
-}
-
-/** Its shell commands running now, through a string key: a streamed word in its transcript does not redraw the row. */
-function useShells(s: Session): ShellRun[] {
-  // its turn may be over while a background command of its own still runs
-  const running = s.status === 'running' || !!s.bgShells?.length
-  useEffect(() => { if (running) ensureMessages(s.id) }, [running, s.id])
-  const key = useStore((st) => (running && st.messages[s.id] ? JSON.stringify(runningShells(st.messages[s.id])) : '[]'))
-  return useMemo(() => JSON.parse(key) as ShellRun[], [key])
-}
-
-function ShellRow({ r, indent }: { r: ShellRun; indent: number }) {
-  return (
-    <div className="dock-row dock-shell" style={{ '--indent': indent } as CSSProperties}
-      data-tip={`${r.command}${r.last ? `\nПоследняя строка вывода: ${r.last}` : ''}\nКоманда агента. Харнес не может остановить её отдельно: остановите агента.${r.background ? ' Когда фоновая команда закончится, агент получит итог сообщением.' : ''}`}>
-      <SquareTerminal className="dock-shell-icon" aria-hidden />
-      <span className="dock-title dock-cmd mono ellipsis">{r.command}</span>
-      {r.last && <span className="dock-doing ellipsis">{r.last}</span>}
-      {r.background && <span className="dock-bg">в фоне</span>}
-      <span className="dock-meta num"><Since at={r.at} /></span>
-      <span className="dock-stop-slot" aria-hidden />
-    </div>
-  )
-}
-
-const DoneRow = memo(function DoneRow({ id }: { id: string }) {
-  const s = useStore((st) => st.sessions.find((x) => x.id === id))
-  if (!s) return null
-  // a one-off whose turn ended without worker_done still answered: its last text went back to the agent as the result
-  const answered = !!s.ephemeral && s.report?.status === 'no_report'
-  const used = s.tokensIn + s.tokensOut
-  const end = s.finishedAt ?? s.report?.at ?? s.lastActivityAt
-  return (
-    <div className="dock-row" data-archived={s.archived || undefined}>
-      <StatusIcon session={answered ? { ...s, status: 'done' } : s} />
-      <button type="button" className="dock-title" onClick={() => openSession(s.id)} data-tip={s.preview || s.title}>
-        <span className="ellipsis">{s.title}</span>
-        {s.archived && <span className="dock-doing">в архиве</span>}
       </button>
-      <span className="dock-meta num">
-        {used > 0 && <span data-tip="Токены: вход и выход">{tokens(used)}</span>}
-        <span data-tip="Сколько работал">{clock(end - s.createdAt)}</span>
-      </span>
-      <span className="dock-stop-slot" aria-hidden />
-    </div>
+      {tree && <IconButton size="sm" label={`Открыть рабочее дерево «${title}»`} data-tip={tree} icon={<FolderGit2 />} onClick={() => openWorktree(tree)} />}
+    </li>
   )
-})
+}
 
-function InternalRow({ a }: { a: SubAgent }) {
-  const doing = a.activity?.tool ?? a.lastText?.split('\n').filter(Boolean).pop()
-  const at = a.activity?.since ?? a.lastActivity
+function InternalRow({ agent }: { agent: SubAgent }) {
+  const waiting = agent.state === 'waiting' || agent.state === 'blocked'
+  const value = agent.activity?.tool ? `Последнее действие: ${toolLabel(agent.activity.tool)}` : waiting ? subStateLabel(agent.state) : 'Процесс не подтверждён'
   return (
-    <div className="dock-row" data-state={a.state} data-internal aria-label={`${a.name}: ${subStateLabel(a.state)}`}>
-      <SubStateIcon state={a.state} />
-      <span className="dock-title">
-        <span className="ellipsis">{a.name}</span>
-        {doing && <span className="dock-doing ellipsis">{doing}</span>}
+    <li className="chat-activity-row">
+      <span className="chat-activity-entry">
+        <SubStateIcon state={waiting ? agent.state : 'unverifiable'} />
+        <span className="chat-activity-text">
+          <strong className="ellipsis" data-tip={agent.name} data-tip-trunc>{agent.name}</strong>
+          <span className="chat-activity-meta">
+            <span className="ellipsis" data-tip={agent.model ?? 'Модель неизвестна'}>{agent.model || 'Модель неизвестна'}</span>
+            <span className="ellipsis" data-tip={value} data-tip-trunc>{value}</span>
+          </span>
+        </span>
       </span>
-      <span className="dock-meta num">
-        {a.tokensIn + a.tokensOut > 0 && <span>{tokens(a.tokensIn + a.tokensOut)}</span>}
-        <span>{a.state === 'unverifiable' ? 'нет сигнала' : at && BUSY.has(a.state) ? <Since at={at} /> : subStateLabel(a.state)}</span>
-      </span>
-      <span className="dock-stop-slot" aria-hidden />
-    </div>
+    </li>
+  )
+}
+
+function sourceName(session: Session | undefined, id: string) {
+  return session?.title || id
+}
+
+function CommandRow({ id, command, running, select }: { id: string; command: Owner; running: boolean; select: () => void }) {
+  const owner = useStore((s) => s.sessions.find((x) => x.id === command.owner))
+  const status = running ? 'Выполняется' : 'Состояние не подтверждено'
+  const source = sourceName(owner, command.owner)
+  return (
+    <li className="chat-activity-row">
+      <button type="button" id={id} className="chat-activity-entry" aria-label={`Посмотреть команду: ${command.label}`}
+        aria-description={`${source}. ${status}`} onClick={select}>
+        <SquareTerminal aria-hidden />
+        <span className="chat-activity-text">
+          <span className="mono ellipsis" data-tip={command.label} data-tip-trunc>{command.label}</span>
+          <span className="chat-activity-meta"><span className="ellipsis" data-tip={source} data-tip-trunc>{source}</span><span>{status}</span></span>
+        </span>
+      </button>
+    </li>
+  )
+}
+
+function CommandView({ command, backButton, running, back, close }: {
+  command: Owner; backButton: RefObject<HTMLButtonElement | null>; running: boolean; back: () => void; close: () => void
+}) {
+  const owner = useStore((s) => s.sessions.find((x) => x.id === command.owner))
+  const message = useStore((s) => s.messages[command.owner]?.find((m) => m.id === command.id)
+    ?? s.transcripts[command.owner]?.refs.find((m) => m.id === command.id))
+  const last = useRef(message)
+  if (message) last.current = message
+  const details = shellActivityDetail(last.current)
+  const started = details?.startedAt
+  const ended = details?.endedAt
+  const exitCode = details?.exitCode
+  const status = details?.state
+  const source = sourceName(owner, command.owner)
+  return (
+    <section className="chat-command">
+      <header className="chat-command-head">
+        <button type="button" ref={backButton} className="btn btn-ghost btn-sm" aria-label="К списку команд" onClick={back}><ArrowLeft aria-hidden />К списку</button>
+        <h3>Команда</h3>
+        <IconButton size="sm" label="Закрыть" icon={<X />} onClick={close} />
+      </header>
+      <p className="muted chat-command-source">Источник: {source}</p>
+      {details?.invocation ? (
+        <div className="chat-command-argv">
+          {details.kind === 'argv' && <span className="muted">Аргументы запуска</span>}
+          <pre tabIndex={0} aria-label="Запуск команды">{details.invocation}</pre>
+          <Button size="sm" variant="ghost" icon={<Clipboard aria-hidden />} onClick={() => copy(details.invocation, 'команда')}>Копировать</Button>
+        </div>
+      ) : <p className="muted">Точный запуск неизвестен.</p>}
+      <div className="chat-command-info muted">
+        <span>{status === 'completed' ? 'Завершена' : status === 'failed' ? 'Ошибка' : status === 'cancelled' ? 'Отменена'
+          : status === 'lost' ? 'Процесс потерян' : running ? 'Выполняется' : 'Состояние не подтверждено'}</span>
+        {started != null && Number.isFinite(started) && <span>Запуск: {fullTime(started)}</span>}
+        {started != null && ended != null && Number.isFinite(ended - started) && ended >= started && <span>Длительность: {clock(ended - started)}</span>}
+        {exitCode != null && Number.isFinite(exitCode) && <span>Код выхода: {exitCode}</span>}
+      </div>
+      {details?.output.trim() ? <div>
+        <strong>Последние строки вывода</strong>
+        <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{details.output}</pre>
+      </div> : <p className="muted">Вывода пока нет.</p>}
+    </section>
   )
 }

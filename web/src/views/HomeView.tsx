@@ -2,13 +2,13 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { ArrowUp, FolderOpen, GitCompareArrows, MessageSquare, SlidersHorizontal, Wrench } from 'lucide-react'
 import { api, errorText } from '../api'
 import { openDialog, openScreen, openSession, openWorktree, showPanel, toast, useFeature, useStore } from '../store'
-import { adoptSession } from '../lib/actions'
-import { endJob, startJob, useJobStep } from '../lib/jobs'
+import { adoptSession, sessionActionKey } from '../lib/actions'
+import { runAction, useActionJob } from '../lib/jobs'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { ago, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
-import { FULL_ACCESS, modeShort, useSettings } from '../lib/agents'
+import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../lib/agents'
 import { useNow } from '../lib/useNow'
 import { listedChat } from '../lib/pending'
 import type { Session, Settings, Task } from '../types'
@@ -44,7 +44,7 @@ function usePromptPreview(input: string, notes: string, agentId: string, targets
     return () => { live = false; window.clearTimeout(t) }
   }, [dryRun, text, notes, agentId, targets.join('|')]) // eslint-disable-line react-hooks/exhaustive-deps
   if (!text) return ''
-  if (server) return server
+  if (dryRun) return server ?? ''
   const conf = settings?.agents[agentId] as ({ taskPromptTemplate?: string | null; freePromptTemplate?: string | null } | undefined)
   const ref = text.match(REF)?.[0]
   const rest = [ref ? text.replace(ref, '').trim() : '', notes.trim()].filter(Boolean).join(' ')
@@ -62,10 +62,14 @@ export function HomeView() {
   const setup = useSetupNeeded()
   const [kind, setKind] = useState<'chat' | 'task'>(() => loadDraft<'chat' | 'task'>('home:kind') ?? (loadDraft('home:input') || loadDraft('home:notes') ? 'task' : 'chat'))
   const [sending, setSending] = useState(false)
+  const interrupted = useStore((s) => s.recovery?.sessions.length ?? 0)
   if (setup) return <div className="home-view"><div className="home-col"><SetupView /></div></div>
   return (
     <div className="home-view">
       <div className="home-col">
+        {interrupted > 0 && <button className="inbox-recovery" type="button" onClick={() => openDialog({ kind: 'recovery' })}>
+          <MessageSquare aria-hidden />Вернуться к прерванной работе <span className="num">{interrupted}</span>
+        </button>}
         <section className="handoff">
           <Segmented label="Что открыть" disabled={sending} value={kind} onChange={(v) => { setKind(v); saveDraft('home:kind', v) }}
             options={[{ value: 'chat', label: 'Чат' }, { value: 'task', label: 'Задача' }]} />
@@ -92,7 +96,8 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
   const root = workspaces.find((w) => w.kind === 'root')
   const repos = workspaces.filter((w) => !w.kind)
   // where the agent starts: the projects folder; without one (not everyone keeps all projects in one), a project
-  const [projectId, setProjectId] = useState<string | null>(null)
+  const [projectId, setProjectId] = useState(() => loadDraft<string>(`${inputKey}:project`))
+  const chooseProject = (id: string) => { setProjectId(id); saveDraft(`${inputKey}:project`, id) }
   const where = root ?? repos.find((w) => w.id === projectId) ?? (repos.length === 1 ? repos[0] : undefined)
   const handoffOn = useFeature('handoff')
   const enabled = agents.filter((a) => a.enabled)
@@ -105,8 +110,12 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
   const [input, setInput] = useState(() => loadDraft<string>(inputKey) ?? '')
   const [notes, setNotes] = useState(() => (task && loadDraft<string>('home:notes')) || '')
   const [optionsOpen, setOptionsOpen] = useState(() => !!notes)
-  const [job, setJob] = useState<string | null>(null)
-  const step = useJobStep(job)
+  const actionKey = `handoff:${inputKey}`
+  const currentAction = useActionJob(actionKey)
+  const scopedAction = useActionJob(task && handoffOn ? `home-handoff:${where?.id ?? ''}` : sessionActionKey('chat', { cwd: where?.path }))
+  const action = currentAction ?? scopedAction
+  const job = !!action && !action.error
+  const step = action?.step
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null) // the tracker did not answer: the agent got the text as is
   const [picking, setPicking] = useState(false)
@@ -122,37 +131,31 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
   const needsProject = !where && (task || repos.length > 1)
   const go = async () => {
     const text = input.trim()
-    if (!text || job || needsProject || !agentId) return
-    const id = startJob(task ? 'Передать агенту' : 'Начать чат', true)
-    setJob(id)
-    onSending(true)
-    setError(null)
-    setNotice(null)
-    try {
-      const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined }
-      const r = task && handoffOn
-        ? await api<{ session: Session; task: Task | null; jumped?: boolean; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
-          { input: text, notes: notes.trim() || undefined, ...opts, ...(targets.length ? { targets } : {}), ...(root ? {} : { workspaceId: where?.id }) }, { jobId: id })
-        // older servers: a chat at the projects folder with the text as its first message
-        : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd: where?.path, workspaceId: where?.id, prompt: [text, notes.trim()].filter(Boolean).join('\n\n'), ...opts }) }
-      if ('trackerError' in r && r.trackerError) setNotice(r.trackerError)
-      if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
-      if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
-      setTargets([])
-      edit('')
-      if (task) editNotes('')
-      setOptionsOpen(false)
-      adoptSession(r.session)
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      endJob(id)
-      setJob(null)
-      onSending(false)
-    }
+    if (!text || needsProject || !agentId || action) return
+    await runAction(actionKey, task ? 'Передаём задачу агенту' : 'Создаём чат', async (id) => {
+      onSending(true)
+      setError(null)
+      setNotice(null)
+      try {
+        const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined }
+        const r = task && handoffOn
+          ? await api<{ session: Session; task: Task | null; jumped?: boolean; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
+            { input: text, notes: notes.trim() || undefined, ...opts, ...(targets.length ? { targets } : {}), ...(root ? {} : { workspaceId: where?.id }) }, { jobId: id })
+          // older servers: a chat at the projects folder with the text as its first message
+          : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd: where?.path, workspaceId: where?.id, prompt: [text, notes.trim()].filter(Boolean).join('\n\n'), ...opts }) }
+        if ('trackerError' in r && r.trackerError) setNotice(r.trackerError)
+        if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
+        if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
+        setTargets([])
+        edit('')
+        if (task) editNotes('')
+        setOptionsOpen(false)
+        adoptSession(r.session)
+      } finally { onSending(false) }
+    }, { inline: true, confirmOutcome: true, onError: setError })
   }
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void go() }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void go() }
   }
   const setRoot = async (path: string) => {
     setPicking(false)
@@ -171,15 +174,15 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
             <SlidersHorizontal aria-hidden />Параметры
           </button>
           {agent && agent.approvalModes.length > 0 && (
-            <Select size="sm" label="Режим" className={FULL_ACCESS.has(effectiveMode ?? '') ? 'mode-select mode-access' : 'mode-select'} value={effectiveMode ?? ''} onChange={setMode} display={modeShort(effectiveMode ?? '')}
-              options={agent.approvalModes.map((m) => ({ value: m, label: modeShort(m), hint: agent.approvalModeLabels?.[m] }))} />
+            <Select compactHints size="sm" label="Режим подтверждений" disabled={job} className={FULL_ACCESS.has(effectiveMode ?? '') ? 'mode-select mode-access' : 'mode-select'} value={effectiveMode ?? ''} onChange={setMode} display={modeShort(effectiveMode ?? '')}
+              options={agent.approvalModes.map((m) => ({ value: m, label: modeShort(m), hint: modeHint(m, agent.approvalModeLabels) }))} />
           )}
           {!root && repos.length > 1 && (
-            <Select size="sm" label="Проект" placeholder="Выберите проект" value={where?.id ?? ''} onChange={setProjectId}
+            <Select size="sm" label="Проект" disabled={!!action} placeholder="Выберите проект" value={where?.id ?? ''} onChange={chooseProject}
               options={repos.map((w) => ({ value: w.id, label: w.name }))} />
           )}
           <span className="grow" />
-          <button type="button" className="btn btn-primary handoff-go" disabled={!input.trim() || !!job || needsProject || !agentId} onClick={() => void go()}>
+          <button type="button" className="btn btn-primary handoff-go" disabled={!input.trim() || !!action || needsProject || !agentId} aria-busy={job || undefined} onClick={() => void go()}>
             {job ? (step ? `${step}…` : 'Запускаю…') : <>{task ? 'Запустить' : 'Отправить'}<ArrowUp aria-hidden /></>}
           </button>
         </div>
@@ -187,9 +190,9 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
           <div className="handoff-options">
             {where && <span className="set-note">Рабочая папка · {where.path}</span>}
             <div className="handoff-pickers">
-              <Select size="sm" label="Агент" value={agentId} onChange={(v) => { setAgentId(v); setModel(null); setMode(null) }}
+              <Select size="sm" label="Агент" disabled={job} value={agentId} onChange={(v) => { setAgentId(v); setModel(null); setMode(null) }}
                 options={enabled.map((a) => ({ value: a.id, label: a.label }))} />
-              {agentId && <ModelPicker agentId={agentId} label="Модель" value={model} onChange={setModel} placement="bottom-start" />}
+              {agentId && <ModelPicker agentId={agentId} label="Модель" disabled={job} value={model} onChange={setModel} placement="bottom-start" />}
             </div>
             {task && <textarea className="textarea" rows={2} value={notes} disabled={!!job} placeholder="Заметка для агента" aria-label="Заметки"
               onChange={(e) => editNotes(e.target.value)} onKeyDown={onKey} />}
@@ -221,7 +224,7 @@ function Handoff({ task, onSending }: { task: boolean; onSending: (busy: boolean
         </p>
       ))}
       {notice && <p className="handoff-note handoff-warn" role="status">Трекер не ответил ({notice}): агент запущен по тексту.</p>}
-      {error && <p className="handoff-error" role="alert">Не удалось запустить: {error}</p>}
+      {(error || action?.error) && <p className="handoff-error" role="alert">{action?.error || `Не удалось запустить: ${error}`}</p>}
       {picking && <FolderPicker title="Папка с проектами" onClose={() => setPicking(false)} onPick={(p) => void setRoot(p)} />}
     </div>
   )

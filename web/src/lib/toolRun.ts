@@ -1,5 +1,5 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
-import type { Message } from '../types'
+import type { Message, ToolCall } from '../types'
 
 const plural = (n: number, [one, few, many]: [string, string, string]) =>
   n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many
@@ -12,7 +12,7 @@ const KIND: [ToolKind, RegExp][] = [
   ['read', /^(read_file|readfile|read|read_many_files|readmanyfiles|readfolder|view)$/i],
   ['search', /^(glob|grep_search|grep|search|searchtext|findfiles|search_file_content|list_directory|ls|web_search|googlesearch)$/i], // GigaCode display names too
   ['agent', /^(mcp__harness__|harness\.)(agent|worker_run|worker_start)$/], // the harness's own helpers: sub-agents
-  ['mcp', /^mcp__|^[\w-]+\.[\w-]+$/], // mcp__server__tool (Claude) or server.tool (GigaCode / harness)
+  ['mcp', /^mcp__|^[\w-]+\.[\w-]+$/], // mcp__server__tool or server.tool (GigaCode / harness)
 ]
 export const toolKind = (name: string): ToolKind => KIND.find(([, re]) => re.test(name))?.[0] ?? 'other'
 
@@ -20,7 +20,7 @@ const WORDS: Record<ToolKind, { now: string; past: string; noun: [string, string
   edit: { now: 'редактирует', past: 'отредактировал', noun: ['файл', 'файла', 'файлов'] },
   shell: { now: 'выполняет', past: 'выполнил', noun: ['команду', 'команды', 'команд'] },
   agent: { now: 'запускает', past: 'запустил', noun: ['субагента', 'субагента', 'субагентов'] },
-  mcp: { now: 'использует', past: 'использовал', noun: ['интеграцию', 'интеграции', 'интеграций'] },
+  mcp: { now: 'делает', past: 'сделал', noun: ['вызов MCP', 'вызова MCP', 'вызовов MCP'] },
   read: { now: 'читает', past: 'прочитал', noun: ['файл', 'файла', 'файлов'] },
   search: { now: 'делает', past: 'сделал', noun: ['поиск', 'поиска', 'поисков'] },
   other: { now: 'использует', past: 'использовал', noun: ['инструмент', 'инструмента', 'инструментов'] },
@@ -34,14 +34,91 @@ export const pathOf = (input: unknown) => {
   return typeof p === 'string' ? p : null
 }
 
+export const shellOnly = (msgs: Message[]) => msgs.length > 0 && msgs.every((m) => m.tool && toolKind(m.tool.name) === 'shell')
+
+const PRIVATE = /(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)/i
+
+export function safeToolText(text: string): string {
+  return text
+    .replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi, '[скрытый закрытый ключ]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+=_./-]+/gi, '$1 [скрыто]')
+    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[скрыто]@')
+    .replace(/((?:[\w-]*(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)[\w-]*)["']?\s*[:=]\s*|--(?:password|passwd|passphrase|token|secret|api[-_]?key)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}]+)/gi, '$1[скрыто]')
+}
+
+export function safeToolInput(input: unknown, pretty = false): string {
+  return typeof input === 'string' ? safeToolText(input) : JSON.stringify(input ?? {}, (key, value: unknown) =>
+    PRIVATE.test(key) ? '[скрыто]' : typeof value === 'string' ? safeToolText(value) : value, pretty ? 2 : undefined) ?? ''
+}
+
+export function shellCommand(input: unknown): string {
+  const { command, cmd } = obj(input)
+  const raw = command ?? cmd ?? input
+  return typeof raw === 'string' ? safeToolText(raw) : ''
+}
+
+const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: [^\r\n]+\r?\nOutput: ?([\s\S]*?)\r?\nError: ?([\s\S]*?)\r?\nExit Code: (-?\d+|\(none\))\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/
+
+/** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
+export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; exitCode?: number; durationMs?: number } {
+  const raw = tool.output ?? ''
+  const frame = raw.startsWith('Command: ') ? SHELL_FRAME.exec(raw) : null
+  const input = obj(tool.input)
+  const command = input.command ?? input.cmd ?? tool.input
+  const confirmed = frame && typeof command === 'string' && frame[1].trim() === command.trim() ? frame : null
+  let structured: Obj = {}
+  if (!confirmed && raw.startsWith('{') && raw.includes('shell_result')) {
+    try {
+      const data = obj(JSON.parse(raw))
+      if (data.type === 'shell_result' && data.version === 1) structured = data
+    } catch { /* ordinary tool output */ }
+  }
+  const code = tool.exitCode ?? (confirmed && confirmed[4] !== '(none)' ? Number(confirmed[4]) : structured.exitCode)
+  const duration = tool.durationMs ?? structured.durationMs
+  const exitCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
+  const durationMs = typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : undefined
+  const result = confirmed ? [confirmed[2], confirmed[3] === '(none)' ? '' : confirmed[3]].filter(Boolean).join('\n')
+    : typeof structured.output === 'string' ? structured.output
+      : typeof structured.text === 'string' ? structured.text : raw
+  return {
+    output: safeToolText(result), status: tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
+  }
+}
+
+export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool).status : tool.status
+
+export function toolFileKey(path: string, cwd: string) {
+  const absolute = (p: string) => /^(?:[a-z]:)?[\\/]/i.test(p)
+  const full = cwd && !absolute(path) ? `${cwd}/${path}` : path
+  const parts: string[] = []
+  for (const part of full.replaceAll('\\', '/').split('/')) {
+    if (part === '..' && parts.length > 1 && parts.at(-1) !== '..') parts.pop()
+    else if (part !== '.') parts.push(part)
+  }
+  const value = parts.join('/')
+  return /^[a-z]:|^\/\//i.test(value) ? value.toLowerCase() : value
+}
+
+function toolFiles(input: unknown) {
+  const data = obj(input)
+  const list = data.paths ?? data.file_paths ?? data.absolute_paths ?? data.files
+  return [pathOf(input), ...(Array.isArray(list) ? list.map((file) => typeof file === 'string' ? file : pathOf(file)) : [])]
+    .filter((file): file is string => !!file)
+}
+
 /** «Редактирует 1 файл, выполняет 11 команд, использует 3 интеграции и читает 2 файла» (past tense once nothing runs). */
-export function toolRunSummary(msgs: Message[], running: boolean): string {
+export function toolRunSummary(msgs: Message[], running: boolean, cwd = ''): string {
   const count = new Map<ToolKind, Set<string>>()
   for (const m of msgs) {
     if (!m.tool) continue
     const k = toolKind(m.tool.name)
-    const id = (k === 'edit' || k === 'read' ? pathOf(m.tool.input) : null) ?? m.id
-    count.set(k, (count.get(k) ?? new Set()).add(id))
+    const files = k === 'edit' || k === 'read' ? toolFiles(m.tool.input) : []
+    const group = !files.length && (k === 'edit' || k === 'read') ? 'other' : k
+    const bucket = count.get(group) ?? new Set<string>()
+    if (files.length) for (const file of files) bucket.add(toolFileKey(file, cwd))
+    else bucket.add(m.id)
+    count.set(group, bucket)
   }
   const parts = (Object.keys(WORDS) as ToolKind[]).filter((k) => count.has(k)).map((k) => {
     const n = count.get(k)!.size
@@ -71,8 +148,8 @@ export function runImages(msgs: Message[]): string[] {
   const found = new Set<string>()
   for (const m of msgs) {
     if (!m.tool) continue
-    const texts = [...Object.values(obj(m.tool.input)).filter((v): v is string => typeof v === 'string'), m.tool.output ?? '']
-    for (const t of texts) for (const p of t.match(IMAGE) ?? []) found.add(p)
+    const texts = [...Object.entries(obj(m.tool.input)).flatMap(([key, value]) => !PRIVATE.test(key) && typeof value === 'string' ? [value] : []), m.tool.output ?? '']
+    for (const t of texts) for (const p of safeToolText(t).match(IMAGE) ?? []) found.add(p)
   }
   return [...found].slice(0, 6)
 }
@@ -102,7 +179,7 @@ const SHELL_PATHS = /(?:^|[\s"'=])([A-Za-z]:[\\/][^\s"'`&|;<>]*|\/[^\s"'`&|;<>]+
 const normPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() // as lib/format (no imports here)
 
 /** The projects among `roots` (worktrees and repositories; the deepest one wins) that the calls touched: edited and only seen. */
-export function touchedRoots(msgs: Message[], roots: Root[]): { edited: Root[]; seen: Root[]; outside: number } {
+export function touchedRoots(msgs: Message[], roots: Root[], cwds?: Map<string, string>): { edited: Root[]; seen: Root[]; outside: number } {
   const sorted = roots.map((r) => ({ r, n: normPath(r.path) })).sort((a, b) => b.n.length - a.n.length)
   const rootOf = (p: string) => {
     const n = normPath(p)
@@ -121,7 +198,8 @@ export function touchedRoots(msgs: Message[], roots: Root[]): { edited: Root[]; 
       : [pathOf(t.input), typeof input.dir_path === 'string' ? input.dir_path : null].filter((p): p is string => !!p)
     const into = kind === 'edit' && t.status !== 'error' ? edited : seen // a refused edit changed nothing
     for (const p of paths) {
-      const r = rootOf(p)
+      const cwd = cwds?.get(m.sessionId)
+      const r = rootOf(cwd && !/^(?:[A-Za-z]:|[\\/])/.test(p) ? `${cwd}/${p}` : p)
       if (r) into.set(r.path, r)
       else if (into === edited) outside++
     }

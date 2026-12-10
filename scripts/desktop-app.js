@@ -125,8 +125,33 @@ async function openUrl({ root, flag, argv, env, spawnProcess }) {
 const errorPage = (title, html) => `<!doctype html><meta charset="utf-8"><body style="font:14px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;padding:2rem">
 <h1 style="font-size:1.3rem">${escapeHtml(title)}</h1><p>${html}</p></body>`;
 
+/** The picker is available only to the harness document in this window. */
+export function registerFolderPicker(win, dialog, url) {
+  const { origin, protocol } = new URL(url);
+  const contents = win.webContents;
+  if (!['http:', 'https:'].includes(protocol) || !contents.ipc?.handle || !dialog?.showOpenDialog) return;
+  let pending;
+  contents.ipc.handle('desktop:pick-folder', ({ sender, senderFrame }, initial) => {
+    if (sender !== contents || !senderFrame || senderFrame !== contents.mainFrame ||
+        senderFrame.origin !== origin || !senderFrame.url.startsWith(`${origin}/`)) {
+      throw new Error('Папку может выбрать только окно харнеса.');
+    }
+    if (initial !== undefined && (typeof initial !== 'string' || initial.length > 4096 ||
+        /[\x00-\x1f]/.test(initial) || !path.isAbsolute(initial))) {
+      throw new Error('Нужен абсолютный путь к папке.');
+    }
+    pending ??= dialog.showOpenDialog(win, {
+      title: 'Выбрать папку',
+      properties: ['openDirectory'],
+      ...(initial ? { defaultPath: initial } : {}),
+    }).then(({ canceled, filePaths }) => canceled ? null : filePaths[0] ?? null)
+      .finally(() => { pending = undefined; });
+    return pending;
+  });
+}
+
 /** The window itself: the app's page, with links handed to the system browser. */
-function showWindow(BrowserWindow, shell, url, { preload, platform = process.platform, icon } = {}) {
+function showWindow(BrowserWindow, shell, url, { preload, platform = process.platform, icon, dialog } = {}) {
   // macOS draws the traffic lights itself and places the app's buttons next to them; elsewhere the page draws all three
   const mac = platform === 'darwin';
   const win = new BrowserWindow({
@@ -149,6 +174,17 @@ function showWindow(BrowserWindow, shell, url, { preload, platform = process.pla
   });
   const fail = (msg) => win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(msg)}`).catch(() => {});
   win.on('page-title-updated', (e) => e.preventDefault());
+  win.webContents.on('will-prevent-unload', (event) => {
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      message: 'Есть несохранённые изменения.',
+      buttons: ['Остаться', 'Выйти без сохранения'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (choice === 1) event.preventDefault();
+  });
   const send = () => { try { win.webContents.send('desktop:maximized-changed', win.isMaximized()); } catch {} };
   win.on('maximize', send);
   win.on('unmaximize', send);
@@ -171,6 +207,7 @@ function showWindow(BrowserWindow, shell, url, { preload, platform = process.pla
     e.preventDefault();
     if (/^https?:/i.test(target)) shell.openExternal(target).catch(() => {});
   });
+  registerFolderPicker(win, dialog, url);
   win.loadURL(url).catch((e) => fail(errorPage(`Не удалось открыть ${url}`, escapeHtml(e.message))));
   return win;
 }
@@ -182,7 +219,7 @@ function showWindow(BrowserWindow, shell, url, { preload, platform = process.pla
 export async function serve({ root, flag = '--harness-desktop', argv = [], electron, env = process.env, spawnProcess = spawn }) {
   // from Electron's main process `import('electron')` may hand back the binary path instead of the API — take the API
   const api = electron || (await import('electron'));
-  const { app, BrowserWindow, shell } = typeof api === 'string' || typeof api?.app !== 'object' ? (await import('electron')).default : api;
+  const { app, BrowserWindow, shell, dialog } = typeof api === 'string' || typeof api?.app !== 'object' ? (await import('electron')).default : api;
   app.setName('sber-harness');
   // Windows groups taskbar buttons by this id and shows the icon of its app: without an id of its own the window was
   // «electron.exe» there, with Electron's atom
@@ -195,7 +232,7 @@ export async function serve({ root, flag = '--harness-desktop', argv = [], elect
   let harness = null;
   let stopping = false;
   app.on('window-all-closed', () => app.quit()); // no tray: a closed window means "done"
-  app.on('before-quit', (e) => {
+  app.on('will-quit', (e) => {
     if (!harness || stopping) return;
     e.preventDefault();
     stopping = true;
@@ -210,13 +247,13 @@ export async function serve({ root, flag = '--harness-desktop', argv = [], elect
   // macOS takes the Dock icon from the bundle, which is Electron's own here: the app's icon is set on the Dock instead
   if (icon && app.dock) try { app.dock.setIcon(icon); } catch {}
   if (!url) {
-    showWindow(BrowserWindow, shell, `data:text/html;charset=utf-8,${encodeURIComponent(errorPage('Харнес не запустился', 'Причина — в журнале запуска <code>sber-harness-desktop.log</code> во временной папке (ярлык) или в терминале (<code>npm run desktop</code>).'))}`, { preload, icon });
+    showWindow(BrowserWindow, shell, `data:text/html;charset=utf-8,${encodeURIComponent(errorPage('Харнес не запустился', 'Причина — в журнале запуска <code>sber-harness-desktop.log</code> во временной папке (ярлык) или в терминале (<code>npm run desktop</code>).'))}`, { preload, icon, dialog });
     return app;
   }
-  showWindow(BrowserWindow, shell, url, { preload, icon });
+  showWindow(BrowserWindow, shell, url, { preload, icon, dialog });
   // macOS: started by a script (the launcher app, a terminal), not by LaunchServices, the window would open behind the rest
   if (app.dock) app.focus({ steal: true });
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) showWindow(BrowserWindow, shell, url, { preload, icon }); }); // macOS dock
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) showWindow(BrowserWindow, shell, url, { preload, icon, dialog }); }); // macOS dock
   return app;
 }
 
