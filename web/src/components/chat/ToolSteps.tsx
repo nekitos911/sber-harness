@@ -110,10 +110,13 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
 function StepDetails({ message, output, status }: { message: Message; output: string; status: ToolCall['status'] }) {
   const t = message.tool!
   const e = toolKind(t.name) === 'edit' ? fileEdit(t.input) : null
+  const args = toolKind(t.name) === 'shell' && shellCommand(t.input)
+    ? Object.fromEntries(Object.entries(obj(t.input)).filter(([key]) => key !== 'command' && key !== 'cmd'))
+    : t.input
   return (
     <div className="step-details">
       {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />
-        : !emptyInput(t.input) && <pre tabIndex={0} aria-label="Аргументы">{toolKind(t.name) === 'shell' ? shellCommand(t.input) || safeToolInput(t.input, true) : safeToolInput(t.input, true)}</pre>}
+        : !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
       {output || t.outputTruncated
         ? <ToolOutput message={message} output={output} failed={status === 'error'} />
         : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}

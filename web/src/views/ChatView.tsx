@@ -53,14 +53,14 @@ function InterruptedBar({ session }: { session: Session }) {
   const [busy, setBusy] = useState(false)
   const act = async (what: 'resume' | 'dismiss') => {
     setBusy(true)
-    await tryApi('POST', `/recovery/${what}`, { sessionIds: [session.id] })
+    await tryApi('POST', `/recovery/${what}`, { sessionIds: [session.id], ...(what === 'dismiss' ? { acknowledgeUnknown: true } : {}) })
     setBusy(false)
   }
   return (
     <div className="chat-alert chat-alert-soft" role="status">
-      <span>Ход прервал перезапуск harness{session.interrupted?.lastActivity ? <> на шаге <span className="mono">{session.interrupted.lastActivity}</span></> : null}. Продолжить с того же места?</span>
+      <span>{session.interrupted?.reason === 'unknown_result' ? 'Результат операции требует сверки.' : 'Ход был прерван. Продолжить с того же места?'}</span>
       <span className="grow" />
-      <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void act('resume')}>Продолжить</button>
+      <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void act('resume')}>{session.interrupted?.reason === 'unknown_result' ? 'Сверить результат' : 'Продолжить'}</button>
       <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void act('dismiss')}>Не нужно</button>
     </div>
   )
@@ -540,8 +540,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         <div className="chat-col">
           {sessionVisualState(session) === 'stalled' && <StallBanner session={session} />}
           <SlowStartHint session={session} />
-          {session.interrupted && session.status !== 'running' && <InterruptedBar session={session} />}
-          {(session.continuedTo || session.acpRecovery || (session.status === 'error' && !compactError) || retryIn > 0) && (
+          {session.interrupted && !session.interrupted.dismissedAt && !session.acpRecovery && session.status !== 'running' && <InterruptedBar session={session} />}
+          {(session.continuedTo || session.acpRecovery || (session.status === 'error' && !session.interrupted && !compactError) || retryIn > 0) && (
             <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError} retryIn={retryIn}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
           )}

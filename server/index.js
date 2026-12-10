@@ -1413,7 +1413,7 @@ export async function startServer(opts = {}) {
   route('GET', '/api/settings', () => settingsView());
   route('GET', '/api/recovery', () => sessions.recoveryList());
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
-  route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds));
+  route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds, body.acknowledgeUnknown === true));
   route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
   route('POST', '/api/agents/:id/connection', ({ params, body }) => checkAgentConnection(params.id, body));
   route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {

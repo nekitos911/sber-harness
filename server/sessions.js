@@ -690,8 +690,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
   }
 
-  const failedMutation = (r) => [...(r.cur?.tools?.values() ?? [])].some(({ tool }) =>
-    tool?.status === 'error' && mutationTool(tool));
+  function failedMutation(r, completed = false) {
+    const calls = [...(r.cur?.tools?.values() ?? [])];
+    const answered = completed && r.cur?.assistant?.text?.trim() && calls.every(({ tool }) => tool?.status !== 'running');
+    return calls.some(({ tool }) => tool?.status === 'error' && mutationTool(tool) &&
+      !(answered && Number.isSafeInteger(tool.exitCode)));
+  }
   const recoveringPlanChats = new Set(db.sessions.filter((s) => s.plan ||
     (s.workflowVerifier || s.role === 'reviewer') && find(s.workflowVerifier?.owner ?? s.parentId)?.plan).map((s) => s.id));
   /** session.interrupted { at, reason, lastActivity }: listed by GET /api/recovery until resumed or dismissed. */
@@ -1812,7 +1816,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function closeAtResult(s, deliveryCompleted) {
     const r = runtime(s.id);
     if (!r.running || r.closedEarly || r.stopRequested) return;
-    if (failedMutation(r)) return;
+    if (failedMutation(r, true)) return;
     if (deliveryCompleted === false && db.acpInFlight?.[s.id]) return; // settle the ambiguous ACP result before opening another prompt
     if (deliveryCompleted) {
       if (r.lastItems) finishDeliveryTranscript(s, { items: r.lastItems, turn: r.turn }, 'completed');
@@ -2818,12 +2822,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.sandboxFailure = phase;
       }
     }
-    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r) && (!r.compressing || !r.stopRequested);
+    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r, true) && (!r.compressing || !r.stopRequested);
     const promptFailure = res.promptFailure;
     const overflowRefused = promptFailure && !res.promptActivity && !res.sideEffectPossible &&
       CONTEXT_OVERFLOW.test(`${promptFailure.message ?? ''}\n${promptFailure.details ?? ''}`);
     // A terminal ACP response confirms delivery independently of turn success.
-    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r) && (res.sawResult || overflowRefused);
+    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r, res.sawResult && !res.error) && (res.sawResult || overflowRefused);
     const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend || !!busy;
     if (isAcp && res.promptSent && !res.stopped && modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
       res.action = 'pick-model';
@@ -3418,7 +3422,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (mutationTool(tool)) possiblyMutated = true;
     }
     const unknownResult = !stopped && !steered && !reconnecting && !paused && !s.acpRecovery && !r.compressing &&
-      (failedMutation(r) || (!res.sawResult || status === 'error') &&
+      (failedMutation(r, res.sawResult && status !== 'error') || (!res.sawResult || status === 'error') &&
         (possiblyMutated || [...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running')));
     settleVirtuals(s);
     if (unknownResult) {
@@ -4407,6 +4411,7 @@ ${note.trim()}` : text });
       if (s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryNotBefore > Date.now() ||
           s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
         if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
+        if (from === 'user' && s.interrupted?.dismissedAt) delete s.interrupted.dismissedAt;
         enqueue();
         s.queued = s.queue.length;
         emit(s);
@@ -5078,8 +5083,9 @@ ${note.trim()}` : text });
      * lead: its own interrupted descendants and the running background sub-agents they started.
      */
     recoveryList() {
-      const leadIds = new Set(recoveryGroups(db.sessions.filter((s) => s.interrupted && !s.virtual), true).map((g) => g.lead.id));
-      const groups = recoveryGroups(db.sessions.filter((s) => s.interrupted || (s.background && s.status === 'running' && leadIds.has(leadOf(s).id))), true);
+      const visible = (s) => s.interrupted && !s.interrupted.dismissedAt;
+      const leadIds = new Set(recoveryGroups(db.sessions.filter((s) => visible(s) && !s.virtual), true).map((g) => g.lead.id));
+      const groups = recoveryGroups(db.sessions.filter((s) => visible(s) || (s.background && s.status === 'running' && leadIds.has(leadOf(s).id))), true);
       return {
         sessions: groups.map(({ lead, subs }) => ({
           id: lead.id, title: lead.title, cwd: lead.cwd, taskId: lead.taskId, role: lead.role,
@@ -5192,16 +5198,19 @@ ${note.trim()}` : text });
       }
       return { resumed: [...new Set([...managed, ...groups.map((g) => g.lead.id)])] };
     },
-    recoveryDismiss(ids) {
+    recoveryDismiss(ids, acknowledgeUnknown = false) {
       if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) fail(400, 'sessionIds: нужен массив id сессий');
       const leads = new Set(ids.map(get).map(leadOf).map((x) => x.id));
       const list = db.sessions.filter((s) => s.interrupted && (hooks.planRecoveryOwner?.(s) ? ids.includes(s.id) : leads.has(leadOf(s).id)));
       for (const s of list) {
-        if (s.interrupted.reason === 'unknown_result') continue;
-        s.interrupted = null;
+        if (s.interrupted.reason === 'unknown_result') {
+          if (!acknowledgeUnknown || !ids.includes(s.id)) continue;
+          s.interrupted.dismissedAt = Date.now();
+        } else s.interrupted = null;
         emit(s);
       }
-      return { dismissed: [...leads].filter((id) => !list.some((s) => leadOf(s).id === id && s.interrupted)) };
+      store.flush();
+      return { dismissed: [...leads].filter((id) => !list.some((s) => leadOf(s).id === id && s.interrupted && !s.interrupted.dismissedAt)) };
     },
 
     /** Harness shutdown: agent turns keep running (re-attached on the next start); terminals are closed. */

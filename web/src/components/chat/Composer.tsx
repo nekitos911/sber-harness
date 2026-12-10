@@ -275,7 +275,7 @@ export function Composer({ session, active, force = false }: { session: Session;
   }
 
   const policy = session.approvalPolicy
-  const mode = policy?.requested ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
+  const mode = (policy?.scope === 'restricted' ? policy.mode : policy?.requested) ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
   const lastLaunch = useStore((s) => s.messages[session.id]?.findLast((message) => message.kind === 'user' && !!message.runInfo))
   const cliMode = lastLaunch?.runInfo?.cliMode ?? session.effectiveApprovalMode
   const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
@@ -455,7 +455,6 @@ export function Composer({ session, active, force = false }: { session: Session;
           )}
         </div>
       </div>
-      {policyNotice && <div className="composer-policy muted">{policyNotice}</div>}
       {modeError && <div className="composer-policy" role="alert">{modeError}</div>}
     </div>
   )

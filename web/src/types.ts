@@ -251,7 +251,7 @@ export interface Session {
   waitingFor?: 'answer' | 'auth' | 'permission' | null // called `ask` and no reply yet, or needs a login (newer servers)
   stalled?: boolean // running, process alive, but silent for session.stallSec (newer servers)
   includeDirs?: string[] // extra directories the CLI may use (--include-directories), feature include-dirs
-  interrupted?: { at: number; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; lastActivity: string | null } | null // a restart cut its turn
+  interrupted?: { at: number; dismissedAt?: number; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; lastActivity: string | null } | null
   archived?: boolean // archived in storage; transcript kept
   archiveSource?: 'manual' | 'inactivity' | 'parent' | null
   dismissedAt?: number | null // «Убрать из «Ждут вас»»: its error / cut turn seen at; opening its finished chat too
