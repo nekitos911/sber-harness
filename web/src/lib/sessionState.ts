@@ -28,6 +28,7 @@ export function sessionIndicatorState(s: StateInput & Pick<Partial<Session>, 'op
   const state = sessionVisualState(s)
   if (state === 'waiting_permission' || state === 'waiting_answer') return state
   if (s.kind === 'chat' && s.openQuestionCount) return 'waiting_answer'
+  if (state === 'starting' || state === 'queued') return state
   if (s.workerLiveness?.state === 'lost') return 'interrupted'
   if (s.workerLiveness?.state === 'unverifiable') return 'error'
   if (background && (state === 'idle' || state === 'done' || state === 'stopped')) return 'kids'
