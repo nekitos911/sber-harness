@@ -186,12 +186,31 @@ function pythonChecks(root, manifest, files) {
   return [check('python-verification', cwd, null, 'Выберите узкий тест или import smoke в окружении проекта. При смене MCP-инструмента проверьте его регистрацию.')];
 }
 
-function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, groups, files }) {
-  const hasRequirements = sdd || tracker || details.changeId || details.mode === 'draft-sdd' || details.taskRequirements === true;
+function requirementSkills(details, hasRequirements) {
   const requirements = hasRequirements ? ['task-requirements-audit'] : [];
+  if (details.designUncertain || /(?:варианты|неясн\S*|не определ[её]н\S*)[^.!?\n]{0,40}(?:дизайн|архитектур|подход)|(?:дизайн|архитектур)[^.!?\n]{0,40}(?:варианты|неясн\S*)/iu.test(details.text || '')) {
+    requirements.push('brainstorming');
+  }
+  return requirements;
+}
+
+export function taskIntakeMethod(details) {
+  return {
+    guidance: { mode: taskMode(details), risks: [] },
+    skillsByPhase: { requirements: requirementSkills(details, details.mode === 'draft-sdd' || details.taskRequirements === true) },
+  };
+}
+
+function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, groups, files }) {
+  const requirements = requirementSkills(details, sdd || tracker || details.changeId || details.mode === 'draft-sdd' || details.taskRequirements === true);
   const implementation = new Set();
+  const spring = !docs && [...groups].some(([manifest, domain]) => domain === 'java' && /\bspring-boot\b/u.test(readManifest(manifest)));
+  if (!docs && details.independentTracks >= 2) implementation.add('dispatching-parallel-agents');
   if (!docs && profile !== 'FAST') {
     if (details.defect || /(?:^|\s)(?:исправь|почини|fix|debug|падает|сломал[ао]?)(?=\s|$)/iu.test(details.text || '')) implementation.add('systematic-debugging');
+    if (risk.has('security')) implementation.add('security-and-hardening');
+    if (risk.has('public-contract')) implementation.add('api-and-interface-design');
+    if (spring) implementation.add('java-springboot');
     if (details.behaviorChanged === true || (details.behaviorChanged !== false && files.some((file) => ['java', 'ts', 'python'].includes(fileDomain(file))))) {
       implementation.add('test-driven-development');
     }
@@ -204,7 +223,7 @@ function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, 
     if (docs) break;
     if (domain === 'java') {
       implementation.add('java-junit');
-      if (/\bspring-boot\b/u.test(readManifest(manifest))) implementation.add('java-springboot');
+      if (spring) implementation.add('java-springboot');
     } else if (domain === 'ts' && files.some((file) => /\.tsx$/u.test(file)) && /"react"\s*:/u.test(readManifest(manifest))) {
       implementation.add('vercel-react-best-practices');
     }
@@ -278,13 +297,14 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   if (!docs && !question && risk.has('migration') && !checks.some(({ name }) => name === 'migration-validation')) {
     checks.push(check('migration-validation', root, null, 'Используйте штатную проверку миграции и подтвердите обратимость или условия безопасного перехода.'));
   }
-  if (sdd) checks.push(check('sdd-verify', root, null, 'После кода и ревью сверьте итоговый диф с выбранным change через доступный OpenSpec Verify.'));
+  const openSpec = details.openSpec ?? sdd;
+  if (openSpec) checks.push(check('sdd-verify', root, null, 'После кода и ревью сверьте итоговый диф с выбранным change через доступный OpenSpec Verify.'));
 
   const express = profile === 'FAST' && mode === 'normal' && small && Number.isFinite(details.estimatedLines);
   const skillsByPhase = question ? { requirements: [], implementation: [], review: [], completion: [] }
-    : phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, groups, files });
+    : phaseSkills({ details, docs, sdd: openSpec, tracker, reviewCount, profile, risk, groups, files });
   return { domain, profile, reviewCount, checks, skillsByPhase, guidance: {
-    mode, express, sddVerify: sdd, risks: [...risk], scope: { root, outside, confirmExpansion: outside.length > 0 || risk.has('scope-expansion') },
+    mode, express, sddVerify: openSpec, risks: [...risk], scope: { root, outside, confirmExpansion: outside.length > 0 || risk.has('scope-expansion') },
     capability: details.capabilityImplemented ? 'preserve-and-verify' : 'implement-if-needed',
     repeatChecks: details.behaviorChanged === true || details.evidenceFresh === false || details.highOrCriticalFixed === true,
     repeatReview: reviewCount > 0 && (details.behaviorChanged === true || details.highOrCriticalFixed === true),

@@ -16,7 +16,11 @@ The harness is a local UI (chats, task board, agents board, git) modelled on Orc
 server `harness` with the tools below (`mcp__harness__<tool>`). Without MCP: `node <harness>/mcp/harness-mcp.js call
 <tool> '<json-args>'`.
 
-A parentless chat started from a task card leads that task. Handle a single tightly coupled change yourself. For independent deliverables, start one worker per ready part with a scoped spec. Give parallel writers separate worktrees, then inspect and integrate their changes before verifying the task. Child worktrees start at the committed HEAD, so keep work that depends on uncommitted parent edits in the parent checkout.
+A parentless chat started from a task card leads that task. Handle a tightly coupled change in one working copy. Give parallel writers disjoint paths in separate worktrees from the same base and submit an integration node. When a child needs accepted uncommitted files, use the scoped checkpoint for those paths. Verify the integrated snapshot.
+
+## Native workflow
+
+Follow the stage and next action returned by Harness. Retain the user's wording through scoped source references. For each requirement, register the expected observation with `workflow_expect` before using the tool and reference the actual tool message in the verification report. After a substantive failure, the responsible writer receives the finding. Repeat that check on the corrected snapshot. An appointed verifier submits `workflow_verify_report`; the coordinator checks the combined result and open findings before final acceptance.
 
 If another session assigned you a part, you are a **worker**: follow "If you are a worker". To ask your
 coordinator, call `ask`: the call waits for the answer and returns it. If it returns without one, end your turn; the
@@ -127,10 +131,16 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 | `worker_list`, `worker_inspect` | see your workers: state, activity, branch, diff stat, last text, report |
 | `inspect_context` | find the exact linked task, existing worktrees and evidence before planning |
 | `submit_plan`, `plan_status` | submit one DAG and view dispatch, verification and acceptance |
-| `question_list`, `answer_question` | resolve an exact question ID, use `skip: true` only if the question is optional |
+| `question_list`, `answer_question` | Resolve an exact question ID. For a managed technical question supply its turn, current `plan_revision`, and the verified answer. |
 | `send_message` | message a session, `parent`, `user`, or a group (`@all`, `@idle`, `@worktree:<path>`); wakes it |
 | `ask` | ask your coordinator (or the user) a question, optionally with `options` |
 | `worker_stop`, `worker_retry` | stop a worker; retry its task (same placement unless given; circuit breaker after 3) |
 | `worker_done` | submit `summary` and `status`, plus `attemptId` and completed `criteria` for a managed node, or `reviewAttempt` and a verdict for harness review |
 | `whoami`, `workspace_list` | your session/role/task/cwd; registered repositories |
 | `task_list` / `task_get` / `task_create` / `task_update` / `task_port` | the board, DAG, subtasks, ports |
+
+Managed questions require user confirmation by default. Keep approvals and unresolved requirements with the user.
+For a bounded technical question, the asking worker calls `ask` with `answer_authority: "technical"`, a `fact_key`,
+and `source_nodes` from independent read nodes in its plan. Each source reports one literal `key: value` line in its
+accepted `worker_done` summary. Inspect these results through `worker_inspect`. Only consistent evidence can authorize
+a coordinator answer. Use `question_list` to reuse a confirmed answer in the same workspace and plan revision.

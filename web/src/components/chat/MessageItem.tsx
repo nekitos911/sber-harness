@@ -9,6 +9,8 @@ import { fileEdit, summarizeInput, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
+import { showPastes } from '../../lib/pastedText'
+import { PastedTextChip } from './PastedTextChip'
 import { toPerson } from '../../lib/toolcall'
 import { DiffLines } from '../DiffLines'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
@@ -92,10 +94,12 @@ function UserMessage({ m }: { m: Message }) {
   const fromOther = m.from && m.from !== 'user'
   const session = useStore((s) => s.sessions.find((x) => x.id === m.sessionId))
   const cwd = session?.cwd ?? ''
-  const { text: raw, paths } = splitAttachments(m.text)
+  const pasted = showPastes(m.displayText ?? m.text)
+  const { text: raw, paths } = splitAttachments(pasted.text)
   // the «[harness]» tag is for the agent (its rules look for it); the person sees «от харнесса» above instead
   const fromHarness = m.from === 'harness'
-  const text = fromHarness ? raw.replace(/^\s*\[harness\]\s*/, '').replace(/(\r?\n)\s*\[harness\]\s*/g, '$1') : raw
+  const clipOnly = pasted.refs.length === 1 && raw.trim() === '«Вставленный текст»'
+  const text = clipOnly ? '' : fromHarness ? raw.replace(/^\s*\[harness\]\s*/, '').replace(/(\r?\n)\s*\[harness\]\s*/g, '$1') : raw
   if (sender && !m.clientMessageId) {
     const intent = m.teamIntent ?? (session?.parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
     const label = { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
@@ -122,8 +126,9 @@ function UserMessage({ m }: { m: Message }) {
             : fromHarness ? <span className="chip">харнесса</span> : <span className="chip chip-mono">{m.from}</span>}
         </div>
       )}
-      {paths.length > 0 && (
+      {(paths.length > 0 || pasted.refs.length > 0) && (
         <div className="msg-atts" aria-label="Вложения">
+          {pasted.refs.map((clip, i) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} number={pasted.refs.length > 1 ? i + 1 : undefined} />)}
           {paths.map((p, i) => (isImagePath(p) && cwd
             ? <Thumb key={p} cwd={cwd} path={p} number={i + 1} />
             : <FileChip key={p} path={p} n={i + 1} />))}

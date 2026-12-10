@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import { ArrowRight, Bot, ChevronRight, CircleHelp, ExternalLink, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
+import { ArrowRight, Bot, Check, ChevronRight, Circle, CircleHelp, ExternalLink, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
 import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, type RecordedEditRef } from '../../store'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } from '../../lib/format'
@@ -45,7 +45,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   return (
     <div className="ov">
       <section className="wpanel-section ov-goal">
-        <h3>Цель</h3>
+        <h3 className="sr-only">Цель</h3>
         {!list ? <Skeleton rows={2} label="Загрузка чата…" />
           : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
             : <p className="muted">У чата пока нет задачи.</p>}
@@ -70,6 +70,19 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
 
 type NativeWorkflow = NonNullable<Session['nativeWorkflow']>
 type Requirement = { id: string; text: string; verified: boolean; evidence?: string }
+type Method = { id: string; name: string; phase: string; source?: string; channel?: string; reason?: string; state: keyof typeof METHOD_STATE }
+type WorkflowDetails = { requirements: Requirement[]; mode?: string; change?: string; authority?: string; sources?: { kind: string; path: string; status?: string; reason?: string }[]; skills?: Method[] }
+const METHOD_STATE = { available: 'Доступен', selected: 'Выбран', delivered: 'Передан', skipped: 'Пропущен', unavailable: 'Недоступен' }
+const METHOD_STAGE: Record<string, string> = { requirements: 'Разбор', implementation: 'Реализация', review: 'Ревью', completion: 'Проверка' }
+const METHOD_CHANNEL: Record<string, string> = {
+  prompt: 'В контексте хода', 'tool-response': 'В ответе инструмента этапа', 'workflow-skill': 'Через workflow_skill',
+}
+const METHOD_MODE: Record<string, string> = {
+  'normal': 'Реализация по описанию', 'documentation-only': 'Подготовка документации', 'sdd': 'Реализация по SDD',
+  'follow-up': 'Продолжение работы', 'question': 'Анализ',
+}
+const PROFILE_LABEL: Record<NativeWorkflow['profile'], string> = { FAST: 'Низкий', STANDARD: 'Стандартный', STRICT: 'Повышенный' }
+const SOURCE_STATE: Record<string, string> = { read: 'Прочитан', unavailable: 'Недоступен', discovered: 'Обнаружен', referenced: 'Указан в постановке' }
 const WORKFLOW_PHASE: Record<NativeWorkflow['phase'], string> = {
   preparing: 'Разбор задачи', implementing: 'Выполнение', verifying: 'Проверка требований',
   verified: 'Требования проверены', reviewing: 'Независимое ревью', done: 'Задача выполнена',
@@ -79,38 +92,81 @@ const VERIFICATION_SOURCE: Record<string, string> = {
   'agent-report': 'Отчёт исполнителя', 'local-check': 'Проверка проекта',
   'observed-tools': 'Результаты инструментов', 'accepted-results': 'Принятые результаты исполнителей',
   'observed-verify': 'Отдельная проверка OpenSpec',
+  'spec-validation-and-observed-tools': 'Валидация спецификации и проверка поведения',
+  'compatibility-check': 'Проверка совместимости',
+}
+
+function WorkflowSkills({ skills }: { skills: Method[] }) {
+  const active = skills.filter(s => s.state === 'selected' || s.state === 'delivered')
+  const others = skills.filter(s => s.state !== 'selected' && s.state !== 'delivered')
+  const row = (s: Method) => <details key={s.id} className="ov-skill">
+    <summary>
+      <ChevronRight className="ov-skill-chevron" aria-hidden />
+      <span>{s.name}</span>
+      <small>{METHOD_STATE[s.state]}</small>
+    </summary>
+    <dl>
+      {METHOD_STAGE[s.phase] && <><dt>Этап</dt><dd>{METHOD_STAGE[s.phase]}</dd></>}
+      {s.channel && METHOD_CHANNEL[s.channel] && <><dt>Доставка</dt><dd>{METHOD_CHANNEL[s.channel]}</dd></>}
+      {s.reason && <><dt>Причина</dt><dd>{s.reason}</dd></>}
+      {s.source && <><dt>Файл</dt><dd><code>{s.source}</code></dd></>}
+    </dl>
+  </details>
+  return <section className="ov-workflow-skills" aria-label="Навыки">
+    {active.length > 0 && <><h4>Навыки</h4><PagedList items={active} size={4} render={row} /></>}
+    {others.length > 0 && <Disclosure summary={<>{active.length ? 'Другие навыки' : 'Доступность навыков'} <span className="num muted">{others.length}</span></>}>
+      <PagedList size={6} items={others} render={row} />
+    </Disclosure>}
+  </section>
 }
 
 function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow: NativeWorkflow }) {
   const [open, setOpen] = useState(false)
   const [retry, setRetry] = useState(0)
-  const [items, setItems] = useState<Requirement[] | null>(null)
+  const [details, setDetails] = useState<WorkflowDetails | null>(null)
   const [error, setError] = useState('')
   const { phase, revision, required, verified, reason } = workflow
   useEffect(() => {
     if (!open) return
     let active = true
     setError('')
-    setItems(null)
-    api<{ requirements: Requirement[] }>('GET', `/sessions/${encodeURIComponent(sessionId)}/workflow`)
-      .then((result) => { if (active) setItems(result.requirements) })
+    api<WorkflowDetails>('GET', `/sessions/${encodeURIComponent(sessionId)}/workflow`)
+      .then((result) => { if (active) setDetails(result) })
       .catch((e) => { if (active) setError(errorText(e)) })
     return () => { active = false }
-  }, [open, sessionId, phase, revision, required, verified, retry])
+  }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, retry])
+  const items = details?.requirements
   return <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
     <strong>{WORKFLOW_PHASE[phase] ?? 'Ход задачи'}</strong>
     {required > 0 && <span className="muted num">Проверено {verified} из {required}</span>}
+    {!!workflow.openIssues && <span className="muted num">Открытые замечания · {workflow.openIssues}</span>}
   </>}>
     {reason && <p className="ov-plan-row">{reason}</p>}
-    {workflow.trust && VERIFICATION_SOURCE[workflow.trust] && <p className="ov-plan-row muted">{VERIFICATION_SOURCE[workflow.trust]}</p>}
-    {workflow.reviewRequired && (phase === 'preparing' || phase === 'implementing') && <p className="ov-plan-row muted">Перед завершением требуется независимое ревью.</p>}
+    {phase === 'blocked' && workflow.documentationAlternative?.kind === 'markdown' && <p className="ov-plan-row">
+      <span>Можно продолжить в этом чате</span><code>{workflow.documentationAlternative.prompt}</code>
+    </p>}
     {error ? <div className="ov-plan-row" role="status">{error}<button type="button" className="link-file" onClick={() => setRetry((n) => n + 1)}>Повторить загрузку</button></div>
-      : items === null ? <Skeleton rows={2} label="Загрузка требований" />
-      : items.length ? <PagedList size={8} items={items} render={(item) =>
-        <div className="ov-plan-row" key={item.id}><span>{item.text}</span>
-          <span className="muted">{item.verified ? 'Проверено' : 'Ожидает проверки'}{item.evidence && ` · ${item.evidence}`}</span>
-        </div>} />
-      : <p className="ov-plan-row muted">Пунктов для проверки пока нет.</p>}
+      : !items ? <Skeleton rows={2} label="Загрузка требований" />
+      : items.length > 0 && <PagedList size={8} items={items} render={(item) =>
+        <div className="ov-requirement" key={item.id} data-verified={item.verified || undefined}>
+          {item.verified ? <Check aria-label="Проверено" role="img" /> : <Circle aria-label="Ожидает проверки" role="img" />}
+          {item.evidence ? <details><summary>{item.text}</summary><p>{item.evidence}</p></details> : <span>{item.text}</span>}
+        </div>} />}
+    {details && <Disclosure className="ov-workflow-details" summary={details.skills?.length ? 'Навыки и параметры' : 'Параметры выполнения'}>
+      {!!details.skills?.length && <WorkflowSkills skills={details.skills} />}
+      <div className="ov-plan-row">
+      {details.mode && METHOD_MODE[details.mode] && <span>{METHOD_MODE[details.mode]}</span>}
+      <span className="muted">Риск · {PROFILE_LABEL[workflow.profile]}</span>
+      {workflow.trust && VERIFICATION_SOURCE[workflow.trust] && <span>{VERIFICATION_SOURCE[workflow.trust]}</span>}
+      {workflow.reviewRequired && <span>Независимое ревью включено</span>}
+      {details.change && <span>OpenSpec · <code>{details.change}</code></span>}
+      {details.authority && <span className="muted">Источник задачи · {details.authority}</span>}
+      {details.sources?.map((source) => <div key={source.kind + ':' + source.path} title={source.path}>
+        {source.kind === 'sa' ? 'СА' : source.kind === 'sdd' ? 'SDD' : 'Источник'} · {basename(source.path)}
+        {source.status && SOURCE_STATE[source.status] && <span className="muted"> · {SOURCE_STATE[source.status]}</span>}
+        {source.reason && <div className="muted">{source.reason}</div>}
+      </div>)}
+    </div></Disclosure>}
   </Disclosure>
 }
 

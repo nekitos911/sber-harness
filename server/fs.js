@@ -1,4 +1,5 @@
 // Workspace file browser: list/read/write; every path is resolved against cwd and must stay inside it.
+import { insidePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,10 +9,7 @@ const MAX_TEXT = 2 * 1024 * 1024;
 const SKIP = new Set(['.git', 'node_modules']);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
-const inside = (root, p) => {
-  const rel = path.relative(root, p);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-};
+
 
 /** Resolves `rel` inside `cwd`; also checks the real path so symlinks cannot escape. */
 export function resolveInside(cwd, rel = '') {
@@ -19,7 +17,7 @@ export function resolveInside(cwd, rel = '') {
   if (typeof rel !== 'string') fail(400, 'path: нужна строка');
   const root = fs.realpathSync(cwd);
   const abs = path.resolve(root, rel);
-  if (!inside(root, abs)) fail(400, 'путь выходит за пределы папки');
+  if (!insidePath(root, abs)) fail(400, 'путь выходит за пределы папки');
   // the real path of the deepest existing ancestor + the parts still missing: a junction/symlink anywhere above is seen
   let real = abs;
   const missing = [];
@@ -34,7 +32,7 @@ export function resolveInside(cwd, rel = '') {
       real = up;
     }
   }
-  if (!inside(root, real)) fail(400, 'путь выходит за пределы папки');
+  if (!insidePath(root, real)) fail(400, 'путь выходит за пределы папки');
   return { root, abs, real };
 }
 

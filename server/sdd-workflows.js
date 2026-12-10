@@ -107,17 +107,20 @@ export function discoverSddWorkflows(options) {
   const resources = {};
   const catalog = options?.includeCatalog ? new Map() : null;
   const operations = catalog ? { ...stages, new: 'new-change', ff: 'ff-change', sync: 'sync-specs',
-    archive: 'archive-change', 'bulk-archive': 'bulk-archive-change', onboard: 'onboard' } : stages;
+    archive: 'archive-change', 'bulk-archive': 'bulk-archive-change', onboard: 'onboard' } : { ...stages, ff: 'ff-change' };
   for (const [stage, suffix] of Object.entries(operations)) {
+    if (!catalog && stage === 'ff' && resources.propose) continue;
     if (Object.hasOwn(stages, stage)) resources[stage] = null;
     for (const group of groups) {
       for (const hit of resourcesIn(group, stage, suffix)) {
+        if (stage === 'verify' && options?.verifyName && hit.name !== options.verifyName) continue;
         if (Object.hasOwn(stages, stage)) resources[stage] ??= hit;
+        if (stage === 'ff') resources.propose ??= hit;
         if (!catalog) break;
         const key = hit.kind + '/' + hit.name;
         if (!catalog.has(key)) catalog.set(key, { ...hit, stage });
       }
-      if (!catalog && resources[stage]) break;
+      if (!catalog && (resources[stage] || (stage === 'ff' && resources.propose))) break;
     }
   }
   return catalog ? { resources, catalog: [...catalog.values()] } : { resources };
@@ -144,10 +147,72 @@ export function discoverTaskSkills(names, options) {
   return found;
 }
 
+const taskCatalogCache = new Map();
+const headerLimit = 4096;
+const catalogLimit = 128;
+const safeSkillDir = /^[a-z0-9][a-z0-9_-]*$/i;
+
+function skillHeader(location, relative, selected) {
+  let fd;
+  try {
+    fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp) return null;
+    const bytes = Buffer.alloc(headerLimit);
+    const text = bytes.toString('utf8', 0, fs.readSync(fd, bytes, 0, bytes.length, null));
+    if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp ||
+        candidate(location, relative)?.stamp !== selected.stamp) return null;
+    const front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1];
+    if (!front) return {};
+    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role']);
+    const metadata = {};
+    let folded = false;
+    for (const line of front.split(/\r?\n/)) {
+      if (folded && /^\s+\S/.test(line)) { metadata.description += ' ' + line.trim(); continue; }
+      const field = /^(\w+):[ \t]*(.*)$/.exec(line);
+      folded = false;
+      if (!field || !allowed.has(field[1])) continue;
+      const [, key, value] = field;
+      folded = key === 'description' && /^[>|][-+]?\s*$/.test(value);
+      metadata[key] = folded ? '' : value.trim().replace(/^(['"])(.*)\1$/, '$2');
+    }
+    return metadata;
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** Reuse the OpenSpec resolver's roots, precedence and file identity checks. Read only bounded local metadata. */
+export function taskSkillCatalog(options) {
+  const key = JSON.stringify([options.cwd, options.agentCfg?.skillsDir, options.projectDirs, options.homeDir]);
+  const cached = taskCatalogCache.get(key);
+  if (cached?.until > Date.now()) return cached.items;
+  const items = new Map();
+  const locations = resourceGroups(options).flatMap((group) => group.skills).filter(Boolean);
+  for (const location of locations) {
+    let entries;
+    try { entries = fs.readdirSync(location.root, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (items.size >= catalogLimit) break;
+      if (!entry.isDirectory() || !safeSkillDir.test(entry.name) || items.has(entry.name)) continue;
+      const relative = path.join(entry.name, 'SKILL.md');
+      const selected = candidate(location, relative);
+      if (!selected || selected.size > BigInt(MAX_BYTES)) continue;
+      const metadata = skillHeader(location, relative, selected);
+      const resource = Object.freeze({ kind: 'skill', name: entry.name, file: selected.file });
+      snapshots.set(resource, { location, relative, selected });
+      items.set(entry.name, { resource, metadata });
+    }
+  }
+  if (taskCatalogCache.size >= 32 && !cached) taskCatalogCache.delete(taskCatalogCache.keys().next().value);
+  const result = [...items.values()];
+  taskCatalogCache.set(key, { until: Date.now() + 30000, items: result });
+  return result;
+}
+
 /** Read one discovery result. Rediscover before reading a serialized or stale selection. */
-export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationOnly = false } = {}) {
+export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationOnly = false, strictUtf8 = false } = {}) {
   const snapshot = snapshots.get(resource);
-  if (!snapshot || (documentationOnly && (snapshot.stage === 'apply' || codeOrLifecycleSkill.test(resource.name))) ||
+  if (!snapshot || (documentationOnly && (snapshot.stage === 'apply' ||
+      (snapshot.stage !== 'ff' && codeOrLifecycleSkill.test(resource.name)))) ||
     !Number.isSafeInteger(maxBytes) || maxBytes < 1) return null;
   const limit = Math.min(maxBytes, MAX_BYTES);
   const { location, relative, selected } = snapshot;
@@ -173,7 +238,7 @@ export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationO
       used += count;
     }
     if (used > limit || !statMatches() || !current()) return null;
-    const text = bytes.toString('utf8', 0, used);
+    const text = strictUtf8 ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used)) : bytes.toString('utf8', 0, used);
     // Keep command interpolation and native slash execution in the launcher.
     const invocation = resource.kind === 'skill'
       ? { tool: 'skill', args: { skill: resource.name } }

@@ -252,7 +252,8 @@ export function acpEvents(update) {
       const native = delegationSource(call.name, update._meta?.provenance) === 'native';
       const out = call.input != null || native ? [{ type: 'tool_input', id: update.toolCallId, input: call.input, name: call.name && call.name !== 'tool' ? call.name : null, ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (update.status === 'completed' || update.status === 'failed') {
-        out.push({ type: 'tool_result', id: update.toolCallId, output: textOf(update.content) || (update.rawOutput != null ? JSON.stringify(update.rawOutput) : ''), isError: update.status === 'failed' });
+        out.push({ type: 'tool_result', id: update.toolCallId, output: textOf(update.content) || (update.rawOutput != null ? JSON.stringify(update.rawOutput) : ''), isError: update.status === 'failed',
+          ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
       }
       return out;
     }
@@ -460,7 +461,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
-          if (c.readOnly || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
+          if (c.readOnly || o.ctx.session?.sddParticipant || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
             (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
             const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly });
             return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };

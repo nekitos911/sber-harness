@@ -131,16 +131,30 @@ export interface SessionPlan {
   }[]
 }
 
+export interface ResumeChoice {
+  sessionId: string
+  runId: string | null
+  taskId: string | null
+  title: string
+  lastActivityAt?: number
+  workspaces: { id: string; name: string }[]
+  confirmed?: boolean
+}
+
 export interface Session {
+  workRoute?: { state: string; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
     profile: 'FAST' | 'STANDARD' | 'STRICT'
+    methodRevision?: number
+    openIssues?: number
     revision: number
     required: number
     verified: number
     reviewRequired: boolean
     trust?: string
     reason?: string
+    documentationAlternative?: { kind: 'markdown'; prompt: string; example: string }
     missingResource?: 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
   }
   orchestrationPlan?: SessionPlan
@@ -222,7 +236,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; from: string; text: string; at: number; recorded?: boolean }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; from: string; text: string; displayText?: string; at: number; recorded?: boolean }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string
@@ -276,6 +290,7 @@ export interface Message {
   at: number
   kind: MessageKind
   text: string
+  displayText?: string
   from: string | null
   tool: ToolCall | null
   turn: number
@@ -286,7 +301,7 @@ export interface Message {
   runInfo?: { cliMode: string | null; sandbox?: string | null }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; resolved?: string | null } | null
+  question?: { id: string; source?: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; resolved?: string | null } | null
   permission?: { id: string; tool: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; answered?: boolean; pattern?: string | null } | null
 }
 

@@ -1,15 +1,20 @@
 import { baseId, catalogueHit } from './models.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { documentationOnly } from './workflow-intent.js';
-import { FULL_ACCESS_MODES } from './launchers.js';
+import { canWriteSdd, documentCycle } from './sdd-cycle.js';
+import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
 
-export function executionPolicy(config, { caller, agent, requested, readOnly = false, profile = false }) {
+const approvalRank = (mode) => FULL_ACCESS_MODES.includes(mode) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(mode);
+
+export function executionPolicy(config, { caller, agent, requested, readOnly = false, profile = false, delegatedMode = null }) {
   const agentConfig = config.agents[agent] ?? {};
-  const parentMode = caller && (caller.approvalMode || config.agents[caller.agent]?.approvalMode || 'default');
-  const restriction = readOnly || (profile && requested === 'plan');
-  let mode = (profile && requested === 'plan') ? 'default' : (requested === 'inherit' ? null : requested) ?? parentMode ?? agentConfig.approvalMode ?? null;
-  if (parentMode && !FULL_ACCESS_MODES.includes(parentMode) && FULL_ACCESS_MODES.includes(mode)) mode = parentMode;
-  if (restriction && FULL_ACCESS_MODES.includes(mode)) mode = 'default';
+  const parentMode = caller && (delegatedMode ?? caller.approvalMode ?? config.agents[caller.agent]?.approvalMode ?? 'default');
+  const planProfile = profile && requested === 'plan';
+  let mode = (requested === 'inherit' ? null : requested) ?? parentMode ?? agentConfig.approvalMode ?? null;
+  if (parentMode && mode !== parentMode && !(approvalRank(mode) >= 0 && approvalRank(mode) < approvalRank(parentMode))) mode = parentMode;
+  const restriction = readOnly || planProfile || mode === 'plan' || (caller?.readOnly && !delegatedMode);
+  if (planProfile) mode = 'default';
+  if (restriction) mode = routedApprovalMode(mode);
   if (mode && agentConfig.approvalModes?.length && !agentConfig.approvalModes.includes(mode)) {
     if (agentConfig.approvalModes.includes('default')) mode = 'default';
     else throw Object.assign(new Error('У агента нет совместимого ограниченного режима'), { status: 409 });
@@ -56,16 +61,24 @@ const SAFE_TOOLS = new Set([
 const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'submit_plan', 'revise_plan']);
 
 export function canCallTool(name, caller, { owner = false } = {}) {
+  if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
+    (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review');
+  if (['sdd_read', 'sdd_report'].includes(name)) return false;
+  if (name === 'sdd_research') return documentCycle(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
+  if (['sdd_scope', 'sdd_finish'].includes(name)) return documentCycle(caller) && caller.workflow.documentAction !== 'analyse' &&
+    !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (caller?.workflowVerifier) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
-    ['workflow_verify_report', 'read_chat_history', 'whoami'].includes(name);
+    ['workflow_expect', 'workflow_verify_report', 'workflow_skill', 'read_chat_history', 'whoami'].includes(name);
   if (name === 'workflow_verify_report') return false;
   if (caller?.blindReview) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     ['worker_done', 'read_chat_history', 'whoami', 'ask'].includes(name);
-  if (name === 'write_sdd_document') return documentationOnly(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
-  if (['workflow_prepare', 'workflow_begin_verify', 'workflow_verify', 'workflow_skill'].includes(name)) return nativeWork(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
+  if (name === 'write_sdd_document') return documentationOnly(caller) && canWriteSdd(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
+  if (name === 'workflow_skill' && documentationOnly(caller)) return !caller.archived && !caller.virtual && !caller.continuityRootId;
+  if (['workflow_prepare', 'workflow_begin_verify', 'workflow_expect', 'workflow_verify', 'workflow_skill'].includes(name)) return nativeWork(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (!caller) return true;
   if (caller.archived || caller.virtual || caller.continuityRootId || caller.kind !== 'chat') return false;
   if (documentationOnly(caller)) return ['whoami', 'read_chat_history', 'inspect_context', 'workspace_list', 'ask'].includes(name);
+  if (caller.sddImplementationOwner && !nativeWork(caller)) return SAFE_TOOLS.has(name);
   if (nativeLead(caller)) return ROUTED_TOOLS.has(name) || name === 'worker_start';
   if (caller.routingId) {
     return ROUTED_TOOLS.has(name);

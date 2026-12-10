@@ -161,10 +161,8 @@ function credentialFields(config, def) {
   return mergedFields(def.transport, def.transport === 'http' ? def.headers : def.env, config.mcpCredentialFields?.[credentialScope(def)]);
 }
 
-export function connectionList(config) {
-  const defs = serverDefs(config);
+export function connectionList(config, defs = serverDefs(config), secrets = loadSecrets(config)) {
   const owners = Object.keys(defs).sort((a, b) => b.length - a.length);
-  const secrets = loadSecrets(config);
   return Object.entries(defs).filter(([name]) => name !== 'harness').map(([name, def]) => {
     const fields = credentialFields(config, def);
     const keys = mergedFields(def.transport, scopedSecrets(secrets, owners, credentialScope(def)), fields);
@@ -387,8 +385,7 @@ export function mcpIntegrationRoles(config, name) {
   return ['tasks', 'pr'].filter((kind) => config.integrations?.[kind]?.server === name);
 }
 
-export function serverDefs(config) {
-  const { servers: fromFile } = serversFromFile(config);
+export function serverDefs(config, fromFile = serversFromFile(config).servers) {
   const defs = Object.create(null);
   for (const name of new Set([...Object.keys(fromFile), ...Object.keys(config.mcpServers || {})])) {
     if (name === 'harness' || name in Object.prototype) continue;
@@ -425,24 +422,23 @@ export function serversFromFile(config) {
 }
 
 /** Servers the person added in the settings screen (config.mcpServers), with their `$secret:` refs left as written. */
-export function serverSettingsView(config) {
+export function serverSettingsView(config, fromFile = serversFromFile(config).servers, defs = serverDefs(config, fromFile)) {
   const references = (fields) => Object.fromEntries(Object.entries(fields || {}).filter(([, value]) =>
     typeof value === 'string' && /^(?:Bearer )?(?:\$\{(?:env|secret):[\w./-]+\}|\$secret:[\w./-]+)$/.test(value)));
-  return customServers(config).map(({ args: _args, headers, env, url, ...entry }) => {
+  return customServers(config, fromFile, defs).map(({ args: _args, headers, env, url, ...entry }) => {
     let address = '';
     try { const u = new URL(url); address = u.origin + u.pathname; } catch {}
     return { ...entry, url: address, args: [], headers: references(headers), env: references(env) };
   });
 }
 
-export function customServers(config) {
-  const fromFile = serversFromFile(config).servers;
+export function customServers(config, fromFile = serversFromFile(config).servers, defs = serverDefs(config, fromFile)) {
   return Object.entries(config.mcpServers || {}).map(([name, cfg]) => {
     // the switch of a server the settings file defines; that file keeps the rest of its setup
     const own = { enabled: cfg.enabled !== false, args: cfg.args || [], headers: cfg.headers || {}, env: cfg.env || {}, ...(cfg.timeoutMs ? { timeoutMs: cfg.timeoutMs } : {}) };
     const full = { transport: cfg.transport === 'http' ? 'http' : 'stdio', url: cfg.url || '', command: cfg.command || '', ...own };
     if (!fromFile[name]) return { name, ...full };
-    const known = serverDefs(config)[name];
+    const known = defs[name];
     const local = { ...(cfg.command ? { command: cfg.command } : {}), ...(cfg.url ? { url: cfg.url } : {}), ...(cfg.transport ? { transport: cfg.transport } : {}) };
     return { name, transport: known?.transport || full.transport, url: known?.url || '', command: known?.command || '', ...own, ...local, fromFile: true };
   });

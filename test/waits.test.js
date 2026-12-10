@@ -200,7 +200,8 @@ test('a blocked caller cannot start another synchronous wait and can resolve a m
     live = await restart(h, options);
     assert.deepEqual((await session(live, worker.id)).pendingPlanQuestions, [q]);
     const answer = { session_id: worker.id, question_id: q, expected_turn: mirror.question.originTurn, answer: 'develop' };
-    assert.equal((await tools(live, parent.id, 'answer_question', answer)).status, 200);
+    assert.equal((await tools(live, parent.id, 'answer_question', answer)).status, 403);
+    assert.equal((await live.api('POST', '/api/agent/answer_question', answer)).status, 200);
     assert.deepEqual((await session(live, worker.id)).pendingPlanQuestions, []);
     assert.equal((await session(live, worker.id)).plan.attemptId, worker.plan.attemptId);
     await waitFor(async () => (await history(live, worker.id)).some((m) => m.answerTo === q));

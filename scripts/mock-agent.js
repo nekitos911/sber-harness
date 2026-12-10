@@ -279,13 +279,13 @@ async function say(text, delayMs = 0) {
 }
 
 let toolSeq = 0;
-async function harness(tool, args) {
+async function harness(tool, args, returnData = false) {
   const id = `call_${++toolSeq}`;
   emit({ type: 'tool_use', tool_name: `harness.${tool}`, tool_id: id, parameters: args });
   try {
     const data = tool === 'ask' ? await askAndWait(args) : await api('POST', `/api/agent/${tool}`, args); // ask waits for the answer, as through MCP
     emit({ type: 'tool_result', tool_id: id, status: 'success', output: JSON.stringify(data) });
-    return true;
+    return returnData ? data : true;
   } catch (e) {
     emit({ type: 'tool_result', tool_id: id, status: 'error', output: e.message });
     return false;
@@ -490,6 +490,7 @@ for (const [, question] of promptTail.matchAll(/#ask-optional\s+([^\n]+)/g)) {
 }
 if (/#after-optional\b/.test(promptTail)) await say('continued independent work');
 const ask = last(/#ask\s+([^\n]+)/g);
+const technical = last(/#ask-technical ([\w.-]+) ([\w.,-]+) ([^\n]+)/g);
 const done = last(/#done\b([^\n]*)/g);
 // harness review loop: a reviewer answers by round (approve from round M on); a worker "fixes" findings and reports again
 const review = last(/#reviewer round=(\d+) approve-at=(\d+)/g);
@@ -502,6 +503,13 @@ if (review) {
   });
 } else if (/снова вызови worker_done/.test(restText)) {
   await harness('worker_done', { summary: 'исправлено по замечаниям ревью', status: 'done' });
+} else if (technical) {
+  const [, fact_key, sources, question] = technical;
+  const result = await harness('ask', { question, answer_authority: 'technical', fact_key, source_nodes: sources.split(',') }, true);
+  if (result?.answer) {
+    const attemptId = [...prompt.matchAll(/attemptId: "([^"]+)"/g)].pop()?.[1];
+    await harness('worker_done', { status: 'done', summary: result.answer, attemptId, criteria: ['confirmed fact'] });
+  }
 } else if (ask) {
   const [question, ...options] = ask[1].split('|').map((x) => x.trim());
   await harness('ask', { question, ...(options.length ? { options } : {}) });

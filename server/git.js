@@ -1,4 +1,5 @@
 // git CLI wrappers (execFile, never a shell). Errors become { status: 400 } with git's stderr as message.
+import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -412,7 +413,6 @@ export function localWorktree(cwd) {
   }
 }
 
-const samePath = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
 /**
  * Local branches + origin/* branches without a local twin (name without "origin/", remote: true), newest first.

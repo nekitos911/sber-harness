@@ -2,11 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createScheduler } from '../server/orchestration-plan.js';
+import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
+import { collectIntegration } from '../server/work-integration.js';
+import { candidateEvidence } from '../server/orchestration-evidence.js';
+import { gitIdentity } from '../server/work-routing.js';
 import { startServer } from '../server/index.js';
 import { makeRepo, gitIn, tmpDir, rmrf, waitFor, startTestServer } from './helpers.js';
 
-async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
+async function setup(t, mode, { allowCommits = false, commit = false, scoped = false, dependent = false, rejectCheckpoint = false, legacyDependent = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
@@ -46,8 +49,13 @@ async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
   assert.equal(root.status, 200, JSON.stringify(root.body));
   const owner = root.body.session.id;
   const agent = { 'x-harness-session': owner };
-  const mk = (id, opts = {}) => ({ id, access: 'write', workspaceId: ws.id, goal: 'Apply the change\n#hang 2000\n#done ready', acceptance: ['tested'], ...opts });
-  const nodes = [mk('first'), mk('second'), mk('integrated', { kind: 'integration', goal: 'Объедини и проверь', dependencies: ['first', 'second'] })];
+  const mk = (id, opts = {}) => ({ id, access: 'write', workspaceId: ws.id, goal: 'Apply the change\n#hang ' + (scoped ? '7000' : '2000') + '\n#done ready', acceptance: ['tested'], ...opts });
+  const firstPaths = ['old.txt', 'new-name.txt', 'remove.txt'];
+  const secondPaths = ['new-file.txt'];
+  const nodes = [mk('first', scoped ? { writePaths: firstPaths } : {}), mk('second', scoped ? { writePaths: secondPaths } : {}), mk('integrated', { kind: 'integration', goal: 'Объедини и проверь', dependencies: ['first', 'second'] })];
+  if (dependent) nodes.push(mk('dependent', { dependencies: ['integrated'], ...(legacyDependent ? {} : {
+    writePaths: ['child.txt'], checkpointPaths: rejectCheckpoint ? firstPaths : [...firstPaths, ...secondPaths],
+  }) }));
   const submit = () => h.api('POST', '/api/agent/submit_plan', { nodes }, agent);
   const plan = await submit();
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
@@ -55,11 +63,20 @@ async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
   const runStatus = async () => (await h.api('GET', '/api/work-runs/' + root.body.routing.id)).body.plan;
   const writer = (index) => waitFor(async () => {
     const node = (await view()).nodes[index];
+    if (node.state === 'blocked' || node.state === 'failed') assert.fail(`${node.id}: ${node.reason}`);
     const session = node.sessionId && (await state()).sessions.find((s) => s.id === node.sessionId);
     return session?.cwd && session;
-  }, { timeout: 24000, what: 'writer checkout' });
+  }, { timeout: scoped ? 50000 : 24000, what: 'writer checkout' });
 
-  const first = (await writer(0)).cwd;
+  const firstWriter = await writer(0);
+  const first = firstWriter.cwd;
+  if (scoped) {
+    const secondWriter = await writer(1);
+    await waitFor(async () => {
+      const current = (await state()).sessions;
+      return [firstWriter.id, secondWriter.id].every((id) => current.some((child) => child.id === id && child.pid && child.status === 'running'));
+    }, { timeout: 7500, what: 'both independent writer processes running together' });
+  }
   if (mode === 'overlap') fs.writeFileSync(path.join(first, 'old.txt'), 'first output');
   else {
     fs.renameSync(path.join(first, 'old.txt'), path.join(first, 'new-name.txt'));
@@ -70,10 +87,10 @@ async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
     } else gitIn(first, 'add', 'new-name.txt');
   }
   fs.writeFileSync(path.join(first, 'ignored.txt'), 'ignored');
-  fs.writeFileSync(path.join(first, '.env.local'), 'SYNTHETIC_SECRET=demo');
+  if (!scoped) fs.writeFileSync(path.join(first, '.env.local'), 'SYNTHETIC_SECRET=demo');
   const second = (await writer(1)).cwd;
   fs.writeFileSync(path.join(second, mode === 'overlap' ? 'old.txt' : 'new-file.txt'), 'second output');
-  fs.writeFileSync(path.join(second, 'service.log'), 'service');
+  if (!scoped) fs.writeFileSync(path.join(second, 'service.log'), 'service');
   if (mode === 'stale') fs.writeFileSync(path.join(first, 'changed-after-approval.txt'), 'new edits');
 
   const sourceState = (cwd) => ({
@@ -82,6 +99,15 @@ async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
     index: fs.readFileSync(gitIn(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index').trim()).toString('base64'),
   });
   const before = [first, second].map(sourceState);
+  let child;
+  if (dependent && !rejectCheckpoint && !legacyDependent) {
+    child = (await writer(3)).cwd;
+    assert.equal(fs.readFileSync(path.join(child, 'new-name.txt'), 'utf8'), 'rename me');
+    assert.equal(fs.readFileSync(path.join(child, 'new-file.txt'), 'utf8'), 'second output');
+    assert.equal(fs.existsSync(path.join(child, 'old.txt')), false);
+    assert.equal(gitIn(child, 'diff', '--cached', '--name-only'), '');
+    fs.writeFileSync(path.join(child, 'child.txt'), 'dependent output');
+  }
   const result = await waitFor(async () => {
     const p = await view();
     return p.settledAt && p;
@@ -91,7 +117,7 @@ async function setup(t, mode, { allowCommits = false, commit = false } = {}) {
   assert.equal(gitIn(repo, 'rev-parse', 'HEAD').trim(), head);
   assert.equal(gitIn(repo, 'status', '--porcelain').trim(), '');
   const runs = fs.readFileSync(checkLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  return { h, repo, head, first, second, result, runs, owner, root, nodes, submit, runStatus, configOverrides };
+  return { h, repo, head, first, second, child, result, runs, owner, root, nodes, submit, view, writer, runStatus, configOverrides };
 }
 
 test('scheduler collects two verified writers, checks the detached result and reuses it on duplicate and restart', async (t) => {
@@ -171,4 +197,107 @@ test('restart during integration verification leaves its candidate path and neve
   assert.equal(node.state, 'blocked');
   assert.equal(node.unknown, true);
   assert.match(node.reason, /integration-candidate/);
+});
+
+test('scoped independent writer processes overlap and a dependent writer uses a verified dirty checkpoint', async (t) => {
+  const { h, owner, nodes, configOverrides, repo, head, first, second, child, result } = await setup(t, 'normal', { scoped: true, dependent: true });
+  assert.equal(new Set([first, second, child, result.nodes[2].integrationPath]).size, 4);
+  assert.deepEqual(result.nodes.map((node) => node.state), Array(4).fill('accepted'), JSON.stringify(result.nodes));
+  assert.equal(gitIn(child, 'rev-parse', 'HEAD'), head);
+  assert.equal(gitIn(repo, 'branch', '--show-current'), 'develop');
+  assert.equal(fs.existsSync(path.join(result.nodes[2].integrationPath, 'child.txt')), false);
+  assert.equal(result.nodes[3].checkpointPath, child);
+  assert.notEqual(result.nodes[3].checkpoint.before, result.nodes[3].checkpoint.after);
+  assert.match(result.nodes[3].checkpoint.sourceDigest, /^[a-f0-9]{64}$/);
+  const trees = gitIn(repo, 'worktree', 'list', '--porcelain');
+  await h.srv.close();
+  const next = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile,
+    configOverrides: { ...configOverrides, defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, agents: { mock: { modelsDiscovery: null } } } });
+  try {
+    const response = await fetch(next.url + '/api/agent/submit_plan', { method: 'POST',
+      headers: { 'x-harness-token': next.token, 'x-harness-session': owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ nodes }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).nodes[3], result.nodes[3]);
+    assert.equal(gitIn(repo, 'worktree', 'list', '--porcelain'), trees);
+  } finally { await next.close(); }
+});
+
+test('overlapping portable write paths and dependent integration writers fail before dispatch', () => {
+  const write = (id, writePaths, dependencies = []) => ({ id, writePaths, dependencies, workspaceId: 'ws', access: 'write', goal: id, acceptance: ['tested'] });
+  const merge = { id: 'merge', dependencies: ['a', 'b'], workspaceId: 'ws', kind: 'integration', access: 'write', goal: 'merge', acceptance: ['tested'] };
+  assert.throws(() => validatePlan([write('a', ['Foo']), write('b', ['foo/bar']), merge], () => true), { status: 409 });
+  assert.throws(() => validatePlan([write('a', ['x']), write('b', ['y'], ['a']), merge], () => true), { status: 409 });
+  assert.throws(() => validatePlan([write('a', ['../outside']), write('b', ['y']), merge], () => true), { status: 400 });
+});
+
+test('scoped collection refuses partial stage, hidden index entries and undeclared untracked files without writing to source', async (t) => {
+  const temp = tmpDir();
+  t.after(() => rmrf(temp));
+  const repo = makeRepo(path.join(temp, 'repo'));
+  const base = gitIn(repo, 'rev-parse', 'HEAD');
+  const cwd = path.join(temp, 'source');
+  gitIn(repo, 'worktree', 'add', '--detach', cwd, base);
+  const { tree } = await gitIdentity(cwd);
+  const file = path.join(cwd, 'README.md');
+  const index = gitIn(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
+  const collect = async () => collectIntegration({ repo, base, exclude: [], allowCommits: false, sources: [
+    { id: 'source', cwd, ...await candidateEvidence(cwd), base, tree, writePaths: ['README.md'] },
+  ] });
+  fs.writeFileSync(file, 'staged');
+  gitIn(cwd, 'add', 'README.md');
+  fs.writeFileSync(file, 'different working version');
+  const stage = fs.readFileSync(index);
+  await assert.rejects(collect, /Частично staged/);
+  assert.deepEqual(fs.readFileSync(index), stage);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'different working version');
+  fs.writeFileSync(file, 'staged');
+  fs.writeFileSync(path.join(cwd, 'unapproved.txt'), 'outside declared scope');
+  await assert.rejects(collect, /вне заявленных путей/);
+  gitIn(cwd, 'update-index', '--assume-unchanged', 'README.md');
+  await assert.rejects(collect, /скрытые или непроверяемые/);
+  assert.equal(gitIn(repo, 'status', '--porcelain'), '');
+});
+
+test('failed checkpoint authorization preserves sources and an explicit revision retries only the dependent writer', async (t) => {
+  const { h, nodes, owner, result, view, writer } = await setup(t, 'normal', { scoped: true, dependent: true, rejectCheckpoint: true });
+  assert.equal(result.nodes[3].state, 'blocked');
+  assert.match(result.nodes[3].reason, /new-file\.txt/);
+  assert.equal(result.nodes[3].checkpointPath, undefined);
+  const revise = await h.api('POST', '/api/agent/revise_plan', {
+    revision: result.revision, nodes: nodes.map((node) => node.id === 'dependent' ?
+      { ...node, checkpointPaths: [...node.checkpointPaths, 'new-file.txt'] } : node),
+  }, { 'x-harness-session': owner });
+  assert.equal(revise.status, 200, JSON.stringify(revise.body));
+  assert.deepEqual(revise.body.nodes.slice(0, 3), result.nodes.slice(0, 3));
+  const child = await writer(3);
+  assert.equal(fs.readFileSync(path.join(child.cwd, 'new-file.txt'), 'utf8'), 'second output');
+  fs.writeFileSync(path.join(child.cwd, 'child.txt'), 'dependent output');
+  const settled = await waitFor(async () => { const p = await view(); return p.settledAt && p; }, { timeout: 50000 });
+  assert.equal(settled.nodes[3].state, 'accepted', settled.nodes[3].reason);
+});
+
+test('restart fences a checkpoint whose dispatch did not settle', async () => {
+  const node = { id: 'writer', access: 'write', workspaceId: 'ws', state: 'dispatching',
+    checkpoint: { cwd: 'checkpoint-candidate', sourceDigest: 'source', before: 'clean' } };
+  const sibling = { id: 'other', access: 'write', workspaceId: 'ws', state: 'pending', dependencies: [], writePaths: ['other.txt'] };
+  const records = { plan: { id: 'plan', owner: 'owner', revision: 1, nodes: [node, sibling] } };
+  let launches = 0;
+  const scheduler = createScheduler({ records, allowedWorkspace: () => true, save() {}, launch() { launches++; } });
+  scheduler.recover();
+  await scheduler.drain();
+  assert.equal(launches, 0);
+  assert.equal(node.state, 'blocked');
+  assert.equal(node.unknown, true);
+  assert.match(node.reason, /checkpoint-candidate/);
+  assert.equal(sibling.state, 'pending');
+});
+
+test('legacy dependent writer still stops at a dirty accepted source without explicit checkpoint authorization', async (t) => {
+  const { result, repo } = await setup(t, 'normal', { dependent: true, legacyDependent: true });
+  assert.equal(result.nodes[2].state, 'accepted', result.nodes[2].reason);
+  assert.equal(result.nodes[3].state, 'blocked');
+  assert.match(result.nodes[3].reason, /незакоммичённые изменения/);
+  assert.equal(result.nodes[3].sessionId, undefined);
+  assert.equal(gitIn(repo, 'status', '--porcelain'), '');
 });

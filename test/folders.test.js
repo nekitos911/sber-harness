@@ -37,6 +37,16 @@ const runsOf = (sid) => {
 };
 const dirsOf = (argv) => argv.flatMap((a, i) => (a === '--include-directories' ? [argv[i + 1]] : []));
 
+test('workspace files with a two-dot prefix round-trip inside their directory', async () => {
+  const p = '..notes/log.md';
+  const write = await h.api('PUT', '/api/fs/file', { cwd: repoA, path: p, content: 'notes' });
+  assert.equal(write.status, 200);
+  const read = await h.api('GET', '/api/fs/file?cwd=' + encodeURIComponent(repoA) + '&path=' + encodeURIComponent(p));
+  assert.equal(read.body.content, 'notes');
+  const sibling = await h.api('GET', '/api/fs/file?cwd=' + encodeURIComponent(repoA) + '&path=' + encodeURIComponent('../леджер/README.md'));
+  assert.equal(sibling.status, 400);
+});
+
 test('projects folder: auto-detected from two repositories, listed first; a chat belongs to the deepest folder', async () => {
   const a = (await h.api('POST', '/api/workspaces', { path: repoA })).body;
   assert.equal((await state()).workspaces.some((w) => w.kind === 'root'), false, 'one repository: no projects folder yet');

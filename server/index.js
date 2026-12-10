@@ -1,6 +1,8 @@
 // HTTP server: security (Host + token), REST router, WebSocket, static web/dist (or Vite middleware with --dev).
 // Usage: node server/index.js [--dev] [--demo] [--print-config] [--check]
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
+import { samePath, insidePath } from './workspace-paths.js';
+import { clipboardFile, clipboardPreview, expandClipboard, storeClipboard, isClipboardPath } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
 import { createWorktreeCleanup } from './worktree-cleanup.js';
 import http from 'node:http';
@@ -20,13 +22,14 @@ import { createTasks, STATUSES } from './tasks.js';
 import { createSessions, newId, settledTool, titleFrom } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { discoverSddWorkflows } from './sdd-workflows.js';
-import { exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
+import { configuredTaskKey, exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
 import { createWorkRouting, fullTaskCommand } from './work-routing.js';
 import { createOrchestration, commonDir, render } from './orchestration.js';
 import * as git from './git.js';
 import * as wfs from './fs.js';
-import { createMcpManager, loadSecrets, secretsFile, secretsSource, serverDefs, serversFromFile, setSecret, deleteSecret, serverSettingsView, mcpIntegrationRoles, connectionDefinition, connectionList, credentialField, credentialScope } from './mcp-client.js';
-import { launchers, gigacodeCommand, managedMcpDeny } from './launchers.js';
+import { createMcpManager, loadSecrets, secretsFile, serverDefs, serversFromFile } from './mcp-client.js';
+import { registerMcpSettings } from './mcp-settings.js';
+import { launchers, gigacodeCommand } from './launchers.js';
 import { isAlive, resolveCommand, spawnOptions } from './runner.js';
 import { createModelCatalog, scanModelRefs, GRADES } from './models.js';
 import { pickFolder } from './pick-folder.js';
@@ -39,7 +42,7 @@ import { createAdopter } from './adopt.js';
 import { createHistory, historyMessages } from './history.js';
 import { runJob, jobStep, JOB_ID_RE, holdJob } from './jobs.js';
 import { DEMO_PORT, demoOverrides, seedDemoRepos, seedDemoTasks } from './demo.js';
-import { importTasks, importIssue, transitionTask, getExternal, getTransitions, importChildren, syncColumn, getPath, settleClosedTasks } from './integrations/tasks.js';
+import { importTasks, importIssue, readIssueSnapshot, transitionTask, getExternal, getTransitions, importChildren, syncColumn, getPath, settleClosedTasks } from './integrations/tasks.js';
 import { pendingMutations, resolveMutation } from './integrations/mutations.js';
 import { fillTemplate, createPullRequest, findOpenPr, prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState } from './integrations/pr.js';
 
@@ -96,8 +99,7 @@ function limiter(n) {
   });
 }
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const insidePath = (dir, p) => { const rel = path.relative(dir, p); return !rel.startsWith('..') && !path.isAbsolute(rel); };
-const samePath = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+
 
 /**
  * Text whose letters were lost on the way: no letter at all, several «??» groups (Cyrillic sent by a non-UTF-8 client,
@@ -105,7 +107,7 @@ const samePath = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLow
  */
 export const garbled = (t) => typeof t === 'string' && !/\p{L}/u.test(t) && /\?{2,}[\s\p{P}]+\?{2,}/u.test(t);
 function notGarbled(...texts) {
-  if (texts.some(garbled)) fail(400, 'Текст пришёл без букв, одни «?»: клиент отправил его не в UTF-8. Из Windows PowerShell 5.1: Invoke-RestMethod -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($json)).');
+  if (texts.some(garbled)) fail(400, 'При передаче буквы заменились знаками «?». Отправьте тело запроса как байты UTF-8 с типом application/json; charset=utf-8.');
 }
 
 /** Validates `obj` against { field: 'string' | 'string?' | 'boolean?' | 'number?' | 'array?' }. */
@@ -196,8 +198,23 @@ export async function startServer(opts = {}) {
   const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed, issueAgentToken });
   catalog.useAcp((agent, text) => sessions.acpPrompt(agent, text)); // /models on a warm ACP process when there is one
   const routing = createWorkRouting({ store, sessions, config });
-  const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, addWorkspace: (p) => addWorkspace(p) });
   const mcp = createMcpManager(config);
+  const usesOneWork = (task) => {
+    const tracker = config.integrations?.tasks;
+    return !!(task?.externalId && tracker?.enabled && tracker.format === 'onework-markdown' && task.source === (tracker.source || tracker.server));
+  };
+  async function refreshTaskSources(task) {
+    if (!usesOneWork(task)) return task;
+    try {
+      await getExternal({ config, mcp, tasks, task });
+    } catch (error) {
+      tasks.update(task.id, { sourceSnapshot: { ...task.sourceSnapshot, status: 'unavailable' } }, 'harness');
+      throw error;
+    }
+    return tasks.get(task.id);
+  }
+  const orch = createOrchestration({ config, store, bus, tasks, sessions, routing,
+    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p) });
   const tokenBuf = Buffer.from(store.token);
   const sameToken = (token, expected) => {
     if (typeof token !== 'string' || token.length > expected.length) return false;
@@ -1299,9 +1316,11 @@ export async function startServer(opts = {}) {
     if (!agentCfg) fail(404, 'Агент не найден');
     let cwd;
     let projectDirs;
+    let activeSession;
     let scopeLabel = 'Настройки агента и пользователя';
     if (query.sessionId !== undefined) {
       const session = sessions.get(query.sessionId);
+      if (session.agent === params.id) activeSession = session;
       cwd = workflowDirectory(session.cwd);
       const workspace = db.workspaces.find((w) => w.id === session.workspaceId);
       projectDirs = [session.worktreePath || workspace?.path].filter(Boolean);
@@ -1327,7 +1346,9 @@ export async function startServer(opts = {}) {
       scopeLabel = workspace.name || path.basename(cwd) || cwd;
     }
     const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: query.catalog === '1' });
-    return { ...tools, scopeLabel };
+    const facilities = query.catalog === '1' && activeSession
+      ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession }) : null;
+    return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };
   });
   route('POST', '/api/agents/:id/commands/install', ({ params, body }) => installShipped(params.id, 'commands', check(body, { name: 'string', force: 'boolean?' }).name, body.force));
   route('POST', '/api/agents/:id/skills/install', ({ params, body }) => installShipped(params.id, 'skills', body.name || 'harness-orchestration', check(body, { force: 'boolean?' }).force));
@@ -1737,10 +1758,11 @@ export async function startServer(opts = {}) {
       if (body.dryRun) {
         return { prompt: original, agent, taskKey: null, location };
       }
-      if (atRoot && prepared.workflow.harness) {
+      if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
         return { ...(await routing.open(root, original, { ...prepared, model: body.model }, workScope(body))), task: null };
       }
-      const session = await sessions.create({ ...prepared, kind: 'chat', cwd: root.path,
+      const withIssue = await attachDraftIssue(prepared, original);
+      const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path,
         ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
       return { session, task: null };
@@ -1768,8 +1790,10 @@ export async function startServer(opts = {}) {
       jobStep('Ищу задачу в трекере');
       // not in the tracker / tracker down: the agent still gets the text as is (it can read the link itself)
       task = await importIssue({ config, mcp, tasks, ref }).catch((e) => { trackerError = e.message; return null; });
-      // its fields and links (a specification in «Внешние ссылки») reach the agent's task — details are lazy otherwise
-      if (task && !task.externalLinks) task = (await getExternal({ config, mcp, tasks, task }).then(() => tasks.get(task.id)).catch(() => task));
+    }
+    if (task && ref && !fullTaskCommand(input) && usesOneWork(task)) {
+      jobStep('Сверяю источники задачи в OneWork');
+      task = await refreshTaskSources(task).catch((error) => { trackerError = error.message; return tasks.get(task.id); });
     }
     // the tracker did not answer (or is off): the task already on the board by that key is this task; with the tracker on,
     // a local one keeps the key. Without a task the chat had a link for a title, no report, no notification — it got lost.
@@ -1854,6 +1878,28 @@ export async function startServer(opts = {}) {
     return transitionTask({ config, mcp, tasks, task: tasks.get(params.id), transition: body.transition, status: body.status, comment: body.comment || '' });
   });
 
+  const draftLookups = new Map();
+  async function attachDraftIssue(prepared, text) {
+    if (prepared.workflow.intent !== 'draft-sdd') return prepared;
+    const template = config.integrations?.tasks?.urlTemplate;
+    const keys = new Map();
+    for (const [url] of text.matchAll(/https?:\/\/[^\s<>()"\x60]+/gi)) {
+      const ref = url.replace(/[.,;:!?»\]]+$/, '');
+      const key = configuredTaskKey(ref, template);
+      if (key) keys.set(key, fillTemplate(template, { key }));
+    }
+    if (!keys.size) return prepared;
+    if (keys.size > 1) fail(409, 'Для SDD укажите одну задачу OneWork');
+    const [[key, ref]] = keys;
+    if (!draftLookups.has(key)) {
+      const lookup = readIssueSnapshot({ config, mcp, ref: key }).catch(() => ({
+        key, status: 'unavailable', reason: 'OneWork не подтвердил данные задачи. Не заменяйте их предположениями.',
+      })).finally(() => draftLookups.delete(key));
+      draftLookups.set(key, lookup);
+    }
+    return { ...prepared, workflow: { ...prepared.workflow, taskSnapshot: { ...await draftLookups.get(key), ref } } };
+  }
+
   // sessions
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
@@ -1864,10 +1910,10 @@ export async function startServer(opts = {}) {
       const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
       const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(opts.prompt, config.integrations.tasks?.urlTemplate, existingTask);
       if (ref) return (await openTaskInput(where, opts.prompt, opts, ref)).session;
-      if (root && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
+      if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
         { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']) }, workScope(body))).session;
       if (prepared) return sessions.create({
-        ...opts, ...prepared, kind: 'chat', cwd: opts.cwd ?? where?.path,
+        ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
         includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
       });
     }
@@ -1923,15 +1969,17 @@ export async function startServer(opts = {}) {
   });
   // `cut: true` — «Сразу агенту»: the message ends the step it found (nothing is cut without it)
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
-    const { text, cut, force, clientMessageId, deliveryMode } = check(body, {
+    const { text: wireText, cut, force, clientMessageId, deliveryMode } = check(body, {
       text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?',
     });
-    notGarbled(text);
-    if (!text.trim()) fail(400, 'нужен текст сообщения');
     const session = sessions.get(params.id);
+    const { text, displayText } = expandClipboard(wireText, session.id, sessions.attachmentsDir(session.id));
+    if (displayText && !clientMessageId) fail(400, 'Для вставленного текста нужен clientMessageId');
+    notGarbled(wireText);
+    if (!text.trim()) fail(400, 'нужен текст сообщения');
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
-    const delivery = { sourceId: session.id, clientMessageId, deliveryMode, cut: cut === true, force: force === true };
+    const delivery = { sourceId: session.id, clientMessageId, displayText, deliveryMode, cut: cut === true, force: force === true };
     if (clientMessageId != null) {
       const prior = routing.replayMessage(text, scope, delivery);
       if (prior) return prior;
@@ -1939,15 +1987,33 @@ export async function startServer(opts = {}) {
       if (local?.receipt.state === 'cancelled') return local;
       if (local) {
         if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
-        return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
+        return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
       }
     }
     if (force !== true && sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    if (!session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' &&
-        !session.queue?.length && !cut && !force && !Object.keys(scope).length) {
-      const where = taskEntryWorkspace(session.cwd, session.workspaceId);
-      const prepared = prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces });
-      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
+    if (session.workflow?.intent === 'draft-sdd') {
+      if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
+      return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
+    }
+    const first = !session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
+    const where = first && taskEntryWorkspace(session.cwd, session.workspaceId);
+    const prepared = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
+    if (prepared?.workflow.intent === 'draft-sdd') {
+      const withIssue = await attachDraftIssue(prepared, text);
+      if (clientMessageId != null) {
+        const prior = sessions.readDelivery(session.id, clientMessageId);
+        if (prior?.receipt.state === 'cancelled') return prior;
+      }
+      if (!session.workflow) sessions.update(session.id, { workflow: withIssue.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
+        readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
+      return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
+    }
+    if (!cut && !force && deliveryMode !== 'steer' && !fullTaskCommand(text)) {
+      const selected = routing.choose(session, { answer: text }, scope, delivery);
+      if (selected) return selected;
+    }
+    if (first && !cut && !force && !Object.keys(scope).length) {
+      const ref = where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
       if (ref) {
         const result = await openTaskInput(where, text, session, ref, session, delivery);
         return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
@@ -1960,13 +2026,12 @@ export async function startServer(opts = {}) {
       }
       if (prepared && !session.routingId) {
         sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
-          ...(prepared.workflow.intent === 'draft-sdd' ? { readOnly: true } : {}),
           ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-        return sessions.deliver(params.id, { from: 'user', text, clientMessageId, deliveryMode });
+        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
       }
     }
     if (session.workflow?.harness && session.turnCount && !Object.keys(scope).length) {
-      return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
+      return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
     }
     if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
     const continuation = routing.selectsContinuation(text, scope);
@@ -1976,12 +2041,16 @@ export async function startServer(opts = {}) {
       if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
       return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
     }
-    return sessions.deliver(params.id, { from: 'user', text, cut: cut === true, clientMessageId, deliveryMode });
+    return sessions.deliver(params.id, { from: 'user', text, displayText, cut: cut === true, clientMessageId, deliveryMode });
   });
   // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
+  route('GET', '/api/sessions/:id/clipboard/:clip', ({ params, query }) =>
+    clipboardFile(sessions.attachmentsDir(params.id), params.clip, check(query, { sha: 'string' }).sha));
   route('GET', '/api/sessions/:id/context', ({ params }) => sessions.contextUsage(params.id));
-  route('POST', '/api/sessions/:id/answer', ({ params, body }) => sessions.answerQuestion(params.id,
-    check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' })));
+  route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
+    const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
+    return routing.choose(sessions.get(params.id), answer) ?? sessions.answerQuestion(params.id, answer);
+  });
   route('POST', '/api/sessions/:id/permission', ({ params, body }) => sessions.permission(params.id, check(body, { permissionId: 'string', optionId: 'string', note: 'string?' })));
   route('POST', '/api/sessions/:id/approval-delegation', ({ params, body }) => orch.setApprovalDelegation(params.id, check(body, { enabled: 'boolean' }).enabled));
   route('POST', '/api/sessions/:id/cancel-retry', ({ params }) => sessions.cancelRetry(params.id));
@@ -2165,7 +2234,7 @@ export async function startServer(opts = {}) {
     // the agent's own MCP call does not look for an open PR first: the harness does, as for a direct one
     const open = viaOf(body) === 'agent' ? await findOpenPr({ config, mcp, branch, base, ...remote }) : null;
     if (viaOf(body) === 'agent' && !open) {
-      const prLookup = async (b) => (await prStatus({ config, mcp, branch: b, ...remote })).pr?.url ?? null;
+      const prLookup = (b) => findOpenPr({ config, mcp, branch: b, base, ...remote });
       return orch.gitViaAgent('pr', { cwd: body.cwd, title: body.title, body: body.body || '', base, branch, prLookup }, holdJob());
     }
     const r = open ? { url: open, existing: true } : await createPullRequest({
@@ -2274,141 +2343,20 @@ export async function startServer(opts = {}) {
   });
   route('GET', '/api/fs/list', ({ query }) => wfs.list(cwdOf(query), query.path || ''));
   route('GET', '/api/fs/search', ({ query }) => wfs.searchFiles(cwdOf(query), query.q || '', query.limit));
-  route('GET', '/api/fs/file', ({ query }) => wfs.readFile(cwdOf(query), check(query, { path: 'string' }).path));
+  route('GET', '/api/fs/file', ({ query }) => {
+    const cwd = cwdOf(query);
+    const rel = check(query, { path: 'string' }).path;
+    return clipboardPreview(path.join(store.dataDir, 'runs'), cwd, rel) ?? wfs.readFile(cwd, rel);
+  });
   route('PUT', '/api/fs/file', ({ body }) => {
+    if (typeof body.path === 'string' && typeof body.cwd === 'string' && isClipboardPath(path.resolve(body.cwd, body.path))) fail(409, 'Вставленный текст доступен для чтения');
     check(body, { cwd: 'string', path: 'string', content: 'string' });
     if (cleanup.reservedPath(wfs.resolveInside(body.cwd, body.path).abs)) fail(409, 'Рабочее дерево участвует в пакетной операции');
     return wfs.writeFile(body.cwd, body.path, body.content);
   });
 
   // mcp, notifications
-  route('GET', '/api/mcp/config', () => {
-    const fromFile = serversFromFile(config);
-    const defs = serverDefs(config);
-    const denied = new Set(managedMcpDeny(config));
-    return {
-      system: { name: 'harness', owner: 'runtime', managed: true },
-      servers: connectionList(config).map((server) => {
-        const name = server.name;
-        const roles = mcpIntegrationRoles(config, name);
-        const globalOff = (config.mcpDisabled || []).includes(name);
-        const reason = denied.has(name) ? (defs[name].managedEnabled && roles.length ? 'integration-only' : 'disabled') : null;
-        const roleExclusions = Object.entries(config.orchestration?.mcpRoleExclude || {})
-          .filter(([, list]) => Array.isArray(list) && list.includes(name)).map(([role]) => role);
-        return { ...server, id: defs[name].origin + ':' + name, origin: defs[name].origin,
-          conflict: defs[name].conflict, roles, roleExclusions, managed: { allowed: !reason, reason },
-          backendEditable: roles.length > 0 && !globalOff, ...(defs[name].managedEnabled && roles.length ? { agentEnabled: !denied.has(name) } : {}),
-          health: roles.length === 0 ? { state: 'unknown', checkedAt: null } : server.enabled ? mcp.health(name) : { state: 'disabled', checkedAt: null } };
-      }),
-      // where they come from: the agent's own settings file is read at every start, so its servers come along by
-      // themselves; `mcpServersFrom` is null when nobody named the file — the screen then says how to name it
-      serversFrom: { configured: config.mcpServersFrom || null, path: fromFile.path, names: Object.keys(fromFile.servers).sort(), error: fromFile.error },
-      secrets: {
-        path: secretsFile(config),
-        source: secretsSource(config), // env:HARNESS_MCP_SECRETS | env:CONSOLE_MCP_SECRETS | config:mcpSecretsFile | default
-        exists: fs.existsSync(secretsFile(config)),
-        names: [...loadSecrets(config).values()].map((s) => s.name).sort(),
-        writable: !/^env:/.test(secretsSource(config)), // a path from the environment is the operator's, not the screen's
-        // how to name a secret so that a server `name` picks it up without a $secret: reference
-        ownPrefix: { server: '<сервер>', meaning: 'секреты вида <сервер>/<Имя> уходят серверу в заголовках (http) или в env (stdio)' },
-      },
-      custom: serverSettingsView(config), // config.mcpServers, $secret: refs as written
-    };
-  });
-  route('POST', '/api/mcp/servers', ({ body }) => {
-    check(body, { name: 'string', transport: 'string' });
-    const def = connectionDefinition(config, body.name, body);
-    persistConfig({ mcpServers: { [body.name]: { ...def, enabled: true, managed: true } } });
-    schedulePrs();
-    return { name: body.name };
-  });
-  route('PUT', '/api/mcp/servers/:name', ({ params, body }) => {
-    if (!Object.hasOwn(serverDefs(config), params.name) || params.name in Object.prototype || params.name === 'harness') fail(404, 'Сервер не найден');
-    if (body.transport) {
-      if (body.transport !== config.mcpServers[params.name]?.transport) fail(400, 'Для другого типа подключения добавьте отдельный сервер');
-      const def = connectionDefinition(config, params.name, body, true);
-      const previous = config.mcpServers[params.name];
-      const changed = def.url !== previous.url || def.command !== previous.command ||
-        JSON.stringify(def.args || []) !== JSON.stringify(previous.args || []);
-      if (changed && connectionList(config).find((row) => row.name === params.name)?.credentials.length) {
-        fail(409, 'Перед сменой адреса или команды отключите ключи доступа к этому подключению.');
-      }
-      persistConfig({ mcpServers: { [params.name]: def } });
-      mcp.invalidate(params.name);
-      return { name: params.name };
-    }
-    if (typeof body?.agentEnabled === 'boolean') {
-      if (!serverDefs(config)[params.name].managedEnabled) fail(409, 'Доступ к серверу выключен в конфигурации');
-      persistConfig({ mcpServers: { [params.name]: { agentEnabled: body.agentEnabled } } });
-      return { agentEnabled: !managedMcpDeny(config).includes(params.name) };
-    }
-    if (typeof body?.backendEnabled === 'boolean') {
-      persistConfig({ mcpServers: { [params.name]: { backendEnabled: body.backendEnabled } } });
-      mcp.invalidate(params.name);
-      schedulePrs();
-      return { enabled: serverDefs(config)[params.name].enabled };
-    }
-    if (typeof body?.enabled !== 'boolean') fail(400, 'Укажите, включён ли сервер');
-    persistConfig({ mcpServers: { [params.name]: { enabled: body.enabled } } });
-    mcp.invalidate(params.name);
-    schedulePrs();
-    return { enabled: body.enabled };
-  });
-  route('GET', '/api/mcp/servers', ({ query }) => mcp.status(undefined, { probe: query.passive !== '1' }));
-  /** «Переподключить» у сервиса: initialize + tools/list by the server's own config, with the secrets read now. → its row */
-  route('POST', '/api/mcp/servers/:name/reconnect', async ({ params }) => {
-    const def = serverDefs(config)[params.name] || fail(404, `MCP-сервер «${params.name}» не настроен (mcpServers)`);
-    if (!mcpIntegrationRoles(config, params.name).length) fail(409, 'Этот MCP-сервер подключается из чата агента');
-    const row = { name: params.name, enabled: def.enabled, transport: def.transport, ok: false, tools: [] };
-    if (!row.enabled) fail(400, `MCP-сервер «${params.name}» выключен (mcpServers.${params.name}.enabled)`);
-    try {
-      mcp.invalidate(params.name);
-      row.tools = (await mcp.listTools(params.name)).map((t) => ({ name: t.name, description: t.description || '' }));
-      row.ok = true;
-      mcp.recordHealth(params.name, true);
-    } catch (e) {
-      mcp.recordHealth(params.name, false);
-      return { ...row, error: e.message, ...(e.problem ? { problem: e.message } : {}) };
-    }
-    return row;
-  });
-  route('PUT', '/api/mcp/secrets/:name', ({ params, body }) => {
-    // the screen names a secret `<сервер>/<Заголовок>`; the older shape `{ key, value }` says the same with the server
-    // from the URL, so a secret stays scoped to its server either way
-    const name = typeof body?.key === 'string' && body.key.trim() && !params.name.includes('/') ? `${params.name}/${body.key.trim()}` : params.name;
-    const fileWritable = !/^env:/.test(secretsSource(config));
-    if (!fileWritable && (body.source === 'value' || body.source === undefined)) fail(403, 'MCP secrets file is managed by the operator');
-    if (body.source !== undefined) {
-      const field = credentialField(config, params.name, body);
-      const scope = credentialScope(serverDefs(config)[params.name]);
-      const scopedName = scope + '/' + body.key;
-      if (body.source === 'value') {
-        if (!setSecret(config, scopedName, body.value)) fail(400, 'Invalid secrets file');
-      }
-      persistConfig({ mcpCredentialFields: { [scope]: { [body.key]: field } } });
-      mcp.invalidate(params.name);
-      return { name: scopedName };
-    }
-    const { value } = check(body, { value: 'string' });
-    if (!setSecret(config, name, value)) return fail(400, `файл секретов ${secretsFile(config)} — некорректный JSON, правку отклонили, чтобы его не потерять`);
-    mcp.invalidate(name.split('/')[0]);
-    return { name: name.trim(), names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
-  });
-  route('DELETE', '/api/mcp/secrets/:name', ({ params }) => {
-    if (/^env:/.test(secretsSource(config))) fail(403, 'MCP secrets file is managed by the operator');
-    deleteSecret(config, params.name);
-    mcp.invalidate(params.name.split('/')[0]);
-    return { names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
-  });
-  /** «Проверить» у своего сервера: initialize + tools/list with the definition as typed (secrets resolved). */
-  route('POST', '/api/mcp/check', async ({ body }) => {
-    check(body, { name: 'string', transport: 'string?', url: 'string?', command: 'string?', args: 'array?', timeoutMs: 'number?' });
-    const name = body.name.trim();
-    const definition = connectionDefinition(config, name, { ...body, transport: body.transport || (body.command ? 'stdio' : 'http') });
-    const tools = await mcp.probe({ ...definition, name, timeoutMs: Math.max(1000, Math.min(15000, body.timeoutMs || 15000)) })
-      .catch((e) => fail(e.status || 502, e.message));
-    return { name: body.name.trim(), ok: true, tools };
-  });
+  registerMcpSettings({ route, config, mcp, persistConfig, schedulePrs, check, fail });
   /**
    * «Проверить подключение» of the tracker and the code host: is their MCP server defined (the harness's config or the
    * agent's ~/.gigacode/settings.json), does it answer, has it the tools the harness calls. → { tasks, pr, servers }
@@ -2548,6 +2496,8 @@ export async function startServer(opts = {}) {
       chunks.push(c);
     }
     if (!size) fail(400, 'пустой файл');
+    const clipboard = u.searchParams.get('clipboard');
+    if (clipboard !== null) return sendJson(res, 200, storeClipboard(dir, clipboard, Buffer.concat(chunks)));
     fs.mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
     let file = path.join(dir, `${stamp}-${name}`);

@@ -1,9 +1,27 @@
 import { randomUUID } from 'node:crypto';
+import { overlaps, portableKey } from './write-scope.js';
 
 const ACTIVE = new Set(['dispatching', 'running', 'verifying']);
 const BLOCKED = new Set(['failed', 'blocked', 'cancelled']);
 const terminal = new Set(['accepted', ...BLOCKED]);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+
+function planPaths(value, field, node) {
+  if (value == null) return undefined;
+  if (node.kind || node.access !== 'write' || !Array.isArray(value) || !value.length || value.length > 128 ||
+    value.some((file) => typeof file !== 'string' || file.length > 500)) fail(400, `Неверный ${field} узла ${node.id}`);
+  let keys;
+  try { keys = value.map(portableKey); } catch { fail(400, `Непереносимый путь в ${field} узла ${node.id}`); }
+  if (keys.some((key, index) => keys.slice(0, index).some((other) => overlaps(other, key)))) {
+    fail(400, `Пересечение путей в ${field} узла ${node.id}`);
+  }
+  return [...value].sort();
+}
+
+function canShare(plan, node, other) {
+  return !!(!other.unknown && plan.baselines?.[node.workspaceId] && node.writePaths && other.writePaths && !node.checkpointPaths && !other.checkpointPaths &&
+    plan.nodes.some((n) => n.kind === 'integration' && n.dependencies.includes(node.id) && n.dependencies.includes(other.id)));
+}
 
 export function validatePlan(nodes, workspaceExists) {
   if (!Array.isArray(nodes) || !nodes.length || nodes.length > 24) fail(400, 'План должен содержать от 1 до 24 узлов');
@@ -18,6 +36,9 @@ export function validatePlan(nodes, workspaceExists) {
     }
     if (!Array.isArray(node.acceptance) || !node.acceptance.length || node.acceptance.length > 16 ||
         !node.acceptance.every((value) => typeof value === 'string' && value.trim() && value.length <= 500)) fail(400, `Нет критериев приёмки для ${node.id}`);
+    const requirementIds = node.requirementIds ?? [];
+    if (!Array.isArray(requirementIds) || requirementIds.length > 48 || new Set(requirementIds).size !== requirementIds.length ||
+      requirementIds.some((id) => typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(id))) fail(400, 'Неверные ID требований узла');
     const deps = node.dependencies ?? [];
     if (!Array.isArray(deps) || !deps.every((id) => typeof id === 'string') || new Set(deps).size !== deps.length) fail(400, `Неверные зависимости ${node.id}`);
     if (node.profile != null && (typeof node.profile !== 'string' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(node.profile))) fail(400, `Неверный профиль ${node.id}`);
@@ -28,9 +49,13 @@ export function validatePlan(nodes, workspaceExists) {
       (ref.digest == null || /^[a-f0-9]{64}$/.test(ref.digest))))) fail(400, 'Неверные sourceRefs');
     if (node.hypotheses != null && (!Array.isArray(node.hypotheses) || node.hypotheses.length > 8 ||
       !node.hypotheses.every((item) => typeof item === 'string' && item.trim() && item.length <= 500))) fail(400, 'Неверные hypotheses');
+    const writePaths = planPaths(node.writePaths, 'writePaths', node);
+    const checkpointPaths = planPaths(node.checkpointPaths, 'checkpointPaths', node);
     ids.add(node.id);
     return {
       id: node.id, goal: node.goal.trim(),
+      ...(requirementIds.length ? { requirementIds: [...requirementIds].sort() } : {}),
+      ...(writePaths ? { writePaths } : {}), ...(checkpointPaths ? { checkpointPaths } : {}),
       ...(node.sourceRefs?.length ? { sourceRefs: node.sourceRefs.map(({ messageId, fromLine, toLine, digest }) => ({ messageId, fromLine, toLine, ...(digest ? { digest } : {}) })) } : {}),
       ...(node.hypotheses?.length ? { hypotheses: node.hypotheses } : {}),
       acceptance: [...new Set(node.acceptance.map((s) => s.trim()))],
@@ -50,11 +75,38 @@ export function validatePlan(nodes, workspaceExists) {
     visited.add(id);
   };
   byId.forEach((_, id) => visit(id));
+  const dependsOn = (node, id) => {
+    const rest = [...node.dependencies];
+    const seen = new Set();
+    while (rest.length) {
+      const current = rest.pop();
+      if (current === id) return true;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      rest.push(...byId.get(current).dependencies);
+    }
+    return false;
+  };
   for (const node of cleaned) {
+    if (node.checkpointPaths && (!node.writePaths ||
+      node.dependencies.map((id) => byId.get(id)).filter((dep) => dep.workspaceId === node.workspaceId && dep.access === 'write').length !== 1)) {
+      fail(400, 'checkpointPaths требует writePaths и одну зависимость записи из этого workspace');
+    }
     if (node.kind !== 'integration') continue;
     const sources = node.dependencies.map((id) => byId.get(id));
     if (sources.length < 2 || sources.some((source) => source.kind || source.access !== 'write' || source.workspaceId !== node.workspaceId)) {
       fail(400, 'Узлу integration нужны минимум два узла записи из одного workspace');
+    }
+    for (const [index, left] of sources.entries()) {
+      if (!left.writePaths) continue;
+      for (const right of sources.slice(index + 1).filter((source) => source.writePaths)) {
+        const priorWriters = cleaned.some((prior) => prior.access === 'write' && prior.workspaceId === node.workspaceId &&
+          (dependsOn(left, prior.id) || dependsOn(right, prior.id)));
+        if (priorWriters ||
+          left.writePaths.some((file) => right.writePaths.some((other) => overlaps(portableKey(file), portableKey(other))))) {
+          fail(409, `Узлы ${left.id} и ${right.id} не имеют независимых областей одного change`);
+        }
+      }
     }
   }
   const taskIds = cleaned.map((node) => node.taskId).filter(Boolean);
@@ -62,12 +114,12 @@ export function validatePlan(nodes, workspaceExists) {
   return cleaned;
 }
 
-export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3 }) {
+export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3 }) {
   let draining;
   let wake = false;
   const plans = () => Object.values(records);
   const dependency = (plan, id) => plan.nodes.find((node) => node.id === id);
-  const active = (plan) => plan.nodes.filter((node) => ACTIVE.has(node.state));
+  const slots = (plan) => plan.nodes.filter((node) => ACTIVE.has(node.state) && !parked(node)).length;
   const ownerPlan = (owner) => plans().find((plan) => plan.owner === owner);
 
   function tick() {
@@ -77,9 +129,9 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
       while (wake) {
         wake = false;
         const batch = [];
-        let available = globalLimit - plans().reduce((sum, plan) => sum + active(plan).length, 0);
+        let available = globalLimit - plans().reduce((sum, plan) => sum + slots(plan), 0);
         for (const plan of plans()) {
-          let allowed = Math.min(available, runLimit - active(plan).length);
+          let allowed = Math.min(available, runLimit - slots(plan));
           for (const node of plan.nodes) {
             if (node.state !== 'pending') continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
@@ -90,8 +142,24 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
               wake = true;
               continue;
             }
-            const ownsRepo = node.access === 'write' && plans().some((run) => active(run).some((other) => other.access === 'write' && other.workspaceId === node.workspaceId));
-            if (allowed <= 0 || ownsRepo || !deps.every((dep) => dep.state === 'accepted') || !canLaunch(node, deps)) continue;
+            if (allowed <= 0 || !deps.every((dep) => dep.state === 'accepted')) continue;
+            const leases = node.access === 'write' ? plans().flatMap((run) => run.nodes
+              .filter((other) => other.access === 'write' && (ACTIVE.has(other.state) || (other.writePaths || node.writePaths) && (other.unknown || writerHeld(other))))
+              .map((other) => ({ run, other }))) : [];
+            if (leases.some(({ run, other }) => other.workspaceId === node.workspaceId && (run !== plan || !canShare(plan, node, other)))) continue;
+            let permitted;
+            try { permitted = await canLaunch(node, deps, plan, leases); }
+            catch (error) {
+              if (plan.nodes.includes(node) && node.state === 'pending') {
+                node.state = 'blocked';
+                node.reason = error.message;
+                save(plan);
+                wake = true;
+              }
+              continue;
+            }
+            if (!permitted || !plan.nodes.includes(node) || node.state !== 'pending' ||
+              !node.dependencies.every((id) => dependency(plan, id)?.state === 'accepted')) continue;
             node.attemptId = randomUUID();
             node.attemptRevision = plan.revision;
             node.state = 'dispatching';
@@ -232,7 +300,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
           if (node.state === 'dispatching' || (ACTIVE.has(node.state) && state(node) === 'missing')) {
             node.state = 'blocked';
             node.reason = 'Эффект запуска до перезапуска неизвестен' +
-              (node.integration ? `. Проверьте подготовленный путь: ${node.integration.cwd}` : '');
+              ((node.integration || node.checkpoint) ? `. Проверьте подготовленный путь: ${(node.integration ?? node.checkpoint).cwd}` : '');
             node.unknown = true;
           }
         }

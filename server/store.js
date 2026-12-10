@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Transcript } from './transcript.js';
+import { resumeRequirements } from './work-resume.js';
 
 const DEBOUNCE_MS = 200; // contract: <= 250 ms (a journal append; whole files at the turn end)
 const DB_EVERY_MS = 1000; // db.json changes with every agent event: rewritten at most once a second
@@ -73,6 +74,7 @@ export function createStore(dataDir) {
   }
 
   const transcripts = new Map();
+  const resumeIndex = new Map();
   const termLogs = new Map(); // sid -> string (ring)
   const dirty = new Set(); // 'db' | 't:<sid>' | 'term:<sid>'
   let timer = null;
@@ -210,8 +212,16 @@ export function createStore(dataDir) {
     loadedTranscripts: () => transcripts.size,
     flush: () => flush(true),
     messages: (sid) => getTranscript(sid).messages,
+    resumeTerms(sid) {
+      const terms = resumeIndex.get(sid) ?? resumeRequirements(getTranscript(sid).messages);
+      resumeIndex.delete(sid);
+      resumeIndex.set(sid, terms);
+      if (resumeIndex.size > 512) resumeIndex.delete(resumeIndex.keys().next().value);
+      return terms;
+    },
     messageIndex: (sid, id) => getTranscript(sid).entries.get(id)?.index ?? -1,
     putMessage(sid, msg) {
+      if (msg.kind === 'user' || msg.kind === 'question') resumeIndex.delete(sid);
       getTranscript(sid).put(msg);
       if (!changed.has(sid)) changed.set(sid, new Map());
       changed.get(sid).set(msg.id, msg);
@@ -240,6 +250,7 @@ export function createStore(dataDir) {
       return dir;
     },
     removeSessionFiles(sid) {
+      resumeIndex.delete(sid);
       transcripts.delete(sid);
       termLogs.delete(sid);
       dirty.delete(`t:${sid}`);

@@ -8,7 +8,7 @@ import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpe
 const link = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
 const implementation = 'Исправь чтение кеша по описанию, сохрани TTL.';
 const secret = 'FULL_TASK_POISON_SHOULD_NOT_APPEAR';
-async function setup(t, { transport = 'headless', installed = false, poison = false } = {}) {
+async function setup(t, { transport = 'headless', installed = false, poison = false, probeFixture = false, ponytail = false, verificationMode = 'business', cli = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
@@ -20,33 +20,97 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
   fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
   if (poison) fs.writeFileSync(path.join(commands, 'full-task.md'), secret + '\n{{args}}');
   const log = path.join(temp, 'argv.ndjson');
+  const hookLog = path.join(temp, 'hook-env.ndjson');
+  const ponytailHome = path.join(temp, 'shared-ponytail-state');
+  if (ponytail) {
+    fs.mkdirSync(ponytailHome);
+    fs.writeFileSync(path.join(ponytailHome, '.ponytail-active'), 'off');
+  }
   const providerState = path.join(temp, 'provider');
   const witness = path.join(temp, 'witness.ndjson');
+  const gate = path.join(temp, 'gate');
+  fs.mkdirSync(gate);
   const verify = path.join(temp, 'verify.mjs');
-  fs.writeFileSync(verify, 'import fs from "node:fs"; import {execFileSync} from "node:child_process"; const [log,change] = process.argv.slice(2); fs.appendFileSync(log, JSON.stringify({change,cwd:process.cwd(),head:execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),pid:process.pid})+"\\n");');
+  fs.writeFileSync(verify, 'import fs from "node:fs"; import {execFileSync} from "node:child_process"; const [log,change] = process.argv.slice(2); fs.appendFileSync(log, JSON.stringify({change,cwd:process.cwd(),head:execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),pid:process.pid})+"\\n"); process.stdout.write(JSON.stringify({retained:fs.readFileSync("README.md","utf8").includes("Actual TTL fixed")}));');
   const command = `node "${verify}" "${witness}" chosen`;
+  if (cli) {
+    const dir = path.join(temp, 'cli');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'openspec.cmd' : 'openspec'), '');
+    const priorPath = process.env.PATH;
+    process.env.PATH = dir + path.delimiter + priorPath;
+    t.after(() => { process.env.PATH = priorPath; });
+  }
   const fixture = path.join(temp, 'fixture.mjs');
+  const acpFixture = path.join(temp, 'acp-fixture.mjs');
+  const captureHookEnv = `
+    fs.appendFileSync(${JSON.stringify(hookLog)}, JSON.stringify({
+      id: process.env.HARNESS_SESSION_ID,
+      fullTask: process.env.GIGACODE_FULL_TASK_HINT,
+      ponytailHome: process.env.CLAUDE_CONFIG_DIR,
+      ponytailDefault: process.env.PONYTAIL_DEFAULT_MODE,
+      disableAllHooks: JSON.parse(fs.readFileSync(process.env.GIGACODE_SYSTEM_SETTINGS_PATH, 'utf8')).disableAllHooks,
+    }) + '\\n');
+  `;
+  fs.writeFileSync(acpFixture, `
+    import fs from 'node:fs';
+    ${captureHookEnv}
+    await import(${JSON.stringify(new URL('../scripts/mock-acp-agent.js', import.meta.url).href)});
+  `);
   fs.writeFileSync(fixture, `
-    import fs from 'node:fs'; import {execFileSync} from 'node:child_process';
+    import fs from 'node:fs'; import {spawnSync} from 'node:child_process';
+    ${captureHookEnv}
     const prompt = process.argv[process.argv.indexOf('-p')+1];
     if (prompt?.includes('Local review fixture')) {
       fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:process.env.HARNESS_SESSION_ID}})+'\\n');
       process.stdout.write(JSON.stringify({type:'system',subtype:'init',session_id:'fixture-reviewer',model:'fixture-review-model'})+'\\n');
       await new Promise(resolve=>setTimeout(resolve,3000));
     }
+    else if (${probeFixture} && !prompt?.includes('Проверка только чтением.')) {
+      const log = process.env.MOCK_AGENT_ARGV_FILE;
+      const id = process.env.HARNESS_SESSION_ID;
+      const count = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse).filter(row => row.env.HARNESS_SESSION_ID === id).length : 0;
+      fs.appendFileSync(log, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:id}})+'\\n');
+      const row = value => process.stdout.write(JSON.stringify(value) + '\\n');
+      row({type:'system',subtype:'init',session_id:id,model:'fixture-model'});
+      const file = ${JSON.stringify(gate)} + '/' + id + '-' + (count + 1);
+      for (let i=0; i<200 && !fs.existsSync(file); i++) await new Promise(resolve=>setTimeout(resolve,50));
+      if (fs.existsSync(file)) for (const [i,event] of JSON.parse(fs.readFileSync(file, 'utf8')).entries()) {
+        row({type:'tool_use',tool_name:event.tool,tool_id:'fixture-tool-'+i,parameters:event.input});
+        row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',output:event.output});
+      }
+      await new Promise(resolve=>setTimeout(resolve,650));
+      row({type:'result',status:'success'});
+    }
     else if (!prompt?.includes('Проверка только чтением.')) await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
     else {
       const row = value => process.stdout.write(JSON.stringify(value) + '\\n');
       fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:process.env.HARNESS_SESSION_ID}})+'\\n');
       row({type:'system',subtype:'init',session_id:'fixture-verifier',model:'fixture-model'});
-      execFileSync(process.execPath,[${JSON.stringify(verify)},${JSON.stringify(witness)},'chosen'],{cwd:process.cwd()});
-      row({type:'tool_use',tool_name:'run_shell_command',tool_id:'fixture-verify',parameters:{command:${JSON.stringify(command)}}});
-      row({type:'tool_result',tool_id:'fixture-verify',status:'success',output:'Synthetic verify passed for chosen'});
-      await new Promise(resolve=>setTimeout(resolve,3000));
+      const gate = ${JSON.stringify(gate)} + '/' + process.env.HARNESS_SESSION_ID;
+      for (let i=0; i<600 && !fs.existsSync(gate); i++) await new Promise(resolve=>setTimeout(resolve,50));
+      const mode = ${JSON.stringify(verificationMode)};
+      if (mode === 'validate-only' || mode === 'cli-only') {
+        const validationCommand = 'openspec validate chosen --strict';
+        const exitCode = fs.existsSync('openspec/changes/chosen/tasks.md') ? 0 : 1;
+        row({type:'tool_use',tool_name:'run_shell_command',tool_id:'fixture-validation',parameters:{command:validationCommand}});
+        row({type:'tool_result',tool_id:'fixture-validation',status:'success',output:JSON.stringify({type:'shell_result',version:1,directory:process.cwd(),exitCode,outcome:'completed',truncated:false,output:'Synthetic spec validation'})});
+      }
+      if (mode === 'read-only' || mode === 'cli-only') {
+        row({type:'tool_use',tool_name:'read_file',tool_id:'fixture-code',parameters:{path:'README.md'}});
+        row({type:'tool_result',tool_id:'fixture-code',status:'success',output:fs.readFileSync('README.md', 'utf8')});
+      }
+      if (mode === 'business') {
+        const result = spawnSync(process.execPath,[${JSON.stringify(verify)},${JSON.stringify(witness)},'chosen'],{cwd:process.cwd(),encoding:'utf8'});
+        row({type:'tool_use',tool_name:'run_shell_command',tool_id:'fixture-verify',parameters:{command:${JSON.stringify(command)}}});
+        row({type:'tool_result',tool_id:'fixture-verify',status:'success',output:JSON.stringify({type:'shell_result',version:1,directory:process.cwd(),exitCode:result.status,signal:result.signal,error:null,outcome:'completed',truncated:false,output:'Synthetic verification for chosen',report:JSON.parse(result.stdout || '{}')})});
+      }
+      for (let i=0; i<600 && !fs.existsSync(gate + ".done"); i++) await new Promise(resolve=>setTimeout(resolve,50));
       row({type:'result',status:'success'});
     }
   `);
-  if (installed) fs.writeFileSync(path.join(commands, 'opsx-verify.md'), '# Actual verifier for selected change\n' + command);
+  if (installed) fs.writeFileSync(path.join(commands, 'opsx-verify.md'), '# Actual verifier for selected change\n' +
+    (verificationMode === 'read-only' ? 'Read the implementation and compare registered criteria' : command));
   fs.mkdirSync(path.join(a, 'openspec', 'changes', 'chosen'), { recursive: true });
   fs.writeFileSync(path.join(a, 'openspec', 'changes', 'chosen', 'tasks.md'), '- [ ] Keep TTL\n- [ ] Handle misses\n');
   fs.writeFileSync(path.join(a, 'sa.md'), '- Cache misses fall back to source\n');
@@ -56,11 +120,13 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     integrations: { tasks: { enabled: false, urlTemplate: 'https://tracker.example.invalid/swtr/units/all/unit/{key}' } },
     orchestration: { review: { promptTemplate: 'Local review fixture\n#hang 15000' } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
-      cliEntry: transport === 'acp' ? path.resolve('scripts/mock-acp-agent.js') : fixture,
+      cliEntry: transport === 'acp' ? acpFixture : fixture,
       transport, commandsDir: commands, approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
       taskPromptTemplate: '/full-task {taskUrl}{notes}', freePromptTemplate: '/full-task-harness {text}{notes}',
       reworkPromptTemplate: '/full-task {taskUrl} Extra: {notes}',
-      env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: providerState } } },
+      env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: providerState, ...(ponytail ? {
+        CLAUDE_CONFIG_DIR: ponytailHome, PONYTAIL_DEFAULT_MODE: 'off',
+      } : {}) } } },
   };
   const h = await startTestServer(configOverrides);
   t.after(async () => { await h.close(); rmrf(temp); });
@@ -70,6 +136,9 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const messages = (id) => h.api('GET', `/api/sessions/${id}/messages`).then(r => r.body);
   const records = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+  const hookEnv = (id) => waitFor(() => fs.existsSync(hookLog) &&
+    fs.readFileSync(hookLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).find((row) => row.id === id),
+  { what: 'hook environment of launched process' });
   const prompt = (id) => waitFor(async () => {
     if (transport === 'acp') {
       const external = (await session(id))?.externalSessionId;
@@ -79,11 +148,46 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     const row = records().find((r) => r.env.HARNESS_SESSION_ID === id);
     return row && row.argv[row.argv.indexOf('-p') + 1];
   }, { what: 'actual provider dispatch' });
-  return { h, a, projects, open, tool, prompt, records, state, session, messages, witness, configOverrides };
+  const enableCheck = async () => {
+    const { id } = (await state()).workspaces.find((w) => w.name === 'alpha');
+    const cmd = 'node -e "if (!require(\'node:fs\').readFileSync(\'README.md\', \'utf8\').includes(\'line 1\')) process.exit(1)"';
+    const result = await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [id]: cmd } } });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+  };
+  return { h, a, projects, open, tool, prompt, records, state, session, messages, witness, configOverrides, gate, command, commands, enableCheck, hookEnv, ponytailHome };
 }
+
+for (const transport of ['headless', 'acp']) test(`native ${transport} suppresses only automatic full-task hints`, async t => {
+  const s = await setup(t, { transport, poison: true });
+  const native = await s.open(implementation);
+  const ordinary = await s.open('Объясни, откуда берутся промахи кеша?');
+  const explicit = await s.open('/full-task Use the explicitly selected command');
+  for (const response of [native, ordinary, explicit]) assert.equal(response.status, 200);
+  const [nativeEnv, ordinaryEnv, explicitEnv] = await Promise.all([native, ordinary, explicit].map(r => s.hookEnv(r.body.id)));
+  assert.equal(nativeEnv.fullTask, '1');
+  assert.equal(ordinaryEnv.fullTask, process.env.GIGACODE_FULL_TASK_HINT);
+  assert.equal(explicitEnv.fullTask, process.env.GIGACODE_FULL_TASK_HINT);
+  for (const row of [nativeEnv, ordinaryEnv, explicitEnv]) assert.equal(row.disableAllHooks, undefined);
+  assert.doesNotMatch(await s.prompt(native.body.id), new RegExp(secret));
+  assert.match(await s.prompt(explicit.body.id), new RegExp(secret));
+});
+
+test('native processes leave the configured optional hook environment and off state intact', async t => {
+  const s = await setup(t, { transport: 'acp', ponytail: true });
+  const [a, b, ordinary] = await Promise.all([s.open(implementation), s.open(implementation), s.open('Объясни, откуда берутся промахи кеша?')]);
+  for (const response of [a, b, ordinary]) assert.equal(response.status, 200);
+  const [first, second, normal] = await Promise.all([a, b, ordinary].map(r => s.hookEnv(r.body.id)));
+  for (const row of [first, second, normal]) {
+    assert.equal(row.ponytailHome, s.ponytailHome);
+    assert.equal(row.ponytailDefault, 'off');
+    assert.equal(row.disableAllHooks, undefined);
+  }
+  assert.equal(fs.readFileSync(path.join(s.ponytailHome, '.ponytail-active'), 'utf8'), 'off');
+});
 
 for (const transport of ['headless', 'acp']) test(`native description over ${transport} needs no legacy command, no DAG and no DONE before verification`, async t => {
   const s = await setup(t, { transport, poison: true });
+  await s.enableCheck();
   const opened = await s.open(implementation);
   assert.equal(opened.status, 200);
   const { id } = opened.body;
@@ -98,7 +202,7 @@ for (const transport of ['headless', 'acp']) test(`native description over ${tra
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nPreserve TTL\n');
   const verify = await s.tool(id, 'workflow_begin_verify', {});
   assert.equal(verify.body.method, 'checklist');
-  assert.equal((await s.tool(id, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [{ id: 'task:1', note: 'Read TTL code' }] })).status, 200);
+  assert.equal((await s.tool(id, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [{ id: 'task:1', projectCheck: true }] })).status, 200);
   fs.appendFileSync(path.join(s.a, 'README.md'), 'Drift\n');
   assert.equal((await done()).status, 409);
   assert.equal((await s.session(id)).nativeWorkflow.profile, 'FAST');
@@ -123,6 +227,7 @@ test('native SDD uses reviewed full inventory, an actual separate verifier and r
   assert.equal(review.body.phase, 'reviewing', JSON.stringify(review.body));
   const reviewer = (await s.state()).sessions.find((child) => child.parentId === id && child.role === 'reviewer');
   assert.ok(reviewer);
+  assert.equal((await s.hookEnv(reviewer.id)).fullTask, '1');
   const request = await s.prompt(reviewer.id);
   const board = (await s.state()).tasks.find((task) => task.review?.reviewerSessionId === reviewer.id);
   assert.equal(board?.review?.state, 'reviewing');
@@ -135,6 +240,17 @@ test('native SDD uses reviewed full inventory, an actual separate verifier and r
   assert.equal(verify.body.method, 'installed', JSON.stringify(verify.body));
   assert.notEqual(verify.body.verifierSessionId, reviewer.id);
   const reader = verify.body.verifierSessionId;
+  await s.prompt(reader);
+  assert.equal((await s.hookEnv(reader)).fullTask, '1');
+  const procedure = await s.tool(reader, 'workflow_skill', { name: 'opsx-verify', phase: 'completion' });
+  assert.equal(procedure.status, 200, JSON.stringify(procedure.body));
+  assert.ok(procedure.body.text.includes(s.command));
+  for (const requirementId of ids) {
+    const expectation = await s.tool(reader, 'workflow_expect', { id: verify.body.id, requirementId, tool: 'run_shell_command',
+      input: { command: s.command }, expect: { path: ['output'], op: 'contains', value: 'Synthetic verification for chosen' } });
+    assert.equal(expectation.status, 200, JSON.stringify(expectation.body));
+  }
+  fs.writeFileSync(path.join(s.gate, reader), 'go');
   assert.equal((await s.tool(id, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [] })).status, 403);
   const evidence = await waitFor(async () => (await s.messages(reader)).find((m) => m.tool?.name === 'run_shell_command' && m.tool.status === 'ok'));
   assert.ok(fs.existsSync(s.witness));
@@ -142,6 +258,7 @@ test('native SDD uses reviewed full inventory, an actual separate verifier and r
   const report = { id: verify.body.id, outcome: 'passed', findings: [], items: ids.map((item) => ({ id: item, evidence: [evidence.id] })) };
   assert.equal((await s.tool(reader, 'workflow_verify_report', { ...report, items: report.items.slice(1) })).status, 409);
   const verified = await s.tool(reader, 'workflow_verify_report', report);
+  fs.writeFileSync(path.join(s.gate, reader + '.done'), 'reported');
   assert.equal(verified.status, 200, JSON.stringify(verified.body));
   assert.equal(verified.body.trust, 'observed-verify');
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nChanged after verify\n');
@@ -186,8 +303,9 @@ for (const transport of ['headless', 'acp']) test('restart keeps accepted eviden
   const prepared = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Label changed'], paths: ['README.md'], obvious: true, estimatedLines: 1 });
   assert.equal(prepared.body.profile, 'FAST');
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nNew label\n');
+  await s.enableCheck();
   const verify = await s.tool(owner, 'workflow_begin_verify', {});
-  assert.equal((await s.tool(owner, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [{ id: 'task:1', note: 'Read the new label' }] })).status, 200);
+  assert.equal((await s.tool(owner, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [{ id: 'task:1', projectCheck: true }] })).status, 200);
   await s.h.srv.close();
   const next = await startServer({
     port: 0, dataDir: s.h.dataDir, configFile: s.h.configFile,
@@ -234,7 +352,7 @@ test('installed poison and absent full-task produce the same native provider pro
   const a = (await absent.open(implementation)).body;
   const b = (await installed.open(implementation)).body;
   const [first, second] = await Promise.all([absent.prompt(a.id), installed.prompt(b.id)]);
-  assert.equal(first, second);
+  assert.equal(first.replaceAll(absent.a, '<workspace>'), second.replaceAll(installed.a, '<workspace>'));
   assert.doesNotMatch(first, /FULL_TASK_POISON/);
 });
 
@@ -258,11 +376,11 @@ test('missing mandatory OpenSpec verify is blocked after review without launchin
   assert.equal((await s.state()).sessions.filter((child) => child.parentId === id).length, 1);
 });
 
-test('linked Markdown SDD waits for an exact OpenSpec change instead of accepting a checklist', async t => {
+test('явно обязательная OpenSpec verify не заменяется checklist для связанного Markdown SDD', async t => {
   const s = await setup(t, { installed: true });
   const id = (await s.open('Реализуй по SDD sa.md.')).body.id;
   await s.prompt(id);
-  const fields = { sources: [{ kind: 'sdd', path: 'sa.md' }], criteria: ['Keep TTL'] };
+  const fields = { sources: [{ kind: 'sdd', path: 'sa.md' }], criteria: ['Keep TTL'], verifyRequired: true };
   const unknown = await s.tool(id, 'workflow_prepare', fields);
   assert.equal(unknown.body.needsChange, true);
   assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
@@ -274,6 +392,7 @@ test('linked Markdown SDD waits for an exact OpenSpec change instead of acceptin
 
 test('native clarification carries exact prior evidence but requires verification of a new tree', async t => {
   const s = await setup(t);
+  await s.enableCheck();
   const { id } = (await s.open('Добавь короткую подпись настройки.')).body;
   const tool = (name, args) => s.tool(id, name, args);
   const prep = (criteria) => tool('workflow_prepare', { sources: [], criteria, paths: ['README.md'], obvious: true, estimatedLines: 1 });
@@ -288,7 +407,7 @@ test('native clarification carries exact prior evidence but requires verificatio
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nImplement both old criteria.\n');
   const first = await start();
   assert.equal(first.status, 200);
-  const items = ['task:1', 'task:2'].map((id) => ({ id, note: 'Read the implementation' }));
+  const items = ['task:1', 'task:2'].map((id) => ({ id, projectCheck: true }));
   assert.equal((await finish(first.body.id, items)).status, 200);
   assert.equal((await tool('worker_done', { status: 'done', summary: 'Old criteria verified' })).status, 200);
 
@@ -314,4 +433,364 @@ test('native clarification carries exact prior evidence but requires verificatio
   const current = await start();
   assert.equal(current.status, 200);
   assert.equal((await finish(current.body.id, items)).status, 200);
+});
+
+test('native evidence rejects a FAST claim backed only by prose', async t => {
+  const s = await setup(t);
+  const { id } = (await s.open(implementation)).body;
+  await s.prompt(id);
+  assert.equal((await s.tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'], paths: ['README.md'], obvious: true })).status, 200);
+  fs.appendFileSync(path.join(s.a, 'README.md'), '\nUnverified change\n');
+  const verify = await s.tool(id, 'workflow_begin_verify', {});
+  assert.equal(verify.status, 200, JSON.stringify(verify.body));
+  const result = await s.tool(id, 'workflow_verify', { id: verify.body.id, outcome: 'passed', items: [{ id: 'task:1', note: 'Trust me' }] });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.equal((await s.tool(id, 'worker_done', { status: 'done', summary: 'Complete' })).status, 409);
+});
+
+
+async function openProbeTask(t) {
+  const s = await setup(t, { probeFixture: true });
+  const { id } = (await s.open(implementation)).body;
+  const tool = (name, args) => s.tool(id, name, args);
+  await s.prompt(id);
+  const prep = await tool('workflow_prepare', { sources: [], criteria: ['Keep TTL'], paths: ['README.md'], obvious: true, estimatedLines: 1 });
+  assert.equal(prep.body.profile, 'FAST', JSON.stringify(prep.body));
+  const change = (text) => fs.appendFileSync(path.join(s.a, 'README.md'), '\n' + text + '\n');
+  const begin = async () => {
+    const result = await tool('workflow_begin_verify', {});
+    assert.ok(result.body.id, JSON.stringify(result.body));
+    return result.body.id;
+  };
+  const expect = (attempt, toolName, input, check, session = id) => s.tool(session, 'workflow_expect', {
+    id: attempt, requirementId: 'task:1', tool: toolName, input, expect: check,
+  });
+  const emit = async (turn, events) => {
+    await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === id).length >= turn);
+    fs.writeFileSync(path.join(s.gate, id + '-' + turn), JSON.stringify(events));
+    return waitFor(async () => {
+      const tools = (await s.messages(id)).filter((m) => m.kind === 'tool' && m.turn === turn && m.tool.status === 'ok');
+      return tools.length === events.length && tools;
+    });
+  };
+  const report = (attempt, ids = []) => tool('workflow_verify', { id: attempt, outcome: 'passed', items: [{ id: 'task:1', evidence: ids }] });
+  const finish = () => tool('worker_done', { status: 'done', summary: 'Complete' });
+  return { ...s, id, change, begin, expect, emit, report, finish };
+}
+const targetProbe = { tool: 'test_behavior', input: { target: 'cache-ttl' } };
+const targetCondition = { path: ['retained'], op: 'equals', value: true };
+
+function targetOutput(retained) {
+  return { ...targetProbe, output: JSON.stringify({ retained }) };
+}
+
+test('FAST needs matched semantic evidence and rejects an unrelated technically successful tool', async t => {
+  const s = await openProbeTask(t);
+  s.change('Confirmed TTL implementation');
+  const attempt = await s.begin();
+  assert.equal((await s.expect(attempt, 'worker_inspect', { session_id: 'another-writer' }, targetCondition)).status, 400);
+  assert.equal((await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition)).status, 200);
+  const [unrelated, relevant] = await s.emit(1, [{ tool: 'read_file', input: { path: 'README.md' }, output: 'Contents displayed' }, targetOutput(true)]);
+  assert.equal((await s.report(attempt, [unrelated.id])).status, 409);
+  assert.equal((await s.finish()).status, 409);
+  const checked = await s.report(attempt, [relevant.id]);
+  assert.equal(checked.body.trust, 'observed-tools', JSON.stringify(checked.body));
+  assert.equal((await s.finish()).status, 200);
+  assert.equal((await s.state()).sessions.filter((child) => child.parentId === s.id).length, 0);
+});
+
+test('an omitted negative result opens a durable repair and only the matched check after an edit closes it', async t => {
+  const s = await openProbeTask(t);
+  s.change('First implementation');
+  const first = await s.begin();
+  await s.expect(first, targetProbe.tool, targetProbe.input, targetCondition);
+  const [negative] = await s.emit(1, [targetOutput(false)]);
+  const rejected = await s.report(first);
+  assert.equal(rejected.body.outcome, 'failed', JSON.stringify(rejected.body));
+  assert.equal(rejected.body.issues[0].observation, negative.id);
+  assert.equal(rejected.body.issues[0].state, 'open');
+  assert.equal((await s.report(first)).status, 409);
+  assert.equal((await s.finish()).status, 409);
+  const key = rejected.body.repair;
+  assert.ok(key);
+  await waitFor(async () => (await s.messages(s.id)).find((m) => m.clientMessageId === key));
+  const repairedPrompt = await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id)[1]);
+  assert.ok(repairedPrompt.argv.some((arg) => arg.includes('cache-ttl') && arg.includes(negative.id)));
+  s.change('Fixed TTL implementation');
+  const second = await s.begin();
+  assert.notEqual(first, second);
+  const foreign = (await s.open()).body.id;
+  assert.equal((await s.expect(second, targetProbe.tool, targetProbe.input, targetCondition, foreign)).status, 403);
+  await s.expect(second, targetProbe.tool, targetProbe.input, targetCondition);
+  const [positive] = await s.emit(2, [targetOutput(true)]);
+  assert.equal((await s.report(second, [negative.id])).status, 409);
+  const verified = await s.report(second, [positive.id]);
+  assert.equal(verified.body.outcome, 'passed', JSON.stringify(verified.body));
+  assert.equal(verified.body.issues[0].state, 'resolved');
+  assert.equal(verified.body.issues[0].resolution, positive.id);
+  assert.equal((await s.messages(s.id)).filter((m) => m.clientMessageId === key).length, 1);
+  s.change('Later drift');
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('a declared negative test may pass; an incidental empty search is not a defect', async t => {
+  const s = await openProbeTask(t);
+  s.change('Reject invalid input');
+  const attempt = await s.begin();
+  const tool = 'run_shell_command';
+  const input = { command: 'node -e "process.exit(2)"' };
+  const probe = (value) => ({ path: ['exitCode'], op: 'equals', value });
+  assert.equal((await s.expect(attempt, tool, input, probe(0))).status, 400);
+  assert.equal((await s.expect(attempt, tool, input, probe(2))).status, 200);
+  const [negative] = await s.emit(1, [{ tool, input, output: JSON.stringify({ type: 'shell_result', version: 1,
+    directory: s.a, exitCode: 2, signal: null, error: null, outcome: 'completed', truncated: false }) },
+    { tool: 'search', input: { pattern: 'unrelated' }, output: 'No matches' }]);
+  const verified = await s.report(attempt, [negative.id]);
+  assert.equal(verified.body.outcome, 'passed', JSON.stringify(verified.body));
+  assert.deepEqual(verified.body.issues, []);
+  assert.equal((await s.finish()).status, 200);
+});
+
+test('an unchanged snapshot cannot reopen a repair loop for the same issue', async t => {
+  const s = await openProbeTask(t);
+  s.change('Implementation lacking TTL');
+  for (let turn = 1; turn <= 2; turn++) {
+    if (turn > 1) await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id).length >= turn);
+    const attempt = await s.begin();
+    await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+    await s.emit(turn, [targetOutput(false)]);
+    const result = await s.report(attempt);
+    assert.equal(result.body.outcome, 'failed');
+    assert.equal(!!result.body.repair, turn === 1);
+    if (turn === 2) assert.equal(result.body.phase, 'blocked');
+  }
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('Stop and server restart keep the issue without restarting its durable repair', async t => {
+  const s = await openProbeTask(t);
+  s.change('Implementation lacking TTL');
+  const attempt = await s.begin();
+  await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+  await s.emit(1, [targetOutput(false)]);
+  const rejected = await s.report(attempt);
+  assert.ok(rejected.body.repair);
+  assert.equal((await s.h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+  await s.h.srv.close();
+  const next = await startServer({ port: 0, dataDir: s.h.dataDir, configFile: s.h.configFile,
+    configOverrides: { ...s.configOverrides, mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: true } } });
+  try {
+    const headers = { 'x-harness-token': next.token, 'x-harness-session': s.id, 'content-type': 'application/json' };
+    const read = async (suffix) => (await fetch(next.url + `/api/sessions/${s.id}/${suffix}`, { headers })).json();
+    const detail = await read('workflow');
+    assert.equal(detail.issues[0].state, 'open');
+    const stored = await read('delivery/' + rejected.body.repair);
+    assert.ok(['cancelled', 'unknown_delivery'].includes(stored.receipt.state), JSON.stringify(stored));
+    const replay = await fetch(next.url + '/api/agent/workflow_verify', { method: 'POST', headers,
+      body: JSON.stringify({ id: attempt, outcome: 'passed', items: [] }) });
+    assert.equal(replay.status, 409);
+    assert.ok((await read('messages')).filter((m) => m.clientMessageId === rejected.body.repair).length <= 1);
+  } finally { await next.close(); }
+});
+
+
+test('an independent OpenSpec verifier routes a semantic failure to the concrete writer despite exit zero', async t => {
+  const s = await setup(t, { installed: true });
+  const { id } = (await s.open('Реализуй по SDD openspec/changes/chosen/tasks.md.')).body;
+  await s.prompt(id);
+  const tool = (name, args) => s.tool(id, name, args);
+  const prep = await tool('workflow_prepare', { sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }], criteria: ['Keep TTL'] });
+  assert.equal(prep.status, 200, JSON.stringify(prep.body));
+  const ids = prep.body.requirements.map((requirement) => requirement.id);
+  const gate = async () => {
+    assert.equal((await tool('workflow_begin_verify', {})).body.phase, 'reviewing');
+    const task = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.state === 'reviewing' && task.review.reviewerSessionId));
+    const { reviewerSessionId, attempt } = task.review;
+    await s.prompt(reviewerSessionId);
+    const approved = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], summary: 'Reviewed', criteria: ids, reviewAttempt: attempt });
+    assert.equal(approved.body.verificationPending, true, JSON.stringify(approved.body));
+    const prepared = (await tool('workflow_begin_verify', {})).body;
+    const verifier = prepared.verifierSessionId;
+    await s.prompt(verifier);
+    assert.equal((await s.tool(verifier, 'workflow_skill', { name: 'opsx-verify', phase: 'completion' })).status, 200);
+    for (const requirementId of ids) {
+      const registered = await s.tool(verifier, 'workflow_expect', { id: prepared.id, requirementId, tool: 'run_shell_command',
+        input: { command: s.command }, expect: { path: ['report', 'retained'], op: 'equals', value: true } });
+      assert.equal(registered.status, 200, JSON.stringify(registered.body));
+    }
+    fs.writeFileSync(path.join(s.gate, verifier), 'go');
+    const observation = await waitFor(async () => (await s.messages(verifier)).find((m) => m.tool?.name === 'run_shell_command' && m.tool.status === 'ok'));
+    assert.equal(JSON.parse(observation.tool.output).exitCode, 0);
+    const result = await s.tool(verifier, 'workflow_verify_report', { id: prepared.id, outcome: 'passed', findings: [],
+      items: ids.map((requirementId) => ({ id: requirementId, evidence: [observation.id] })) });
+    fs.writeFileSync(path.join(s.gate, verifier + '.done'), 'reported');
+    return { result, verifier, observation };
+  };
+  fs.appendFileSync(path.join(s.a, 'README.md'), '\nFirst implementation\n');
+  const failed = await gate();
+  assert.equal(failed.result.body.outcome, 'failed', JSON.stringify(failed.result.body));
+  assert.ok(failed.result.body.issues.every((item) => item.actual === false && item.observation === failed.observation.id));
+  const repairId = failed.result.body.repair;
+  assert.ok(repairId);
+  await waitFor(async () => (await s.messages(id)).some((message) => message.clientMessageId === repairId));
+  assert.ok(!(await s.messages(failed.verifier)).some((message) => message.clientMessageId === repairId));
+  fs.appendFileSync(path.join(s.a, 'README.md'), '\nActual TTL fixed\n');
+  const confirmed = await gate();
+  assert.notEqual(confirmed.verifier, failed.verifier);
+  assert.equal(confirmed.result.body.trust, 'observed-verify', JSON.stringify(confirmed.result.body));
+  assert.ok(confirmed.result.body.issues.every((item) => item.state === 'resolved' && item.resolution === confirmed.observation.id));
+  assert.equal((await tool('worker_done', { status: 'done', summary: 'Complete' })).status, 200);
+});
+
+test('unbound nonzero exit is unknown, and a declared path cannot leave the verification tree', async t => {
+  const s = await openProbeTask(t);
+  s.change('A focused change');
+  const attempt = await s.begin();
+  const outside = path.join(s.projects, 'beta', 'README.md');
+  assert.equal((await s.expect(attempt, 'read_file', { path: outside }, { path: ['$text'], op: 'contains', value: 'line 1' })).status, 400);
+  assert.equal((await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition)).status, 200);
+  const [positive] = await s.emit(1, [targetOutput(true), { tool: 'run_shell_command', input: { command: 'node -e "process.exit(3)"' },
+    output: JSON.stringify({ type: 'shell_result', version: 1, directory: s.a, exitCode: 3, signal: null, error: null, outcome: 'completed', truncated: false }) }]);
+  const unknown = await s.report(attempt, [positive.id]);
+  assert.equal(unknown.body.outcome, 'unknown', JSON.stringify(unknown.body));
+  assert.equal(unknown.body.phase, 'blocked');
+  assert.equal(unknown.body.repair, undefined);
+  assert.equal((await s.finish()).status, 409);
+});
+
+
+test('restart preserves an admitted repair and never relaunches its receipt twice', async t => {
+  const s = await openProbeTask(t);
+  s.change('Implementation lacking TTL');
+  const attempt = await s.begin();
+  await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+  await s.emit(1, [targetOutput(false)]);
+  const rejected = await s.report(attempt);
+  assert.ok(rejected.body.repair);
+  await s.h.srv.close();
+  const next = await startServer({ port: 0, dataDir: s.h.dataDir, configFile: s.h.configFile,
+    configOverrides: { ...s.configOverrides, mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: true } } });
+  try {
+    const headers = { 'x-harness-token': next.token, 'x-harness-session': s.id, 'content-type': 'application/json' };
+    const read = async (suffix) => (await fetch(next.url + `/api/sessions/${s.id}/${suffix}`, { headers })).json();
+    const detail = await read('workflow');
+    assert.equal(detail.issues[0].state, 'open');
+    await waitFor(async () => (await read('messages')).find((m) => m.clientMessageId === rejected.body.repair));
+    await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id)[1]);
+    fs.writeFileSync(path.join(s.gate, s.id + '-2'), '[]');
+    await waitFor(async () => (await read('delivery/' + rejected.body.repair)).receipt?.state === 'completed');
+    assert.equal((await read('messages')).filter((m) => m.clientMessageId === rejected.body.repair).length, 1);
+    assert.equal(s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id).length, 2);
+    assert.equal((await read('workflow')).issues[0].state, 'open');
+  } finally { await next.close(); }
+});
+
+test('обычный второй ход использует тот же чат после подготовки входа', async (t) => {
+  const s = await setup(t);
+  const id = (await s.open('Привет')).body.id;
+  await s.prompt(id);
+  const text = 'Обычное уточнение';
+  const reply = await s.h.api('POST', '/api/sessions/' + id + '/messages', { text, clientMessageId: 'ordinary-second-turn' });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  await waitFor(async () => (await s.messages(id)).some((message) => message.kind === 'user' && message.text === text));
+  assert.ok(!(await s.session(id)).workflow?.taskSnapshot);
+});
+
+async function reviewedChange(s, { cli = false, verifyProcedure, namedInRequest } = {}) {
+  const request = 'Реализуй по SDD openspec/changes/chosen/tasks.md.' +
+    (namedInRequest ? '\nОбязательно выполни /' + namedInRequest + '.' : '');
+  const { id } = (await s.open(request)).body;
+  await s.prompt(id);
+  const tool = (name, args) => s.tool(id, name, args);
+  const prepared = await tool('workflow_prepare', { sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }],
+    criteria: ['Verify implementation'], ...(verifyProcedure ? { verifyProcedure } : {}) });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  const ids = prepared.body.requirements.map(({ id }) => id);
+  if (cli) assert.equal((await tool('workflow_skill', { name: 'apply', phase: 'implementation' })).status, 200);
+  fs.appendFileSync(path.join(s.a, 'README.md'), '\nVerified implementation\nKeep TTL proof\nHandle misses proof\n');
+  assert.equal((await tool('workflow_begin_verify', {})).body.phase, 'reviewing');
+  const task = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.state === 'reviewing' && task.review.reviewerSessionId));
+  const { reviewerSessionId, attempt } = task.review;
+  await s.prompt(reviewerSessionId);
+  const reviewed = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED',
+    findings: [], summary: 'Reviewed', criteria: ids, reviewAttempt: attempt });
+  assert.equal(reviewed.body.verificationPending, true, JSON.stringify(reviewed.body));
+  return { id, ids, tool };
+}
+
+test('именованная OPSX процедура не заменяется доступной CLI-валидацией', async (t) => {
+  const s = await setup(t, { cli: true });
+  const { id, tool } = await reviewedChange(s, { cli: true, namedInRequest: 'opsx:verify' });
+  const result = await tool('workflow_begin_verify', {});
+  assert.equal(result.status, 409);
+  assert.match(result.body.error, /Обязательная процедура \/opsx:verify недоступна/);
+  assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
+  assert.ok(!(await s.state()).sessions.some((session) => session.workflowVerifier?.owner === id));
+});
+
+test('успешная валидация спецификации не подтверждает именованную установленную проверку', async (t) => {
+  const s = await setup(t, { installed: true, verificationMode: 'validate-only' });
+  const { id, ids, tool } = await reviewedChange(s, { verifyProcedure: 'opsx-verify' });
+  const verify = (await tool('workflow_begin_verify', {})).body;
+  const verifier = verify.verifierSessionId;
+  await s.prompt(verifier);
+  assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'opsx-verify' })).status, 200);
+  fs.writeFileSync(path.join(s.gate, verifier), 'go');
+  await waitFor(async () => (await s.messages(verifier)).find((m) =>
+    m.tool?.input?.command === 'openspec validate chosen --strict' && m.tool.status === 'ok'));
+  const result = await s.tool(verifier, 'workflow_verify_report', { id: verify.id, outcome: 'passed', findings: [],
+    items: ids.map((requirementId) => ({ id: requirementId, evidence: [] })) });
+  fs.writeFileSync(path.join(s.gate, verifier + '.done'), 'reported');
+  assert.equal(result.body.outcome, 'unknown', JSON.stringify(result.body));
+  assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
+});
+
+for (const mode of ['read-only', 'cli-only']) test('подтверждены отдельные критерии реализации: ' + mode, async (t) => {
+  const cli = mode === 'cli-only';
+  const s = await setup(t, { cli, installed: !cli, verificationMode: mode });
+  const { id, ids, tool } = await reviewedChange(s, { cli });
+  const prepared = await tool('workflow_begin_verify', {});
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  const { id: attempt, verifierSessionId: verifier } = prepared.body;
+  await s.prompt(verifier);
+  if (!cli) {
+    assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'openspec-verify-change' })).status, 409);
+    assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'opsx-verify' })).status, 200);
+  }
+  const invalid = await s.tool(verifier, 'workflow_expect', { id: attempt, requirementId: ids[0],
+    tool: 'run_shell_command', input: { command: 'openspec validate chosen --strict' },
+    expect: { path: ['$text'], op: 'contains', value: 'validation' } });
+  assert.equal(invalid.status, 400);
+  const facts = ['Verified implementation', 'Keep TTL proof', 'Handle misses proof'];
+  for (const [index, requirementId] of ids.entries()) {
+    const expectation = await s.tool(verifier, 'workflow_expect', { id: attempt, requirementId, tool: 'read_file',
+      input: { path: 'README.md' }, expect: { path: ['$text'], op: 'contains', value: facts[index] } });
+    assert.equal(expectation.status, 200, JSON.stringify(expectation.body));
+  }
+  fs.writeFileSync(path.join(s.gate, verifier), 'go');
+  const observations = await waitFor(async () => {
+    const all = await s.messages(verifier);
+    const code = all.find((m) => m.tool?.name === 'read_file' && m.tool.status === 'ok');
+    const spec = all.find((m) => m.tool?.input?.command === 'openspec validate chosen --strict' && m.tool.status === 'ok');
+    return code && (!cli || spec) && { code, spec };
+  });
+  const report = (observation) => s.tool(verifier, 'workflow_verify_report', { id: attempt, outcome: 'passed', findings: [],
+    items: ids.map((requirementId) => ({ id: requirementId, evidence: [observation] })) });
+  if (cli) assert.equal((await report(observations.spec.id)).status, 409);
+  const result = await report(observations.code.id);
+  fs.writeFileSync(path.join(s.gate, verifier + '.done'), 'reported');
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.trust, cli ? 'spec-validation-and-observed-tools' : 'observed-verify');
+  if (cli) {
+    assert.equal(result.body.specificationValidation, observations.spec.id);
+    const done = await s.tool(id, 'worker_done', { status: 'done', summary: 'Ценность реализации подтверждена' });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.equal(done.body.verification, 'spec-validation-and-observed-tools');
+  } else {
+    fs.appendFileSync(path.join(s.commands, 'opsx-verify.md'), '\nChanged after verification\n');
+    const stale = await s.tool(id, 'worker_done', { status: 'done', summary: 'Stale methodology' });
+    assert.equal(stale.status, 409);
+    assert.match(stale.body.error, /Обязательная проверка OpenSpec изменилась/);
+    assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
+  }
 });

@@ -157,6 +157,8 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
       const statusChanged = 'status' in f && f.status !== task.status;
       if (by === 'harness' && 'trackerMine' in f) task.trackerMine = f.trackerMine;
       if (by === 'harness' && 'trackerSpace' in f) task.trackerSpace = f.trackerSpace;
+      if (by === 'harness' && 'documentSources' in f) task.documentSources = f.documentSources;
+      if (by === 'harness' && 'sourceSnapshot' in f) task.sourceSnapshot = f.sourceSnapshot;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
       if (statusChanged && !('order' in f)) task.order = endOrder(task.status, id);
       if (statusChanged) task.log.push({ at: Date.now(), by, type: 'status', text: `Статус: ${STATUS_LABEL[task.status] ?? task.status}`, data: { to: task.status } });

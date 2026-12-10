@@ -41,6 +41,7 @@ type Load = { state: 'loading' } | { state: 'error'; error: string } | { state: 
 
 export default function FileView({ cwd, path }: { cwd: string; path: string }) {
   const key = dirtyKey(cwd, tabKey({ kind: 'file', cwd, path }))
+  const clipboardFile = path === 'Вставленный текст.txt' && /[\\/]attachments[\\/]clipboard[\\/][a-f0-9-]{36}$/.test(cwd)
   const [load, setLoad] = useState<Load>({ state: 'loading' })
   const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''
   const isMarkdown = extension === 'md' || extension === 'markdown'
@@ -91,6 +92,9 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
         doc: load.content,
         extensions: [
           basicSetup,
+          EditorState.readOnly.of(clipboardFile),
+          EditorView.editable.of(!clipboardFile),
+          ...(clipboardFile ? [EditorView.contentAttributes.of({ tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Исходный вставленный текст' })] : []),
           codeLanguage(extension) ?? [],
           syntaxHighlighting(codeHighlight),
           theme,
@@ -106,7 +110,7 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
     savedDoc.current = v.state.doc
     view.current = v
     return () => { v.destroy(); view.current = null }
-  }, [load, extension, isMarkdown])
+  }, [load, extension, isMarkdown, clipboardFile])
 
   useEffect(() => {
     if (!reading) view.current?.requestMeasure()
@@ -132,11 +136,11 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
       }
     }}>
       <div className="file-bar">
-        <span className="mono ellipsis" data-tip={`${cwd} / ${path}`}>{path}</span>
+        <span className="mono ellipsis" data-tip={clipboardFile ? 'Исходный текст · только чтение' : `${cwd} / ${path}`}>{path}</span>
         {dirty && <span className="muted">· изменён</span>}
         <span className="grow" />
         {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={setMode} label="Режим Markdown" size="sm" />}
-        <button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
+        {!clipboardFile && <><button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
           const v = view.current
           if (!v || ask) { setAsk(null); return }
           const { from, to } = v.state.selection.main // no selection: the line with the cursor
@@ -151,7 +155,7 @@ export default function FileView({ cwd, path }: { cwd: string; path: string }) {
         <button type="button" className="btn btn-sm" disabled={!dirty || saving} onClick={() => saveRef.current()}>
           <Save />
           {saving ? 'Сохраняем…' : 'Сохранить'}
-        </button>
+        </button></>}
       </div>
       {ask && <AgentComment cwd={cwd} path={path} from={ask.from} to={ask.to} snippet={ask.snippet} onDone={() => setAsk(null)} />}
       <div className="file-editor" ref={host} hidden={reading} />

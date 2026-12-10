@@ -435,6 +435,17 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-wizard[data-compact-question] .ask-dock-scroll { padding: 4px 12px 10px 34px; }
 .ask-quick-choices { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .ask-quick-choices .btn { min-width: 46px; }
+.ask-wizard[data-routing-question] .ask-dock-scroll { padding-top: 4px; }
+.ask-route-choices { display: grid; gap: 5px; }
+.ask-route-choices .ask-route-choice {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  justify-content: stretch; min-width: 0; height: auto; min-height: 44px; padding: 7px 10px;
+  border: 1px solid var(--rule-strong); color: var(--ink); text-align: left; white-space: normal;
+}
+.ask-route-label { display: grid; gap: 2px; min-width: 0; line-height: 1.3; overflow-wrap: anywhere; }
+.ask-route-label small, .ask-route-arrow { color: var(--ink-3); }
+.ask-wizard[data-routing-question] .ask-actions { justify-content: flex-start; }
+.ask-route-choice:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .ask-choices { display: grid; gap: 5px; min-inline-size: 0; border: 0; margin: 0; padding: 0; }
 .ask-choice { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; min-height: 33px; padding: 5px 8px; border: 0; border-radius: var(--r-1); cursor: pointer; overflow-wrap: anywhere; }
 .ask-choice kbd { min-width: 18px; padding: 1px 3px; text-align: center; color: var(--ink-3); background: transparent; border: 0; }
@@ -579,6 +590,10 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 /* A message on its way: the bubble at once, a quiet state line under it; a refused one says so with «Повторить». */
 .msg-out .msg-user { opacity: 0.7; }
 .msg-out[data-failed] .msg-user { opacity: 1; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lamp-fail) 45%, transparent); }
+.resume-choices { display: grid; gap: 4px; padding: 8px 14px; max-height: 36vh; overflow: auto; border-bottom: 1px solid var(--rule-soft); }
+.resume-choices > strong { padding: 0 8px; font-size: 12px; }
+.resume-choice.btn { justify-content: flex-start; align-items: flex-start; min-width: 0; height: auto; padding: 6px 8px; text-align: left; }
+.resume-choice-content { min-width: 0; display: grid; gap: 2px; white-space: normal; overflow-wrap: anywhere; }
 .msg-out-state { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--ink-3); font-size: 11.5px; }
 .msg-out-state > svg { width: 12px; height: 12px; flex-shrink: 0; }
 .msg-out[data-failed] .msg-out-state { color: var(--lamp-fail); }
@@ -646,3 +661,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .team-message-body { padding: 6px 12px 10px 24px; overflow-wrap: anywhere; }
 .cq-steer, .msg-delivery { display: block; font-size: var(--fs-sm); }
 .msg-delivery { margin-top: 4px; }
+
+.pasted-text-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
+.pasted-text-chip svg { width: 13px; height: 13px; flex: none; }
+.pasted-text-att { display: inline-flex; align-items: center; max-width: 100%; }

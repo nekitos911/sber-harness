@@ -10,7 +10,14 @@ const names: Record<Stage, string> = {
   apply: 'Реализация', verify: 'Проверка реализации',
 }
 type Resource = { kind: 'skill' | 'command'; name: string; file: string }
-type Availability = { scopeLabel: string; resources: Record<Stage, Resource | null>; catalog?: Resource[] }
+type Facilities = {
+  commands: { turn: number; names: string[] } | null
+  hooks: { source: string; event: string; state: 'configured' | 'disabled' }[]
+  mcp: { name: string; status: string }[]
+}
+type Availability = { scopeLabel: string; resources: Record<Stage, Resource | null>; catalog?: Resource[]; facilities?: Facilities }
+const scopeNames: Record<string, string> = { user: 'пользователь', project: 'проект', agent: 'агент' }
+const mcpStates: Record<string, string> = { connected: 'подключён', configured: 'настроен', disconnected: 'отключён', failed: 'ошибка' }
 
 export function WorkflowTools({ agent, query, missing }: { agent: string; query: string; missing?: Stage }) {
   const [results, setResults] = useState<Availability | null>(null)
@@ -20,6 +27,7 @@ export function WorkflowTools({ agent, query, missing }: { agent: string; query:
   useEffect(() => {
     let active = true
     setLoading(true)
+    setResults(null)
     setError('')
     api<Availability>('GET', `/agents/${encodeURIComponent(agent)}/workflow-tools${query}${query ? '&' : '?'}catalog=1`)
       .then((value) => { if (active) setResults(value) })
@@ -30,6 +38,7 @@ export function WorkflowTools({ agent, query, missing }: { agent: string; query:
   const found = Object.values(results?.resources ?? {}).filter(Boolean).length
   const catalog = results?.catalog ?? Object.values(results?.resources ?? {}).filter((r): r is Resource => !!r)
   const needed = missing && !results?.resources[missing] ? names[missing] : ''
+  const facilities = results?.facilities
   return <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec" aria-busy={loading}>
     <div className="sb-workflow-tools-head"><strong>OpenSpec</strong>
       <IconButton label="Проверить инструменты OpenSpec снова" icon={<RefreshCw />} disabled={loading} onClick={() => setRetry((n) => n + 1)} />
@@ -47,5 +56,14 @@ export function WorkflowTools({ agent, query, missing }: { agent: string; query:
         })}
       </>}
     {needed && !loading && !error && <p className="field-warn"><TriangleAlert aria-hidden />Для задачи нужен инструмент «{needed}».</p>}
+    {facilities && (facilities.commands?.names.length || facilities.hooks.length || facilities.mcp.length) ? (
+      <Disclosure summary="Возможности текущего чата">
+        <ul className="workflow-catalog">
+          {facilities.commands?.names.map(name => <li key={'cmd-' + name}>/{name}</li>)}
+          {facilities.hooks.map(h => <li key={h.source + h.event}>{h.event} · {scopeNames[h.source]} · {h.state === 'disabled' ? 'отключён' : 'настроен'}</li>)}
+          {facilities.mcp.map(m => <li key={'mcp-' + m.name}>{m.name} · {mcpStates[m.status] ?? m.status}</li>)}
+        </ul>
+      </Disclosure>
+    ) : null}
   </section>
 }

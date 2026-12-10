@@ -103,7 +103,7 @@
             "fast": "DeepSeek-V4.1-Flash-1017-262k",
             "strong": "DeepSeek-V4.1-Flash-1017-262k",
             "review": "GLM-5.3-Flash-262k",
-            "explore": "Qwen3.6-35B-262k"
+            "explore": "Qwen-Demo-4"
           },
           "allowedGrades": ["default", "fast", "strong", "review", "explore"]
         },

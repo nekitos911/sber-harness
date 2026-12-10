@@ -38,6 +38,9 @@
  *  file when the provider needs pagination of another kind, several calls per item or subtasks from links.
  * ============================================================================================
  */
+import { createHash } from 'node:crypto';
+import { redactHistory } from '../acp-recovery.js';
+import { configuredTaskKey } from '../task-intent.js';
 import { toolResultValue } from '../mcp-client.js';
 import { STATUSES, PRIORITIES } from '../tasks.js';
 import { fillTemplate } from './pr.js';
@@ -370,18 +373,103 @@ export function fieldLinks(issue) {
   return out;
 }
 
-export async function getExternal({ config, mcp, tasks, task }) {
+function sourceKind(label) {
+  const name = label.trim().replace(/^\*+|\*+$/g, '').trim();
+  if (/^(?:(?:материалы|документ)\s+)?(?:СА|SA|системный анализ)$/iu.test(name)) return 'sa';
+  if (/^(?:(?:материалы|документ)\s+)?(?:SDD|технический дизайн|спецификация проектирования)$/iu.test(name)) return 'sdd';
+  return null;
+}
+
+function safeAddress(address) {
+  try {
+    const url = new URL(address);
+    return !url.username && !url.password && ![...url.searchParams.keys()].some((key) =>
+      /token|password|credential|secret|^api[_-]?key$/iu.test(key)) && redactHistory(address) === address;
+  } catch { return false; }
+}
+
+function discoveredSources(issue) {
+  const sources = new Map();
+  const add = (kind, sourcePath, label) => {
+    if (!kind || !sourcePath || sourcePath.length > 2000 || (/^https?:/i.test(sourcePath) && !safeAddress(sourcePath))) return;
+    sources.set(kind + ':' + sourcePath, { kind, path: sourcePath, label, ticket: issue.key, required: true, status: 'discovered' });
+  };
+  const change = /(?:^|[/\\])openspec[/\\]changes[/\\][a-z0-9][a-z0-9_-]*[/\\][^\s?#]+\.md$/i;
+  for (const [label, value] of [...Object.entries(issue.fields), ...Object.entries(issue.attributes), ['Описание', issue.description]]) {
+    const kind = sourceKind(label);
+    for (const address of urlsIn(value)) add(kind ?? (change.test(address) ? 'sdd' : null), address, label);
+    for (const [, caption, address] of value.matchAll(/\[([^\]\n]+)\]\(<?([^<>\n]+?)>?\)/g)) {
+      add(sourceKind(caption) ?? kind ?? (change.test(address) ? 'sdd' : null), address, caption);
+    }
+    for (const line of value.split(/\r?\n/)) {
+      const explicit = /^\s*(?:[-*]\s+)?(.{1,50}?):\s+(.+)\s*$/.exec(line);
+      const typed = kind ?? (explicit && sourceKind(explicit[1]));
+      const local = (explicit ? explicit[2] : line).trim().replace(/^[\x60"«]|[\x60"»]$/g, '');
+      if (/\.(?:md|txt)$/i.test(local) && !local.includes('://') && !/^[#*[>]/.test(local)) {
+        add(typed || (change.test(local) ? 'sdd' : null), local, label);
+      }
+    }
+  }
+  return [...sources.values()];
+}
+
+async function verifiedIssue(mcp, cfg, key) {
+  const issue = parseIssue(await callText(mcp, cfg, toolOf(cfg, 'get'), { key }));
+  if (issue.key !== key || !issue.title) throw Object.assign(new Error('OneWork не подтвердил точный ключ задачи'), { status: 502 });
+  const clean = (data) => Object.fromEntries(Object.entries(data).map(([field, value]) => [field, redactHistory(value)]));
+  return { ...issue, title: redactHistory(issue.title), description: redactHistory(issue.description),
+    fields: clean(issue.fields), attributes: clean(issue.attributes) };
+}
+
+/** Read the tracker without importing a board card or changing a tracker status. */
+export async function readIssueSnapshot({ config, mcp, ref }) {
   const cfg = settings(config);
   if (!markdown(cfg)) throw disabled('Подробности задачи доступны только для трекера onework-markdown');
-  const key = trackerKey(task);
-  const issue = parseIssue(await callText(mcp, cfg, toolOf(cfg, 'get'), { key }));
-  // cached attributes (Component, Repository, ...) also feed the repository auto-fill; addresses named in the issue itself
-  // («Внешние ссылки», «БТ Сбертрек», the description) — the ones the agent reads first
-  const links = fieldLinks(issue);
-  const own = new Set(links.map((l) => l.url));
-  for (const e of await fetchExternalLinks(mcp, cfg, key)) if (!own.has(e.url)) links.push(e);
-  tasks.update(task.id, { ...(!task.description && issue.description ? { description: issue.description } : {}), externalFields: issue.fields, externalLinks: links }, 'harness');
-  return { ...issue, links: await fetchLinks(mcp, cfg, key) };
+  const input = String(ref ?? '').trim();
+  const key = /^[A-Z][A-Z0-9_]+-\d+$/.test(input) ? input : configuredTaskKey(input, cfg.urlTemplate);
+  if (!key) throw Object.assign(new Error('Нужен точный ключ OneWork'), { status: 400 });
+  const issue = await verifiedIssue(mcp, cfg, key);
+  const [external, links] = await Promise.all([
+    fetchExternalLinks(mcp, cfg, key),
+    fetchLinks(mcp, cfg, key).catch(() => null),
+  ]);
+  const externalLinks = [...new Map([...external, ...fieldLinks(issue)].filter(({ url }) => safeAddress(url)).map((item) => [item.url, item])).values()];
+  const documentSources = discoveredSources(issue);
+  const requiredTasks = (links ?? []).filter(({ type }) => sourceKind(type));
+  if (requiredTasks.length > 6) throw Object.assign(new Error('Слишком много непосредственно связанных задач СА или SDD'), { status: 409 });
+  const related = await Promise.all(requiredTasks.map(async ({ from, to, type }) => {
+    const other = from === key ? to : from;
+    if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(other)) return { key: other, status: 'unavailable' };
+    const task = await verifiedIssue(mcp, cfg, other).catch(() => null);
+    return task ? { key: other, status: 'read', sources: discoveredSources(task), title: task.title, description: task.description, kind: sourceKind(type) }
+      : { key: other, status: 'unavailable' };
+  }));
+  for (const item of related) if (item.sources) documentSources.push(...item.sources);
+  const known = new Set(documentSources.map((item) => item.path));
+  const referenceLinks = externalLinks.filter(({ url }) => !known.has(url)).map((link) => ({
+    ...link, status: 'not-applicable', reason: 'Ссылка не обозначена как обязательная СА или SDD',
+  }));
+  const unique = [...new Map(documentSources.map((item) => [item.kind + ':' + item.path, item])).values()]
+    .sort((a, b) => (a.kind + ':' + a.path).localeCompare(b.kind + ':' + b.path));
+  const digest = createHash('sha256').update(JSON.stringify([issue.title, issue.description, Object.entries(issue.attributes).sort(), unique,
+    related.map(({ key, status, title, description }) => [key, status, title, description])])).digest('hex');
+  return { ...issue, links: links ?? [], linksStatus: links ? 'read' : 'unavailable', externalLinks,
+    documentSources: unique, referenceLinks, related, readAt: Date.now(), digest, status: 'read' };
+}
+
+export async function getExternal({ config, mcp, tasks, task }) {
+  const snapshot = await readIssueSnapshot({ config, mcp, ref: trackerKey(task) });
+  const tracker = config.integrations.tasks;
+  const imported = task.source === (tracker.source || tracker.server);
+  const related = snapshot.linksStatus === 'unavailable' && task.sourceSnapshot?.related?.length
+    ? task.sourceSnapshot.related.map(({ key, kind }) => ({ key, kind, status: 'unavailable' })) : snapshot.related;
+  tasks.update(task.id, {
+    ...(imported ? { title: snapshot.title, description: snapshot.description, externalStatus: snapshot.fields.Status ?? null }
+      : !task.description && snapshot.description ? { description: snapshot.description } : {}),
+    externalFields: { ...snapshot.attributes, ...snapshot.fields }, externalLinks: snapshot.externalLinks, documentSources: snapshot.documentSources,
+    sourceSnapshot: { digest: snapshot.digest, readAt: snapshot.readAt, status: snapshot.status, related, referenceLinks: snapshot.referenceLinks },
+  }, 'harness');
+  return snapshot;
 }
 
 /** Children of a tracker task (decomposition links from it) as subtasks: same workspace and targets, deduped by key. */

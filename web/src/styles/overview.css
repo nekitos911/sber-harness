@@ -61,13 +61,34 @@
 
 .ov { color: var(--ink); font-size: 13px; }
 .ov .muted, .ov-history .muted { color: var(--ink-2); }
-.ov .wpanel-section { gap: 5px; }
-.ov .wpanel-section h3 { margin: 0; color: var(--ink); font-size: 13px; }
-.ov-goal .task-fold-head { min-height: 28px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.ov .wpanel-section { gap: 2px; }
+.ov .wpanel-section > .disclosure > .disclosure-head > .disclosure-toggle,
+.ov-goal .task-fold-head { gap: 6px; min-height: 32px; font-size: 13px; font-weight: 400; color: var(--ink); }
+.ov .wpanel-section > .disclosure > .disclosure-head > .disclosure-toggle > strong { font-weight: inherit; }
+.ov .wpanel-section > .disclosure > .disclosure-head > .disclosure-toggle > .num:first-of-type,
+.ov .wpanel-section > .disclosure > .disclosure-head > .disclosure-toggle > strong + .num { margin-inline-start: auto; font-size: 12px; }
 .ov-goal .task-fold-head .ellipsis { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
 .ov-plan .disclosure-toggle { flex-wrap: wrap; text-align: left; min-height: 32px; height: auto; }
 .ov-plan-row { display: grid; gap: 2px; min-width: 0; padding: 5px 12px 6px 24px; overflow-wrap: anywhere; }
 .ov-plan-row .link-file { text-align: left; justify-self: start; min-height: 26px; overflow-wrap: anywhere; }
+.ov-requirement { display: grid; grid-template-columns: 13px minmax(0, 1fr); align-items: start; gap: 6px; margin-inline-start: 18px; padding: 3px 4px; overflow-wrap: anywhere; }
+.ov-requirement > svg { width: 13px; height: 13px; margin-top: 3px; color: var(--ink-3); }
+.ov-requirement[data-verified] > svg { color: var(--lamp-done); }
+.ov-requirement details p { margin: 4px 0; color: var(--ink-2); }
+.ov-workflow-skills { min-width: 0; margin: 2px 4px 2px 18px; }
+.ov-workflow-skills h4 { margin: 0 2px 3px; font-size: 12px; font-weight: 400; color: var(--ink-2); }
+.ov-skill { min-width: 0; }
+.ov-skill summary { display: grid; grid-template-columns: 12px minmax(0, 1fr) max-content; align-items: baseline; gap: 5px; padding: 5px 4px; cursor: pointer; border-radius: var(--r-1); overflow-wrap: anywhere; }
+.ov-skill summary::-webkit-details-marker { display: none; }
+.ov-skill summary:hover { background: var(--deck-2); }
+.ov-skill summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.ov-skill small, .ov-skill dt { color: var(--ink-2); }
+.ov-skill-chevron { align-self: start; width: 12px; height: 12px; margin-top: 4px; color: var(--ink-3); }
+.ov-skill[open] .ov-skill-chevron { transform: rotate(90deg); }
+.ov-skill dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; margin: 0 4px 8px 21px; font-size: 12px; }
+.ov-skill dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.ov-workflow-details > .disclosure-head .disclosure-toggle, .ov-workflow-skills .disclosure-toggle { color: var(--ink-2); font-size: 12px; }
+.ov-workflow-details { margin-inline-start: 18px; }
 
 
 .ov-repo { border-bottom: 1px solid var(--rule-soft); }

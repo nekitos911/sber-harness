@@ -3,7 +3,7 @@ import path from 'node:path';
 import { writeAtomic } from './store.js';
 import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
-import { selectSddDocumentIntent } from './sdd-document-intent.js';
+import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -15,23 +15,25 @@ export function workflowContext(workflow) {
   const instructions = {
     'implement-sdd': 'Реализуй задачу по указанному существующему SDD. Прочитай этот документ и сохрани его ограничения. Если источник недоступен или неоднозначен, уточни его до правок. Не выбирай другую спецификацию и не запускай её подготовку.',
     'implement-description': 'Реализуй задачу непосредственно по описанию и ограничениям пользователя. SDD не требуется. Отсутствие SDD не является заданием на создание документа или причиной остановки.',
-    'draft-sdd': 'По исходному коду подготовь SDD. Собери факты, отдельно укажи предположения и открытые вопросы. Результат — только документация. Сохраняй Markdown-файлы через write_sdd_document. Не реализуй изменения, не запускай apply, archive, sync, проверки реализации, коммиты, push или PR.',
+    'draft-sdd': 'На этом этапе результат — только документация. Прочитай исходную задачу и относящиеся к ней СА и документы. Проверь требования по текущему коду: архитектура, API, модели данных и интеграции. Сверь проектные правила, шаблоны и существующий change. Отделяй подтверждённое от предположений. При существенном противоречии задай адресный вопрос с вариантами и основанием рекомендации. Береги пользовательские изменения.',
   };
-  const documentStage = {
-    continue: 'Прочитай текущие артефакты и правила change. Создай только следующий недостающий артефакт. Если всё уже готово, сообщи об этом без записей.',
-    propose: 'Подготовь комплект артефактов нового изменения. Существующие изменения сохрани.',
-    update: 'Обнови выбранные артефакты существующего изменения по новой информации.',
-  }[workflow.sddStage];
-  return [`[harness] ${instructions[workflow.intent]}`, documentStage, workflow.reference && `Указанный пользователем SDD: ${workflow.reference}`, workflow.storage && `Настроенное хранилище SDD: ${workflow.storage}. Указывай абсолютный путь при записи туда.`].filter(Boolean).join('\n');
+  const action = workflow.documentAction ?? ({ explore: 'create', propose: 'create', update: 'update', continue: 'continue' })[workflow.sddStage];
+  const stage = {
+    analyse: 'Исследуй задачу на чтение. Верни выводы со ссылками на источники, обнаруженные расхождения и вопросы.',
+    review: 'Проведи ревью всего существующего комплекта. Проверь полноту, связи требований с решениями и задачами и соответствие фактическому коду. Верни адресные замечания и основания. Файлы доступны только на чтение.',
+    create: workflow.documentFormat === 'markdown'
+      ? 'Подготовь запрошенный Markdown-документ по правилам проекта и сохрани его через write_sdd_document.'
+      : 'Подготовь полный комплект по выбранной процедуре OpenSpec. Сопоставь существующий change с исходной задачей. Состав и порядок артефактов получи у установленной методологии. Если нужная возможность недоступна, укажи её и доступную альтернативу.',
+    continue: 'Найди текущее изменение и готовые артефакты. Подготовь недостающие документы в порядке зависимостей. Сохрани уже принятые документы.',
+    update: 'Сопоставь уточнение с существующим комплектом. Проследи затронутые требования от specs до design и tasks. Обнови связанные документы через write_sdd_document.',
+  }[action];
+  const handoff = workflow.thenImplement && 'Перед переходом к коду заверши проверку комплекта и обязательные согласования. Реализацией управляет следующий этап Harness.';
+  return [`[harness] ${instructions[workflow.intent]}`, stage, handoff, workflow.reference && `Указанный пользователем SDD: ${workflow.reference}`, workflow.storage && `Настроенное хранилище SDD: ${workflow.storage}. Указывай абсолютный путь при записи туда.`].filter(Boolean).join('\n');
 }
 
 function textIntent(text) {
   const clean = text.trim().replace(/^пожалуйста[,\s]+/iu, '');
   if (!clean || clean.startsWith('/') || /\?$/.test(clean)) return null;
-  const directive = clean.replace(/^по\s+(?:существующему\s+)?коду[,\s]+/iu, '');
-  const docs = /^(?:напиши|опиши|составь|подготовь|сгенерируй|обнови|сделай)\s+(?:по\s+коду\s+)?(?:только\s+)?SDD\b/iu.test(directive)
-    || /^опиши\s+[^.!?\n]+?\s+в\s+(?:формате\s+)?SDD\b/iu.test(directive);
-  if (docs && !/(?:^|[.!?]\s+|\n\s*|\s+и\s+)реализуй(?=\s)/iu.test(clean)) return 'draft-sdd';
   const explicit = /^(?:исправь|почини|добавь|реализуй|сделай|переименуй)(?=\s)/iu.test(clean);
   const linkAsTarget = /^\S+\s+(?:задачу\s+)?(?:по\s+ссылке\s+)?(?:\[[^\]]+\]\()?<?https?:/iu.test(clean);
   if (explicit && !linkAsTarget && !/^(?:сделай|реализуй)\s+(?:анализ|ревью|обзор|SDD)(?=\s|$)/iu.test(clean)) return /(?:по|согласно)\s+(?:существующему\s+)?SDD\b/iu.test(clean) ? 'implement-sdd' : 'implement-description';
@@ -39,7 +41,7 @@ function textIntent(text) {
 }
 
 export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces }) {
-  const document = selectSddDocumentIntent(text);
+  const document = analystRequest(text);
   const intent = document ? 'draft-sdd' : textIntent(text);
   const agent = opts.agent ?? config.defaultAgent;
   const cfg = config.agents[agent];
@@ -56,7 +58,7 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
   if (storage && !fs.statSync(storage, { throwIfNoEntry: false })?.isDirectory()) fail(409, 'Настроенная папка SDD недоступна');
   const stage = document?.stage ?? 'explore';
   const targetsChange = stage === 'update' || stage === 'continue';
-  const change = targetsChange ? document?.changeId : undefined;
+  const change = document?.changeId;
   const matches = change && change.toLowerCase() !== 'archive'
     ? [storage, ...(root ? workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) : [cwd])].filter(Boolean)
       .filter((dir, index, list) => list.indexOf(dir) === index)
@@ -67,22 +69,41 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
     normalized.includes(path.basename(dir) + '/openspec/changes/' + change));
   const candidates = pointed.length ? pointed : matches;
   const address = candidates.length === 1 ? candidates[0] : null;
-  if ((stage === 'continue' || targetsChange && change) && !address) fail(409, candidates.length > 1
+  if (change && targetsChange && !address) fail(409, candidates.length > 1
     ? 'Укажите репозиторий и путь к нужному изменению OpenSpec.'
     : 'Укажите существующее изменение OpenSpec в проектах или хранилище SDD.');
-  const { resources } = discoverSddWorkflows({ cwd: address ?? cwd, agentCfg: cfg, projectDirs: workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) });
+  const action = document.action;
+  const paths = normalized.matchAll(/(?:^|\s)(?:[\x60"«]((?:[\p{L}\p{N}_.-]+\/)?docs\/[\p{L}\p{N}_./ -]+\.md)[\x60"»]|((?:[\p{L}\p{N}_.-]+\/)?docs\/[\p{L}\p{N}_./-]+\.md))(?=[\s.,;]|$)/giu);
+  const plainRequest = /(?:обычн[а-яё]*\s+markdown|в\s+формате\s+markdown|standard markdown|plain markdown|^\s*(?:создай|напиши|подготовь|обнови|проверь|create|draft|update|review)\s+markdown\b)/iu.test(text);
+  const targets = [];
+  for (const match of paths) {
+    const prefix = normalized.slice(0, match.index);
+    if (/(?:^|\s)(?:в|сохрани\s+как|into|to|as)$/iu.test(prefix) ||
+        (action !== 'create' && !/(?:^|\s)(?:по|из|согласно|from|using)$/iu.test(prefix))) targets.push(match[1] ?? match[2]);
+  }
+  if (new Set(targets).size > 1 && !change) fail(409, 'Укажите один целевой документ или существующее изменение OpenSpec.');
+  const reference = targets[0];
+  const documentFormat = action === 'analyse' ? 'research' : !change && (plainRequest || reference) ? 'markdown' : 'openspec';
+  const validationRequested = text.split(/[\n.!?;]/u).some(sentence =>
+    !/(?:не\s+(?:запускай|выполняй|проверяй)|без\s+валидации|do\s+not\s+run|skip\s+validation)/iu.test(sentence) &&
+    /(?:\b(?:run|require)\s+|(?:запусти|выполни|требуется|обязательно)\s+)[\x60"«]?openspec\s+validate\b|(?:с\s+обязательной\s+валидацией|обязательн[а-яё]*\s+валидаци[а-яё]*)\s+openspec\b/iu.test(sentence));
+  const { resources } = documentFormat === 'markdown' ? { resources: {} } :
+    discoverSddWorkflows({ cwd: address ?? cwd, agentCfg: cfg, projectDirs: workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) });
   const selected = readSddWorkflow(resources[stage], { documentationOnly: true });
-  const reference = /(?:^|\s)[`"«]?((?:[\w.-]+\/)?docs\/[\w./-]+\.md)(?=[`"»\s.,;]|$)/i.exec(text)?.[1];
   return { agent, approvalMode, workflow: {
     intent, approvalMode, ...(root ? { projectsRoot: true } : {}), ...(reference ? { reference } : {}),
-    ...(storage ? { storage } : {}), sddStage: stage,
-    ...(selected ? { resource: { kind: selected.kind, name: selected.name, file: selected.file } } : { missingResource: stage }),
-    ...(address ? { change, changeDirectory: address } : {}),
+    ...(storage ? { storage } : {}), sddStage: stage, documentAction: action, documentFormat,
+    ...(validationRequested ? { openSpecValidationRequired: true } : {}),
+    ...(document?.thenImplement ? { thenImplement: true, implementationApprovalMode: opts.approvalMode || cfg.approvalMode || 'default',
+      ...(document.implementationApprovalRequired ? { implementationApprovalRequired: true } : {}) } : {}),
+    ...(selected ? { resource: { kind: selected.kind, name: selected.name, file: selected.file } } : {}),
+    ...(change ? { change } : {}), ...(address ? { changeDirectory: address } : {}),
   } };
 }
 
 export function writeSddDocument(session, file, content, workspace, previous) {
   if (!documentationOnly(session)) fail(403, 'Запись SDD доступна только в режиме документации');
+  if (['analyse', 'review'].includes(session.workflow.documentAction)) fail(403, 'Для анализа и ревью документы доступны только на чтение');
   const configured = session.workflow.storage;
   const localFile = typeof file === 'string' && path.isAbsolute(file);
   if (localFile && !configured) fail(400, 'Абсолютный путь разрешён только в настроенном хранилище SDD');

@@ -8,13 +8,13 @@ import { killTree } from './runner.js';
 const OUTPUT_MAX = 20000; // the tail is what tells why it failed
 
 /** Runs `command` in `cwd` → { ok, code, output (tail), ms, timedOut }; never throws. */
-export function runCheck({ cwd, command, timeoutMs = 15 * 60000 }) {
+export function runCheck({ cwd, command, timeoutMs = 15 * 60000, env = {} }) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const win = process.platform === 'win32';
     // the person's own command line (&&, pipes, npm scripts): through the system shell on purpose, like a terminal
     const p = spawn(win ? process.env.ComSpec || 'cmd.exe' : '/bin/sh', win ? ['/d', '/s', '/c', `"${command}"`] : ['-c', command], {
-      cwd, windowsHide: true, windowsVerbatimArguments: win, env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
+      cwd, windowsHide: true, windowsVerbatimArguments: win, env: { ...process.env, ...env, CI: '1', FORCE_COLOR: '0' },
     });
     let output = '';
     const keep = (d) => { output = (output + d).slice(-OUTPUT_MAX); };

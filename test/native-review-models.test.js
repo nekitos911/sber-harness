@@ -10,9 +10,14 @@ const alternative = 'Beta-1';
 const third = 'Gamma-1';
 const finding = 'FIRST_REVIEW_PRIVATE_CONCLUSION';
 
-async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, sharedReviewContext = false } = {}) {
+async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, sharedReviewContext = false, reviewProfile = false } = {}) {
   const temp = tmpDir();
   const repo = makeRepo(path.join(temp, 'repo'));
+  if (reviewProfile) {
+    const profiles = path.join(repo, '.gigacode', 'agents');
+    fs.mkdirSync(profiles, { recursive: true });
+    fs.writeFileSync(path.join(profiles, 'ttl-specialist.md'), `---\nmodel: ${third}\napprovalMode: auto\n---\nInspect TTL boundaries as the configured specialist.\n`);
+  }
   if (planned) makeRepo(path.join(temp, 'consumer'));
   const dataDir = path.join(temp, 'data');
   fs.mkdirSync(dataDir);
@@ -41,7 +46,7 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
   `);
   const srv = await startServer({ port: 0, dataDir, configFile, configOverrides: {
     defaultAgent: 'fixture', workspaces: { root: temp, repos: planned ? ['repo', 'consumer'] : ['repo'] }, mcpServersFrom: null, history: { adopt: false },
-    integrations: { tasks: { enabled: false } }, orchestration: { review: { promptTemplate: 'Review {title}\n{previous}' } },
+    integrations: { tasks: { enabled: false } }, orchestration: { review: { promptTemplate: 'Review {title}\n{previous}', ...(reviewProfile ? { profile: 'ttl-specialist' } : {}) } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: fixture,
       transport: 'headless', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
       settings: { agents: { modelGrades: { default: writer, review: writer, fast: writer, strong: alternative, explore: alternative, ...grades } } } } },
@@ -64,7 +69,11 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
   assert.equal(open.status, 200, JSON.stringify(open.body));
   const id = open.body.id;
   await waitFor(async () => (await state()).sessions.some(s => s.id === id && s.cliModel === writer));
-  const prepared = await tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'], risks, independentModel: strict, workspaceIds });
+  const original = planned && (await api('GET', `/api/sessions/${id}/messages`)).body.find((message) => message.kind === 'user');
+  const coverage = original && { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: original.id, fromLine: 1, toLine: 1 }] }],
+    compatibility: { mode: 'independent', reason: 'The other repository is an independent read-only probe' } };
+  const prepared = await tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'], risks, independentModel: strict, workspaceIds,
+    ...(coverage ? { coverage } : {}) });
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   if (!planned) fs.appendFileSync(path.join(repo, 'README.md'), '\nKeep TTL\n');
   const begin = () => tool(id, 'workflow_begin_verify', {});
@@ -92,6 +101,18 @@ test('native ordinary review prefers the other available model in a single revie
   assert.equal(reviewer.seen, alternative);
   assert.equal((await reviewer.report()).body.verificationPending, true);
   assert.equal(h.runs().length, 2);
+});
+
+test('configured project profile specializes native review without changing its read-only role', async t => {
+  const h = await setup(t, { risks: [], models: [writer, alternative, third], reviewProfile: true });
+  assert.equal((await h.begin()).body.phase, 'reviewing');
+  const reviewer = await h.review();
+  assert.match(reviewer.prompt, /Inspect TTL boundaries as the configured specialist/);
+  const session = (await h.state()).sessions.find(item => item.id === reviewer.id);
+  assert.equal(session.profile, 'ttl-specialist');
+  assert.equal(session.role, 'reviewer');
+  assert.equal(session.readOnly, true);
+  assert.equal(session.approvalMode, 'default');
 });
 
 test('ordinary review may choose a different model in the same family', async t => {
@@ -163,7 +184,7 @@ for (const [profile, risks, implementation] of [
   assert.equal(candidate.nativeWorkflow.profile, profile);
   const plan = await h.tool(h.id, 'submit_plan', { nodes: [
     { id: 'research', goal: 'Locate existing TTL entrypoint', access: 'read', workspaceId: h.workspaceIds[1], acceptance: ['Identify source'] },
-    { id: 'implement', goal: 'Implement fallback read', access: 'write', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'] },
+    { id: 'implement', goal: 'Implement fallback read', access: 'write', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
   ] });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const dispatched = await waitFor(async () => {

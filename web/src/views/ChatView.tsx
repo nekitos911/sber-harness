@@ -4,7 +4,7 @@ import { api, errorText, tryApi } from '../api'
 import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
-import { basename, normPath, plural, ROLE } from '../lib/format'
+import { ago, basename, normPath, plural, ROLE } from '../lib/format'
 import { useGit } from '../lib/git'
 import { useCliLive, useCountdown, useElapsed, useStartingLabel } from '../lib/live'
 import { planDone, useSdd } from '../lib/sdd'
@@ -33,6 +33,7 @@ import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
 import { Markdown } from '../components/Markdown'
 import { arrived, cancelOutgoing, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
+import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
 import { useCompact } from '../lib/useMedia'
@@ -452,6 +453,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     <div className="chat" ref={chatRoot} data-find={find > 0 || undefined}>
       <ChatHeader session={session} cliLive={cliLive} onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
       <SddStrip cwd={session.cwd} sessionId={session.id} />
+      {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}
+      {session.workRoute?.targetId && <button type="button" className="btn btn-ghost"
+        onClick={() => { if (session.workRoute?.targetId) openSession(session.workRoute.targetId) }}>
+        {session.workRoute.completed ? 'Открыть принятый результат' : 'Открыть продолженную работу'}
+      </button>}
       {log !== null && (
         <div className="chat-log">
           <div className="row"><strong>Лог агента (stderr)</strong><span className="grow" /><button type="button" className="btn btn-ghost btn-sm" onClick={() => setLog(null)}>Скрыть</button></div>
@@ -561,7 +567,11 @@ function TaskBar({ session, first, onTop }: { session: Session; first: Message |
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
   const key = `taskbar:${session.id}`
   const [open, setOpen] = useState(() => !!loadDraft<boolean>(key))
-  const t = useMemo(() => (first ? chatTask(first, task) : null), [first, task])
+  const t = useMemo(() => {
+    if (!first) return null
+    const text = first.displayText ? showPastes(first.displayText).text : first.text
+    return chatTask({ ...first, text }, task)
+  }, [first, task])
   if (!t?.head) return null
   return (
     <div className="task-bar">
@@ -570,9 +580,36 @@ function TaskBar({ session, first, onTop }: { session: Session; first: Message |
   )
 }
 
+function ResumeChoices({ route }: { route: NonNullable<Session['workRoute']> }) {
+  const available = useStore((s) => s.sessions)
+  const rows = route.candidates ?? []
+  if (!rows.length) return null // the server's note already explains the unmatched query
+  return (
+    <section className="resume-choices" aria-label="Варианты продолжения">
+      <strong>Варианты продолжения</strong>
+      {rows.map((choice) => {
+        const sessionId = sessionContinuityId(available, choice.sessionId)
+        const session = available.find((entry) => entry.id === sessionId)
+        const context = [choice.workspaces.map((ws) => ws.name).join(', '),
+          choice.lastActivityAt ? ago(choice.lastActivityAt) : '', choice.confirmed === false ? 'Область Git не подтверждена' : ''].filter(Boolean).join(' · ')
+        return (
+          <button type="button" className="btn btn-ghost resume-choice" disabled={!session || session.archived} key={choice.sessionId}
+            onClick={() => openSession(sessionId)}>
+            <MessageSquare aria-hidden />
+            <span className="resume-choice-content">
+              <span>{choice.title}</span>
+              {context && <small className="muted">{context}</small>}
+            </span>
+          </button>
+        )
+      })}
+    </section>
+  )
+}
+
 /** A message on its way (or refused): the person's bubble at once, «Отправляется…», else the error and «Повторить». */
 function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
-  const { text, paths } = splitAttachments(o.text)
+  const { text, paths } = splitAttachments(showPastes(o.text).text)
   const routedDelivery = useStore((s) => s.features.includes('routed-delivery'))
   const target = useStore((s) => o.targetId && s.sessions.find((session) => session.id === sessionContinuityId(s.sessions, o.targetId!)))
   const elsewhere = target && target.id !== outboxSessionId(o)

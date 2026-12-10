@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { createNativeWorkflow } from '../server/native-workflow.js';
 import { makeRepo, rmrf, tmpDir } from './helpers.js';
 
-function setup(t, { storage, includeDirs = [] } = {}) {
+function setup(t, { storage, includeDirs = [], authority = null } = {}) {
   const temp = tmpDir();
   t.after(() => rmrf(temp));
   const cwd = makeRepo(path.join(temp, 'implementation'));
@@ -14,12 +14,14 @@ function setup(t, { storage, includeDirs = [] } = {}) {
   const messages = [];
   const s = { id: 's1', cwd, workspaceId: 'ws0', includeDirs: includeDirs.map((dir) => path.join(temp, dir)),
     agent: 'mock', workflow: { harness: true, intent: 'implement-description' } };
-  const flow = createNativeWorkflow({
-    store: { db: {}, commitDb() {} }, sessions: { update: (_, data) => Object.assign(s, data), messages: () => messages },
+  const store = { db: {}, commitDb() {} };
+  const createFlow = () => createNativeWorkflow({
+    store, sessions: { update: (_, data) => Object.assign(s, data), messages: () => messages },
     config: { agents: { mock: { skillsDir: path.join(temp, 'clean-skills'), commandsDir: path.join(temp, 'clean-commands'),
       ...(storage ? { sddStorage: path.join(temp, storage) } : {}) } } },
-    workspaces: () => workspaces, taskFor: () => null, checkFor: () => 'node -e "0"', planFor: () => null, childrenFor: () => [],
+    workspaces: () => workspaces, taskFor: () => authority, checkFor: () => 'node -e "0"', planFor: () => null, childrenFor: () => [],
   });
+  const flow = createFlow();
   const put = (root, relative, text) => {
     const file = path.join(root, relative);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -28,7 +30,7 @@ function setup(t, { storage, includeDirs = [] } = {}) {
   };
   const begin = (text = 'Implement the requested behavior.') => flow.beginTurn(s, [{ from: 'user', id: 'request', text }]);
   const prepare = (sources, extra = {}) => flow.prepare(s, { sources, criteria: ['Keep cache compatible'], ...extra });
-  return { temp, cwd, sa, workspaces, s, flow, messages, put, begin, prepare };
+  return { temp, cwd, sa, workspaces, s, flow, createFlow, messages, put, begin, prepare };
 }
 
 const spec = [
@@ -117,10 +119,10 @@ test('authorized includeDirs work in a clean profile and a source edit invalidat
   assert.deepEqual(ids, ['task:1', 'sa:1:2']);
   if (h.flow.state(h.s).reviewRequired) {
     await h.flow.beginReview(h.s);
-    await h.flow.acceptReview(h.s, ids, 'fixture-reviewer');
+    await h.flow.acceptReview(h.s, ids, () => ({ id: 'fixture-reviewer' }));
   }
   const verification = await h.flow.beginVerify(h.s);
-  const result = await h.flow.verify(h.s, { outcome: 'passed', id: verification.id, items: ids.map((id) => ({ id })) });
+  const result = await h.flow.verify(h.s, { outcome: 'passed', id: verification.id, items: ids.map((id) => ({ id, projectCheck: true })) });
   assert.equal(result.trust, 'local-check');
   await h.flow.readyToFinish(h.s);
   assert.equal(fs.readFileSync(file, 'utf8'), text);
@@ -166,4 +168,92 @@ test('plain prose needs explicit criteria and remote sources only use exact reco
   const prepared = await h.prepare([{ kind: 'sa', path: 'background.md' }, { kind: 'sa', path: url }]);
   assert.deepEqual(prepared.requirements.map(({ id }) => id), ['task:1', 'sa:2:2']);
   assert.equal(h.flow.state(h.s).sources[1].observation, 'observed');
+});
+
+test('обнаруженные СА и SDD обязательны, свежий отчёт читается автоматически, техническое расхождение закрывается по коду', async (t) => {
+  const authority = { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first' } };
+  const h = setup(t, { authority });
+  const sa = 'https://wiki.example/requirements';
+  const url = 'https://wiki.example/tech-sdd';
+  authority.documentSources = [{ kind: 'sa', path: sa, required: true }, { kind: 'sdd', path: url, required: true }];
+  await h.begin();
+  const read = (input, output, at = Date.now()) => h.messages.push({ id: 'read-' + h.messages.length, kind: 'tool', at,
+    tool: { status: 'ok', name: 'fetch', input, output } });
+  const text = '## Requirements\n1. Не менять контракт TTL';
+  read({ url: sa }, '## Критерии приёмки\n1. Сохранить TTL\n');
+  read({ url }, text, 1);
+  read({ note: url, url: 'https://wiki.example/other' }, text);
+  await assert.rejects(h.prepare([]), /свежий успешный/);
+  assert.deepEqual(h.flow.detail(h.s).sources.map(({ status }) => status), ['read', 'unavailable']);
+  read({ url }, text);
+  const review = await h.prepare([]);
+  assert.equal(review.auditRequired, true);
+  assert.equal(review.method.guidance.sddVerify, false);
+  assert.ok(review.requirements.some((item) => item.text === 'Не менять контракт TTL'));
+  const audit = review.requirements.map(({ id }) => ({
+    id, code: 'README.md', decision: 'sdd-clarification', reason: 'Исходный контракт сохранён, SDD уточняет чтение того же TTL',
+  }));
+  assert.equal((await h.prepare([], { audit })).phase, undefined);
+  assert.equal(h.flow.state(h.s).phase, 'implementing');
+  read({ url }, text + '\n2. Новый контракт');
+  await assert.rejects(h.flow.beginReview(h.s), /Содержимое удалённого СА или SDD изменилось/);
+});
+
+test('обычный SDD во внешнем хранилище готовится без OpenSpec change', async (t) => {
+  const h = setup(t, { storage: 'documentation' });
+  const doc = h.put(path.join(h.temp, 'documentation'), 'design.md', '## Requirements\n1. Keep TTL\n');
+  await h.begin();
+  const prepared = await h.prepare([{ kind: 'sdd', path: doc }]);
+  assert.equal(prepared.needsChange, undefined);
+  assert.equal(prepared.method.guidance.sddVerify, false);
+  assert.equal(h.flow.state(h.s).verifyRequired, false);
+  assert.ok(prepared.requirements.some(({ text }) => text === 'Keep TTL'));
+});
+
+test('точный OpenSpec change допускает CLI verify без slash-команды', async (t) => {
+  const h = setup(t);
+  const dir = path.join(h.temp, 'cli');
+  const file = h.put(dir, process.platform === 'win32' ? 'openspec.cmd' : 'openspec', '');
+  const old = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + old;
+  t.after(() => { process.env.PATH = old; });
+  const change = 'openspec/changes/ttl/spec.md';
+  h.put(h.cwd, change, spec);
+  await h.begin('Реализуй ' + change);
+  const prepared = await h.prepare([{ kind: 'sdd', path: change }]);
+  assert.equal(prepared.apply.kind, 'cli');
+  assert.match(h.flow.skill(h.s, { name: 'apply', phase: 'implementation' }).text, /openspec instructions apply --change ttl/);
+  await h.flow.beginReview(h.s);
+  await h.flow.acceptReview(h.s, prepared.requirements.map(({ id }) => id), () => ({ id: 'fixture-reviewer' }));
+  const verify = await h.flow.beginVerify(h.s);
+  assert.equal(verify.resource.kind, 'cli');
+  assert.equal(verify.resource.file, file);
+  assert.equal(verify.resource.text, 'openspec validate ttl --strict');
+});
+
+test('после перезапуска старый ответ MCP не заменяет новое чтение удалённого SDD', async (t) => {
+  const h = setup(t);
+  const url = 'https://wiki.example/design';
+  await h.begin();
+  const observation = { id: 'old-remote', kind: 'tool', at: Date.now(),
+    tool: { name: 'fetch', input: { url }, status: 'ok', output: '## Requirements\n1. Keep TTL' } };
+  h.messages.push(observation);
+  await h.prepare([{ kind: 'sdd', path: url }]);
+  observation.at = 1;
+  const restarted = h.createFlow();
+  await assert.rejects(restarted.beginReview(h.s), /Перечитайте удалённый источник/);
+  h.messages.push({ ...observation, id: 'current-remote', at: Date.now() });
+  assert.equal((await restarted.beginReview(h.s)).pending, false);
+});
+
+test('для задачи только с СА автоматически читается её документ из зарегистрированного проекта', async (t) => {
+  const authority = { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first' } };
+  const h = setup(t, { authority });
+  const doc = h.put(h.sa, 'requirements.md', '## Критерии приёмки\n1. Сохранить TTL\n');
+  authority.documentSources = [{ kind: 'sa', path: doc, required: true }];
+  await h.begin();
+  const prepared = await h.prepare([]);
+  assert.ok(prepared.requirements.some((item) => item.text === 'Сохранить TTL'));
+  assert.equal(prepared.needsChange, undefined);
+  assert.equal(h.flow.state(h.s).verifyRequired, false);
 });

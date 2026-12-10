@@ -195,6 +195,15 @@ test('tool cards carry the real tool and its arguments: «2 searches» announced
     [['call_glob1', false], ['call_glob2', false], ['call_search3', false], ['call_shell4', false], ['call_search5', false], ['call_wrapper6', false], ['call_ask7', false]]);
 });
 
+test('ACP keeps the typed shell result separately from the human tool card', () => {
+  const messages = fixture('gigacode.acp-toolcall.ndjson');
+  const event = messages.flatMap(acpEvents).find((row) => row.type === 'tool_result' && row.id === 'call_shell4');
+  assert.match(event.output, /Exit Code: 0/);
+  assert.equal(event.observation.type, 'shell_result');
+  assert.equal(event.observation.exitCode, 0);
+  assert.equal(event.observation.version, 1);
+});
+
 test('a late namespaced MCP tool update keeps the card without inventing a worker chat', async () => {
   const lines = fixture('gigacode.acp-late-input.ndjson');
   const evs = lines.flatMap(acpEvents);

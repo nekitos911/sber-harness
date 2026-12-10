@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { subTitle } from '../../lib/format'
-import { Bot, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
+import { ArrowRight, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -42,8 +42,9 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const part = parts[step]
   const current = draft.answers[step]
   const batch = parts.length > 1
-  const compact = !batch && !part.multiSelect && part.options.length === 2 &&
-    part.options.every((option) => !option.description && option.label.length <= 18)
+  const routing = q.source === 'routing'
+  const compact = routing || (!batch && !part.multiSelect && part.options.length === 2 &&
+    part.options.every((option) => !option.description && option.label.length <= 18))
   const [customOpen, setCustomOpen] = useState(false)
   const written = !compact || customOpen || !!current.text
   const last = step === parts.length - 1
@@ -80,23 +81,37 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
     if (!skip && !explicit && missing === parts.length) return
     sending.current = true
     setBusy(true)
+    const control = routing && document.activeElement instanceof HTMLElement ? document.activeElement : null
+    let delivered = false
     try {
       const result = await tryApi('POST', '/sessions/' + encodeURIComponent(address.sessionId) + '/answer', {
         questionId: address.questionId, expectedTurn: address.turn,
         ...(skip ? { skip: true } : { answer: formatQuestionAnswers(parts, explicit ? [explicit] : responses) }),
       })
       if (result !== undefined) {
+        delivered = true
         saveDraft(draftKey, null)
         setSent(true)
       }
-    } finally { sending.current = false; setBusy(false) }
+    } finally {
+      sending.current = false
+      setBusy(false)
+      if (!delivered && control) requestAnimationFrame(() => {
+        if (document.activeElement === document.body && control.isConnected) control.focus()
+      })
+    }
+  }
+  const openCustom = () => {
+    setCustomOpen(true)
+    requestAnimationFrame(() => inputRef.current?.focus())
   }
   if (sent) return <p className="ask-dock-sent" role="status">Решение отправлено</p>
   return (
-    <form className="ask-card ask-wizard" data-compact-question={compact || undefined} aria-label={batch ? 'Вопросы агента' : 'Вопрос агента'}
+    <form className="ask-card ask-wizard" data-compact-question={compact && !routing || undefined} data-routing-question={routing || undefined} aria-busy={busy || undefined}
+      aria-label={routing ? 'Выбор работы' : batch ? 'Вопросы агента' : 'Вопрос агента'}
       onSubmit={(event) => { event.preventDefault(); void submit() }}
       onKeyDown={(event) => {
-        if (event.altKey || event.ctrlKey || event.metaKey || composing.current || event.nativeEvent.isComposing ||
+        if (routing || event.altKey || event.ctrlKey || event.metaKey || composing.current || event.nativeEvent.isComposing ||
           busy || part.multiSelect || !/^[1-9]$/.test(event.key) || (event.target as Element).closest('textarea, select')) return
         const option = part.options[Number(event.key) - 1]
         if (option) {
@@ -121,12 +136,20 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
       </header>
       {batch && <span className="sr-only" aria-live="polite" aria-atomic="true">Вопрос {step + 1} из {parts.length}. {part.text}</span>}
       <div className="ask-dock-scroll">
-        {compact && <div className="ask-quick-choices" role="group" aria-labelledby={fieldId + '-question'}>
+        {routing && <div className="ask-route-choices" role="group" aria-labelledby={fieldId + '-question'}>
+          {part.options.map((option) => <Button key={option.value ?? option.label} type="button" variant="ghost"
+            className="ask-route-choice" disabled={busy} onClick={() => void submit(false, option.value ?? option.label)}>
+            <span className="ask-route-label">
+              <span>{option.label}</span>
+              {option.description && <small>{option.description}</small>}
+            </span>
+            <ArrowRight className="ask-route-arrow" aria-hidden />
+          </Button>)}
+        </div>}
+        {compact && !routing && <div className="ask-quick-choices" role="group" aria-labelledby={fieldId + '-question'}>
           {part.options.map((option) => <Button key={option.label} size="sm" type="button" disabled={busy}
             onClick={() => { select(option.label, true); void submit(false, option.label) }}>{option.label}</Button>)}
-          {!written && <Button size="sm" variant="ghost" type="button" icon={<Pencil />} disabled={busy} onClick={() => {
-            setCustomOpen(true); requestAnimationFrame(() => inputRef.current?.focus())
-          }}>Свой ответ</Button>}
+          {!written && <Button size="sm" variant="ghost" type="button" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
         </div>}
         {!compact && part.options.length > 0 && (
           <fieldset className="ask-choices" disabled={busy} aria-describedby={fieldId + '-question'}>
@@ -158,7 +181,9 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
         </label>}
       </div>
       {(!compact || written || q.optional || busy) && <footer className="ask-actions">
-        {q.optional && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void submit(true)}>Пропустить</Button>}
+        {routing && !written && <Button type="button" size="sm" variant="ghost" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
+        {q.optional && <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
+          onClick={() => void submit(true)}>{routing ? 'Отменить' : 'Пропустить'}</Button>}
         {batch && last && missing > 0 && responses.some(Boolean) && <span className="ask-unanswered muted">Без ответа: {missing}</span>}
         {(!compact || written || busy) && <Button type="submit" size="sm" variant="primary" busy={busy} disabled={busy || (last && missing === parts.length)}>
           {last ? 'Отправить' : 'Дальше'}

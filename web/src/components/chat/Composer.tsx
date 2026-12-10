@@ -1,8 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { ArrowUp, ChevronDown, ChevronUp, Clock, CornerDownRight, FileText, Hand, ListChecks, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
 import { tryApi } from '../../api'
-import { getState, setDraft, setState, useFeature, useStore, upsertSession } from '../../store'
+import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { openFile } from '../WorktreeMenu'
+import { PastedTextChip } from './PastedTextChip'
+import { clearDraftPastes, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, restorePasteDraft, saveDraftPaste, showPastes, uploadPaste, type PasteRef } from '../../lib/pastedText'
 import type { Session } from '../../types'
 import { IconButton, Select } from '../ui'
 import { isContextCompacting } from './contextCompaction'
@@ -53,6 +55,9 @@ export function Composer({ session, active, force = false }: { session: Session;
   const [scroll, setScroll] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null) // «+»: the system's file dialog
   const [atts, setAtts] = useState<Att[]>([])
+  const pastes = draftPastes(session.id, text)
+  const sendingPastes = useRef(false)
+  const [sendingPasteFiles, setSendingPasteFiles] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
   const [ime, setIme] = useState(false)
@@ -65,7 +70,7 @@ export function Composer({ session, active, force = false }: { session: Session;
   const followup = visibleFollowup(session, {
     model: session.model || agentSettings?.model || null,
     active: active && agentSettings?.transport !== 'headless' && (session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode) !== 'plan',
-    connected, text, attached: !!(atts.length || uploads), composing: ime, dismissed: dismissedFollowup,
+    connected, text, attached: !!(atts.length || pastes.length || uploads), composing: ime, dismissed: dismissedFollowup,
   })
   const ghostText = followup?.text ?? (active && pendingFollowup === retainedFollowup?.key ? retainedFollowup?.text : null)
   const discardFollowup = () => {
@@ -134,9 +139,9 @@ export function Composer({ session, active, force = false }: { session: Session;
   }
   const canOpen = useFeature('open-file')
   /** Backspace / Delete at a mention takes it whole, and its file with it (the later ones renumber). */
-  const deleteKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const deleteKey = (e: KeyboardEvent<HTMLTextAreaElement>, range?: { start: number; end: number }) => {
     const el = e.currentTarget
-    const r = deleteRefs(text, el.selectionStart, el.selectionEnd, e.key === 'Backspace')
+    const r = deleteRefs(text, range?.start ?? el.selectionStart, range?.end ?? el.selectionEnd, e.key === 'Backspace')
     if (!r) return false
     e.preventDefault()
     const gone = atts.filter((_, i) => r.refs.includes(i + 1))
@@ -146,16 +151,61 @@ export function Composer({ session, active, force = false }: { session: Session;
     requestAnimationFrame(() => { ref.current?.setSelectionRange(r.caret, r.caret); setCaret(r.caret) })
     return true
   }
-  const send = () => {
-    if (submitted.current) return
-    const draft = getState().drafts[session.id]?.trim() ?? ''
+  const replaceSelection = (start: number, end: number, inserted: string) => {
+    const input = ref.current
+    if (!input) return
+    input.focus()
+    input.setSelectionRange(start, end)
+    // Keep the browser's undo entry and React's normal input event.
+    if (!document.execCommand(inserted ? 'insertText' : 'delete', false, inserted)) {
+      input.setRangeText(inserted, start, end, 'end')
+      update(input.value)
+    }
+    setCaret(input.selectionStart)
+  }
+
+  const send = async () => {
+    if (submitted.current || sendingPastes.current) return
+    const original = getState().drafts[session.id] ?? ''
+    let draft = original.trim()
+    const clips = draftPastes(session.id, draft)
+    const leadingClip = clips[0] && draft.startsWith(pasteTag(clips[0].slot)) ? clips[0] : undefined
+    const slashCommand = (leadingClip?.text.trimStart() ?? draft).startsWith('/')
+    if (clips.length) {
+      const bySlot = new Map(clips.map((clip) => [clip.slot, new Blob([clip.text]).size]))
+      const bytes = draftPasteSpans(draft).reduce((total, { slot }) => total + (bySlot.get(slot) ?? 0), 0)
+      if (bytes > MAX_PASTED_BYTES) {
+        toast('Вставленный текст превышает 10 МБ. Уберите часть текста перед отправкой', 'error')
+        return
+      }
+      sendingPastes.current = true
+      setSendingPasteFiles(true)
+      try {
+        const uploaded = new Map<string, PasteRef>()
+        for (const clip of clips) {
+          const ref = await uploadPaste(session.id, clip)
+          if (!ref) return
+          uploaded.set(clip.slot, ref)
+        }
+        if ((getState().drafts[session.id] ?? '') !== original) {
+          toast('Черновик изменился. Нажмите «Отправить» ещё раз', 'info')
+          return
+        }
+        draft = encodePasteDraft(draft, uploaded)
+      } finally {
+        sendingPastes.current = false
+        setSendingPasteFiles(false)
+      }
+    }
     const body = withAttachments(draft, atts.map((a) => a.path))
     if (!body) return
     submitted.current = true
+    // The clips are on the server. Free their browser storage before the durable outbox records the compact body.
+    clearDraftPastes(session.id)
+    void deliver(session.id, body, compacting || slashCommand ? 'queue' : deliveryMode, force)
     update('')
     setAtts([])
     for (const attachment of atts) if (attachment.preview) URL.revokeObjectURL(attachment.preview)
-    void deliver(session.id, body, compacting || draft.startsWith('/') ? 'queue' : deliveryMode, force)
   }
 
   const stop = () => void tryApi('POST', `/sessions/${session.id}/stop`)
@@ -187,8 +237,17 @@ export function Composer({ session, active, force = false }: { session: Session;
       onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
       onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); void attach([...e.dataTransfer.files]) }}>
       <QueueList session={session} />
-      {atts.length > 0 && (
+      {(atts.length > 0 || pastes.length > 0) && (
         <div className="composer-atts" role="list" aria-label="Вложения">
+          {pastes.map((clip) => (
+            <div key={clip.id} className="att pasted-text-att" role="listitem">
+              <PastedTextChip clip={{ ...clip, owner: session.id }} number={pastes.length > 1 ? clip.slot : undefined} />
+              <button type="button" className="att-x" aria-label={`Убрать вставленный текст №${clip.slot}`} onClick={() => {
+                const span = draftPasteSpans(ref.current?.value ?? text).find((r) => r.slot === clip.slot)
+                if (span) replaceSelection(span.start, span.end, '')
+              }}><X /></button>
+            </div>
+          ))}
           {atts.map((a, i) => (
             <div key={a.path} className="att" role="listitem" data-tip={canOpen ? `Открыть: ${a.name}` : a.name} data-img={!!a.preview || undefined}>
               {canOpen
@@ -220,16 +279,26 @@ export function Composer({ session, active, force = false }: { session: Session;
           // a mention is one token: the caret does not stop inside it (it jumps over in the direction it moved)
           const el = e.currentTarget
           const p = el.selectionStart
-          const at = el.selectionEnd === p ? snapCaret(el.value, p, Math.sign(p - caret)) : p
+          const dir = Math.sign(p - caret)
+          const insidePaste = el.selectionEnd === p && draftPasteSpans(el.value).find((span) => span.start < p && p < span.end)
+          const at = insidePaste ? (dir < 0 ? insidePaste.start : insidePaste.end) : el.selectionEnd === p ? snapCaret(el.value, p, dir) : p
           if (at !== p) el.setSelectionRange(at, at)
           setCaret(at)
         }}
         onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
         onPaste={(e) => {
           const img = [...e.clipboardData.files].find((f) => f.type.startsWith('image/'))
-          if (!img) return // text pastes as usual
+          if (img) { e.preventDefault(); void attach([img]); return }
+          const pasted = e.clipboardData.getData('text/plain')
+          if (composing.current || !isLargePaste(pasted) || !pasted.trim()) return
+          let slot: string
+          try { slot = saveDraftPaste(session.id, pasted) }
+          catch { toast('Не удалось сохранить отдельное вложение. Текст вставлен в поле', 'info'); return }
+          const { selectionStart, selectionEnd } = e.currentTarget
           e.preventDefault()
-          void attach([img])
+          discardFollowup()
+          const range = selectionStart === selectionEnd ? null : pasteDeleteSpan(e.currentTarget.value, selectionStart, selectionEnd, false)
+          replaceSelection(range?.start ?? selectionStart, range?.end ?? selectionEnd, pasteTag(slot))
         }}
         onCompositionStart={() => { composing.current = true; setIme(true) }}
         onCompositionEnd={() => { composing.current = false; setIme(false) }}
@@ -250,10 +319,20 @@ export function Composer({ session, active, force = false }: { session: Session;
             if (pendingFollowup) setRetainedFollowup({ key: pendingFollowup, text: followup.text })
             return
           }
-          if ((e.key === 'Backspace' || e.key === 'Delete') && deleteKey(e)) return
+          if (e.key === 'Backspace' || e.key === 'Delete') {
+            const { selectionStart, selectionEnd } = e.currentTarget
+            const paste = pasteDeleteSpan(text, selectionStart, selectionEnd, e.key === 'Backspace')
+            if (paste) {
+              if (deleteKey(e, paste)) return
+              e.preventDefault()
+              replaceSelection(paste.start, paste.end, '')
+              return
+            }
+            if (deleteKey(e)) return
+          }
           if (e.key !== 'Enter' || e.shiftKey) return
           e.preventDefault()
-          if (!e.repeat) send()
+          if (!e.repeat) void send()
         }}
       />
       </div>
@@ -301,9 +380,9 @@ export function Composer({ session, active, force = false }: { session: Session;
             <Square />
           </button>
         ) : (
-          <button type="button" className="composer-send" onClick={send} disabled={!text.trim() && !atts.length}
+          <button type="button" className="composer-send" onClick={() => void send()} disabled={sendingPasteFiles || (!text.trim() && !atts.length)}
             aria-label={running ? nextMode === 'steer' ? 'Уточнить по ходу' : 'Поставить в очередь' : 'Отправить'}
-            data-tip={running ? keyboardTip : 'Отправить (Enter)'}>
+            data-tip={sendingPasteFiles ? 'Сохраняем вставленный текст' : running ? keyboardTip : 'Отправить (Enter)'}>
             <ArrowUp />
           </button>
         )}
@@ -355,12 +434,14 @@ function QueueList({ session }: { session: Session }) {
     } finally { cancelling.current.delete(id) }
   }
   // «Изменить»: out of the queue, back into the input (after what is typed there) to fix and send again
-  const edit = async (q: { id: string; text: string }, from: HTMLElement) => {
+  const edit = async (q: { id: string; text: string; displayText?: string }, from: HTMLElement) => {
     const input = from.closest('.composer')?.querySelector<HTMLTextAreaElement>('.composer-input') // this chat's, not another tab's
+    const draft = q.displayText ? await restorePasteDraft(session.id, q.displayText) : q.text
+    if (draft === undefined) { toast('Не удалось вернуть вставленный текст в черновик. Сообщение осталось в очереди', 'error'); return }
     if (!(await take(q.id))) return
     const cur = getState().drafts[session.id] ?? ''
     setDraft(session.id, cur.trim() ? `${cur.trimEnd()}
-${q.text}` : q.text)
+${draft}` : draft)
     input?.focus()
   }
   return (
@@ -375,7 +456,7 @@ ${q.text}` : q.text)
       {shown && queue.map((q) => (
         <div key={q.id} className="cq-item" role="listitem">
           <Clock aria-hidden />
-          <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : q.text}{q.deliveryMode === 'steer' && <span className="cq-steer muted">Приоритетное уточнение</span>}</span>
+          <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : q.displayText ? showPastes(q.displayText).text : q.text}{q.deliveryMode === 'steer' && <span className="cq-steer muted">Приоритетное уточнение</span>}</span>
           <span className="cq-actions">
             {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={(e) => void edit(q, e.currentTarget)}><Pencil /></button>}
             <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" onClick={() => void take(q.id)}><X /></button>

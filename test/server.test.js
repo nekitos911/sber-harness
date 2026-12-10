@@ -349,6 +349,8 @@ test('websocket: frames after a client vanished do not break the server', async 
 
 test('settings: read, validate, save to the local config file', async () => {
   const s = (await h.api('GET', '/api/settings')).body;
+  const originalGrades = { ...s.agents.mock.modelGrades };
+  assert.deepEqual(Object.keys(originalGrades).sort(), ['default', 'explore', 'fast', 'review', 'strong']);
   assert.equal(s.agents.mock.approvalMode, 'auto');
   assert.equal(s.defaultAgent, 'mock');
   assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { approvalMode: 'yolo' } } })).status, 400);
@@ -358,7 +360,7 @@ test('settings: read, validate, save to the local config file', async () => {
     agents: { mock: { approvalMode: 'plan', modelGrades: { default: 'm-big', fast: 'm-small' }, allowedGrades: ['default'], taskPromptTemplate: '/full-task-ui {taskUrl}{notes}' } },
     tasks: { refreshSec: 30 },
   })).body;
-  assert.deepEqual(saved.agents.mock.modelGrades, { default: 'm-big', fast: 'm-small', strong: 'DeepSeek-V4.1-Flash-1017-262k', review: 'GLM-5.3-Flash-262k', explore: 'Qwen3.6-35B-262k' });
+  assert.deepEqual(saved.agents.mock.modelGrades, { ...originalGrades, default: 'm-big', fast: 'm-small' });
   const local = JSON.parse(fs.readFileSync(h.configFile.replace(/\.json$/, '.local.json'), 'utf8'));
   assert.deepEqual(local.agents.mock, { approvalMode: 'plan', settings: { agents: { modelGrades: { default: 'm-big', fast: 'm-small' }, allowedGrades: ['default'] } }, taskPromptTemplate: '/full-task-ui {taskUrl}{notes}' });
   assert.equal(local.integrations.tasks.refreshSec, 30);

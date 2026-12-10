@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { writeSddDocument } from '../server/workflow-intent.js';
+import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 
 const URL = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
 async function setup(t, { installed = true, template, external = false } = {}) {
@@ -14,9 +16,17 @@ async function setup(t, { installed = true, template, external = false } = {}) {
   fs.mkdirSync(path.join(a, 'openspec', 'changes', 'chosen'), { recursive: true });
   const commands = path.join(temp, 'cmds');
   fs.mkdirSync(commands);
+  const cli = installed ? installOpenSpecFixture(path.join(temp, 'cli')) : null;
+  if (cli) {
+    initializeOpenSpecFixtureProject(a);
+    const key = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+    const prior = process.env[key];
+    process.env[key] = cli.env[key];
+    t.after(() => { process.env[key] = prior; });
+  }
   const storage = external ? path.join(temp, 'separate-sdd') : null;
   if (storage) {
-    fs.mkdirSync(storage);
+    initializeOpenSpecFixtureProject(storage);
     fs.writeFileSync(path.join(commands, 'full-task.local.md'), 'LEGACY_PROFILE_MUST_NOT_BE_USED');
   }
   const shim = path.join(temp, 'giga.cmd');
@@ -27,7 +37,7 @@ async function setup(t, { installed = true, template, external = false } = {}) {
     fs.writeFileSync(path.join(commands, 'opsx-apply.md'), 'INSTALLED APPLY');
     fs.writeFileSync(path.join(commands, 'opsx-explore.md'), 'INSTALLED EXPLORE');
     fs.writeFileSync(path.join(commands, 'opsx-continue.md'), 'INSTALLED CONTINUE');
-    fs.writeFileSync(path.join(commands, 'opsx-propose.md'), 'INSTALLED PROPOSE');
+    fs.writeFileSync(path.join(commands, 'opsx-propose.md'), 'INSTALLED PROPOSE\nUser request: {{args}}');
     fs.writeFileSync(path.join(commands, 'opsx-update.md'), 'INSTALLED UPDATE');
     fs.writeFileSync(path.join(commands, 'opsx-update-later.md'), 'WRONG UPDATE COPY');
   }
@@ -52,7 +62,7 @@ async function setup(t, { installed = true, template, external = false } = {}) {
     const row = records().find((r) => r.env.HARNESS_SESSION_ID === id);
     return row && row.argv[row.argv.indexOf('-p') + 1];
   }, { what: 'actual fixture argv' });
-  return { h, a, root, alpha, open, tool, prompt, records, state, storage };
+  return { h, a, root, alpha, open, tool, prompt, records, state, storage, cli };
 }
 
 test('first ordinary chat routes exact task URL with receipt, original constraints and attachments', async (t) => {
@@ -163,31 +173,78 @@ test('without full-task use ordinary execution; a configured personal board temp
   assert.match(await prompt(personal.body.id), /PERSONAL /);
 });
 
-test('natural code-only SDD uses explore, configured profile storage and restricted writes', async (t) => {
-  const { h, a, alpha, open, tool, prompt, storage } = await setup(t, { external: true });
-  const original = 'По существующему коду сгенерируй SDD. Не меняй код.';
+test('natural code-only SDD uses the installed procedure, configured storage and restricted writes', async (t) => {
+  const { h, a, alpha, open, tool, prompt, storage, cli } = await setup(t, { external: true });
+  const original = 'По существующему коду сгенерируй SDD. Проект alpha. Не меняй код.';
   const draft = await open({ prompt: original });
   assert.equal(draft.status, 200, JSON.stringify(draft.body));
   const doc = await prompt(draft.body.id);
-  assert.match(doc, /INSTALLED EXPLORE/);
+  assert.ok(doc.includes('INSTALLED PROPOSE\nUser request: ' + original));
+  assert.doesNotMatch(doc, /\{\{args\}\}/);
+  assert.equal(draft.body.workflow.documentAction, 'create');
   assert.doesNotMatch(doc, /full-task\.local\.md|LEGACY_PROFILE_MUST_NOT_BE_USED/);
   assert.ok(doc.includes(storage) && doc.includes(original));
   assert.doesNotMatch(doc, /TEAM COMMAND|INSTALLED APPLY|INSTALLED UPDATE/);
   assert.equal((await tool(draft.body.id, 'worker_start', { spec: 'forbidden' })).status, 403);
   assert.equal((await tool(draft.body.id, 'task_port', { task_id: 'T-1', target: 'develop' })).status, 403);
-  assert.equal((await tool(draft.body.id, 'write_sdd_document', { workspaceId: alpha.id, path: 'src/illegal.js', content: 'code' })).status, 400);
-  const filename = path.join(storage, 'Описание кэша.md');
+  const scope = await tool(draft.body.id, 'sdd_scope', { changeId: 'cache-description' });
+  assert.equal(scope.status, 200, JSON.stringify(scope.body));
+  assert.equal(scope.body.root, storage);
+  assert.ok(fs.existsSync(path.join(scope.body.changeDir, '.openspec.yaml')));
+  assert.ok(fs.readFileSync(cli.calls, 'utf8').includes('"new","change","cache-description"'));
+  assert.equal(scope.body.artifacts.find((item) => item.id === 'proposal').template, '# Fixture proposal');
+  assert.equal((await tool(draft.body.id, 'write_sdd_document', { workspaceId: alpha.id, path: 'src/illegal.js', content: 'code' })).status, 403);
+  const filename = path.join(scope.body.changeDir, 'proposal.md');
   const save = { path: filename, content: '# SDD' };
   assert.equal((await tool(draft.body.id, 'write_sdd_document', save)).status, 200);
   assert.equal((await tool(draft.body.id, 'write_sdd_document', save)).body.duplicate, true);
   assert.equal((await tool(draft.body.id, 'write_sdd_document', { ...save, path: path.join(a, 'escape.md') })).status, 403);
   assert.equal(fs.readFileSync(filename, 'utf8'), '# SDD');
+  let progress;
+  for (const file of ['specs/cache/spec.md', 'design.md', 'tasks.md']) {
+    const saved = await tool(draft.body.id, 'write_sdd_document', { path: path.join(scope.body.changeDir, file), content: '# ' + file });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    progress = saved.body.progress;
+  }
+  assert.equal(progress.complete, true);
+  assert.equal((await tool(draft.body.id, 'sdd_finish', {})).body.phase, 'review');
   assert.equal((await h.api('POST', `/api/sessions/${draft.body.id}/messages`, { text: '/full-task unrelated' })).status, 409);
 });
 
+test('a project authoring skill supplies the actual GigaCode request before a configured fallback command', async t => {
+  const { h, a, open, prompt } = await setup(t);
+  const folder = path.join(a, '.agents', 'skills', 'openspec-propose');
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, 'SKILL.md');
+  fs.writeFileSync(file, 'Use the project glossary when defining acceptance criteria.');
+  const original = 'Сгенерируй SDD для каталога платежей.';
+  const draft = await open({ cwd: a, prompt: original });
+  assert.equal(draft.status, 200);
+  const text = await prompt(draft.body.id);
+  assert.match(text, /"skill":"openspec-propose"/);
+  assert.match(text, /project glossary/);
+  assert.ok(text.includes(original));
+  assert.doesNotMatch(text, /INSTALLED PROPOSE|INSTALLED APPLY/);
+  const log = (await h.api('GET', '/api/sessions/' + draft.body.id + '/messages')).body;
+  assert.ok(log.some(m => m.command?.method === 'skill-context' && m.command.file === file));
+});
+
+test('persisted draft-sdd without documentAction retains its original storage write contract', (t) => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const storage = path.join(dir, 'storage');
+  fs.mkdirSync(storage);
+  const legacy = { cwd: dir, workflow: { intent: 'draft-sdd', sddStage: 'explore', storage } };
+  const file = path.join(storage, 'Описание кэша.md');
+  assert.equal(writeSddDocument(legacy, file, '# Legacy').path, 'Описание кэша.md');
+  assert.equal(writeSddDocument(legacy, file, '# Legacy').duplicate, true);
+  assert.throws(() => writeSddDocument(legacy, path.join(dir, 'escape.md'), '# Escape'), { status: 403 });
+  assert.throws(() => writeSddDocument(legacy, 'src/cache.js', 'code'), { status: 400 });
+});
+
 test('explicit existing change keeps its exact address and uses update, not apply', async (t) => {
-  const { a, alpha, open, tool, prompt } = await setup(t);
-  const original = 'Обнови SDD для change chosen.';
+  const { h, a, alpha, open, tool, prompt, records, state } = await setup(t);
+  const original = 'Обнови SDD для change chosen. #hang 3000';
   const existing = path.join(a, 'openspec', 'changes', 'chosen', 'proposal.md');
   fs.writeFileSync(existing, '# Original');
   const draft = await open({ prompt: original });
@@ -197,10 +254,25 @@ test('explicit existing change keeps its exact address and uses update, not appl
   assert.match(sent, /change ID: chosen/);
   assert.ok(sent.includes(original));
   assert.doesNotMatch(sent, /INSTALLED APPLY|WRONG UPDATE COPY|TEAM COMMAND/);
+  const scope = await tool(draft.body.id, 'sdd_scope', {});
+  assert.equal(scope.body.changeDir, path.dirname(existing));
   const patch = { workspaceId: alpha.id, path: 'openspec/changes/chosen/proposal.md', previous: '# Original', content: '# Updated' };
+  assert.equal((await tool(draft.body.id, 'write_sdd_document', { ...patch, previous: '# Stale' })).status, 409);
   assert.equal((await tool(draft.body.id, 'write_sdd_document', patch)).body.updated, true);
+  const finish = await tool(draft.body.id, 'sdd_finish', {});
+  assert.equal(finish.body.phase, 'review');
   assert.equal(fs.readFileSync(existing, 'utf8'), '# Updated');
   assert.match(gitIn(a, 'status', '--porcelain'), /openspec/);
+  const reviewer = await waitFor(async () => (await state()).sessions.find((s) => s.sddParticipant?.attempt === finish.body.attempt));
+  const attempt = reviewer.sddParticipant.attempt;
+  assert.equal((await tool(reviewer.id, 'sdd_read', { attempt, path: 'proposal.md' })).status, 200);
+  assert.equal((await tool(reviewer.id, 'sdd_report', { attempt, summary: 'Proposal under review', verdict: 'APPROVED', findings: [] })).status, 200);
+  const continuation = await h.api('POST', `/api/sessions/${draft.body.id}/messages`, {
+    text: 'Продолжи подготовку SDD для change chosen', clientMessageId: 'sdd-existing-continuation',
+  });
+  assert.equal(continuation.status, 200, JSON.stringify(continuation.body));
+  await waitFor(() => records().find((row) => row.env.HARNESS_SESSION_ID === draft.body.id && row.argv.some((arg) => arg.includes('INSTALLED CONTINUE'))));
+  assert.equal((await state()).sessions.find((s) => s.id === draft.body.id).workflow.sddStage, 'continue');
 });
 
 test('propose creates a new set of documents; continue preserves existing artifacts in the selected change', async (t) => {
@@ -216,10 +288,25 @@ test('propose creates a new set of documents; continue preserves existing artifa
   assert.match(message, /INSTALLED CONTINUE/);
   assert.match(message, /OpenSpec change ID: chosen/);
   assert.doesNotMatch(message, /INSTALLED APPLY|TEAM COMMAND/);
+  const scope = await tool(next.body.id, 'sdd_scope', {});
+  assert.equal(scope.body.progress.nextArtifactId, 'specs');
   const write = (file, content) => tool(next.body.id, 'write_sdd_document', { workspaceId: alpha.id, path: file, content });
-  assert.equal((await write(change + '/proposal.md', '# Next')).status, 409);
+  assert.equal((await write(change + '/proposal.md', '# Next')).status, 403);
   assert.equal((await write('openspec/changes/other/design.md', '# Next')).status, 403);
-  assert.equal((await write(change + '/design.md', '# Next')).status, 200);
+  assert.equal((await write(change + '/design.md', '# Next')).status, 403);
+  assert.equal((await write(change + '/specs/cache/spec.md', '# Next')).status, 200);
+  assert.equal((await tool(next.body.id, 'sdd_finish', {})).body.phase, 'review');
+  assert.equal(fs.readFileSync(path.join(a, change, 'proposal.md'), 'utf8'), '# Accepted');
+
+  const remaining = await open({ prompt: 'Продолжи подготовку SDD для change chosen' });
+  assert.equal(remaining.status, 200, JSON.stringify(remaining.body));
+  const resumed = await tool(remaining.body.id, 'sdd_scope', {});
+  assert.equal(resumed.body.progress.nextArtifactId, 'design');
+  const design = await tool(remaining.body.id, 'write_sdd_document', { workspaceId: alpha.id, path: change + '/design.md', content: '# Design' });
+  assert.equal(design.body.progress.nextArtifactId, 'tasks');
+  const tasks = await tool(remaining.body.id, 'write_sdd_document', { workspaceId: alpha.id, path: change + '/tasks.md', content: '# Tasks' });
+  assert.equal(tasks.body.progress.complete, true);
+  assert.equal((await tool(remaining.body.id, 'sdd_finish', {})).body.phase, 'review');
   assert.equal(fs.readFileSync(path.join(a, change, 'proposal.md'), 'utf8'), '# Accepted');
 });
 

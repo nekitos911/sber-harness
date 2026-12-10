@@ -1,5 +1,5 @@
 const EXECUTE = ['сделай', 'реализуй', 'выполни'];
-function near(word, expected) {
+export function nearWord(word, expected) {
   if (word === expected) return true;
   if (Math.abs(word.length - expected.length) > 1) return false;
   const i = [...word].findIndex((ch, index) => ch !== expected[index]);
@@ -13,7 +13,7 @@ function near(word, expected) {
 export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
   const clean = text.trimStart();
   const marker = /^([а-яё]+)\s+([а-яё]+)\s+(?:по\s+ссылке\s+)?/iu.exec(clean);
-  const natural = marker && EXECUTE.some((word) => near(marker[1].toLowerCase(), word)) && near(marker[2].toLowerCase(), 'задачу');
+  const natural = marker && EXECUTE.some((word) => nearWord(marker[1].toLowerCase(), word)) && nearWord(marker[2].toLowerCase(), 'задачу');
   const take = /^возьми\s+в\s+работу\s+(?:задачу\s+)?/iu.exec(clean);
   const slash = allowExplicit && /^\/full-task(?:-harness)?\s+/.exec(clean);
   if (!natural && !take && !allowExplicit) return null;
@@ -33,15 +33,24 @@ export function exactTaskIntent(text, template, knownKey = () => false, allowExp
   return { ref, notes };
 }
 
-function trackedTaskUrl(ref, template) {
+export function configuredTaskKey(ref, template) {
   try {
     const url = new URL(ref);
-    if (url.username || url.password) return false;
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return null;
     const configured = template?.includes('{key}') && template.split('{key}');
-    const comparable = configured?.[1] ? ref : ref.replace(/[?#].*$/, '');
-    const matchesTemplate = configured?.length === 2 && comparable.startsWith(configured[0]) && comparable.endsWith(configured[1]) &&
-      /^[A-Z][A-Z0-9_]+-\d+$/.test(comparable.slice(configured[0].length, comparable.length - configured[1].length));
-    return matchesTemplate || (!configured && /\/swtr\/units\/all\/unit\/[A-Z][A-Z0-9_]+-\d+\/?$/.test(url.pathname));
+    if (configured?.length !== 2) return null;
+    const comparable = configured[1] ? ref : ref.replace(/[?#].*$/, '');
+    if (!comparable.startsWith(configured[0]) || !comparable.endsWith(configured[1])) return null;
+    const key = comparable.slice(configured[0].length, comparable.length - configured[1].length);
+    return /^[A-Z][A-Z0-9_]+-\d+$/.test(key) ? key : null;
+  } catch { return null; }
+}
+
+function trackedTaskUrl(ref, template) {
+  if (template?.includes('{key}')) return !!configuredTaskKey(ref, template);
+  try {
+    const url = new URL(ref);
+    return !url.username && !url.password && /\/swtr\/units\/all\/unit\/[A-Z][A-Z0-9_]+-\d+\/?$/.test(url.pathname);
   } catch { return false; }
 }
 

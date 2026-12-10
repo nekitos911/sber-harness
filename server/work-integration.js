@@ -1,26 +1,25 @@
+import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { git, isService } from './git.js';
 import { candidateEvidence, parentBaseline } from './orchestration-evidence.js';
 import { gitIdentity } from './work-routing.js';
+import { overlaps, portableKey } from './write-scope.js';
 
 const MAX_FILES = 1024;
 const MAX_BYTES = 64 * 1024 * 1024;
 const fail = (message) => { throw Object.assign(new Error(message), { status: 409 }); };
 const paths = (stdout) => stdout.split('\0').filter(Boolean);
 
-function portableKey(file) {
-  const segments = file.split('/');
-  if (segments.some((part) => !part || part === '.' || part === '..' || /[\u0000-\u001f\ufffd<>:"\\|?*]|[ .]$/.test(part)
-    || /^\.(?:git)(?:~\d+)?$/i.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
-    fail('Снимок содержит непереносимый путь');
-  }
-  return segments.map((part) => part.normalize('NFC').toLowerCase()).join('/');
-}
-
 function artifact(file, exclude) {
   return isService(file, exclude) || /(?:^|\/)(?:\.git[^/]*\.bak|\.ssh|\.aws|\.gnupg|\.kube|\.gigacode|\.superpowers|node_modules|harness\.config\.local\.json|\.npmrc|\.netrc|\.env(?:$|[./])|credentials(?:[.-][^/]*)?(?:$|\/)|secrets?(?:[.-][^/]*)?(?:$|\/)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$))/i.test(file)
     || /\.(?:key|pem|p12|pfx|jks|keystore)$/i.test(file);
+}
+
+export function assertTransferablePaths(files, exclude) {
+  for (const file of files) {
+    if (artifact(file, exclude)) fail(`Закрытый или служебный путь в проверяемой области: ${file}`);
+  }
 }
 
 function containsCredential(data) {
@@ -84,6 +83,28 @@ async function ignored(cwd) {
   return new Set(paths(list.stdout));
 }
 
+function changeDigest({ content, existed }) {
+  return createHash('sha256').update(JSON.stringify([existed, content?.mode ?? null]))
+    .update(content?.data ?? '').digest('hex');
+}
+
+export function integrationManifest(changes) {
+  return Object.fromEntries([...changes].sort((a, b) => a.file.localeCompare(b.file))
+    .map((change) => [change.file, changeDigest(change)]));
+}
+
+async function scopedIndex(cwd) {
+  const work = ['--no-optional-locks', 'diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z'];
+  const [staged, unstaged, flags] = await Promise.all([
+    git(cwd, [...work, '--cached', '--']), git(cwd, [...work, '--']),
+    git(cwd, ['--no-optional-locks', 'ls-files', '-v', '-z']),
+  ]);
+  if (paths(flags.stdout).some((item) => !item.startsWith('H '))) fail('Индекс содержит скрытые или непроверяемые записи');
+  const stagedPaths = new Set(paths(staged.stdout));
+  if (paths(unstaged.stdout).some((file) => stagedPaths.has(file))) fail('Частично staged файл имеет разные версии в индексе и рабочем дереве');
+  return stagedPaths;
+}
+
 export async function collectIntegration({ repo, base, sources, exclude, allowCommits }) {
   const identity = await gitIdentity(repo);
   const context = sources.map(({ id, cwd }) => `${id} (${cwd})`).join(', ');
@@ -113,27 +134,40 @@ export async function collectIntegration({ repo, base, sources, exclude, allowCo
   try {
     for (const source of sources) {
       const cwd = source.cwd;
-      const [tracked, untracked, ignore] = await Promise.all([
-        git(cwd, ['diff', '--raw', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', base, '--']),
+      const [tracked, untracked, ignore, staged] = await Promise.all([
+        git(cwd, ['--no-optional-locks', 'diff', '--raw', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '-z', base, '--']),
         git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']),
         ignored(cwd),
+        source.writePaths ? scopedIndex(cwd) : null,
       ]);
+      const scope = source.writePaths && new Set(source.writePaths);
+      const inherited = new Map(Object.entries(source.inherited ?? {}));
       const modes = trackedPaths(tracked.stdout);
       for (const file of new Set([...modes.keys(), ...paths(untracked.stdout)])) {
         const key = portableKey(file);
-        if (artifact(file, exclude) || ignore.has(file)) continue;
+        if (artifact(file, exclude) || ignore.has(file)) {
+          if (scope) fail(`Закрытый или служебный путь в проверяемой области: ${file}`);
+          continue;
+        }
+        if (scope && !scope.has(file) && !inherited.has(file)) fail(`Файл вне заявленных путей записи: ${file}`);
         const oldMode = modes.get(file)?.old ?? '000000';
         const newMode = modes.get(file)?.next ?? '000000';
         if (![oldMode, newMode].every((mode) => ['000000', '100644', '100755'].includes(mode))) fail(`Необычный тип файла Git: ${file}`);
         if (process.platform === 'win32' && oldMode !== newMode && newMode === '100755') fail(`Режим исполняемого файла нельзя перенести без записи в индекс: ${file}`);
         if (process.platform === 'win32' && oldMode === '100755' && newMode === '100644') fail(`Режим исполняемого файла нельзя перенести без записи в индекс: ${file}`);
-        const overlap = [...changes.keys()].find((prior) => key === prior || key.startsWith(prior + '/') || prior.startsWith(key + '/'));
+        const overlap = [...changes.keys()].find((prior) => overlaps(key, prior));
         if (overlap) fail(`Пересечение путей ${changes.get(overlap).file} и ${file}`);
         if (changes.size >= MAX_FILES) fail('Суммарный снимок превышает 1024 файла');
         const content = await readFile(cwd, file, MAX_BYTES - bytes);
         bytes += content?.data.length ?? 0;
-        changes.set(key, { file, content, existed: oldMode !== '000000' });
+        const change = { file, content, existed: oldMode !== '000000' };
+        if (inherited.has(file) && !scope?.has(file) && (staged?.has(file) || inherited.get(file) !== changeDigest(change))) {
+          fail(`Производный исполнитель изменил файл контрольного снимка вне своей области: ${file}`);
+        }
+        inherited.delete(file);
+        changes.set(key, change);
       }
+      for (const [file] of inherited) if (!scope?.has(file)) fail(`Из производного дерева исчез файл контрольного снимка: ${file}`);
     }
   } catch (error) { reason(error); }
   await verifySources();

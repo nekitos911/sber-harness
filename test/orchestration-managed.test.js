@@ -118,10 +118,11 @@ test('managed questions stay open through unrelated chat and settle by exact ID'
     assert.equal((await h.api('POST', tag, body, { 'x-harness-session': other.id })).status, 403);
     await h.api('POST', '/api/sessions/' + question.sessionId + '/messages', { text: 'Unrelated status request' });
     assert.equal((await h.api('POST', '/api/agent/question_list', {}, headers)).body[0].state, 'pending');
-    const result = await h.api('POST', tag, body, headers);
+    assert.equal((await h.api('POST', tag, body, headers)).status, 403);
+    const result = await h.api('POST', tag, body);
     assert.deepEqual(result.body, { id: question.id, state: 'queued' });
-    assert.equal((await h.api('POST', tag, body, headers)).body.duplicate, true);
-    assert.equal((await h.api('POST', tag, { ...body, answer: 'Changed' }, headers)).status, 409);
+    assert.equal((await h.api('POST', tag, body)).body.duplicate, true);
+    assert.equal((await h.api('POST', tag, { ...body, answer: 'Changed' })).status, 409);
   } finally { await h.close(); rmrf(root); }
 });
 

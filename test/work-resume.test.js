@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { startServer } from '../server/index.js';
+
+const baseline = process.env.RESUME_PROBE_BASE;
+const source = baseline ?? path.resolve(import.meta.dirname, '..');
+const { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } = await import(pathToFileURL(path.join(source, 'test/helpers.js')));
+const continuation = 'продолжи то, что мы вчера начали с кешированием';
+
+async function setup(t) {
+  const temp = tmpDir('resume-fixture-');
+  const projects = path.join(temp, 'projects');
+  const repos = ['alpha', 'beta'].map((name) => makeRepo(path.join(projects, name)));
+  const h = await startTestServer({ workspaces: { root: projects, repos } });
+  const cleanup = { beforeClose: null };
+  t.after(async () => { await cleanup.beforeClose?.(); await h.close(); rmrf(temp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { workspaces } = await state();
+  const [alpha, beta] = ['alpha', 'beta'].map((name) => workspaces.find((w) => w.name === name));
+  const root = workspaces.find((w) => w.kind === 'root');
+  const create = async (prompt, workspaceIds, title) => {
+    const response = await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path, prompt, workspaceIds, title });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const { id } = response.body;
+    await waitFor(async () => (await state()).sessions.some((s) => s.id === id && s.turnCount > 0 && s.status === 'idle' && !s.turnClosing));
+    return response.body;
+  };
+  return { h, root, alpha, beta, create, state, cleanup };
+}
+
+const clock = Date.now.bind(Date);
+const yesterday = (t) => t.mock.method(Date, 'now', () => clock() - 24 * 60 * 60 * 1000);
+
+test('thematic continuation from the projects folder uses verified work from yesterday', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const relevant = await s.create('Нужно включить кеширование Redis для каталога товаров. Не менять TTL.', [s.alpha.id], 'Работа над каталогом');
+  await s.create('Проверить правила балансировки HTTP-запросов.', [s.beta.id], 'Сетевая задача');
+  old.mock.restore();
+  const result = await s.h.api('POST', '/api/handoff', { input: continuation });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  if (baseline) {
+    assert.equal(result.body.routing.state, 'selection_required');
+    const unresolved = (await s.h.api('GET', '/api/work-runs/' + result.body.routing.id)).body;
+    assert.deepEqual(unresolved.candidates, []);
+    t.diagnostic('Baseline: no selected WorkRun and zero choices.');
+    return;
+  }
+  assert.equal(result.body.session.id, relevant.id);
+  assert.equal(result.body.routing.strategy, 'reuse');
+  assert.equal((await s.state()).sessions.length, 2);
+});
+
+test('same-topic collisions provide exact session choices instead of guessing', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const a = await s.create('Добавить кеширование результатов каталога. Не менять TTL.', [s.alpha.id], 'Каталог alpha');
+  const b = await s.create('Проверить кеширование карточки товара. TTL прежний.', [s.beta.id], 'Каталог beta');
+  old.mock.restore();
+  const result = await s.h.api('POST', '/api/handoff', { input: continuation });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.routing.state, 'selection_required');
+  assert.equal(result.body.session.turnCount, 0);
+  assert.deepEqual(new Set(result.body.routing.candidates?.map((row) => row.sessionId)), new Set([a.id, b.id]));
+  const picked = await s.h.api('POST', `/api/sessions/${result.body.session.id}/messages`, {
+    text: 'Продолжи выбранную работу', sessionId: b.id, clientMessageId: 'fixture-picked-workrun',
+  });
+  assert.equal(picked.status, 200);
+  assert.equal(picked.body.sessionId, b.id);
+  assert.equal(picked.body.routingStatus, 'routed');
+});
+
+test('typos give a usable candidate, and old or title-only work is never chosen automatically', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const scope = [s.alpha.id];
+  const target = await s.create('Нужно включить кеширование Redis для каталога.', scope, 'Работа над каталогом');
+  const label = await s.create('Перепроверить сценарии оформления заказов.', [s.beta.id], 'Кеширование');
+  old.mock.restore();
+  await s.create('Новое кеширование, только началось сегодня.', scope, 'Свежая другая работа');
+  const result = await s.h.api('POST', '/api/handoff', { input: 'продолжи то, что мы вчера начали с кеширвоанием', workspaceIds: scope });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.routing.state, 'selection_required');
+  assert.deepEqual(result.body.routing.candidates?.map((row) => row.sessionId), [target.id]);
+  assert.equal(result.body.session.turnCount, 0);
+  const weak = await s.h.api('POST', '/api/handoff', { input: continuation, workspaceIds: [s.beta.id] });
+  assert.equal(weak.body.routing.state, 'selection_required');
+  assert.deepEqual(weak.body.routing.candidates?.map((row) => row.sessionId), [label.id]);
+  assert.equal(weak.body.session.turnCount, 0);
+});
+
+test('theme receipt replay and cancellation do not send twice or keep obsolete choices', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const a = await s.create('Поддержать кеширование каталога. Не менять TTL.', [s.alpha.id], 'Каталог alpha');
+  const b = await s.create('Поддержать кеширование выдачи. Не менять TTL.', [s.beta.id], 'Каталог beta');
+  old.mock.restore();
+  const draft = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.root.path })).body;
+  const endpoint = `/api/sessions/${draft.id}`;
+  const message = { text: continuation, clientMessageId: 'resume-selection-cancelled' };
+  const proposal = await s.h.api('POST', endpoint + '/messages', message);
+  assert.equal(proposal.body.routingStatus, 'selection_required');
+  assert.equal(proposal.body.routing.candidates.length, 2);
+  assert.deepEqual((await s.h.api('GET', endpoint + '/delivery/' + message.clientMessageId)).body, proposal.body);
+  const oldQuestion = (await s.h.api('GET', endpoint + '/messages')).body.find((entry) => entry.id === proposal.body.routing.questionId);
+  assert.ok(oldQuestion);
+  const stopped = await s.h.api('DELETE', endpoint + '/delivery/' + message.clientMessageId);
+  assert.equal(stopped.body.routingStatus, 'cancelled');
+  assert.equal(stopped.body.routing.candidates, undefined);
+  assert.equal((await s.h.api('POST', endpoint + '/answer', { questionId: oldQuestion.id, expectedTurn: oldQuestion.turn, answer: '1' })).status, 409);
+  assert.equal((await s.h.api('POST', endpoint + '/messages', message)).body.routingStatus, 'cancelled');
+  const scoped = { ...message, clientMessageId: 'resume-scoped-retry', workspaceIds: [s.alpha.id] };
+  const first = await s.h.api('POST', endpoint + '/messages', scoped);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.sessionId, a.id);
+  assert.equal(first.body.routingStatus, 'routed');
+  const replay = await s.h.api('POST', endpoint + '/messages', scoped);
+  assert.equal(replay.body.receipt.id, first.body.receipt.id);
+  assert.equal((await s.h.api('POST', endpoint + '/messages', { ...scoped, workspaceIds: [s.beta.id] })).status, 409);
+  const target = await waitFor(async () => {
+    const { body } = await s.h.api('GET', '/api/sessions/' + a.id + '/messages');
+    return body.find((m) => m.clientMessageId === scoped.clientMessageId) && body;
+  });
+  assert.equal(target.filter((m) => m.clientMessageId === scoped.clientMessageId).length, 1);
+  assert.equal((await s.h.api('GET', '/api/sessions/' + b.id + '/messages')).body.some((m) => m.clientMessageId === scoped.clientMessageId), false);
+});
+
+test('latest user clarification is part of the evidence, unlike the assistant summary', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const chat = await s.create('Проверить работоспособность каталога.', [s.alpha.id], 'Обслуживание сервиса');
+  const path = '/api/sessions/' + chat.id;
+  const question = await s.h.api('POST', '/api/agent/ask', { question: 'Какая проверка нужна?' }, { 'x-harness-session': chat.id });
+  assert.equal(question.status, 200);
+  const q = (await s.h.api('GET', path + '/messages')).body.find((m) => m.id === question.body.questionId);
+  const answer = await s.h.api('POST', path + '/answer', { questionId: q.id, expectedTurn: q.turn, answer: 'Проверить кеширование Redis с прежним TTL.' });
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  await waitFor(async () => (await s.state()).sessions.some((x) => x.id === chat.id && x.turnCount >= 2 && x.status === 'idle' && !x.turnClosing));
+  old.mock.restore();
+  const result = await s.h.api('POST', '/api/handoff', { input: continuation });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.session.id, chat.id);
+  assert.equal(result.body.routing.strategy, 'reuse');
+});
+
+
+test('tracked file context removes a thematic collision without an extra question', async (t) => {
+  const s = await setup(t);
+  fs.mkdirSync(path.join(s.alpha.path, 'src'));
+  fs.writeFileSync(path.join(s.alpha.path, 'src/cache.ts'), 'export const limit = 1;');
+  gitIn(s.alpha.path, 'add', '--', 'src/cache.ts');
+  gitIn(s.alpha.path, 'commit', '-qm', 'cache fixture');
+  const old = yesterday(t);
+  const a = await s.create('Нужно продолжить кеширование каталога. TTL не менять.', [s.alpha.id], 'Работа над каталогом');
+  await s.create('Нужно продолжить кеширование выдачи. TTL не менять.', [s.beta.id], 'Работа над выдачей');
+  old.mock.restore();
+  const result = await s.h.api('POST', '/api/handoff', { input: continuation + ' в src/cache.ts' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.session.id, a.id);
+  assert.equal(result.body.routing.strategy, 'reuse');
+  assert.equal(result.body.routing.questionId, undefined);
+});
+
+test('one live question accepts plain text or buttons and forwards the original with attachment once', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const a = await s.create('Поддержать кеширование каталога. Без смены TTL.', [s.alpha.id], 'Кеш каталога');
+  const b = await s.create('Поддержать кеширование выдачи. Без смены TTL.', [s.beta.id], 'Кеш выдачи');
+  old.mock.restore();
+  const source = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.root.path })).body;
+  const route = '/api/sessions/' + source.id;
+  const uploaded = await fetch(s.h.srv.url + route + '/attachments?name=policy.txt', {
+    method: 'POST', headers: { 'x-harness-token': s.h.srv.token }, body: 'Keep TTL 123',
+  });
+  assert.equal(uploaded.status, 200);
+  const attached = (await uploaded.json()).path;
+  const asked = { text: continuation + '\n\nВложения:\n1. ' + attached, clientMessageId: 'original-ambiguous-with-file' };
+  const proposal = await s.h.api('POST', route + '/messages', asked);
+  assert.equal(proposal.body.routingStatus, 'selection_required');
+  const waiting = (await s.h.api('GET', route + '/messages')).body.filter((message) => message.kind === 'question');
+  assert.equal(waiting.length, 1);
+  const q = waiting[0];
+  const selection = q.question.options.find((item) => item.label.includes('Кеш выдачи')).label;
+  const text = { text: 'про кеш выдачи', clientMessageId: 'typed-resume-choice' };
+  const card = { questionId: q.id, expectedTurn: q.turn, answer: selection };
+  const [replay, picked] = await Promise.all([s.h.api('POST', route + '/answer', card), s.h.api('POST', route + '/messages', text)]);
+  assert.deepEqual([picked.status, replay.status], [200, 200], JSON.stringify([picked.body, replay.body]));
+  assert.equal(picked.body.sessionId, b.id);
+  assert.equal(replay.body.receipt.id, picked.body.receipt.id);
+  assert.equal((await s.h.api('GET', route + '/delivery/' + asked.clientMessageId)).body.receipt.id, picked.body.receipt.id);
+  assert.equal((await s.h.api('GET', route + '/delivery/' + text.clientMessageId)).body.receipt.id, picked.body.receipt.id);
+  const after = await waitFor(async () => {
+    const msgs = (await s.h.api('GET', '/api/sessions/' + b.id + '/messages')).body;
+    return msgs.some((m) => m.clientMessageId === asked.clientMessageId) && msgs;
+  });
+  assert.deepEqual(after.filter((m) => m.clientMessageId === asked.clientMessageId).map((m) => m.text), [asked.text]);
+  assert.ok(!(await s.h.api('GET', '/api/sessions/' + a.id + '/messages')).body.some((m) => m.clientMessageId === asked.clientMessageId));
+  assert.equal((await s.h.api('POST', route + '/answer', { ...card, answer: 'про кеш каталога' })).status, 409);
+  const deliveredDir = path.join(s.h.dataDir, 'runs', b.id, 'attachments');
+  const copies = fs.readdirSync(deliveredDir);
+  assert.equal(copies.length, 1);
+  assert.equal(fs.readFileSync(path.join(deliveredDir, copies[0]), 'utf8'), 'Keep TTL 123');
+});
+
+
+test('choosing a fully accepted plan opens its result without a new turn', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const a = await s.create('Сверить кеширование каталога. TTL неизменен.', [s.alpha.id], 'Кеш каталога');
+  const b = await s.create('Сверить кеширование выдачи. TTL неизменен.', [s.beta.id], 'Кеш выдачи');
+  const headers = { 'x-harness-session': a.id };
+  const submit = await s.h.api('POST', '/api/agent/submit_plan', { nodes: [
+    { id: 'check', goal: 'Read contract #done accepted catalog result', access: 'read', workspaceId: s.alpha.id, acceptance: ['read verified'] },
+  ] }, headers);
+  assert.equal(submit.status, 200, JSON.stringify(submit.body));
+  await waitFor(async () => (await s.h.api('POST', '/api/agent/plan_status', {}, headers)).body?.settledAt);
+  await waitFor(async () => (await s.state()).sessions.some((chat) => chat.id === a.id && chat.turnCount >= 2 && !chat.queued && !chat.pid));
+  const before = (await s.state()).sessions.find((chat) => chat.id === a.id).turnCount;
+  old.mock.restore();
+  const proposal = await s.h.api('POST', '/api/handoff', { input: continuation });
+  assert.equal(proposal.body.routing.state, 'selection_required');
+  const source = '/api/sessions/' + proposal.body.session.id;
+  const question = (await s.h.api('GET', source + '/messages')).body.find((entry) => entry.id === proposal.body.routing.questionId);
+  const option = question.question.options.find((item) => item.label.includes('Кеш каталога'));
+  const selected = await s.h.api('POST', source + '/answer', { questionId: question.id, expectedTurn: question.turn, answer: option.label });
+  assert.equal(selected.status, 200, JSON.stringify(selected.body));
+  assert.equal(selected.body.sessionId, a.id);
+  assert.equal(selected.body.routing.completed, true);
+  assert.equal(selected.body.receipt, undefined);
+  const sessions = (await s.state()).sessions;
+  assert.equal(sessions.find((chat) => chat.id === a.id).turnCount, before);
+  assert.equal(sessions.find((chat) => chat.id === b.id).turnCount, 1);
+});
+
+
+test('reload keeps the original routing question and restart does not duplicate its answered command', async (t) => {
+  const s = await setup(t);
+  const old = yesterday(t);
+  const a = await s.create('Сверить кеширование каталога. TTL неизменен.', [s.alpha.id], 'Кеш каталога');
+  await s.create('Сверить кеширование выдачи. TTL неизменен.', [s.beta.id], 'Кеш выдачи');
+  old.mock.restore();
+  const draft = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.root.path })).body;
+  const endpoint = '/api/sessions/' + draft.id;
+  const request = { text: continuation, clientMessageId: 'original-ambiguous-reload' };
+  const proposal = await s.h.api('POST', endpoint + '/messages', request);
+  assert.equal(proposal.body.routingStatus, 'selection_required');
+  await s.h.srv.close();
+  const srv = await startServer({ port: 0, dataDir: s.h.dataDir, configFile: s.h.configFile, configOverrides: {
+    defaultAgent: 'mock', workspaces: { root: s.root.path, repos: [s.alpha.path, s.beta.path] },
+    mcpServersFrom: null, history: { adopt: false }, agents: { mock: { modelsDiscovery: null } },
+  } });
+  s.cleanup.beforeClose = () => srv.close();
+  const call = async (method, target, body) => {
+    const res = await fetch(srv.url + target, { method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json' },
+      body: body && JSON.stringify(body) });
+    return { status: res.status, body: await res.json() };
+  };
+  const questionId = proposal.body.routing.questionId;
+  const original = (await call('GET', endpoint + '/messages')).body.filter((message) => message.id === questionId);
+  assert.equal(original.length, 1);
+  assert.ok(!original[0].question.answered);
+  const input = { questionId, expectedTurn: original[0].turn, answer: 'про кеш каталога' };
+  const chosen = await call('POST', endpoint + '/answer', input);
+  assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
+  assert.equal(chosen.body.sessionId, a.id);
+  assert.equal((await call('POST', endpoint + '/messages', request)).body.receipt.id, chosen.body.receipt.id);
+  assert.equal((await call('POST', endpoint + '/answer', input)).body.receipt.id, chosen.body.receipt.id);
+  await waitFor(async () => {
+    const messages = (await call('GET', '/api/sessions/' + a.id + '/messages')).body;
+    return messages.filter((m) => m.clientMessageId === request.clientMessageId).length === 1;
+  });
+});
