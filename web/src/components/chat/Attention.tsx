@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
 import { subTitle } from '../../lib/format'
 import { ArrowRight, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
 import { tryApi } from '../../api'
@@ -46,6 +46,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const compact = routing || (!batch && !part.multiSelect && part.options.length === 2 &&
     part.options.every((option) => !option.description && option.label.length <= 18))
   const [customOpen, setCustomOpen] = useState(false)
+  const [details, setDetails] = useState(false)
   const written = !compact || customOpen || !!current.text
   const last = step === parts.length - 1
   const responses = draft.answers.map(questionAnswerText)
@@ -152,15 +153,15 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
           {!written && <Button size="sm" variant="ghost" type="button" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
         </div>}
         {!compact && part.options.length > 0 && (
-          <fieldset className="ask-choices" disabled={busy} aria-describedby={fieldId + '-question'}>
+          <fieldset id={fieldId + '-choices'} className="ask-choices" disabled={busy} aria-describedby={fieldId + '-question'}>
             <legend className="sr-only">Варианты ответа</legend>
             {part.options.map((option, i) => (
               <label key={i} className="ask-choice" data-selected={current.selected.includes(option.label) || undefined}>
-                {!part.multiSelect && i < 9 && <kbd aria-hidden>{i + 1}</kbd>}
                 <input type={part.multiSelect ? 'checkbox' : 'radio'} name={fieldId} checked={current.selected.includes(option.label)}
                   aria-keyshortcuts={!part.multiSelect && i < 9 ? String(i + 1) : undefined}
                   onChange={(event) => select(option.label, event.currentTarget.checked)} />
-                <span>{option.label}{option.description && <span className="ask-option-desc">{option.description}</span>}</span>
+                <span>{option.label}{option.description && (details || current.selected.includes(option.label)) && <span className="ask-option-desc">{option.description}</span>}</span>
+                {!part.multiSelect && i < 9 && <kbd aria-hidden>{i + 1}</kbd>}
               </label>
             ))}
           </fieldset>
@@ -181,6 +182,8 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
         </label>}
       </div>
       {(!compact || written || q.optional || busy) && <footer className="ask-actions">
+        {!compact && part.options.some((option) => option.description) && <button className="ask-details" type="button" aria-expanded={details}
+          aria-controls={fieldId + '-choices'} onClick={() => setDetails(!details)}>{details ? 'Скрыть пояснения' : 'Пояснения'}</button>}
         {routing && !written && <Button type="button" size="sm" variant="ghost" icon={<Pencil />} disabled={busy} onClick={openCustom}>Свой ответ</Button>}
         {q.optional && <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
           onClick={() => void submit(true)}>{routing ? 'Отменить' : 'Пропустить'}</Button>}
@@ -193,7 +196,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   )
 }
 
-export function QuestionDock({ sessionId, questions }: { sessionId: string; questions: Message[] }) {
+export function QuestionDock({ sessionId, questions, ref }: { sessionId: string; questions: Message[]; ref?: Ref<(messageId: string) => void> }) {
   const [folded, setFolded] = useState(() => loadDraft<boolean>('questions-folded:' + sessionId) === true)
   const [selected, setSelected] = useState(() => loadDraft<string>('question-selected:' + sessionId))
   const toggle = useRef<HTMLButtonElement>(null)
@@ -209,8 +212,14 @@ export function QuestionDock({ sessionId, questions }: { sessionId: string; ques
     if (!focus.current) return
     focus.current = false
     if (folded) toggle.current?.focus()
-    else root.current?.querySelector<HTMLElement>('input, textarea')?.focus()
+    else root.current?.querySelector<HTMLElement>('.ask-choice input, .ask-route-choice, .ask-quick-choices button, textarea')?.focus()
   }, [folded])
+  useImperativeHandle(ref, () => (messageId: string) => {
+    setSelected(messageId)
+    setFolded(false)
+    saveDraft('questions-folded:' + sessionId, false)
+    requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.ask-dock-nav button[aria-expanded]')?.focus())
+  }, [sessionId])
   if (!current) return null
   const fold = (value: boolean) => {
     focus.current = true
@@ -219,7 +228,8 @@ export function QuestionDock({ sessionId, questions }: { sessionId: string; ques
   }
   return <section className="ask-dock" aria-label="Вопросы к вам">
     {folded ? <button className="btn ask-dock-restore" type="button" ref={toggle} aria-expanded={false} onClick={() => fold(false)}>
-      <CircleHelp aria-hidden />{questions.length === 1 ? 'Вернуть вопрос' : 'Открытые вопросы · ' + questions.length}<ChevronDown aria-hidden />
+      <CircleHelp aria-hidden /><span className="sr-only">Развернуть вопрос. </span>
+      <span className="ellipsis">{questions.length === 1 ? (current.question?.parts?.[0]?.text || current.question?.text) : 'Открытые вопросы · ' + questions.length}</span><ChevronDown aria-hidden />
     </button> : <div ref={root}>
       {questions.length > 1 && <label className="ask-dock-picker">
         <span>Открытые вопросы</span>

@@ -207,6 +207,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const items = useMemo(() => buildItems(list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression), [list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression])
   const cliLive = useCliLive(session ?? PLACEHOLDER) && !!session
   const [takenOver, setTakenOver] = useState(false) // «Перехватить» confirmed: this chat's messages go with force
+  const questionDock = useRef<((messageId: string) => void) | null>(null)
+  const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && (!cliLive || takenOver)
+  const dockedQuestions = useMemo(() => new Set(showQuestions ? questions.map((m) => m.id) : []), [questions, showQuestions])
   if (takenOver && !cliLive) setTakenOver(false) // the terminal let go: next time it takes the chat, ask again
   const retryIn = useCountdown(session?.startRetryAt ?? session?.revive?.due)
   const lastError = !history && session?.status === 'error' ? tail.findLast((m) => m.kind === 'error') : null
@@ -265,6 +268,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
   }
   const jump = async (mid: string, offset?: number) => {
+    if (offset === undefined && dockedQuestions.has(mid) && questionDock.current) {
+      questionDock.current(mid)
+      return
+    }
     stick.current = false
     setAtBottom(false)
     restored.current = true
@@ -495,7 +502,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               )}
             </div>
           )}
-          {detachedRefs.map((m) => <MessageItem key={m.id} m={m} />)}
+          {detachedRefs.filter((m) => !dockedQuestions.has(m.id)).map((m) => <MessageItem key={m.id} m={m} />)}
           {pageError && <p className="muted" role="status">{pageError}</p>}
           {before && (
             <button ref={olderBtn} type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('before')}>
@@ -504,9 +511,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           )}
           {items.map((it) => {
             switch (it.kind) {
-              case 'msg': return dockedError?.id === it.m.id ? null :
+              case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
-              case 'tools': return <ToolRun key={it.key} msgs={it.msgs} cwd={session.cwd} live={running} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
+              case 'tools': return <ToolRun key={it.key} msgs={it.msgs} cwd={session.cwd} live={running} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
               case 'files': return <TurnFiles key={it.key} msgs={it.msgs} cwd={session.cwd} />
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
@@ -536,8 +543,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError} retryIn={retryIn}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
           )}
-          {!session.continuedTo && !session.archived && !session.virtual && (!cliLive || takenOver)
-            && <QuestionDock key={id} sessionId={id} questions={questions} />}
+          {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
           {active && <WorkersPanel sessionId={id} />}
           {session.continuedTo ? null : session.archived ? (
             <div className="virtual-bar">

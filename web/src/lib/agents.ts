@@ -45,7 +45,7 @@ export const modelLabel = (id: string | null | undefined, catalog: ModelEntry[])
 
 /** Short names for approval modes; the server's approvalModeLabels give the long explanation. */
 export const MODE_SHORT: Record<string, string> = {
-  plan: 'План', default: 'С подтверждением', 'auto-edit': 'Авто-правки', auto: 'Полный доступ',
+  plan: 'План', default: 'С подтверждением', 'auto-edit': 'Авто-правки', auto: 'Автоподтверждение',
   acceptEdits: 'Авто-правки', bypassPermissions: 'Полный доступ', yolo: 'Полный доступ',
 }
 export const FULL_ACCESS = new Set(['auto', 'yolo', 'bypassPermissions'])

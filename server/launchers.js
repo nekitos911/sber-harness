@@ -780,6 +780,13 @@ export const READ_ONLY_ALLOWED_TOOLS = ['git status', 'git diff', 'git log', 'gi
 
 export const FULL_ACCESS_MODES = ['auto', 'auto-full'];
 
+/** Some GigaCode versions report a completed ACP call and put its process status in the text envelope. */
+export function gigaShellExitCode(output, command) {
+  if (typeof command !== 'string' || !output.startsWith('Command: ')) return null;
+  const frame = /^Command: ([^\r\n]+)\r?\nDirectory: [^\r\n]+\r?\nOutput: [\s\S]*?\r?\nError: [\s\S]*?\r?\nExit Code: (-?\d+)\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/.exec(output);
+  return frame && frame[1].trim() === command.trim() ? Number(frame[2]) : null;
+}
+
 export function routedApprovalMode(mode) {
   return !mode || mode === 'auto-edit' || FULL_ACCESS_MODES.includes(mode) ? 'default' : mode;
 }

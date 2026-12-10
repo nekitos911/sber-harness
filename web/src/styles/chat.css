@@ -47,7 +47,7 @@
 .chat-col > :not(:nth-last-child(-n+4)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .msg-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .msg-wrap[data-kind="tool"] + .msg-wrap[data-kind="tool"] { margin-top: -8px; } /* consecutive tool lines read as one block */
-.msg-wrap[data-enter] { animation: rise-in 200ms var(--ease-out); }
+.msg-wrap[data-enter], .tool-run-wrap[data-enter] { animation: rise-in 180ms var(--ease-out); }
 .chat-bottom { position: relative; flex-shrink: 0; }
 .chat-bottom .chat-col { gap: 6px; padding-top: 0; padding-bottom: 10px; }
 .chat-empty { height: auto; padding: 72px 0; }
@@ -418,7 +418,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .perm-head { color: var(--lamp-run); }
 .ask-head svg, .perm-head svg { width: 14px; height: 14px; }
 .ask-dock { min-width: 0; }
-.ask-dock-restore { min-height: 34px; gap: 7px; color: var(--ink-2); }
+.ask-dock-restore { min-height: 34px; max-width: 100%; gap: 7px; text-align: start; color: var(--ink-2); }
+.ask-dock-restore svg { flex: none; }
 .ask-dock-restore svg:first-child { color: var(--lamp-ask); }
 .ask-dock-restore svg:last-child { transform: rotate(180deg); }
 .ask-dock-picker { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; margin: 0 2px 6px; font-size: 12px; color: var(--ink-2); }
@@ -426,7 +427,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-wizard { padding: 0; gap: 0; border: 0; border-inline-start: 2px solid var(--lamp-ask); border-radius: var(--r-2); background: var(--deck); }
 .ask-dock-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 10px 12px 4px; }
 .ask-dock-glyph { width: 15px; height: 15px; margin-top: 4px; color: var(--lamp-ask); }
-.ask-text { font-size: 14px; font-weight: 600; color: var(--ink); max-block-size: 9em; overflow: auto; overflow-wrap: anywhere; }
+.ask-text { font-size: 14px; font-weight: 400; line-height: 1.45; color: var(--ink); max-block-size: 9em; overflow: auto; overflow-wrap: anywhere; }
 .ask-text p:first-child { margin-top: 0; }
 .ask-text p:last-child { margin-bottom: 0; }
 .ask-dock-nav { display: flex; align-items: center; gap: 2px; }
@@ -447,9 +448,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-wizard[data-routing-question] .ask-actions { justify-content: flex-start; }
 .ask-route-choice:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .ask-choices { display: grid; gap: 5px; min-inline-size: 0; border: 0; margin: 0; padding: 0; }
-.ask-choice { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; min-height: 33px; padding: 5px 8px; border: 0; border-radius: var(--r-1); cursor: pointer; overflow-wrap: anywhere; }
+.ask-choice { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 8px; min-height: 33px; padding: 6px 8px; border: 0; border-radius: var(--r-1); cursor: pointer; overflow-wrap: anywhere; }
 .ask-choice kbd { min-width: 18px; padding: 1px 3px; text-align: center; color: var(--ink-3); background: transparent; border: 0; }
-.ask-choice:has(kbd) input[type="radio"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .ask-choice input { margin: 0; accent-color: var(--signal); }
 .ask-choice:hover, .ask-written:hover { background: var(--deck-2); }
 .ask-choice[data-selected], .ask-written[data-selected] { background: color-mix(in srgb, var(--lamp-ask) 12%, var(--deck)); }
@@ -461,6 +461,14 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-written .ask-input { min-width: 0; width: 100%; min-height: 24px; max-height: 168px; resize: none; line-height: 1.5; padding: 1px 0; border: 0; outline: 0; background: transparent; color: var(--ink); }
 .ask-input::placeholder { color: var(--ink-2); }
 .ask-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; padding: 7px 10px 9px; }
+.ask-details { margin-inline-end: auto; padding: 4px 8px; border: 0; background: transparent; color: var(--ink-2); font: inherit; font-size: 12px; cursor: pointer; }
+.ask-details:hover { color: var(--ink); text-decoration: underline; }
+.ask-wizard, .ask-dock-restore, .ask-option-desc { animation: fade-in 130ms ease-out; }
+.ask-choice, .ask-written { transition: background-color 100ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .chat .collapse[data-open="true"] > div { animation: fade-in 100ms ease-out; }
+  .chat [data-enter], .ask-wizard, .ask-dock-restore { animation-duration: 100ms; }
+}
 .ask-unanswered, .ask-dock-sent { font-size: 12px; color: var(--ink-2); }
 .ask-history { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .ask-history svg { width: 13px; height: 13px; color: var(--lamp-ask); flex-shrink: 0; }

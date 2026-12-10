@@ -15,7 +15,11 @@ before(async () => {
   process.env.MOCK_AGENT_ARGV_FILE = argvFile;
   h = await startTestServer({
     session: { stallSec: 1, stallCheckSec: 0.2 },
-    agents: { mocksb: { launcher: 'mock', label: 'Mock (sandbox)', approvalMode: 'auto', approvalModes: ['plan', 'default', 'auto-edit', 'auto'], autoSandbox: 'workspace', approvalModeMap: { auto: 'auto-edit' }, allowedTools: ['run_shell_command(git)'] } },
+    agents: {
+      mocksb: { launcher: 'mock', label: 'Mock (sandbox)', approvalMode: 'auto', approvalModes: ['plan', 'default', 'auto-edit', 'auto'], autoSandbox: 'workspace', approvalModeMap: { auto: 'auto-edit' }, allowedTools: ['run_shell_command(git)'] },
+      acpsb: { launcher: 'mock', transport: 'acp', approvalMode: 'auto', approvalModes: ['default', 'auto'], autoSandbox: 'workspace',
+        command: [process.execPath, path.resolve('scripts/mock-acp-agent.js')] },
+    },
   });
 });
 after(async () => {
@@ -243,6 +247,41 @@ test('a command failing inside the sandbox leaves later turns protected', async 
   assert.deepEqual(modes(s.id), ['auto', 'auto']);
   assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace', 'workspace']);
   await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+});
+
+for (const [agent, text] of [['mocksb', '#sandboxinfra'], ['acpsb', '#sandboxinfra'], ['acpsb', '#sandboxinfra-frame']]) test(`${agent} ${text}: a confirmed sandbox shell refusal aborts the turn without draining or replaying`, async () => {
+  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent, cwd: root })).body;
+  const endpoint = `/api/sessions/${s.id}`;
+  const posted = await h.api('POST', endpoint + '/messages', { text, clientMessageId: 'sandbox-abort' });
+  await waitFor(async () => (await session(s.id)).status === 'error', { what: 'sandbox abort' });
+  const items = await messages(s.id);
+  assert.equal(items.find(m => m.tool?.id === 'sandbox125').tool.status, 'error');
+  assert.equal(items.find(m => m.queueId === posted.body.receipt.id).deliveryState, 'unknown_delivery');
+  assert.ok(items.some(m => m.kind === 'error' && /песочницы GigaCode/.test(m.text)));
+  assert.ok(!items.some(m => /continued after shell result|Остановлено пользователем/.test(m.text)));
+  assert.equal((await session(s.id)).sandboxBlocked, true);
+  assert.equal((await session(s.id)).queue.length, 0);
+  assert.equal(runs(s.id).length, 1);
+  const later = await h.api('POST', endpoint + '/messages', { text: 'Новое поручение', clientMessageId: 'sandbox-after' });
+  assert.deepEqual((await session(s.id)).queue.map(item => item.id), [later.body.receipt.id]);
+  assert.equal(runs(s.id).length, 1);
+});
+
+test('ordinary exit 125, a quoted diagnostic and explicitly disabled sandbox do not abort the turn', async () => {
+  const check = async text => {
+    const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mocksb', cwd: root, prompt: text })).body;
+    await idle(s.id);
+    assert.ok((await messages(s.id)).some(m => m.kind === 'assistant' && m.text.includes('continued after shell result')));
+    assert.ok(!(await session(s.id)).sandboxBlocked);
+  };
+  await check('#ordinary125');
+  await check('#sandboxquote');
+  try {
+    assert.equal((await h.api('PUT', '/api/settings', { agents: { mocksb: { autoSandbox: null } } })).status, 200);
+    await check('#sandboxinfra');
+  } finally {
+    await h.api('PUT', '/api/settings', { agents: { mocksb: { autoSandbox: 'workspace' } } });
+  }
 });
 
 test('a crash after a sandbox operation does not replay the unknown delivery or drain later input', async () => {

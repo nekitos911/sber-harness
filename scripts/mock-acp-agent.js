@@ -89,6 +89,19 @@ async function prompt({ sessionId, prompt: parts }) {
   if (/#diealways\b/.test(text.split('\n\n').at(-1))) st.dieAlways = true; // this and every later turn die mid-turn
   fs.writeFileSync(stateFile(sessionId), JSON.stringify(st));
   cancelled.delete(sessionId);
+  if (/#sandboxinfra(?:-frame)?\b/.test(text)) {
+    const error = 'GigaCode sandbox: acl-object-hardlink (Win32 50)';
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'sandbox125', status: 'in_progress',
+      title: 'Shell', rawInput: { command: 'echo hello' }, _meta: { toolName: 'run_shell_command', provenance: 'builtin' } });
+    const result = text.includes('#sandboxinfra-frame')
+      ? { content: [{ type: 'content', content: { type: 'text', text: `Command: echo hello\r\nDirectory: (root)\r\nOutput: ${error}\r\nError: (none)\r\nExit Code: 125\r\nSignal: (none)\r\nProcess Group PGID: (none)` } }] }
+      : { rawOutput: { type: 'shell_result', version: 1, outcome: 'completed', exitCode: 125, error, output: '', directory: st.cwd } };
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'sandbox125', status: 'completed', ...result });
+    for (let i = 0; i < 90 && !cancelled.has(sessionId); i++) await sleep(20);
+    if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
+    say(sessionId, 'continued after shell result');
+    return { stopReason: 'end_turn' };
+  }
   update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'думаю' } });
   const on = st.model ? ` [${st.model}]` : ''; // session/set_model: which model the turn really runs on
   say(sessionId, `${loadedHere.has(sessionId) ? 'loaded, ' : ''}ACP mock, turn ${st.turns}.${on}`);

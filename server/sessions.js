@@ -14,7 +14,7 @@ import { authorizesInvestigationEdit, documentationOnly, investigationRequest, i
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode } from './launchers.js';
 import { runTurn, isAlive, processIdentity, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit } from './models.js';
@@ -891,7 +891,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   const SANDBOX_START_FAILURE = /(?:^|\n)(?:Error:\s*)?Failed to start the action sandbox\b[^\r\n]*/i;
-  const SANDBOX_OPERATION_FAILURE = /GigaCode sandbox:[^\r\n]*/i;
+  const SANDBOX_OPERATION_FAILURE = /^[ \t]*(?:(?:Error|Output):[ \t]*)?(GigaCode sandbox:[^\r\n]*)/im;
+  const SANDBOX_HARDLINK_FAILURE = /^GigaCode sandbox:[ \t]*acl-object-hardlink[ \t]*\(Win32 50\)(?:[ \t]*[:.;].*)?[ \t]*$/i;
 
   function recordSandboxFailure(s, phase, why) {
     const error = why.trim().slice(0, 300);
@@ -902,16 +903,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
-  function sandboxToolFailure(s, ev) {
-    if (ev.type !== 'tool_result' || !ev.isError) return;
+  function sandboxToolFailure(s, ev, name, input) {
+    if (ev.type !== 'tool_result' || !/^(?:run_shell_command|shell|exec)$/i.test(name ?? '')) return;
     const r = runtime(s.id);
-    const why = String(ev.output || '').match(SANDBOX_OPERATION_FAILURE)?.[0];
+    const output = String(ev.output ?? '');
+    const command = typeof input === 'string' ? input : input?.command ?? input?.cmd;
+    const shell = ev.observation?.type === 'shell_result' ? ev.observation : null;
+    const code = shell?.exitCode ?? gigaShellExitCode(output, command);
+    if (!ev.isError && code !== 125) return;
+    const diagnostic = [shell?.error, shell?.output, output].find(value =>
+      typeof value === 'string' && SANDBOX_OPERATION_FAILURE.test(value));
+    const why = diagnostic?.match(SANDBOX_OPERATION_FAILURE)?.[1];
     const sandbox = r.turnSandbox === undefined ? sandboxed(s, config.agents[s.agent] || {}).autoSandbox : r.turnSandbox;
-    if (!why || !sandbox) return;
+    if (!why || !sandbox || /GigaCode sandbox:/i.test(command ?? '')) return;
     r.sandboxOperationFailure = why;
     if (recordSandboxFailure(s, 'operation', why)) {
       addMessage(s, { kind: 'system', text: `Операция в песочнице GigaCode завершилась ошибкой: ${why}. Выбранные режим подтверждения и песочница сохранены.` });
     }
+    const rejected = code === 125 || (code == null && ev.isError && output.trim().replace(/\r\n/g, '\n') === why + '\nExit Code: 125');
+    const infrastructureFailure = rejected && SANDBOX_HARDLINK_FAILURE.test(why);
+    if (infrastructureFailure && r.running && !r.closedEarly && !r.stopRequested && !r.sandboxAbort && r.handle) {
+      r.sandboxAbort = true;
+      s.sandboxBlocked = true;
+      r.handle.stop();
+    }
+    return infrastructureFailure;
   }
 
   function subagentProgress(s, c, ev) {
@@ -921,7 +937,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       stopNativeDelegation(s, c, 'builtin_child_stream', true);
       return;
     }
-    sandboxToolFailure(s, ev);
+    if (sandboxToolFailure(s, ev, c.subTools.get(ev.id), c.subInputs?.get(ev.id))) ev = { ...ev, isError: true };
     applyVirtual(s, c, ev);
     if (ev.type === 'tool_call') (c.subInputs ||= new Map()).set(ev.id, ev.input);
     if (ev.type === 'tool_result') {
@@ -1183,10 +1199,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         stopNativeDelegation(s, c, ev.reason);
         break;
       case 'tool_result': {
-        sandboxToolFailure(s, ev);
         c.assistant = c.thought = null;
         if (c.questions?.has(ev.id)) break;
         const m = c.tools.get(ev.id);
+        if (sandboxToolFailure(s, ev, m?.tool?.name, m?.tool?.input)) ev = { ...ev, isError: true };
         const status = ev.isError ? 'error' : 'ok';
         const observation = (nativeWork(s) || s.workflowVerifier) && structuredObservation(ev.observation);
         const denied = denialOf(config.agents[s.agent], ev, m?.tool?.name);
@@ -1227,6 +1243,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         addMessage(s, { kind: 'error', text: ev.text });
         break;
       case 'result':
+        if (r.sandboxAbort) break;
         if (ev.isError || ev.deliveryCompleted === false) observeConnection(s, { state: 'error', reason: 'turn' });
         else observeConnection(s, { state: 'working', reason: null, ...(ev.tokensOut > 0 && { auth: 'ok' }) });
         s.tokensIn += ev.tokensIn || 0;
@@ -2091,6 +2108,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.retryItems = null;
     r.turnSandbox = null;
     r.sandboxOperationFailure = null;
+    r.sandboxAbort = false;
     const compress = compressionCommand(s);
     const manual = compress ? s.queue.findIndex((it) => it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
     if (compressionPaused(s) && manual < 0 && !r.recoveringAcp) return;
@@ -2486,8 +2504,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
     const startupSignature = failureText.match(SANDBOX_START_FAILURE)?.[0];
+    if (r.sandboxAbort && !r.stopRequested && !res.detached) res.stopped = false;
     const sandboxFailure = r.turnSandbox && !res.stopped && !r.stopRequested && !res.detached &&
-      (res.error || !res.sawResult)
+      (r.sandboxAbort || res.error || !res.sawResult)
       && (startupSignature || r.sandboxOperationFailure || failureText.match(SANDBOX_OPERATION_FAILURE)?.[0]);
     const sandboxBeforeSend = !!sandboxFailure && (isAcp ? !res.promptSent :
       !!startupSignature && !r.sandboxOperationFailure && !res.eventCount && !res.priorOutput && !res.sawResult);

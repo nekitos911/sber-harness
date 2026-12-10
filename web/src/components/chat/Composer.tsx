@@ -227,6 +227,7 @@ export function Composer({ session, active, force = false }: { session: Session;
   const modeDescription = [
     `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
     cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Последний зафиксированный запуск CLI'}: ${modeShort(cliMode)}.` : 'Фактический режим CLI ещё не зафиксирован.',
+    lastUser?.runInfo?.sandbox ? `Песочница этого запуска: ${lastUser.runInfo.sandbox}.` : null,
     reason,
   ].filter(Boolean).join(' ')
   const modeLabels = { ...agentSettings?.approvalModeLabels, ...agent?.approvalModeLabels }
@@ -271,7 +272,7 @@ export function Composer({ session, active, force = false }: { session: Session;
         data-followup={!!followup || undefined}
         aria-describedby={followup ? descriptionId : undefined}
         aria-keyshortcuts={followup ? 'Tab ArrowRight Escape' : undefined}
-        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Для ответа агенту откройте карточку вопроса выше' : running && !session.turnClosing ? 'Сообщение к текущей работе' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : 'Задайте вопрос. @ добавит файл, / вызовет команду')}
+        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : running && !session.turnClosing ? 'Сообщение к текущей работе' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : 'Задайте вопрос. @ добавит файл, / вызовет команду')}
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}

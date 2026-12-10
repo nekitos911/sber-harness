@@ -112,7 +112,7 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 // ---------- tool runs ----------
 
 /** Consecutive tool calls (and the thoughts between them) as one line; expanding lists every step in order. */
-function ToolRunView({ msgs, cwd, live, reveal }: { msgs: Message[]; cwd: string; live: boolean; reveal?: { id: string } | null }) {
+function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd: string; live: boolean; fresh?: boolean; reveal?: { id: string } | null }) {
   const [open, setOpen] = useState(!!reveal)
   const [previous, setPrevious] = useState(reveal)
   if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
@@ -123,7 +123,7 @@ function ToolRunView({ msgs, cwd, live, reveal }: { msgs: Message[]; cwd: string
   const last = tools.findLast((m) => toolKind(m.tool!.name) === 'shell')?.tool
   const preview = last ? shellCommand(last.input).trim().replace(/\s+/g, ' ') : ''
   return (
-    <div className="tool-run-wrap" data-mid={msgs[0].id}>
+    <div className="tool-run-wrap" data-mid={msgs[0].id} data-enter={fresh || undefined}>
       <Disclosure
         className="msg tool tool-run"
         open={open}
@@ -345,5 +345,5 @@ export function StallBanner({ session }: { session: Session }) {
 // every block of the chat re-rendered ~12 times a second while one agent streamed
 const sameMsgs = (a: Message[], b: Message[]) => a === b || (a.length === b.length && a.every((m, i) => m === b[i]))
 export const TurnHead = memo(TurnHeadView)
-export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && sameMsgs(p.msgs, n.msgs))
+export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && p.fresh === n.fresh && p.reveal === n.reveal && sameMsgs(p.msgs, n.msgs))
 export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && sameMsgs(p.msgs, n.msgs))

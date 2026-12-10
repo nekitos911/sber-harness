@@ -102,6 +102,15 @@ if (has(/#sandboxfail\b/)) {
     process.exit(1);
   }
 }
+if (has(/#(?:sandboxinfra|sandboxquote|ordinary125)\b/)) {
+  const problem = 'GigaCode sandbox: acl-object-hardlink (Win32 50)';
+  const command = has(/#sandboxquote\b/) ? `echo "${problem}"` : 'git status';
+  emit({ type: 'tool_use', tool_name: 'run_shell_command', tool_id: 'sandbox125', parameters: { command } });
+  emit({ type: 'tool_result', tool_id: 'sandbox125', status: 'error',
+    output: `${has(/#ordinary125\b/) ? 'Ordinary command failure' : problem}\nExit Code: 125` });
+  if (has(/#sandboxinfra\b/) && actionSandbox) await sleep(1800);
+  emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'continued after shell result' }] } });
+}
 // commit/PR message requests (first line HARNESS_GENERATE_MESSAGE): #genfail in the changes = the CLI rejects
 // --safe-mode before any output (the harness retries without it); #gengarbage = an answer that is not JSON
 const generate = prompt.split(/\r?\n/)[0].trim() === 'HARNESS_GENERATE_MESSAGE';
