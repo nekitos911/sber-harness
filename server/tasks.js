@@ -77,6 +77,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
     if ('includeDirs' in f && f.includeDirs !== undefined && !isStrArr(f.includeDirs)) fail(400, 'includeDirs: нужен массив путей к папкам');
     if ('targets' in f && (!isStrArr(f.targets) || !f.targets.length || f.targets.some((t) => !t.trim()))) fail(400, 'targets: нужен непустой массив имён веток');
     if ('publishTargets' in f && (by !== 'harness' || !isStrArr(f.publishTargets))) fail(400, 'publishTargets: требуется подтверждённый план веток');
+    if ('publishExclusions' in f && (by !== 'harness' || !isStrArr(f.publishExclusions))) fail(400, 'publishExclusions: требуется подтверждённый план веток');
     if ('ports' in f && !Array.isArray(f.ports)) fail(400, 'ports: нужен массив');
     for (const k of ['statusManual', 'hidden']) if (k in f && typeof f[k] !== 'boolean') fail(400, `${k}: нужно true или false`);
     if ('takenAt' in f && f.takenAt !== null && !Number.isFinite(f.takenAt)) fail(400, 'takenAt: число или null');
@@ -153,6 +154,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
         updatedAt: now,
       };
       if (f.publishTargets) task.publishTargets = task.targets.filter((branch) => f.publishTargets.includes(branch));
+      if (f.publishExclusions) task.publishExclusions = distinctTargets(f.publishExclusions);
       task.order = endOrder(task.status);
       db.tasks.push(task);
       return emit(task);
@@ -175,6 +177,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       else if ('workspaceId' in f && task.targetsAuto && !task.branch) task.targets = [baseFor(task.workspaceId)];
       const publishTargets = f.publishTargets ?? task.publishTargets;
       if (publishTargets) task.publishTargets = task.targets.filter((branch) => publishTargets.includes(branch));
+      if (f.publishExclusions) task.publishExclusions = distinctTargets(f.publishExclusions);
       if (statusChanged && !('order' in f)) task.order = endOrder(task.status, id);
       if (statusChanged) task.log.push({ at: Date.now(), by, type: 'status', text: `Статус: ${STATUS_LABEL[task.status] ?? task.status}`, data: { to: task.status } });
       if (f.comment) task.log.push({ at: Date.now(), by, type: 'comment', text: f.comment });

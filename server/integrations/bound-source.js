@@ -116,7 +116,8 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
   if (op.mode !== 'verify') {
     const url = safeUrl(address);
     if (!url || !withinPrefix(url, safeUrl(op.urlPrefix))) fail(403, 'Ссылка вне области разрешённой операции');
-    const bound = sourceKind === 'task' ? boundTaskAddress(task) === address : boundDocument(task, address);
+    const bound = sourceKind === 'task' ? boundTaskAddress(task) === address :
+      sourceKind === 'pr' ? task?.pr?.url === address : boundDocument(task, address);
     if ((task || !standaloneOperation(op)) && !bound) {
       fail(403, 'Нужна точная ссылка из актуальной привязанной задачи');
     }
@@ -189,9 +190,9 @@ const reasons = {
   session: 'Чтение источника недоступно для этой сессии',
 };
 
-function chooseScopedRead(config, actor, url, { bound, kind }) {
+function chooseScopedRead(config, actor, url, { bound }) {
   const operations = uniqueOperations(config).filter(op => (bound || op.allowUnbound === true) &&
-    (op.mode === 'resource' || (bound && kind === 'document' && op.mode === 'read')) && withinPrefix(url, safeUrl(op.urlPrefix)));
+    (op.mode === 'resource' || (bound && op.mode === 'read')) && withinPrefix(url, safeUrl(op.urlPrefix)));
   if (!operations.length) return {};
   const definitions = serverDefs(config);
   let reason;
@@ -209,6 +210,12 @@ function chooseScopedRead(config, actor, url, { bound, kind }) {
 export async function readBoundSource({ config, mcp, actor, task, kind, address, operation, authorize }) {
   if (kind === 'operation') return scopedOperation({ config, mcp, actor, task, operation, address, authorize });
   if (operation !== undefined) fail(400, 'operation используется только для kind=operation');
+  if (kind === undefined) {
+    if (address != null && !safeUrl(address)) fail(400, 'Нужен точный HTTP(S)-адрес источника');
+    if (address == null && !task) fail(400, 'Укажите адрес источника');
+    kind = address == null || address === task?.externalUrl ? 'task' : address === task?.pr?.url ? 'pr' : 'document';
+    if (kind !== 'document') address = undefined;
+  }
   let server;
   let read;
   let policy;
@@ -233,7 +240,7 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     server = cfg?.scopedRead === true && cfg.server;
     address = safeUrl(task.externalUrl) ? task.externalUrl : `OneWork:${task.externalId || task.id}`;
     if (boundTaskAddress(task) === address) {
-      const resolve = () => chooseScopedRead(config, actor, safeUrl(address), { bound: true, kind });
+      const resolve = () => chooseScopedRead(config, actor, safeUrl(address), { bound: true });
       const choice = resolve();
       const result = await automatic(choice, resolve);
       if (result) return result;
@@ -249,6 +256,11 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     const url = safeUrl(address);
     const target = url?.pathname.match(/\/([\w.-]+)\/([\w.-]+)\/(?:pulls|pull-requests)\/(\d+)\/?$/i);
     if (!target || Number(target[3]) !== Number(task.pr?.index)) fail(409, 'У карточки нет точной привязки PR');
+    const resolve = () => chooseScopedRead(config, actor, url, { bound: true });
+    const choice = resolve();
+    const mediated = await automatic(choice, resolve);
+    if (mediated) return mediated;
+    unavailableReason = choice.reason;
     const cfg = config.integrations?.pr;
     policy = () => {
       const current = config.integrations?.pr;
@@ -267,7 +279,7 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     if (!url || task && !document) fail(403, 'Нужна точная допустимая ссылка из актуальной привязанной задачи');
     const classification = document?.legacy ? 'unknown' : document?.ref.classification ?? document?.ref.status;
     const classify = ['unknown', 'potential', 'reference', 'required'].includes(classification) ? { classification } : {};
-    const resolve = () => chooseScopedRead(config, actor, url, { bound: !!document, kind });
+    const resolve = () => chooseScopedRead(config, actor, url, { bound: !!document });
     const choice = resolve();
     const result = await automatic(choice, resolve);
     if (result) return result.status === 'read' ? { ...result, metadata: { ...result.metadata, ...classify } } : result;

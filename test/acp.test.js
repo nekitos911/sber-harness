@@ -112,6 +112,17 @@ const idle = (id) => waitFor(async () => (await session(id)).status === 'idle', 
 const send = (id, text) => h.api('POST', `/api/sessions/${id}/messages`, { text });
 const said = async (id) => (await messages(id)).filter((m) => m.kind === 'assistant').map((m) => m.text);
 const records = () => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+async function disconnectIdle(id) {
+  await idle(id);
+  assert.equal((await session(id)).warm, true);
+  const provider = records().findLast((row) => row.env.HARNESS_SESSION_ID === id);
+  assert.ok(provider?.pid, 'fixture recorded the current provider PID');
+  process.kill(provider.pid);
+  await waitFor(async () => !(await session(id)).warm, { what: 'the idle ACP connection closes' });
+  const state = await session(id);
+  assert.equal(state.status, 'idle');
+  assert.ok(!state.acpRecovery, 'no turn was submitted while the idle process exited');
+}
 /** The `update` objects of a sanitized ACP fixture: bare updates or whole JSON-RPC session/update lines; requests are skipped. */
 const fixture = (name) => fs.readFileSync(path.join(CODE_ROOT, 'test', 'fixtures', name), 'utf8').split('\n').filter(Boolean)
   .map((l) => JSON.parse(l)).filter((m) => !m.method || m.method === 'session/update').map((m) => m.params?.update ?? m);
@@ -319,6 +330,8 @@ test('«Полный доступ» leaves a line instead of a card: every permi
   const msgs = await messages(full.id);
   assert.ok(!msgs.some((m) => m.kind === 'permission'), 'no card in full access');
   const line = msgs.find((m) => m.kind === 'system' && m.text.startsWith('Разрешено автоматически:'));
+  assert.equal(line.systemInfo, 'auto-permission');
+  assert.ok(msgs.some(m => m.tool?.name === 'mcp__harness__ask' && m.tool.autoApproved === true));
   assert.match(line.text, /^Разрешено автоматически: mcp__harness__ask /);
   assert.ok((await said(full.id)).some((t) => t.includes('спросил harness')), JSON.stringify(await said(full.id)));
 });
@@ -404,9 +417,7 @@ test('Stop cancels: a held permission is answered "cancelled", a streaming turn 
 
 test('a dead agent process restarts on the next message with session/load; so does a harness restart', async () => {
   const before = records().length;
-  await send(chat.id, '#die');
-  await waitFor(async () => (await session(chat.id)).status === 'error', { what: 'process death reported' });
-  assert.ok((await messages(chat.id)).some((m) => m.kind === 'error' && /Процесс ACP-агента завершился/.test(m.text)));
+  await disconnectIdle(chat.id);
   await send(chat.id, 'снова');
   await waitFor(async () => (await said(chat.id)).some((t) => /^loaded, ACP mock, turn \d+\. Done\.$/.test(t)), { what: 'loaded after death' });
   await idle(chat.id);
@@ -449,8 +460,7 @@ test('a session that will not load: a few tries, then a new one that gets the ha
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'задача: поправь кеш' })).body;
   await idle(s.id);
   const ext = (await session(s.id)).externalSessionId;
-  await send(s.id, '#die');
-  await waitFor(async () => (await session(s.id)).status === 'error', { what: 'process death' });
+  await disconnectIdle(s.id);
   fs.rmSync(path.join(root, 'mock-state', `acp-${ext.replace(/[^\w-]/g, '_')}.json`)); // the CLI lost it: its load fails
   await send(s.id, 'что дальше?');
   await waitFor(async () => (await said(s.id)).some((t) => t.includes('(запись чата: задача: поправь кеш)')), { timeout: 30000, what: 'the recap reached the new session' });
@@ -1239,6 +1249,20 @@ test('a disconnect after submitting a receipt-backed ACP prompt does not replay 
   assert.equal(state.queue.length, 0);
   assert.equal((await h.api('POST', route + '/messages', work)).body.receipt.state, 'unknown_delivery');
   assert.equal((await messages(id)).filter((m) => m.clientMessageId === work.clientMessageId).length, 1);
+});
+
+test('a disconnect without a client message ID still holds the next ACP prompt for reconciliation', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#die' })).body;
+  await waitFor(async () => (await session(id)).status === 'error', { what: 'the provider exits after sending partial output' });
+  const first = (await messages(id)).find((message) => message.kind === 'user' && message.text === '#die');
+  assert.ok(first);
+  assert.equal(first.clientMessageId, undefined);
+  assert.equal((await session(id)).acpRecovery?.reason, 'unknown_delivery');
+  assert.equal((await send(id, 'after the disconnect')).status, 200);
+  const state = await session(id);
+  assert.equal(state.acpRecovery.reason, 'unknown_delivery');
+  assert.deepEqual(state.queue.map(({ text }) => text), ['after the disconnect']);
+  assert.equal(records().filter((row) => row.env.HARNESS_SESSION_ID === id).length, 1);
 });
 
 const compressionPrompts = () => fs.existsSync(compressionLog)

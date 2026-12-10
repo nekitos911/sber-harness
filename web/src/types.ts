@@ -282,6 +282,7 @@ export type MessageKind = 'user' | 'assistant' | 'thought' | 'tool' | 'error' | 
 export interface PermissionOption { id: string; label?: string; name?: string; kind?: string }
 
 export interface ToolCall {
+  autoApproved?: boolean
   id: string
   name: string
   input: unknown
@@ -326,7 +327,7 @@ export interface AgentMessage {
 }
 
 export interface Message {
-  systemInfo?: 'provider' | 'work-run' | 'closed-plan'
+  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission'
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
   sessionId: string

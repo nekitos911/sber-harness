@@ -140,14 +140,14 @@ test('coordinator and analyst keep the broad CLI MCP deny and can read exactly t
   const names = (await f.api('GET', '/api/agent/tools', undefined, f.analyst.id, token)).body.map(tool => tool.name);
   assert.ok(names.includes('workflow_read_source'));
   assert.ok(!names.includes('mcp_enable'));
-  const tracker = await f.read(f.coordinator.id, 'task');
+  const tracker = await f.call(f.coordinator.id, 'workflow_read_source', {});
   assert.equal(tracker.body.address, ticket);
   assert.match(tracker.body.body, /Requirements for widget/);
-  const pr = await f.read(f.analyst.id, 'pr', undefined, token);
+  const pr = await f.call(f.analyst.id, 'workflow_read_source', { address: pull }, token);
   assert.equal(pr.body.address, pull);
   assert.equal(pr.body.metadata.state, 'open');
   assert.match(pr.body.body, /Read this PR/);
-  const document = await f.read(f.analyst.id, 'document', doc, token);
+  const document = await f.call(f.analyst.id, 'workflow_read_source', { address: doc }, token);
   assert.equal(document.body.status, 'read');
   assert.match(document.body.body, /Keep identifiers stable/);
   assert.doesNotMatch(JSON.stringify(document.body), /synthetic-reader-secret/);
@@ -424,6 +424,17 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.equal(taskRead.body.address, ticket);
   assert.equal(taskRead.body.metadata.source, 'task');
   assert.equal(taskRead.body.operation, taskGrant.id);
+  assert.deepEqual(f.getCalls(), []);
+  config.integrations.scopedOperations.pop();
+
+  const prGrant = { ...grant, id: 'read-bound-pr', urlPrefix: new URL('.', pull).href };
+  config.integrations.scopedOperations.push(prGrant);
+  advertised.push(pull);
+  const prRead = await f.call(f.analyst.id, 'workflow_read_source', { address: pull }, token);
+  assert.equal(prRead.body.operation, prGrant.id);
+  assert.equal(prRead.body.address, pull);
+  assert.equal(prRead.body.status, 'read');
+  assert.equal((await f.call(f.analyst.id, 'workflow_read_source', { address: new URL('43', pull).href }, token)).status, 403);
   assert.deepEqual(f.getCalls(), []);
   config.integrations.scopedOperations.pop();
 

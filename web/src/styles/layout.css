@@ -216,15 +216,12 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-project-tools { display: flex; align-items: center; gap: 2px; }
 .tree-more svg { width: 13px !important; height: 13px !important; }
 .sb-disclosure > .sb-disclosure-trigger { min-height: 28px; color: var(--ink-2); }
-.sb-disclosure-trigger .sb-disclosure-count { color: var(--ink-3); padding-inline: 4px; }
+.sb-disclosure-trigger .sb-disclosure-count { color: var(--ink-3); }
 .sb-disclosure[data-current] > .sb-disclosure-trigger { background: var(--signal-soft); }
 .sb-disclosure-trigger:focus-visible { outline-offset: -2px; }
 .tree-project .chev { width: 12px; height: 12px; color: var(--ink-4); transition: transform var(--t-fast) var(--ease-out); }
 
-/* The worktree on screen (and its sessions) is highlighted. */
-.wt { border-radius: var(--r-1); transition: background-color var(--t-fast) ease; }
-/* the worktree on screen: a subtle rounded card (Orca's highlighted box) */
-.wt[data-active="true"] { background: var(--deck-2); border-radius: 6px; box-shadow: inset 0 0 0 1px var(--rule-soft); }
+.tree-wt:has(> .tree-wt-target[aria-current="page"]) { background: var(--deck-3); }
 .tree-wt .label { color: var(--ink); font-weight: 400; }
 .wt-badges { display: inline-flex; gap: 6px; flex-shrink: 0; }
 .wt-stat { display: inline-flex; align-items: center; gap: 1px; font-size: var(--fs-xs); color: color-mix(in srgb, var(--lamp-run) 70%, var(--ink-3)); }
@@ -456,7 +453,6 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .sess-mainline { display: flex; min-width: 0; gap: 7px; align-items: baseline; }
 .sess-mainline > .sess-l1 { flex: 1 1 auto; min-width: 0; }
 .sess-model { flex: 0 1 auto; min-width: min(8ch, 36%); max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--ink-3); }
-.tree-sess[data-nested] .sub-glyph { color: var(--ink-3); }
 .sess-child-count { flex: none; font-size: var(--fs-xs); color: var(--ink-3); }
 .sess-time { flex: none; min-width: 3.4em; text-align: right; font-size: var(--fs-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 

@@ -33,7 +33,8 @@ const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !m.tool.bgS
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
 export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression']): Item[] {
-  const list = messages.filter(m => !isChatTechnicalNote(m))
+  const list = messages.filter(m => !isChatTechnicalNote(m) &&
+    (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action))
   const out: Item[] = []
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N

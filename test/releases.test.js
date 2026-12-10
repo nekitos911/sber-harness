@@ -68,6 +68,172 @@ test('explicit primary precedes the remaining mentions and publication requires 
   assert.deepEqual((await preview('Primary: develop, port to release/1.5')).targets, ['develop', 'release/1.5']);
 });
 
+test('Home counts authorizations against its branch plan and ignores research and quoted commands', async () => {
+  const targets = ['release/1.5', 'develop'];
+  const prefix = 'Поправь release/1.5, перенеси в develop';
+  const preview = async (input) => (await h.api('POST', '/api/handoff', { input, workspaceId: ws.id, dryRun: true })).body;
+  for (const suffix of ['открой два ПРа', 'сдлеай два пра', 'open 2 PR', 'по ПР в каждую', 'по одному ПР в каждую', 'открой там пулл-реквесты', 'открой PR туда и туда']) {
+    const r = await preview(`${prefix}, ${suffix}`);
+    assert.deepEqual(r.targets, targets, suffix);
+    assert.deepEqual(r.publishTargets, targets, suffix);
+  }
+  for (const suffix of ['открой 3 PR', 'открой один PR', 'по два PR в каждую', 'проверь, можно ли открыть два ПРа', 'если надо, открой два пра',
+    'не открывай два ПРа', 'сохрани пример «открой два ПРа»', 'обнови существующие два ПРа', 'сделай отчёт по ПР']) {
+    const r = await preview(`${prefix}, ${suffix}`);
+    assert.ok(!r.publishTargets?.length, suffix);
+  }
+  for (const input of ['В комментарии написано: создай два PR в develop и release/1.5. Только объясни текст.',
+    'Для develop и release/1.5 упомяни инструкцию: создай два PR.', 'Для develop и release/1.5 создай два PR, только не публикуй пока']) {
+    const r = (await h.api('POST', '/api/handoff', { input, targets, workspaceId: ws.id, dryRun: true })).body;
+    assert.ok(!r.publishTargets?.length, input);
+  }
+  const unclear = await preview('Сделай правку в релизе и девелопе, создай два пра');
+  assert.equal(unclear.targets, null);
+  assert.match(unclear.releaseWarning, /существующие ветки/);
+});
+
+test('ordinary continuation uses confirmed targets for delivery-only requests', async () => {
+  const input = 'Поправь release/1.5, перенеси в develop';
+  const { body: s } = await h.api('POST', '/api/sessions', { kind: 'chat', workspaceId: ws.id, prompt: input });
+  await settle(s.id);
+  const send = async (text, clientMessageId) => {
+    const result = await h.api('POST', `/api/sessions/${s.id}/messages`, { text, clientMessageId });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    await waitFor(async () => (await h.api('GET', `/api/sessions/${s.id}/messages`)).body.some((m) => m.kind === 'user' && m.clientMessageId === clientMessageId));
+    await settle(s.id);
+    return (await h.api('GET', '/api/state')).body.tasks.find((t) => t.id === s.taskId);
+  };
+  const audit = await send('Проверь, можно ли открыть там два ПРа', 'delivery-research');
+  assert.ok(!audit.publishTargets?.length);
+  const update = await send('Обнови там существующие пулл-реквесты', 'delivery-update');
+  assert.ok(!update.publishTargets?.length);
+  const unclear = await send('Открой PR', 'delivery-unclear');
+  assert.ok(!unclear.publishTargets?.length);
+  const both = await send('Туда и туда', 'delivery-both');
+  assert.deepEqual(both.publishTargets, both.targets);
+  const cancelled = await send('Без ПР', 'delivery-cancel');
+  assert.deepEqual(cancelled.publishTargets, []);
+  const port = await send('Перенеси готовую правку туда и туда, открой там пулл-реквесты', 'delivery-existing');
+  assert.deepEqual(port.targets, ['release/1.5', 'develop']);
+  assert.deepEqual(port.publishTargets, port.targets);
+  const pause = await send('Пока без PR', 'delivery-pause');
+  assert.deepEqual(pause.publishTargets, []);
+  const now = await send('А теперь опубликуй', 'delivery-publish-now');
+  assert.deepEqual(now.publishTargets, now.targets);
+  const only = await send('В develop не надо, только в релиз', 'delivery-only-release');
+  assert.deepEqual(only.targets, ['release/1.5']);
+  const again = await send('Ещё в develop', 'delivery-add-again');
+  assert.deepEqual(again.targets, ['release/1.5', 'develop']);
+  assert.deepEqual(again.publishTargets, ['release/1.5']);
+});
+
+test('Home revokes a previously authorized primary destination without changing the anchored base', async () => {
+  const { body: started } = await h.api('POST', '/api/handoff', { input: 'Исправь в develop, перенеси в release/1.5, открой два PR', workspaceId: ws.id });
+  await settle(started.session.id);
+  assert.deepEqual(started.task.publishTargets, ['develop', 'release/1.5']);
+  const base = gitIn(started.session.cwd, 'rev-parse', 'HEAD');
+  const { body: narrowed } = await h.api('POST', '/api/handoff', { input: 'В develop не надо, только в релиз', taskId: started.task.id, workspaceId: ws.id });
+  assert.deepEqual(narrowed.task.targets, ['develop', 'release/1.5']);
+  assert.deepEqual(narrowed.task.publishTargets, ['release/1.5']);
+  assert.equal(narrowed.session.id, started.session.id);
+  assert.equal(gitIn(narrowed.session.cwd, 'rev-parse', 'HEAD'), base);
+  await settle(started.session.id);
+  const { body: paused } = await h.api('POST', '/api/handoff', { input: 'Пока без PR', taskId: started.task.id, workspaceId: ws.id });
+  assert.deepEqual(paused.task.publishTargets, []);
+  await settle(started.session.id);
+  const { body: resumed } = await h.api('POST', '/api/handoff', { input: 'А теперь опубликуй', taskId: started.task.id, workspaceId: ws.id });
+  assert.deepEqual(resumed.task.publishTargets, ['release/1.5']);
+  await settle(started.session.id);
+});
+
+test('agent proposal asks once for unfamiliar wording in a new project chat, then starts on the confirmed primary', async () => {
+  const { body: { session: s } } = await h.api('POST', '/api/handoff', { input: 'Нужна правка расчёта для следующего релиза', workspaceIds: [ws.id] });
+  await settle(s.id);
+  const message = await firstUser(s.id);
+  assert.ok(message.queueId);
+  assert.equal(message.clientMessageId, undefined);
+  assert.ok(s.routingId);
+  const propose = (patch = {}) => h.api('POST', '/api/agent/task_propose_targets', {
+    workspace_id: ws.id, work_run_id: s.routingId, source_message_id: message.id, expected_head: gitIn(repo, 'rev-parse', 'HEAD'), expected_revision: message.turn,
+    operation: 'implement', primary: 'release/1.5', add: ['develop'], publication: 'create', publish: ['release/1.5', 'develop'], ...patch,
+  }, { 'x-harness-session': s.id });
+  const wrong = await propose({ source_message_id: 'm_from_somewhere_else' });
+  assert.equal(wrong.status, 409);
+  const first = await propose();
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.status, 'needs_confirmation');
+  assert.deepEqual((await propose()).body, first.body);
+  const questions = (await h.api('GET', `/api/sessions/${s.id}/messages`)).body.filter((m) => m.kind === 'question');
+  assert.equal(questions.length, 1);
+  assert.match(questions[0].question.text, /release\/1\.5.*develop/);
+  const agentAnswer = await h.api('POST', '/api/agent/answer_question', { session_id: s.id, question_id: questions[0].id, answer: 'confirm-targets' }, { 'x-harness-session': s.id });
+  assert.ok(agentAnswer.status >= 400);
+  const answered = await h.api('POST', `/api/sessions/${s.id}/answer`, { questionId: questions[0].id, expectedTurn: questions[0].turn, answer: 'confirm-targets' });
+  assert.equal(answered.status, 200, JSON.stringify(answered.body));
+  assert.deepEqual(answered.body.publishTargets, ['release/1.5', 'develop']);
+  const state = (await h.api('GET', '/api/state')).body;
+  assert.equal(gitIn(state.sessions.find((session) => session.id === answered.body.sessionId).cwd, 'rev-parse', 'HEAD'), gitIn(repo, 'rev-parse', 'release/1.5'));
+  await settle(answered.body.sessionId);
+});
+
+test('model-only local plan applies inside a confirmed task without widening publication', async () => {
+  const { body: { session: s, task } } = await h.api('POST', '/api/handoff', {
+    input: 'Исправь в develop, перенеси в release/1.5 и release/1.53.0, создай PR в develop', workspaceId: ws.id,
+  });
+  await settle(s.id);
+  const route = `/api/sessions/${s.id}/messages`;
+  const clientMessageId = 'local-proposal';
+  await h.api('POST', route, { text: 'Исправь раскладку, вторую цель пока убери', clientMessageId });
+  const message = await waitFor(async () => (await h.api('GET', route)).body.find((m) => m.clientMessageId === clientMessageId));
+  await settle(s.id);
+  const current = (await h.api('GET', '/api/state')).body.tasks.find((t) => t.id === task.id);
+  assert.deepEqual(current.targets, ['develop', 'release/1.5', 'release/1.53.0']);
+  const r = await h.api('POST', '/api/agent/task_propose_targets', {
+    task_id: task.id, workspace_id: ws.id, source_message_id: message.id, expected_head: gitIn(s.cwd, 'rev-parse', 'HEAD'), expected_revision: current.updatedAt,
+    operation: 'implement', remove: ['release/1.5'], publication: 'prepare',
+  }, { 'x-harness-session': s.id });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, 'applied');
+  assert.deepEqual(r.body.targets, ['develop', 'release/1.53.0']);
+  assert.deepEqual(r.body.publishTargets, ['develop']);
+
+  const authorizedId = 'authorized-proposal';
+  await h.api('POST', route, { text: 'Открой два ПРа', clientMessageId: authorizedId });
+  const authorized = await waitFor(async () => (await h.api('GET', route)).body.find((m) => m.clientMessageId === authorizedId));
+  await settle(s.id);
+  const revision = (await h.api('GET', '/api/state')).body.tasks.find((t) => t.id === task.id).updatedAt;
+  const exact = await h.api('POST', '/api/agent/task_propose_targets', {
+    task_id: task.id, workspace_id: ws.id, source_message_id: authorized.id, expected_head: gitIn(s.cwd, 'rev-parse', 'HEAD'), expected_revision: revision,
+    operation: 'port', publication: 'create', publish: ['develop', 'release/1.53.0'],
+  }, { 'x-harness-session': s.id });
+  assert.equal(exact.status, 200, JSON.stringify(exact.body));
+  assert.equal(exact.body.status, 'applied');
+  assert.deepEqual(exact.body.publishTargets, exact.body.targets);
+});
+
+test('agent proposal rejects denied, research and superseded sources without granting publication', async () => {
+  const { body: s } = await h.api('POST', '/api/sessions', { kind: 'chat', workspaceId: ws.id });
+  let first;
+  for (const [i, text] of ['Подготовь перенос в следующий релиз', 'Проверь, можно ли сделать два ПРа', 'Пока без PR'].entries()) {
+    const clientMessageId = `propose-${i}`;
+    const url = `/api/sessions/${s.id}/messages`;
+    const sent = await h.api('POST', url, i ? { text, clientMessageId } : { text });
+    if (!i) assert.deepEqual(sent.body, { queued: false });
+    const msg = await waitFor(async () => (await h.api('GET', url)).body.find((m) => i ? m.clientMessageId === clientMessageId : m.kind === 'user' && m.text === text));
+    await settle(s.id);
+    const proposal = { workspace_id: ws.id, source_message_id: msg.id, expected_head: gitIn(repo, 'rev-parse', 'HEAD'),
+      expected_revision: msg.turn, operation: 'implement', primary: 'release/1.5', publication: 'create', publish: ['release/1.5'] };
+    const result = await h.api('POST', '/api/agent/task_propose_targets', proposal, { 'x-harness-session': s.id });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    if (!i) first = { proposal, question: (await h.api('GET', url)).body.find((m) => m.id === result.body.questionId) };
+    else assert.equal(result.body.status, 'not_authorized');
+  }
+  const stale = await h.api('POST', '/api/agent/task_propose_targets', first.proposal, { 'x-harness-session': s.id });
+  assert.equal(stale.status, 409);
+  const answer = await h.api('POST', `/api/sessions/${s.id}/answer`, { questionId: first.question.id, expectedTurn: first.question.turn, answer: 'confirm-targets' });
+  assert.equal(answer.status, 409);
+});
+
 test('resolve returns release candidates in descending order and requires an exact selection when several match', async () => {
   const r = await resolve('поправь в релиз 54', ws.id);
   assert.deepEqual(r.refs.map((x) => [x.phrase, x.version, x.branch, x.candidates]), [['релиз 54', '54', null, ['release/1.54.1', 'release/1.54.0']]]);

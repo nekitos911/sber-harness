@@ -89,7 +89,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       else for (let i=0; i<200 && !fs.existsSync(file); i++) await new Promise(resolve=>setTimeout(resolve,50));
       if (fs.existsSync(file)) for (const [i,event] of JSON.parse(fs.readFileSync(file, 'utf8')).entries()) {
         row({type:'tool_use',tool_name:event.tool,tool_id:'fixture-tool-'+i,parameters:event.input});
-        row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',output:event.output});
+        if (!event.pending) row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',output:event.output});
       }
       if (manual) await waitForFile(file + '.done');
       else await new Promise(resolve=>setTimeout(resolve,650));
@@ -960,7 +960,9 @@ test('a matching shell result from a different tree cannot prove the current can
   assert.equal((await s.finish()).status, 409);
 });
 
-test('a native DAG writer in a new repo verifies observations without executing a discovered script on the server', async t => {
+for (const restartAfterVerify of [false, true]) test(restartAfterVerify
+  ? 'a native DAG writer restores a verified attempt after losing its verification reply'
+  : 'a native DAG writer in a new repo verifies observations without executing a discovered script on the server', async t => {
   const s = await setup(t, { probeFixture: 'manual' });
   const marker = path.join(s.projects, 'unapproved-script-ran');
   fs.writeFileSync(path.join(s.a, 'package.json'), JSON.stringify({ scripts: { test: `node -e "require('node:fs').writeFileSync('${marker.replaceAll('\\', '\\\\')}', 'unexpected')"` } }));
@@ -1006,12 +1008,44 @@ test('a native DAG writer in a new repo verifies observations without executing 
     assert.equal(registered.status, 200, JSON.stringify(registered.body));
   }
   const probeGate = path.join(s.gate, worker.id + '-1');
-  fs.writeFileSync(probeGate + '.tmp', JSON.stringify([targetOutput(true)]));
+  fs.writeFileSync(probeGate + '.tmp', JSON.stringify([targetOutput(true),
+    ...(restartAfterVerify ? [{ tool: 'workflow_verify', input: { id: begin.body.id }, pending: true }] : [])]));
   fs.renameSync(probeGate + '.tmp', probeGate);
   const evidence = await waitFor(async () => (await s.messages(worker.id)).find((message) =>
     message.turn === 1 && message.tool?.name === targetProbe.tool && message.tool.status === 'ok'));
+  if (restartAfterVerify) {
+    await waitFor(async () => (await s.messages(worker.id)).some(message => message.tool?.name === 'workflow_verify' && message.tool.status === 'running'));
+  }
   const verified = await s.tool(worker.id, 'workflow_verify', { id: begin.body.id, outcome: 'passed', items: ids.map((id) => ({ id, evidence: [evidence.id] })) });
   assert.equal(verified.body.trust, 'observed-tools', JSON.stringify(verified.body));
+  if (restartAfterVerify) {
+    const live = await s.session(worker.id);
+    await s.h.srv.close();
+    try { process.kill(live.pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    const file = path.join(s.h.dataDir, 'db.json');
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(disk.sessions.find(chat => chat.id === worker.id), { pid: null, pidStartedAt: null, turnClosing: false, queue: [] });
+    (disk.headlessInFlight ||= {})[worker.id] ??= { stage: 'dispatching', turn: evidence.turn, items: [] };
+    fs.writeFileSync(file, JSON.stringify(disk));
+    const restored = await startServer({ port: 0, dataDir: s.h.dataDir, configFile: s.h.configFile,
+      configOverrides: { ...s.configOverrides, recovery: { autoResume: true } } });
+    const api = async (tail, method = 'GET', body) => (await fetch(restored.url + tail, { method,
+      headers: { 'x-harness-token': restored.token, 'x-harness-session': worker.id, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) })).json();
+    try {
+      const resumed = await waitFor(async () => (await api('/api/sessions/' + worker.id + '/messages'))
+        .find(message => message.clientMessageId === `plan-continue-${worker.plan.attemptId}-${worker.id}`), {
+        what: 'the known verification result allows a continuation',
+      });
+      assert.match(resumed.text, /Критерии workflow/);
+      assert.equal((await api('/api/state')).sessions.find(chat => chat.id === worker.id).nativeWorkflow.phase, 'verified');
+      assert.equal(fs.existsSync(marker), false);
+    } finally {
+      for (const chat of (await api('/api/state')).sessions.filter(chat => chat.pid)) await api('/api/sessions/' + chat.id + '/stop', 'POST');
+      await restored.close();
+    }
+    return;
+  }
   const done = await s.tool(worker.id, 'worker_done', { attemptId: worker.plan.attemptId, criteria: ['Keep TTL'], status: 'done', summary: 'Verified' });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   assert.equal((await s.session(worker.id)).turnCount, evidence.turn);

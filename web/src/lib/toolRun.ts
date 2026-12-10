@@ -74,7 +74,8 @@ export function shellDetails(tool: ToolCall): { output: string; status: ToolCall
     } catch { /* ordinary tool output */ }
   }
   const code = tool.exitCode ?? (confirmed && confirmed[4] !== '(none)' ? Number(confirmed[4]) : structured.exitCode)
-  const duration = tool.durationMs ?? structured.durationMs
+  const duration = typeof structured.durationMs === 'number' && Number.isFinite(structured.durationMs) && structured.durationMs >= 0
+    ? structured.durationMs : tool.durationMs
   const exitCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
   const durationMs = typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : undefined
   const result = confirmed ? [confirmed[2], confirmed[3] === '(none)' ? '' : confirmed[3]].filter(Boolean).join('\n')
@@ -160,7 +161,7 @@ export const isMcpStatus = (text: string) => /(^|·\s*)MCP:\s*\S/.test(text.trim
 /** Older transcripts have no systemInfo tag. Match only the original startup-note formats. */
 export function isChatTechnicalNote(m: Pick<Message, 'kind' | 'text' | 'systemInfo'>) {
   if (m.kind !== 'system') return false
-  return !!m.systemInfo || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
+  return !!m.systemInfo || m.text.startsWith('Разрешено автоматически: ') || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
     /^План:\r?\n(?:✓ [^\r\n]+(?:\r?\n✓ [^\r\n]+)*)?$/u.test(m.text) ||
     /^WorkRun [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\. (?:Сначала нужна проверка цели и репозитория|Задание явно охватывает несколько зарегистрированных репозиториев)\.$/iu.test(m.text)
 }

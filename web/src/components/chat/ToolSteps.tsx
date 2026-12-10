@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, Eye, LoaderCircle, Pencil, Plug, Search, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, Brain, Check, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs } from '../../api'
 import { openSession, useFeature } from '../../store'
 import { basename } from '../../lib/format'
@@ -19,7 +19,7 @@ export function longDur(ms: number) {
   if (s < 60) return `${s} с`
   const m = Math.floor(s / 60)
   if (m < 60) return s % 60 ? `${m} мин ${s % 60} с` : `${m} мин`
-  return `${Math.floor(m / 60)} ч ${m % 60} мин`
+  return m % 60 ? `${Math.floor(m / 60)} ч ${m % 60} мин` : `${Math.floor(m / 60)} ч`
 }
 
 /** A thought, folded: «Размышлял 11 с» (live while thinking); the text is one click away. */
@@ -141,8 +141,10 @@ export function ToolStep({ m, standalone = false }: { m: Message; standalone?: b
           <span className="step-icon" aria-hidden>{running ? <LoaderCircle className="spinner" /> : icon}</span>
           <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{text}</span>
           <span className="step-meta">
+            {t.autoApproved && <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>}
             <span className={status === 'error' && exitCode === undefined ? 'step-status' : 'sr-only'} data-status={status}>{STATUS[status]}</span>
-            {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>Код {exitCode}</span>}
+            {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
+            {exitCode !== undefined && duration && <span aria-hidden>·</span>}
             {duration && <span className="num">{duration}</span>}
             {status === 'ok' && exitCode === undefined && <Check className="step-check" aria-hidden />}
           </span>

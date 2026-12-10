@@ -125,12 +125,12 @@
 .tool.tool-run > .disclosure-head { height: auto; min-height: 28px; }
 .tool-run > .disclosure-head .disclosure-toggle { display: flex; align-items: center; gap: 6px; min-height: 26px; height: auto; min-width: 0; }
 .tool-run-overview { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; min-width: 0; padding-block: 4px; }
-.tool-run-text { color: var(--ink-2); overflow-wrap: anywhere; }
+.tool-run-text { color: var(--ink-3); font-weight: 400; overflow-wrap: anywhere; }
 .tool-run-fail { color: var(--lamp-fail); font-size: 11.5px; white-space: nowrap; }
 .tool-run-preview { flex: 0 1 auto; min-width: 0; max-width: 42%; color: var(--ink-3); font-family: var(--font-mono); font-size: 11.5px; }
 .tool.tool-run > .disclosure-head .chev { opacity: 0.65; }
 .tool.tool-run > .disclosure-head:hover { background: transparent; }
-.tool-run > .disclosure-head:hover .tool-run-text, .step > .disclosure > .disclosure-head:hover .step-text { color: var(--ink); }
+.tool-run > .disclosure-head:hover .tool-run-text, .step > .disclosure > .disclosure-head:hover .step-text { color: var(--ink-2); }
 .tool-run > .collapse { transition: none; }
 .tool-run > .collapse[data-open="true"] > div { animation: fade-in 130ms ease-out; }
 @media (prefers-reduced-motion: reduce) {
@@ -413,11 +413,13 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .step-icon svg { width: 13px; height: 13px; }
 .step-icon svg.spinner { color: var(--lamp-run); }
 .step[data-error] .step-icon { color: var(--lamp-fail); }
-.step-text { flex: 1; min-width: 0; text-align: left; }
+.step-text { flex: 1; min-width: 0; text-align: left; color: var(--ink-2); }
 .step-text.step-command, .tool-run-preview.step-command { white-space: pre-wrap; overflow-wrap: anywhere; text-overflow: clip; }
 .step-text .mono { font-size: 11.5px; }
 .step-meta { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 0 7px; color: var(--ink-3); font-size: 11px; }
 .step-meta .num { white-space: nowrap; }
+.step-approval { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; color: color-mix(in srgb, var(--full-access) 65%, var(--ink-3)); }
+.step-approval svg { display: block; width: 100%; height: 100%; }
 .step-status { text-align: right; }
 .step-check { flex: none; width: 12px; height: 12px; color: var(--ink-3); }
 .step-exit[data-failed] { color: var(--lamp-fail); }

@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { git, isAncestor, remoteInfo, startPoint, status } from './git.js';
 import { gitIdentity } from './work-routing.js';
 import { samePath } from './workspace-paths.js';
-import { candidateEvidence } from './orchestration-evidence.js';
+import { candidateEvidence, makeEvidenceProbe, outcomeOfProbes } from './orchestration-evidence.js';
 import { runCheck } from './checks.js';
 import { createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
 import { reconcileMutation, runMutation } from './integrations/mutations.js';
@@ -13,13 +13,15 @@ const refHead = async (cwd, ref) => (await git(cwd, ['rev-parse', '--verify', re
 const sameRow = (a, b) => a.repoId === b.repoId && a.target === b.target && a.fingerprint === b.fingerprint;
 const acceptedPr = (pr, row) => (pr?.state === 'open' || pr?.state === 'merged') &&
   pr.head === row.head && pr.base === row.target && pr.repoId === row.repoId;
+const infrastructure = ({ code, timedOut }) => timedOut || code == null || [126, 127, 9009].includes(code);
 
-export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkFor, recordCheck, capture, port, savePort, prefill, approved, complete }) {
+export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkFor, recordCheck, capture, port, savePort, prefill, approved, complete,
+  verificationPolicy, dispatchRepair, dispatchVerifier, commitRepair, reportSourceRepair }) {
   const records = store.db.targetDeliveries ||= {};
-  const running = new Map(), starting = new Map(), finishing = new Set(), publishing = new Set();
+  const running = new Map(), starting = new Map(), finishing = new Set(), publishing = new Set(), settling = new Set();
   const selectionOf = (task) => JSON.stringify([task.workspaceId, task.branch, task.targets, task.publishTargets ?? [],
     task.description, task.sourceSnapshot?.digest ?? null]);
-  const active = (task, run) => records[task.id] === run && tasks.find(task.id) === task &&
+  const active = (task, run) => !run.sourceRepair && records[task.id] === run && tasks.find(task.id) === task &&
     task.assigneeSessionId === run.owner && !!sessions.find(run.owner) && !sessions.find(run.owner)?.stopping &&
     sessions.find(run.owner)?.status !== 'stopped' &&
     selectionOf(task) === run.selection && approved(task, run);
@@ -55,28 +57,86 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     }
     return snapshot;
   }
-  const liveCheck = (row) => {
+  const liveCheck = (task, run, row) => {
     const command = checkFor(row.workspaceId);
-    return command && row.check?.state === 'passed' && row.check.head === row.head && row.check.commandDigest === digest(command);
+    if (row.check?.state !== 'passed' || row.check.head !== row.head) return false;
+    if (row.check.method === 'observations') {
+      const policy = verificationPolicy(task, run, row);
+      return !!policy?.key && row.check.policy === policy.key && (!command || row.check.commandDigest === digest(command));
+    }
+    return !!command && row.check.commandDigest === digest(command) && !verificationPolicy(task, run, row)?.reviewRequired;
   };
-  async function assertChecked(row) {
-    if (!liveCheck(row) || (await localState(row)).fingerprint !== row.check.fingerprint) fail('Нет актуальной проверки точного HEAD цели');
+  async function assertChecked(task, run, row) {
+    if (!liveCheck(task, run, row) || (await localState(row)).fingerprint !== row.check.fingerprint) fail('Нет актуальной проверки точного HEAD цели');
+  }
+  async function queueRepair(task, run, source, row, retry) {
+    if (row.primary || row.check?.failure !== 'unclassified' || row.repair?.state === 'source') return;
+    await assertSource(task, run, source);
+    await localState(row);
+    let repair = row.repair;
+    if (!(repair?.head === row.head && repair.state === 'pending' &&
+        !(retry && ['completed', 'cancelled'].includes(sessions.readDelivery(repair.worker, repair.id)?.receipt?.state)))) {
+      if (repair?.head === row.head && !retry) return;
+      const round = (repair?.round ?? 0) + 1;
+      if (round >= (config.checks?.maxRounds ?? 2)) return;
+      repair = { id: randomUUID(), head: row.head, round, state: 'pending', worker: repair?.worker ?? row.portWorkerId ?? null };
+      savePort(task, { ...row, repair });
+    }
+    await dispatchRepair(task, run, row, repair, (sid) => {
+      const current = rowFor(task, source, row.target);
+      if (!active(task, run) || current?.repair?.id !== repair.id) fail('Попытка доработки цели изменилась');
+      savePort(task, { ...current, repair: { ...repair, worker: sid } });
+    });
+  }
+  async function queueVerifier(task, run, source, row, policy, retry, command = null) {
+    if (!policy?.key) return false;
+    const snapshot = await localState(row);
+    if (row.primary && policy.sourceProof && !command) {
+      savePort(task, { ...row, check: { state: 'passed', method: 'observations', head: row.head,
+        fingerprint: snapshot.fingerprint, policy: policy.key, at: Date.now() } });
+      return true;
+    }
+    let attempt = row.verifier;
+    if (attempt?.head !== row.head || attempt.policy !== policy.key || attempt.command !== command || (retry && attempt.state !== 'pending')) {
+      attempt = { id: randomUUID(), head: row.head, fingerprint: snapshot.fingerprint, policy: policy.key, state: 'pending', command, at: Date.now() };
+      savePort(task, { ...row, verifier: attempt, check: { ...row.check, state: 'awaiting', head: row.head, reason: 'Ожидается доказательство проверяющего на точном снимке цели.' } });
+    }
+    if (attempt.state !== 'pending') return false;
+    await dispatchVerifier(task, run, row, attempt, policy, (sid) => {
+      const current = rowFor(task, source, row.target);
+      if (!active(task, run) || current?.verifier?.id !== attempt.id) fail('Проверяющая попытка изменилась');
+      savePort(task, { ...current, verifier: { ...attempt, worker: sid } });
+    });
+    return false;
   }
   async function checkTarget(task, run, source, row, retry) {
     if (!row || row.status !== 'clean') return false;
-    if (liveCheck(row)) {
-      try { await assertChecked(row); return true; }
+    if (liveCheck(task, run, row)) {
+      try { await assertChecked(task, run, row); return true; }
       catch (error) {
         savePort(task, { ...row, check: { ...row.check, state: 'stale', reason: error.message } });
         return false;
       }
     }
     const command = checkFor(row.workspaceId);
-    if (!command) {
-      savePort(task, { ...row, check: { state: 'awaiting', head: row.head, reason: 'Настройте «Проверку перед готово» для проекта и повторите проверку.' } });
+    const policy = verificationPolicy(task, run, row);
+    if (row.repair?.state === 'pending') {
+      await queueRepair(task, run, source, row, retry);
       return false;
     }
-    if (!retry && row.check && ['interrupted', 'failed'].includes(row.check.state) && row.check.commandDigest === digest(command)) return false;
+    if (!command) {
+      if (policy?.key) return queueVerifier(task, run, source, row, policy, retry);
+      savePort(task, { ...row, check: { state: 'awaiting', head: row.head,
+        reason: policy?.reason ?? 'Настройте «Проверку перед готово» для проекта и повторите проверку.' } });
+      return false;
+    }
+    if (row.verifier?.command === command && row.verifier.head === row.head && policy?.reviewRequired) {
+      return queueVerifier(task, run, source, row, policy, retry, command);
+    }
+    if (!retry && row.check && ['interrupted', 'failed'].includes(row.check.state) && row.check.commandDigest === digest(command)) {
+      await queueRepair(task, run, source, row, false);
+      return false;
+    }
     const check = { state: 'running', command, commandDigest: digest(command), head: row.head };
     savePort(task, { ...row, check });
     store.commitDb?.();
@@ -93,9 +153,16 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         return { ...result, fingerprint: before.fingerprint };
       });
       if (!valid()) return false;
-      const observed = { ...check, ...outcome, state: outcome.ok ? 'passed' : 'failed', at: Date.now() };
-      savePort(task, { ...rowFor(task, source, row.target), check: observed });
+      const failure = outcome.ok ? null : infrastructure(outcome) ? 'infrastructure' : 'unclassified';
+      const observed = { ...check, ...outcome, failure, state: outcome.ok ? 'passed' : 'failed', at: Date.now() };
+      const current = savePort(task, { ...rowFor(task, source, row.target), check: observed });
       recordCheck?.(row.workspaceId, { cwd: row.cwd, command, scope: 'worktree', ...observed });
+      if (!outcome.ok) await queueRepair(task, run, source, current, retry);
+      if (outcome.ok && policy?.reviewRequired) {
+        if (policy.key) return queueVerifier(task, run, source, current, policy, retry, command);
+        savePort(task, { ...current, check: { ...observed, state: 'awaiting', reason: policy.reason } });
+        return false;
+      }
       return outcome.ok;
     } catch (error) {
       if (valid()) savePort(task, { ...rowFor(task, source, row.target), check: { ...check, state: 'stale', reason: error.message } });
@@ -125,7 +192,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     return { head: refs.get('refs/heads/' + row.branch), base: refs.get('refs/heads/' + row.target) };
   }
   const exactRemote = (row, refs) => refs.head === row.head && refs.base === (row.targetBase ?? row.base);
-  async function observePr(task, source, row, remote, ref) {
+  async function observePr(task, run, source, row, remote, ref) {
     const index = ref?.index ?? prIndex(ref?.url);
     if (!index) fail('Сервис не подтвердил номер PR для цели');
     const provider = config.integrations.pr.server;
@@ -142,7 +209,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     if (pull.state === 'open' && !exactRemote(row, refs)) fail('Ветки PR в origin больше не соответствуют проверенному снимку');
     if (pull.state === 'merged' && !refs.base) fail('Целевая ветка слитого PR отсутствует в origin');
     if (await originUrl(row.cwd) !== remote.origin) fail('origin цели изменился');
-    await assertChecked(row);
+    await assertChecked(task, run, row);
     await sourceState(source);
     const proof = { head, base: row.target, state: pull.state, url: pull.html_url || ref.url, index,
       repo: remote.repo, origin: remote.origin, repoId: row.repoId, provider, reason: null };
@@ -157,14 +224,14 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       for (const target of run.targets) {
         const row = rowFor(task, source, target);
         if (row?.status !== 'clean') fail('Ожидается перенос в ' + target);
-        await assertChecked(row);
+        await assertChecked(task, run, row);
         if (checksOnly || !required(run, target)) continue;
         if (refresh && row.pull?.index) {
           const remote = await configuredOrigin(row.cwd);
           if (remote.repo !== row.pull.repo || remote.origin !== row.pull.origin || row.pull.provider !== config.integrations.pr.server) {
             fail('origin или SourceControl цели изменился');
           }
-          await observePr(task, source, row, remote, row.pull);
+          await observePr(task, run, source, row, remote, row.pull);
         } else if (!acceptedPr(row.pull, row)) fail('Ожидается подтверждённый PR в ' + target);
       }
     }
@@ -202,7 +269,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
             try {
               row = await sessions.integrationExecution(sessions.find(run.owner), 'delivery-port:' + task.id + ':' + source.repoId + ':' + target, valid, async () => {
                 await assertSource(task, run, source);
-                await assertChecked(rowFor(task, source, primary));
+                await assertChecked(task, run, rowFor(task, source, primary));
                 return port(task, target, { manifest: source.manifest }, sessions.find(run.owner));
               });
             } catch (error) {
@@ -239,6 +306,26 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     return work;
   }
   const launch = (task, run, retry) => { void process(task, run, retry); };
+  function assigned(actor, id, key, closed = false) {
+    const task = actor.taskId && tasks.find(actor.taskId);
+    const run = task && records[task.id];
+    if (!run || !active(task, run) || actor.archived || !closed && (actor.stopping || actor.status === 'stopped')) fail('Нет активной попытки цели');
+    for (const source of run.sources) {
+      for (const target of run.targets) {
+        const row = rowFor(task, source, target);
+        const attempt = row?.[key];
+        if (attempt?.id === id && attempt.worker === actor.id && attempt.head === row.head && samePath(actor.cwd, row.cwd)) {
+          return { task, run, source, row, attempt };
+        }
+      }
+    }
+    fail('Попытка принадлежит другому исполнителю или цели');
+  }
+  function patchAttempt({ task, run, source, row, attempt }, key, patch, changes) {
+    const current = rowFor(task, source, row.target);
+    if (!active(task, run) || current?.[key]?.id !== attempt.id || current.head !== row.head) fail('Попытка цели изменилась');
+    return savePort(task, { ...current, ...changes, [key]: { ...current[key], ...patch } });
+  }
   const delivery = {
     start(task, worker, evidence, completion) {
       if (starting.has(task.id)) return starting.get(task.id);
@@ -255,6 +342,8 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         const run = { owner: worker.id, targets: [...task.targets], publishTargets: [...(task.publishTargets ?? [])], selection, sources, completion };
         if (task.assigneeSessionId !== worker.id) fail('Сессия больше не владеет задачей');
         const existing = records[task.id];
+        if (existing?.sourceRepair && existing.sources.some((prior) => sources.some((next) => next.repoId === prior.repoId && next.head === prior.head) &&
+            prior.repoId === existing.sourceRepair.repoId)) fail('Общий дефект ожидает проверенного исправления в оригинале');
         if (existing?.owner === worker.id && existing.selection === selection &&
             JSON.stringify(existing.sources) === JSON.stringify(sources)) {
           if (existing.completion.nativeId !== completion.nativeId || existing.completion.reviewAttempt !== completion.reviewAttempt) {
@@ -300,6 +389,97 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       if (current) void current.finally(() => active(task, run) && launch(task, run, false));
       else launch(task, run, false);
     },
+    async repairReport(actor, args) {
+      const previous = tasks.find(actor.taskId)?.ports.findLast((row) => row.repair?.id === args.repairId && row.repair?.worker === actor.id)?.repair;
+      if (previous && ['applied', 'source', 'infrastructure', 'failed'].includes(previous.state)) {
+        return { ok: true, duplicate: true, state: previous.state };
+      }
+      const context = assigned(actor, args.repairId, 'repair');
+      const { task, run, source, row, attempt } = context;
+      if (attempt.state !== 'pending' || settling.has(attempt.id)) return { ok: true, duplicate: true, state: attempt.state };
+      const receipt = sessions.readDelivery(actor.id, attempt.id)?.receipt;
+      if (!actor.turnCount || !receipt || ['queued', 'cancelled', 'unknown_delivery'].includes(receipt.state)) fail('Доработка цели ещё не началась');
+      const scope = args.repairScope;
+      if (!['target', 'source', 'infrastructure'].includes(scope)) fail('Укажите область дефекта: target, source или infrastructure');
+      settling.add(attempt.id);
+      try {
+        await assertSource(task, run, source);
+        const valid = () => assigned(actor, attempt.id, 'repair').attempt.state === 'pending';
+        if (scope === 'target' && args.status === 'done') {
+          const result = await commitRepair(task, run, row, valid, (head) => patchAttempt(context, 'repair',
+            { state: 'applied', resultHead: head, summary: args.summary }, { head, check: null, verifier: null, alreadyPresent: false }));
+          if (!result) fail('Нет подтверждённых изменений для исправления цели');
+          delivery.portSettled(task);
+          return { ok: true, state: 'targets_pending' };
+        }
+        if (scope !== 'target') await localState(row);
+        patchAttempt(context, 'repair', { state: scope === 'target' ? 'failed' : scope, summary: args.summary },
+          scope === 'infrastructure' ? { check: { ...row.check, failure: 'infrastructure' } } : {});
+        if (scope === 'source') {
+          invalidate(task, run, 'Исполнитель цели подтвердил общий дефект. Нужна повторная приёмка оригинала.');
+          run.sourceRepair = { id: 'source-' + attempt.id, target: row.target, repoId: row.repoId, head: row.head, summary: args.summary };
+          store.commitDb?.();
+          reportSourceRepair(task, run, row);
+        }
+        return { ok: true, state: scope === 'target' ? 'failed' : scope };
+      } finally { settling.delete(attempt.id); }
+    },
+    expect(actor, args) {
+      const context = assigned(actor, args.id, 'verifier');
+      const { task, run, row, attempt } = context;
+      const policy = verificationPolicy(task, run, row);
+      const requirement = policy?.requirements.find((item) => item.id === args.requirementId);
+      if (attempt.state !== 'pending' || attempt.policy !== policy?.key || !requirement) fail('Нет актуального критерия для этой цели');
+      if (!/^(?:read_file|run_shell_command|shell|exec)$/i.test(args.tool) ||
+          /(?:openspec[\/]|\bopenspec(?:\.cmd)?\s+validate\b)/i.test(JSON.stringify(args.input))) fail('Требуется наблюдение реализации в рабочем дереве цели');
+      const probe = makeEvidenceProbe(args, requirement.key, actor, sessions.messages(actor.id), row.cwd);
+      if (!probe?.lease) fail('Укажите точный вызов и проверяемое значение требования');
+      const probes = attempt.probes ?? {};
+      if (Object.keys(probes).length >= 120 && !probes[probe.key]) fail('Слишком много наблюдений в попытке');
+      patchAttempt(context, 'verifier', { probes: { ...probes, [probe.key]: probe } });
+      return { id: probe.key, requirementId: probe.requirementId };
+    },
+    async verify(actor, args) {
+      const context = assigned(actor, args.id, 'verifier');
+      const { task, run, source, row, attempt } = context;
+      if (attempt.state !== 'pending') return { ok: true, duplicate: true, outcome: attempt.state };
+      if (settling.has(attempt.id)) fail('Результат попытки уже сверяется');
+      settling.add(attempt.id);
+      try {
+        const policy = verificationPolicy(task, run, row);
+        const command = checkFor(row.workspaceId) ?? null;
+        if (!actor.mcpLease?.id || attempt.policy !== policy?.key || command !== attempt.command) fail('Политика проверки цели изменилась');
+        if (policy.reviewRequired) {
+          const writer = sessions.find(row.repair?.worker ?? run.owner);
+          if (!actor.readOnly || actor.role !== 'reviewer' || actor.id === writer?.id || !actor.externalSessionId ||
+              (actor.agent === writer?.agent && actor.externalSessionId === writer.externalSessionId) ||
+              (policy.native && !actor.cliModel)) fail('Нет независимого проверяющего для снимка доработки');
+        }
+        await assertSource(task, run, source);
+        if ((await localState(row)).fingerprint !== attempt.fingerprint) fail('Снимок цели изменился');
+        const observations = outcomeOfProbes({ ...attempt, candidate: { cwd: row.cwd } }, actor, sessions.messages(actor.id));
+        const evidence = policy.requirements.map(({ id }) => {
+          const ids = args.items.find((item) => item?.id === id)?.evidence;
+          return observations.find((item) => item.requirementId === id && item.state === 'passed' && Array.isArray(ids) && ids.includes(item.observation));
+        });
+        const passed = args.outcome === 'passed' && !args.findings?.length && evidence.every(Boolean) &&
+          !observations.some((item) => ['failed', 'unavailable'].includes(item.state));
+        patchAttempt(context, 'verifier', { state: passed ? 'passed' : 'failed' }, { check: {
+          ...row.check, state: passed ? 'passed' : 'awaiting', method: 'observations', head: row.head, fingerprint: attempt.fingerprint,
+          policy: policy.key, at: Date.now(), evidence: passed ? evidence.map(({ requirementId, observation }) => ({ requirementId, observation })) : [],
+          reason: passed ? null : 'Проверяющий не представил свежие доказательства для всех требований цели.',
+        } });
+        delivery.portSettled(task);
+        return { ok: true, outcome: passed ? 'passed' : 'failed' };
+      } finally { settling.delete(attempt.id); }
+    },
+    helperEnded(actor, key) {
+      const id = actor[key === 'repair' ? 'targetRepair' : 'workflowVerifier']?.id;
+      try {
+        const context = assigned(actor, id, key, true);
+        if (context.attempt.state === 'pending' && !settling.has(id)) patchAttempt(context, key, { state: 'interrupted' });
+      } catch { /* an obsolete or stopped attempt never grants completion */ }
+    },
     committed(cwd, head) {
       for (const task of tasks.all()) {
         const run = records[task.id];
@@ -311,7 +491,14 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     resume() {
       for (const task of tasks.all()) {
         const run = records[task.id];
-        if (!run || !active(task, run)) continue;
+        if (!run) continue;
+        if (run.sourceRepair) {
+          const source = run.sources.find((item) => item.repoId === run.sourceRepair.repoId);
+          const row = source && rowFor(task, source, run.sourceRepair.target);
+          if (row && task.assigneeSessionId === run.owner && selectionOf(task) === run.selection) reportSourceRepair(task, run, row);
+          continue;
+        }
+        if (!active(task, run)) continue;
         for (const row of task.ports) if (row.check?.state === 'running') savePort(task, { ...row, check: { ...row.check, state: 'interrupted' } });
         launch(task, run, false);
       }
@@ -324,14 +511,25 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
          (sessions.find(task.assigneeSessionId)?.cwd && samePath(sessions.find(task.assigneeSessionId).cwd, tree)) ||
          task.worktrees?.some((entry) => samePath(entry.path, tree))));
     },
-    async pull(task, { cwd, base: target, title, body, expectedHead, observe = false, automatic = false }) {
+    async updateExisting(task, targets) {
+      const run = records[task.id];
+      await assertReady(task, run, { checksOnly: true });
+      const results = [];
+      for (const source of run.sources) for (const target of targets) {
+        const row = rowFor(task, source, target);
+        if (!row?.cwd) fail('Нет проверенной ветки для обновления PR в ' + target);
+        results.push(await delivery.pull(task, { cwd: row.cwd, base: target, expectedHead: row.head, automatic: true, updateOnly: true }));
+      }
+      return results;
+    },
+    async pull(task, { cwd, base: target, title, body, expectedHead, observe = false, automatic = false, updateOnly = false }) {
       const run = records[task.id];
       const source = run?.sources.find((entry) => {
         const row = rowFor(task, entry, target);
         return row?.cwd && samePath(row.cwd, cwd);
       });
       if (!source || !active(task, run) || !run.targets.includes(target)) fail('Нет принятой ревизии для этой цели');
-      if (!required(run, target)) fail('Подтвердите создание PR для целевой ветки в плане задачи');
+      if (!updateOnly && !required(run, target)) fail('Подтвердите создание PR для целевой ветки в плане задачи');
       const row = rowFor(task, source, target);
       if (!observe && expectedHead !== row.head) fail('Откройте создание PR для текущего проверенного HEAD');
       const key = task.id + ':' + row.repoId + ':' + row.target;
@@ -339,7 +537,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       publishing.add(key);
       try {
         await assertSource(task, run, source);
-        await assertChecked(row);
+        await assertChecked(task, run, row);
         if (!prEnabled(config, mcp)) fail('Настройте SourceControl для публикации PR');
         if (!observe) await assertReady(task, run, { checksOnly: true });
         const remote = await configuredOrigin(cwd);
@@ -364,15 +562,29 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         }
         let result;
         let refs;
-        if (!observe && !['pending', 'unknown', 'merged', 'declined'].includes(ref?.state) && !row.alreadyPresent) {
+        let updateHead;
+        if (updateOnly) {
+          const index = ref?.index ?? prIndex(ref?.url);
+          if (!index) fail('Нет существующего PR в ' + target);
+          const existing = await readPullRequest({ config, mcp, ...remote, index });
+          if (existing.state !== 'open' || pullRepo(existing)?.toLowerCase() !== remote.repo.toLowerCase() ||
+              existing.head?.name !== row.branch || existing.base?.name !== target) fail('Нет открытого PR для этой пары веток');
           refs = await remoteRefs(row);
+          const observedHead = existing.head?.sha ?? existing.head?.commit?.sha ?? existing.head?.commit?.id ?? existing.head?.commit?.hash ?? existing.head?.commit_id;
+          updateHead = observedHead ?? (refs.head === row.head ? row.head : prior?.head);
+          if (!refs.head || refs.head !== updateHead) fail('Не подтверждён текущий HEAD существующего PR');
+          ref = { index, url: existing.html_url ?? ref.url, state: 'open' };
+        }
+        if (!observe && !['pending', 'unknown', 'merged', 'declined'].includes(ref?.state) && !row.alreadyPresent) {
+          refs ??= await remoteRefs(row);
           if (refs.base !== (row.targetBase ?? row.base)) fail('База цели в origin изменилась');
           const push = ['checked-target-push', remote.origin, row.branch];
           if (refs.head === row.head) reconcileMutation(config, push);
           if (refs.head !== row.head && automatic) {
-            if (refs.head && (refs.head !== prior?.head || !await isAncestor(cwd, refs.head, row.head))) fail('Удалённая ветка содержит неподтверждённые коммиты');
-            if (refs.head && prior?.index) {
-              const previous = await readPullRequest({ config, mcp, ...remote, index: prior.index });
+            if (refs.head && (refs.head !== (updateHead ?? prior?.head) || !await isAncestor(cwd, refs.head, row.head))) fail('Удалённая ветка содержит неподтверждённые коммиты');
+            const existingIndex = updateOnly ? ref.index : prior?.index;
+            if (refs.head && existingIndex) {
+              const previous = await readPullRequest({ config, mcp, ...remote, index: existingIndex });
               if (previous.state !== 'open' || pullRepo(previous)?.toLowerCase() !== remote.repo.toLowerCase() ||
                   previous.head?.name !== row.branch || previous.base?.name !== target) fail('Существующий PR больше не открыт для этой пары веток');
             }
@@ -389,6 +601,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
           }
         }
         if (!ref?.index && !ref?.url) {
+          if (updateOnly) fail('Нет существующего PR в ' + target);
           if (observe || ['pending', 'unknown'].includes(prior?.state)) fail('Исход создания PR неизвестен. Требуется сверка в SourceControl.');
           if (row.alreadyPresent) fail('Изменения уже в целевой ветке. Для нового PR нет diff.');
           if (!exactRemote(row, refs ?? await remoteRefs(row))) {
@@ -406,7 +619,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
           }
           ref = result;
         }
-        const proof = await observePr(task, source, row, remote, ref);
+        const proof = await observePr(task, run, source, row, remote, ref);
         await finish(task, run);
         return { ...proof, existing: result?.existing ?? !result };
       } finally { publishing.delete(key); }

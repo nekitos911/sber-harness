@@ -791,6 +791,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           }
         } else {
           addMessage(s, { kind: 'user', text: item.text, from: item.from, ...teamMessageFields(s, item, s.turnCount), queueId: item.id, clientMessageId: item.clientMessageId,
+            ...(item.requestText ? { requestText: item.requestText } : {}),
             ...((item.clientMessageId || item.deliveryMode === 'steer') ? { deliveryState: 'unknown_delivery' } : {}) });
         }
       }
@@ -956,7 +957,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       vc.assistant = vc.thought = null;
       const m = vc.tools.get(ev.id);
       if (m) {
-        m.tool = { ...m.tool, output: ev.output, status: ev.isError ? 'error' : 'ok' };
+        m.tool = { ...m.tool, ...shellResultMetrics(m, ev), output: ev.output, status: ev.isError ? 'error' : 'ok' };
         updateMessage(v, m);
       }
     } else if (ev.type === 'error') addMessage(v, { kind: 'error', text: ev.text });
@@ -1191,9 +1192,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         setWaiting(s, 'permission');
         break;
       }
-      case 'permission_auto': // the harness answered session/request_permission itself: a line, not a card
-        addMessage(s, { kind: 'system', text: `Разрешено автоматически: ${ev.tool}${ev.input != null ? ` ${inputSummary(ev.input)}` : ''}` });
+      case 'permission_auto': {
+        if (ev.toolId) {
+          const entry = c.tools.get(ev.toolId);
+          if (entry?.tool) {
+            entry.tool.autoApproved = true;
+            updateMessage(s, entry);
+          } else (c.autoApproved ||= new Set()).add(ev.toolId);
+        }
+        addMessage(s, { kind: 'system', systemInfo: 'auto-permission', text: `Разрешено автоматически: ${ev.tool}${ev.input != null ? ` ${inputSummary(ev.input)}` : ''}` });
         break;
+      }
       case 'permission_cancelled': // Stop: held requests were answered "cancelled"
         for (const m of store.messages(s.id)) {
           if (m.kind === 'permission' && m.permission.transport === 'acp' && !m.permission.resolved) {
@@ -1264,6 +1273,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const sub = delegationProjection(s, ev, c);
         const evidenceLease = (nativeWork(s) || s.workflowVerifier) && s.mcpLease?.id;
         c.tools.set(ev.id, addMessage(s, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: ev.input, output: null, status: 'running',
+          ...(c.autoApproved?.delete(ev.id) ? { autoApproved: true } : {}),
           ...(evidenceLease ? { evidenceLease } : {}), ...(sub ? { subSessionId: sub } : {}) } }));
         break;
       }
@@ -1326,7 +1336,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (managedDelegation() && source === 'ambiguous' && !owned && !m.tool.subSessionId && !ev.isError && backgroundLaunch(ev.output)) {
             stopNativeDelegation(s, c, 'builtin_background_result', true);
           }
-          m.tool = { ...m.tool, output: ev.output, status, ...(observation ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
+          m.tool = { ...m.tool, ...shellResultMetrics(m, ev), output: ev.output, status, ...(observation ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
           updateMessage(s, m);
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev);
@@ -2108,7 +2118,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (current) updateMessage(s, Object.assign(current, { deliveryState: state }));
       else addMessage(s, { kind: 'user', text: item.text, at: item.at, from: item.from, turn: flight.turn,
         ...teamMessageFields(s, item, flight.turn),
-        queueId: item.id, clientMessageId: item.clientMessageId, deliveryVia: 'mcp', deliveryState: state });
+        queueId: item.id, clientMessageId: item.clientMessageId, deliveryVia: 'mcp', deliveryState: state,
+        ...(item.requestText ? { requestText: item.requestText } : {}) });
     }
     if (state !== 'dispatching') store.commitTranscript(s.id);
   }
@@ -2442,7 +2453,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.cur = { assistant: null, thought: null, raw: null, tools: new Map(), subTools: new Map(), gotText: false };
     // A locally answered item can survive in the transcript even if its queue receipt has to be recovered.
     const answeredLocally = s.workflow?.harness ? new Set(store.messages(s.id).flatMap((message) => message.localStatusFor ?? [])) : null;
-    const userMsgs = retry ? [] : items.filter((it) => !it.recorded && !answeredLocally?.has(it.id)).map((it) => addMessage(s, { kind: 'user', text: it.text, ...(it.displayText ? { displayText: it.displayText } : {}), from: it.from, ...teamMessageFields(s, it, r.turn), queueId: it.id, ...(it.answerTo ? { answerTo: it.answerTo } : {}), ...((it.deliveryMode === 'steer' || it.clientMessageId) ? { deliveryState: 'dispatching' } : {}), ...(it.clientMessageId ? { clientMessageId: it.clientMessageId } : {}), ...(it.options ? { options: it.options } : {}) }));
+    const userMsgs = retry ? [] : items.filter((it) => !it.recorded && !answeredLocally?.has(it.id)).map((it) => addMessage(s, { kind: 'user', text: it.text, ...(it.displayText ? { displayText: it.displayText } : {}), ...(it.requestText ? { requestText: it.requestText } : {}), from: it.from, ...teamMessageFields(s, it, r.turn), queueId: it.id, ...(it.answerTo ? { answerTo: it.answerTo } : {}), ...((it.deliveryMode === 'steer' || it.clientMessageId) ? { deliveryState: 'dispatching' } : {}), ...(it.clientMessageId ? { clientMessageId: it.clientMessageId } : {}), ...(it.options ? { options: it.options } : {}) }));
     const steering = items.filter((it) => it.deliveryMode === 'steer' || it.clientMessageId);
     const steerMessages = steering.length ? store.messages(s.id).filter((m) => steering.some((it) => it.id === m.queueId)) : [];
     const steerState = (state) => {
@@ -2752,7 +2763,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     const configForAgent = config.agents[s.agent];
     if (isAcp && res.promptSent && !res.sawResult && !res.stopped) {
-      if (!res.promptFailure && (!res.promptActivity || items.some((item) => item.clientMessageId))) res.sideEffectPossible = true;
+      if (!res.promptFailure) res.sideEffectPossible = true;
       if (res.promptFailure && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
           !hookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
           !modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
@@ -3747,6 +3758,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return modes[Math.min(modes.indexOf(cur) + 1, modes.length - 1)] ?? cur ?? null;
   }
 
+  function shellResultMetrics(message, event) {
+    const tool = message.tool;
+    if (!/^(run_shell_command|bash|shell|exec_command)$/i.test(tool.name) || tool.status !== 'running') return {};
+    const result = event.observation?.type === 'shell_result' && event.observation.version === 1 ? event.observation : null;
+    const code = result?.exitCode ?? gigaShellExitCode(String(event.output ?? ''), tool.input?.command ?? tool.input?.cmd);
+    const elapsed = Number.isFinite(result?.durationMs) && result.durationMs >= 0 ? result.durationMs : Date.now() - message.at;
+    return { ...(Number.isSafeInteger(code) ? { exitCode: code } : {}), ...(elapsed >= 0 ? { durationMs: elapsed } : {}) };
+  }
+
   const inputSummary = (input) => {
     if (input == null) return '';
     const text = typeof input === 'string' ? input : input.command ?? input.file_path ?? input.path ?? JSON.stringify(input);
@@ -4048,7 +4068,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           fail(500, `Не удалось запустить терминал: ${e.message}`);
         }
       } else if (o.prompt) {
-        api.deliver(id, { from: 'user', text: o.prompt, executionText: o.executionText });
+        api.deliver(id, { from: 'user', text: o.prompt, executionText: o.executionText, requestText: o.promptUserText });
       }
       return s;
     },
@@ -4249,6 +4269,31 @@ ${note.trim()}` : text });
       return { queued: receipt.state === 'queued', receipt: deliveryReceipt(receipt), wait: receipt.state === 'queued' ? queueWait(session, receipt.id) : null };
     },
 
+    recordUserRequest(sid, { text, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey }) {
+      const s = get(sid);
+      const queueId = newId('q');
+      const message = { kind: 'user', from: 'user', text, requestText: requestText ?? displayText ?? text,
+        ...(displayText ? { displayText } : {}), queueId, deliveryState: 'completed' };
+      if (clientMessageId == null) {
+        addMessage(s, message);
+        store.flush();
+        return { queued: false };
+      }
+      const key = deliveryKey(clientMessageId);
+      const records = deliveryRecords(s.id);
+      const hash = deliveryHash(text, false, deliveryMode);
+      const prior = records[key];
+      if (prior) {
+        if (prior.hash !== hash || prior.routeKey !== routeKey && routeKey !== undefined) fail(409, 'Сообщение уже принято с другим содержимым');
+        return api.readDelivery(sid, clientMessageId, routeKey);
+      }
+      const receipt = { key, hash, id: queueId, clientMessageId, at: Date.now(), state: 'completed', ...(routeKey ? { routeKey } : {}) };
+      records[key] = receipt;
+      addMessage(s, { ...message, clientMessageId });
+      store.flush();
+      return api.readDelivery(sid, clientMessageId, routeKey);
+    },
+
     clearQuestionWake(sid, questionId) {
       const s = find(sid);
       if (!s?.questionWakes?.[questionId]) return;
@@ -4259,7 +4304,7 @@ ${note.trim()}` : text });
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage }) {
+    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText }) {
       const s = get(sid);
       agentMessage = trustedAgentMessage(from, agentMessage);
       const important = agentMessage?.priority === 'important';
@@ -4288,15 +4333,15 @@ ${note.trim()}` : text });
         r.pty.write(`${text}\r`);
         return { queued: false };
       }
-      if (report && from !== 'user' && clientMessageId == null &&
-          (s.archived || s.status === 'stopped' || agentMessage && (s.stopping || s.report))) {
-        if (internalDeliveryId && store.messages(s.id).some((m) => m.clientMessageId === internalDeliveryId)) {
+      if (report && from !== 'user' && clientMessageId == null) {
+        const passiveReceipt = internalDeliveryId && store.messages(s.id).some((message) => message.clientMessageId === internalDeliveryId &&
+          message.from === from && message.teamIntent === 'report' && !message.deliveryState);
+        if (passiveReceipt || s.archived || s.status === 'stopped' || agentMessage && (s.stopping || s.report)) {
+          if (!passiveReceipt) addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report, agentMessage }, r.turn),
+            ...(internalDeliveryId ? { clientMessageId: internalDeliveryId } : {}) });
+          store.commitTranscript(s.id);
           return { queued: false, recorded: true };
         }
-        addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report, agentMessage }, r.turn),
-          ...(internalDeliveryId ? { clientMessageId: internalDeliveryId } : {}) });
-        store.commitTranscript(s.id);
-        return { queued: false, recorded: true };
       }
       let receipt;
       if (internalDeliveryId) {
@@ -4326,6 +4371,7 @@ ${note.trim()}` : text });
         const old = { archived: s.archived, archivedAt: s.archivedAt, archiveSource: s.archiveSource, archiveOnSettle: s.archiveOnSettle };
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
+        if (from === 'user' && requestText) item.requestText = requestText;
         if (agentMessage) item.agentMessage = agentMessage;
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if ((userSteer || important) && !displayText && !executionText &&
@@ -5047,7 +5093,7 @@ ${note.trim()}` : text });
         message: config.recovery?.message || '',
       };
     },
-    resumePlanChat(s, { admit = false, acp = false, manual = false } = {}) {
+    resumePlanChat(s, { admit = false, acp = false, manual = false, continuation, confirmed = false } = {}) {
       recoveringPlanChats.delete(s.id);
       if (manual && !admit && s.queue?.length && !s.interrupted && !s.acpRecovery && !runtime(s.id).running &&
           !s.waitingFor && !s.pendingQuestion && !s.openQuestionCount) {
@@ -5055,15 +5101,25 @@ ${note.trim()}` : text });
         emit(s);
       }
       if (!admit || s.archived || s.stopping || s.status === 'stopped' || s.waitingFor || s.pendingQuestion ||
-          s.openQuestionCount || runtime(s.id).running || s.interrupted?.reason === 'unknown_result') return false;
+          s.openQuestionCount || runtime(s.id).running || s.workerLiveness?.state === 'unverifiable' ||
+          s.interrupted?.reason === 'unknown_result' && !confirmed) return false;
       if (s.acpRecovery) return acp && !!beginAcpRecovery(s, { automatic: true });
       s.queue = s.queue.filter((item) => {
         const receipt = item.clientMessageId && db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)];
         return !receipt || !['completed', 'cancelled', 'unknown_delivery'].includes(receipt.state);
       });
       s.queued = s.queue.length;
-      if ((!s.queue?.length && !s.revive?.due) || compressionPaused(s) || s.modelBlocked || s.sandboxBlocked ||
+      if (compressionPaused(s) || s.modelBlocked || s.sandboxBlocked ||
           s.startBlocked && !(s.startBlocked === 'reconciliation' && s.queue[0]?.recoveryReadOnly)) return false;
+      if (!s.queue.length && !s.revive && !s.startRetryAt && !s.startRetryNotBefore && continuation &&
+          !api.readDelivery(s.id, continuation.id)) {
+        const interrupted = s.interrupted;
+        s.interrupted = null;
+        try { api.deliver(s.id, { from: 'harness', internalDeliveryId: continuation.id, text: continuation.text }); }
+        catch (error) { s.interrupted = interrupted; throw error; }
+        return true;
+      }
+      if (!s.queue.length && !s.revive?.due) return false;
       s.interrupted = null;
       emit(s);
       store.commitDb();

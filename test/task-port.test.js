@@ -137,14 +137,14 @@ test('audits a partial legacy worktree and recovers a pick recorded before a res
   gitIn(repo, 'worktree', 'add', '-q', '-b', branch, cwd, 'release/one');
   gitIn(cwd, 'cherry-pick', '-x', commits[0]);
   const first = gitIn(cwd, 'rev-parse', 'HEAD');
-  const restart = async (transform) => {
+  const restart = async (transform, autoResume = false) => {
     await server.close();
     const file = path.join(h.dataDir, 'db.json');
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
     transform(data.tasks.find((entry) => entry.id === task.id));
     fs.writeFileSync(file, JSON.stringify(data));
     server = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile,
-      configOverrides: { defaultAgent: 'mock', git: { via: 'harness' }, mcpServersFrom: null,
+      configOverrides: { defaultAgent: 'mock', recovery: { autoResume }, git: { via: 'harness' }, mcpServersFrom: null,
         integrations: { tasks: { enabled: false } }, agents: { mock: { modelsDiscovery: null } }, history: { adopt: false } } });
   };
   await restart((entry) => {
@@ -161,8 +161,18 @@ test('audits a partial legacy worktree and recovers a pick recorded before a res
     row.head = first;
     row.mapping.pop();
     row.status = 'applying';
-    row.pending = { source: commits[1], expectedTree: tree };
-  });
+    row.pending = { source: commits[1], expectedTree: 'a'.repeat(40) };
+  }, true);
+  const held = (await api('GET', '/api/state')).body.tasks.find((item) => item.id === task.id).ports.find((item) => item.fingerprint);
+  assert.equal(held.mapping.length, 1);
+  assert.equal(gitIn(cwd, 'rev-parse', 'HEAD'), completed.body.head);
+  await restart((entry) => {
+    entry.ports.find((item) => item.fingerprint).pending.expectedTree = tree;
+  }, true);
+  const state = (await api('GET', '/api/state')).body;
+  const automatic = state.tasks.find((item) => item.id === task.id).ports.find((item) => item.fingerprint);
+  assert.equal(automatic.status, 'clean');
+  assert.deepEqual(automatic.mapping, completed.body.mapping);
   const recovered = await transfer();
   assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
   assert.equal(recovered.body.head, completed.body.head);

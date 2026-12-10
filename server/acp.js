@@ -498,7 +498,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           if (params.toolCall?.toolCallId && call.input != null) c.turn.emit({ type: 'tool_input', id: params.toolCall.toolCallId, input: call.input, name: call.name });
           const yes = autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
           if (yes) {
-            c.turn.emit({ type: 'permission_auto', tool: call.name, input: call.input, why: yes.why });
+            c.turn.emit({ type: 'permission_auto', toolId: params.toolCall?.toolCallId, tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
           }
           const id = `p_${randomBytes(4).toString('hex')}`;

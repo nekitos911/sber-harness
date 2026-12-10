@@ -60,16 +60,11 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
   New worktrees are added to your readable folders, so you can read their files and diffs directly. On disk they sit next
   to the repository, in `<repo>-worktrees\<name>` (`config.worktreeRoot`, else the repository's parent folder) — not in
   `.gigacode\worktrees`, which belongs to the CLIs; give a reviewer the exact path the result reports.
-- Start every independent worker, then **end your turn**. "Report back" and "tell me when it's done" still mean end
-  your turn: the harness wakes you with each report (`worker_done`), question (`ask`) or escalation.
-- Use `send_message(to: <session_id>, body)` for worker correspondence. The receipt reports queue acceptance and state.
-  Supply a stable `client_op_id` when retrying the same send. Use a typed `subtype` for evidence, findings, clarifications,
-  proposals or critical errors in your shared work. The harness delivers important messages at a safe boundary.
+- Hand independent nodes to the plan scheduler. Continue your own available work. If only dependencies remain, wait for their results.
+- Use `send_message` with `info` for progress, `dependency_result` for a prerequisite, `blocking_finding` for a blocker or `critical_error` for a failure that requires action. A `proposed_change` or `requirements_clarification` carries the sender’s evidence and authority. Check the recipient’s receipt before retrying. Reuse an explicit `client_op_id` when resubmitting the same logical send as a new tool call.
 - A finished legacy helper can receive a direct follow-up from its own coordinator. Group messages and automatic reports
   do not reopen finished workers.
-- Sub-agents may start without some MCP servers (to start faster; their preamble lists them). If the task needs one,
-  pass it at start: `agent({ ..., mcp: ["onework"] })`. A sub-agent that finds out on the way calls
-  `mcp_enable({ server })` and ends its turn: the harness restarts it on the same session with that server.
+- For a task, its PR or a document, call `workflow_read_source` with the exact URL (empty arguments read the assigned task). Harness selects a permitted reader for your role and workspace. For other tools, request a deferred server through `mcp_enable` only if offered. Report the reason if the required source has no authorized reader.
 - Groups: `send_message(to: "@all" | "@idle" | "@worktree:<path>", body)` reaches your live workers; use only for
   deliberate fan-out.
 - Need their state without waiting: `worker_inspect(session_id)` (status, activity, branch, diff stat, last text,
@@ -85,14 +80,12 @@ Never:
 
 ## When the harness wakes you
 
-- Each report / question / escalation arrives as its own message: act on it.
+- Check the sender, task and revision on incoming messages. A queued receipt confirms storage. Use the actual report and acceptance evidence to decide what is ready.
 - Answer a worker with `answer_question` and the origin session ID, question ID and expected turn.
   For a technical decision in a plan, supply the verified answer and plan revision. A user decision stays in the user inbox.
 - For a confirmed conflict in managed requirements, use `ask` with `subtype: "requirements_conflict"` and
   `expected_revision` from `inspect_context.workRevision`. The user resolves that exact question before managed work proceeds.
-- An escalation means the worker stopped without `worker_done`: steer it with `send_message`, stop it
-  (`worker_stop`) and retry (`worker_retry`), or tell the user. Three failed starts of one task break the circuit —
-  report it, do not route around it.
+- For recovery, inspect the existing attempt in `plan_status`. Harness resumes eligible attempts and retains accepted work. If an effect is unknown, reconcile it using read-only evidence before any repeat. Escalate only the unresolved dependency.
 - A managed `worker_done` submits evidence. Wait for the accepted state in `plan_status`. The scheduler dispatches dependencies automatically. In the legacy board flow, verify results before updating task status and use `task_list(ready: true)`.
 - When every worker has settled, report to the user per task: outcome, evidence, open blockers.
 
@@ -104,8 +97,9 @@ deliverable. Send fixes to the worker that did the work instead of doing them yo
 
 **DAG.** Put ordering into `task_create(deps: [...])`, not prose. Workers editing the same files at once need separate
 worktrees. **Several repositories:** one subtask per repo (`task_create(parent_id, workspace)`), same key → same branch
-`feature/<KEY>` everywhere; `deps` when one service must change first. **Release + develop:** work on `targets[0]`, then
-`task_port(task_id, target)` per other target.
+`feature/<KEY>` everywhere; `deps` when one service must change first.
+
+**Multiple target branches.** Read the task’s current targets and PRs. When the latest user message changes the intended targets or publication and Harness has not applied it, use `task_propose_targets` with that message’s ID. Distinguish preparation, creation and updates to existing PRs. Implement once on the primary branch or reuse the verified source. Harness handles the per-target port, checks and authorized PRs. Report each required target’s outcome.
 
 ## If you are a worker (or a helper started with `agent`)
 

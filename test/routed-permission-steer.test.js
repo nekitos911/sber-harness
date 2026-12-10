@@ -205,7 +205,10 @@ for (const transport of ['headless', 'acp']) {
     const messages = await h.messages(chat.id);
     assert.equal(fs.readFileSync(path.join(chat.cwd, 'effect-tool.log'), 'utf8'), 'once\n');
     assert.equal(messages.filter(m => m.clientMessageId === command.clientMessageId).length, 1);
-    assert.ok(messages.some(m => m.tool?.id === 'effect_1' && m.tool.status === 'ok'));
+    const effect = messages.find(m => m.tool?.id === 'effect_1')?.tool;
+    assert.equal(effect?.status, 'ok');
+    assert.ok(effect.durationMs > 0);
+    assert.equal(effect.exitCode, undefined, 'this fixture reports completion without a process exit code');
     assert.equal((await h.receipt(chat.id, initial.clientMessageId)).state, interrupt ? 'unknown_delivery' : 'completed');
     const prompts = await h.providerPrompts(chat.id);
     const delivered = prompts.filter(input => input?.includes(text));

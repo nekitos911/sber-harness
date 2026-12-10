@@ -87,6 +87,7 @@ async function prompt({ sessionId, prompt: parts }) {
   st.turns += 1;
   st.history.push(text);
   if (/#diealways\b/.test(text.split('\n\n').at(-1))) st.dieAlways = true; // this and every later turn die mid-turn
+  if (/#retryable-model-error\b/.test(text.split('\n\n').at(-1))) st.retryableModelError = true;
   fs.writeFileSync(stateFile(sessionId), JSON.stringify(st));
   cancelled.delete(sessionId);
   const simulatedMutation = /^#simulate-mutation (commit|push|pr|status) (failed|completed)$/m.exec(text);
@@ -121,6 +122,7 @@ async function prompt({ sessionId, prompt: parts }) {
   update(sessionId, { sessionUpdate: 'plan', entries: [{ content: 'ответить', status: 'in_progress', priority: 'high' }] });
   // the message itself, not the harness's record of the chat before it (that one repeats old directives)
   if (/#die\b/.test(text.split('\n\n').at(-1)) || st.dieAlways) process.exit(3);
+  if (st.retryableModelError) throw Object.assign(new Error('Fixture model temporarily unavailable'), { code: -32000 });
   if (/#holdtool\b/.test(text)) {
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'hold1', title: 'Run task', kind: 'execute', status: 'in_progress' });
     await sleep(1800);

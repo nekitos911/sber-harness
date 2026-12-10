@@ -3,7 +3,7 @@
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
 import { diagnostics } from './diagnostics.js';
 import { samePath, insidePath } from './workspace-paths.js';
-import { clipboardFile, clipboardPreview, expandClipboard, storeClipboard, isClipboardPath } from './clipboard-attachments.js';
+import { clipboardFile, clipboardPreview, expandClipboard, storeClipboard, isClipboardPath, outsideClipboard } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
 import { createWorktreeCleanup } from './worktree-cleanup.js';
 import http from 'node:http';
@@ -24,7 +24,7 @@ import { createSessions, newId, settledTool, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { discoverSddWorkflows } from './sdd-workflows.js';
 import { configuredTaskKey, exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
-import { createWorkRouting, fullTaskCommand } from './work-routing.js';
+import { createWorkRouting, fullTaskCommand, gitIdentity } from './work-routing.js';
 import { createOrchestration, commonDir, render } from './orchestration.js';
 import * as git from './git.js';
 import * as wfs from './fs.js';
@@ -42,7 +42,7 @@ import { candidateEvidence } from './orchestration-evidence.js';
 import { codeHints, hintsLine } from './hints.js';
 import { readSdd } from './sdd.js';
 import { generateMessage } from './generate.js';
-import { resolveReleases, releasePlanLine, listReleases, targetRequest, resolveTargetPlan } from './releases.js';
+import { resolveReleases, releasePlanLine, listReleases, targetRequest, resolveTargetPlan, releaseContextReply, blocksReleaseAuthority, targetBranchHeads, authorizesLocalTargetAdjustment } from './releases.js';
 import { createAdopter } from './adopt.js';
 import { createHistory, historyMessages } from './history.js';
 import { runJob, jobStep, JOB_ID_RE, holdJob } from './jobs.js';
@@ -230,7 +230,7 @@ export async function startServer(opts = {}) {
     return tasks.get(task.id);
   }
   const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, projectSettings, mcp,
-    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p) });
+    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p), proposeTargets: (...args) => proposeReleaseTargets(...args) });
   const tokenBuf = Buffer.from(store.token);
   const sameToken = (token, expected) => {
     if (typeof token !== 'string' || token.length > expected.length) return false;
@@ -1844,11 +1844,15 @@ export async function startServer(opts = {}) {
   const releaseBase = (task, workspaceId) => !task?.targetsAuto && task?.targets?.[0] || projectSettings.baseFor(workspaceId);
   const targetNotes = (notes, plan) => [notes, releasePlanLine(plan)].filter(Boolean).join('\n\n');
   async function planReleases(text, notes, task, explicit = null, workspaceId = task?.workspaceId, { directive = false } = {}) {
-    const request = targetRequest(text, { explicit, directive });
+    const owner = releaseContextReply(text) && task?.assigneeSessionId && sessions.find(task.assigneeSessionId);
+    const prior = owner && latestReleaseUser(owner);
+    const previous = trustedReleaseUser(owner, prior) ? releaseUserText(prior) : undefined;
+    const request = targetRequest(text, { explicit, directive, previousText: previous });
     const ws = workspaceId ? getWs(workspaceId) : null;
     const bound = task?.workspaceId ? getWs(task.workspaceId) : null;
     const base = releaseBase(task, (ws?.kind ? null : ws?.id) ?? bound?.id);
-    if (!request || !explicit && !task && !request.refs.length && !request.transfer && !request.needsBase) return { notes, base, refs: [], targets: null };
+    if (!request || !explicit && !request.refs.length && !request.transfer && !request.needsBase && (!task || task.targetsAuto) ||
+        request.contextual && (task?.targetsAuto || task?.targets?.length !== 2)) return { notes, base, refs: [], targets: null };
 
     const repoName = /(?:^|[^\p{L}\p{N}_])(?:репозитор(?:ий|ия|ии|ию)|repo(?:sitory)?|project|проект(?:е|а)?)\s*[:=]?\s*(?:[`"«]([^`"»]+)[`"»]|([\p{L}\p{N}_.-]+))/iu.exec(text);
     const namedRepo = (repoName?.[1] ?? repoName?.[2])?.replace(/\.$/, '');
@@ -1857,7 +1861,8 @@ export async function startServer(opts = {}) {
     const repos = gitRepos(scoped).filter((r) => !namedRepo || r.name === namedRepo || r.id === namedRepo);
     const rows = await Promise.all(repos.map(async (repo) => {
       const base = releaseBase(task, repo.id);
-      const plan = await resolveTargetPlan(request, repo, { base, previous: task?.targetsAuto ? [] : task?.targets, priorPrs: task?.publishTargets });
+      const plan = await resolveTargetPlan(request, repo, { base, previous: task?.targetsAuto ? [] : task?.targets,
+        priorPrs: task?.publishTargets, priorExclusions: task?.publishExclusions, lockedBase });
       return { ...plan, base, workspaceId: repo.id, name: repo.name };
     }));
     const valid = rows.filter((row) => row.targets?.length && (!lockedBase || lockedBase === row.targets[0]));
@@ -1874,7 +1879,9 @@ export async function startServer(opts = {}) {
       ? `Рабочее дерево задачи основано на ${lockedBase}. Какие целевые ветки использовать, начиная с ${lockedBase}?`
       : choices.length ? 'В каком репозитории выполнить работу и перенос?' :
         `Какой репозиторий и какие существующие ветки использовать${alternatives.length ? ` (${alternatives.join(', ')})` : ''}? Формат ответа: \`репозиторий: основная, перенос\`.`;
-    return { notes, base, refs, targets: null, releaseWarning, choices };
+    const withdrawTargets = [...new Set(rows.flatMap((row) => row.withdrawTargets))];
+    const publishExclusions = rows.length === 1 ? rows[0].publishExclusions : undefined;
+    return { notes, base, refs, targets: null, releaseWarning, choices, withdrawTargets, publishExclusions };
   }
   const targetsOf = (v) => {
     if (v == null) return null;
@@ -1883,8 +1890,197 @@ export async function startServer(opts = {}) {
   };
 
   const releaseOptions = (opts) => pick(opts, ['agent', 'approvalMode', 'model', 'includeDirs', 'title']);
-  const releasePatch = (plan) => ({ targets: plan.targets, workspaceId: plan.workspaceId, ...(plan.publishTargets !== undefined ? { publishTargets: plan.publishTargets } : {}) });
+  const releasePatch = (plan) => ({ targets: plan.targets, workspaceId: plan.workspaceId,
+    ...(plan.publishTargets !== undefined ? { publishTargets: plan.publishTargets } : {}),
+    ...(plan.publishExclusions !== undefined ? { publishExclusions: plan.publishExclusions } : {}) });
+  const latestReleaseUser = (session) => sessions.messages(session.id).findLast((m) => m.kind === 'user' && m.from === 'user' && !m.answerTo);
+  const releaseUserText = (source) => outsideClipboard(source.requestText ?? source.displayText ?? source.text).trim();
+  function trustedReleaseUser(session, source) {
+    if (!source?.queueId) return false;
+    if (!source.clientMessageId) return typeof source.requestText === 'string';
+    const receipt = sessions.readDelivery(session.id, source.clientMessageId)?.receipt;
+    return receipt?.id === source.queueId && receipt.state !== 'cancelled';
+  }
+  const releaseProposalLocks = new Set();
+  const sameReleaseValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const sameReleaseArgs = (a, b) => sameReleaseValue(Object.entries(a).sort(), Object.entries(b).sort());
+  const releaseProposalRevision = (task, actor) => task?.updatedAt ?? actor.turnCount;
+
+  function releaseProposalSource(args, actor) {
+    const task = args.task_id ? tasks.get(args.task_id) : null;
+    const root = actor?.atRoot && routing.rootFor(actor.cwd, actor.workspaceId);
+    const repo = getWs(args.workspace_id);
+    if (!actor || actor.archived || actor.virtual || actor.continuedTo || actor.investigationOnly || actor.readOnly && !root || actor.approvalMode === 'plan' ||
+        (actor.taskId ?? null) !== (task?.id ?? null) || task && (task.assigneeSessionId !== actor.id || task.workspaceId !== args.workspace_id) ||
+        !repo.isGit || (root ? task || !args.work_run_id || !insidePath(root.path, repo.path) : actor.workspaceId !== args.workspace_id) ||
+        !task && (actor.parentId || args.operation !== 'implement') ||
+        (actor.routingId ?? null) !== (args.work_run_id ?? null)) fail(403, 'Предложение вне текущей задачи, WorkRun или репозитория');
+    if (args.work_run_id) {
+      const run = routing.inspect(args.work_run_id);
+      if (!run || run.state !== 'ready' || run.strategy === 'direct' || (run.taskId ?? null) !== (task?.id ?? null) ||
+          run.workspaceIds?.length && !run.workspaceIds.includes(args.workspace_id)) fail(403, 'WorkRun не подтвердил задачу и репозиторий');
+    }
+    const source = latestReleaseUser(actor);
+    if (!source || source.turn !== actor.turnCount || source.id !== args.source_message_id || !trustedReleaseUser(actor, source) ||
+        actor.queue?.some((item) => item.from === 'user' && item.id !== source.queueId)) fail(409, 'Нужен последний реальный user message ID текущего чата');
+    return { task, source, text: releaseUserText(source) };
+  }
+
+  async function releaseProposalHeads(task, actor, args, targets) {
+    const ws = getWs(args.workspace_id);
+    const cwd = actor.atRoot ? ws.path : actor.cwd;
+    const [registered, worktree, head, branch, list] = await Promise.all([
+      gitIdentity(ws.path), gitIdentity(cwd), git.resolveCommit(cwd, 'HEAD'), git.currentBranch(cwd), git.worktrees(ws.path),
+    ]);
+    if (!head || head !== args.expected_head || worktree.repo !== registered.repo ||
+        task && (worktree.tree === registered.tree || branch !== task.branch) ||
+        !list.some((tree) => samePath(tree.path, worktree.tree) && tree.branch === branch)) fail(409, 'Исходный HEAD или рабочее дерево изменились');
+    const heads = await targetBranchHeads(ws.path);
+    return targets.map((target) => {
+      const local = 'refs/heads/' + target;
+      const ref = heads.has(local) ? local : 'refs/remotes/origin/' + target;
+      const sha = heads.get(ref);
+      if (!sha) fail(422, `Не найдена точная ветка ${target}`);
+      return [target, ref, sha];
+    });
+  }
+
+  async function applyReleaseProposal(actor, task, proposal) {
+    if (!task) {
+      const { text } = releaseProposalSource(proposal.args, actor);
+      const created = proposal.createdTaskId ? tasks.get(proposal.createdTaskId) : tasks.create({
+        title: titleFrom(text) || 'Задача', description: text, ...releasePatch(proposal.plan),
+      }, 'harness');
+      sessions.update(actor.id, { releaseProposal: { ...proposal, createdTaskId: created.id } });
+      store.flush();
+      const { session } = await startReleaseTask(proposal.plan, text, '', actor, { task: created });
+      const result = { status: 'applied', taskId: created.id, sessionId: session.id, targets: created.targets, publishTargets: created.publishTargets ?? [] };
+      sessions.update(actor.id, { continuedTo: session.id, releaseProposal: { ...proposal, state: 'applied', result } });
+      store.flush();
+      return result;
+    }
+    const fields = releasePatch(proposal.plan);
+    if (!sameReleaseValue(task.targets, fields.targets) || !sameReleaseValue(task.publishTargets ?? [], fields.publishTargets ?? []) ||
+        fields.publishExclusions && !sameReleaseValue(task.publishExclusions ?? [], fields.publishExclusions)) {
+      tasks.update(task.id, fields, 'harness');
+    }
+    const result = { status: 'applied', targets: task.targets, publishTargets: task.publishTargets ?? [], updateTargets: proposal.plan.updateTargets ?? [] };
+    sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'applied', result, revision: task.updatedAt } });
+    store.flush();
+    if (proposal.args.operation === 'port') {
+      result.delivery = await resumeReleaseDelivery(task, actor, proposal.plan);
+      sessions.update(actor.id, { releaseProposal: { ...actor.releaseProposal, result, revision: task.updatedAt } });
+      store.flush();
+    }
+    return result;
+  }
+
+  async function proposeReleaseTargets(args, actor) {
+    const { task, text } = releaseProposalSource(args, actor);
+    const lock = task?.id ?? actor.id;
+    if (releaseProposalLocks.has(lock)) fail(409, 'Предложение по целям уже проверяется');
+    releaseProposalLocks.add(lock);
+    try {
+      const previous = actor.releaseProposal;
+      if (previous?.args.source_message_id === args.source_message_id && !sameReleaseArgs(previous.args, args)) fail(409, 'Для этого сообщения уже принято другое предложение');
+      if (releaseProposalRevision(task, actor) !== (previous?.args.source_message_id === args.source_message_id ? previous.revision : args.expected_revision)) fail(409, 'Ревизия задачи изменилась');
+      if (blocksReleaseAuthority(text)) return { status: 'not_authorized' };
+      const primary = args.primary ?? task?.targets[0] ?? projectSettings.baseFor(args.workspace_id);
+      const currentTargets = task?.targets ?? [];
+      const remove = new Set(args.remove ?? []);
+      const targets = [...new Set([primary, ...currentTargets.filter((target) => !remove.has(target)), ...(args.add ?? [])])];
+      const requested = [...new Set(args.publish ?? [])];
+      if (task && primary !== task.targets[0] || remove.has(primary)) fail(409, 'Основная ветка существующего рабочего дерева зафиксирована');
+      if (targets.length > 16 || requested.some((target) => !targets.includes(target)) || [...remove].some((target) => !currentTargets.includes(target)) ||
+          !task && args.publication === 'update-only' ||
+          args.publication === 'prepare' && requested.length || args.publication !== 'prepare' && !requested.length ||
+          [...targets, ...remove].some((target) => !target || target !== target.trim() || /^(?:refs\/|origin\/)/u.test(target))) fail(400, 'Укажите точные имена веток и область PR');
+      const heads = await releaseProposalHeads(task, actor, args, [...new Set([...targets, ...remove])]);
+      const request = targetRequest(text);
+      const direct = request && await resolveTargetPlan(request, getWs(args.workspace_id), { base: primary, previous: currentTargets, priorExclusions: task?.publishExclusions });
+      if (releaseProposalRevision(releaseProposalSource(args, actor).task, actor) !== (previous?.args.source_message_id === args.source_message_id ? previous.revision : args.expected_revision)) fail(409, 'Ревизия задачи изменилась');
+      if (previous?.args.source_message_id === args.source_message_id) {
+        if (!sameReleaseValue(previous.heads, heads)) fail(409, 'Git refs предложения изменились');
+        return previous.result;
+      }
+      const targetMatch = sameReleaseValue(currentTargets, targets) || sameReleaseValue(direct?.targets, targets);
+      const granted = args.publication === 'prepare' || requested.every((target) =>
+        (args.publication === 'create' ? direct?.publishTargets : direct?.updateTargets)?.includes(target));
+      const publishTargets = targets.filter((target) => task?.publishTargets?.includes(target) || args.publication === 'create' && requested.includes(target));
+      const plan = { targets, workspaceId: args.workspace_id, publishTargets, updateTargets: args.publication === 'update-only' ? requested : [],
+        publishExclusions: args.publication === 'create' ? task?.publishExclusions?.filter((target) => !requested.includes(target)) : undefined };
+      const proposal = { args, plan, heads, revision: releaseProposalRevision(task, actor) };
+      const localAdjustment = task && !task.targetsAuto && args.publication === 'prepare' &&
+        targets.every((target) => currentTargets.includes(target)) && authorizesLocalTargetAdjustment(text);
+      if (task && (localAdjustment || targetMatch && granted && direct?.operation && (args.operation === 'port' || direct.operation === 'implement'))) {
+        return await applyReleaseProposal(actor, task, proposal);
+      }
+      if (previous?.state === 'pending') sessions.expireQuestion(actor.id, previous.questionId, 'superseded');
+      const action = { prepare: 'Подготовить цели', create: 'Создать PR', 'update-only': 'Обновить существующие PR' }[args.publication];
+      const verb = args.operation === 'port' ? 'Перенести готовые изменения' : 'Внести новую правку';
+      const prompt = `${verb} в ${getWs(args.workspace_id).name} по плану ${targets.join(' → ')}? ${action}${requested.length ? ` в ${requested.join(', ')}` : ''}.`;
+      const q = sessions.openQuestion(actor.id, prompt, [{ label: 'Подтвердить план', value: 'confirm-targets' }], { source: 'routing', optional: true });
+      const result = { status: 'needs_confirmation', questionId: q.id };
+      sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'pending', questionId: q.id, turn: q.turn, result } });
+      store.flush();
+      return result;
+    } finally { releaseProposalLocks.delete(lock); }
+  }
+
+  async function answerReleaseProposal(actor, answer) {
+    const proposal = actor.releaseProposal;
+    if (!proposal || proposal.questionId !== answer.questionId || proposal.turn !== answer.expectedTurn) fail(409, 'Вопрос о целях изменился');
+    if (proposal.state !== 'pending') return proposal.result;
+    if (answer.skip) {
+      sessions.expireQuestion(actor.id, proposal.questionId, 'skipped');
+      sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'skipped', result: { status: 'skipped' } } });
+      store.flush();
+      return { status: 'skipped' };
+    }
+    if (!['confirm-targets', 'Подтвердить план'].includes(answer.answer)) fail(422, 'Выберите подтверждение плана или пропустите вопрос');
+    const { task } = releaseProposalSource(proposal.args, actor);
+    const lock = task?.id ?? actor.id;
+    if (releaseProposalRevision(task, actor) !== proposal.revision || releaseProposalLocks.has(lock)) fail(409, 'Ревизия задачи изменилась');
+    releaseProposalLocks.add(lock);
+    try {
+      const heads = await releaseProposalHeads(task, actor, proposal.args, proposal.heads.map(([target]) => target));
+      if (!sameReleaseValue(heads, proposal.heads) || releaseProposalRevision(task, actor) !== proposal.revision) fail(409, 'Git refs или ревизия задачи изменились');
+      releaseProposalSource(proposal.args, actor);
+      const result = await applyReleaseProposal(actor, task, proposal);
+      sessions.completeRouteQuestion(actor.id, proposal.questionId, answer.answer);
+      return result;
+    } finally { releaseProposalLocks.delete(lock); }
+  }
+
+  async function resumeReleaseDelivery(task, actor, plan = {}) {
+    const run = db.targetDeliveries?.[task.id];
+    if (!run || run.owner !== actor.id || run.sourceChanged || run.sourceRepair || !run.sources.length || run.targets[0] !== task.targets[0]) return 'awaiting_evidence';
+    const old = JSON.parse(run.selection);
+    if (old[0] !== task.workspaceId || old[1] !== task.branch || old[4] !== task.description || old[5] !== (task.sourceSnapshot?.digest ?? null)) return 'awaiting_evidence';
+    try {
+      if (plan.updateTargets?.length) {
+        await orch.delivery.updateExisting(task, plan.updateTargets);
+        return 'existing_updated';
+      }
+      const evidence = await Promise.all(run.sources.map(async (source) => {
+        const current = await candidateEvidence(source.cwd, config.git.excludeFromCommit);
+        if (current.head !== source.head || current.fingerprint !== source.evidence) fail(409, 'Проверенный исходный снимок изменился');
+        return { ...current, workspaceId: source.workspaceId };
+      }));
+      await orch.delivery.start(task, actor, evidence, run.completion);
+      return 'scheduled';
+    } catch (error) {
+      sessions.note(actor.id, `Перенос готовых изменений ожидает проверки: ${error.message}`);
+      return 'awaiting_evidence';
+    }
+  }
+
   async function askRelease(where, pending, plan, current) {
+    const task = pending.taskId && tasks.get(pending.taskId);
+    if (task && plan.withdrawTargets?.length) {
+      tasks.update(task.id, { publishTargets: (task.publishTargets ?? []).filter((target) => !plan.withdrawTargets.includes(target)),
+        ...(plan.publishExclusions ? { publishExclusions: plan.publishExclusions } : {}) }, 'harness');
+    }
     const s = current || await sessions.create({ ...releaseOptions(pending.body), kind: 'chat', cwd: where.path, workspaceId: where.id,
       title: titleFrom(pending.text), deferSetup: true });
     if (s.releaseIntake) return { session: s, releaseWarning: plan.releaseWarning };
@@ -1899,6 +2095,14 @@ export async function startServer(opts = {}) {
     task = task ? tasks.update(task.id, releasePatch(plan), 'harness') : tasks.create({
       title: titleFrom(input) || 'Задача', description: input, ...releasePatch(plan),
     }, 'harness');
+    const owner = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
+    if (owner && ['port', 'publish', 'update'].includes(plan.operation) && orch.delivery.hasRun(task)) {
+      if (initial) initial.send(owner, undefined, true);
+      else sessions.recordUserRequest(owner.id, { text: input });
+      const delivery = plan.operation === 'update' && !plan.updateTargets?.length ? 'awaiting_existing_scope' : await resumeReleaseDelivery(task, owner, plan);
+      sessions.note(owner.id, delivery === 'awaiting_evidence' ? 'План сохранён. Нужна актуальная проверка исходных изменений или существующего PR.' : targetNotes(notes, plan));
+      return { session: owner, task: tasks.get(task.id), delivery };
+    }
     const s = await orch.start(task.id, { ...releaseOptions(opts), workspaceId: plan.workspaceId, notes: targetNotes(notes, plan), initial,
       nativeStart: !fullTaskCommand(input) });
     if (!s.jumped) await trackerOnStart(tasks.get(task.id));
@@ -1946,8 +2150,9 @@ export async function startServer(opts = {}) {
     const readLink = !ref && /https?:\/\//i.test(input);
     const notes = [taskRequest?.notes, body.notes?.trim()].filter(Boolean).join(' ');
     const relText = `${input} ${body.notes || ''}`;
-    const scope = atRoot ? workScope(body) : {};
-    const scopedTask = releaseScopeTask(relText, scope);
+    const releaseScope = workScope(body);
+    const scope = atRoot ? releaseScope : {};
+    const scopedTask = releaseScopeTask(relText, releaseScope);
     const preliminary = prepared?.workflow.intent === 'draft-sdd' ? null : confirmed ?? await planReleases(
       fullTaskCommand(input) ? notes : relText, ref ? notes : body.notes?.trim() || '', known ?? scopedTask, explicit,
       atRoot ? known?.workspaceId ?? scopedTask?.workspaceId ?? (scope.workspaceIds?.length === 1 ? scope.workspaceIds[0] : null) : root.id,
@@ -1959,11 +2164,12 @@ export async function startServer(opts = {}) {
         return { prompt: original, agent, taskKey: null, location };
       }
       if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, model: body.model }, workScope(body))), task: null };
+        return { ...(await routing.open(root, original, { ...prepared, model: body.model, userRequest: true }, workScope(body))), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
       const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path,
         ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
+        ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
       return { session, task: null };
     }
@@ -1990,7 +2196,7 @@ export async function startServer(opts = {}) {
       return { session, task: null };
     }
     if (!releaseRequested && atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
-      return { ...(await routing.open(root, original, pick(body, ['agent', 'model', 'approvalMode']), scope)), task: null };
+      return { ...(await routing.open(root, original, { ...pick(body, ['agent', 'model', 'approvalMode']), userRequest: true }, scope)), task: null };
     }
     let trackerError = null;
     let task = known || null;
@@ -2027,11 +2233,12 @@ export async function startServer(opts = {}) {
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
     if (atRoot && !fullTaskCommand(input)) {
       return { ...(await routing.open(root, original,
-        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink }, scope)),
+        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink, userRequest: true }, scope)),
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
-      kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id }), title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints,
+      kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id, promptUserText: original }),
+      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
@@ -2045,6 +2252,7 @@ export async function startServer(opts = {}) {
     return routing.open(where, text, {
       ...pick(opts, ['agent', 'approvalMode', 'model']),
       originalText: text,
+      userRequest: true,
       startTask: ({ cancelled, send }) => handoff({
         body: { input: text, ...(where.kind !== 'root' ? { workspaceId: where.id } : {}), ...pick(opts, ['agent', 'approvalMode', 'model']) },
         initial: { target, current: initialSession, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
@@ -2140,7 +2348,7 @@ export async function startServer(opts = {}) {
   function openReleaseInput(where, text, opts, plan, current, scope, delivery) {
     const task = releaseScopeTask(delivery?.displayText ?? text, scope, current);
     return routing.open(where, text, {
-      ...releaseOptions(opts), originalText: text,
+      ...releaseOptions(opts), originalText: text, userRequest: true,
       startTask: ({ cancelled, send }) => {
         if (cancelled()) fail(409, 'Передача задачи отменена');
         if (plan.releaseWarning) return askRelease(where, { kind: 'message', text, taskId: task?.id, body: releaseOptions(opts) }, plan, current);
@@ -2179,8 +2387,13 @@ export async function startServer(opts = {}) {
       if (request?.transfer && new Set(targets).size < 2) fail(422, 'Укажите основную ветку и каждую ветку переноса');
       const plan = await planReleases('', '', task, targetsOf(targets), selected);
       if (!plan.targets) fail(422, plan.releaseWarning);
-      const publication = await resolveTargetPlan(targetRequest(pending.text, { explicit: targets }), getWs(plan.workspaceId), { base: plan.base, priorPrs: task?.publishTargets });
+      const publication = await resolveTargetPlan(targetRequest(pending.text, { explicit: targets }), getWs(plan.workspaceId), {
+        base: plan.base, priorPrs: task?.publishTargets, priorExclusions: task?.publishExclusions,
+      });
       plan.publishTargets = choice?.publishTargets ?? publication.publishTargets;
+      plan.publishExclusions = publication.publishExclusions;
+      plan.operation = request?.operation;
+      plan.updateTargets = publication.updateTargets;
       let next;
       if (pending.kind === 'start' || pending.kind === 'rework') {
         next = await (pending.kind === 'start' ? startTaskRoute : reworkTaskRoute)({ params: { id: task.id }, body: pending.body, confirmed: plan });
@@ -2219,9 +2432,10 @@ export async function startServer(opts = {}) {
         if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
       }
       if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
-        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']) }, workScope(body))).session;
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']), userRequest: true }, workScope(body))).session;
       if (prepared) return sessions.create({
         ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
+        ...(where?.isGit && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
         includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
       });
     }
@@ -2230,10 +2444,11 @@ export async function startServer(opts = {}) {
       if (root) {
         const scope = workScope(body);
         const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask }, scope)).session;
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask, userRequest: true }, scope)).session;
       }
     }
-    const s = await sessions.create({ ...opts, deferSetup: true });
+    const s = await sessions.create({ ...opts, deferSetup: true,
+      ...(opts.prompt && (opts.kind === 'chat' || !opts.kind) && taskEntryWorkspace(opts.cwd, opts.workspaceId)?.isGit ? { promptUserText: opts.prompt } : {}) });
     if (typeof body.cwd === 'string') rememberFolder(s.cwd);
     return s;
   });
@@ -2287,7 +2502,7 @@ export async function startServer(opts = {}) {
     if (!text.trim()) fail(400, 'нужен текст сообщения');
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
-    const delivery = { sourceId: session.id, clientMessageId, displayText, deliveryMode, cut: cut === true, force: force === true };
+    const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
     const deliverHere = () => sessions.deliver(params.id, { ...delivery, from: 'user', text, humanSteer: true });
     if (clientMessageId != null) {
       const prior = routing.replayMessage(text, scope, delivery);
@@ -2345,10 +2560,10 @@ export async function startServer(opts = {}) {
       if (prepared && !session.routingId) {
         sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
           ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
+        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, requestText: displayText ?? text });
       }
     }
-    if (!cut && !force && !session.parentId && session.kind === 'chat' && targetRequest(displayText ?? text)) {
+    if (!cut && !force && !session.parentId && session.kind === 'chat' && (targetRequest(displayText ?? text) || releaseContextReply(displayText ?? text))) {
       const task = releaseScopeTask(displayText ?? text, scope, session);
       const where = task && taskEntryWorkspace(session.cwd, session.workspaceId);
       if (where) {
@@ -2381,6 +2596,7 @@ export async function startServer(opts = {}) {
   route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
     const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
     const s = sessions.get(params.id);
+    if (s.releaseProposal?.questionId === answer.questionId) return answerReleaseProposal(s, answer);
     return answerRelease(s, answer) ?? routing.choose(s, answer) ?? sessions.answerQuestion(params.id, answer);
   });
   route('POST', '/api/sessions/:id/permission', ({ params, body }) => sessions.permission(params.id, check(body, { permissionId: 'string', optionId: 'string', note: 'string?' })));

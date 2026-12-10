@@ -8,6 +8,7 @@
 // worker_wait until the run's own timeout).
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { readRpcFrames, rpcWrite, validRpcMessage } from '../server/rpc-frames.js';
 import { fileURLToPath } from 'node:url';
 
@@ -70,7 +71,16 @@ export async function api(method, route, body, { idempotent = false, until = Dat
       }
       throw e.down ? e : new Error(`harness is not reachable: ${e.cause?.code || e.message}`);
     }
-    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    let data;
+    try { data = await res.json(); }
+    catch (error) {
+      if (idempotent && res.ok && Date.now() + delay < until) {
+        await sleep(delay);
+        continue;
+      }
+      if (res.ok) throw new Error(`Harness returned an unreadable response: ${error.message}`);
+      data = { error: `HTTP ${res.status}` };
+    }
     if (res.status === 503 && data.retryable === true && Date.now() + delay < until) {
       await sleep(delay);
       continue;
@@ -81,6 +91,16 @@ export async function api(method, route, body, { idempotent = false, until = Dat
 }
 
 const SYNC_RUN_TOOLS = new Set(['worker_run', 'agent']);
+const bridgeInstance = randomUUID();
+function callTool(name, args, scope, requestId) {
+  const route = `/api/agent/${encodeURIComponent(name)}`;
+  if (name !== 'send_message' || !args || typeof args !== 'object' || Array.isArray(args)) {
+    return api('POST', route, args, { scope });
+  }
+  const client_op_id = args.client_op_id ?? (requestId == null ? randomUUID()
+    : createHash('sha256').update(JSON.stringify([bridgeInstance, requestId])).digest('base64url'));
+  return api('POST', route, { ...args, client_op_id }, { scope, idempotent: true });
+}
 const WAIT_SLICE_MS = 25000;
 // a CLI gives up on a tool call after its own timeout (GigaCode over ACP: «Request timed out», the configured one not
 // applied): past this the sub-agent goes to the background and its result comes as a message, never to a dead call
@@ -152,7 +172,7 @@ async function handle(msg, notify = () => {}) {
           ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)
           : name === 'ask'
             ? await askAndWait(args, msg.params?._meta?.progressToken, notify, scope)
-            : await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
+            : await callTool(name, args, scope, msg.id);
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (process.env.HARNESS_SESSION_ID && name !== 'ask') {
           // A bounded probe can append a block to this final response without replacing the tool result.
@@ -201,7 +221,7 @@ if (!isMain) {
   try {
     if (!tool) throw new Error("usage: harness-mcp.js call <tool> '<json-args>'");
     const args = json ? JSON.parse(json) : {};
-    const result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args, undefined, () => {}) : tool === 'ask' ? await askAndWait(args) : await api('POST', `/api/agent/${encodeURIComponent(tool)}`, args);
+    const result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args, undefined, () => {}) : tool === 'ask' ? await askAndWait(args) : await callTool(tool, args);
     console.log(JSON.stringify(result, null, 2));
   } catch (e) {
     console.error(`error: ${e.message}`);

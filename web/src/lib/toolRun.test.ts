@@ -16,6 +16,8 @@ test('only routine session metadata moves out of the conversation', () => {
   assert.equal(isChatTechnicalNote({ kind: 'system', text: 'План:\n✓ ответить' }), true)
   assert.equal(isChatTechnicalNote({ kind: 'system', text: 'План:\n✓ прочитать\n… проверить' }), false)
   assert.equal(isChatTechnicalNote({ kind: 'assistant', text: 'План:\n✓ ответить' }), false)
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Разрешено автоматически: run_shell_command git status' }), true)
+  assert.equal(isChatTechnicalNote({ kind: 'user', text: 'Разрешено автоматически: run_shell_command git status' }), false)
 })
 
 test('kinds cover GigaCode and Claude names', () => {

@@ -414,14 +414,16 @@ export function createWorkRouting({ store, sessions, config }) {
     if (options.startTask) {
       const run = { id: randomUUID(), rootId: root.id, owner: null, strategy: 'reuse', reason: 'Найден маршрут задачи', state: 'ready', revision: 1, workspaceIds: [], requests: [] };
       let deliveryResult;
-      const result = await options.startTask({ cancelled, send: (session, executionText) => {
+      const result = await options.startTask({ cancelled, send: (session, executionText, recordOnly = false) => {
         if (cancelled()) fail(409, 'Передача задачи отменена');
         run.owner = session.id;
         run.taskId = session.taskId;
         records[run.id] = run;
         if (admission) bindMessage(admission, run, session, 'reuse', true);
         else { run.requests.push({ key, kind: 'reuse', revision: 1, at: Date.now() }); checkpoint(); }
-        deliveryResult = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user', text: options.originalText ?? messageText, executionText });
+        const input = { ...delivery, routeKey: admission?.request.key, from: 'user', text: options.originalText ?? messageText, executionText,
+          requestText: delivery.requestText ?? (options.userRequest ? options.originalText ?? messageText : undefined) };
+        deliveryResult = recordOnly ? sessions.recordUserRequest(session.id, input) : sessions.deliver(session.id, input);
       } });
       if (cancelled()) return cancelledResult();
       if (!run.owner) {
@@ -605,6 +607,7 @@ export function createWorkRouting({ store, sessions, config }) {
       const adaptive = !verbatim && strategy !== 'direct' && turnBriefIntent(query, { crossRepo: run.workspaceIds.length > 1 });
       const formatted = !verbatim && !investigating && strategy !== 'direct' ? options.prompt : undefined;
       sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
+        requestText: delivery.requestText ?? (options.userRequest ? delivery.displayText ?? messageText : undefined),
         text: adaptive || delivery.displayText ? messageText : formatted ?? messageText,
         executionText: verbatim ? undefined : taskContext ? `${messageText}\n\n${taskContext}`
           : (adaptive || delivery.displayText) && formatted !== messageText ? formatted : undefined });

@@ -10,9 +10,17 @@ const alternative = 'Beta-1';
 const third = 'Gamma-1';
 const finding = 'FIRST_REVIEW_PRIVATE_CONCLUSION';
 
-async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, sharedReviewContext = false, reviewProfile = false } = {}) {
+async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, sharedReviewContext = false, reviewProfile = false, sdd = false } = {}) {
   const temp = tmpDir();
   const repo = makeRepo(path.join(temp, 'repo'));
+  const commandsDir = path.join(temp, 'commands');
+  if (sdd) {
+    const change = path.join(repo, 'openspec', 'changes', 'cache');
+    fs.mkdirSync(change, { recursive: true });
+    fs.mkdirSync(commandsDir);
+    fs.writeFileSync(path.join(change, 'tasks.md'), '- [ ] Keep TTL\n');
+    fs.writeFileSync(path.join(commandsDir, 'opsx-verify.md'), '# Verify cache\nInspect cache behavior.');
+  }
   if (reviewProfile) {
     const profiles = path.join(repo, '.gigacode', 'agents');
     fs.mkdirSync(profiles, { recursive: true });
@@ -51,13 +59,14 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Ready to report' }] } }));
     await new Promise(resolve => setTimeout(resolve, 60000));
   `);
-  const srv = await startServer({ port: 0, dataDir, configFile, configOverrides: {
+  const configOverrides = {
     defaultAgent: 'fixture', workspaces: { root: temp, repos: planned && planned !== 'single' ? ['repo', 'consumer'] : ['repo'] }, mcpServersFrom: null, history: { adopt: false },
     integrations: { tasks: { enabled: false } }, orchestration: { review: { promptTemplate: 'Review {title}\n{previous}', ...(reviewProfile ? { profile: 'ttl-specialist' } : {}) } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: fixture,
-      transport: 'headless', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
+      transport: 'headless', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null, ...(sdd ? { commandsDir } : {}),
       settings: { agents: { modelGrades: { default: writer, review: writer, fast: writer, strong: alternative, explore: alternative, ...grades } } } } },
-  } });
+  };
+  let srv = await startServer({ port: 0, dataDir, configFile, configOverrides });
   const api = async (method, endpoint, body, sessionId) => {
     const response = await fetch(srv.url + endpoint, { method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json',
       ...(sessionId ? { 'x-harness-session': sessionId } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -84,7 +93,7 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   if (!planned) fs.appendFileSync(path.join(repo, 'README.md'), '\nKeep TTL\n');
   const begin = () => tool(id, 'workflow_begin_verify', {});
-  const review = async (previous) => {
+  const review = async (previous, criteria = ['task:1']) => {
     const task = await waitFor(async () => (await state()).tasks.find(x => x.review?.state === 'reviewing' && x.review.reviewerSessionId && x.review.reviewerSessionId !== previous));
     const { reviewerSessionId, attempt } = task.review;
     const run = await waitFor(() => runs().find(x => x.id === reviewerSessionId));
@@ -93,11 +102,28 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
       return own.cliModel || own.preview?.includes('Ready to report') && 'missing';
     });
     const report = (summary = 'Verified TTL') => tool(reviewerSessionId, 'worker_done', {
-      verdict: 'APPROVED', findings: [], status: 'done', summary, criteria: ['task:1'], reviewAttempt: attempt,
+      verdict: 'APPROVED', findings: [], status: 'done', summary, criteria, reviewAttempt: attempt,
     });
     return { ...run, seen, report };
   };
-  return { id, begin, review, state, runs, tool, workspaceIds, repo };
+  async function restartFixture(stage) {
+    const peers = (await state()).sessions.filter(s => s.pid && runs().some(run => run.id === s.id));
+    await srv.close();
+    for (const { pid } of peers) {
+      try { process.kill(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    const file = path.join(dataDir, 'db.json');
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const s of persisted.sessions) {
+      if (!peers.some(peer => peer.id === s.id)) continue;
+      Object.assign(s, { status: 'idle', pid: null, pidStartedAt: null, turnClosing: false });
+      delete persisted.headlessInFlight?.[s.id];
+    }
+    stage(persisted);
+    fs.writeFileSync(file, JSON.stringify(persisted));
+    srv = await startServer({ port: 0, dataDir, configFile, configOverrides: { ...configOverrides, recovery: { autoResume: true } } });
+  }
+  return { id, begin, review, state, runs, tool, workspaceIds, repo, restartFixture, api };
 }
 
 test('native ordinary review prefers the other available model in a single review launch', async t => {
@@ -248,4 +274,60 @@ test('ordinary WorkRun admits independent research with one writer in the select
   assert.equal(gitIn(h.repo, 'rev-parse', 'HEAD'), head);
   assert.equal(gitIn(h.repo, 'status', '--porcelain'), '');
   assert.equal(gitIn(h.repo, 'for-each-ref', 'refs/remotes'), '');
+});
+
+test('restart resumes the assigned researcher, blind reviewer and verifier in their original chats', async t => {
+  const h = await setup(t, { planned: 'single', models: [writer, alternative, third], sdd: true });
+  const [workspaceId] = h.workspaceIds;
+  const submitted = await h.tool(h.id, 'submit_plan', { nodes: [
+    { id: 'research', goal: 'Locate TTL entrypoints', access: 'read', workspaceId, acceptance: ['Identify source'] },
+    { id: 'implement', goal: 'Implement fallback reading', access: 'write', workspaceId, acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+  ] });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const children = await waitFor(async () => {
+    const state = (await h.state()).sessions.filter(s => s.parentId === h.id && s.plan && s.cliModel);
+    return state.length === 2 && state;
+  });
+  const research = children.find(s => s.plan.nodeId === 'research');
+  const implement = children.find(s => s.plan.nodeId === 'implement');
+  const prepared = await h.tool(implement.id, 'workflow_prepare', {
+    sources: [{ kind: 'sdd', path: 'openspec/changes/cache/tasks.md' }], criteria: ['Keep TTL'], paths: ['README.md'], risks: ['concurrency'],
+  });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  fs.appendFileSync(path.join(implement.cwd, 'README.md'), '\nMaintain TTL');
+  const review = await h.tool(implement.id, 'workflow_begin_verify', {});
+  assert.equal(review.body.phase, 'reviewing', JSON.stringify(review.body));
+  const criteria = prepared.body.requirements.map(({ id }) => id);
+  const first = await h.review(undefined, criteria);
+  assert.equal((await first.report(finding)).body.secondReviewPending, true);
+  await waitFor(async () => (await h.state()).tasks.some(task => task.review?.reviewerSessionId && task.review.reviewerSessionId !== first.id));
+  assert.equal((await h.api('POST', '/api/sessions/' + first.id + '/stop')).status, 200);
+  const second = await h.review(first.id, criteria);
+  const ids = [research.id, second.id];
+  await h.restartFixture(db => {
+    for (const chat of db.sessions.filter(s => ids.includes(s.id))) chat.queue = [];
+  });
+  for (const id of ids) await waitFor(() => h.runs().filter(run => run.id === id).length === 2);
+  const prompts = h.runs();
+  assert.match(prompts.findLast(run => run.id === research.id).prompt, /Locate TTL entrypoints/);
+  const blind = prompts.findLast(run => run.id === second.id);
+  assert.match(blind.prompt, /reviewAttempt/);
+  assert.doesNotMatch(blind.prompt, new RegExp(finding));
+  const after = (await h.state()).sessions;
+  assert.equal(after.filter(s => s.parentId === implement.id && s.role === 'reviewer').length, 2);
+  assert.equal(after.find(s => s.id === second.id).blindReview, true);
+  const restoredSecond = await h.review(first.id, criteria);
+  const approved = await restoredSecond.report();
+  assert.equal(approved.body.verdict, 'APPROVED', JSON.stringify(approved.body));
+  assert.equal((await h.api('POST', '/api/sessions/' + second.id + '/stop')).status, 200);
+  const verify = await h.tool(implement.id, 'workflow_begin_verify', {});
+  const verifier = verify.body.verifierSessionId;
+  assert.ok(verifier, JSON.stringify(verify.body));
+  await waitFor(() => h.runs().some(run => run.id === verifier));
+  await h.restartFixture(db => { db.sessions.find(s => s.id === verifier).queue = []; });
+  await waitFor(() => h.runs().filter(run => run.id === verifier).length === 2);
+  const verifyPrompt = h.runs().findLast(run => run.id === verifier).prompt;
+  assert.ok(verifyPrompt.includes(verify.body.id));
+  assert.match(verifyPrompt, /workflow_verify_report/);
+  assert.equal((await h.state()).sessions.filter(s => s.workflowVerifier?.owner === implement.id).length, 1);
 });

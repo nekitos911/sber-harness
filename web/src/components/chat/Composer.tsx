@@ -281,8 +281,6 @@ export function Composer({ session, active, force = false }: { session: Session;
   const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
   const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
     : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
-  const cliNotice = cliMode && cliMode !== (policy?.scope === 'delegated' ? policy.mode : mode)
-    ? `${onThisTurn ? 'Текущий ход' : 'Последняя попытка запуска'}: ${modeShort(cliMode)}` : null
   const modeDescription = [
     policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
     cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
@@ -457,7 +455,7 @@ export function Composer({ session, active, force = false }: { session: Session;
           )}
         </div>
       </div>
-      {(policyNotice || cliNotice) && <div className="composer-policy muted">{[policyNotice, cliNotice].filter(Boolean).join(' · ')}</div>}
+      {policyNotice && <div className="composer-policy muted">{policyNotice}</div>}
       {modeError && <div className="composer-policy" role="alert">{modeError}</div>}
     </div>
   )

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { startServer } from '../server/index.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
-test('restart reconciles stored plan attempts and advances only eligible dependencies', async (t) => {
+for (const savedQueue of [true, false]) test('restart reconciles stored plan attempts with ' + (savedQueue ? 'a saved queue' : 'an empty queue'), async (t) => {
   const root = tmpDir();
   const repo = makeRepo(path.join(root, 'repo'));
   const config = {
@@ -74,7 +74,7 @@ test('restart reconciles stored plan attempts and advances only eligible depende
     // Model a crash at two durable checkpoints, without asking a live provider to repeat an effect.
     persisted.headlessInFlight = {
       ...persisted.headlessInFlight,
-      [safe]: { stage: 'preparing', turn: 1, items: [queued] },
+      ...(savedQueue ? { [safe]: { stage: 'preparing', turn: 1, items: [queued] } } : {}),
       [unknown]: { stage: 'dispatching', turn: unknownBefore.turnCount + 1, items: [submitted] },
     };
     fs.writeFileSync(file, JSON.stringify(persisted));
@@ -92,7 +92,15 @@ test('restart reconciles stored plan attempts and advances only eligible depende
     assert.equal((await planNode('safe')).sessionId, safe);
     assert.equal((await session(safe)).cwd, safeBefore.cwd);
     assert.equal((await session(safe)).plan.attemptId, safeBefore.plan.attemptId);
-    assert.equal((await messages(safe)).filter(m => m.queueId === queued.id).length, 1);
+    const restoredMessages = await messages(safe);
+    if (savedQueue) assert.equal(restoredMessages.filter(m => m.queueId === queued.id).length, 1);
+    else {
+      const notice = restoredMessages.filter(m => m.clientMessageId === `plan-continue-${safeBefore.plan.attemptId}-${safe}`);
+      assert.equal(notice.length, 1);
+      assert.match(notice[0].text, /Принятая зависимость accepted: accepted/);
+      assert.match(notice[0].text, /ревизия 2/);
+      assert.equal(restoredMessages.some(m => m.queueId === queued.id), false);
+    }
     assert.equal((await planNode('unknown')).recovery, 'unknown');
     const recovery = await api('GET', '/api/recovery');
     assert.ok(recovery.body.sessions.some(s => s.id === unknown && s.reason === 'unknown_result'));

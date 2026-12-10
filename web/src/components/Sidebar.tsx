@@ -583,7 +583,7 @@ function SidebarDisclosure({ id, label, count, level, defaultOpen = false, curre
       <button type="button" className="tree-row tree-more sb-disclosure-trigger" style={depth(level)}
         aria-expanded={open} aria-controls={region} aria-description={current && !open ? 'Содержит открытый чат' : undefined} onClick={toggle}>
         {open ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-        <span className="label">{label}</span><span className="sb-disclosure-count num">{count}</span>
+        <span className="label">{label} <span className="sb-disclosure-count num">({count})</span></span>
       </button>
       <div id={region} role="group" aria-label={label} hidden={!open}>
         {open && children}
@@ -984,6 +984,7 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
   // Like Orca: the folder's name; the branch, muted, only when it says something else.
   const name = wt.meta?.label || basename(wt.path)
   const chatLabel = `Новый чат в рабочем дереве «${wt.branch ?? name}»`
+  const overview = useStore(st => active && st.view.kind === 'wt' && activeTabOfView(st) === null)
   const branchTail = wt.branch?.split('/').pop()
   const showBranch = !!wt.branch && ![branchTail, wt.branch].some((part) => part?.toLowerCase() === name.toLowerCase())
   const where = { workspaceId: ws.id, cwd: wt.path }
@@ -1024,7 +1025,7 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
           </button>
         ) : <span className="caret-space" aria-hidden />}
         <button ref={title} type="button" className="project-target tree-wt-target" data-tip={wt.path}
-          aria-current={active ? 'location' : undefined} aria-expanded={canExpand ? !folded : undefined}
+          aria-current={overview ? 'page' : undefined} aria-expanded={canExpand ? !folded : undefined}
           aria-controls={canExpand ? contentId : undefined} aria-disabled={!canExpand || undefined}
           onClick={toggleFold} onKeyDown={(e) => { if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) } }}>
           <span className="wt-mark" data-mark={mark} aria-label={mark === 'sleep' ? 'спит' : mark === 'attention' ? 'нужно внимание' : mark === 'busy' ? 'агенты работают' : undefined}>
@@ -1093,7 +1094,8 @@ function SessionNode({ s, kids, level = 0, base = 2 }: { s: Session; kids: Map<s
   const count = children.length + registry.length + finished.length
   const urgent = children.some(c => BUSY.has(sessionVisualState(c)) || ATTENTION.has(sessionVisualState(c))) ||
     registryActive.some(a => a.state !== 'idle')
-  const open = query ? searchFold !== query : choice ?? (children.length + registryActive.length <= 2 || opensChild || urgent)
+  const liveChildren = children.length + registryActive.length
+  const open = query ? searchFold !== query : choice ?? (liveChildren > 0 && liveChildren <= 2 || opensChild || urgent)
   const toggle = () => {
     if (query) setSearchFold(open ? query : undefined)
     else { setOpen(!open); saveDraft(`sb:children:${s.id}`, !open) }
@@ -1105,13 +1107,8 @@ function SessionNode({ s, kids, level = 0, base = 2 }: { s: Session; kids: Map<s
         <div className="tree-kids" role="group" id={`sidebar-kids-${encodeURIComponent(s.id)}`} aria-label={`Исполнители чата «${s.title}»`}>
           {children.map((c) => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base} />)}
           {registryActive.map(a => <RegistryRow key={a.id} a={a} level={base + level + 1} />)}
-          {finished.length + registryDone.length > 0 && (
-            <SidebarDisclosure id={`sb:finished:${s.id}`} label="Завершённые исполнители"
-              count={finished.length + registryDone.length} level={Math.min(5, base + level + 1)} current={opensFinished}>
-              {finished.map(c => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base + 1} />)}
-              {registryDone.map(a => <RegistryRow key={a.id} a={a} level={base + level + 2} />)}
-            </SidebarDisclosure>
-          )}
+          {(choice === true || query || opensFinished) && finished.map(c => <SessionNode key={c.id} s={c} kids={kids} level={level + 1} base={base} />)}
+          {(choice === true || query) && registryDone.map(a => <RegistryRow key={a.id} a={a} level={base + level + 1} />)}
         </div>
       )}
     </>
@@ -1245,7 +1242,7 @@ function SessionRowView({ s, nested, level = 0, caret, via, showLocation }: {
       ) : (
         <span className="label">
           <span className="sess-mainline"><span className="sess-l1">
-            {(nested || s.parentId) && <span className="sub-glyph" aria-hidden>↳ </span>}
+            {!nested && s.parentId && <span className="sub-glyph" aria-hidden>↳ </span>}
             {s.role === 'reviewer' && <span className="sess-doing">ревью · </span>}
             {s.origin === 'cli' && <CliGlyph />}
             {sub ? <>{sub[0]}<span className="sess-doing"> · {sub[1]}</span></> : <span className="sess-title">{s.title || s.id}</span>}

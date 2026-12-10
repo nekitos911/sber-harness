@@ -284,20 +284,52 @@ test('a question left unanswered when the turn ends does not leave «ждёт о
   }
 });
 
-test('a turn that keeps breaking mid-work: retried 5 times by default, the person hears of it after the 3rd and the tries go on', async () => {
-  const acp = { launcher: 'mock', label: 'ACP mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] };
+const acp = { launcher: 'mock', label: 'ACP mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] };
+
+test('a completed retryable ACP error gets 5 retries and notices after the third and fifth', async () => {
   const h3 = await startTestServer({ session: { revive: { delaysSec: [0.2] } }, agents: { acpmock: acp } });
   try {
     const st = async (id) => (await h3.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h3.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: root, prompt: 'привет' })).body;
     await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
-    await h3.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сделай #diealways' });
-    await waitFor(async () => (await st(s.id)).revive?.gaveUp, { timeout: 60000, what: 'gave up after the default attempts' });
+    const sent = await h3.api('POST', `/api/sessions/${s.id}/messages`, { text: '#retryable-model-error' });
+    assert.equal(sent.status, 200);
+    const exhausted = await waitFor(async () => {
+      const state = await st(s.id);
+      return state.revive?.gaveUp && state;
+    }, { timeout: 60000, what: 'gave up after the default attempts' });
+    assert.equal(exhausted.turnCount, 7, 'initial turn, failed turn and five continuations');
+    assert.equal(exhausted.revive.count, 5);
+    assert.ok(!exhausted.acpRecovery);
     const ms = (await h3.api('GET', `/api/sessions/${s.id}/messages`)).body;
+    assert.equal(ms.filter((m) => m.kind === 'error' && /Fixture model temporarily unavailable/.test(m.text)).length, 6);
+    assert.ok(!ms.some((m) => m.kind === 'tool'));
     assert.ok(ms.some((m) => m.kind === 'system' && /попытка 5 из 5/.test(m.text)), 'five tries by default');
     const notes = (await h3.api('GET', '/api/state')).body.notifications.filter((n) => n.sessionId === s.id && n.kind === 'escalation');
     assert.ok(notes.some((n) => /обрывается уже 3 раза .*Продолжаю пробовать/.test(n.text)), JSON.stringify(notes.map((n) => n.text)));
     assert.ok(notes.some((n) => /после 5 повторов/.test(n.text)), 'and once more when they ran out');
+  } finally {
+    await h3.close();
+  }
+});
+
+test('a submitted ACP disconnect holds follow-up input without scheduling a revive', async () => {
+  const h3 = await startTestServer({ session: { revive: { delaysSec: [0.2] } }, agents: { acpmock: acp } });
+  try {
+    const { id } = (await h3.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: root, prompt: 'привет' })).body;
+    const state = async () => (await h3.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+    await waitFor(async () => (await state()).status === 'idle');
+    const route = `/api/sessions/${id}`;
+    const sent = await h3.api('POST', route + '/messages', { text: '#die', clientMessageId: 'revive-unknown-disconnect' });
+    assert.equal(sent.status, 200);
+    await waitFor(async () => (await state()).acpRecovery?.reason === 'unknown_delivery');
+    assert.equal((await h3.api('POST', route + '/messages', { text: 'следующий ход' })).status, 200);
+    const held = await state();
+    assert.ok(!held.revive);
+    assert.equal(held.turnCount, 2);
+    assert.deepEqual(held.queue.map(({ text }) => text), ['следующий ход']);
+    const receipt = await h3.api('GET', route + '/delivery/revive-unknown-disconnect');
+    assert.equal(receipt.body.receipt.state, 'unknown_delivery');
   } finally {
     await h3.close();
   }

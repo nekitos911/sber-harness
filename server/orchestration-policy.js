@@ -84,6 +84,9 @@ export function canCallTool(name, caller, { owner = false } = {}) {
   if (!caller) return true;
   if (caller.archived || caller.virtual || caller.continuityRootId || caller.kind !== 'chat') return false;
   if (documentationOnly(caller)) return ['whoami', 'read_chat_history', 'inspect_context', 'workspace_list', 'ask'].includes(name);
+  if (name === 'task_propose_targets' && (nativeLead(caller) || routedCoordinator(caller))) {
+    return !!caller.routingId && caller.atRoot && !caller.taskId && caller.approvalMode !== 'plan';
+  }
   if (caller.sddImplementationOwner && !nativeWork(caller)) return SAFE_TOOLS.has(name);
   if (nativeLead(caller)) return ROUTED_TOOLS.has(name) || name === 'worker_start';
   if (routedCoordinator(caller)) {
@@ -91,6 +94,7 @@ export function canCallTool(name, caller, { owner = false } = {}) {
   }
   if (caller.role === 'reviewer' || caller.plan?.access === 'read') return SAFE_TOOLS.has(name);
   if (caller.readOnly) return SAFE_TOOLS.has(name) || ['agent', 'worker_run'].includes(name) || (owner && name === 'mcp_enable');
+  if (name === 'task_propose_targets' && caller.plan?.access === 'write') return !!caller.taskId;
   if (caller.plan && !SAFE_TOOLS.has(name)) return name === 'worktree_claim';
   return true;
 }
