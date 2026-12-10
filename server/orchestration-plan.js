@@ -117,6 +117,8 @@ export function validatePlan(nodes, workspaceExists) {
 export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3 }) {
   let draining;
   let wake = false;
+  let lastStarted;
+  const limit = (value) => typeof value === 'function' ? value() : value;
   const plans = () => Object.values(records);
   const dependency = (plan, id) => plan.nodes.find((node) => node.id === id);
   const slots = (plan) => plan.nodes.filter((node) => ACTIVE.has(node.state) && !parked(node)).length;
@@ -129,9 +131,11 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
       while (wake) {
         wake = false;
         const batch = [];
-        let available = globalLimit - plans().reduce((sum, plan) => sum + slots(plan), 0);
-        for (const plan of plans()) {
-          let allowed = Math.min(available, runLimit - slots(plan));
+        const current = plans();
+        let available = limit(globalLimit) - current.reduce((sum, plan) => sum + slots(plan), 0);
+        const offset = current.findIndex((plan) => plan.id === lastStarted) + 1;
+        for (const plan of [...current.slice(offset), ...current.slice(0, offset)]) {
+          let allowed = Math.min(available, limit(runLimit) - slots(plan));
           for (const node of plan.nodes) {
             if (node.state !== 'pending') continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
@@ -166,6 +170,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
             save(plan);
             allowed--;
             available--;
+            lastStarted = plan.id;
             batch.push(Promise.resolve().then(() => {
               checkpoint();
               return launch(plan.owner, node, plan);

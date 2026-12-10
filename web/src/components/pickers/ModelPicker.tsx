@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react'
 import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
-import { GRADES, modelLabel, modelRefreshKey, refreshModels, sameModel, useAgentMeta, useSettings } from '../../lib/agents'
+import { GRADES, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
-import { pickerModels } from '../../lib/models'
+import { catalogModel, pickerModels } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
 
@@ -50,9 +50,13 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   const catalog = useMemo(() => pickerModels(agent?.models, conf?.models), [conf?.models, agent?.models])
   const grades = conf?.modelGrades ?? {}
   // a grade («default») is the harness's own name, not a model id: it names the default only if it is a real model
-  const fallback = conf?.model ?? (grades.default && catalog.some((m) => sameModel(m.id, grades.default)) ? grades.default : null)
+  const configured = catalogModel(conf?.model || grades.default, catalog)
+  const fallback = configured && configured.available !== false ? configured.id : null
+  const selected = catalogModel(value, catalog)
   // what the chat really runs: the CLI reported it. Guessing from the settings would name a model the chat may not run.
-  const defaultModel = live?.trim() || agent?.defaultModel?.trim() || fallback
+  const providerDefault = agent?.defaultModel?.trim()
+  const nextDefault = providerDefault && catalogModel(providerDefault, catalog)?.available !== false ? providerDefault : fallback
+  const defaultModel = live?.trim() && catalogModel(live, catalog)?.available !== false ? live.trim() : nextDefault
 
   const pick = (id: string | null) => {
     setOpen(false)
@@ -61,7 +65,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   }
 
   const items = useMemo<ComboItem[]>(() => {
-    const gradeOf = (id: string) => GRADES.filter((g) => sameModel(grades[g], id))
+    const gradeOf = (id: string) => GRADES.filter((g) => catalogModel(grades[g], catalog)?.id === id)
     const row = (title: string, sub: string, selected: boolean, mono = false) => (
       <>
         <span className="option-main">
@@ -75,26 +79,27 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
     if (allowDefault) {
       out.push({
         key: '__default', text: 'по умолчанию агента', group: undefined,
-        node: row('По умолчанию агента', defaultModel ? `${modelLabel(defaultModel, catalog)} · модель из настроек CLI` : 'модель из настроек CLI', value === null),
+        node: row('По умолчанию агента', nextDefault ? modelLabel(nextDefault, catalog) : 'Выбирает CLI', value === null),
         onSelect: () => pick(null),
       })
     }
-    // Unavailable models stay selectable (the catalogue may be stale) but sit at the end, greyed; unchecked ones say so.
+    // Keep retired entries visible so an existing explicit choice can be identified and replaced.
     for (const m of catalog) {
       const g = gradeOf(m.id)
       const off = m.available === false
       const sub = [off ? 'нет в последнем списке CLI' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
-      out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: 'Модели', node: <span className="model-row" data-off={off || undefined}>{row(m.label ?? m.id, sub || m.id, value === m.id)}</span>, onSelect: () => pick(m.id) })
+      out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
+        node: <span className="model-row" data-off={off || undefined}>{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
-      if (catalog.some((m) => m.id === id)) continue
+      if (catalogModel(id, catalog)) continue
       out.push({ key: `seen:${id}`, text: id, group: 'Встречались в сессиях', node: row(id, '', value === id, true), onSelect: () => pick(id) })
     }
-    if (value && !out.some((i) => i.key === value || i.key === `seen:${value}`)) {
+    if (value && !selected && !out.some((i) => i.key === `seen:${value}`)) {
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, allowDefault, defaultModel])
+  }, [catalog, conf, meta, value, selected, allowDefault, nextDefault])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
     q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
@@ -102,7 +107,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       : []
 
   // a chat on the agent's default names the model that really runs, and says it is the default
-  const current = value ? modelLabel(value, catalog) : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
+  const current = value ? selected?.label ?? value : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
   const isDefault = !value
 
   return (

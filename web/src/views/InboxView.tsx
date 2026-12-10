@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import { useEffect } from 'react'
 import { CheckCheck, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
 import { tryApi } from '../api'
-import { openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useFeature, useStore } from '../store'
+import { openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useFeature, useStore } from '../store'
 import { doneForReview, openEscalation, pendingCount, questionsForMe, settledAsk, waitsForMe } from '../lib/pending'
 import { ReworkPopover } from '../components/board/Rework'
 import { fullTime, NOTIFY_KIND, relTime } from '../lib/format'
@@ -200,6 +200,7 @@ export function InboxView() {
 function Item({ n }: { n: Notification }) {
   const session = useStore((s) => (n.sessionId ? s.sessions.find((x) => x.id === n.sessionId) : undefined))
   const task = useStore((s) => (n.taskId ? s.tasks.find((t) => t.id === n.taskId) : undefined))
+  const modelAgent = useStore((s) => n.modelCatalog ? s.agents.find((a) => a.id === n.modelCatalog?.agent) : undefined)
   const now = useNow()
   const Icon = ICON[n.kind]
   const live = n.kind === 'question' && !n.answered && !!session && !session.archived
@@ -215,21 +216,54 @@ function Item({ n }: { n: Notification }) {
     if (session) openSession(session.id)
     else if (task) openTask(task.id)
   }
+  const change = n.modelCatalog
+  const added = change?.added ?? []
+  const removed = change?.removed ?? []
+  const affected = change?.affectedGrades ?? []
+  const missing = change?.missing ?? []
+  const currentChange = !!change && modelAgent?.catalog?.change?.id === change.id
+  const affectedModels = removed.length > 0 || affected.length > 0 || missing.length > 0
+  const label = modelAgent?.label ?? change?.agent
+  const setupModels = () => {
+    if (!change) return
+    void read()
+    openAgentModels(change.agent)
+  }
   return (
     <li className="inbox-item" data-unread={!n.read && !moot} data-kind={n.kind}>
       <Icon className="inbox-icon" aria-hidden />
       <div className="inbox-main">
         <div className="inbox-head">
-          <span className="inbox-kind">{NOTIFY_KIND[n.kind]}</span>
+          <span className="inbox-kind">{change ? 'Каталог моделей' : NOTIFY_KIND[n.kind]}</span>
           {session && <button type="button" className="chip" onClick={open}>{session.title}</button>}
           {task && <button type="button" className="chip chip-mono" onClick={() => { void read(); openTask(task.id) }}>{task.externalId ?? task.id}</button>}
           {(n.count ?? 1) > 1 && <span className="count" data-tip="Сколько раз повторилось">×{n.count}</span>}
           <span className="grow" />
           <time className="muted num" data-tip={fullTime(n.at)}>{relTime(n.at, now)}</time>
         </div>
-        <button type="button" className="inbox-text" onClick={open} disabled={!session && !task}>{n.text}</button>
+        {change ? <div className="inbox-models">
+          <p className="inbox-text"><strong>{label}</strong> · {[
+            added.length ? `добавлено ${added.length}` : '',
+            removed.length ? `недоступно ${removed.length}` : '',
+            !removed.length && missing.length ? `недоступных назначений: ${missing.length}` : '',
+          ].filter(Boolean).join(', ') || 'каталог обновлён'}</p>
+          {currentChange && affectedModels && (modelAgent?.defaultModel === null
+            ? <p>Ожидается выбор модели.</p>
+            : modelAgent?.defaultModel ? <p>Для новых чатов сейчас: {modelAgent.defaultModel}.</p> : null)}
+          {!!(added.length || affectedModels || change.fallback) && <details>
+            <summary>Подробности</summary>
+            {added.length > 0 && <p>Добавлены: {added.join(', ')}</p>}
+            {removed.length > 0 && <p>Недоступны: {removed.join(', ')}</p>}
+            {missing.length > 0
+              ? <p>Недоступные назначения: {missing.map(({ grade, id }) => `${grade} · ${id}`).join(', ')}</p>
+              : affected.length > 0 && <p>Затронутые уровни: {affected.join(', ')}</p>}
+            {change.fallback && <p>Резервная модель на момент обновления: {change.fallback}</p>}
+          </details>}
+        </div> : <button type="button" className="inbox-text" onClick={open} disabled={!session && !task}>{n.text}</button>}
         {n.link && <LinkButton href={n.link} />}
         <div className="inbox-actions">
+          {change && modelAgent && affectedModels &&
+            <button type="button" className="btn btn-sm" onClick={setupModels}>Настроить модели</button>}
           {live && <button type="button" className="btn btn-sm" onClick={open}>К вопросу в чате</button>}
           {!n.read && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void read()}>Прочитано</button>}
         </div>

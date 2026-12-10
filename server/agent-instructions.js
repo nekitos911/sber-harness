@@ -20,6 +20,11 @@ export function nativeStageInstructions(phase = 'preparing', result = {}) {
   return 'Выполни допущенные пункты в своём дереве. Для OpenSpec загрузи доступную процедуру apply через workflow_skill. После изменений вызови workflow_begin_verify и следуй следующему шагу в ответе.';
 }
 
+const executionPreference = {
+  solo: 'Веди неделимую работу одним исполнителем. Передавай только обязательные независимые проверки и шаги, которые нельзя выполнить в этом рабочем дереве.',
+  team: 'Если работа содержит независимые части с полезным параллелизмом, предпочти разделение на узлы существующего плана. Не разделяй неделимую правку и не запускай помощников для простого вопроса.',
+};
+
 export function buildAgentInstructions(s, ctx) {
   if (s.workflowVerifier) return [
     '[harness] Независимая финальная проверка. ' + DISCOVERY, COMMON,
@@ -30,16 +35,17 @@ export function buildAgentInstructions(s, ctx) {
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
     ctx.hints, ctx.links,
   ].filter(Boolean).join('\n\n');
+  const preference = !s.parentId && (ctx.native || ctx.managed) && executionPreference[ctx.strategy];
   if (s.routingId) return [
     `[harness] Координатор WorkRun ${s.routingId}. Сервер выбрал ${s.workRoute.strategy}: ${s.workRoute.reason}.`,
     COMMON, ctx.toolsHint, ctx.hints, ctx.brief && BRIEF_GUIDANCE,
     'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Для реализации подтверди репозиторий через workspace_list и inspect_context. Один writer достаточен для одного локального изменения. Независимые узлы передай в submit_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
-    ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
+    preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
   const readonly = s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
   let protocol = ctx.managed || ctx.native ? SUBAGENT_CONTEXT : '';
   if (protocol && ctx.depthLimited) protocol = NO_SUBAGENTS + '. ' + COMMON;
   else if (protocol && readonly) protocol = `[harness] ${DISCOVERY} ${COMMON} Исследуй назначенную область только на чтение.`;
-  return [protocol, ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
+  return [protocol, preference, ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
     ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
 }

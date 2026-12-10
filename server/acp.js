@@ -10,6 +10,7 @@ import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
+import { acpModelCatalogue, catalogueHit } from './models.js';
 
 const PROTOCOL_VERSION = 1;
 /** The managed-launch dead end, in the words the chat shows (START_FATAL in sessions.js: no retries). */
@@ -461,9 +462,9 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
-          if (c.readOnly || o.ctx.session?.sddParticipant || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
+          if (c.readOnly || o.ctx.session?.investigationOnly || o.ctx.session?.sddParticipant || o.ctx.session?.routingId || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
             (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
-            const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly });
+            const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly || o.ctx.session?.investigationOnly });
             return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
           if (!c.turn) {
@@ -525,7 +526,10 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           // a load right after «extension store busy» failed with «Internal error» once and worked a moment later
           for (let n = 1; ; n++) {
             try {
-              await c.rpc.request('session/load', { sessionId: o.externalSessionId, cwd: o.cwd, mcpServers }, o.initTimeoutMs || ACP_INIT_TIMEOUT_MS);
+              const observe = o.observeModels?.('load');
+              const loaded = await c.rpc.request('session/load', { sessionId: o.externalSessionId, cwd: o.cwd, mcpServers }, o.initTimeoutMs || ACP_INIT_TIMEOUT_MS);
+              c.models = loaded?.models ?? null;
+              observe?.(c.models);
               c.sessionId = o.externalSessionId;
               c.successfulPrompts = Math.max(0, (o.launcher.acpFollowupMinTurns || 1) - 1);
               break;
@@ -547,12 +551,14 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       }
       // session/new can be long (the agent cold-starts the MCP servers); the child dying is the only other outcome
       if (!c.sessionId) {
+        const observe = o.observeModels?.('new');
         const created = await Promise.race([
           patientRequest(c.rpc, 'session/new', { cwd: o.cwd, mcpServers }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
           exited.then(({ code }) => { throw new Error(`ACP-агент завершился при создании сессии (код ${exitCodeText(code)})`); }),
         ]);
         c.sessionId = created.sessionId;
         c.models = created.models || null;
+        observe?.(c.models);
       }
       if (o.startup) o.startup.sessionMs = Math.round(performance.now() - sessionStartedAt);
       onWarm(o.sid, true);
@@ -581,15 +587,26 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
    * failed turn. Best effort: an agent without `session/set_model` keeps whatever it chose.
    */
   async function fitModel(o, c) {
-    const wanted = o.ctx.acpWantedModel ?? null;
+    let wanted = o.ctx.acpWantedModel ?? null;
     const models = c.models;
-    if (!wanted || !models || c.fittedModel === wanted) return;
-    const available = Array.isArray(models.availableModels) ? models.availableModels : [];
-    const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-    const base = (id) => String(id).toLowerCase().replace(/-\d+[km]$/i, '');
-    const hit = ids.find((id) => id === wanted) ?? ids.find((id) => base(id) === base(wanted)) ?? null;
-    const current = models.currentModelId ?? null;
+    const observed = acpModelCatalogue(models);
+    const latest = o.knownModels?.();
+    const ids = latest?.size ? latest : new Set(observed?.models.map(m => m.id) ?? []);
+    const current = models?.currentModelId ?? null;
+    const conflict = (message) => Object.assign(new Error(message), { action: 'pick-model' });
+    if (!wanted && ids.size && current && !catalogueHit(ids, current)) {
+      wanted = catalogueHit(ids, o.defaultModel?.());
+      if (!wanted && o.ctx.agentCfg.launcher === 'gigacode') {
+        throw conflict('Текущая модель недоступна, а GigaCode не подтвердил модель по умолчанию. Выберите доступную модель.');
+      }
+    }
+    if (!wanted) return;
+    const hit = catalogueHit(ids, wanted);
     if (!hit) {
+      if (o.ctx.requireModel && (ids.size || !catalogueHit([current], wanted))) throw conflict(ids.size
+        ? `Модели «${wanted}» нет в актуальном каталоге. Выберите доступную модель.`
+        : `GigaCode не подтвердил модель «${wanted}». Обновите каталог или выберите модель по умолчанию.`);
+      if (!ids.size || c.fittedModel === wanted) return;
       c.fittedModel = wanted;
       o.onEvent({ type: 'note', text: `⚠ Модели «${wanted}» нет в каталоге сервера — ход идёт с моделью по умолчанию` });
       return;
@@ -601,6 +618,7 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
         // the switch is real, so the bar may say so (a silent agent would otherwise keep the old name)
         o.onEvent({ type: 'init', model: hit });
       } catch (e) {
+        if (o.ctx.requireModel) throw conflict(`GigaCode не переключился на «${hit}» (${e.message}). Выберите доступную модель.`);
         o.onEvent({ type: 'note', text: `⚠ Не удалось переключить сессию на «${hit}» (${e.message}) — ход идёт с моделью по умолчанию` });
       }
     }
@@ -645,11 +663,11 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
         };
         // the model lives in the session: session/new has already told us what this account can run, so a stale id is
         // switched (or dropped to the agent's own default) HERE, without a respawn
-        await fitModel(o, c).catch(() => {});
+        await fitModel(o, c);
         if (c.sessionId) emit({ type: 'session', id: c.sessionId });
         // what this session really runs: only the agent knows (its catalogue, else its current-model event). A guess from
         // the settings would be a lie the moment the agent picks another model — the chat then says «по умолчанию».
-        if (c.models?.currentModelId) emit({ type: 'init', model: c.models.currentModelId });
+        if (typeof c.models?.currentModelId === 'string' && c.models.currentModelId) emit({ type: 'init', model: c.models.currentModelId });
         if (c.note) {
           emit({ type: 'note', text: c.note });
           c.note = null;
@@ -689,6 +707,8 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
           res.promptFailed = prompting;
           if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
           res.error = e.message;
+          if (e.credentials) res.credentials = true;
+          res.action = e.action;
           res.stderrTail = e.stderrTail ?? (c && sizeOf(c.errFile) > stderrStart ? readTail(c.errFile, Math.min(8000, sizeOf(c.errFile) - stderrStart)) : '');
         }
       } finally {
@@ -765,13 +785,13 @@ export function createAcp({ onWarm = () => {}, onIdleEvents = () => {}, idleFull
       if (!c) return null;
       const created = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, timeoutMs);
       const { sessionId } = created;
-      const models = (created.models?.availableModels || []).map((m) => m.modelId ?? m.id).filter(Boolean).map((id) => ({ id }));
-      if (catalogueOnly && models.length) return { models, current: created.models.currentModelId ?? null };
+      const observed = acpModelCatalogue(created.models);
+      if (catalogueOnly) return observed;
       const helper = { text: '' };
       c.helpers.set(sessionId, helper);
       try {
         await c.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
-        return Object.assign(String(helper.text ?? ''), { models, current: created.models?.currentModelId ?? null });
+        return Object.assign(String(helper.text ?? ''), observed || {});
       } finally {
         c.helpers.delete(sessionId);
       }

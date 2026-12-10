@@ -115,7 +115,7 @@ test('startup and health preserve agent-only MCP laziness while integrations and
   assert.deepEqual(starts, { tracker: 1, code: 1, developer: 0, probe: 1 });
   const run = sessionSettings({ agentCfg: { settings: {} }, harnessMcp: {}, agentMcpServers: agentMcpServersFor(local.srv.config) });
   const { harness, ...agentMcp } = run.mcpServers;
-  assert.deepEqual(Object.keys(agentMcp), ['developer']);
+  assert.deepEqual(Object.keys(agentMcp).sort(), ['code', 'developer', 'tracker']);
   const agentClient = createMcpManager({ ...local.srv.config, mcpServers: agentMcp });
   t.after(() => agentClient.close());
   assert.equal((await agentClient.listTools('developer')).length, 3);

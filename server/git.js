@@ -2,7 +2,7 @@
 import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { expandHome } from './config.js';
 import { killTree, spawnOptions } from './runner.js';
 
@@ -441,6 +441,38 @@ export async function branches(cwd, { allRemotes = false } = {}) {
   return { current, branches: [...local.sort(byDate), ...remote.filter((b) => allRemotes || !names.has(b.name)).sort(byDate)] };
 }
 
+const defaultRefs = ['for-each-ref', '--format=%(refname)%09%(symref)', 'refs/heads', 'refs/remotes'];
+
+function defaultFromRefs(stdout) {
+  const refs = new Map(stdout.trim().split(/\r?\n/).filter(Boolean).map((line) => line.split('\t')));
+  const heads = [...refs.keys()].filter((ref) => ref.startsWith('refs/heads/')).map((ref) => ref.slice('refs/heads/'.length));
+  const defaults = [...refs].filter(([ref, target]) => /^refs\/remotes\/.+\/HEAD$/u.test(ref) && refs.has(target));
+  const remote = defaults.find(([ref]) => ref === 'refs/remotes/origin/HEAD') ?? (defaults.length === 1 ? defaults[0] : null);
+  if (remote) {
+    const ref = remote[1].slice('refs/remotes/'.length);
+    return { branch: ref.startsWith('origin/') ? ref.slice('origin/'.length) : ref, source: 'remote' };
+  }
+  return heads.length === 1 ? { branch: heads[0], source: 'local' } : null;
+}
+
+/** Git only stores a default reliably in a remote HEAD, or in the symbolic HEAD of an unborn repo. */
+export async function defaultBranch(cwd) {
+  const { stdout } = await git(cwd, defaultRefs);
+  if (stdout.trim()) return defaultFromRefs(stdout);
+  const branch = await currentBranch(cwd);
+  return branch ? { branch, source: 'local' } : null;
+}
+
+export function defaultBranchSync(cwd) {
+  const opts = spawnOptions({ cwd, encoding: 'utf8', env: gitEnv(), timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const refs = execFileSync('git', defaultRefs, opts);
+    if (refs.trim()) return defaultFromRefs(refs);
+    const branch = execFileSync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], opts).trim();
+    return branch ? { branch, source: 'local' } : null;
+  } catch { return null; }
+}
+
 /**
  * Switches cwd to `branch`: create -> `git switch -c <branch> <from|HEAD>`; existing local -> `git switch`;
  * only on origin -> `git switch --track origin/<branch>`. 409 if another worktree has it checked out.
@@ -595,7 +627,7 @@ export const addDetachedWorktree = serialized(async (repo, { cwd, base }) => {
   if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(base)) fail(400, 'Для интеграции нужен точный коммит');
   if (fs.existsSync(cwd)) fail(409, 'Папка интеграции уже существует; проверьте предыдущий результат');
   fs.mkdirSync(path.dirname(cwd), { recursive: true });
-  await git(repo, ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), 'worktree', 'add', '--detach', '--', cwd, base]);
+  await git(repo, ['worktree', 'add', '--detach', '--', cwd, base]);
   return cwd;
 });
 export const removeWorktree = serialized(dropWorktree);

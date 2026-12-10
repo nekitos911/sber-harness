@@ -19,3 +19,4 @@
 - `gigacode.acp-followup.synthetic.ndjson` and `synthetic-followup-peer.mjs`: synthetic protocol fixtures for
   replay, late replies, invalid shapes, turn correlation and expiry. They do not represent additional live captures.
 - `test/acp-followup.test.js` validates the observed projection and exercises edge cases against the synthetic peer.
+- `gigacode.acp-models.live.json` — проекция фактического `session/new` GigaCode 26.11.141 от 10 декабря 2026 года. Сохранены `models.currentModelId` и шесть записей `availableModels[].modelId` в исходном порядке. Три имени заменены нейтральными метками. Идентификатор сессии, окружение и прочие поля исключены. Проекция подтверждает запись ID без суффикса у двух моделей Qwen. Размер контекстного окна в неё не включён.

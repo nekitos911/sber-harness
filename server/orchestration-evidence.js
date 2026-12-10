@@ -143,6 +143,14 @@ export function makeEvidenceProbe(args, requirementKey, actor, messages, cwd) {
   };
 }
 
+const httpStatusFields = ['status', 'statusCode', 'httpStatus', 'httpStatusCode'];
+const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599;
+const temporarilyUnavailable = new Set([408, 425, 429, 502, 503, 504]);
+
+function responseStatus(raw) {
+  return [raw?.response, raw].flatMap((response) => httpStatusFields.map((key) => response?.[key])).find(httpStatus);
+}
+
 function evaluateProbe(probe, message, cwd) {
   const { tool } = message;
   const raw = observedData(tool);
@@ -151,11 +159,17 @@ function evaluateProbe(probe, message, cwd) {
   if (((raw?.type === 'shell_result' || /^(?:run_shell_command|shell|exec)$/i.test(tool.name)) && !shell) ||
       (shell && !sameEvidenceTree(shell.directory, cwd))) return { state: 'unknown' };
   if (shell?.exitCode && keys[0] !== 'exitCode') return { state: 'failed', actual: shell.exitCode };
-  if (tool.status !== 'ok' && !shell) return { state: 'unknown' };
+  if (tool.status === 'running') return { state: 'unknown' };
   const actual = keys[0] === '$text' ? (shell?.output ?? tool.output) : keys.reduce((node, key) =>
     node != null && typeof node === 'object' && Object.hasOwn(node, key) ? node[key] : undefined, raw);
-  if (actual === undefined || !scalar(actual)) return { state: 'unknown' };
-  const passed = op === 'contains' ? typeof actual === 'string' && actual.includes(value) : actual === value;
+  const passed = actual !== undefined && scalar(actual) &&
+    (op === 'contains' ? typeof actual === 'string' && actual.includes(value) : actual === value);
+  const statusOnly = httpStatusFields.includes(keys.at(-1)) && httpStatus(actual);
+  if (passed && statusOnly && actual >= 400) return { state: 'passed' }; // explicit negative-response contract
+  const status = responseStatus(raw);
+  if (temporarilyUnavailable.has(status)) return { state: 'unavailable', actual: status };
+  if ((tool.status !== 'ok' && !shell) || actual === undefined || !scalar(actual)) return { state: 'unknown' };
+  if (statusOnly && passed) return { state: 'supporting' };
   return passed ? { state: 'passed' } : { state: 'failed', actual: typeof actual === 'string' ? redactHistory(actual).slice(0, 300) : actual };
 }
 
@@ -166,24 +180,55 @@ export function outcomeOfProbes(verification, actor, messages) {
       message.kind === 'tool' && message.sessionId === actor.id && message.turn === probe.turn &&
       message.tool?.evidenceLease === probe.lease && message.at >= verification.at && ['running', 'ok', 'error'].includes(message.tool?.status) &&
       message.tool.name === probe.tool && digest(canonical(message.tool.input ?? {})) === probe.selector) : [];
-    const results = matches.map((message) => ({ ...evaluateProbe(probe, message, verification.candidate?.cwd ?? actor.cwd), observation: message.id }));
+    const results = matches.map((message) => ({ ...evaluateProbe(probe, message, verification.candidate?.cwd ?? actor.cwd), observation: message.id,
+      text: redactHistory(message.tool.output ?? '') }));
     const last = results.at(-1);
-    const unresolved = last?.state === 'passed' ? null : results.findLast((candidate) => candidate.state === 'failed');
+    const unresolved = last?.state === 'passed' ? null : results.findLast((candidate) => candidate.state === 'failed') ?? results.findLast((candidate) => candidate.state === 'unavailable');
     return { ...probe, ...(unresolved ?? last ?? { state: 'unknown' }) };
   });
+}
+
+export function applyObservedFindings(outcomes, findings) {
+  for (const finding of findings) {
+    if (!['HIGH', 'CRITICAL'].includes(finding.severity) || typeof finding.quote !== 'string' || !finding.quote.trim() ||
+      finding.quote.length > 300 || redactHistory(finding.quote) !== finding.quote) continue;
+    const outcome = outcomes.find((probe) => probe.key === finding.probeId && probe.requirementId === finding.requirementId &&
+      probe.observation === finding.observation && typeof probe.text === 'string' && probe.text.includes(finding.quote));
+    if (!outcome || outcome.state === 'unavailable') continue;
+    Object.assign(outcome, { state: 'failed', quote: finding.quote, actual: finding.quote });
+  }
+}
+
+export function applyObservedResolutions(outcomes, issues, resolutions = []) {
+  for (const resolution of resolutions) {
+    const issue = issues?.[resolution.issueId];
+    const quote = resolution.quote;
+    if (!issue?.quote || typeof quote !== 'string' || !quote.trim() || quote.length > 300 ||
+      redactHistory(quote) !== quote || quote.includes(issue.quote)) continue;
+    const outcome = outcomes.find((probe) => probe.key === issue.key && probe.state === 'passed' &&
+      probe.observation === resolution.observation && typeof probe.text === 'string' &&
+      quote !== probe.expect?.value && probe.text.includes(quote) && !probe.text.includes(issue.quote));
+    if (outcome) outcome.confirmation = quote;
+  }
 }
 
 export function updateVerificationIssues(previous, outcomes, scope) {
   const issues = { ...(previous ?? {}) };
   for (const result of outcomes) {
     const prior = issues[result.key];
-    if (result.state === 'passed' && prior?.state === 'open' && prior.tree !== scope.tree) {
-      issues[result.key] = { ...prior, state: 'resolved', resolution: { ...scope, observation: result.observation } };
-    } else if (result.state === 'failed') {
+    const passed = result.state === 'passed' || (result.state === 'supporting' && prior?.kind === 'infrastructure' &&
+      outcomes.some((other) => other.state === 'passed' && other.requirementId === result.requirementId && other.observation === result.observation));
+    if (passed && prior?.state === 'open' && prior.observation !== result.observation &&
+      (prior.kind === 'infrastructure' || prior.tree !== scope.tree) &&
+      (!prior.quote || result.confirmation)) {
+      issues[result.key] = { ...prior, state: 'resolved', resolution: { ...scope, observation: result.observation, ...(result.confirmation ? { quote: result.confirmation } : {}) } };
+    } else if (result.state === 'failed' || (result.state === 'unavailable' && (!prior || prior.state !== 'open' || prior.kind === 'infrastructure'))) {
       issues[result.key] = {
-        state: 'open', key: result.key, requirementId: result.requirementId, requirementKey: result.requirementKey,
+        state: 'open', kind: result.state === 'unavailable' ? 'infrastructure' : 'defect',
+        key: result.key, requirementId: result.requirementId, requirementKey: result.requirementKey,
         observation: result.observation, tool: result.tool, actual: result.actual,
-        ...(result.expect ? { probe: { input: result.input, expect: result.expect } } : {}), ...scope,
+        ...(result.expect ? { probe: { input: result.input, expect: result.expect } } : {}),
+        ...(result.quote ? { quote: result.quote } : {}), ...scope,
       };
     }
   }

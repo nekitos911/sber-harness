@@ -125,7 +125,7 @@ const serverOf = (config, name) =>
     .find((n) => name.toLowerCase().startsWith(n.toLowerCase() + '_'));
 
 export function credentialScope(def) {
-  return def.conflict ? 'local/' + def.name : def.name;
+  return def.credentialScope ?? (def.conflict ? 'local/' + def.name : def.name);
 }
 
 function scopedSecrets(secrets, owners, server) {
@@ -137,7 +137,7 @@ function scopedSecrets(secrets, owners, server) {
       continue;
     }
     const slash = name.indexOf('/');
-    if (name.startsWith('local/') && name.indexOf('/', slash + 1) >= 0) continue;
+    if (/^(?:local|user)\//i.test(name) && name.indexOf('/', slash + 1) >= 0) continue;
     const owner = slash >= 0 ? name.slice(0, slash) : owners.find((n) => name.toLowerCase().startsWith(n.toLowerCase() + '_'));
     if (owner?.toLowerCase() === server.toLowerCase()) own[name.slice(owner.length + 1)] = value;
   }
@@ -153,7 +153,10 @@ export function credentialField(config, name, body) {
     if (typeof body.variable !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(body.variable) || (body.bearer && def.transport !== 'http')) fail(400, 'Invalid credential environment binding');
     return (body.bearer ? 'Bearer ' : '') + '${env:' + body.variable + '}';
   }
-  if (body.source === 'value') return '$secret:' + credentialScope(def) + '/' + body.key;
+  if (body.source === 'value') {
+    if (body.bearer && def.transport !== 'http') fail(400, 'Bearer доступен для HTTP');
+    return (body.bearer ? 'Bearer ' : '') + '$secret:' + credentialScope(def) + '/' + body.key;
+  }
   fail(400, 'Invalid credential source');
 }
 
@@ -162,15 +165,19 @@ function credentialFields(config, def) {
 }
 
 export function connectionList(config, defs = serverDefs(config), secrets = loadSecrets(config)) {
-  const owners = Object.keys(defs).sort((a, b) => b.length - a.length);
+  const owners = [...new Set(Object.values(defs).map((def) => def.agentName))].sort((a, b) => b.length - a.length);
   return Object.entries(defs).filter(([name]) => name !== 'harness').map(([name, def]) => {
     const fields = credentialFields(config, def);
     const keys = mergedFields(def.transport, scopedSecrets(secrets, owners, credentialScope(def)), fields);
     const credentials = Object.entries(keys).filter(([, v]) => v !== null).map(([key]) => {
       const ref = /^(Bearer )?\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(fields?.[key] ?? '');
-      return ref ? { key, variable: ref[2], bearer: !!ref[1] } : { key };
+      return ref ? { key, variable: ref[2], bearer: !!ref[1] } : { key,
+        ...(fields?.[key]?.startsWith?.('Bearer $secret:') ? { bearer: true } : {}) };
     });
-    return { name, enabled: def.enabled, transport: def.transport, local: Object.hasOwn(config.mcpServers || {}, name), editable: config.mcpServers?.[name]?.managed === true, credentials };
+    const scope = credentialScope(def).toLowerCase() + '/';
+    const storedCredentialKeys = [...secrets.values()].filter(({ name }) => name.toLowerCase().startsWith(scope))
+      .map(({ name }) => name.slice(scope.length)).filter((key) => /^[A-Za-z_][A-Za-z0-9_-]{0,80}$/.test(key));
+    return { name, enabled: def.enabled, transport: def.transport, local: Object.hasOwn(config.mcpServers || {}, name), editable: config.mcpServers?.[name]?.managed === true, credentials, storedCredentialKeys, hasArgs: Array.isArray(def.args) && def.args.length > 0 };
   });
 }
 
@@ -207,10 +214,11 @@ export function loadSecrets(config) {
 
 /** Update one scoped credential without returning values or replacing unrelated entries. */
 export function saveServerSecret(config, name, key, value) {
-  if (!Object.hasOwn(serverDefs(config), name) || name in Object.prototype || name === 'harness' || !/^[\w.-]+$/.test(name)) fail(404, 'Сервер не найден');
+  const def = serverDefs(config)[name];
+  if (!def || name in Object.prototype || name === 'harness') fail(404, 'Сервер не найден');
   if (typeof key !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_-]{0,100}$/.test(key) || key in Object.prototype ||
       typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value)) fail(400, 'Укажите имя и значение секрета в одну строку');
-  if (!setSecret(config, name + '/' + key, value)) fail(400, 'Исправьте существующий файл секретов');
+  if (!setSecret(config, credentialScope(def) + '/' + key, value)) fail(400, 'Исправьте существующий файл секретов');
 }
 
 /** A new local connection has its own name, so it cannot inherit credentials from a namesake. */
@@ -238,13 +246,16 @@ export function secretEnv(config) {
 
 const envReferences = (value) => [...(JSON.stringify(value ?? {}) || '').matchAll(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g)].map((hit) => hit[1]);
 
-export function mcpChildEnv(config, env, requested = {}) {
+export function mcpChildEnv(config, env, requested = {}, definitions = serverDefs(config || {})) {
   const owners = new Map();
-  for (const def of Object.values(serverDefs(config || {}))) {
-    for (const name of envReferences(credentialFields(config, def))) {
+  for (const def of Object.values(definitions)) {
+    const own = config.mcpServers?.[def.name];
+    const declared = mergedFields(def.transport, def.transport === 'http' ? own?.headers : own?.env,
+      config.mcpCredentialFields?.[credentialScope(def)]);
+    for (const name of envReferences(declared)) {
       const key = name.toUpperCase();
       if (!owners.has(key)) owners.set(key, new Set());
-      owners.get(key).add(def.name);
+      owners.get(key).add(def.agentName);
     }
   }
   return Object.fromEntries(Object.entries(env).filter(([key]) => {
@@ -334,9 +345,10 @@ export function setSecret(config, name, value) {
   if (text.trim().startsWith('{')) {
     let map;
     try { map = JSON.parse(text); } catch { return false; }
-    next = `${JSON.stringify({ ...map, [clean]: value }, null, 2)}\n`;
+    const kept = Object.fromEntries(Object.entries(map).filter(([name]) => name.toLowerCase() !== clean.toLowerCase()));
+    next = `${JSON.stringify({ ...kept, [clean]: value }, null, 2)}\n`;
   } else {
-    const kept = text.split(/\r?\n/).filter((l) => l.trim() && l.split('=')[0].trim() !== clean);
+    const kept = text.split(/\r?\n/).filter((l) => l.trim() && l.split('=')[0].trim().toLowerCase() !== clean.toLowerCase());
     next = `${[...kept, `${clean}=${value}`].join('\n')}\n`;
   }
   replaceSecretsFile(config, file, next);
@@ -352,7 +364,7 @@ export function deleteSecret(config, name) {
   if (text.trim().startsWith('{')) {
     let map;
     try { map = JSON.parse(text); } catch { return; }
-    delete map[clean];
+    for (const key of Object.keys(map)) if (key.toLowerCase() === clean.toLowerCase()) delete map[key];
     replaceSecretsFile(config, file, JSON.stringify(map, null, 2) + '\n');
     return;
   }
@@ -360,7 +372,9 @@ export function deleteSecret(config, name) {
     const own = serverOf(config, clean);
     if (own) clean = `${own}/${clean}`;
   }
-  const lines = text.split(/\r?\n/).filter((l) => l.trim() && l.split('=')[0].trim() !== clean);
+  const entries = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#'));
+  const legacy = clean.toLowerCase() === 'onework/authorization' && entries.length === 1 && !entries[0].includes('=') ? entries[0] : null;
+  const lines = text.split(/\r?\n/).filter((l) => l.trim() && l.split('=')[0].trim().toLowerCase() !== clean.toLowerCase() && l.trim() !== legacy);
   replaceSecretsFile(config, file, lines.length ? `${lines.join('\n')}\n` : '');
 }
 
@@ -385,20 +399,67 @@ export function mcpIntegrationRoles(config, name) {
   return ['tasks', 'pr'].filter((kind) => config.integrations?.[kind]?.server === name);
 }
 
-export function serverDefs(config, fromFile = serversFromFile(config).servers) {
+function mcpTransport(def) {
+  if (def.transport) return /^(http|streamable-http|sse)$/i.test(def.transport) ? 'http' : 'stdio';
+  return /^(http|streamable-http|sse)$/i.test(def.type ?? '') || def.httpUrl || (def.url && !def.command) ? 'http' : 'stdio';
+}
+
+export function sameMcpConnection(a, b) {
+  if (!a || !b || mcpTransport(a) !== mcpTransport(b)) return false;
+  const http = mcpTransport(a) === 'http';
+  const fields = (def) => Object.entries((http ? def.headers : def.env) ?? {})
+    .map(([key, value]) => [http ? key.toLowerCase() : key, value]).sort(([x], [y]) => x.localeCompare(y));
+  if (JSON.stringify(fields(a)) !== JSON.stringify(fields(b))) return false;
+  const endpoint = (def) => URL.parse(def.url || def.httpUrl)?.href ?? (def.url || def.httpUrl);
+  return http ? endpoint(a) === endpoint(b)
+    : a.command === b.command && JSON.stringify(a.args ?? []) === JSON.stringify(b.args ?? []);
+}
+
+export function serverDefs(config, fromFile = serversFromFile(config).servers, secrets) {
   const defs = Object.create(null);
-  for (const name of new Set([...Object.keys(fromFile), ...Object.keys(config.mcpServers || {})])) {
-    if (name === 'harness' || name in Object.prototype) continue;
-    const local = config.mcpServers?.[name];
+  const localServers = config.mcpServers ?? {};
+  const globallyOff = new Set(config.mcpDisabled ?? []);
+  let storedScopes;
+  const bind = (ref, agentName, cfg, origin, metadata = {}) => {
+    defs[ref] = { ...cfg, ...metadata, name: ref, agentName, origin, transport: mcpTransport(cfg), url: cfg.url || cfg.httpUrl,
+      enabled: !globallyOff.has(ref) && !globallyOff.has(agentName) && (cfg.backendEnabled ?? cfg.enabled) !== false,
+      managedEnabled: !globallyOff.has(agentName) && (cfg.agentEnabled ?? cfg.enabled) !== false };
+  };
+  for (const name of new Set([...Object.keys(fromFile), ...Object.keys(localServers)])) {
+    if (name === 'harness' || name in Object.prototype || name.startsWith('user:')) continue;
+    const local = localServers[name];
     const imported = fromFile[name];
     const ownsConnection = !!(local?.command || local?.url || local?.httpUrl);
+    const overlap = !!(ownsConnection && imported);
+    const ref = 'user:' + name;
     const cfg = ownsConnection ? local : deepMerge(imported || {}, local || {});
-    // gemini/qwen settings format: { type: "http", url, headers } | { httpUrl } | { command, args, env }
-    const http = cfg.transport ? cfg.transport === 'http' : /^(http|streamable-http|sse)$/i.test(cfg.type || '') || !!cfg.httpUrl || (!!cfg.url && !cfg.command);
-    const globalOff = (config.mcpDisabled || []).includes(name);
-    defs[name] = { ...cfg, name, origin: ownsConnection || !imported ? 'local' : 'user', conflict: !!(ownsConnection && imported),
-      transport: http ? 'http' : 'stdio', url: cfg.url || cfg.httpUrl,
-      enabled: !globalOff && (cfg.backendEnabled ?? cfg.enabled) !== false, managedEnabled: !globalOff && cfg.enabled !== false };
+    const localScope = 'local/' + name;
+    if ((imported || ownsConnection) && !storedScopes) {
+      storedScopes = new Set([...(secrets ?? loadSecrets(config)).values()].map(({ name }) => {
+        const parts = name.toLowerCase().split('/');
+        return ['local', 'user'].includes(parts[0]) ? parts.slice(0, 2).join('/') : parts[0];
+      }));
+    }
+    const scope = overlap || (ownsConnection && (storedScopes?.has(localScope.toLowerCase()) ||
+      Object.hasOwn(config.mcpCredentialFields ?? {}, localScope))) ? localScope : name;
+    const hasBackendCredentials = Object.hasOwn(config.mcpCredentialFields ?? {}, scope) ||
+      storedScopes?.has(scope.toLowerCase()) ||
+      (overlap && (Object.hasOwn(config.mcpCredentialFields ?? {}, name) || storedScopes?.has(name.toLowerCase())));
+    const distinct = !!imported && (!sameMcpConnection(cfg, imported) || !!hasBackendCredentials);
+    // Keep an imported reference valid after changing the local endpoint or credential binding.
+    const keepRef = !!imported && (distinct || Object.hasOwn(localServers, ref) || mcpIntegrationRoles(config, ref).length > 0);
+    bind(name, name, cfg, distinct || ownsConnection || !imported ? 'local' : 'user', {
+      conflict: distinct,
+      credentialScope: scope,
+      agentEnabled: local?.agentEnabled ?? imported?.agentEnabled,
+      providerShadow: distinct || overlap,
+      providerEnabled: imported?.enabled,
+    });
+    if (keepRef) {
+      bind(ref, name, { ...imported, backendEnabled: localServers[ref]?.backendEnabled ?? imported.backendEnabled }, 'user', {
+        credentialScope: 'user/' + name,
+      });
+    }
   }
   return defs;
 }
@@ -611,11 +672,11 @@ function httpTransport(name, cfg, getHeaders = () => cfg.headers) {
 export function createMcpManager(config) {
   /** Server config with secrets applied; throws { problem: true } when a referenced secret is missing. */
   function prepared(name) {
-    const defs = serverDefs(config);
+    const secrets = loadSecrets(config);
+    const defs = serverDefs(config, undefined, secrets);
     const def = defs[name] || fail(404, `MCP-сервер «${name}» не настроен (mcpServers)`);
     if (!def.enabled) fail(400, `MCP-сервер «${name}» выключен (mcpServers.${name}.enabled)`);
-    const secrets = loadSecrets(config);
-    const owners = Object.keys(defs).sort((a, b) => b.length - a.length);
+    const owners = [...new Set(Object.values(defs).map((def) => def.agentName))].sort((a, b) => b.length - a.length);
     const scope = credentialScope(def);
     const own = scopedSecrets(secrets, owners, scope);
     const fields = credentialFields(config, def);
@@ -643,7 +704,7 @@ export function createMcpManager(config) {
     if (/\$\{(?:env|secret):|\$secret:/.test(JSON.stringify([def.command, def.args, def.url]))) fail(400, 'Credential references belong in MCP headers or env');
     const merged = mergedFields(def.transport, own, resolved);
     const injected = Object.fromEntries(Object.entries(merged).filter(([, v]) => !http || v !== null).map(([k, v]) => [k, v ?? undefined]));
-    const { agentEnabled: _chatAccess, ...backend } = def;
+    const { agentEnabled: _chatAccess, managedEnabled: _managedAccess, ...backend } = def;
     return {
       ...backend,
       headers: http ? injected : {},
@@ -652,7 +713,7 @@ export function createMcpManager(config) {
           .map((key) => ['MCP_SECRET_' + name + '_' + key.replaceAll('/', '_'), merged[key]]))),
         ...injected,
       },
-      baseEnv: http ? {} : mcpChildEnv(config, process.env),
+      baseEnv: http ? {} : mcpChildEnv(config, process.env, {}, defs),
     };
   }
 

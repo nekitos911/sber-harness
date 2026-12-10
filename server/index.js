@@ -1,6 +1,7 @@
 // HTTP server: security (Host + token), REST router, WebSocket, static web/dist (or Vite middleware with --dev).
 // Usage: node server/index.js [--dev] [--demo] [--print-config] [--check]
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
+import { diagnostics } from './diagnostics.js';
 import { samePath, insidePath } from './workspace-paths.js';
 import { clipboardFile, clipboardPreview, expandClipboard, storeClipboard, isClipboardPath } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
@@ -20,7 +21,7 @@ import { attachLiveStreams } from './live-streams.js';
 import { createProjectFolder } from './project-folder.js';
 import { createTasks, STATUSES } from './tasks.js';
 import { createSessions, newId, settledTool, titleFrom } from './sessions.js';
-import { prepareTextWorkflow } from './workflow-intent.js';
+import { investigationRequest, investigationTaskContext, prepareTextWorkflow } from './workflow-intent.js';
 import { discoverSddWorkflows } from './sdd-workflows.js';
 import { configuredTaskKey, exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
 import { createWorkRouting, fullTaskCommand } from './work-routing.js';
@@ -29,11 +30,15 @@ import * as git from './git.js';
 import * as wfs from './fs.js';
 import { createMcpManager, loadSecrets, secretsFile, serverDefs, serversFromFile } from './mcp-client.js';
 import { registerMcpSettings } from './mcp-settings.js';
+import { extensionCatalog } from './extension-catalog.js';
 import { launchers, gigacodeCommand } from './launchers.js';
-import { isAlive, resolveCommand, spawnOptions } from './runner.js';
+import { isAlive, locate, resolveCommand, spawnOptions } from './runner.js';
+import { connectionKey, connectionView, versionProbe } from './agent-connection.js';
 import { createModelCatalog, scanModelRefs, GRADES } from './models.js';
 import { pickFolder } from './pick-folder.js';
 import { runCheck, suggestCheck } from './checks.js';
+import { createProjectSettings } from './project-settings.js';
+import { candidateEvidence } from './orchestration-evidence.js';
 import { codeHints, hintsLine } from './hints.js';
 import { readSdd } from './sdd.js';
 import { generateMessage } from './generate.js';
@@ -188,11 +193,22 @@ export async function startServer(opts = {}) {
   const bus = createBus();
   store.onNotice = (n) => bus.send({ t: 'notify', n }); // e.g. a transcript restored from its .bak
   let url = '';
-  const tasks = createTasks({ store, bus, defaultBase: config.git.defaultBase });
+  const projectSettings = createProjectSettings({ config, store });
+  const tasks = createTasks({ store, bus, defaultBase: config.git.defaultBase, baseFor: projectSettings.baseFor });
   // tasks closed in the tracker before the rule existed: never taken → hidden, taken → done
   const settledClosed = settleClosedTasks(config, tasks);
   if (settledClosed) console.log(`[harness] closed in the tracker: ${settledClosed} task(s) hidden or done`);
-  const catalog = createModelCatalog({ config, store, getUrl: () => url });
+  const catalog = createModelCatalog({ config, store, getUrl: () => url, onChange(agent, change) {
+    bus.send({ t: 'agent.models', agent, models: catalog.merged(agent), catalog: { ...catalog.info(agent), running: false },
+      defaultModel: catalog.running(agent, null) });
+    if (change) {
+      const label = config.agents[agent]?.label || agent;
+      const text = change.added.length || change.removed.length
+        ? `Каталог моделей агента «${label}» обновился.`
+        : `У агента «${label}» есть назначения моделей, которых нет в каталоге.`;
+      orch.notify({ kind: 'info', text, modelCatalog: { agent, ...change } });
+    }
+  } });
   const issueAgentToken = (sessionId, id, purpose) => deriveMcpToken(store.token, sessionId, id, purpose);
   let resumingAttempts = true;
   const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed, issueAgentToken });
@@ -213,7 +229,7 @@ export async function startServer(opts = {}) {
     }
     return tasks.get(task.id);
   }
-  const orch = createOrchestration({ config, store, bus, tasks, sessions, routing,
+  const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, projectSettings, mcp,
     refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p) });
   const tokenBuf = Buffer.from(store.token);
   const sameToken = (token, expected) => {
@@ -396,7 +412,7 @@ export async function startServer(opts = {}) {
       return { me, meSource, items, errors, at: Date.now() };
     })();
     prsCache.set(cacheKey, { at: Date.now(), data });
-    data.catch(() => prsCache.delete(cacheKey));
+    data.catch(() => { if (prsCache.get(cacheKey)?.data === data) prsCache.delete(cacheKey); });
     return data;
   }
 
@@ -460,7 +476,7 @@ export async function startServer(opts = {}) {
         sandboxBroken: db.agentMeta?.[id]?.sandboxBroken ?? null,
         allowedTools: a.allowedTools ?? launchers[a.launcher]?.defaults.allowedTools ?? [],
         transport: a.transport || 'headless',
-        acpIdleMin: a.acpIdleMin ?? a.acpIdleTimeoutMin ?? 30,
+        acpIdleMin: a.acpIdleMin ?? a.acpIdleTimeoutMin ?? 15,
         mcpExclude: a.mcpExclude || [],
         mcpExcludeKey: a.mcpExcludeKey || 'mcp.excluded',
         model: a.model ?? null,
@@ -492,7 +508,8 @@ export async function startServer(opts = {}) {
       mcpSecretNames: [...new Set([...(config.secretNames || []), ...[...loadSecrets(config).values()].map((s) => s.name)])].sort(),
       // the first-run setup was finished or skipped (it is not shown again)
       user: { setupDone: !!config.user?.setupDone },
-      git: { ...pick(config.git, GIT_KEYS), generateMessages: config.git.generateMessages !== false, generateTimeoutSec: config.git.generateTimeoutSec, via: config.git.via === 'harness' ? 'harness' : 'agent' },
+      git: { ...pick(config.git, GIT_KEYS), baseByWorkspace: db.prefs?.baseByWorkspace || {},
+        generateMessages: config.git.generateMessages !== false, generateTimeoutSec: config.git.generateTimeoutSec, via: config.git.via === 'harness' ? 'harness' : 'agent' },
       tasks: { refreshSec: t.refreshSec ?? 0 },
       board: config.board,
       workspaces: {
@@ -504,7 +521,7 @@ export async function startServer(opts = {}) {
       session: { stallSec: config.session.stallSec, revive: { attempts: config.session.revive?.attempts ?? 5, stallWakeMin: config.session.revive?.stallWakeMin ?? 15 } },
       // how long an agent may spend on one MCP server: its start in ACP, and the harness server's own (a whole sub-agent run)
       mcp: { acpStartTimeoutMs: config.mcp?.acpStartTimeoutMs ?? 30000, harnessTimeoutMs: config.mcp?.harnessTimeoutMs ?? 3600000 },
-      sessions: { autoArchiveDays: config.sessions.autoArchiveDays, purgeArchivedDays: config.sessions.purgeArchivedDays ?? 30 },
+      sessions: { autoArchiveDays: config.sessions.autoArchiveDays, purgeArchivedDays: config.sessions.purgeArchivedDays ?? 0 },
       history: { adopt: config.history.adopt !== false, adoptDays: config.history.adoptDays },
       // «Разрешать всегда в этом проекте»: allow-list patterns per workspace id (stored in the db, not the config)
       permissions: { allowedToolsByWorkspace: db.prefs?.allowedToolsByWorkspace || {} },
@@ -519,7 +536,11 @@ export async function startServer(opts = {}) {
       ide: config.ide ?? null,
       orchestration: {
         reviewMode: config.orchestration.reviewMode, subagents: config.orchestration.subagents, workerMayCommit: !!config.orchestration.workerMayCommit, review: config.orchestration.review,
-        subagentRetention: config.orchestration.subagentRetention, maxSubagentDepth: config.orchestration.maxSubagentDepth,
+        strategy: config.orchestration.strategy, depthPreference: config.orchestration.depthPreference, reviewPreference: config.orchestration.reviewPreference,
+        maxActiveWorkers: config.orchestration.maxActiveWorkers, maxWorkersPerTask: config.orchestration.maxWorkersPerTask,
+        subagentRetention: config.orchestration.subagentRetention,
+        showFinishedSubagents: config.orchestration.showFinishedSubagents ?? config.orchestration.subagentRetention === 'keep',
+        maxSubagentDepth: config.orchestration.maxSubagentDepth,
         subagentMcpExclude: config.orchestration.subagentMcpExclude || [],
         planCheck: config.orchestration.planCheck !== false,
         blockBuiltinAgent: config.orchestration.subagents !== 'builtin',
@@ -707,6 +728,7 @@ export async function startServer(opts = {}) {
       if ('server' in t) {
         if (typeof t.server !== 'string' || !t.server.trim()) fail(400, 'integrations.tasks.server: имя MCP-сервера трекера');
         p.server = t.server.trim();
+        if (!Object.hasOwn(serverDefs(config), p.server)) fail(400, 'Выберите существующее подключение OneWork');
       }
       if ('statusMap' in t) {
         if (!isObj(t.statusMap) || Object.values(t.statusMap).some((v) => !STATUSES.includes(v))) fail(400, `integrations.tasks.statusMap: значения — из ${STATUSES.join(', ')}`);
@@ -731,7 +753,9 @@ export async function startServer(opts = {}) {
       if ('enabled' in i.pr) out.pr = { enabled: i.pr.enabled };
       if ('server' in i.pr) {
         if (typeof i.pr.server !== 'string' || !i.pr.server.trim()) fail(400, 'integrations.pr.server: имя MCP-сервера пулл-реквестов');
-        out.pr = { ...out.pr, server: i.pr.server.trim() };
+        const server = i.pr.server.trim();
+        if (!Object.hasOwn(serverDefs(config), server)) fail(400, 'Выберите существующее подключение SourceControl');
+        out.pr = { ...out.pr, server };
       }
       if ('me' in i.pr) {
         if (i.pr.me !== null && (typeof i.pr.me !== 'string' || i.pr.me.trim().length > 100)) fail(400, 'integrations.pr.me: логин (строка до 100 символов) или null');
@@ -754,8 +778,22 @@ export async function startServer(opts = {}) {
         seen.add(c.status);
         if (typeof c.label !== 'string' || !c.label.trim()) fail(400, `board.columns[${i}].label: нужна непустая строка`);
         if (c.trackerStatuses !== undefined && !isStrList(c.trackerStatuses)) fail(400, `board.columns[${i}].trackerStatuses: нужен массив строк`);
-        return { status: c.status, label: c.label.trim(), trackerStatuses: c.trackerStatuses || [] };
+        return { ...config.board?.columns?.find((col) => col.status === c.status), ...c, label: c.label.trim(), trackerStatuses: [...new Set(c.trackerStatuses || [])] };
       });
+      const assignments = (columns) => {
+        const byExternal = new Map();
+        for (const col of columns ?? []) for (const status of col.trackerStatuses ?? []) {
+          if (!byExternal.has(status)) byExternal.set(status, new Set());
+          byExternal.get(status).add(col.status);
+        }
+        return byExternal;
+      };
+      const former = assignments(config.board?.columns);
+      for (const [status, target] of assignments(p.columns)) {
+        if (target.size > 1 && [...target].some((column) => !former.get(status)?.has(column))) {
+          fail(400, `board.columns: статус трекера «${status}» уже назначен другой колонке`);
+        }
+      }
     }
     if ('onWorkerDone' in b) {
       if (!['stay', 'review'].includes(b.onWorkerDone)) fail(400, 'board.onWorkerDone: "stay" или "review"');
@@ -775,6 +813,17 @@ export async function startServer(opts = {}) {
   function orchestrationPatch(o) {
     if (!isObj(o)) fail(400, 'orchestration: нужен объект');
     const p = {};
+    for (const [key, choices] of Object.entries({ strategy: ['adaptive', 'solo', 'team'],
+      depthPreference: ['auto', 'fast', 'standard', 'thorough'], reviewPreference: ['auto', 'substantial', 'requested'] })) {
+      if (!(key in o)) continue;
+      if (!choices.includes(o[key])) fail(400, `orchestration.${key}: одно из ${choices.join(', ')}`);
+      p[key] = o[key];
+    }
+    for (const key of ['maxActiveWorkers', 'maxWorkersPerTask']) {
+      if (!(key in o)) continue;
+      if (!Number.isInteger(o[key]) || o[key] < 1 || o[key] > 50) fail(400, `orchestration.${key}: целое число 1..50`);
+      p[key] = o[key];
+    }
     if ('reviewMode' in o) {
       if (!['builtin', 'harness'].includes(o.reviewMode)) fail(400, 'orchestration.reviewMode: "builtin" или "harness"');
       p.reviewMode = o.reviewMode;
@@ -790,6 +839,11 @@ export async function startServer(opts = {}) {
     if ('subagentRetention' in o) {
       if (!['archive', 'keep'].includes(o.subagentRetention)) fail(400, 'orchestration.subagentRetention: "archive" или "keep"');
       p.subagentRetention = o.subagentRetention;
+      if (!('showFinishedSubagents' in o)) p.showFinishedSubagents = o.subagentRetention === 'keep';
+    }
+    if ('showFinishedSubagents' in o) {
+      if (typeof o.showFinishedSubagents !== 'boolean') fail(400, 'orchestration.showFinishedSubagents: нужно true или false');
+      p.showFinishedSubagents = o.showFinishedSubagents;
     }
     if ('blockBuiltinAgent' in o) {
       if (typeof o.blockBuiltinAgent !== 'boolean') fail(400, 'orchestration.blockBuiltinAgent: нужно true или false');
@@ -897,14 +951,24 @@ export async function startServer(opts = {}) {
       patch.defaultAgent = body.defaultAgent;
     }
     if (body.git !== undefined) {
+      const validBranch = (v) => typeof v === 'string' && v.length <= 240 && v !== '@' &&
+        !/[\x00-\x20\x7f~^:?*\[\\]/u.test(v) && !v.includes('..') && !v.includes('@{') && !v.startsWith('-') && !v.endsWith('.') &&
+        v.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
       const okKey = ([k, v]) => (GIT_KEYS.includes(k) && typeof v === 'string' && v.trim())
+        || (k === 'baseByWorkspace' && isObj(v) && Object.entries(v).every(([id, branch]) =>
+          db.workspaces.some((w) => w.id === id && w.isGit && !w.kind) && (branch === null || validBranch(branch))))
         || (k === 'generateMessages' && typeof v === 'boolean')
         || (k === 'generateTimeoutSec' && Number.isInteger(v) && v >= 10 && v <= 600)
         || (k === 'via' && ['agent', 'harness'].includes(v));
       if (!isObj(body.git) || !Object.entries(body.git).every(okKey)) {
         fail(400, `git: непустые строки для ${GIT_KEYS.join(', ')}; generateMessages: true/false; generateTimeoutSec: 10..600`);
       }
-      patch.git = body.git;
+      const { baseByWorkspace, ...settings } = body.git;
+      if (Object.keys(settings).length) patch.git = settings;
+      if (baseByWorkspace) {
+        const merged = { ...db.prefs?.baseByWorkspace, ...baseByWorkspace };
+        prefs.baseByWorkspace = Object.fromEntries(Object.entries(merged).filter(([, branch]) => branch !== null));
+      }
     }
     if (body.board !== undefined) patch.board = boardPatch(body.board);
     if (body.user !== undefined) {
@@ -942,7 +1006,7 @@ export async function startServer(opts = {}) {
         if (!Number.isInteger(v) || v < 0) fail(400, `sessions.${k}: целое число ≥ 0 или null (0/null — выключено)`);
         return v;
       };
-      patch.sessions = { autoArchiveDays: day('autoArchiveDays', 7), purgeArchivedDays: day('purgeArchivedDays', 30) };
+      patch.sessions = { autoArchiveDays: day('autoArchiveDays', 7), purgeArchivedDays: day('purgeArchivedDays', 0) };
     }
     if (body.chat !== undefined) {
       const ms = body.chat?.steerAfterMs ?? 0;
@@ -1014,13 +1078,18 @@ export async function startServer(opts = {}) {
     if (secretNames) { next.secretNames = secretNames; local.secretNames = secretNames; }
     writeAtomic(config.localConfigFile, `${JSON.stringify(local, null, 2)}\n`);
     Object.assign(config, next);
+    if (patch.orchestration) { sessions.wakeExecution(); orch.wakePlans(); }
+    for (const id of Object.keys(patch.agents || {})) catalog.assess(id);
     if (Object.keys(prefs).length) {
       db.prefs = { ...db.prefs, ...prefs };
       store.save();
     }
     if (mcpServers || disabledMcp || secretNames) mcp.invalidate();
     if (patch.integrations?.tasks || mcpServers || disabledMcp) scheduleSync();
-    if (patch.integrations?.pr || mcpServers || disabledMcp) schedulePrs();
+    if (patch.integrations?.pr || mcpServers || disabledMcp) {
+      prsCache.clear();
+      schedulePrs();
+    }
     if (patch.workspaces) {
       await registerConfiguredWorkspaces();
       syncRootWorkspace();
@@ -1068,9 +1137,12 @@ export async function startServer(opts = {}) {
     const a = config.agents[id] || fail(404, `агент ${id} не найден`);
     const meta = db.agentMeta?.[id] ?? null;
     if (discover) catalog.ensureFresh(id);
-    const { catalog: cat, partialUnsupported, ...seen } = meta || {};
+    const { catalog: cat, partialUnsupported, connection: _connection, ...seen } = meta || {};
+    const resolved = resolveAgentView(a);
+    const connection = connectionView(meta, resolved.ok && agentConnectionKey(a));
     return {
-      id, resolved: resolveAgentView(a), auth: meta?.auth ?? 'unknown', seen: meta ? seen : null, catalog: catalog.info(id), models: catalog.merged(id),
+      id, resolved, connection, auth: connection.transports[a.transport || 'headless']?.auth ?? 'unknown',
+      seen: meta ? seen : null, catalog: catalog.info(id), models: catalog.merged(id),
       defaultModel: catalog.running(id, null), // what a chat on «по умолчанию» really runs, for the picker's label
       commands: shippedStatus(a, 'commands'), skills: shippedStatus(a, 'skills'), userCommands: userCommands(a), identity: identityView(a), sandboxBroken: meta?.sandboxBroken ?? null,
       orchestrationSkillPath: shippedTarget(a, 'skills', 'harness-orchestration').target,
@@ -1079,6 +1151,37 @@ export async function startServer(opts = {}) {
       mcpDisabled: config.mcpDisabled || [],
       modelRefs: scanModelRefs(a.modelRefsScan, catalog.merged(id)), // read-only: the harness never edits these files
     };
+  }
+
+  function agentConnectionKey(cfg) {
+    try { return connectionKey(launchers[cfg.launcher].resolve(cfg), cfg); } catch { return null; }
+  }
+
+  async function checkAgentConnection(id, body) {
+    const existing = Object.hasOwn(config.agents, id) && config.agents[id];
+    if (!existing) fail(404, 'Агент не найден');
+    const edit = Object.hasOwn(body, 'command');
+    const command = body.command;
+    if (edit && command !== null && (typeof command !== 'string' || !command.trim())) fail(400, 'Укажите путь к CLI или используйте автоопределение');
+    const cfg = edit ? { ...existing, command: command?.trim() ?? null } : existing;
+    const resolved = resolveAgentView(cfg);
+    if (!resolved.ok) return { resolved, probe: null, saved: false };
+    const exe = launchers[cfg.launcher].resolve(cfg);
+    const key = connectionKey(exe, cfg);
+    const probe = cfg.launcher === 'gigacode' ? await versionProbe(exe, cfg, config.root) : null;
+    const current = config.agents[id];
+    if (connectionKey(exe, cfg) !== key || current.launcher !== existing.launcher ||
+        JSON.stringify([current.command, current.node, current.cliEntry]) !== JSON.stringify([existing.command, existing.node, existing.cliEntry])) {
+      fail(409, 'Настройки CLI изменились во время проверки. Повторите проверку.');
+    }
+    const saved = edit && body.save === true && probe?.state !== 'failed';
+    if (saved) persistConfig({ agents: { [id]: { command: cfg.command } } });
+    if (probe && (!edit || saved)) {
+      const meta = db.agentMeta[id] ?? {};
+      db.agentMeta[id] = { ...meta, connection: { key, ...connectionView(meta, key), probe } };
+      store.save();
+    }
+    return { resolved, probe, saved, ...((!edit || saved) && { info: agentInfo(id, false) }) };
   }
 
   // ---- worktree management ----
@@ -1111,7 +1214,7 @@ export async function startServer(opts = {}) {
     if (!fresh && hit && Date.now() - hit.at < WT_CACHE_MS) return hit.data;
     const data = gitSlots(async () => {
       const task = taskOf(ws, wt);
-      const base = task?.targets?.[0] || config.git.defaultBase;
+      const base = task?.targets?.[0] || projectSettings.baseFor(ws.id);
       const [st, baseRef, ct] = await Promise.all([
         git.status(wt.path).catch(() => null),
         git.startPoint(ws.path, base).catch(() => null),
@@ -1278,6 +1381,7 @@ export async function startServer(opts = {}) {
     for (const s of db.sessions) if (samePath(s.cwd, cwd) && s.branch !== branch) sessions.update(s.id, { branch });
   }
 
+  route('GET', '/api/diagnostics', () => diagnostics({ config, db, mcp, demo: opts.demo, connectionKeyFor: agentConnectionKey }));
   route('GET', '/api/state', () => ({
     cursor: bus.cursor,
     defaultProjectsDir: defaultProjectsDir(),
@@ -1288,7 +1392,7 @@ export async function startServer(opts = {}) {
     agents: Object.entries(config.agents).map(([id, a]) => {
       return {
         id, label: a.label || id, launcher: a.launcher, approvalModes: a.approvalModes || [], approvalMode: a.approvalMode || null, enabled: a.enabled !== false,
-        models: catalog.merged(id), model: a.model ?? null,
+        models: catalog.merged(id), model: a.model ?? null, catalogRevision: catalog.info(id).revision,
         // what a chat on «по умолчанию» runs (grade → configured model → the one the CLI calls current)
         defaultModel: catalog.running(id, null),
         // slash commands of the CLI (gigacode defaults; VERIFY, GIGACODE-FACTS q.15): «Сжать контекст» / breakdown (unused yet)
@@ -1311,6 +1415,7 @@ export async function startServer(opts = {}) {
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
   route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds));
   route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
+  route('POST', '/api/agents/:id/connection', ({ params, body }) => checkAgentConnection(params.id, body));
   route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {
     const agentCfg = Object.hasOwn(config.agents, params.id) && config.agents[params.id];
     if (!agentCfg) fail(404, 'Агент не найден');
@@ -1318,9 +1423,14 @@ export async function startServer(opts = {}) {
     let projectDirs;
     let activeSession;
     let scopeLabel = 'Настройки агента и пользователя';
+    const extensions = query.extensions === '1';
+    if (extensions && [query.sessionId, query.workspaceId, query.cwd].filter((value) => value !== undefined).length > 1) {
+      fail(400, 'Укажите одну область каталога');
+    }
     if (query.sessionId !== undefined) {
       const session = sessions.get(query.sessionId);
       if (session.agent === params.id) activeSession = session;
+      else if (extensions) fail(400, 'Агент каталога не совпадает с агентом чата');
       cwd = workflowDirectory(session.cwd);
       const workspace = db.workspaces.find((w) => w.id === session.workspaceId);
       projectDirs = [session.worktreePath || workspace?.path].filter(Boolean);
@@ -1345,7 +1455,9 @@ export async function startServer(opts = {}) {
       projectDirs = [cwd];
       scopeLabel = workspace.name || path.basename(cwd) || cwd;
     }
-    const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: query.catalog === '1' });
+    const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: extensions || query.catalog === '1' });
+    if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
+      session: activeSession, cwd, projectDirs: projectDirs ?? [], tools }) };
     const facilities = query.catalog === '1' && activeSession
       ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession }) : null;
     return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };
@@ -1364,7 +1476,8 @@ export async function startServer(opts = {}) {
     if (!config.agents[params.id].modelsDiscovery?.prompt) fail(400, `не настроен agents.${params.id}.modelsDiscovery.prompt`);
     jobStep('Опрос каталога моделей');
     const c = await catalog.discover(params.id);
-    return { models: catalog.merged(params.id), at: c?.at ?? null, ...(c?.error ? { error: c.error, timedOut: !!c.timedOut } : {}) };
+    return { models: catalog.merged(params.id), catalog: catalog.info(params.id), defaultModel: catalog.running(params.id, null),
+      at: c?.at ?? null, ...(c?.error ? { error: c.error, timedOut: !!c.timedOut } : {}) };
   });
   route('PUT', '/api/settings', ({ body }) => saveSettings(body));
 
@@ -1502,7 +1615,7 @@ export async function startServer(opts = {}) {
     getWorkspace: getWs, samePath, keyOf: (p) => metaKey(physicalPath(p)),
     isPrimary: (p) => db.workspaces.some((w) => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path))),
     getMeta: (p) => db.worktreeMeta?.[metaKey(p)] || {},
-    baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || config.git.defaultBase,
+    baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id),
     activity: (p, ws, wt) => {
       const here = sessionsIn(p);
       const actual = physicalPath(p);
@@ -1705,14 +1818,15 @@ export async function startServer(opts = {}) {
    * The release targets of a text (or explicit targets): the task's targets are set (onlyRelease → [release], else
    * [defaultBase, release]); → { notes (with the «Целевые ветки: …» line), releaseWarning? }.
    */
-  async function planReleases(text, notes, task, explicit = null) {
-    const ws = task?.workspaceId ? db.workspaces.find((w) => w.id === task.workspaceId && w.isGit) : null;
+  async function planReleases(text, notes, task, explicit = null, workspaceId = task?.workspaceId) {
+    const ws = workspaceId ? db.workspaces.find((w) => w.id === workspaceId && w.isGit) : null;
     const resolved = explicit ? null : await resolveReleases(text, gitRepos(ws));
-    const plan = releasePlan({ resolved, base: config.git.defaultBase, key: task ? tasks.key(task) : null, explicit });
+    const base = task?.targetsAuto || !task?.targets?.length ? projectSettings.baseFor(ws?.id) : task.targets[0];
+    const plan = releasePlan({ resolved, base, key: task ? tasks.key(task) : null, explicit });
     return { notes: [notes, plan.line].filter(Boolean).join('\n'), targets: plan.targets, releaseWarning: plan.warning };
   }
-  async function withReleases(text, notes, task, explicit = null) {
-    const p = await planReleases(text, notes, task, explicit);
+  async function withReleases(text, notes, task, explicit = null, workspaceId = task?.workspaceId) {
+    const p = await planReleases(text, notes, task, explicit, workspaceId);
     if (task && p.targets) tasks.update(task.id, { targets: p.targets }, 'user');
     return { notes: p.notes, ...(p.releaseWarning ? { releaseWarning: p.releaseWarning } : {}) };
   }
@@ -1772,13 +1886,22 @@ export async function startServer(opts = {}) {
       const key = known?.externalId ?? known?.id ?? ref?.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0];
       if (ref && key) {
         const tc = config.integrations.tasks;
-        const stand = known || { id: key, externalId: key, title: '', description: '', parentId: null, branch: null, targets: [config.git.defaultBase], externalUrl: tc.urlTemplate ? fillTemplate(tc.urlTemplate, { key }) : /^https?:\/\//.test(ref) ? ref : null };
-        const p = await planReleases(relText, notes, stand, explicit);
+        const stand = known || { id: key, externalId: key, title: '', description: '', parentId: null, branch: null,
+          targets: [projectSettings.baseFor(atRoot ? null : root.id)], externalUrl: tc.urlTemplate ? fillTemplate(tc.urlTemplate, { key }) : /^https?:\/\//.test(ref) ? ref : null };
+        const p = await planReleases(relText, notes, stand, explicit, atRoot ? stand.workspaceId : root.id);
         const prompt = orch.previewTaskPrompt({ ...stand, ...(p.targets ? { targets: p.targets } : {}) }, { agent, cwd: root.path, notes: p.notes });
         return { prompt, agent, taskKey: key, targets: p.targets, releaseWarning: p.releaseWarning, location };
       }
       const p = await planReleases(relText, body.notes?.trim() || '', null, explicit);
       return { prompt: freePrompt(p.notes), agent, taskKey: null, targets: p.targets, releaseWarning: p.releaseWarning, location };
+    }
+    if (!atRoot && !ref && investigationRequest(input) && body.taskId) {
+      const { taskId } = workScope(body);
+      const task = existingTask(taskId) || fail(404, 'Сохранённая задача не найдена');
+      if (task.workspaceId && task.workspaceId !== root.id) fail(409, 'Задача относится к другому проекту');
+      const session = await sessions.create({ kind: 'chat', agent, cwd: root.path, workspaceId: root.id, ...pick(body, ['model', 'approvalMode']) });
+      sessions.deliver(session.id, { from: 'user', text: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
+      return { session, task: null };
     }
     const scope = atRoot ? workScope(body) : {};
     if (atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
@@ -1805,7 +1928,7 @@ export async function startServer(opts = {}) {
     jobStep('Запускаю агента');
     if (task) {
       if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
-      const rel = await withReleases(relText, notes, task, explicit);
+      const rel = await withReleases(relText, notes, task, explicit, atRoot ? task.workspaceId : root.id);
       const s = await orch.start(task.id, { agent, notes: rel.notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), approvalMode: body.approvalMode, model: body.model, initial, nativeStart: !fullTaskCommand(input) });
       if (!s.jumped) await trackerOnStart(tasks.get(task.id));
       return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}), ...(rel.releaseWarning ? { releaseWarning: rel.releaseWarning } : {}) };
@@ -1848,7 +1971,7 @@ export async function startServer(opts = {}) {
     check(body, { agent: 'string?', notes: 'string?', workspaceId: 'string?', location: 'string?' });
     if (body.location && body.location !== 'root') fail(400, 'location: "root" или не указывать');
     const task = tasks.get(params.id);
-    const rel = body.notes?.trim() ? await withReleases(body.notes, body.notes.trim(), task) : null;
+    const rel = body.notes?.trim() ? await withReleases(body.notes, body.notes.trim(), task, null, body.workspaceId ?? task.workspaceId) : null;
     const s = await orch.start(params.id, rel ? { ...body, notes: rel.notes } : body);
     if (!s.jumped) await trackerOnStart(tasks.get(params.id));
     return rel?.releaseWarning ? { ...s, releaseWarning: rel.releaseWarning } : s;
@@ -2008,7 +2131,7 @@ export async function startServer(opts = {}) {
         readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
       return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
     }
-    if (!cut && !force && deliveryMode !== 'steer' && !fullTaskCommand(text)) {
+    if (!cut && !force && !fullTaskCommand(text)) {
       const selected = routing.choose(session, { answer: text }, scope, delivery);
       if (selected) return selected;
     }
@@ -2361,12 +2484,20 @@ export async function startServer(opts = {}) {
    * «Проверить подключение» of the tracker and the code host: is their MCP server defined (the harness's config or the
    * agent's ~/.gigacode/settings.json), does it answer, has it the tools the harness calls. → { tasks, pr, servers }
    */
+  route('GET', '/api/projects/settings', async () => ({ projects: await projectSettings.summary() }));
   route('POST', '/api/checks/run', async ({ body }) => {
-    check(body, { workspaceId: 'string', command: 'string' });
-    const ws = db.workspaces.find((w) => w.id === body.workspaceId) || fail(404, `проект ${body.workspaceId} не найден`);
-    const command = body.command.trim() || fail(400, 'нужна команда проверки');
+    check(body, { workspaceId: 'string', command: 'string?' });
+    const ws = db.workspaces.find((w) => w.id === body.workspaceId && !w.kind) || fail(404, `проект ${body.workspaceId} не найден`);
+    const command = (body.command === undefined ? projectSettings.configuredCheck(ws.id) ?? suggestCheck(ws.path) : body.command.trim()) || fail(400, 'нужна команда проверки');
+    const snapshot = () => ws.isGit ? candidateEvidence(ws.path, config.git.excludeFromCommit).catch(() => null) : null;
+    const before = await snapshot();
     const r = await runCheck({ cwd: ws.path, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
-    return { ...r, output: r.output.slice(-6000) };
+    const after = await snapshot();
+    const stale = ws.isGit && (!before || before.fingerprint !== after?.fingerprint);
+    const result = { ...r, ok: r.ok && !stale, state: stale ? 'stale' : r.ok ? 'passed' : r.timedOut ? 'cancelled' : 'failed',
+      command, cwd: ws.path, scope: 'repository', at: Date.now(), head: before?.head ?? null, output: r.output.slice(-6000) };
+    projectSettings.recordCheck(ws.id, { ...result, output: undefined });
+    return result;
   });
 
   route('GET', '/api/integrations/mutations', () => ({ pending: pendingMutations(config) }));
@@ -2375,22 +2506,27 @@ export async function startServer(opts = {}) {
     return resolveMutation(config, params.id, body);
   });
 
-  route('GET', '/api/integrations/check', async () => {
+  route('GET', '/api/integrations/check', async ({ query }) => {
     const defs = serverDefs(config);
-    const check = async (server, need) => {
-      if (!server || !defs[server]) return { server: server || null, found: false, ok: false, missing: [] };
-      if (!defs[server].enabled) return { server, found: true, ok: false, missing: [], error: 'сервер выключен в настройках' };
+    if (query.kind && !['tasks', 'pr'].includes(query.kind)) fail(400, 'Неизвестная интеграция');
+    const check = async (kind, server, need) => {
+      const probe = query.passive !== '1' && (!query.kind || query.kind === kind);
+      if (!server || !defs[server]) return { server: server || null, found: false, ok: false, missing: [], checked: false };
+      if (!defs[server].enabled) return { server, found: true, ok: false, missing: [], checked: false, error: 'сервер выключен в настройках' };
+      if (!probe) return { server, found: true, ok: false, missing: [], checked: false, health: mcp.health(server) };
       try {
         const tools = (await mcp.listTools(server)).map((x) => x.name);
         const missing = need.filter((n) => n && !tools.includes(n));
-        return { server, found: true, ok: !missing.length, missing };
+        mcp.recordHealth(server, true);
+        return { server, found: true, ok: !missing.length, missing, checked: true, checkedAt: Date.now() };
       } catch (e) {
-        return { server, found: true, ok: false, missing: [], error: e.message };
+        mcp.recordHealth(server, false);
+        return { server, found: true, ok: false, missing: [], checked: true, checkedAt: Date.now(), error: e.message };
       }
     };
     const t = config.integrations.tasks || {};
     const p = config.integrations.pr || {};
-    const [tasks, pr] = await Promise.all([check(t.server, [t.tools?.find, t.tools?.get]), check(p.server, [p.tool])]);
+    const [tasks, pr] = await Promise.all([check('tasks', t.server, [t.tools?.find, t.tools?.get]), check('pr', p.server, [p.tool])]);
     return { tasks, pr, servers: Object.keys(defs).filter((n) => n !== 'harness' && defs[n].enabled).sort() };
   });
   route('POST', '/api/notifications/read-all', () => {
@@ -2698,19 +2834,22 @@ function identityView(a) {
 
 /** { ok, command, node, entry, identity: boolean } of an agent's launcher resolution, or { ok: false, error }. */
 function resolveAgentView(a) {
+  const configured = a.launcher === 'gigacode' ? gigacodeCommand(a).command : null;
+  const located = typeof configured === 'string' ? locate(configured) : null;
   try {
     const r = launchers[a.launcher]?.resolve(a);
     if (!r) return { ok: false, identity: false, error: `неизвестный лаунчер «${a.launcher}»` };
     const entry = r.args.filter((x) => /\.[cm]?js$/i.test(x)).pop() ?? null;
     return {
       ok: true,
+      found: true,
       command: r.env?.GIGACODE_PACKAGE_LAUNCHER || (entry ? null : r.file),
       node: entry ? r.file : null,
       entry,
       identity: !!r.env?.GIGACODE_PACKAGE_IDENTITY,
     };
   } catch (e) {
-    return { ok: false, identity: false, error: e.message };
+    return { ok: false, found: !!located, ...(located && { command: located }), identity: false, error: e.message };
   }
 }
 

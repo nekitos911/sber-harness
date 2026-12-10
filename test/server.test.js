@@ -515,17 +515,23 @@ test('a call left without a result when the turn ends stops «running» (its car
   const call = (await messages(s.id)).find((m) => m.tool?.id === 'lost_1');
   assert.deepEqual([call.tool.status, call.tool.output], ['error', 'Ход закончился без результата этого вызова.']);
   const sub = (await state()).sessions.find((x) => x.id === call.tool.subSessionId);
-  assert.ok(sub && sub.status === 'failed' && sub.archived, 'its sub-agent chat ended and left with the turn');
+  assert.ok(sub?.virtual && sub.parentId === s.id, 'the card still links to its nested chat');
+  assert.equal(sub.status, 'failed');
+  assert.ok(!sub.archived, 'settling does not archive the nested chat');
+  assert.ok((await messages(sub.id)).some((m) => m.kind === 'user'), 'the nested chat history remains readable');
 });
 
-test('a finished built-in sub-agent stays beside its working parent and is archived when the parent turn ends', async () => {
+test('a finished built-in sub-agent keeps its nested chat and report after the parent turn ends', async () => {
   const s = await nativeChat('#subagent #slow');
   const vid = `${s.id}~call_agent_1`;
   const v = await waitFor(async () => (await state()).sessions.find((x) => x.id === vid && x.status === 'done'), { what: 'sub-agent done' });
   assert.equal((await state()).sessions.find((x) => x.id === s.id).status, 'running', 'the parent still works');
   assert.ok(!v.archived, 'not archived while the parent works');
   await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id).status === 'idle', { what: 'parent idle' });
-  assert.ok((await state()).sessions.find((x) => x.id === vid).archived, 'archived with the end of the turn');
+  const settled = (await state()).sessions.find((x) => x.id === vid);
+  assert.ok(settled?.virtual && settled.parentId === s.id && !settled.archived);
+  assert.equal(settled.status, 'done');
+  assert.ok((await messages(vid)).some((m) => m.kind === 'assistant' && m.text === 'APPROVED, 0 findings'));
 });
 
 test('ops: one harness per data dir, a clear message for a busy port; models in state', async () => {
@@ -554,7 +560,8 @@ test('ops: one harness per data dir, a clear message for a busy port; models in 
   assert.ok(mock.models.every((m) => typeof m.id === 'string' && 'available' in m), 'merged catalogue entries');
   const models = [{ id: 'm-1' }, { id: 'm-2', label: 'Model 2', context: '128k' }];
   assert.deepEqual((await h.api('PUT', '/api/settings', { agents: { mock: { models: [' m-1 ', { id: 'm-2', label: 'Model 2', context: '128k' }] } } })).body.agents.mock.models, models);
-  assert.deepEqual((await state()).agents.find((a) => a.id === 'mock').models.slice(0, 2), models.map((m) => ({ ...m, available: null })), 'config entries first, availability unknown without discovery');
+  assert.deepEqual((await state()).agents.find((a) => a.id === 'mock').models.slice(0, 2),
+    models.map(m => ({ ...m, ...(m.context ? { contextSource: 'configured' } : {}), available: null })), 'config entries first, availability unknown without discovery');
   assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ label: 'no id' }] } } })).status, 400);
 });
 

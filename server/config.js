@@ -68,21 +68,26 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg = deepMerge(cfg, overrides);
   cfg.root = root;
   cfg.configFile = file;
+  cfg.configSource = configFile ? 'explicit-file' : process.env.HARNESS_CONFIG ? 'environment' : 'bundled';
   cfg.localConfigFile = localFile;
   cfg.dataDir = path.resolve(root, expandHome(dataDir || cfg.dataDir || './data'));
   cfg.host ||= '127.0.0.1';
   cfg.agents ||= {};
+  for (const profile of Object.values(cfg.agents)) {
+    if (profile?.launcher === 'gigacode') profile.maxStarting ??= 2;
+  }
   cfg.agentMcpServers ||= {};
   cfg.mcpDisabled ||= [];
   cfg.mcpServers ||= {};
   cfg.integrations ||= {};
   cfg.git = { defaultBase: 'main', excludeFromCommit: ['.superpowers/', '.gigacode/tmp/', '.openai-logs-cleanup-*', '.tmp-logs-cleanup-*', '*.class', '*.log'], networkTimeoutSec: 120, generateMessages: true, generateTimeoutSec: 120, via: 'agent', ...cfg.git };
   cfg.session = { idleWindowSec: 90, stallSec: 300, ...cfg.session };
-  cfg.sessions = { autoArchiveDays: 7, ...cfg.sessions };
+  cfg.sessions = { autoArchiveDays: 7, purgeArchivedDays: 0, ...cfg.sessions };
   cfg.history = { adopt: true, adoptDays: 14, ...cfg.history }; // CLI chats become ordinary chats (server/adopt.js)
   cfg.terminal = { autoRespawn: true, ...cfg.terminal };
   cfg.recovery = { autoResume: false, message: 'Был перезапуск, твой предыдущий ход прервался. Продолжи с того места, где остановился — сначала проверь текущее состояние рабочего дерева.', ...cfg.recovery };
-  cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1, ...cfg.orchestration };
+  cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1,
+    strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: 4, maxWorkersPerTask: 3, ...cfg.orchestration };
   cfg.orchestration.review = { grade: 'review', maxRounds: 2, agent: null, ...cfg.orchestration.review };
   cfg.board = {
     columns: [

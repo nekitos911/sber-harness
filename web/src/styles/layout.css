@@ -53,6 +53,11 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-mcp { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-1); background: none; padding: 0 6px; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
 .sb-mcp:hover, .sb-mcp[aria-expanded="true"] { color: var(--ink); background: var(--deck-2); }
 .sb-mcp[data-bad] { color: var(--lamp-fail); }
+.sb-service-warning { width: 13px; height: 13px; }
+@media (max-width: 380px) {
+  .statusbar .sb-mcp[data-bad] .sb-service-text { display: none; }
+  .statusbar .sb-mcp { gap: 4px; padding-inline: 3px; }
+}
 .skill-status[data-attention] { color: var(--lamp-run); }
 .skill-status[data-attention] svg { width: 13px; height: 13px; flex: none; }
 .skill-status-action { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
@@ -75,6 +80,31 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-workflow-tools-head, .sb-workflow-tool { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sb-workflow-tool { padding-block: 4px; flex-wrap: wrap; }
 .sb-workflow-tools p { margin: 4px 0 0; }
+.spec-catalog-title { margin-inline-end: auto; font-size: 13px; font-weight: 500; }
+.spec-stage-count, .spec-catalog-scope { color: var(--ink-2); font-size: 12px; }
+.spec-catalog-scope { display: block; margin: 0 0 6px; overflow-wrap: anywhere; }
+.spec-catalog-switches { display: flex; gap: 2px; border-bottom: 1px solid var(--rule-soft); }
+.spec-catalog-switches button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; min-height: 30px;
+  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-2); font: inherit; font-size: 12px; cursor: pointer; }
+.spec-catalog-switches button:hover, .spec-catalog-list summary:hover { background: var(--deck-2); color: var(--ink); }
+.spec-catalog-switches button[aria-expanded="true"] { border-bottom-color: var(--signal); color: var(--ink); }
+.spec-catalog-switches button > .num { color: var(--ink-3); font-size: 11px; }
+.spec-catalog-switches svg { width: 11px; height: 11px; }
+.spec-catalog-switches button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.spec-catalog-filter { display: flex; align-items: center; gap: 6px; padding: 3px 6px; margin-block: 6px 3px; border: 1px solid var(--rule); border-radius: var(--r-1); }
+.spec-catalog-filter svg { width: 13px; height: 13px; color: var(--ink-2); flex: none; }
+.spec-catalog-filter input { min-width: 0; flex: 1; background: transparent; border: 0; font: inherit; font-size: 12px; color: var(--ink); }
+.spec-catalog-filter:focus-within { outline: 2px solid var(--focus); outline-offset: -1px; }
+.spec-catalog-filter input:focus { outline: none; }
+.spec-catalog-list { list-style: none; padding: 0; margin: 0; max-height: min(216px, 30vh); overflow: auto; overscroll-behavior: contain; }
+.spec-catalog-list summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; align-items: baseline; min-height: 28px;
+  padding: 5px 6px; border-radius: var(--r-1); cursor: pointer; color: var(--ink); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.spec-catalog-list summary { font-weight: 400; }
+.spec-catalog-list summary::-webkit-details-marker { display: none; }
+.spec-catalog-list summary code { text-align: end; font: inherit; color: var(--ink-2); }
+.spec-catalog-source { padding: 0 6px 7px; color: var(--ink-2); font-size: 11px; overflow-wrap: anywhere; }
+.spec-catalog-source code { user-select: all; font: inherit; }
+.spec-catalog-switches button:focus-visible, .spec-catalog-list summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .sb-mcp-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; padding: 10px 0; border-top: 1px solid var(--rule-soft); }
 .sb-mcp-row > svg { width: 15px; height: 15px; color: var(--lamp-done); }
 .sb-mcp-row[data-bad] > svg { color: var(--lamp-fail); }
@@ -175,6 +205,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 
 .tree-more { width: 100%; height: 24px; border: 0; background: none; font: inherit; font-size: var(--fs-sm); color: var(--ink-3); text-align: left; }
 .tree-more .muted { color: var(--ink-3); }
+.sb-project-tools { display: flex; align-items: center; gap: 2px; }
 .tree-more svg { width: 13px !important; height: 13px !important; }
 .tree-project .chev { width: 12px; height: 12px; color: var(--ink-4); transition: transform var(--t-fast) var(--ease-out); }
 

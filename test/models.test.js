@@ -58,7 +58,7 @@ test('sub-agent model by grade: role grade, an explicit grade or id, a gone mode
   // no role and no model of the caller: a grade that is there, else none (the CLI default) — still a start
   assert.deepEqual(pick({}), { model: 'DeepSeek-V4.1-Flash-1017', grade: 'default', note: null });
   const noDefault = { settings: { agents: { modelGrades: { review: 'GLM-5.3-Flash-262k' } } } };
-  assert.deepEqual(resolveSubagentModel({ agentCfg: noDefault, known, fallback: 'Model-From-The-Caller-262k' }), { model: 'Model-From-The-Caller-262k', grade: null, note: null });
+  assert.deepEqual(resolveSubagentModel({ agentCfg: noDefault, known, fallback: 'Model-From-The-Caller-262k' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
   assert.deepEqual(resolveSubagentModel({ agentCfg: noDefault, known }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
 
   // the config id without the context suffix takes the catalogue's own spelling
@@ -77,11 +77,11 @@ test('sub-agent model by grade: role grade, an explicit grade or id, a gone mode
   assert.equal(gone.note, 'Модель уровня «strong» (DeepSeek-V4.1-Flash-1017) не найдена в каталоге — запуск с моделью по умолчанию');
   // the catalogue changed under us: a role grade gone from it still starts the sub-agent on a grade that is there
   assert.deepEqual(pick({ grade: 'review', known: new Set(['Qwen-Demo-4']) }), { model: 'Qwen-Demo-4', grade: 'fast', note: null });
-  // every grade model gone: the caller's own model, else none (the CLI default) — still a start, never an error
-  assert.deepEqual(pick({ grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: 'Model-From-The-Caller-262k', grade: null, note: null });
+  // Every configured model is gone: leave the CLI on its default.
+  assert.deepEqual(pick({ grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
   assert.deepEqual(pick({ grade: 'review', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
   const noGradesThere = { settings: { agents: { modelGrades: { review: 'Gone-A-262k', fast: 'Gone-B-262k' } } } };
-  assert.deepEqual(resolveSubagentModel({ agentCfg: noGradesThere, grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: 'Model-From-The-Caller-262k', grade: null, note: null });
+  assert.deepEqual(resolveSubagentModel({ agentCfg: noGradesThere, grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
   assert.deepEqual(resolveSubagentModel({ agentCfg: noGradesThere, grade: 'review', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
   // no discovery at all: nothing is called missing, grades resolve by their config
   assert.deepEqual(pick({ wanted: 'review', known: new Set() }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
@@ -118,7 +118,7 @@ test('discovery through the agent CLI, availability against config entries, grad
     // a renamed model stays in the config catalogue: shown greyed, never dropped; its label is kept
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'Old-Model-1-128k', label: 'Старая' }], modelGrades: { review: 'Old-Model-1-128k' } } } });
     const merged = (await h.api('GET', '/api/state')).body.agents.find((a) => a.id === 'mock').models;
-    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', context: '128k', available: false });
+    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', context: '128k', contextSource: 'configured', available: false });
 
     // the catalogue names DeepSeek-V4.1-Flash-1017, the config the same id: one entry, no context invented
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'DeepSeek-V4.1-Flash-1017', label: 'DeepSeek' }] } } });
@@ -193,11 +193,11 @@ test('sub-agents by API: the model follows the profile grade, a gone grade model
 test('"model not present" failure: pick-model action and an automatic re-discovery', async () => {
   const h = await startTestServer(discovery);
   try {
-    // no catalogue yet: the run is attempted and the CLI rejects the model like GigaCode does
+    // The first real use discovers the catalogue, then holds an explicit unavailable selection.
     const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, model: 'Gone-Model-9-128k', prompt: 'hi' })).body;
     const err = await waitFor(async () => (await h.api('GET', `/api/sessions/${s.id}/messages`)).body.find((m) => m.kind === 'error'), { what: 'failure' });
     assert.equal(err.action, 'pick-model');
-    assert.match(err.text, /not present in the current backend catalogue/);
+    assert.match(err.text, /Gone-Model-9-128k.+Доступные модели/);
     await waitFor(() => fs.existsSync(path.join(h.dataDir, 'chats', 'helper', 'discovery', 'mock', 'discovery.log')), { what: 'automatic discovery' });
     const info = await waitFor(async () => {
       const i = (await h.api('GET', '/api/agents/mock/info')).body;

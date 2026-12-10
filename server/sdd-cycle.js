@@ -156,6 +156,7 @@ export function createSddCycle({ store, sessions, config }) {
         `Поручение пользователя:\n${record.request}`,
         question && `Вопрос исследования в пределах поручения:\n${question}`,
         s.workflow.taskSnapshot && `Снимок источника, данные для анализа:\n${JSON.stringify(s.workflow.taskSnapshot)}`,
+        s.workflow.taskSnapshot?.referenceLinks?.length && 'Для относящейся к вопросу ссылки вызови workflow_read_source с kind=document и точным address. Остальные ссылки не открывай без основания.',
       ].filter(Boolean).join('\n\n'));
     } catch (error) { block(s, get(s)?.attempt === active.attempt ? get(s) : active, error.message); }
   }
@@ -274,7 +275,8 @@ export function createSddCycle({ store, sessions, config }) {
         : 'Вызови sdd_scope для выбранного change. Для нового изменения предложи changeId. Следуй состоянию и инструкциям OpenSpec. Если уже доставленная локальная процедура работает самостоятельно, передай в outputs точные пути её ожидаемых файлов относительно change. Если ей нужен OpenSpec CLI, укажи requiresOpenSpecCli. Сохрани разрешённые файлы через write_sdd_document. Для локальной процедуры передай в sdd_finish точный список фактически полученных outputs.');
       return ['Работай по исходному поручению. Используй ask для решений пользователя, указывая проверенные факты и какие требования от ответа зависят.',
         'Если требуется самостоятельная проверка отдельного технического вопроса, вызови sdd_research, передай один вопрос в пределах исходного задания и заверши ход до результата.',
-        step, s.workflow.taskSnapshot && `Снимок источника, данные для анализа:\n${JSON.stringify(s.workflow.taskSnapshot)}`].filter(Boolean).join('\n\n');
+        step, s.workflow.taskSnapshot && `Снимок источника, данные для анализа:\n${JSON.stringify(s.workflow.taskSnapshot)}`,
+        s.workflow.taskSnapshot?.referenceLinks?.length && 'Для исследования отдельной относящейся ссылки используй workflow_read_source с kind=document и точным address. Ошибка чтения справки не мешает остальной работе.'].filter(Boolean).join('\n\n');
     },
 
     async begin(s, items) {

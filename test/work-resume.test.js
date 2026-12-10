@@ -40,7 +40,7 @@ test('thematic continuation from the projects folder uses verified work from yes
   const relevant = await s.create('Нужно включить кеширование Redis для каталога товаров. Не менять TTL.', [s.alpha.id], 'Работа над каталогом');
   await s.create('Проверить правила балансировки HTTP-запросов.', [s.beta.id], 'Сетевая задача');
   old.mock.restore();
-  const result = await s.h.api('POST', '/api/handoff', { input: continuation });
+  const result = await s.h.api('POST', '/api/handoff', { input: 'Продолжи вчерашние изменения в кеше' });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   if (baseline) {
     assert.equal(result.body.routing.state, 'selection_required');
@@ -71,6 +71,68 @@ test('same-topic collisions provide exact session choices instead of guessing', 
   assert.equal(picked.status, 200);
   assert.equal(picked.body.sessionId, b.id);
   assert.equal(picked.body.routingStatus, 'routed');
+});
+
+test('явные просьбы закончить работу используют назначенный чат задачи, а без ссылки ждут уточнения', async (t) => {
+  const s = await setup(t);
+  const task = (await s.h.api('POST', '/api/tasks', { title: 'Доработка кеша', description: 'Не менять TTL', workspaceId: s.alpha.id })).body;
+  const owner = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.alpha.path, workspaceId: s.alpha.id })).body;
+  assert.equal((await s.h.api('POST', '/api/tasks/' + task.id + '/assign', { sessionId: owner.id })).status, 200);
+  for (const input of ['Там уже часть задачи сделали, доделай', 'Посмотри задачу и поправь оставшееся', 'Исправь замечания после ревью']) {
+    const unknown = await s.h.api('POST', '/api/handoff', { input });
+    assert.equal(unknown.body.routing.state, 'selection_required', input);
+    const known = await s.h.api('POST', '/api/handoff', { input, taskId: task.id });
+    assert.equal(known.status, 200, JSON.stringify(known.body));
+    assert.equal(known.body.routing.strategy, 'reuse', input);
+    assert.equal(known.body.session.id, owner.id, input);
+  }
+  const before = (await s.state()).sessions.length;
+  const result = await s.h.api('POST', '/api/sessions/' + owner.id + '/messages', {
+    text: 'Посмотри задачу и поправь оставшееся', clientMessageId: 'ordinary-resume-keeps-task',
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal((await s.state()).sessions.length, before);
+  const draft = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.root.path })).body;
+  const endpoint = '/api/sessions/' + draft.id;
+  const attachment = await fetch(s.h.srv.url + endpoint + '/attachments?name=criteria.md', {
+    method: 'POST', headers: { 'x-harness-token': s.h.srv.token, 'content-type': 'text/markdown' }, body: 'Точный критерий из ревью',
+  });
+  assert.equal(attachment.status, 200);
+  const { path: file } = await attachment.json();
+  const original = 'Исправь замечания после ревью.\n\nВложения:\n1. ' + file;
+  const picked = await s.h.api('POST', endpoint + '/messages', { text: original, clientMessageId: 'original-review-attachment' });
+  assert.equal(picked.body.routingStatus, 'selection_required');
+  const routed = await s.h.api('POST', endpoint + '/messages', { text: owner.id, clientMessageId: 'explicit-review-owner', deliveryMode: 'steer' });
+  assert.equal(routed.body.sessionId, owner.id, JSON.stringify(routed.body));
+  const received = await waitFor(async () => (await s.h.api('GET', '/api/sessions/' + owner.id + '/messages')).body
+    .find((message) => message.clientMessageId === 'original-review-attachment'));
+  assert.equal(received.text, original);
+  const ownerAttachments = path.join(path.dirname(path.dirname(path.dirname(file))), owner.id, 'attachments');
+  const copied = fs.readdirSync(ownerAttachments).find((name) => name.startsWith('resume-') && name.endsWith('criteria.md'));
+  assert.ok(copied);
+  assert.equal(fs.readFileSync(path.join(ownerAttachments, copied), 'utf8'), 'Точный критерий из ревью');
+});
+
+test('если сначала нечего выбрать, точный ID завершает прежнюю доставку с исходным текстом', async (t) => {
+  const s = await setup(t);
+  const draft = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.root.path })).body;
+  const endpoint = '/api/sessions/' + draft.id;
+  const text = 'Там уже часть задачи сделали, доделай. Не меняй TTL.';
+  const initial = await s.h.api('POST', endpoint + '/messages', { text, clientMessageId: 'original-no-target' });
+  assert.equal(initial.body.routingStatus, 'selection_required');
+  assert.ok(initial.body.routing.questionId);
+  assert.equal((await s.h.api('POST', endpoint + '/messages', { text: 'любая работа' })).status, 422);
+  const task = (await s.h.api('POST', '/api/tasks', { title: 'Кеш', workspaceId: s.alpha.id })).body;
+  const owner = (await s.h.api('POST', '/api/sessions', { kind: 'chat', cwd: s.alpha.path, workspaceId: s.alpha.id })).body;
+  await s.h.api('POST', '/api/tasks/' + task.id + '/assign', { sessionId: owner.id });
+  const answer = { text: task.id, clientMessageId: 'now-target-known', deliveryMode: 'steer' };
+  const sent = await s.h.api('POST', endpoint + '/messages', answer);
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.sessionId, owner.id);
+  assert.equal((await s.h.api('POST', endpoint + '/messages', answer)).body.receipt.id, sent.body.receipt.id);
+  const received = await waitFor(async () => (await s.h.api('GET', '/api/sessions/' + owner.id + '/messages')).body
+    .find((message) => message.clientMessageId === 'original-no-target'));
+  assert.equal(received.text, text);
 });
 
 test('typos give a usable candidate, and old or title-only work is never chosen automatically', async (t) => {

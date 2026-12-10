@@ -15,7 +15,7 @@ const defined = (f) => Object.fromEntries(Object.entries(f).filter(([, v]) => v 
 const STATUS_LABEL = { backlog: 'Бэклог', todo: 'К работе', in_progress: 'В работе', review: 'На проверке', done: 'Готово' };
 export const LOG_TYPES = ['created', 'imported', 'status', 'started', 'agent_done', 'agent_failed', 'review', 'rework', 'port', 'pr_created', 'tracker_transition', 'comment', 'worktree', 'agent_gone'];
 
-export function createTasks({ store, bus, defaultBase = 'main' }) {
+export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => defaultBase }) {
   const db = store.db;
   let suggest = null; // (task) -> workspace id | null, set by the server (auto-fill of the repository)
   for (const t of db.tasks) {
@@ -113,6 +113,8 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
       validate(f);
       if (typeof f.title !== 'string') fail(400, 'нужно название');
       const parent = f.parentId ? find(f.parentId) : null;
+      const workspaceId = f.workspaceId ?? parent?.workspaceId ?? null;
+      const targetsAuto = !f.targets?.length && (!parent || parent.targetsAuto === true);
       const now = Date.now();
       const task = {
         id: `T-${++db.seq.task}`,
@@ -123,9 +125,10 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
         priority: f.priority ?? null,
         deps: [...new Set(f.deps || [])],
         labels: f.labels || [],
-        workspaceId: f.workspaceId ?? parent?.workspaceId ?? null,
+        workspaceId,
         parentId: parent?.id ?? null,
-        targets: f.targets?.length ? f.targets : parent ? [...parent.targets] : [defaultBase],
+        targets: targetsAuto ? [baseFor(workspaceId)] : f.targets?.length ? f.targets : [...parent.targets],
+        ...(targetsAuto ? { targetsAuto: true } : {}),
         branch: f.branch ?? null,
         ports: [],
         assigneeSessionId: null,
@@ -160,6 +163,8 @@ export function createTasks({ store, bus, defaultBase = 'main' }) {
       if (by === 'harness' && 'documentSources' in f) task.documentSources = f.documentSources;
       if (by === 'harness' && 'sourceSnapshot' in f) task.sourceSnapshot = f.sourceSnapshot;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
+      if ('targets' in f) task.targetsAuto = f.targetsAuto === true && by === 'harness';
+      else if ('workspaceId' in f && task.targetsAuto && !task.branch) task.targets = [baseFor(task.workspaceId)];
       if (statusChanged && !('order' in f)) task.order = endOrder(task.status, id);
       if (statusChanged) task.log.push({ at: Date.now(), by, type: 'status', text: `Статус: ${STATUS_LABEL[task.status] ?? task.status}`, data: { to: task.status } });
       if (f.comment) task.log.push({ at: Date.now(), by, type: 'comment', text: f.comment });

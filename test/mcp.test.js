@@ -117,11 +117,12 @@ test('secrets: JSON map, name=value lines, a bare value; MCP_SECRET_ env names',
   assert.equal(loadSecrets(cfg).get('remote_authorization').value, 'Bearer x');
 });
 
-test('servers: config.mcpServers merged over mcpServersFrom', () => {
+test('servers: a conflicting endpoint has separate local and imported references', () => {
   const from = path.join(dir, 'user settings.json');
   fs.writeFileSync(from, JSON.stringify({ mcpServers: { onework: { httpUrl: 'http://x/mcp', headers: { a: '1' } }, tracker: { command: 'other', timeoutMs: 1 } } }));
   const defs = serverDefs(baseConfig({ mcpServersFrom: from }));
-  assert.deepEqual(Object.keys(defs).sort(), ['onework', 'tracker']);
+  assert.deepEqual(Object.keys(defs).sort(), ['onework', 'tracker', 'user:tracker']);
+  assert.equal(defs['user:tracker'].command, 'other');
   assert.equal(defs.onework.transport, 'http');
   assert.equal(defs.onework.url, 'http://x/mcp');
   assert.equal(defs.tracker.command, 'node');
@@ -375,7 +376,7 @@ test('standalone MCP setup persists, keeps credentials write-only, and reconnect
     const row = meta.servers.find((c) => c.name === 'own');
     assert.equal(row.id, 'local:own');
     assert.equal(row.health.state, 'unknown');
-    assert.equal(row.managed.allowed, true);
+    assert.equal(row.managed.allowed, false);
     assert.deepEqual(row.credentials, []);
     const linkEnv = await h.api('PUT', '/api/mcp/servers/remote', { transport: 'http', url: 'https://example.invalid/mcp', headers: { Authorization: '${secret:remote/Authorization}' } });
     assert.equal(linkEnv.status, 200, JSON.stringify(linkEnv.body));

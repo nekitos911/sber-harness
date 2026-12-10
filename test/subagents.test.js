@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT } from '../server/config.js';
+import { startServer } from '../server/index.js';
 import { parseProfile, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, tmpDir, rmrf, waitFor, makeRepo } from './helpers.js';
 
@@ -193,7 +194,7 @@ test('shipped command and skill install only on request; a different file is not
   assert.equal((await h.api('POST', '/api/agents/mock/commands/install', { name: 'nope' })).status, 404);
 });
 
-test('a same-worktree helper is archived once its result is in; a helper may not start its own helper', async () => {
+test('a same-worktree helper keeps its chat and provider context after settling; its depth limit still applies', async () => {
   const caller = await chat('#run java-reviewer #run java-reviewer #done внучка');
   await waitFor(async () => (await messages(caller.id)).some((m) => m.kind === 'assistant' && m.text.includes('worker_run result:')), { timeout: 20000, what: 'result' });
   const child = (await state()).sessions.find((s) => s.parentId === caller.id && s.ephemeral);
@@ -201,22 +202,32 @@ test('a same-worktree helper is archived once its result is in; a helper may not
   const said = (await messages(child.id)).filter((m) => m.kind === 'assistant').map((m) => m.text).join(' ');
   assert.match(said, /worker_run failed: MCP tool is not allowed for this session/);
   assert.ok(!(await state()).sessions.some((s) => s.parentId === child.id && !s.virtual), 'no grandchild session');
-  await waitFor(async () => (await state()).sessions.find((s) => s.id === child.id).archived, { what: 'child archived' });
-  // its parent gives it more work: it comes back (it once worked archived, unseen) and the new result reaches the parent
+  await waitFor(async () => (await state()).sessions.find((s) => s.id === child.id).report, { what: 'child reported' });
+  const settledChild = (await state()).sessions.find((s) => s.id === child.id);
+  assert.ok(!settledChild.archived && settledChild.externalSessionId);
+  const previous = await messages(child.id);
   await waitFor(async () => !(await state()).sessions.find((s) => s.id === caller.id).pid, { what: 'caller settled' });
   const sent = (await h.api('POST', '/api/agent/send_message', { to: child.id, body: 'Допзадача по ПР #done второе готово' }, { 'x-harness-session': caller.id })).body;
   assert.equal(sent.delivered, child.id);
-  assert.ok(!(await state()).sessions.find((s) => s.id === child.id).archived, 're-tasked: shown again');
-  // its answer (here a turn without worker_done) comes to the parent as a message; then it is archived again
+  assert.ok(!(await state()).sessions.find((s) => s.id === child.id).archived);
   await waitFor(async () => (await messages(caller.id)).some((m) => m.kind === 'user' && m.from === child.id && /второе готово/.test(m.text)), { timeout: 20000, what: 'the second result' });
-  await waitFor(async () => (await state()).sessions.find((s) => s.id === child.id).archived, { what: 'archived again once settled' });
+  const continued = (await state()).sessions.filter(s => s.id === child.id);
+  assert.equal(continued.length, 1);
+  assert.equal(continued[0].externalSessionId, settledChild.externalSessionId);
+  const launches = fs.readFileSync(argvFile, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.env.HARNESS_SESSION_ID === child.id);
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].argv[launches[1].argv.indexOf('--resume') + 1], settledChild.externalSessionId);
+  const after = await messages(child.id);
+  assert.ok(previous.every(message => after.some(item => item.id === message.id)));
 
   const toolsOf =async (sid) => (await h.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': sid })).body.map((x) => x.name);
   assert.ok((await toolsOf(caller.id)).includes('agent'));
   assert.ok(!(await toolsOf(child.id)).includes('agent'), 'a helper at the depth limit has no agent tool');
 });
 
-test('a child in a new worktree is persistent: never archived, may start its own helper (archived after settling)', async () => {
+test('a child in a new worktree is persistent and can keep its own settled helper', async () => {
+  await h.api('PUT', '/api/settings', { orchestration: { maxSubagentDepth: 2 } });
+  try {
   const repo = path.join(root, 'репо');
   makeRepo(repo);
   const caller = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#runwt general-purpose #run java-reviewer #done помощник' })).body;
@@ -224,12 +235,73 @@ test('a child in a new worktree is persistent: never archived, may start its own
   const child = (await state()).sessions.find((s) => s.parentId === caller.id && s.ephemeral);
   assert.equal(child.persistent, true);
   assert.notEqual(child.cwd, repo, 'its own worktree');
-  const helper = await waitFor(async () => (await state()).sessions.find((s) => s.parentId === child.id && s.ephemeral), { what: 'helper' });
+  const helper = (await state()).sessions.find((s) => s.parentId === child.id && s.ephemeral);
+  assert.ok(helper, (await messages(child.id)).map(message => message.text).join('\n'));
   assert.ok(!helper.persistent);
-  await waitFor(async () => (await state()).sessions.find((s) => s.id === helper.id).archived, { what: 'helper archived' });
+  await waitFor(async () => (await state()).sessions.find((s) => s.id === helper.id).report, { what: 'helper reported' });
+  assert.ok(!(await state()).sessions.find((s) => s.id === helper.id).archived);
   await waitFor(async () => (await state()).sessions.find((s) => s.id === child.id).report, { what: 'child settled' });
   assert.ok(!(await state()).sessions.find((s) => s.id === child.id).archived, 'the persistent child stays');
   for (const s of (await state()).sessions) if (s.pid) await h.api('POST', `/api/sessions/${s.id}/stop`);
+  } finally {
+    await h.api('PUT', '/api/settings', { orchestration: { maxSubagentDepth: 1 } });
+  }
+});
+
+test('parent archive follows settled children only, and a late helper report leaves its parent archived', async t => {
+  const dir = path.join(root, 'retention');
+  const data = path.join(dir, 'data');
+  fs.mkdirSync(data, { recursive: true });
+  const configFile = path.join(dir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify({
+    defaultAgent: 'mock', history: { adopt: false }, agents: { mock: { launcher: 'mock', approvalMode: 'default' } },
+    orchestration: { subagentRetention: 'keep' },
+  }));
+  const row = { kind: 'chat', agent: 'mock', launcherId: 'mock', cwd: dir, queue: [], lastActivityAt: Date.now(), createdAt: Date.now(),
+    role: 'worker', status: 'done', report: { status: 'done', summary: 'готово' } };
+  const sessions = [
+    { ...row, id: 's_parent', role: 'coordinator' },
+    { ...row, id: 's_other', role: 'coordinator' },
+    { ...row, id: 's_settled', parentId: 's_parent' },
+    { ...row, id: 's_live', parentId: 's_parent', status: 'idle', ephemeral: true, askedParent: true, report: null },
+    { ...row, id: 's_double', parentId: 's_parent', sddImplementationOwner: 's_other' },
+    { ...row, id: 's_pinned', parentId: 's_parent', pinnedAt: Date.now() },
+    { ...row, id: 's_legacy', parentId: 's_parent', archived: true },
+  ].map(s => ({ ...s, settingsPath: path.join(data, 'runs', s.id, 'settings.json') }));
+  fs.writeFileSync(path.join(data, 'db.json'), JSON.stringify({ sessions }));
+  let srv = await startServer({ port: 0, dataDir: data, configFile });
+  t.after(() => srv.close());
+  const api = async (method, endpoint, body, sid) => {
+    const response = await fetch(srv.url + endpoint, { method, headers: { 'x-harness-token': srv.token,
+      'content-type': 'application/json', ...(sid ? { 'x-harness-session': sid } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    const value = await response.json();
+    assert.ok(response.ok, JSON.stringify(value));
+    return value;
+  };
+  const all = async () => (await api('GET', '/api/state')).sessions;
+  const by = async id => (await all()).find(s => s.id === id);
+  assert.equal((await api('GET', '/api/settings')).orchestration.showFinishedSubagents, true, 'legacy keep means show');
+  await api('PUT', '/api/settings', { orchestration: { showFinishedSubagents: false } });
+  assert.equal((await api('GET', '/api/settings')).orchestration.showFinishedSubagents, false);
+  assert.ok(!(await by('s_settled')).archived, 'display changes never archive');
+
+  await api('POST', '/api/sessions/s_live/messages', { text: '#silent 30000' });
+  await waitFor(async () => (await by('s_live')).pid, { what: 'live child' });
+  await api('PATCH', '/api/sessions/s_parent', { archived: true });
+  assert.equal((await by('s_settled')).archiveSource, 'parent');
+  for (const id of ['s_live', 's_double', 's_pinned']) assert.ok(!(await by(id)).archived, id);
+  assert.equal((await by('s_legacy')).archiveSource, undefined);
+  await api('POST', '/api/agent/worker_done', { status: 'done', summary: 'late result' }, 's_live');
+  assert.ok((await by('s_parent')).archived, 'the report does not reopen the parent');
+  assert.ok((await api('GET', '/api/sessions/s_parent/messages')).some(message => /late result/.test(message.text)));
+  await api('POST', '/api/sessions/s_live/stop', {});
+  await srv.close();
+  srv = await startServer({ port: 0, dataDir: data, configFile });
+  assert.equal((await api('GET', '/api/settings')).orchestration.showFinishedSubagents, false);
+  assert.equal((await by('s_settled')).archiveSource, 'parent');
+  assert.equal((await by('s_legacy')).archived, true);
+  assert.ok(!(await by('s_double')).archived);
 });
 
 test('a sub-agent asks its WAITING coordinator: the worker_run call returns the question; the answer goes on, the result comes as a message', async () => {

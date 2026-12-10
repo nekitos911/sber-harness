@@ -10,7 +10,7 @@ import { Modal } from './ui/Dialog'
 import { Checkbox, MenuButton } from './ui'
 import { Ellipsis } from 'lucide-react'
 
-const REASON: Record<RecoveryItem['reason'], string> = { reboot: 'Перезагрузка ПК', harness_restart: 'Перезапуск harness', crash: 'Сбой' }
+const REASON: Record<RecoveryItem['reason'], string> = { reboot: 'Перезагрузка ПК', harness_restart: 'Перезапуск harness', crash: 'Сбой', unknown_result: 'Исход работы инструмента неизвестен' }
 
 const preChecked = (s: RecoveryItem) => s.role === 'worker' || s.role === 'coordinator' || s.role === 'reviewer' || !!s.subagents?.length
 

@@ -6,7 +6,7 @@ import { loadAgentMeta, useAgentMeta, useSettings } from '../lib/agents'
 import type { Settings } from '../types'
 import { FolderPicker } from '../components/FolderPicker'
 import { Button, Select, Switch } from '../components/ui'
-import { CliPathFix } from './SettingsView'
+import { CliPathFix } from '../components/AgentConnection'
 
 const SKILL = 'harness-orchestration'
 

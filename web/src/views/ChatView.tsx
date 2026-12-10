@@ -865,19 +865,23 @@ function IncludeDirs({ session, title, onClose }: { session: Session; title: str
 }
 
 /**
- * Headless transport restarts the CLI and every MCP server for each message: after three slow starts (> 10 s) in this
- * chat, suggest ACP once (only when the server offers it).
+ * A suggestion for a new chat requires observed ACP success for this installation.
  */
 function SlowStartHint({ session }: { session: Session }) {
   const acpOn = useFeature('acp')
   const starts = useStore((s) => s.slowStarts[session.id])
-  const transport = useStore((s) => s.settings?.agents[session.agent]?.transport ?? 'headless')
+  const configured = useStore((s) => s.settings?.agents[session.agent]?.transport ?? 'headless')
+  const acpObserved = useStore((s) => {
+    const observed = s.agentMeta[session.agent]?.connection?.transports.acp
+    return observed?.state === 'working' && observed.auth === 'ok'
+  })
   const [hidden, setHidden] = useState(() => !!loadDraft<boolean>('hint:acp'))
-  if (!acpOn || hidden || transport === 'acp' || !starts || starts.length < 3 || starts.some((ms) => ms <= 10_000)) return null
+  if (!acpOn || !acpObserved || hidden || configured === 'acp' || session.transport === 'acp' ||
+      !starts || starts.length < 3 || starts.some((ms) => ms <= 10_000)) return null
   const close = () => { saveDraft('hint:acp', true); setHidden(true) }
   return (
     <div className="chat-hint" role="note">
-      <span>Каждое сообщение заново запускает GigaCode и MCP-серверы. Включите режим ACP в настройках, и процесс останется запущенным между сообщениями.</span>
+      <span>В этом чате CLI запускается на каждое сообщение. Для новых чатов можно выбрать ACP, который уже завершил ход с этим CLI.</span>
       <span className="grow" />
       <button type="button" className="btn btn-sm" onClick={() => { close(); openScreen('settings') }}>Открыть настройки</button>
       <IconButton size="sm" label="Больше не показывать" icon={<X />} onClick={close} />

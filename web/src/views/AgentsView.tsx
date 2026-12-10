@@ -12,6 +12,7 @@ import { doneForReview, waitsForMe } from '../lib/pending'
 import { sessionVisualState, STATE_LABEL } from '../lib/sessionState'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
 import { sidebarModel } from '../lib/sidebarAgents'
+import { isSettledSubagent, showFinishedSubagents } from '../lib/finishedSubagents'
 import { agentRows, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, rowMatches, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
 import type { Session, Task, Worktree, Workspace } from '../types'
 
@@ -100,7 +101,9 @@ export function AgentsView() {
     return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], project(s).name, s.cwd, s.worktreePath, s.branch,
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
-  const visible = (archive ? archived : active).filter((r) => inFilter(r, filter) && rowMatches(r, query, fields))
+  const showFinished = useStore(st => showFinishedSubagents(st.settings))
+  const visible = (archive ? archived : active).filter((r) => inFilter(r, filter) && rowMatches(r, query, fields) &&
+    (filter !== 'all' || query.trim() || showFinished || r.review || !isSettledSubagent(r.s)))
   const groups = groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
   const showImportant = filter === 'all' && !query.trim()
   const offset = archive ? Math.min(more, Math.max(0, Math.ceil(visible.length / PAGE) - 1) * PAGE) : 0

@@ -131,6 +131,7 @@ export function normalize(o, state = {}) {
           mcpServers: Array.isArray(o.mcp_servers) ? o.mcp_servers.map((s) => ({ name: String(s.name), status: String(s.status) })) : [],
           agents: strings(o.agents),
           version: o.qwen_code_version ?? o.agent_code_version ?? o.claude_code_version ?? o.version ?? null,
+          ...(strings(o.tools).includes('skill') ? { nativeSkill: true } : {}),
         });
       }
       break;
@@ -235,19 +236,33 @@ function readSettings(file) {
 const workspaceSettings = (cwd) => (cwd ? readSettings(path.join(cwd, '.gigacode', 'settings.json')) : {});
 
 /** Describe optional facilities without starting a provider or disclosing hook commands, MCP URLs or credentials. */
-export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd }) {
+export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, projectDirs, extensions = false }) {
+  const project = projectSettingRoots(cwd).filter((dir) => !extensions || (projectDirs ?? []).some((scope) => {
+    const relative = path.relative(scope, dir);
+    return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+  }));
+  const projectLayer = (dir) => {
+    if (!extensions) return workspaceSettings(dir);
+    try {
+      const file = fs.realpathSync(path.join(dir, '.gigacode', 'settings.json'));
+      const relative = path.relative(dir, file);
+      if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return readSettings(file);
+    } catch {}
+    return {};
+  };
   const layers = [
     ['user', readSettings(agentCfg.userSettingsPath || userSettingsFile())],
-    ...projectSettingRoots(cwd).reverse().map(dir => ['project', workspaceSettings(dir)]),
+    ...[...project].reverse().map(dir => ['project', projectLayer(dir), dir]),
     ['agent', agentCfg.settings ?? {}],
   ];
   const hooks = new Map();
   let disabled = false;
-  for (const [source, settings] of layers) {
+  for (const [source, settings, scope] of layers) {
     if (typeof settings.disableAllHooks === 'boolean') disabled = settings.disableAllHooks;
     for (const [event, handlers] of Object.entries(settings.hooks ?? {})) {
       if (/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(event) && Array.isArray(handlers) && handlers.length) {
-        hooks.set(source + '/' + event, { source, event });
+        const id = (extensions && scope ? scope : source) + '/' + event;
+        hooks.set(id, extensions ? { id, source, scope: scope ?? null, event } : { source, event });
       }
     }
   }
@@ -256,8 +271,21 @@ export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd }) {
   return {
     hooks: [...hooks.values()].map(hook => ({ ...hook, identity: 'unknown', state: disabled || agentCfg.userHooks === false ? 'disabled' : 'configured' })),
     commands: observedCommands ? { turn: observedCommands.turn, names: commandNames } : null,
-    localCommands: facilityNames(facilityDirs(agentCfg, cwd, 'commands'), { nested: true, observed: commandNames, includeObservedOnly: false }),
-    profiles: facilityNames(facilityDirs(agentCfg, cwd, 'agents'), { observed: session?.providerProfiles ?? [] }),
+    localCommands: facilityNames(facilityDirs(agentCfg, cwd, 'commands', extensions ? project : undefined),
+      { nested: true, observed: commandNames, includeObservedOnly: false, includePath: extensions }),
+    profiles: facilityNames(facilityDirs(agentCfg, cwd, 'agents', extensions ? project : undefined),
+      { observed: session?.providerProfiles ?? [], includePath: extensions }),
+    ...(extensions ? { mcpLayers: layers.filter(([source]) => source !== 'agent').map(([, settings]) => settings),
+      mcpDefinitions: layers.flatMap(([source, settings, scope]) => settingsMcpNames(settings)
+      .filter((name) => name !== 'harness' && /^[\w.:-]{1,96}$/.test(name)).map((name) => {
+        const definition = !Array.isArray(settings.mcpServers) && (settings.mcpServers ?? settings.mcp?.servers)?.[name];
+        const transport = definition?.transport ?? definition?.type ??
+          (definition?.url || definition?.httpUrl ? 'http' : definition?.command ? 'stdio' : null);
+        const excluded = [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')].includes(name);
+        return { name, source, scope: scope ?? null, definition,
+          transport: /^(?:http|streamable-http|sse)$/i.test(transport) ? 'http' : transport === 'stdio' ? 'stdio' : null,
+          enabled: definition?.enabled !== false && !excluded };
+      })) } : {}),
     plugins: { identity: 'unknown' },
     mcp: (session?.mcpStatus ?? []).filter(({ name }) => typeof name === 'string' && /^[\w.:-]{1,96}$/.test(name) &&
       (name === 'harness' || !restrictedMcp(session)))
@@ -276,7 +304,10 @@ const listAt = (obj, key) => {
 export function cliReadsMcpFile(config, agentCfg) {
   const from = process.env.CONSOLE_MCP_SETTINGS || config.mcpServersFrom;
   if ((agentCfg?.launcher || 'gigacode') !== 'gigacode' || !from) return false;
-  const norm = (f) => path.resolve(f.replace(/^~(?=$|[\\/])/, os.homedir())).toLowerCase();
+  const norm = (f) => {
+    const file = path.resolve(f.replace(/^~(?=$|[\\/])/, os.homedir()));
+    return process.platform === 'win32' ? file.toLowerCase() : file;
+  };
   return norm(String(from)) === norm(agentCfg.userSettingsPath || userSettingsFile());
 }
 
@@ -289,8 +320,8 @@ export function runMcpNames({ settingsPath, cwd, userSettingsPath } = {}) {
   const run = settingsPath ? readSettings(settingsPath) : {};
   const user = readSettings(userSettingsPath || userSettingsFile());
   const project = projectSettingRoots(cwd).map(workspaceSettings);
-  const excluded = new Set([...(run.mcp?.excluded ?? [...(user.mcp?.excluded || []), ...(user.excludeMCPServers || [])]),
-    ...project.flatMap(settings => listAt(settings, 'mcp.excluded'))]);
+  const excluded = new Set([...(run.mcp?.excluded ?? [...listAt(user, 'mcp.excluded'), ...listAt(user, 'excludeMCPServers')]),
+    ...project.flatMap(settings => [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')])]);
   return [...new Set([...settingsMcpNames(user), ...project.flatMap(settingsMcpNames), ...settingsMcpNames(run)])]
     .filter((n) => n === 'harness' || !excluded.has(n));
 }
@@ -321,7 +352,10 @@ function mcpExclusion(agentCfg, rest, cwd) {
   // ~/.gigacode/settings.json (java-lsp, 120 s to start) came back in every harness run and held session/new for 120 s
   // …and a workspace's own .gigacode/settings.json list (the run file is above it too)
   const list = key === 'mcp.excluded' ? [...new Set([...own, ...userMcpExcluded(agentCfg.userSettingsPath),
-    ...projectSettingRoots(cwd).flatMap(dir => listAt(workspaceSettings(dir), key))])].filter((x) => x !== 'harness') : own;
+    ...projectSettingRoots(cwd).flatMap(dir => {
+      const project = workspaceSettings(dir);
+      return [...listAt(project, key), ...listAt(project, 'excludeMCPServers')];
+    })])].filter((x) => x !== 'harness') : own;
   const [head, ...tail] = key.split('.');
   if (!tail.length) return { [head]: list };
   const obj = { ...(rest[head] || {}) };
@@ -331,16 +365,15 @@ function mcpExclusion(agentCfg, rest, cwd) {
   return { [head]: obj };
 }
 
-/**
- * Servers the harness starts for an agent: config.agentMcpServers plus the enabled ones from mcpServersFrom
- * (~/.gigacode/settings.json), the way the CLI sees them; config.mcpDisabled (or the server's own enabled: false) removes
- * one. The names travel along as `name`: the run settings override the user's definition by name, and its arguments win.
- */
+/** Global agent exclusions. Integration roles only select backends. */
 export function managedMcpDeny(config, definitions = serverDefs(config)) {
-  const integrationOnly = Object.values(config.integrations || {}).map((entry) => entry?.server)
-    .filter((name) => name && definitions[name]?.agentEnabled !== true && !Object.hasOwn(config.agentMcpServers || {}, name));
-  return [...new Set([...(config.mcpDisabled || []), ...integrationOnly,
-    ...Object.keys(definitions).filter((name) => !definitions[name].managedEnabled || definitions[name].agentEnabled === false)])].filter((name) => name !== 'harness');
+  const disabled = new Set(config.mcpDisabled ?? []);
+  for (const [name, def] of Object.entries(definitions)) {
+    if (name !== def.agentName) continue;
+    if (def.agentEnabled === false || (def.agentEnabled !== true &&
+        (def.providerShadow ? def.providerEnabled === false : !def.managedEnabled))) disabled.add(name);
+  }
+  return [...disabled].filter((name) => name !== 'harness' && !name.startsWith('user:'));
 }
 
 export function roleMcpExclusions(config, session) {
@@ -350,7 +383,7 @@ export function roleMcpExclusions(config, session) {
   return Array.isArray(list) ? list.filter((name) => typeof name === 'string' && name !== 'harness') : [];
 }
 
-function restrictedMcp(session) {
+export function restrictedMcp(session) {
   return !!(session?.readOnly || session?.role === 'reviewer' || session?.plan?.access === 'read' ||
     session?.workflowVerifier || session?.sddParticipant || session?.routingId || session?.workflow?.intent === 'draft-sdd' ||
     (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator')));
@@ -360,26 +393,75 @@ export function canRequestMcp(config, session, name) {
   if (name !== 'harness' && restrictedMcp(session)) return false;
   const agent = config.agents[session.agent];
   const workspaces = projectSettingRoots(session.cwd).map(workspaceSettings);
-  const known = Object.hasOwn(serverDefs(config), name) || Object.hasOwn(config.agentMcpServers || {}, name) ||
+  const known = Object.hasOwn(agentMcpServersFor(config, { agentCfg: agent, cwd: session.cwd, session }), name) ||
     workspaces.some(settings => settingsMcpNames(settings).includes(name)) ||
     settingsMcpNames(readSettings(agent?.userSettingsPath || userSettingsFile())).includes(name);
-  return known && !managedMcpDeny(config).includes(name) && !roleMcpExclusions(config, session).includes(name) && !(agent?.mcpExclude || []).includes(name) &&
-    !userMcpExcluded(agent?.userSettingsPath).includes(name) && !workspaces.some(settings => listAt(settings, 'mcp.excluded').includes(name));
+  return known && !managedMcpDeny(config).includes(name) && !excludedForActor(config, session, name, agent, workspaces);
 }
 
-export function agentMcpServersFor(config, { cliReadsFile = false } = {}) {
-  const skip = new Set(managedMcpDeny(config));
-  const fromFile = cliReadsFile ? serversFromFile(config).servers : {};
-  const out = {};
-  for (const [name, d] of Object.entries(serverDefs(config))) {
-    if (name === 'harness' || skip.has(name) || !d.managedEnabled) continue;
-    // the CLI reads that file itself and merges it as in a terminal (a workspace's .gigacode/settings.json over it): a
-    // copy in the run file (system settings, above both) would only override the workspace — the run is not the CLI then
-    if (fromFile[name] && !config.mcpServers?.[name]) continue;
-    const { name: _name, transport, url, enabled: _enabled, origin: _origin, conflict: _conflict, managed: _managed, managedEnabled: _managedEnabled, backendEnabled: _backendEnabled, agentEnabled: _agentEnabled, ...rest } = d;
-    out[name] = { ...rest, name, ...(transport === 'http' ? { url } : {}) };
+function excludedForActor(config, session, name, agent, workspaces) {
+  return roleMcpExclusions(config, session).includes(name) ||
+    (agent?.mcpExclude || []).includes(name) || userMcpExcluded(agent?.userSettingsPath).includes(name) ||
+    workspaces.some(settings => listAt(settings, 'mcp.excluded').includes(name) ||
+      listAt(settings, 'excludeMCPServers').includes(name));
+}
+
+/** Availability for a fixed server-side integration operation, without granting a CLI connection. */
+export function canReadThroughMcp(config, session, name) {
+  const definition = serverDefs(config)[name];
+  if (!name || name === 'harness' || !definition?.enabled) return false;
+  const project = projectSettingRoots(session.cwd).map(workspaceSettings);
+  return ![name, definition.agentName].filter(Boolean).some(ref =>
+    (session.parentId && config.orchestration?.subagentMcpExclude?.includes(ref)) ||
+    roleMcpExclusions(config, { ...session, readOnly: false }).includes(ref) ||
+    excludedForActor(config, session, ref, config.agents[session.agent], project));
+}
+
+function inheritedMcpSettings({ agentCfg, cwd } = {}) {
+  return [readSettings(agentCfg?.userSettingsPath || userSettingsFile()), ...projectSettingRoots(cwd).map(workspaceSettings)];
+}
+
+export function inheritedMcpNames(scope) {
+  return new Set(inheritedMcpSettings(scope).flatMap(settingsMcpNames));
+}
+
+/** A host connection contributes only public transport parameters. Authenticated agent definitions are explicit. */
+export function publicAgentMcp(def) {
+  if (Object.keys(def.headers ?? {}).length || Object.keys(def.env ?? {}).length ||
+      /\$\{(?:env|secret):|\$secret:/.test(JSON.stringify([def.command, def.args, def.url]))) return null;
+  if (def.transport === 'http') {
+    const url = typeof def.url === 'string' && URL.parse(def.url);
+    return url && ['http:', 'https:'].includes(url.protocol) && !url.search && !url.hash && !url.username && !url.password
+      ? { name: def.agentName, url: def.url } : null;
   }
-  return Object.fromEntries(Object.entries({ ...out, ...config.agentMcpServers }).filter(([name]) => name !== 'harness' && !skip.has(name)));
+  // An arbitrary argv might contain a private option or token. It belongs in an explicit agent definition.
+  if (!def.command || (def.args?.length && def.agentEnabled !== true)) return null;
+  return { name: def.agentName, command: def.command, ...(def.args?.length ? { args: def.args } : {}) };
+}
+
+export function agentMcpServersFor(config, { cliReadsFile = false, agentCfg, cwd, session, definitions, inheritedSettings } = {}) {
+  if (session && restrictedMcp(session)) return {};
+  const defs = definitions ?? serverDefs(config);
+  const skip = new Set(managedMcpDeny(config, defs));
+  const nativeSettings = inheritedSettings ?? (agentCfg ? inheritedMcpSettings({ agentCfg, cwd }) : []);
+  const inherited = new Set(nativeSettings.flatMap(settingsMcpNames));
+  const excluded = new Set([...(agentCfg?.mcpExclude ?? []),
+    ...nativeSettings.flatMap((settings) => [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')])]);
+  if (cliReadsFile) for (const name of Object.keys(serversFromFile(config).servers)) inherited.add(name);
+  const out = Object.create(null);
+  const permitted = (name) => name !== 'harness' && !(name in Object.prototype) && !skip.has(name) &&
+    !inherited.has(name) && !excluded.has(name) &&
+    (!session || !roleMcpExclusions(config, session).includes(name));
+  const explicit = { ...config.agentMcpServers, ...agentCfg?.settings?.mcpServers };
+  for (const [name, def] of Object.entries(defs)) {
+    if (Object.hasOwn(explicit, name) || name !== def.agentName || def.origin !== 'local' || !permitted(name)) continue;
+    const projected = publicAgentMcp(def);
+    if (projected) out[name] = projected;
+  }
+  for (const [name, def] of Object.entries(explicit)) {
+    if (permitted(name) && def && !Array.isArray(def) && typeof def === 'object' && def.enabled !== false) out[name] = def;
+  }
+  return out;
 }
 
 /** chatRecording false: the harness's own helper runs (model discovery, commit messages) leave no CLI chat record.
@@ -411,7 +493,7 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
   // and `trust: true` on a stdio server denies every tool call headlessly.
   const harness = { ...harnessMcp };
   delete harness.trust;
-  const coordinator = !!session?.workflowVerifier || !!session?.sddParticipant || !!session?.routingId || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
+  const coordinator = !!session?.investigationOnly || !!session?.workflowVerifier || !!session?.sddParticipant || !!session?.routingId || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
   const restrictMcp = acpRecovery || restrictedMcp(session);
   const scopedMcpDeny = restrictMcp ? [
     ...Object.keys(agentMcpServers || {}),
@@ -420,6 +502,7 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     ...projectSettingRoots(session?.cwd).flatMap(dir => settingsMcpNames(workspaceSettings(dir))),
   ].filter((name) => name !== 'harness') : [];
   const deny = [...hardDeny, ...scopedMcpDeny];
+  const inherited = inheritedMcpNames({ agentCfg, cwd: session?.cwd });
   const exclusion = mcpExclusion(deny.length
     ? { ...agentCfg, mcpExcludeKey: 'mcp.excluded', mcpExclude: [...deny, ...(agentCfg.mcpExclude || []), ...(rest.mcp?.excluded || [])] }
     : agentCfg, rest, session?.cwd);
@@ -436,7 +519,7 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     ...(agentCfg.autoSandbox ? { tools: { ...rest.tools, ...blocked.tools, sandbox: agentCfg.autoSandbox } } : {}),
     chatRecording,
     mcpServers: {
-      ...(!restrictMcp && Object.fromEntries(Object.entries(agentMcpServers || {}).filter(([name]) => !hardDeny.includes(name)))),
+      ...(!restrictMcp && Object.fromEntries(Object.entries(agentMcpServers || {}).filter(([name]) => name !== 'harness' && !hardDeny.includes(name) && !inherited.has(name)))),
       harness: { ...harness, timeout: harnessTimeoutMs }, // worker_run waits for a whole sub-agent run
     },
     ...exclusion, // last: rest may already carry that top-level key (e.g. mcp.excluded) and must not win
@@ -616,9 +699,9 @@ function projectSettingRoots(cwd) {
   }
 }
 
-function facilityDirs(agentCfg, cwd, kind) {
+function facilityDirs(agentCfg, cwd, kind, roots) {
   const giga = agentCfg?.launcher === 'gigacode';
-  const project = giga ? projectSettingRoots(cwd) : [];
+  const project = giga ? roots ?? projectSettingRoots(cwd) : [];
   const custom = agentCfg?.[kind + 'Dir']?.replace(/^~(?=[\\/]|$)/, os.homedir());
   return [
     ...project.map(scope => ({ source: 'project', scope, dir: path.join(scope, '.gigacode', kind) })),
@@ -634,7 +717,7 @@ function facilityDirectory({ dir, scope }) {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) ? real : null;
 }
 
-function facilityNames(locations, { nested = false, observed = [], includeObservedOnly = true } = {}) {
+function facilityNames(locations, { nested = false, observed = [], includeObservedOnly = true, includePath = false } = {}) {
   const found = new Map();
   const observedNames = new Set(observed);
   let budget = 1024;
@@ -655,7 +738,8 @@ function facilityNames(locations, { nested = false, observed = [], includeObserv
         const match = /^([\w.-]{1,64})\.md$/i.exec(entry.name);
         if (!entry.isFile() || !match) continue;
         const name = current.prefix + match[1];
-        if (!found.has(name)) found.set(name, { name, source: location.source, observed: observedNames.has(name) });
+        if (!found.has(name)) found.set(name, { name, source: location.source, observed: observedNames.has(name),
+          ...(includePath ? { file: path.join(current.dir, entry.name) } : {}) });
       }
     }
   }
@@ -702,7 +786,7 @@ export function routedApprovalMode(mode) {
 
 /** The turn's allow-list: the agent's list (auto-edit/default turns) + the chat's + one-turn grants, deduplicated. */
 function allowedList(defaults, { session, agentCfg }) {
-  if (session.routingId || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
+  if (session.investigationOnly || session.routingId || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
   const mode = cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode);
   const agentList = session.readOnly ? READ_ONLY_ALLOWED_TOOLS : agentCfg.allowedTools ?? defaults.allowedTools ?? [];
   // auto+sandbox needs none (the CLI asks nobody there), plan only reads. No `*` shorthand: whether GigaCode takes it is

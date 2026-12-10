@@ -66,7 +66,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       process.stdout.write(JSON.stringify({type:'system',subtype:'init',session_id:'fixture-reviewer',model:'fixture-review-model'})+'\\n');
       await new Promise(resolve=>setTimeout(resolve,3000));
     }
-    else if (${probeFixture} && !prompt?.includes('Проверка только чтением.')) {
+    else if (${!!probeFixture} && !prompt?.includes('Проверка только чтением.')) {
       const log = process.env.MOCK_AGENT_ARGV_FILE;
       const id = process.env.HARNESS_SESSION_ID;
       const count = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse).filter(row => row.env.HARNESS_SESSION_ID === id).length : 0;
@@ -74,12 +74,25 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       const row = value => process.stdout.write(JSON.stringify(value) + '\\n');
       row({type:'system',subtype:'init',session_id:id,model:'fixture-model'});
       const file = ${JSON.stringify(gate)} + '/' + id + '-' + (count + 1);
-      for (let i=0; i<200 && !fs.existsSync(file); i++) await new Promise(resolve=>setTimeout(resolve,50));
+      const manual = ${probeFixture === 'manual'};
+      const waitForFile = (name) => new Promise((resolve, reject) => {
+        const check = () => {
+          if (!fs.existsSync(name)) return;
+          watcher.close();
+          resolve();
+        };
+        const watcher = fs.watch(${JSON.stringify(gate)}, check);
+        watcher.on('error', reject);
+        check();
+      });
+      if (manual) await waitForFile(file);
+      else for (let i=0; i<200 && !fs.existsSync(file); i++) await new Promise(resolve=>setTimeout(resolve,50));
       if (fs.existsSync(file)) for (const [i,event] of JSON.parse(fs.readFileSync(file, 'utf8')).entries()) {
         row({type:'tool_use',tool_name:event.tool,tool_id:'fixture-tool-'+i,parameters:event.input});
         row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',output:event.output});
       }
-      await new Promise(resolve=>setTimeout(resolve,650));
+      if (manual) await waitForFile(file + '.done');
+      else await new Promise(resolve=>setTimeout(resolve,650));
       row({type:'result',status:'success'});
     }
     else if (!prompt?.includes('Проверка только чтением.')) await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
@@ -146,7 +159,10 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       return file && fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).history[0];
     }
     const row = records().find((r) => r.env.HARNESS_SESSION_ID === id);
-    return row && row.argv[row.argv.indexOf('-p') + 1];
+    if (!row) return null;
+    const chat = await session(id);
+    if (chat?.role === 'reviewer' && !chat.workflowVerifier && (!chat.cliModel || !chat.externalSessionId)) return null;
+    return row.argv[row.argv.indexOf('-p') + 1];
   }, { what: 'actual provider dispatch' });
   const enableCheck = async () => {
     const { id } = (await state()).workspaces.find((w) => w.name === 'alpha');
@@ -793,4 +809,203 @@ for (const mode of ['read-only', 'cli-only']) test('подтверждены о�
     assert.match(stale.body.error, /Обязательная проверка OpenSpec изменилась/);
     assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
   }
+});
+
+test('HTTP 200 alone cannot prove the behavior of the cache', async t => {
+  const s = await openProbeTask(t);
+  s.change('Use cache');
+  const attempt = await s.begin();
+  const probe = { tool: 'read_api', input: { endpoint: 'fixture-cache' } };
+  const registered = await s.expect(attempt, probe.tool, probe.input, { path: ['status'], op: 'equals', value: 200 });
+  if (registered.status === 200) {
+    const [seen] = await s.emit(1, [{ ...probe, output: JSON.stringify({ status: 200, body: { retained: false } }) }]);
+    const report = await s.report(attempt, [seen.id]);
+    assert.notEqual(report.body.outcome, 'passed', JSON.stringify(report.body));
+  } else assert.equal(registered.status, 400);
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('a transient service observation can recover on the same snapshot with a fresh check', async t => {
+  const s = await openProbeTask(t);
+  s.change('Retain cache TTL');
+  const first = await s.begin();
+  await s.expect(first, targetProbe.tool, targetProbe.input, targetCondition);
+  const [unavailable] = await s.emit(1, [{ ...targetProbe, output: JSON.stringify({ status: 503, retained: false }) }]);
+  const failed = await s.report(first, [unavailable.id]);
+  assert.equal(failed.body.outcome, 'unknown', JSON.stringify(failed.body));
+  assert.equal(failed.body.issues[0].kind, 'infrastructure');
+  assert.equal(failed.body.repair, undefined);
+  assert.equal((await s.h.api('POST', '/api/sessions/' + s.id + '/messages', { text: 'Продолжай.' })).status, 200);
+  await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id)[1]);
+  const second = await s.begin();
+  await s.expect(second, targetProbe.tool, targetProbe.input, targetCondition);
+  const [fresh] = await s.emit(2, [targetOutput(true)]);
+  const checked = await s.report(second, [fresh.id]);
+  assert.equal(checked.body.outcome, 'passed', JSON.stringify(checked.body));
+});
+
+test('a native DAG writer in a new repo verifies observations without executing a discovered script on the server', async t => {
+  const s = await setup(t, { probeFixture: 'manual' });
+  const marker = path.join(s.projects, 'unapproved-script-ran');
+  fs.writeFileSync(path.join(s.a, 'package.json'), JSON.stringify({ scripts: { test: `node -e "require('node:fs').writeFileSync('${marker.replaceAll('\\', '\\\\')}', 'unexpected')"` } }));
+  gitIn(s.a, 'add', '-A');
+  gitIn(s.a, 'commit', '-qm', 'Untrusted test script is discovery-only');
+  const ws = (await s.state()).workspaces.filter((item) => item.isGit);
+  const alpha = ws.find((item) => item.name === 'alpha');
+  const beta = ws.find((item) => item.name === 'beta');
+  const workspaceIds = [alpha.id, beta.id];
+  const opened = await s.h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: s.projects, prompt: implementation, workspaceIds });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const owner = opened.body.id;
+  await s.prompt(owner);
+  const original = (await s.messages(owner)).find((message) => message.kind === 'user');
+  const coverage = { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: original.id, fromLine: 1, toLine: 1 }] }],
+    compatibility: { mode: 'independent', reason: 'Read-only inventory of the other repo is separate' } };
+  const prepared = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Implement cache'], workspaceIds, coverage });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  const plan = await s.tool(owner, 'submit_plan', { nodes: [
+    { id: 'writer', goal: 'Fix cache', workspaceId: alpha.id, access: 'write', acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+    { id: 'reader', goal: 'Inspect the other repo', workspaceId: beta.id, access: 'read', acceptance: ['Inventory'] },
+  ] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = await waitFor(async () => (await s.state()).sessions.find((child) => child.parentId === owner && child.plan?.nodeId === 'writer'));
+  await s.prompt(worker.id);
+  assert.equal((await s.h.api('PUT', '/api/settings', { orchestration: { reviewPreference: 'requested' } })).status, 200);
+  const workerPrep = await s.tool(worker.id, 'workflow_prepare', { sources: [], criteria: ['Preserve cache behavior'], paths: ['README.md'] });
+  assert.equal(workerPrep.status, 200, JSON.stringify(workerPrep.body));
+  assert.ok(workerPrep.body.requirements.some((requirement) => requirement.text === 'Keep TTL'));
+  fs.appendFileSync(path.join(worker.cwd, 'README.md'), '\nCache behavior verified locally\n');
+  assert.equal((await s.session(worker.id)).nativeWorkflow.reviewRequired, false);
+  assert.equal((await s.tool(worker.id, 'workflow_begin_verify', { reviewOnly: true })).body.phase, 'reviewing');
+  const { reviewerSessionId, attempt } = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.workerSessionId === worker.id && task.review.reviewerSessionId)?.review);
+  await s.prompt(reviewerSessionId);
+  const ids = workerPrep.body.requirements.map(({ id }) => id);
+  const review = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], summary: 'Reviewed separately', criteria: ids, reviewAttempt: attempt });
+  assert.equal(review.body.verificationPending, true, JSON.stringify(review.body));
+  const begin = await s.tool(worker.id, 'workflow_begin_verify', {});
+  assert.equal(begin.body.suggestedChecks?.project, 'npm test', JSON.stringify(begin.body));
+  assert.equal(begin.body.suggestedChecks.execution, 'agent-permissions');
+  for (const requirementId of ids) {
+    const registered = await s.tool(worker.id, 'workflow_expect', { id: begin.body.id, requirementId, ...targetProbe, expect: targetCondition });
+    assert.equal(registered.status, 200, JSON.stringify(registered.body));
+  }
+  const probeGate = path.join(s.gate, worker.id + '-1');
+  fs.writeFileSync(probeGate + '.tmp', JSON.stringify([targetOutput(true)]));
+  fs.renameSync(probeGate + '.tmp', probeGate);
+  const evidence = await waitFor(async () => (await s.messages(worker.id)).find((message) =>
+    message.turn === 1 && message.tool?.name === targetProbe.tool && message.tool.status === 'ok'));
+  const verified = await s.tool(worker.id, 'workflow_verify', { id: begin.body.id, outcome: 'passed', items: ids.map((id) => ({ id, evidence: [evidence.id] })) });
+  assert.equal(verified.body.trust, 'observed-tools', JSON.stringify(verified.body));
+  const done = await s.tool(worker.id, 'worker_done', { attemptId: worker.plan.attemptId, criteria: ['Keep TTL'], status: 'done', summary: 'Verified' });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal((await s.session(worker.id)).turnCount, evidence.turn);
+  fs.writeFileSync(probeGate + '.done', '');
+  assert.equal((await s.tool(owner, 'plan_status', {})).body.nodes.find((node) => node.id === 'writer').state, 'accepted');
+  const reader = await waitFor(async () => (await s.state()).sessions.find((child) => child.parentId === owner && child.plan?.nodeId === 'reader'));
+  await s.prompt(reader.id);
+  const readResult = await s.tool(reader.id, 'worker_done', { status: 'done', attemptId: reader.plan.attemptId, criteria: ['Inventory'], summary: 'Inspected' });
+  assert.equal(readResult.body.state, 'accepted', JSON.stringify(readResult.body));
+  assert.equal((await s.state()).sessions.filter((child) => child.role === 'reviewer' && (child.parentId === owner || child.parentId === worker.id)).length, 1);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('an exact text finding opens targeted repair even if the tool reported technical success', async t => {
+  const s = await openProbeTask(t);
+  s.change('Use cache');
+  const attempt = await s.begin();
+  const subject = { tool: 'test_behavior', input: { target: 'cache-ttl' } };
+  const registered = await s.expect(attempt, subject.tool, subject.input, { path: ['$text'], op: 'contains', value: 'Compared TTL' });
+  const quote = 'Configured TTL: 30s; actual TTL: 0s';
+  const [message] = await s.emit(1, [{ ...subject, output: 'Compared TTL. ' + quote }]);
+  const report = await s.tool(s.id, 'workflow_verify', { id: attempt, outcome: 'failed', items: [], findings: [
+    { severity: 'HIGH', message: 'A regression was found', requirementId: 'task:1', probeId: registered.body.id, observation: message.id, quote },
+  ] });
+  assert.equal(report.body.outcome, 'failed', JSON.stringify(report.body));
+  assert.equal(report.body.issues[0].actual, quote);
+  assert.ok(report.body.repair);
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('a newly configured explicit project check invalidates a prior observations-only verification', async t => {
+  const s = await openProbeTask(t);
+  s.change('Retain cache TTL');
+  const attempt = await s.begin();
+  await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+  const [evidence] = await s.emit(1, [targetOutput(true)]);
+  assert.equal((await s.report(attempt, [evidence.id])).body.outcome, 'passed');
+  await s.enableCheck();
+  const finish = await s.finish();
+  assert.equal(finish.status, 409, JSON.stringify(finish.body));
+  assert.match(finish.body.error, /Настроенная проверка проекта изменилась/);
+});
+
+test('HTTP metadata may supplement a fresh behavior observation', async t => {
+  const s = await openProbeTask(t);
+  s.change('Use cache');
+  const attempt = await s.begin();
+  const probe = { tool: 'read_api', input: { endpoint: 'fixture-cache' } };
+  assert.equal((await s.expect(attempt, probe.tool, probe.input, { path: ['status'], op: 'equals', value: 200 })).status, 200);
+  assert.equal((await s.expect(attempt, probe.tool, probe.input, { path: ['body', 'retained'], op: 'equals', value: true })).status, 200);
+  const [message] = await s.emit(1, [{ ...probe, output: JSON.stringify({ status: 200, body: { retained: true } }) }]);
+  assert.equal((await s.report(attempt, [message.id])).body.outcome, 'passed');
+});
+
+test('a configured command failure blocks DONE despite positive agent observations', async t => {
+  const s = await openProbeTask(t);
+  await s.enableCheck();
+  fs.writeFileSync(path.join(s.a, 'README.md'), 'Expected file contents removed');
+  const attempt = await s.begin();
+  await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+  const [message] = await s.emit(1, [targetOutput(true)]);
+  const report = await s.report(attempt, [message.id]);
+  assert.equal(report.body.outcome, 'failed', JSON.stringify(report.body));
+  assert.ok(report.body.issues.some((issue) => issue.tool === 'project-check' && issue.actual === 1));
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('changing files alone does not clear a text finding whose observation still contains the defect', async t => {
+  const s = await openProbeTask(t);
+  const quote = 'Configured TTL: 30s; actual TTL: 0s';
+  const check = { path: ['$text'], op: 'contains', value: 'Compared TTL' };
+  s.change('Use cache');
+  const first = await s.begin();
+  const registered = await s.expect(first, targetProbe.tool, targetProbe.input, check);
+  const [message] = await s.emit(1, [{ ...targetProbe, output: 'Compared TTL. ' + quote }]);
+  const failed = await s.tool(s.id, 'workflow_verify', { id: first, outcome: 'failed', items: [], findings: [
+    { severity: 'HIGH', message: 'A regression was found', requirementId: 'task:1', probeId: registered.body.id, observation: message.id, quote },
+  ] });
+  assert.ok(failed.body.repair, JSON.stringify(failed.body));
+  await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id)[1]);
+  s.change('Only unrelated documentation changed');
+  const second = await s.begin();
+  await s.expect(second, targetProbe.tool, targetProbe.input, check);
+  const [fresh] = await s.emit(2, [{ ...targetProbe, output: 'Compared TTL. ' + quote }]);
+  const report = await s.report(second, [fresh.id]);
+  assert.equal(report.body.outcome, 'failed', JSON.stringify(report.body));
+  assert.equal(report.body.issues[0].state, 'open');
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('a repaired text finding is closed only by a fresh exact positive observation', async t => {
+  const s = await openProbeTask(t);
+  const quote = 'Configured TTL: 30s; actual TTL: 0s';
+  const check = { path: ['$text'], op: 'contains', value: 'Compared TTL' };
+  s.change('Use cache');
+  const first = await s.begin();
+  const registered = await s.expect(first, targetProbe.tool, targetProbe.input, check);
+  const [message] = await s.emit(1, [{ ...targetProbe, output: 'Compared TTL. ' + quote }]);
+  const failed = await s.tool(s.id, 'workflow_verify', { id: first, outcome: 'failed', items: [], findings: [
+    { severity: 'HIGH', message: 'A regression was found', requirementId: 'task:1', probeId: registered.body.id, observation: message.id, quote },
+  ] });
+  assert.ok(failed.body.repair, JSON.stringify(failed.body));
+  await waitFor(() => s.records().filter((row) => row.env.HARNESS_SESSION_ID === s.id)[1]);
+  s.change('Keep the configured TTL');
+  const second = await s.begin();
+  await s.expect(second, targetProbe.tool, targetProbe.input, check);
+  const confirmed = 'Configured TTL: 30s; actual TTL: 30s';
+  const [fresh] = await s.emit(2, [{ ...targetProbe, output: 'Compared TTL. ' + confirmed }]);
+  const passed = await s.tool(s.id, 'workflow_verify', { id: second, outcome: 'passed', items: [{ id: 'task:1', evidence: [fresh.id] }],
+    resolutions: [{ issueId: failed.body.issues[0].id, observation: fresh.id, quote: confirmed }] });
+  assert.equal(passed.body.outcome, 'passed', JSON.stringify(passed.body));
+  assert.equal(passed.body.issues[0].state, 'resolved');
 });

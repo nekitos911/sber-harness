@@ -10,7 +10,7 @@ function setup() {
   const records = [caller, reviewer];
   const find = (id) => records.find((s) => s.id === id);
   const sessions = {
-    hooks: {}, find, get: find, registryDir: () => 'registry', resolveAgent() {},
+    hooks: {}, find, get: find, registryDir: () => 'registry', resolveAgent() {}, isRunning: () => false, executionQueued: () => false,
     async create(s) {
       const session = { ...s, id: 's' + records.length, status: 'idle' };
       records.push(session);

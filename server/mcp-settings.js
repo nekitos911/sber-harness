@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { managedMcpDeny } from './launchers.js';
+import { agentMcpServersFor, managedMcpDeny, publicAgentMcp } from './launchers.js';
 import {
   connectionDefinition, connectionList, credentialField, credentialScope, deleteSecret, loadSecrets, mcpIntegrationRoles,
   secretsFile, secretsSource, serverDefs, serverSettingsView, serversFromFile, setSecret,
@@ -7,21 +7,32 @@ import {
 
 export function mcpConfigView(config, mcp) {
   const fromFile = serversFromFile(config);
-  const defs = serverDefs(config, fromFile.servers);
   const secrets = loadSecrets(config);
+  const defs = serverDefs(config, fromFile.servers, secrets);
   const denied = new Set(managedMcpDeny(config, defs));
+  const projected = agentMcpServersFor(config, { definitions: defs });
   return {
     system: { name: 'harness', owner: 'runtime', managed: true },
     servers: connectionList(config, defs, secrets).map((server) => {
       const name = server.name;
       const roles = mcpIntegrationRoles(config, name);
-      const globalOff = (config.mcpDisabled || []).includes(name);
-      const reason = denied.has(name) ? (defs[name].managedEnabled && roles.length ? 'integration-only' : 'disabled') : null;
+      const def = defs[name];
+      const agentName = def.agentName;
+      const globalOff = (config.mcpDisabled || []).includes(name) || (config.mcpDisabled || []).includes(agentName);
+      const hostOnly = def.conflict && def.origin === 'local';
+      const reason = denied.has(agentName) ? 'disabled' : hostOnly ? 'host-only' : null;
+      const inherited = def.origin === 'user' || def.providerShadow;
+      const agentAvailable = !hostOnly && (inherited || !!projected[agentName]);
+      const explicit = config.agentMcpServers?.[agentName];
+      const canOptIn = !hostOnly && !globalOff && (inherited || !!(explicit && explicit.enabled !== false) ||
+        !!publicAgentMcp({ ...def, agentEnabled: true }));
       const roleExclusions = Object.entries(config.orchestration?.mcpRoleExclude || {})
-        .filter(([, list]) => Array.isArray(list) && list.includes(name)).map(([role]) => role);
+        .filter(([, list]) => Array.isArray(list) && list.includes(agentName)).map(([role]) => role);
       return { ...server, id: defs[name].origin + ':' + name, origin: defs[name].origin,
-        conflict: defs[name].conflict, roles, roleExclusions, managed: { allowed: !reason, reason },
-        backendEditable: roles.length > 0 && !globalOff, ...(defs[name].managedEnabled && roles.length ? { agentEnabled: !denied.has(name) } : {}),
+        conflict: def.conflict, roles, roleExclusions, agentName, agentAvailable,
+        managed: { allowed: !reason && agentAvailable, reason },
+        backendEditable: !globalOff, agentEditable: canOptIn,
+        ...(canOptIn ? { agentEnabled: !denied.has(agentName) && agentAvailable } : {}),
         health: roles.length === 0 ? { state: 'unknown', checkedAt: null } : server.enabled ? mcp.health(name) : { state: 'disabled', checkedAt: null } };
     }),
     // where they come from: the agent's own settings file is read at every start, so its servers come along by
@@ -53,8 +64,9 @@ export function registerMcpSettings({ route, config, mcp, persistConfig, schedul
     if (!Object.hasOwn(serverDefs(config), params.name) || params.name in Object.prototype || params.name === 'harness') fail(404, 'Сервер не найден');
     if (body.transport) {
       if (body.transport !== config.mcpServers[params.name]?.transport) fail(400, 'Для другого типа подключения добавьте отдельный сервер');
-      const def = connectionDefinition(config, params.name, body, true);
       const previous = config.mcpServers[params.name];
+      const definition = body.transport === 'stdio' && body.args === undefined ? { ...body, args: previous.args ?? [] } : body;
+      const def = connectionDefinition(config, params.name, definition, true);
       const changed = def.url !== previous.url || def.command !== previous.command ||
         JSON.stringify(def.args || []) !== JSON.stringify(previous.args || []);
       if (changed && connectionList(config).find((row) => row.name === params.name)?.credentials.length) {
@@ -65,9 +77,11 @@ export function registerMcpSettings({ route, config, mcp, persistConfig, schedul
       return { name: params.name };
     }
     if (typeof body?.agentEnabled === 'boolean') {
-      if (!serverDefs(config)[params.name].managedEnabled) fail(409, 'Доступ к серверу выключен в конфигурации');
-      persistConfig({ mcpServers: { [params.name]: { agentEnabled: body.agentEnabled } } });
-      return { agentEnabled: !managedMcpDeny(config).includes(params.name) };
+      const def = serverDefs(config)[params.name];
+      const name = def.agentName;
+      if ((config.mcpDisabled ?? []).includes(name) || def.conflict && def.origin === 'local') fail(409, 'Это подключение приложения. Выберите строку подключения агента.');
+      persistConfig({ mcpServers: { [name]: { agentEnabled: body.agentEnabled } } });
+      return { agentEnabled: !managedMcpDeny(config).includes(name) };
     }
     if (typeof body?.backendEnabled === 'boolean') {
       persistConfig({ mcpServers: { [params.name]: { backendEnabled: body.backendEnabled } } });
@@ -102,7 +116,6 @@ export function registerMcpSettings({ route, config, mcp, persistConfig, schedul
   route('PUT', '/api/mcp/secrets/:name', ({ params, body }) => {
     // the screen names a secret `<сервер>/<Заголовок>`; the older shape `{ key, value }` says the same with the server
     // from the URL, so a secret stays scoped to its server either way
-    const name = typeof body?.key === 'string' && body.key.trim() && !params.name.includes('/') ? `${params.name}/${body.key.trim()}` : params.name;
     const fileWritable = !/^env:/.test(secretsSource(config));
     if (!fileWritable && (body.source === 'value' || body.source === undefined)) fail(403, 'MCP secrets file is managed by the operator');
     if (body.source !== undefined) {
@@ -116,13 +129,30 @@ export function registerMcpSettings({ route, config, mcp, persistConfig, schedul
       mcp.invalidate(params.name);
       return { name: scopedName };
     }
+    const keyed = typeof body?.key === 'string' && body.key.trim() && !params.name.includes('/');
+    const name = keyed ? credentialScope(serverDefs(config)[params.name] ?? { name: params.name }) + '/' + body.key.trim() : params.name;
     const { value } = check(body, { value: 'string' });
     if (!setSecret(config, name, value)) return fail(400, `файл секретов ${secretsFile(config)} — некорректный JSON, правку отклонили, чтобы его не потерять`);
-    mcp.invalidate(name.split('/')[0]);
+    mcp.invalidate(keyed ? params.name : name.split('/')[0]);
     return { name: name.trim(), names: [...loadSecrets(config).values()].map((s) => s.name).sort() };
   });
-  route('DELETE', '/api/mcp/secrets/:name', ({ params }) => {
-    if (/^env:/.test(secretsSource(config))) fail(403, 'MCP secrets file is managed by the operator');
+  route('DELETE', '/api/mcp/secrets/:name', ({ params, query }) => {
+    if (/^env:/.test(secretsSource(config))) fail(403, 'Файл ключей меняет оператор');
+    if (query.key !== undefined) {
+      credentialField(config, params.name, { key: query.key, source: 'none' });
+      const def = serverDefs(config)[params.name];
+      const scope = credentialScope(def);
+      const name = scope + '/' + query.key;
+      const stored = [...loadSecrets(config).values()].find((item) => item.name.toLowerCase() === name.toLowerCase());
+      if (!stored) fail(404, 'Сохранённый ключ подключения не найден');
+      const fields = connectionList(config).find((row) => row.name === params.name)?.credentials ?? [];
+      const key = fields.find((item) => (def.transport === 'http' ? item.key.toLowerCase() === query.key.toLowerCase() : item.key === query.key))?.key ?? query.key;
+      persistConfig({ mcpCredentialFields: { [scope]: { [key]: null } } });
+      mcp.invalidate(params.name);
+      deleteSecret(config, stored.name);
+      if ([...loadSecrets(config).values()].some((item) => item.name.toLowerCase() === name.toLowerCase())) fail(500, 'Ключ больше не передаётся, но удалить его из файла не удалось');
+      return { removed: true };
+    }
     deleteSecret(config, params.name);
     mcp.invalidate(params.name.split('/')[0]);
     return { names: [...loadSecrets(config).values()].map((s) => s.name).sort() };

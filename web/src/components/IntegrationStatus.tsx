@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, CircleAlert, RefreshCw, X } from 'lucide-react'
 import { api, tryApi } from '../api'
 import { openScreen, setState, useFeature } from '../store'
@@ -7,21 +7,31 @@ import { loadDraft, saveDraft } from '../lib/draft'
 import { openPrSettings } from '../lib/pr'
 import { Button, IconButton, Select } from './ui'
 
-interface One { server: string | null; found: boolean; ok: boolean; missing: string[]; error?: string }
+interface One { server: string | null; found: boolean; ok: boolean; missing: string[]; checked?: boolean; checkedAt?: number; error?: string }
 interface Check { tasks: One; pr: One; servers: string[] }
 
 export function useIntegrationsCheck() {
   const on = useFeature('integrations-check')
   const [r, setR] = useState<Check | null | undefined>(undefined)
-  const [version, setVersion] = useState(0)
+  const [pending, setPending] = useState<'tasks' | 'pr' | null>(null)
+  const request = useRef(0)
+  const reload = async (kind?: 'tasks' | 'pr') => {
+    if (!on) return
+    const id = ++request.current
+    setPending(kind ?? null)
+    try {
+      const result = await api<Check>('GET', '/integrations/check?' + (kind ? 'kind=' + kind : 'passive=1'))
+      if (request.current !== id) return
+      setR((previous) => kind && previous ? { ...previous, [kind]: result[kind], servers: result.servers } : result)
+    } catch { if (request.current === id) setR(null) }
+    finally { if (request.current === id) setPending(null) }
+  }
   useEffect(() => {
     if (!on) return
-    let active = true
-    setR(undefined)
-    api<Check>('GET', '/integrations/check').then((v) => { if (active) setR(v) }, () => { if (active) setR(null) })
-    return () => { active = false }
-  }, [on, version])
-  return { r: on ? r : null, recheck: () => setVersion((v) => v + 1) }
+    void reload()
+    return () => { request.current++ }
+  }, [on])
+  return { r: on ? r : null, pending, refresh: () => reload(), recheck: (kind: 'tasks' | 'pr') => reload(kind) }
 }
 
 const LABEL = { tasks: 'трекера задач', pr: 'пулл-реквестов' }
@@ -35,7 +45,7 @@ export function IntegrationBanner({ kind }: { kind: 'tasks' | 'pr' }) {
   const check = useIntegrationsCheck()
   const key = `hint:integ-${kind}`
   const [hidden, setHidden] = useState(() => !!loadDraft<boolean>(key))
-  if (hidden || !check.r || check.r[kind].ok) return null
+  if (hidden || !check.r || check.r[kind].ok || (check.r[kind].found && !check.r[kind].checked && !check.r[kind].error)) return null
   return (
     <div className="integ-banner" role="status">
       <div className="integ-banner-head">
@@ -61,16 +71,16 @@ export function IntegrationBanner({ kind }: { kind: 'tasks' | 'pr' }) {
  * picked here.
  */
 export function IntegrationStatus({ kind, check }: { kind: 'tasks' | 'pr'; check: ReturnType<typeof useIntegrationsCheck> }) {
-  const { r, recheck } = check
+  const { r, recheck, pending, refresh } = check
   if (r === null) return null
-  if (r === undefined) return <p className="integ muted">Проверяем подключение {LABEL[kind]}…</p>
+  if (r === undefined) return <p className="integ muted" role="status">Загружаем настройки {LABEL[kind]}…</p>
   const c = r[kind]
   const others = r.servers.filter((s) => s !== c.server)
   const pick = async (server: string) => {
     if ((await tryApi('PUT', '/settings', { integrations: { [kind]: { server } } })) === undefined) return
     await loadSettings(true)
     window.dispatchEvent(new Event('mcp-changed'))
-    recheck()
+    await refresh()
   }
   return (
     <div className="integ" data-ok={c.ok || undefined}>
@@ -78,6 +88,7 @@ export function IntegrationStatus({ kind, check }: { kind: 'tasks' | 'pr'; check
         {c.ok ? <Check aria-hidden /> : <CircleAlert aria-hidden />}
         <span>
           {c.ok ? <>Подключено: <span className="mono">{c.server}</span> отвечает.</>
+            : c.found && !c.checked && !c.error ? <>Настроено: <span className="mono">{c.server}</span>. Проверка по запросу.</>
             : !c.found ? <>Сервер {LABEL[kind]}{c.server && <> <span className="mono">{c.server}</span></>} не найден.</>
               : c.error ? <><span className="mono">{c.server}</span> не отвечает: {c.error}</>
                 : <><span className="mono">{c.server}</span> отвечает, но это не сервер {LABEL[kind]}: у него нет {c.missing.join(', ')}.</>}
@@ -88,7 +99,7 @@ export function IntegrationStatus({ kind, check }: { kind: 'tasks' | 'pr'; check
             <Select size="sm" label={`Сервер ${LABEL[kind]}`} placeholder="Выбрать другой сервер…" value="" onChange={(v) => void pick(v)}
               options={others.map((s) => ({ value: s, label: s }))} />
           )}
-          <Button size="sm" icon={<RefreshCw />} onClick={recheck}>Проверить</Button>
+          <Button size="sm" icon={<RefreshCw />} busy={pending === kind} disabled={pending !== null} onClick={() => void recheck(kind)}>Проверить</Button>
       </div>
     </div>
   )

@@ -125,14 +125,14 @@ test('ordinary review may choose a different model in the same family', async t 
 });
 
 test('two available families give two blind independent reviews on different observed families', async t => {
-  const h = await setup(t);
+  const h = await setup(t, { models: [writer, alternative, third] });
   assert.equal((await h.begin()).body.phase, 'reviewing');
   const first = await h.review();
   assert.equal(first.seen, alternative);
   assert.equal((await first.report(finding)).body.secondReviewPending, true);
   const second = await h.review(first.id);
-  assert.equal(second.requested, writer);
-  assert.equal(second.seen, writer);
+  assert.equal(second.requested, third);
+  assert.equal(second.seen, third);
   assert.ok(!second.prompt.includes(finding));
   assert.equal((await h.tool(second.id, 'task_get', { id: (await h.state()).tasks[0].id })).status, 403);
   assert.equal((await second.report()).body.verificationPending, true);
@@ -155,12 +155,12 @@ for (const observed of ['Beta-2-128k', null]) test(`cross-review blocks an unver
 });
 
 test('cross-review rejects reuse of a provider conversation across reviewers', async t => {
-  const h = await setup(t, { sharedReviewContext: true });
+  const h = await setup(t, { models: [writer, alternative, third], sharedReviewContext: true });
   assert.equal((await h.begin()).body.phase, 'reviewing');
   const first = await h.review();
   assert.equal((await first.report(finding)).body.secondReviewPending, true);
   const second = await h.review(first.id);
-  assert.equal(second.requested, writer);
+  assert.equal(second.requested, third);
   assert.equal((await second.report()).body.verdict, 'INCONCLUSIVE');
   assert.match((await h.state()).sessions.find(x => x.id === h.id).nativeWorkflow.reason, /сесси/i);
 });
@@ -169,6 +169,13 @@ test('explicit cross-review does not substitute the writer family for a missing 
   const h = await setup(t, { strict: true });
   assert.equal((await h.begin()).status, 409);
   assert.equal((await h.state()).sessions.find(x => x.id === h.id).nativeWorkflow.phase, 'blocked');
+  assert.equal(h.runs().length, 1);
+});
+
+test('automatic independent review does not use the writer model when the catalogue has only one alternative', async t => {
+  const h = await setup(t);
+  const response = await h.begin();
+  assert.equal(response.status, 409);
   assert.equal(h.runs().length, 1);
 });
 

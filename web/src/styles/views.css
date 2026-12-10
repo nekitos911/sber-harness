@@ -459,9 +459,10 @@
 .settings-nav button svg { width: 15px; height: 15px; flex: none; }
 .settings-nav button:hover { background: var(--deck-2); color: var(--ink); text-decoration: none; }
 .settings-nav button[aria-current="page"] { background: var(--deck-3); color: var(--ink); font-weight: 500; }
-.settings-body > * { max-width: 740px; margin-inline: auto; }
+.settings-body > * { width: 100%; max-width: 940px; margin-inline: auto; }
 .settings-body { min-width: 0; padding: 28px clamp(18px, 3vw, 48px) 64px; scroll-padding: 14px; }
 .settings-body :focus-visible { scroll-margin-block: 8px; }
+.settings-model-heading:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .settings-body .collapse > div { min-width: 0; }
 .settings-body .collapse[data-open="true"] > div { padding: 4px; }
 .settings-view .btn { max-width: 100%; height: auto; min-height: var(--h-ctl); padding-block: 4px; white-space: normal; text-align: start; }
@@ -471,7 +472,7 @@
 .settings-view :is(.settings-fields, .set-hint, .connection-scope, .connection-copy, .set-note) { overflow-wrap: anywhere; }
 /* every group of rows is one card, including the ones inside «Расширенные» */
 .settings-section > .set-rows, .settings-adv .set-rows { padding-inline: var(--sp-4); background: var(--ground); border: 1px solid var(--rule); border-radius: var(--r-3); }
-.settings-body .set-row { padding-block: 13px; align-items: center; }
+.settings-body .set-row { padding-block: 11px; align-items: center; }
 .settings-body .set-label { padding-top: 0; }
 .settings-body .set-control:has(> .switch:only-child) { justify-items: end; }
 .settings-search { position: relative; display: flex; align-items: center; margin-bottom: 8px; }
@@ -483,7 +484,7 @@
 .settings-nav-empty { margin: 4px 10px; color: var(--ink-3); font-size: var(--fs-md); }
 .settings-empty { height: auto; padding-block: var(--sp-7); }
 .settings-body [data-unmatched] { display: none !important; } /* «Поиск настроек» */
-.set-row { grid-template-columns: minmax(160px, 280px) minmax(0, 360px); }
+.set-row { grid-template-columns: minmax(180px, 1fr) minmax(0, 380px); }
 .set-control > .segmented { flex-wrap: wrap; } /* four modes in a narrow column wrap instead of running out of the card */
 /* between the one-column layout (760) and a roomy window: label over control, so nothing is squeezed */
 @container (max-width: 980px) { .set-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } .settings-body .set-control:has(> .switch:only-child) { justify-items: start; } }
@@ -628,7 +629,7 @@ button.chip.chip-mono[aria-pressed="true"] { background: var(--signal-soft); col
 .inbox-esc-text { flex: 1; min-width: 0; }
 /* «Мои PR» */
 .prs-view .view-head .segmented { margin-left: 8px; }
-.pr-connect {
+.pr-connect, .board-empty {
   flex: 1;
   display: grid;
   align-content: center;
@@ -638,10 +639,10 @@ button.chip.chip-mono[aria-pressed="true"] { background: var(--signal-soft); col
   overflow: auto;
   text-align: center;
 }
-.pr-connect > svg { width: 32px; height: 32px; margin-bottom: 6px; color: var(--ink-3); stroke-width: 1.5; }
-.pr-connect h2 { font-size: var(--fs-xl); line-height: 1.25; }
-.pr-connect p { max-width: 38ch; color: var(--ink-3); text-wrap: pretty; }
-.pr-connect .btn { margin-top: 8px; }
+.pr-connect > svg, .board-empty > svg { width: 32px; height: 32px; margin-bottom: 6px; color: var(--ink-3); stroke-width: 1.5; }
+.pr-connect h2, .board-empty h2 { font-size: var(--fs-xl); line-height: 1.25; }
+.pr-connect p, .board-empty p { max-width: 38ch; color: var(--ink-3); text-wrap: pretty; }
+.pr-connect .btn, .board-empty .btn { margin-top: 8px; }
 .prs-repo + .prs-repo { margin-top: 6px; }
 button.prs-group { width: 100%; border: 0; background: none; text-align: left; cursor: pointer; }
 button.prs-group .chev { width: 12px; height: 12px; color: var(--ink-3); transition: transform 120ms var(--ease-out); }
@@ -1091,8 +1092,12 @@ button.timeline-by:hover { text-decoration: underline; }
 /* Settings and connections */
 .settings-fields { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 .settings-category { display: grid; gap: 4px; margin-bottom: 20px; }
-.settings-category h2 { font-size: var(--fs-2xl); font-weight: 650; letter-spacing: -.02em; }
-.settings-category p, .settings-section-note { margin: 0; color: var(--ink-3); font-size: var(--fs-md); }
+.settings-category h2 { font-size: var(--fs-2xl); font-weight: 550; letter-spacing: -.015em; }
+.settings-category p, .settings-section-note { margin: 0; color: var(--ink-2); font-size: var(--fs-md); line-height: 1.5; }
+.settings-fields .set-hint { color: var(--ink-2); line-height: 1.45; }
+.settings-template-preview { min-width: 0; font-size: 12px; color: var(--ink-2); }
+.settings-template-preview summary { cursor: pointer; }
+.settings-template-preview pre { margin: 5px 0; padding: 8px; max-height: 10em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--well); border-radius: var(--r-1); }
 .settings-status { color: var(--ink-3); font-size: var(--fs-sm); }
 .settings-errors { margin-bottom: 16px; }
 .settings-save-error, .connection-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

@@ -380,6 +380,16 @@ function sourceKind(label) {
   return null;
 }
 
+const referenceLabels = new Set(['справочные ссылки', 'справочные материалы', 'reference links', 'reference material']);
+const unrelatedLabels = new Set(['неприменимые ссылки', 'ссылки вне области', 'out of scope links']);
+function linkDisposition(link, mentioned) {
+  const label = link.name.trim().toLowerCase();
+  if (referenceLabels.has(label)) return { status: 'reference', reason: 'OneWork явно помечает ссылку как справочную' };
+  if (unrelatedLabels.has(label)) return { status: 'not-applicable', reason: 'OneWork явно относит ссылку за пределы задачи' };
+  if (label === 'описание' || mentioned.has(link.url)) return { status: 'potential', reason: 'Ссылка упомянута в описании задачи' };
+  return { status: 'unknown', reason: 'Назначение ссылки ещё не подтверждено' };
+}
+
 function safeAddress(address) {
   try {
     const url = new URL(address);
@@ -392,7 +402,7 @@ function discoveredSources(issue) {
   const sources = new Map();
   const add = (kind, sourcePath, label) => {
     if (!kind || !sourcePath || sourcePath.length > 2000 || (/^https?:/i.test(sourcePath) && !safeAddress(sourcePath))) return;
-    sources.set(kind + ':' + sourcePath, { kind, path: sourcePath, label, ticket: issue.key, required: true, status: 'discovered' });
+    sources.set(kind + ':' + sourcePath, { kind, path: sourcePath, label, ticket: issue.key, required: true, classification: 'required', status: 'discovered' });
   };
   const change = /(?:^|[/\\])openspec[/\\]changes[/\\][a-z0-9][a-z0-9_-]*[/\\][^\s?#]+\.md$/i;
   for (const [label, value] of [...Object.entries(issue.fields), ...Object.entries(issue.attributes), ['Описание', issue.description]]) {
@@ -421,6 +431,17 @@ async function verifiedIssue(mcp, cfg, key) {
     fields: clean(issue.fields), attributes: clean(issue.attributes) };
 }
 
+/** A single bound tracker item. This path never traverses related tasks or calls a configurable operation. */
+export async function readBoundIssue({ config, mcp, task }) {
+  const cfg = config.integrations?.tasks;
+  if (cfg?.scopedRead !== true || !markdown(cfg) || !task.externalId || task.source !== (cfg.source || cfg.server) ||
+      toolOf(cfg, 'get') !== 'sbertrack_getIssue') throw disabled('Для карточки нет настроенного чтения OneWork');
+  const key = trackerKey(task);
+  if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(key)) throw disabled('У карточки нет точного ключа OneWork');
+  const issue = await verifiedIssue(mcp, cfg, key);
+  return { key, title: issue.title, description: issue.description };
+}
+
 /** Read the tracker without importing a board card or changing a tracker status. */
 export async function readIssueSnapshot({ config, mcp, ref }) {
   const cfg = settings(config);
@@ -446,15 +467,19 @@ export async function readIssueSnapshot({ config, mcp, ref }) {
   }));
   for (const item of related) if (item.sources) documentSources.push(...item.sources);
   const known = new Set(documentSources.map((item) => item.path));
-  const referenceLinks = externalLinks.filter(({ url }) => !known.has(url)).map((link) => ({
-    ...link, status: 'not-applicable', reason: 'Ссылка не обозначена как обязательная СА или SDD',
-  }));
+  const mentioned = new Set(urlsIn(issue.description));
+  const referenceLinks = externalLinks.filter(({ url }) => !known.has(url)).map((link) => {
+    const recorded = linkDisposition(link, mentioned);
+    return { ...link, ...recorded, classification: recorded.status };
+  });
   const unique = [...new Map(documentSources.map((item) => [item.kind + ':' + item.path, item])).values()]
     .sort((a, b) => (a.kind + ':' + a.path).localeCompare(b.kind + ':' + b.path));
-  const digest = createHash('sha256').update(JSON.stringify([issue.title, issue.description, Object.entries(issue.attributes).sort(), unique,
+  const authorityDigest = createHash('sha256').update(JSON.stringify([issue.title, issue.description, Object.entries(issue.attributes).sort(), unique,
     related.map(({ key, status, title, description }) => [key, status, title, description])])).digest('hex');
+  const digest = createHash('sha256').update(JSON.stringify([authorityDigest,
+    referenceLinks.map(({ url, status }) => [url, status]).sort()])).digest('hex');
   return { ...issue, links: links ?? [], linksStatus: links ? 'read' : 'unavailable', externalLinks,
-    documentSources: unique, referenceLinks, related, readAt: Date.now(), digest, status: 'read' };
+    documentSources: unique, referenceLinks, related, readAt: Date.now(), digest, authorityDigest, status: 'read' };
 }
 
 export async function getExternal({ config, mcp, tasks, task }) {
@@ -467,7 +492,8 @@ export async function getExternal({ config, mcp, tasks, task }) {
     ...(imported ? { title: snapshot.title, description: snapshot.description, externalStatus: snapshot.fields.Status ?? null }
       : !task.description && snapshot.description ? { description: snapshot.description } : {}),
     externalFields: { ...snapshot.attributes, ...snapshot.fields }, externalLinks: snapshot.externalLinks, documentSources: snapshot.documentSources,
-    sourceSnapshot: { digest: snapshot.digest, readAt: snapshot.readAt, status: snapshot.status, related, referenceLinks: snapshot.referenceLinks },
+    sourceSnapshot: { digest: snapshot.digest, authorityDigest: snapshot.authorityDigest,
+      readAt: snapshot.readAt, status: snapshot.status, related, referenceLinks: snapshot.referenceLinks },
   }, 'harness');
   return snapshot;
 }

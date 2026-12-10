@@ -69,7 +69,7 @@ export function Composer({ session, active, force = false }: { session: Session;
   const pendingFollowup = session.promptSuggestion ? followupKey(session.id, session.promptSuggestion) : null
   const followup = visibleFollowup(session, {
     model: session.model || agentSettings?.model || null,
-    active: active && agentSettings?.transport !== 'headless' && (session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode) !== 'plan',
+    active: active && (session.transport ?? agentSettings?.transport) !== 'headless' && (session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode) !== 'plan',
     connected, text, attached: !!(atts.length || pastes.length || uploads), composing: ime, dismissed: dismissedFollowup,
   })
   const ghostText = followup?.text ?? (active && pendingFollowup === retainedFollowup?.key ? retainedFollowup?.text : null)

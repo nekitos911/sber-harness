@@ -3,9 +3,16 @@ import { redactHistory } from './acp-recovery.js';
 const FILLER = new Set(('продолжи продолжить продолжаем возобнови возобновить доработай доработать то что мы я ты вы ' +
   'вчера сегодня позавчера начали начал начинали делали работали это эту этуже тот того задачу задачи работу работой ' +
   'над для про по из под над или тоже тогда там сейчас нужно надо было была быть наша нашу наш нашему этот ' +
+  'вчерашние изменения ' +
   'continue resume yesterday today what started worked were about this that the with work task project please').split(' '));
 const CAP = 128;
 const DAY = 24 * 60 * 60 * 1000;
+
+export function remainingWorkRequest(text) {
+  const firstLine = text.trim().split(/\r?\n/u, 1)[0].replace(/^пожалуйста[,\s]+/iu, '');
+  return /^(?:(?:там\s+)?(?:уже\s+)?часть\s+(?:задачи|работы)\s+(?:уже\s+)?(?:сделали|сделана|выполнили)[,\s]+(?:доделай|закончи)|посмотри\s+задачу|исправь\s+замечания\s+после\s+ревью)(?=$|\s|[,.:!?])/iu.test(firstLine)
+    && (!/^посмотри/iu.test(firstLine) || /(?:\s|^)и\s+(?:поправь|исправь|доделай)\s+оставшееся(?=$|\s|[,.!?])/iu.test(firstLine));
+}
 
 export function resumeTerms(text, limit = 80) {
   const clean = redactHistory(String(text ?? '').slice(0, 10000)).normalize('NFKC').toLowerCase().replaceAll('ё', 'е');
@@ -52,11 +59,11 @@ function near(a, b) {
 }
 
 function days(text, now) {
-  const named = /(?:^|[^\p{L}])(вчера|сегодня|позавчера|yesterday|today)(?!\p{L})/iu.exec(text)?.[1]?.toLowerCase();
+  const named = /(?:^|[^\p{L}])(вчера(?:шни[ехйя])?|сегодня|позавчера|yesterday|today)(?!\p{L})/iu.exec(text)?.[1]?.toLowerCase();
   if (!named) return { after: now - 30 * DAY, before: now + 1 };
   const date = new Date(now);
   date.setHours(0, 0, 0, 0);
-  date.setDate(date.getDate() - (named === 'позавчера' ? 2 : ['вчера', 'yesterday'].includes(named) ? 1 : 0));
+  date.setDate(date.getDate() - (named === 'позавчера' ? 2 : named.startsWith('вчера') || named === 'yesterday' ? 1 : 0));
   const after = date.valueOf();
   date.setDate(date.getDate() + 1);
   return { after, before: date.valueOf() };

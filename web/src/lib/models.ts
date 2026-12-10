@@ -4,6 +4,18 @@ import type { ModelEntry } from '../types'
 const norm = (list: (ModelEntry | string)[] | null | undefined): ModelEntry[] =>
   (Array.isArray(list) ? list : []).map((m) => (typeof m === 'string' ? { id: m } : m)).filter((m) => m && typeof m.id === 'string' && m.id)
 
+const windowSuffix = /-\d+[km]$/i
+export function catalogModel(id: string | null | undefined, catalog: readonly ModelEntry[]): ModelEntry | undefined {
+  if (!id) return
+  const key = id.toLowerCase()
+  const exact = catalog.find(m => m.id.toLowerCase() === key)
+  if (exact && exact.available !== false) return exact
+  const base = key.replace(windowSuffix, '')
+  const variants = catalog.filter(m => m.available !== false && m.id.toLowerCase().replace(windowSuffix, '') === base)
+  if (variants.length === 1 && (!windowSuffix.test(id) || !windowSuffix.test(variants[0].id))) return variants[0]
+  return exact
+}
+
 /**
  * Every model of the agent's catalogue (/api/state agents[].models, availability included), with the labels the user
  * set in settings; entries only the settings know are kept too. Nothing is filtered: unavailable ones (available ===
@@ -12,9 +24,15 @@ const norm = (list: (ModelEntry | string)[] | null | undefined): ModelEntry[] =>
 export function pickerModels(catalogue: (ModelEntry | string)[] | null | undefined, configured?: (ModelEntry | string)[] | null): ModelEntry[] {
   const fromState = norm(catalogue)
   const fromSettings = norm(configured)
-  const label = new Map(fromSettings.filter((m) => m.label).map((m) => [m.id, m.label]))
-  const out = fromState.map((m) => (label.has(m.id) ? { ...m, label: label.get(m.id) } : m))
-  for (const m of fromSettings) if (!out.some((x) => x.id === m.id)) out.push(m)
+  const labels = new Map<string, string>()
+  const extras: ModelEntry[] = []
+  for (const m of fromSettings) {
+    const listed = catalogModel(m.id, fromState)
+    if (listed) {
+      if (m.label && (!labels.has(listed.id) || m.id === listed.id)) labels.set(listed.id, m.label)
+    } else if (!extras.some(x => x.id === m.id)) extras.push(m)
+  }
+  const out = [...fromState.map(m => labels.has(m.id) ? { ...m, label: labels.get(m.id) } : m), ...extras]
   return out
     .map((m, i) => ({ m, i }))
     .sort((a, b) => Number(a.m.available === false) - Number(b.m.available === false) || a.i - b.i)

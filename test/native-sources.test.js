@@ -246,6 +246,48 @@ test('после перезапуска старый ответ MCP не зам�
   assert.equal((await restarted.beginReview(h.s)).pending, false);
 });
 
+test('непустая страница входа, отказ и ошибочный целевой адрес не подтверждают удалённый документ', async (t) => {
+  const h = setup(t);
+  const url = 'https://wiki.example/spec';
+  await h.begin();
+  const read = (output) => h.messages.push({ id: 'tool-' + h.messages.length, kind: 'tool', at: Date.now(),
+    tool: { name: 'fetch', input: { url }, status: 'ok', output } });
+  for (const body of [
+    '<!doctype html><title>Login</title><form>Please sign in to continue<input type="password"></form>',
+    '# Please sign in to view this page\nOur wiki requires a project account.',
+    '# Access Denied\nYour account is missing the required group.',
+    JSON.stringify({ address: url, status: 403, body: '## Requirements\n1. Forbidden' }),
+    JSON.stringify({ address: url, finalUrl: 'https://auth.example/login', status: 200, body: '## Requirements\n1. Wrong page' }),
+    JSON.stringify({ address: url, readAt: 1, status: 200, body: '## Requirements\n1. Cached result' }),
+  ]) {
+    read(body);
+    await assert.rejects(h.prepare([{ kind: 'sa', path: url }]), { status: 409 });
+    assert.equal(h.flow.detail(h.s).sources[0].status, 'unavailable');
+  }
+  read(JSON.stringify({ address: url, readAt: Date.now(), status: 200, contentType: 'text/markdown', body: '## Requirements\n1. Keep TTL' }));
+  assert.ok((await h.prepare([{ kind: 'sa', path: url }])).requirements.some(({ text }) => text === 'Keep TTL'));
+});
+
+test('сбой справочного чтения не блокирует источник требований, а нетипичный адрес включается после подтверждения документа', async (t) => {
+  const url = 'https://wiki.example/x/573';
+  const optional = 'https://wiki.example/background';
+  const authority = { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first', referenceLinks: [
+    { url, status: 'potential' }, { url: optional, status: 'reference' },
+  ] } };
+  const h = setup(t, { authority });
+  await h.begin();
+  for (const [address, output, status] of [[url, '## Критерии приёмки\n1. Сохранить TTL', 'ok'], [optional, '# Access Denied\nNo rights', 'ok']]) {
+    h.messages.push({ id: address, kind: 'tool', at: Date.now(), tool: { status, name: 'get_document', input: { url: address }, output } });
+  }
+  const result = await h.prepare([{ kind: 'sa', path: url }]);
+  assert.ok(result.requirements.some(({ text }) => text === 'Сохранить TTL'));
+  assert.equal(h.flow.state(h.s).phase, 'implementing');
+  const inventory = h.flow.detail(h.s).sources;
+  assert.equal(inventory.find(({ path }) => path === url).required, true);
+  assert.equal(inventory.find(({ path }) => path === optional).classification, 'reference');
+  assert.equal(inventory.find(({ path }) => path === optional).status, 'unavailable');
+});
+
 test('для задачи только с СА автоматически читается её документ из зарегистрированного проекта', async (t) => {
   const authority = { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first' } };
   const h = setup(t, { authority });

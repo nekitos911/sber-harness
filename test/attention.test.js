@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseQuestion, permissionPattern } from '../server/sessions.js';
+import { startServer } from '../server/index.js';
 import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
 
 const root = tmpDir();
@@ -149,8 +150,8 @@ test('a sub-agent denial lands in the parent chat; a repeated stderr warning is 
   const sub = (await h.api('GET', '/api/state')).body.sessions.find((x) => x.virtual && x.parentId === s.id);
   assert.deepEqual([card.permission.pattern, card.permission.fromSubSessionId, card.from], ['run_shell_command(mvn)', sub.id, sub.id]);
   assert.match(card.text, /^субагент java-reviewer: run_shell_command/);
-  // the sub-agent is retired by now: its card in the parent stays open; granted there, it applies to the parent's next turn
-  assert.equal(sub.archived, true);
+  // The settled sub-agent stays out of the archive; its permission card is still actionable in the parent.
+  assert.ok(!sub.archived);
   assert.equal(card.permission.resolved, null);
   await h.api('POST', `/api/sessions/${s.id}/permission`, { permissionId: card.permission.id, optionId: 'allow_once' });
   await waitFor(() => runs(s.id).length === 2, { what: 'granted turn' });
@@ -173,44 +174,146 @@ test('stalled: a running turn without events past session.stallSec flips stalled
   assert.equal((await session(s.id)).stalled, false);
 });
 
-test('sandbox self-healing: a fatal sandbox error flags the agent, retries the same turn as auto-edit with the allow-list; recheck clears', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mocksb', cwd: root, approvalMode: 'auto', prompt: '#sandboxfail привет' })).body;
-  await waitFor(async () => (await messages(s.id)).some((m) => m.kind === 'assistant' && m.text.includes('Done.')), { what: 'the retried turn', timeout: 20000 });
-  await idle(s.id);
-  const [failed, retried] = runs(s.id);
-  assert.equal(failed.argv[failed.argv.indexOf('--approval-mode') + 1], 'auto');
-  assert.equal(retried.argv[retried.argv.indexOf('--approval-mode') + 1], 'auto-edit');
-  assert.ok(allowedIn(retried.argv).includes('run_shell_command(git)'));
-  const msgs = await messages(s.id);
-  assert.equal(msgs.filter((m) => m.kind === 'user').length, 1, 'the same turn, not a new message');
-  assert.ok(msgs.some((m) => m.kind === 'system' && /^⚠ Песочница GigaCode недоступна: .*sandbox/.test(m.text)));
-  assert.ok(!msgs.some((m) => m.kind === 'error'));
+test('a sandbox startup failure keeps the receipt queued until an explicit retry, with the selected sandbox intact', async () => {
+  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mocksb', cwd: root, approvalMode: 'auto' })).body;
+  const endpoint = `/api/sessions/${s.id}`;
+  const send = () => h.api('POST', endpoint + '/queue/send', {});
+  const failed = async count => waitFor(async () => {
+    const current = await session(s.id);
+    return current.status === 'error' && !current.pid && runs(s.id).length === count ? current : null;
+  }, { what: 'sandbox refusal', timeout: 10000 });
+  const posted = await h.api('POST', endpoint + '/messages', { text: '#sandboxfail привет', clientMessageId: 'sandbox-start-receipt' });
+  assert.equal(posted.status, 200);
+  const receipt = posted.body.receipt.id;
+  const held = await failed(1);
+  assert.equal(held.sandboxBlocked, true);
+  assert.equal(held.queue[0].id, receipt);
+  assert.equal(held.startRetryAt, null);
+  const firstUser = (await messages(s.id)).find(m => m.kind === 'user');
+  assert.equal(firstUser.deliveryState, 'queued');
+  assert.deepEqual(modes(s.id), ['auto']);
+  assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace']);
   const info = (await h.api('GET', '/api/agents/mocksb/info')).body;
-  assert.match(info.sandboxBroken.error, /sandbox/);
-  assert.ok((await h.api('GET', '/api/state')).body.notifications.some((n) => /Песочница GigaCode недоступна/.test(n.text)));
-  assert.equal((await h.api('GET', '/api/settings')).body.agents.mocksb.sandboxBroken.error, info.sandboxBroken.error);
+  assert.equal(info.sandboxBroken.phase, 'startup');
+  assert.match(info.sandboxBroken.error, /Failed to start the action sandbox/);
+  const configured = (await h.api('GET', '/api/settings')).body.agents.mocksb;
+  assert.equal(configured.autoSandbox, 'workspace');
+  assert.deepEqual(configured.sandboxBroken, info.sandboxBroken);
+  assert.ok((await h.api('GET', '/api/state')).body.notifications.some(n => n.sessionId === s.id && /Песочница GigaCode не запустилась/.test(n.text)));
 
   assert.deepEqual((await h.api('POST', '/api/agents/mocksb/sandbox/recheck')).body, { sandboxBroken: null });
   assert.equal((await h.api('GET', '/api/agents/mocksb/info')).body.sandboxBroken, null);
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'снова' });
-  await waitFor(() => runs(s.id).length === 3, { what: 'turn after recheck' });
-  await idle(s.id);
-  const third = runs(s.id)[2].argv;
-  assert.equal(third[third.indexOf('--approval-mode') + 1], 'auto', 'the sandbox is tried again');
+  assert.equal((await session(s.id)).queue[0].id, receipt);
+  assert.equal(runs(s.id).length, 1, 'recheck does not send the queue');
+
+  await send();
+  assert.equal((await failed(2)).queue[0].id, receipt);
+  assert.deepEqual(modes(s.id), ['auto', 'auto']);
+
+  await h.api('PATCH', endpoint, { approvalMode: 'auto-edit' });
+  await send();
+  assert.equal((await failed(3)).queue[0].id, receipt);
+  assert.deepEqual(modes(s.id), ['auto', 'auto', 'auto-edit']);
+  assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace', 'workspace', 'workspace']);
+  assert.deepEqual(allowedIn(runs(s.id)[2].argv), ['run_shell_command(git)']);
+
+  try {
+    assert.equal((await h.api('PUT', '/api/settings', { agents: { mocksb: { autoSandbox: null } } })).status, 200);
+    await send();
+    await idle(s.id);
+    assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace', 'workspace', 'workspace', null]);
+    const inputs = (await messages(s.id)).filter(m => m.kind === 'user');
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].queueId, receipt);
+    assert.equal(inputs[0].deliveryState, 'completed');
+  } finally {
+    await h.api('PUT', '/api/settings', { agents: { mocksb: { autoSandbox: 'workspace' } } });
+    await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+  }
 });
 
-test('a command failing inside the sandbox (acl-object-hardlink) flags the sandbox broken; the next turn runs without it', async () => {
-  await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+test('a command failing inside the sandbox leaves later turns protected', async () => {
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mocksb', cwd: root, approvalMode: 'auto', prompt: '#sandboxtool привет' })).body;
   await idle(s.id);
-  assert.ok((await messages(s.id)).some((m) => m.kind === 'system' && /^⚠ Песочница GigaCode не работает на этой машине: GigaCode sandbox: acl-object-hardlink/.test(m.text)));
-  assert.match((await h.api('GET', '/api/agents/mocksb/info')).body.sandboxBroken.error, /acl-object-hardlink/);
+  assert.ok((await messages(s.id)).some(m => m.kind === 'system' && /acl-object-hardlink.*песочница сохранены/.test(m.text)));
+  const diagnostic = (await h.api('GET', '/api/agents/mocksb/info')).body.sandboxBroken;
+  assert.equal(diagnostic.phase, 'operation');
   await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'снова' });
-  await waitFor(() => runs(s.id).length === 2, { what: 'second turn' });
   await idle(s.id);
-  const next = runs(s.id)[1].argv;
-  assert.equal(next[next.indexOf('--approval-mode') + 1], 'auto-edit', 'no sandbox: auto runs as auto-edit');
+  assert.deepEqual(modes(s.id), ['auto', 'auto']);
+  assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace', 'workspace']);
   await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+});
+
+test('a crash after a sandbox operation does not replay the unknown delivery or drain later input', async () => {
+  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mocksb', cwd: root, approvalMode: 'auto' })).body;
+  const endpoint = `/api/sessions/${s.id}`;
+  const posted = await h.api('POST', endpoint + '/messages', {
+    text: '#sandboxtool #sandboxexit', clientMessageId: 'sandbox-unknown-receipt',
+  });
+  assert.equal(posted.status, 200);
+  await waitFor(async () => (await session(s.id)).status === 'error', { what: 'sandbox operation crash' });
+  const unknown = (await messages(s.id)).find(m => m.kind === 'user');
+  assert.equal(unknown.queueId, posted.body.receipt.id);
+  assert.equal(unknown.deliveryState, 'unknown_delivery');
+  assert.deepEqual((await session(s.id)).queue, []);
+
+  const later = await h.api('POST', endpoint + '/messages', { text: 'Новое поручение после сверки', clientMessageId: 'sandbox-later-receipt' });
+  assert.equal(later.status, 200);
+  assert.deepEqual((await session(s.id)).queue.map(item => item.id), [later.body.receipt.id]);
+  assert.equal(runs(s.id).length, 1);
+  await h.api('POST', '/api/agents/mocksb/sandbox/recheck');
+  assert.equal(runs(s.id).length, 1);
+  await h.api('POST', endpoint + '/queue/send', {});
+  await idle(s.id);
+  assert.deepEqual(modes(s.id), ['auto', 'auto']);
+  assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace', 'workspace']);
+  const secondPrompt = runs(s.id)[1].argv[runs(s.id)[1].argv.indexOf('-p') + 1];
+  assert.match(secondPrompt, /Новое поручение после сверки/);
+  assert.doesNotMatch(secondPrompt, /#sandboxexit/);
+  assert.equal((await messages(s.id)).find(m => m.queueId === unknown.queueId).deliveryState, 'unknown_delivery');
+});
+
+test('sandbox-blocked startup input stays queued across a server restart with autoResume enabled', async t => {
+  const dir = path.join(root, 'sandbox-restart');
+  fs.mkdirSync(dir);
+  const configFile = path.join(dir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify({
+    defaultAgent: 'fixture',
+    recovery: { autoResume: true },
+    agents: { fixture: { launcher: 'mock', approvalMode: 'auto', approvalModes: ['auto'], autoSandbox: 'workspace-offline' } },
+  }));
+  const openServer = () => startServer({ port: 0, configFile, dataDir: path.join(dir, 'data') });
+  let srv = await openServer();
+  t.after(() => srv.close());
+  const api = async (method, endpoint, body) => {
+    const res = await fetch(srv.url + endpoint, {
+      method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    });
+    assert.ok(res.ok, `${method} ${endpoint} returned ${res.status}`);
+    return res.json();
+  };
+  const s = await api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: dir });
+  const endpoint = `/api/sessions/${s.id}`;
+  const posted = await api('POST', endpoint + '/messages', { text: '#sandboxfail', clientMessageId: 'sandbox-restart-receipt' });
+  const stateOf = async () => (await api('GET', '/api/state')).sessions.find(row => row.id === s.id);
+  const blocked = () => waitFor(async () => {
+    const current = await stateOf();
+    return current.sandboxBlocked && current.status === 'error' && !current.pid ? current : null;
+  });
+  await blocked();
+  await srv.close();
+  srv = await openServer();
+  const reopened = await stateOf();
+  assert.equal(reopened.sandboxBlocked, true);
+  assert.equal(reopened.status, 'error');
+  assert.equal(reopened.queue[0].id, posted.receipt.id);
+  assert.equal(runs(s.id).length, 1);
+  await api('POST', endpoint + '/queue/send', {});
+  assert.equal((await blocked()).queue[0].id, posted.receipt.id);
+  assert.deepEqual(modes(s.id), ['auto', 'auto']);
+  assert.deepEqual(runs(s.id).map(run => run.actionSandbox), ['workspace-offline', 'workspace-offline']);
 });
 
 test('two pending questions keep distinct answers and do not consume an ordinary delivery', async () => {

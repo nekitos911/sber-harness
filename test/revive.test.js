@@ -45,7 +45,8 @@ test('a crash in the middle of the work: continued by itself with the same sessi
 test('attempts run out: one notification with «Повторить», which continues it again', async () => {
   const s = await chat('привет');
   await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сделай #crashalways' });
-  const n = await waitFor(async () => (await h.api('GET', '/api/state')).body.notifications.find((x) => x.sessionId === s.id && x.kind === 'escalation'), { timeout: 20000, what: 'gave up' });
+  const n = await waitFor(async () => (await h.api('GET', '/api/state')).body.notifications.find((x) =>
+    x.sessionId === s.id && x.kind === 'escalation' && /после 2 повторов/.test(x.text)), { timeout: 20000, what: 'gave up' });
   assert.deepEqual(n.actions, ['retry', 'open']);
   assert.match(n.text, /после 2 повторов/);
   const x = await settled(s.id);
@@ -55,13 +56,19 @@ test('attempts run out: one notification with «Повторить», which cont
   await waitFor(async () => (await messages(s.id)).filter((m) => /Предыдущий ход оборвался/.test(m.text)).length === before + 1, { what: 'manual retry' });
 });
 
-test('silent with no tool running: woken (stopped and continued), not «Остановлено пользователем»', async () => {
+test('silence warns without stopping a live turn', async () => {
   const s = await chat('привет');
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: '#silent' });
-  await waitFor(async () => (await messages(s.id)).some((m) => m.kind === 'user' && /Предыдущий ход оборвался \(нет вывода/.test(m.text)), { timeout: 20000, what: 'woken' });
-  const ms = await messages(s.id);
-  assert.ok(!ms.some((m) => m.text === 'Остановлено пользователем'));
+  const previous = new Set((await h.api('GET', '/api/state')).body.notifications.map(n => n.id));
+  await h.api('POST', '/api/sessions/' + s.id + '/messages', { text: '#silent 30000' });
+  const notice = await waitFor(async () => (await h.api('GET', '/api/state')).body.notifications
+    .find((n) => n.sessionId === s.id && n.kind === 'escalation' && !previous.has(n.id)), { what: 'silence warning for the current turn' });
+  assert.deepEqual(notice.actions, ['open']);
+  const running = await session(s.id);
+  assert.equal(running.status, 'running');
+  assert.ok(running.pid);
+  await h.api('POST', '/api/sessions/' + s.id + '/stop');
   await settled(s.id);
+  assert.ok(!(await messages(s.id)).some((m) => /Предыдущий ход оборвался/.test(m.text)));
 });
 
 test('settings: attempts and the wake-up time; bad values are refused', async () => {

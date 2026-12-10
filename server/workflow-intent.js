@@ -5,6 +5,8 @@ import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
+import { remainingWorkRequest } from './work-resume.js';
+import { outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -40,7 +42,30 @@ function textIntent(text) {
   return null;
 }
 
+export function investigationRequest(text) {
+  const lead = outsideClipboard(text).trim().split(/\r?\n/u, 1)[0].replace(/^пожалуйста[,\s]+/iu, '');
+  return /^(?:разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)
+    && !/(?:[,;.!]\s*|\s+(?:и|затем|потом)\s+)(?:исправь|почини|поправь|внеси|реализуй)(?=\s|$)/iu.test(lead);
+}
+
+export function investigationTaskContext(task) {
+  if (!task) return '';
+  const sources = (task.documentSources ?? []).slice(0, 12).map(({ kind, path, status }) =>
+    `${kind}: ${path} (${status ?? 'статус неизвестен'})`);
+  return ['Сохранённая задача для проверки:', task.title, task.description, task.externalUrl, ...sources]
+    .filter(Boolean).join('\n');
+}
+
+export function authorizesInvestigationEdit(text) {
+  const lead = outsideClipboard(text).trim().split(/\r?\n/u, 1)[0]
+    .replace(/^пожалуйста[,\s]+/iu, '').replace(/^(?:теперь|да)[,\s]+/iu, '');
+  if (lead.endsWith('?')) return false;
+  return !!textIntent(lead) || remainingWorkRequest(lead) ||
+    /^(?:внеси\s+(?:правки|исправления|изменения)\s+в\s+код|поправь\s+код)(?=$|[\s.!])/iu.test(lead);
+}
+
 export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces }) {
+  if (remainingWorkRequest(text) || investigationRequest(text)) return null;
   const document = analystRequest(text);
   const intent = document ? 'draft-sdd' : textIntent(text);
   const agent = opts.agent ?? config.defaultAgent;

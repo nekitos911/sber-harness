@@ -132,7 +132,7 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   assert.deepEqual(settings, {
     tools: { exclude: ['agent', 'fork'], sandbox: 'workspace' },
     chatRecording: true,
-    mcp: { excluded: ['java-lsp', 'nope', 'sourcecontrol', 'mock-tracker'] },
+    mcp: { excluded: ['java-lsp', 'mock-tracker'] },
     mcpServers: {
       harness: {
         command: process.execPath,
@@ -192,7 +192,7 @@ test('interactive terminal of an agent types its resolved CLI; state has default
 
 test('agent info: launcher resolution (identity as a boolean only) and what the CLI reported at init', async () => {
   const info = (await h.api('GET', '/api/agents/giga/info')).body;
-  assert.deepEqual(info.resolved, { ok: true, command: shim, node: process.execPath, entry, identity: true });
+  assert.deepEqual(info.resolved, { ok: true, found: true, command: shim, node: process.execPath, entry, identity: true });
   assert.ok(!JSON.stringify(info).includes(IDENTITY), 'the identity value is never returned');
   assert.equal(info.auth, 'ok');
   const { at, auth, ...seen } = info.seen;
@@ -378,13 +378,13 @@ test('the MCP servers of a run: the person, the workspace and the run file merge
   rmrf(dir);
 });
 
-test('the user servers reach a GigaCode run through the CLI itself: only those the harness changed go into the run file', () => {
+test('the user servers keep their native GigaCode definitions; backend args do not shadow them', () => {
   const dir = tmpDir();
   const from = path.join(dir, 'settings.json');
   fs.writeFileSync(from, JSON.stringify({ mcpServers: { onework: { httpUrl: 'http://o' }, sberci: { command: 'sberci' } } }));
   const config = { root: dir, mcpServersFrom: from, mcpServers: { sberci: { args: ['--fast'] } } };
-  assert.deepEqual(Object.keys(agentMcpServersFor(config)).sort(), ['onework', 'sberci'], 'another CLI gets them all');
-  assert.deepEqual(Object.keys(agentMcpServersFor(config, { cliReadsFile: true })), ['sberci'], 'changed in the harness: it goes');
+  assert.deepEqual(Object.keys(agentMcpServersFor(config)), [], 'an imported backend file is not sent to another provider');
+  assert.deepEqual(Object.keys(agentMcpServersFor(config, { cliReadsFile: true })), [], 'the CLI keeps its own names and arguments');
   assert.equal(cliReadsMcpFile(config, { launcher: 'gigacode', userSettingsPath: from }), true);
   assert.equal(cliReadsMcpFile(config, { launcher: 'qwen', userSettingsPath: from }), false);
   assert.equal(cliReadsMcpFile(config, { launcher: 'claude', userSettingsPath: from }), false);

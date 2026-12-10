@@ -13,6 +13,7 @@ const MCP = [{ name: 'onework', status: 'connected' }, { name: 'sourcecontrol', 
 const init = {
   type: 'init', model: 'DeepSeek-V4.1-Flash-1017', slashCommands: ['clear', 'compress', 'full-task'], mcpServers: MCP,
   agents: ['general-purpose', 'java-reviewer'], version: '26.10.109',
+  nativeSkill: true,
 };
 
 // GigaCode (Qwen-Code / Claude style), reconstructed from the target machine: test/fixtures/README.md
@@ -85,6 +86,8 @@ test('gigacode: slash command expands into the skill tool; a tool error is a too
     ['result', null, false],
   ]);
   assert.deepEqual(events[2].input, { skill: 'full-task', args: 'https://tracker.example/swtr/units/all/unit/PROJ-99001' });
+  assert.equal(events[1].nativeSkill, true);
+  assert.equal(events[3].output, 'Skill full-task loaded');
   assert.match(events[5].output, /Issue PROJ-99001 not found \(404\)/);
 });
 

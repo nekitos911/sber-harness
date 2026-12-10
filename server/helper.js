@@ -30,7 +30,7 @@ export function runHelper({ config, store, getUrl, agent, kind, prompt, extraArg
   const ctx = {
     prompt,
     session: { id: `${kind}-${agent}`, externalSessionId: null, approvalMode: mode, model },
-    agentCfg,
+    agentCfg: kind === 'discovery' ? { ...agentCfg, model: null } : agentCfg,
     settingsPath: path.join(dir, 'settings.json'),
     mcpConfigPath: path.join(dir, 'mcp.json'),
     harnessMcp: { command: process.execPath, args: [path.join(CODE_ROOT, 'mcp', 'harness-mcp.js')], env },

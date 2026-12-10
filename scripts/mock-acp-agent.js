@@ -77,6 +77,13 @@ async function prompt({ sessionId, prompt: parts }) {
     throw Object.assign(new Error('Internal error'), { code: -32603, data: { details: 'Request timed out waiting for hook-execution-response' } });
   }
   const st = JSON.parse(fs.readFileSync(stateFile(sessionId), 'utf8'));
+  if (process.env.MOCK_ACP_SMOKE === '1') {
+    const { smokeMockTurn } = await import('./agent-smoke-case.mjs');
+    return smokeMockTurn({
+      text, cwd: st.cwd, settings: process.env.MOCK_AGENT_SETTINGS_PATH, say: (value) => say(sessionId, value),
+      request: (method, params) => request(method, { sessionId, ...params }), update: (value) => update(sessionId, value),
+    });
+  }
   st.turns += 1;
   st.history.push(text);
   if (/#diealways\b/.test(text.split('\n\n').at(-1))) st.dieAlways = true; // this and every later turn die mid-turn

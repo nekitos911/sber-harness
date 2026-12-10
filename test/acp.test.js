@@ -290,6 +290,32 @@ test('«Полный доступ» leaves a line instead of a card: every permi
   assert.ok((await said(full.id)).some((t) => t.includes('спросил harness')), JSON.stringify(await said(full.id)));
 });
 
+test('ACP: анализ не получает запись, а явная просьба исправить возвращает исходный режим разрешений', async () => {
+  const tree = path.join(root, 'investigation');
+  fs.mkdirSync(tree);
+  const opened = await h.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'acpmock', cwd: tree, approvalMode: 'default', prompt: 'Разберись, почему оно не работает. #perm',
+  });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const current = opened.body;
+  const settled = (turn) => waitFor(async () => {
+    const state = await session(current.id);
+    return state.turnCount === turn && (['idle', 'stopped', 'error'].includes(state.status) || state.waitingFor === 'permission') && state;
+  });
+  assert.ok(['idle', 'stopped'].includes((await settled(1)).status));
+  assert.equal(fs.existsSync(path.join(tree, 'out.txt')), false);
+  assert.ok(!(await messages(current.id)).some((message) => message.kind === 'permission'));
+  await send(current.id, 'Уточнение: проверь второй сценарий. #perm');
+  assert.ok(['idle', 'stopped'].includes((await settled(2)).status));
+  assert.equal(fs.existsSync(path.join(tree, 'out.txt')), false);
+  await send(current.id, 'Внеси правки в код. #perm');
+  const card = await waitFor(async () => (await messages(current.id)).find((message) =>
+    message.kind === 'permission' && !message.permission.resolved), { what: 'обычное разрешение записи после явной команды' });
+  assert.equal((await h.api('POST', '/api/sessions/' + current.id + '/permission', { permissionId: card.permission.id, optionId: 'allow' })).status, 200);
+  await idle(current.id);
+  assert.ok(fs.existsSync(path.join(tree, 'out.txt')));
+});
+
 test('permission request: held until answered (allow writes the file, reject is reported), the card shows the answer', async () => {
   await h.api('PATCH', `/api/sessions/${chat.id}`, { approvalMode: 'default' }); // asks (not «Полный доступ»)
   await waitFor(async () => (await session(chat.id)).approvalMode === 'default', { what: 'default mode' });
@@ -498,6 +524,11 @@ test('GigaCode asking for Desktop credentials (session/requestCredentialsRefresh
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmanaged', cwd, prompt: 'привет' })).body;
   const err = await waitFor(async () => (await messages(s.id)).find((m) => m.kind === 'error'), { timeout: 30000, what: 'the managed-launch error' });
   assert.match(err.text, /ждёт вход от GigaCode Desktop.*«На каждое сообщение»/s);
+  const info = (await h.api('GET', '/api/agents/acpmanaged/info')).body;
+  assert.equal(info.auth, 'unknown');
+  assert.equal(info.connection.transports.acp.state, 'error');
+  assert.equal(info.connection.transports.acp.reason, 'managed-credentials');
+  assert.equal(info.connection.transports.headless, undefined);
   assert.ok(Date.now() - started < 20000, 'failed fast, not after the start timeout');
   await new Promise((r) => setTimeout(r, 1500));
   { const ms = await messages(s.id); assert.ok(!ms.some((m) => /Повторю запуск сам/.test(m.text)), JSON.stringify(ms.map((m) => [m.kind, m.text]))); }

@@ -91,10 +91,14 @@ function resourceGroups({ cwd, agentCfg, projectDirs = [], homeDir = os.homedir(
     if (path.isAbsolute(dir)) return source(dir);
     return root ? source(path.resolve(root, dir), scope.at(-1)) : null;
   };
-  const directories = (dir) => ({
-    skills: [source(path.join(dir, cliHome, 'skills'), dir), source(path.join(dir, '.agents', 'skills'), dir)],
-    commands: [source(path.join(dir, cliHome, 'commands'), dir)],
-  });
+  const directories = (dir) => {
+    const nativeSkills = source(path.join(dir, cliHome, 'skills'), dir);
+    if (nativeSkills) nativeSkills.native = true;
+    return {
+      skills: [nativeSkills, source(path.join(dir, '.agents', 'skills'), dir)],
+      commands: [source(path.join(dir, cliHome, 'commands'), dir)],
+    };
+  };
   return [
     ...scope.map(directories),
     { skills: [configured(agentCfg?.skillsDir)], commands: [configured(agentCfg?.commandsDir)] },
@@ -163,7 +167,7 @@ function skillHeader(location, relative, selected) {
         candidate(location, relative)?.stamp !== selected.stamp) return null;
     const front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1];
     if (!front) return {};
-    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role']);
+    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role', 'purpose']);
     const metadata = {};
     let folded = false;
     for (const line of front.split(/\r?\n/)) {
@@ -181,10 +185,10 @@ function skillHeader(location, relative, selected) {
 }
 
 /** Reuse the OpenSpec resolver's roots, precedence and file identity checks. Read only bounded local metadata. */
-export function taskSkillCatalog(options) {
+export function taskSkillCatalog(options, { refresh = false } = {}) {
   const key = JSON.stringify([options.cwd, options.agentCfg?.skillsDir, options.projectDirs, options.homeDir]);
   const cached = taskCatalogCache.get(key);
-  if (cached?.until > Date.now()) return cached.items;
+  if (!refresh && cached?.until > Date.now()) return cached.items;
   const items = new Map();
   const locations = resourceGroups(options).flatMap((group) => group.skills).filter(Boolean);
   for (const location of locations) {
@@ -199,7 +203,7 @@ export function taskSkillCatalog(options) {
       const metadata = skillHeader(location, relative, selected);
       const resource = Object.freeze({ kind: 'skill', name: entry.name, file: selected.file });
       snapshots.set(resource, { location, relative, selected });
-      items.set(entry.name, { resource, metadata });
+      items.set(entry.name, { resource, metadata, native: location.native === true });
     }
   }
   if (taskCatalogCache.size >= 32 && !cached) taskCatalogCache.delete(taskCatalogCache.keys().next().value);

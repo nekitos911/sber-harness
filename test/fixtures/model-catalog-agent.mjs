@@ -1,0 +1,67 @@
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const state = () => JSON.parse(fs.readFileSync(process.env.CATALOG_FIXTURE_STATE, 'utf8'));
+const log = (event) => fs.appendFileSync(process.env.CATALOG_FIXTURE_LOG, JSON.stringify(event) + '\n');
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+const args = process.argv.slice(2);
+const option = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+
+if (args.includes('--experimental-acp') || args.includes('--acp')) {
+  const sessions = new Map();
+  for await (const line of readline.createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id == null) continue;
+    const reply = (result) => send({ jsonrpc: '2.0', id, result });
+    const fail = (message) => send({ jsonrpc: '2.0', id, error: { code: 400, message } });
+    const snapshot = state();
+    log({ method, pid: process.pid, model: params?.modelId, argvModel: option('--model'), snapshot: snapshot.models });
+    if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    else if (method === 'session/new' || method === 'session/load') {
+      if (snapshot.newGate && method === 'session/new') {
+        const deadline = Date.now() + 10000;
+        while (!fs.existsSync(snapshot.newGate) && Date.now() < deadline) await delay(25);
+      }
+      const sessionId = params.sessionId || `fixture-${process.pid}-${id}`;
+      sessions.set(sessionId, snapshot.current);
+      const models = { ...(snapshot.partial ? {} : { currentModelId: snapshot.current }),
+        availableModels: snapshot.models.map(modelId => ({ modelId, name: modelId })) };
+      reply({ ...(method === 'session/new' ? { sessionId } : {}), models });
+    } else if (method === 'session/set_model') {
+      if (!snapshot.models.includes(params.modelId)) fail('Model is not present in the current backend catalogue');
+      else {
+        sessions.set(params.sessionId, params.modelId);
+        reply({});
+      }
+    } else if (method === 'session/prompt') {
+      const model = sessions.get(params.sessionId);
+      if (!snapshot.models.includes(model)) {
+        fail('Model is not present in the current backend catalogue');
+        continue;
+      }
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Finished with ${model}` } } } });
+      reply({ stopReason: 'end_turn' });
+    } else fail('Unexpected fixture request');
+  }
+} else {
+  const snapshot = state();
+  const asked = option('--model');
+  const model = asked || snapshot.current;
+  const prompt = option('-p') || '';
+  log({ method: prompt.startsWith('/model ') ? 'discovery' : 'headless', argvModel: asked, model });
+  if (!snapshot.models.includes(model)) {
+    process.stderr.write('Selected model is not present in the current backend catalogue\n');
+    process.exitCode = 1;
+  } else if (prompt === '/model harness-catalogue-probe') {
+    if (snapshot.delayDiscovery) await delay(snapshot.delayDiscovery);
+    send({ type: 'result', status: 'success', result: snapshot.badDiscovery ? 'No model list' :
+      `Available models: ${snapshot.models.join(', ')}\nCurrent model: ${snapshot.current}` });
+  } else {
+    const session_id = option('--resume') || `fixture-${process.pid}`;
+    send({ type: 'system', subtype: 'init', session_id, model });
+    send({ type: 'assistant', session_id, message: { content: [{ type: 'text', text: `Finished with ${model}` }] } });
+    send({ type: 'result', session_id, status: 'success', result: 'Finished' });
+  }
+}

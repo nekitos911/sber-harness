@@ -7,7 +7,7 @@ import { writeSddDocument } from '../server/workflow-intent.js';
 import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 
 const URL = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
-async function setup(t, { installed = true, template, external = false } = {}) {
+async function setup(t, { installed = true, template, external = false, taskFixture = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
@@ -45,7 +45,10 @@ async function setup(t, { installed = true, template, external = false } = {}) {
   const h = await startTestServer({
     workspaces: { root: projects, repos: ['alpha', 'beta'] },
     user: { setupDone: true },
-    defaultAgent: 'fixture', integrations: { tasks: { enabled: false, urlTemplate: 'https://tracker.example.invalid/swtr/units/all/unit/{key}' } },
+    defaultAgent: 'fixture', integrations: { tasks: { enabled: taskFixture, urlTemplate: 'https://tracker.example.invalid/swtr/units/all/unit/{key}',
+      ...(taskFixture ? { server: 'onework', format: 'onework-markdown', tools: { get: 'sbertrack_getIssue', links: 'sbertrack_listLinks' } } : {}) } },
+    ...(taskFixture ? { mcpServers: { onework: { transport: 'stdio', command: process.execPath,
+      args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', path.join(import.meta.dirname, 'fixtures'), '--server', 'onework'] } } } : {}),
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: path.resolve('scripts/mock-agent.js'), commandsDir: commands, sddStorage: storage, approvalMode: 'default', approvalModes: ['default', 'plan'],
       env: { MOCK_AGENT_ARGV_FILE: log }, modelsDiscovery: null, ...(template !== undefined ? { taskPromptTemplate: template } : {}) } },
@@ -64,6 +67,61 @@ async function setup(t, { installed = true, template, external = false } = {}) {
   }, { what: 'actual fixture argv' });
   return { h, a, root, alpha, open, tool, prompt, records, state, storage, cli };
 }
+
+test('запрос на исследование остаётся в обычном чате с исходным поручением и без writer до явной правки', async (t) => {
+  const { h, alpha, open, tool, state, records } = await setup(t, { installed: false });
+  const draft = (await open({ cwd: alpha.path, workspaceId: alpha.id })).body;
+  const endpoint = '/api/sessions/' + draft.id;
+  const attachment = await fetch(h.srv.url + endpoint + '/attachments?name=criteria.md', {
+    method: 'POST', headers: { 'x-harness-token': h.srv.token, 'content-type': 'text/markdown' }, body: 'fixture criteria',
+  });
+  assert.equal(attachment.status, 200);
+  const file = (await attachment.json()).path;
+  const original = 'Разберись, почему оно не работает.\n\nВложения:\n1. ' + file;
+  const send = async (text, id) => {
+    const sent = await h.api('POST', endpoint + '/messages', { text, clientMessageId: 'investigate-' + id });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    await waitFor(async () => (await state()).sessions.some((s) => s.id === draft.id && s.turnCount === id && s.status === 'idle' && !s.turnClosing));
+  };
+  await send(original, 1);
+  const flags = (await state()).sessions.find((s) => s.id === draft.id);
+  assert.ok(JSON.parse(fs.readFileSync(flags.settingsPath, 'utf8')).tools.exclude.includes('run_shell_command'));
+  assert.equal((await tool(draft.id, 'worker_start', { spec: 'unrequested writer' })).status, 403);
+  await send('Речь о втором сценарии.', 2);
+  assert.equal((await tool(draft.id, 'worker_start', { spec: 'unrequested writer' })).status, 403);
+  await send('Внеси правки в код.', 3);
+  assert.ok(!JSON.parse(fs.readFileSync(flags.settingsPath, 'utf8')).tools.exclude?.includes('run_shell_command'));
+  const messages = (await h.api('GET', endpoint + '/messages')).body;
+  assert.ok(messages.some((item) => item.text === original));
+  assert.ok(records().some((row) => row.argv.some((item) => item.includes(file))));
+  assert.equal((await state()).sessions.filter((s) => s.parentId === draft.id).length, 0);
+});
+
+test('Home проверяет соответствие реализации СА без запуска плана; запрос SDD сохраняет обычный путь', async (t) => {
+  const { h, alpha, tool, prompt, state } = await setup(t, { installed: false, taskFixture: true });
+  const imported = await h.api('POST', '/api/tasks/import', { ref: 'PROJ-14904' });
+  assert.equal(imported.status, 200, JSON.stringify(imported.body));
+  const saved = imported.body;
+  const input = 'Проверь, соответствует ли реализация СА';
+  const response = await h.api('POST', '/api/handoff', { input, taskId: saved.id });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal(response.body.routing.state, 'ready');
+  const { id } = response.body.session;
+  assert.match(await prompt(id), /кешировать справочник/);
+  assert.equal((await tool(id, 'submit_plan', { nodes: [{ id: 'writer', workspaceId: alpha.id, access: 'write', goal: 'Не запрошено', acceptance: ['tested'] }] })).status, 403);
+  const direct = await h.api('POST', '/api/handoff', { input, taskId: saved.id, workspaceId: alpha.id });
+  assert.equal(direct.status, 200, JSON.stringify(direct.body));
+  assert.match(await prompt(direct.body.session.id), /кешировать справочник/);
+  for (const [url, trusted] of [[saved.externalUrl, true], ['https://unrelated.example.invalid/PROJ-14904', false]]) {
+    const linked = await h.api('POST', '/api/handoff', { input: `${input} по задаче ${url}` });
+    assert.equal(linked.status, 200, JSON.stringify(linked.body));
+    assert.equal(/кешировать справочник/.test(await prompt(linked.body.session.id)), trusted);
+  }
+  const sdd = await h.api('POST', '/api/handoff', { input: 'Сгенерируй SDD по задаче' });
+  assert.equal(sdd.body.session.workflow.intent, 'draft-sdd');
+  assert.equal(sdd.body.session.workflow.documentAction, 'create');
+  assert.equal((await state()).tasks.find((task) => task.id === saved.id).status, saved.status);
+});
 
 test('first ordinary chat routes exact task URL with receipt, original constraints and attachments', async (t) => {
   const { h, open, prompt, records, state } = await setup(t);

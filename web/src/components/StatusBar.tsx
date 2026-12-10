@@ -44,7 +44,7 @@ function SkillStatus({ id }: { id: string | null }) {
     </button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки и команды" role="dialog" className="sb-mcp-pop sb-skill">
       <div className="sb-mcp-head"><strong>Навыки и команды</strong><button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); anchor.current?.focus() }}><X /></button></div>
-      {id && state ? <InstallFile key={id} id={id} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md" title="Навык оркестрации" action="Установить навык" confirmOnOpen={!missing && !!action} onCancel={() => setOpen(false)} />
+      {id && state ? <InstallFile key={id} id={id} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md" title="Навык оркестрации" action="Установить навык" />
         : <><span className="muted" role="status">{!loaded ? 'Загрузка профилей…' : id ? label : 'Для навыка оркестрации нужен включённый профиль GigaCode.'}</span>
           {id && meta !== undefined && <Button size="sm" onClick={() => loadAgentMeta(id, true)}>Проверить снова</Button>}</>}
       {open && hasTools && toolAgent && <WorkflowTools key={toolAgent + query} agent={toolAgent} query={query} missing={missing} />}
@@ -76,11 +76,12 @@ export function StatusBar() {
     let version = 0
     const refresh = () => {
       const ticket = ++version
-      api<McpServer[]>('GET', open ? '/mcp/servers' : '/mcp/servers?passive=1').then((rows) => { if (ticket === version) setMcp(rows) }, () => { if (ticket === version) setMcp(null) })
+      api<McpServer[]>('GET', '/mcp/servers?passive=1').then((rows) => { if (ticket === version) setMcp(rows) }, () => { if (ticket === version) setMcp(null) })
     }
     refresh()
     window.addEventListener('mcp-changed', refresh)
-    return () => { ++version; window.removeEventListener('mcp-changed', refresh) }
+    window.addEventListener('mcp-status-changed', refresh)
+    return () => { ++version; window.removeEventListener('mcp-changed', refresh); window.removeEventListener('mcp-status-changed', refresh) }
   }, [conn, open])
 
   const reconnect = (name: string) => runAction(`mcp-reconnect:${name}`, `Переподключаем ${name}`, async () => {
@@ -110,7 +111,10 @@ export function StatusBar() {
       {version && <span className="mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия харнеса'}>v{version.version}</span>}
       <SkillStatus id={canInstall ? skillAgent : null} />
       <button ref={mcpBtn} type="button" className="sb-mcp end" data-bad={needsCheck || undefined}
-        aria-expanded={open} aria-haspopup="dialog" data-tip="Подключения для задач и PR" onClick={() => setOpen(!open)}>{label}{services.length ? ` · ${services.length}` : ''}</button>
+        aria-expanded={open} aria-haspopup="dialog" aria-label={label} data-tip="Подключения для задач и PR" onClick={() => setOpen(!open)}>
+        {needsCheck && <TriangleAlert className="sb-service-warning" aria-hidden />}<span className="sb-service-text">{label}</span>
+        {services.length ? <span className="num">{services.length}</span> : null}
+      </button>
       <span className="conn" data-state={conn} title={connection}><span>{connection}</span></span>
       <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label={heading} role="dialog" className="sb-mcp-pop">
         <div className="sb-mcp-head">
@@ -129,7 +133,14 @@ export function StatusBar() {
                 <div className="sb-mcp-name"><strong>{purpose || m.name}</strong>
                   <small>{m.name}</small>
                 </div>
-                {canReconnect && known && !ok
+                {!known && m.roles?.length ? <Button size="sm" variant="ghost" busy={jobs.some(j => j.actionKey === 'probe:' + m.name)}
+                  onClick={() => void runAction('probe:' + m.name, 'Проверяем подключение', async () => {
+                    const role = m.roles![0]
+                    const result = await api<Record<string, { ok?: boolean; missing?: string[]; error?: string }>>('GET', '/integrations/check?kind=' + role)
+                    window.dispatchEvent(new Event('mcp-status-changed'))
+                    const check = result[role]
+                    if (!check?.ok || check.missing?.length) throw new Error(check?.error || (check?.missing?.length ? 'Недоступны инструменты: ' + check.missing.join(', ') : 'Подключение не подтверждено'))
+                  })}>Проверить</Button> : canReconnect && known && !ok
                   ? <Button size="sm" variant="ghost" aria-label={'Переподключить ' + m.name} busy={jobs.some((j) => j.actionKey === `mcp-reconnect:${m.name}`)}
                     icon={<RefreshCw />} onClick={() => void reconnect(m.name)}>Переподключить</Button>
                   : <span className="muted">{known ? (ok ? 'Подключено' : 'Ошибка') : 'Не проверено'}</span>}

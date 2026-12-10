@@ -55,11 +55,13 @@ const baseModel = (id) => id.replace(/-\d+[km]$/i, '');
 const knownModel = (id) => catalogue.some((candidate) => baseModel(candidate) === baseModel(id));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const emit = (o) => process.stdout.write(`${JSON.stringify({ ...o, timestamp: new Date().toISOString() })}\n`);
+let actionSandbox = null;
+try { actionSandbox = JSON.parse(fs.readFileSync(process.env.MOCK_AGENT_SETTINGS_PATH || '', 'utf8')).tools?.sandbox ?? null; } catch {}
 
 // tests: record exactly what the harness passed (argv, settings/identity env), like a real GigaCode run would see it
 if (process.env.MOCK_AGENT_ARGV_FILE) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(GIGACODE_|MOCK_AGENT_SETTINGS|MCP_SECRET_|HARNESS_SESSION_ID|HARNESS_AGENT_TYPE|HARNESS_PARENT_)/.test(k)));
-  fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, `${JSON.stringify({ argv: [...process.execArgv, ...process.argv.slice(1)], env })}\n`);
+  fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, `${JSON.stringify({ argv: [...process.execArgv, ...process.argv.slice(1)], env, actionSandbox })}\n`);
 }
 // MOCK_AGENT_MODELS_SILENT: a cold start that says nothing for a long time (a loaded machine, many MCP servers)
 if (prompt === '/models' && process.env.MOCK_AGENT_MODELS_SILENT) await sleep(120000);
@@ -88,12 +90,15 @@ if (has(/#sandboxtool\b/)) {
   // the run starts, but a command inside the sandbox fails (seen on the target: Windows, hardlink ACLs unsupported)
   emit({ type: 'tool_use', tool_name: 'run_shell_command', tool_id: 'sbt_1', parameters: { command: 'git status' } });
   emit({ type: 'tool_result', tool_id: 'sbt_1', status: 'error', output: 'GigaCode sandbox: acl-object-hardlink (Win32 50)' });
+  if (has(/#sandboxexit\b/)) {
+    // The operation has been called and the tool result is on the wire, but there is no turn result.
+    await new Promise(resolve => process.stdout.write('', resolve));
+    process.exit(0);
+  }
 }
 if (has(/#sandboxfail\b/)) {
-  let sandbox = null;
-  try { sandbox = JSON.parse(fs.readFileSync(process.env.MOCK_AGENT_SETTINGS_PATH || '', 'utf8')).tools?.sandbox ?? null; } catch {}
-  if (sandbox) {
-    process.stderr.write(`Error: Failed to start the action sandbox '${sandbox}': sandbox runtime is not available on this machine\n`);
+  if (actionSandbox) {
+    process.stderr.write(`Error: Failed to start the action sandbox '${actionSandbox}': sandbox runtime is not available on this machine\n`);
     process.exit(1);
   }
 }

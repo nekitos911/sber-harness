@@ -233,7 +233,7 @@ function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, 
 }
 
 /** Select local verification and review requirements. Never runs a command or loads a skill. */
-export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile } = {}) {
+export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, preferences = {}, requiredReview = false } = {}) {
   const details = typeof request === 'string' ? { text: request } : request || {};
   const mode = taskMode(details);
   const docs = mode === 'documentation-only';
@@ -272,14 +272,22 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   const actionable = [...picks].filter((domain) => domain !== 'docs');
   const domain = docs ? 'docs' : actionable.length > 1 ? 'mixed' : actionable[0] ?? (picks.has('docs') ? 'docs' : 'general');
   const tracker = /\b[A-Z][A-Z\d]+-\d+\b|https?:\/\//u.test(details.text || '');
+  const narrow = files.length > 0 && files.length <= 2 &&
+    Number.isFinite(details.estimatedLines) && details.estimatedLines >= 0 && details.estimatedLines <= 20;
   const small = files.length > 0 && files.length <= 2 && details.obvious === true &&
-    (details.estimatedLines === undefined || (Number.isFinite(details.estimatedLines) && details.estimatedLines >= 0 && details.estimatedLines <= 20));
+    (details.estimatedLines === undefined || narrow);
   const inherited = profiles.indexOf(typeof existingProfile === 'string' ? existingProfile.toUpperCase() : '');
-  const fast = !tracker && !risk.size && (small || (docs && files.length <= 2) ||
+  const preferFast = preferences.depthPreference === 'fast' && narrow && details.obvious !== false && !details.taskRequirements;
+  const fast = !tracker && !risk.size && (small || preferFast || (docs && files.length <= 2) ||
     (mode === 'follow-up' && inherited === 0 && files.length <= 2 && details.obvious !== false));
-  const level = question ? 0 : Math.max(inherited, sdd || [...risk].some((name) => strictRisks.has(name)) ? 2 : fast ? 0 : 1);
+  const minimum = preferences.depthPreference === 'thorough' ? 2 : preferences.depthPreference === 'standard' ? 1 : 0;
+  const critical = sdd || [...risk].some((name) => strictRisks.has(name));
+  const level = question ? 0 : Math.max(inherited, minimum, critical ? 2 : fast ? 0 : 1);
   const profile = profiles[level];
-  const reviewCount = [...risk].some((name) => independent.has(name)) ? 2 : level > 0 ? 1 : 0;
+  const review = preferences.reviewPreference ?? 'auto';
+  const mandatoryReview = !question && (requiredReview || critical);
+  const reviewCount = [...risk].some((name) => independent.has(name)) ? 2
+    : mandatoryReview || !question && (review === 'substantial' ? !small && !preferFast : review === 'auto' && level > 0) ? 1 : 0;
   const checks = question ? [] : [check('diff', root, null, 'Сверьте итоговый диф с разрешённым объёмом и подтвердите результаты проверок после последних правок.')];
   for (const [manifest, kind] of groups) {
     if (docs || question) break;

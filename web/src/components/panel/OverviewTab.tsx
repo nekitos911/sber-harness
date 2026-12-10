@@ -70,9 +70,14 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
 
 type NativeWorkflow = NonNullable<Session['nativeWorkflow']>
 type Requirement = { id: string; text: string; verified: boolean; evidence?: string }
-type Method = { id: string; name: string; phase: string; source?: string; channel?: string; reason?: string; state: keyof typeof METHOD_STATE }
-type WorkflowDetails = { requirements: Requirement[]; mode?: string; change?: string; authority?: string; sources?: { kind: string; path: string; status?: string; reason?: string }[]; skills?: Method[] }
-const METHOD_STATE = { available: 'Доступен', selected: 'Выбран', delivered: 'Передан', skipped: 'Пропущен', unavailable: 'Недоступен' }
+type Method = { id: string; name: string; phase: string; source?: string; channel?: string; reason?: string; bytes?: number; totalBytes?: number; state: keyof typeof METHOD_STATE }
+type WorkflowSource = { kind: string; path: string; status?: string; classification?: string; reason?: string; observedAt?: number; attemptedAt?: number; digest?: string }
+type WorkflowDetails = { requirements: Requirement[]; mode?: string; change?: string; authority?: string; sources?: WorkflowSource[]; skills?: Method[] }
+const METHOD_STATE = {
+  available: 'Доступен', discovered: 'Найден', selected: 'Выбран', recommended: 'Рекомендован',
+  delivered: 'Выдержка', excerpt: 'Выдержка', partial: 'Часть текста', full: 'Полный текст',
+  'native-observed': 'Загружен в CLI', skipped: 'Пропущен', unavailable: 'Недоступен',
+}
 const METHOD_STAGE: Record<string, string> = { requirements: 'Разбор', implementation: 'Реализация', review: 'Ревью', completion: 'Проверка' }
 const METHOD_CHANNEL: Record<string, string> = {
   prompt: 'В контексте хода', 'tool-response': 'В ответе инструмента этапа', 'workflow-skill': 'Через workflow_skill',
@@ -82,7 +87,9 @@ const METHOD_MODE: Record<string, string> = {
   'follow-up': 'Продолжение работы', 'question': 'Анализ',
 }
 const PROFILE_LABEL: Record<NativeWorkflow['profile'], string> = { FAST: 'Низкий', STANDARD: 'Стандартный', STRICT: 'Повышенный' }
-const SOURCE_STATE: Record<string, string> = { read: 'Прочитан', unavailable: 'Недоступен', discovered: 'Обнаружен', referenced: 'Указан в постановке' }
+const SOURCE_STATE: Record<string, string> = { read: 'Прочитан', unavailable: 'Недоступен', discovered: 'Обнаружен', referenced: 'Указан в постановке', stale: 'Изменился' }
+const SOURCE_CLASS: Record<string, string> = { unknown: 'Назначение не подтверждено', potential: 'Возможно, относится к задаче',
+  reference: 'Справочная ссылка', required: 'Обязательный источник', 'not-applicable': 'Вне области задачи' }
 const WORKFLOW_PHASE: Record<NativeWorkflow['phase'], string> = {
   preparing: 'Разбор задачи', implementing: 'Выполнение', verifying: 'Проверка требований',
   verified: 'Требования проверены', reviewing: 'Независимое ревью', done: 'Задача выполнена',
@@ -97,8 +104,8 @@ const VERIFICATION_SOURCE: Record<string, string> = {
 }
 
 function WorkflowSkills({ skills }: { skills: Method[] }) {
-  const active = skills.filter(s => s.state === 'selected' || s.state === 'delivered')
-  const others = skills.filter(s => s.state !== 'selected' && s.state !== 'delivered')
+  const active = skills.filter(s => ['selected', 'recommended', 'delivered', 'excerpt', 'partial', 'full', 'native-observed'].includes(s.state))
+  const others = skills.filter(s => !active.includes(s))
   const row = (s: Method) => <details key={s.id} className="ov-skill">
     <summary>
       <ChevronRight className="ov-skill-chevron" aria-hidden />
@@ -109,6 +116,7 @@ function WorkflowSkills({ skills }: { skills: Method[] }) {
       {METHOD_STAGE[s.phase] && <><dt>Этап</dt><dd>{METHOD_STAGE[s.phase]}</dd></>}
       {s.channel && METHOD_CHANNEL[s.channel] && <><dt>Доставка</dt><dd>{METHOD_CHANNEL[s.channel]}</dd></>}
       {s.reason && <><dt>Причина</dt><dd>{s.reason}</dd></>}
+      {typeof s.bytes === 'number' && typeof s.totalBytes === 'number' && <><dt>Передано</dt><dd>{s.bytes} из {s.totalBytes} байт</dd></>}
       {s.source && <><dt>Файл</dt><dd><code>{s.source}</code></dd></>}
     </dl>
   </details>
@@ -126,6 +134,7 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
   const [details, setDetails] = useState<WorkflowDetails | null>(null)
   const [error, setError] = useState('')
   const { phase, revision, required, verified, reason } = workflow
+  const sourceReceipt = useStore((state) => state.messages[sessionId]?.findLast((message) => message.tool?.name === 'workflow_read_source')?.id)
   useEffect(() => {
     if (!open) return
     let active = true
@@ -134,7 +143,7 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
       .then((result) => { if (active) setDetails(result) })
       .catch((e) => { if (active) setError(errorText(e)) })
     return () => { active = false }
-  }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, retry])
+  }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, retry, sourceReceipt])
   const items = details?.requirements
   return <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
     <strong>{WORKFLOW_PHASE[phase] ?? 'Ход задачи'}</strong>
@@ -161,11 +170,16 @@ function WorkflowProgress({ sessionId, workflow }: { sessionId: string; workflow
       {workflow.reviewRequired && <span>Независимое ревью включено</span>}
       {details.change && <span>OpenSpec · <code>{details.change}</code></span>}
       {details.authority && <span className="muted">Источник задачи · {details.authority}</span>}
-      {details.sources?.map((source) => <div key={source.kind + ':' + source.path} title={source.path}>
-        {source.kind === 'sa' ? 'СА' : source.kind === 'sdd' ? 'SDD' : 'Источник'} · {basename(source.path)}
-        {source.status && SOURCE_STATE[source.status] && <span className="muted"> · {SOURCE_STATE[source.status]}</span>}
-        {source.reason && <div className="muted">{source.reason}</div>}
-      </div>)}
+      {details.sources?.map((source) => {
+        const time = source.attemptedAt ?? source.observedAt
+        return <div key={source.kind + ':' + source.path} title={[source.path, source.digest && `SHA-256 ${source.digest}`].filter(Boolean).join('\n')}>
+          {source.kind === 'sa' ? 'СА' : source.kind === 'sdd' ? 'SDD' : 'Ссылка'} · {basename(source.path)}
+          <span className="muted">{[source.classification && SOURCE_CLASS[source.classification], source.status && SOURCE_STATE[source.status]]
+            .filter(Boolean).map((text) => ` · ${text}`).join('')}</span>
+          {time && <span className="muted"> · {fullTime(time)}</span>}
+          {source.reason && <div className="muted">{source.reason}</div>}
+        </div>
+      })}
     </div></Disclosure>}
   </Disclosure>
 }

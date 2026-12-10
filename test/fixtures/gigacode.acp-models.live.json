@@ -1,0 +1,25 @@
+{
+  "models": {
+    "currentModelId": "GLM-5.3-Flash",
+    "availableModels": [
+      {
+        "modelId": "Qwen4-35B"
+      },
+      {
+        "modelId": "Redacted-Model-2"
+      },
+      {
+        "modelId": "GLM-5.3-Flash"
+      },
+      {
+        "modelId": "Qwen3.8-Flash-Next"
+      },
+      {
+        "modelId": "Redacted-Model-5"
+      },
+      {
+        "modelId": "Redacted-Model-6"
+      }
+    ]
+  }
+}

@@ -309,23 +309,28 @@ function observeExact(config, target, pull) {
 }
 
 /** Exact target only. The repository's complete all-list is a positive-match fallback, never an absence check. */
-export async function readPullRequest({ config, mcp, ...target }) {
+export async function readPullRequest({ config, mcp, exactOnly = false, ...target }) {
   const cfg = config.integrations?.pr;
-  if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
+  if (exactOnly ? cfg?.scopedRead !== true : !prEnabled(config, mcp)) {
+    throw disabled(exactOnly ? 'Чтение связанного PR не одобрено' : 'интеграция PR выключена (integrations.pr.enabled)');
+  }
   if (!Number.isInteger(target.index) || target.index <= 0 || !target.project || !target.repository) {
     throw Object.assign(new Error('Нужны репозиторий и положительный номер PR.'), { status: 400 });
   }
   const match = (p) => identifies(p, target) && pullState(p);
   let detailError;
   try {
+    if (exactOnly && cfg.getTool && cfg.getTool !== 'git_get_pull_request') throw new Error('Для PR не настроена точная операция чтения');
     const value = toolResultValue(await readTool(mcp, cfg.server, cfg.getTool || 'git_get_pull_request',
-      fillTemplate(cfg.getArgs || reference, target)));
+      fillTemplate(exactOnly ? reference : cfg.getArgs || reference, target)));
     const p = value?.pull ?? value?.pull_request ?? value;
-    if (match(p)) return observeExact(config, target, p);
+    if (match(p) && (!exactOnly || p.html_url === target.address)) {
+      return exactOnly ? { index: p.index, title: p.title, description: p.description ?? p.body, state: pullState(p) } : observeExact(config, target, p);
+    }
     detailError = 'ответ не содержит подтверждённое состояние нужного PR';
   } catch (e) { detailError = e.message; }
   let listError;
-  if (cfg.listTool) {
+  if (!exactOnly && cfg.listTool) {
     try {
       const pulls = await listPulls(cfg, mcp, { project: target.project, repository: target.repository, state: 'all', page: 1, limit: 100 });
       const hit = pulls.filter(match).sort((a, b) => changedAt(b) - changedAt(a));

@@ -1,3 +1,5 @@
+import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
+import { createExecutionAdmission } from './execution-admission.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
 // terminal sessions (PTY), statuses, transcripts. Orchestration plugs in through hooks (preamble, turnEnded).
 import { samePath, insidePath } from './workspace-paths.js';
@@ -8,13 +10,14 @@ import path from 'node:path';
 import { clipboardLabelText } from './clipboard-attachments.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { documentationOnly, workflowContext } from './workflow-intent.js';
+import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, workflowContext } from './workflow-intent.js';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT } from './config.js';
 import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode } from './launchers.js';
 import { runTurn, isAlive, processIdentity, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
-import { baseId, catalogueHit } from './models.js';
+import { connectionKey, connectionView } from './agent-connection.js';
+import { catalogueHit } from './models.js';
 import { mcpChildEnv } from './mcp-client.js';
 import { makeMcpLease, validMcpLease } from './mcp-lease.js';
 import { readRegistry } from './registry.js';
@@ -302,7 +305,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function followupScope(s) {
     const settings = config.agents[s.agent];
     return JSON.stringify([s.agent, s.externalSessionId, s.cwd, s.branch, s.model, s.cliModel,
-      s.approvalMode, settings?.model, settings?.approvalMode, settings?.transport]);
+      s.approvalMode, settings?.model, settings?.approvalMode, sessionTransport(s)]);
+  }
+
+  const sessionTransport = (s) => s.transport ?? (config.agents[s.agent]?.transport === 'acp' ? 'acp' : 'headless');
+
+  function observeConnection(s, patch) {
+    const active = rt.get(s.id)?.connection;
+    if (!active || s.virtual) return;
+    const meta = db.agentMeta[s.agent] ?? {};
+    const view = connectionView(meta, active.key);
+    const previous = view.transports[active.transport];
+    db.agentMeta[s.agent] = { ...meta, connection: { key: active.key, ...view,
+      transports: { ...view.transports, [active.transport]: { ...previous, ...patch, at: Date.now() } } } };
+    store.save();
   }
 
   function publishSession(s) {
@@ -320,7 +336,34 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     bus.send({ t: 'session', session });
   }
 
+  function executionTask(s) {
+    if (s.kind !== 'chat' || s.virtual || !(s.parentId || s.role === 'worker' && !s.atRoot || s.workflow?.harness && !nativeLead(s))) return null;
+    let root = s;
+    const seen = new Set([s.id]);
+    while (root.parentId && !seen.has(root.parentId)) {
+      const parent = find(root.parentId);
+      if (!parent) break;
+      seen.add(parent.id);
+      root = parent;
+    }
+    let taskId = root.taskId ?? s.taskId;
+    const tasks = new Set();
+    while (taskId && !tasks.has(taskId)) {
+      tasks.add(taskId);
+      const parent = db.tasks.find((task) => task.id === taskId)?.parentId;
+      if (!parent) break;
+      taskId = parent;
+    }
+    return taskId ? `task:${taskId}` : `chat:${root.id}`;
+  }
+  const admission = createExecutionAdmission({ config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
+    const scope = executionTask(s);
+    const r = rt.get(s.id);
+    return scope && r?.running && !r.closedEarly && !r.executionSuspended ? [scope] : [];
+  }) });
+
   function emit(s) {
+    admission.wake();
     store.save();
     publishSession(s);
     try {
@@ -467,10 +510,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return Object.entries(grades).filter(([, id]) => gone.has(id));
   }
 
-  /**
-   * The agent config a turn runs with: the launcher's autoSandbox default resolved, and — once the sandbox proved
-   * unavailable on this machine (agentMeta.sandboxBroken) — no sandbox and auto -> auto-edit.
-   */
+  /** Resolve the configured sandbox. Failure diagnostics never change the launch policy. */
   function sandboxed(s, cfg) {
     const defaults = launchers[cfg.launcher]?.defaults || {};
     let agentCfg = db.agentMeta[s.agent]?.partialUnsupported ? { ...cfg, partialMessagesFlag: null } : cfg; // the CLI rejected it once
@@ -480,42 +520,42 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const subOff = s.parentId ? (config.orchestration?.subagentMcpExclude || []).filter((x) => !(s.mcpInclude || []).includes(x)) : [];
     if (subOff.length) agentCfg = { ...agentCfg, mcpExclude: [...new Set([...(agentCfg.mcpExclude || []), ...subOff])] };
     const sandbox = agentCfg.autoSandbox === undefined ? defaults.autoSandbox ?? null : agentCfg.autoSandbox;
-    if (!db.agentMeta[s.agent]?.sandboxBroken) return sandbox === agentCfg.autoSandbox ? agentCfg : { ...agentCfg, autoSandbox: sandbox };
-    return { ...agentCfg, autoSandbox: null, approvalModeMap: { ...(agentCfg.approvalModeMap ?? defaults.approvalModeMap ?? {}), auto: 'auto-edit' } };
+    return sandbox === agentCfg.autoSandbox ? agentCfg : { ...agentCfg, autoSandbox: sandbox };
   }
 
   function runConfig(s, cfg) {
     return sandboxed(s, cfg);
   }
 
-  /**
-   * A model the CLI would refuse at start (headless: `--model`; ACP: `session/set_model`) — judged by OUR discovery only
-   * so the user hears about it before the turn. Returns `{ model, fitted }`: `fitted` says the catalogue answered at all
-   * (only then a mismatch is certain), and a gone model leaves the CLI with its default one. Reported once per session:
-   * the same notice on every turn is noise.
-   */
-  function fittingModel(s, agentCfg, model) {
-    // a grade («review», «fast») is the harness's own name, not a model id: the CLI kills the process on it in argv.
-    // Resolve it the way a sub-agent's model is resolved — through modelGrades, and to no model when its id left.
-    const grades = agentCfg.settings?.agents?.modelGrades || {};
-    if (model && Object.hasOwn(grades, model)) return { model: catalog ? catalogueHit(catalog.known(s.agent), grades[model] ?? null) : grades[model] || null, fitted: false };
-    if (!model || agentCfg.transport !== 'acp' || !catalog) return { model, fitted: false };
-    const known = catalog.known(s.agent);
-    if (!known.size) return { model, fitted: false };
-    // the catalogue answers «is this model here»; its ids keep the context suffix («…-262k») the backend does not know —
-    // launchers.js strips it, so a hit keeps the requested id
-    if (catalogueHit(known, model)) return { model, fitted: false };
-    const note = `⚠ Модели «${model}» нет в каталоге сервера — запуск с моделью по умолчанию`;
-    if (!store.messages(s.id).some((m) => m.text === note)) addMessage(s, { kind: 'system', text: note });
-    return { model: null, fitted: false };
+  function modelSelection(s, cfg) {
+    const grades = cfg.settings?.agents?.modelGrades || {};
+    const grade = s.model && Object.hasOwn(grades, s.model);
+    const required = !!s.model && !grade && !s.adaptiveModel;
+    const wanted = (grade ? grades[s.model] : s.model || cfg.model || grades.default) || null;
+    const known = catalog?.known(s.agent) ?? new Set();
+    const rejected = s.rejectedLaunchModel;
+    const hit = catalogueHit(known, wanted);
+    const omitted = wanted && !required && (rejected === (hit || wanted).toLowerCase() || known.size && !hit);
+    const alternative = omitted ? [cfg.model, grades.default].map(id => catalogueHit(known, id))
+      .find(id => id && id.toLowerCase() !== rejected && id !== hit) : null;
+    return { wanted, required, missing: !!wanted && !!known.size && !hit, model: omitted ? alternative || null : hit || wanted };
   }
+
+  function modelUnavailable(s, model) {
+    const available = [...(catalog?.known(s.agent) ?? [])].slice(0, 5);
+    const replacements = available.length ? ` Доступные модели: ${available.join(', ')}.` : '';
+    return `Модели «${model}» нет в актуальном каталоге. Выберите другую модель.${replacements}`;
+  }
+
+  const modelRejectedAtLaunch = (cfg, stderr = '') => /not present in the current backend catalogue/i.test(stderr) ||
+    (!!cfg.modelsDiscovery?.missingPattern && new RegExp(cfg.modelsDiscovery.missingPattern, 'i').test(stderr));
 
   /** «Полный доступ»: permission requests are not put to the person (headless: the pre-allowed list is `*`; ACP: the
    * requests are answered as they come). A question is still the agent's own card: it waits for the answer in any mode.
    * `effectiveApprovalMode` is what the CLI of the LAST turn ran with — after a mode change it describes a different
    * mode, so it counts only while the chat has no mode of its own. */
   function fullAccess(s) {
-    if (s.readOnly || s.routingId || nativeLead(s) || documentationOnly(s) || s.role === 'reviewer' || s.plan?.access === 'read') return false;
+    if (s.investigationOnly || s.readOnly || s.routingId || nativeLead(s) || documentationOnly(s) || s.role === 'reviewer' || s.plan?.access === 'read') return false;
     const requested = s.approvalMode || config.agents[s.agent]?.approvalMode;
     if (requested) return FULL_ACCESS_MODES.includes(requested);
     return FULL_ACCESS_MODES.includes(s.effectiveApprovalMode);
@@ -533,21 +573,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function turnCtx(s, agentCfg, prompt) {
     const baseConfig = sandboxed(s, agentCfg);
     const cfg = documentationOnly(s) || s.readOnly ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
-    const fit = fittingModel(s, cfg, s.model || cfg.model);
-    const wanted = s.model || cfg.model;
-    // a grade is not a model id: `acpWantedModel` is what the chat is put on, so it must be the id the grade stands for
-    const grade = agentCfg.settings?.agents?.modelGrades || {};
-    const wantedId = wanted && Object.hasOwn(grade, wanted) ? grade[wanted] ?? null : wanted;
-    // ACP takes the model over the session (`session/new` names this account's catalogue), never over the process argv:
-    // a `--model` the CLI rejects kills the process before it can say which ids it has (launchers.js acpArgs).
-    const acpModel = cfg.transport === 'acp' && !fit.fitted ? wantedId : fit.model;
+    const { model, required } = modelSelection(s, cfg);
     return {
       prompt,
-      session: s,
+      session: { ...s, model },
       nativeHookScope: cfg.launcher === 'gigacode' && nativeHookScope(s),
-      agentCfg: fit.fitted ? { ...cfg, model: fit.model } : cfg,
-      acpModel,
-      acpWantedModel: wantedId,
+      agentCfg: { ...cfg, model: null },
+      acpModel: cfg.launcher === 'gigacode' ? null : model,
+      acpWantedModel: model,
+      requireModel: cfg.launcher === 'gigacode' && required,
       settingsPath: s.settingsPath,
       mcpConfigPath: path.join(runDir(s.id), 'mcp.json'),
       harnessMcp: { command: process.execPath, args: [path.join(CODE_ROOT, 'mcp', 'harness-mcp.js')], env: harnessEnv(s) },
@@ -556,7 +590,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       mcpTimeoutMs: config.mcp?.acpStartTimeoutMs,
       harnessTimeoutMs: config.mcp?.harnessTimeoutMs,
       managedMcpDeny: [...new Set([...managedMcpDeny(config), ...roleMcpExclusions(config, s)])],
-      agentMcpServers: agentMcpServersFor(config, { cliReadsFile: cliReadsMcpFile(config, cfg) }),
+      agentMcpServers: agentMcpServersFor(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s }),
       // sub-agents through the harness: the CLI's own `agent` tool is off in its runs (launchers.js sessionSettings)
       noBuiltinAgent: managedDelegation(),
     };
@@ -590,21 +624,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const toRespawn = []; // terminals that were alive: PTYs cannot outlive the server
   const startupAt = Date.now();
   /** session.interrupted { at, reason, lastActivity }: listed by GET /api/recovery until resumed or dismissed. */
-  function markInterrupted(s) {
+  function markInterrupted(s, reason) {
     const msgs = store.messages(s.id);
     const tool = msgs.findLast((m) => m.kind === 'tool' && m.tool);
     const said = msgs.findLast((m) => m.kind === 'assistant' && m.text);
     const lastActivity = tool ? `${tool.tool.name} ${brief(tool.tool.input)}`.trim() : said ? brief(said.text) : null;
-    s.interrupted = { at: Date.now(), reason: interruptReason({ startedAt: s.pidStartedAt || s.lastActivityAt, bootTime: Date.now() - os.uptime() * 1000, crashed }), lastActivity };
-    addMessage(s, { kind: 'system', text: INTERRUPTED });
+    const unknownResult = s.lastEventKind === 'tool_running' || msgs.some((m) => m.turn === s.turnCount && m.tool?.status === 'running');
+    s.interrupted = { at: Date.now(), reason: reason ?? (unknownResult ? 'unknown_result' : interruptReason({ startedAt: s.pidStartedAt || s.lastActivityAt, bootTime: Date.now() - os.uptime() * 1000, crashed })), lastActivity };
+    addMessage(s, { kind: 'system', text: s.interrupted.reason === 'unknown_result' ? 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.' : INTERRUPTED });
   }
   const INTERRUPTED = 'Harness перезапущен, ход прерван — отправьте сообщение, чтобы продолжить (контекст сохраняется через --resume)';
   for (const s of db.sessions) {
     // «прервана» left from an earlier restart (offered then, neither continued nor dismissed): not offered again — the
     // recovery dialog lists only what this restart cut; the chat keeps its «ход прерван» line and goes on with a message
-    if (s.interrupted && !(s.interrupted.at >= startupAt)) s.interrupted = null;
+    if (s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
     if (s.kind === 'chat') {
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
+      if (!s.transport && (s.warm || s.externalSessionId || s.everStarted || s.status === 'running' || s.acpRecovery || db.acpInFlight?.[s.id])) {
+        const observed = store.messages(s.id).findLast((m) => ['headless', 'acp'].includes(m.runInfo?.transport))?.runInfo.transport;
+        s.transport = s.warm || s.acpRecovery || db.acpInFlight?.[s.id] ? 'acp' : observed ?? sessionTransport(s);
+      }
       if ('runResult' in s) { // db from before `report`
         s.report ??= s.runResult && { ...s.runResult, at: s.lastActivityAt };
         delete s.runResult;
@@ -648,12 +687,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     } else if (inFlight) {
       settleDeliveryItems(s.id, inFlight.items, 'unknown_delivery');
       const recovery = s.acpRecovery;
-      const rearm = recovery?.state === 'running' && recovery.stage === 'preparing' && !recovery.cancelled;
+      const rearm = !stopping && recovery?.state === 'running' && recovery.stage === 'preparing' && !recovery.cancelled;
       retireProvider(s);
-      Object.assign(s, { status: 'error', pid: null, interrupted: null, revive: null, startRetryAt: null });
+      Object.assign(s, { status: stopping ? 'stopped' : 'error', pid: null, interrupted: null, revive: null, startRetryAt: null });
       s.acpRecovery = rearm ? { ...recovery, state: 'required', resumePreparing: true } : {
         ...recovery, state: recovery?.state === 'running' ? 'exhausted' : 'required',
-        reason: 'unknown_delivery', at: startupAt, turn: recovery?.turn ?? inFlight.turn, detail: null,
+        reason: 'unknown_delivery', at: startupAt, turn: recovery?.turn ?? inFlight.turn, detail: null, ...(stopping ? { cancelled: true } : {}),
       };
       // Keep the accepted input even when the process stopped before a transcript was flushed.
       const existing = new Map(store.messages(s.id).filter((m) => m.queueId).map((m) => [m.queueId, m]));
@@ -673,6 +712,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       delete db.acpInFlight[s.id];
       continue;
     }
+    if (stopping && s.kind === 'chat') Object.assign(s, { status: 'stopped', interrupted: null });
     if (s.virtual || s.continuityRootId) continue; // settled below, once we know which parents are re-attached
     if (s.kind === 'chat' && s.status === 'running' && s.pid && latestTurnFile(s.id)) {
       toReattach.push(s);
@@ -850,17 +890,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     setWaiting(s, 'permission');
   }
 
-  /**
-   * A tool failed inside GigaCode's sandbox (e.g. «GigaCode sandbox: acl-object-hardlink (Win32 50)»): the sandbox does not
-   * work on this machine. Same as a run that fails on it: agentMeta.sandboxBroken, the next turns run without it.
-   */
-  function sandboxToolFailure(s, ev) {
-    if (ev.type !== 'tool_result' || !ev.isError || !/GigaCode sandbox:/i.test(ev.output || '')) return;
-    if (db.agentMeta[s.agent]?.sandboxBroken || !sandboxed(s, config.agents[s.agent] || {}).autoSandbox) return;
-    const why = (ev.output.split('\n').find((l) => /GigaCode sandbox:/i.test(l)) || ev.output).trim().slice(0, 300);
-    db.agentMeta[s.agent] = { ...db.agentMeta[s.agent], sandboxBroken: { at: Date.now(), error: why } };
+  const SANDBOX_START_FAILURE = /(?:^|\n)(?:Error:\s*)?Failed to start the action sandbox\b[^\r\n]*/i;
+  const SANDBOX_OPERATION_FAILURE = /GigaCode sandbox:[^\r\n]*/i;
+
+  function recordSandboxFailure(s, phase, why) {
+    const error = why.trim().slice(0, 300);
+    const previous = db.agentMeta[s.agent]?.sandboxBroken;
+    if (previous?.phase === phase && previous?.error === error) return false;
+    db.agentMeta[s.agent] = { ...db.agentMeta[s.agent], sandboxBroken: { at: Date.now(), phase, error } };
     store.save();
-    addMessage(s, { kind: 'system', text: `⚠ Песочница GigaCode не работает на этой машине: ${why}. Следующие ходы — без песочницы: «Полный доступ» работает как авто-правки без вопросов, «Авто-правки» — с разрешёнными командами.` });
+    return true;
+  }
+
+  function sandboxToolFailure(s, ev) {
+    if (ev.type !== 'tool_result' || !ev.isError) return;
+    const r = runtime(s.id);
+    const why = String(ev.output || '').match(SANDBOX_OPERATION_FAILURE)?.[0];
+    const sandbox = r.turnSandbox === undefined ? sandboxed(s, config.agents[s.agent] || {}).autoSandbox : r.turnSandbox;
+    if (!why || !sandbox) return;
+    r.sandboxOperationFailure = why;
+    if (recordSandboxFailure(s, 'operation', why)) {
+      addMessage(s, { kind: 'system', text: `Операция в песочнице GigaCode завершилась ошибкой: ${why}. Выбранные режим подтверждения и песочница сохранены.` });
+    }
   }
 
   function subagentProgress(s, c, ev) {
@@ -927,8 +978,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       emit(s);
       addMessage(s, { kind: 'system', text, link: ev.url });
       hooks.notify?.({ kind: 'info', sessionId: s.id, taskId: s.taskId, text: `${s.title}: ${text}`, link: ev.url });
-      db.agentMeta[s.agent] = { ...db.agentMeta[s.agent], auth: 'required' };
-      store.save();
+      observeConnection(s, { state: 'observed', auth: 'required', reason: null });
       return;
     }
     if (s.phase !== 'streaming' && !(s.phase === 'auth' && ev.type === 'raw')) {
@@ -941,6 +991,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (ev.type !== 'raw') c.raw = null;
     switch (ev.type) {
       case 'init': {
+        observeConnection(s, { state: 'observed', reason: null, ...(ev.version && { version: ev.version }) });
+        if (ev.nativeSkill) s.providerTools = { turn: r.turn, skill: true };
         // ACP can announce the model by itself before reporting any MCP status.
         const mcpServers = ev.mcpServers ?? [];
         if (Array.isArray(ev.slashCommands)) {
@@ -953,6 +1005,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (ev.mcpServers) s.mcpStatus = mcpServers.map((m) => ({ name: m.name, status: m.status }));
         const modelChanged = ev.model && ev.model !== s.cliModel;
         if (ev.model) s.cliModel = ev.model; // what the CLI really runs (for the context limit)
+        if (modelChanged) s.contextLimit = contextLimit(s);
         const mcp = mcpServers.map((m) => `${m.name} ${/^connected$/i.test(m.status) ? '✓' : '✗'}`).join(', ');
         const note = [ev.model && `Модель: ${ev.model}`, mcp && `MCP: ${mcp}`].filter(Boolean).join(' · ');
         // once per session (again only when it changes, e.g. an MCP server went down)
@@ -968,7 +1021,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const prev = db.agentMeta[s.agent];
         db.agentMeta[s.agent] = {
           ...prev,
-          auth: 'ok',
           models: [...new Set([ev.model, ...(prev?.models || [])].filter(Boolean))].slice(0, 50),
           slashCommands: ev.slashCommands ?? prev?.slashCommands ?? [],
           mcpServers: ev.mcpServers ?? prev?.mcpServers ?? [],
@@ -1082,12 +1134,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const qTools = config.agents[s.agent]?.questionTools ?? QUESTION_TOOLS;
         if (qTools.includes(String(ev.name).replace(/^.*[.:]/, ''))) {
           // the CLI's own question: a card the user answers; whatever headless returns for the call stays hidden
-          const pendingAcp = config.agents[s.agent]?.transport === 'acp' && !ev.input?.question && !ev.input?.questions?.length;
+          const pendingAcp = sessionTransport(s) === 'acp' && !ev.input?.question && !ev.input?.questions?.length;
           const question = pendingAcp ? null : addMessage(s, { kind: 'question', text: '', question: { id: ev.id, ...parseQuestion(ev.input) } });
           (c.questions ||= new Map()).set(ev.id, question);
           if (question) {
             refreshWaiting(s);
-            if (config.agents[s.agent]?.transport !== 'acp') hooks.forwardQuestion?.(s, question);
+            if (sessionTransport(s) !== 'acp') hooks.forwardQuestion?.(s, question);
           }
           break;
         }
@@ -1161,6 +1213,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           }
           m.tool = { ...m.tool, output: ev.output, status, ...(observation ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
           updateMessage(s, m);
+          if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev);
           if (sh) trackShell(s, m, sh);
         } else {
@@ -1174,6 +1227,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         addMessage(s, { kind: 'error', text: ev.text });
         break;
       case 'result':
+        if (ev.isError || ev.deliveryCompleted === false) observeConnection(s, { state: 'error', reason: 'turn' });
+        else observeConnection(s, { state: 'working', reason: null, ...(ev.tokensOut > 0 && { auth: 'ok' }) });
         s.tokensIn += ev.tokensIn || 0;
         s.tokensOut += ev.tokensOut || 0;
         if (ev.isError) addMessage(s, { kind: 'error', text: ev.text || 'Агент сообщил об ошибке' });
@@ -1274,7 +1329,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     // done with it, and the parent's turn is over: the chat goes to the archive as any settled one — the parent's card
     // keeps the answer and still opens it
-    if (!runtime(s.id).running) retireVirtual(v);
     wakeParent(s, v, res.output, res.isError);
     releaseHeld(s);
     return true;
@@ -1476,7 +1530,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       (s.shellWakes ||= []).push(w);
       flushShellWakes(s);
     };
-    if (!w.during && (config.agents[s.agent]?.transport || 'headless') === 'acp' && acp.warm(s.id)) {
+    if (!w.during && sessionTransport(s) === 'acp' && acp.warm(s.id)) {
       const at = Date.now();
       setTimeout(() => { if ((runtime(s.id).lastSelfAt || 0) < at) go(); }, 30000).unref?.();
       return;
@@ -1516,7 +1570,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     v.wakeParent = { output, isError };
     // ACP: the same process gets GigaCode's own «done» and the agent goes on by itself (selfTurn); the harness's message
     // comes only if that did not happen within a while — not a second turn about the same answer
-    if ((config.agents[s.agent]?.transport || 'headless') === 'acp' && acp.warm(s.id) && !v.wakeWaited) {
+    if (sessionTransport(s) === 'acp' && acp.warm(s.id) && !v.wakeWaited) {
       v.wakeWaited = true;
       const at = Date.now();
       const t = setTimeout(() => {
@@ -1594,7 +1648,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         Object.assign(v, { status: 'failed', lastActivityAt: Date.now() });
         emit(v);
       }
-      retireVirtual(v);
     }
     // a background sub-agent's result may already be in its file: watchBackground takes that look at once
     if (db.sessions.some((v) => v.virtual && v.parentId === s.id && v.background && v.status === 'running' && !v.archived)) watchBackground(s);
@@ -1624,11 +1677,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!s.externalSessionId) return;
     db.cliIgnored = [...new Set([...(db.cliIgnored || []), s.externalSessionId])];
     store.save();
-  }
-
-  /** A built-in sub-agent's chat is archived once it settles (orchestration.subagentRetention "archive"). */
-  function retireVirtual(v) {
-    if (config.orchestration?.subagentRetention !== 'keep' && !v.archived) api.archive(v.id, true);
   }
 
   /**
@@ -1723,7 +1771,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     // a per-message process (not ACP) dies with the cut, and the CLI's background sub-agents with it: the step is not
     // cut (its own work goes on to its end, then the message comes; the sub-agent's answer comes too)
-    if ((config.agents[s.agent]?.transport || 'headless') !== 'acp' && liveBackgrounds(sid).length) {
+    if (sessionTransport(s) !== 'acp' && liveBackgrounds(sid).length) {
       addMessage(s, { kind: 'system', text: 'Шаг не прерван: внутри процесса агента работает фоновый субагент, прерывание оборвало бы его работу. Сообщение уйдёт, как только шаг закончится, — субагент продолжит работать.' });
       emit(s);
       return false;
@@ -1779,7 +1827,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         m.tool = { ...m.tool, stillRunning: false, ...(status === 'failed' ? { status: 'error', output: why } : {}) };
         updateMessage(s, m);
       }
-      if (!runtime(s.id).running) retireVirtual(v);
       if (status === 'failed') wakeParent(s, v, why, true); // stopped by the person: nothing to tell
     }
     releaseHeld(s);
@@ -1931,7 +1978,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.waitingFor) return s.waitingFor;
     if (s.startRetryAt > Date.now()) return 'retry';
     if (s.startWait || s.phase === 'starting') return 'start';
-    if (compressionPaused(s) || s.status === 'stopped' || s.interrupted || s.status === 'error') return 'paused';
+    if (s.sandboxBlocked || compressionPaused(s) || s.status === 'stopped' || s.interrupted || s.status === 'error') return 'paused';
     return r.running ? 'turn' : null;
   }
 
@@ -1999,10 +2046,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (worktreeReserved(s)) fail(409, 'Рабочее дерево сейчас проверяется для пакетной операции');
   };
 
-  async function startTurn(s) {
+  async function startTurn(s, granted = false) {
     const r = runtime(s.id);
-    if (s.interrupted && s.workerLiveness?.state === 'unverifiable') return;
-    if (closed || r.running || worktreeReserved(s) || r.continuing || (s.continuedTo && find(s.continuedTo)) || (s.acpRecovery && !r.recoveringAcp) || !(s.queue?.length || r.retryItems)) return;
+    if (s.interrupted?.reason === 'unknown_result' || (s.interrupted && s.workerLiveness?.state === 'unverifiable')) return;
+    if (closed || r.running || s.modelBlocked || s.sandboxBlocked || worktreeReserved(s) || r.continuing || (s.continuedTo && find(s.continuedTo)) || (s.acpRecovery && !r.recoveringAcp) || !(s.queue?.length || r.retryItems)) return;
     if (!r.recoveringAcp && (s.waitingFor === 'answer' || s.waitingFor === 'permission')) return;
     if (r.closedEarly) {
       // a new turn needs the process to end, and the CLI's background sub-agents live inside it: ending it lost their
@@ -2028,27 +2075,52 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.steerTimer = null; // a new turn: the previous step's deadline is gone (steerAt stays: the notice of this turn)
     // The queue is taken and the turn is marked running HERE, before the first await: a message delivered while this turn
     // starts (the next click, a coordinator's reply) is then queued for the turn after, never run twice in one prompt.
-    // A turn retried without the sandbox runs the same messages again (they are in the transcript already).
+    if (!admission.start(s, () => startTurn(s, true), () => !closed && find(s.id) === s && !s.archived &&
+      !r.stopRequested && (s.queue?.length || r.retryItems), granted)) {
+      s.queued = s.queue.length;
+      try { store.commitDb(); }
+      catch {
+        admission.cancel(s.id);
+        s.status = 'error';
+        addMessage(s, { kind: 'error', text: 'Не удалось сохранить очередь исполнителя. Ход не запущен.' });
+      }
+      emit(s);
+      return;
+    }
     const retry = r.retryItems;
     r.retryItems = null;
+    r.turnSandbox = null;
+    r.sandboxOperationFailure = null;
     const compress = compressionCommand(s);
     const manual = compress ? s.queue.findIndex((it) => it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
     if (compressionPaused(s) && manual < 0 && !r.recoveringAcp) return;
     const high = s.contextLimit > 0 && s.context?.tokens >= 0.85 * s.contextLimit;
     const proactive = compress && high && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
     const previousQueue = s.queue.slice();
+    const previousInvestigation = s.investigationOnly;
+    const investigationMode = (item) => {
+      if (item?.from !== 'user' || item.answerTo) return null;
+      const text = item.displayText ?? item.text;
+      if (investigationRequest(text)) return true;
+      return previousInvestigation && authorizesInvestigationEdit(text) ? false : null;
+    };
+    const transport = s.transport ??= sessionTransport(s);
     let items;
     if (retry) items = retry;
     else if (manual >= 0) items = s.queue.splice(manual, 1);
     else if (proactive) items = [{ id: newId('q'), from: 'harness', text: compress, at: Date.now() }];
-    else if (config.agents[s.agent]?.transport === 'acp') {
+    else {
       const first = s.queue[0];
+      const firstMode = investigationMode(first);
       const standalone = (it) => it.cut || it.answerTo || it.text.trimStart().startsWith('/');
-      const boundary = standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
-        (standalone(it) || it.from !== first.from || it.intent !== first.intent || it.deliveryMode !== first.deliveryMode));
+      const boundary = transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
+        (investigationMode(it) !== firstMode ||
+          transport === 'acp' && (standalone(it) || it.from !== first.from || it.intent !== first.intent || it.deliveryMode !== first.deliveryMode)));
       items = s.queue.splice(0, boundary === -1 ? s.queue.length : boundary);
-    } else items = s.queue.splice(0);
-    const isAcp = config.agents[s.agent]?.transport === 'acp';
+    }
+    const nextInvestigation = r.recoveringAcp ? null : investigationMode(items[0]);
+    if (nextInvestigation !== null) s.investigationOnly = nextInvestigation;
+    const isAcp = transport === 'acp';
     const compressing = !!compress && items.length === 1 && items[0].text.trim() === compress;
     const previousCompression = s.compression;
     if (compressing) s.compression = { state: 'running', turn: r.turn + 1 };
@@ -2061,6 +2133,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       } catch {
         if (isAcp) delete db.acpInFlight[s.id];
         s.compression = compressing ? { state: 'failed', turn: r.turn + 1 } : previousCompression;
+        s.investigationOnly = previousInvestigation;
         settleDeliveryItems(s.id, items, 'queued');
         s.queue = previousQueue;
         s.status = 'error';
@@ -2079,6 +2152,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.followup = null;
     const beforeTurn = { status: s.status, errorKind: s.errorKind, delegationBlocked: s.delegationBlocked, workerLiveness: s.workerLiveness };
     r.running = true;
+    r.executionSuspended = null;
     s.delegationBlocked = null;
     s.workerLiveness = null;
     const deliveryTurn = ++r.turn;
@@ -2114,8 +2188,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let res;
     let handle;
     let methodContext;
+    let attemptedModel;
     try {
-      const localStatus = await hooks.nativeBeginTurn?.(s, items);
+      const localStatus = !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
       if (localStatus && !r.compressing && !r.recoveringAcp) {
         if (closed || r.stopRequested) throw Object.assign(new Error('stopped before start'), { beforeStart: true });
         const statusFor = items.map((item) => item.id).filter((id) => !answeredLocally?.has(id));
@@ -2139,12 +2214,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (s.queue.length) startTurn(s);
         return;
       }
-      const { agentCfg, launcher, exe } = resolveAgent(s.agent, s.launcherId);
+      const { agentCfg: configuredAgent, launcher, exe } = resolveAgent(s.agent, s.launcherId);
+      const agentCfg = { ...configuredAgent, transport };
       checkMode(agentCfg, s.approvalMode || agentCfg.approvalMode);
-      const model = s.model || agentCfg.model;
-      if (model && catalog?.unavailable(s.agent).has(model)) {
-        // only when a fresh discovery says so; with a stale catalogue the run is attempted
-        throw Object.assign(new Error(`Модели «${model}» нет в каталоге сервера (проверено ${new Date(catalog.info(s.agent).at).toLocaleString('ru-RU')}). Выберите другую модель — сообщение уйдёт с ней.`), { action: 'pick-model' });
+      if ((!isAcp || acp.warm(s.id)) && agentCfg.modelsDiscovery?.prompt) {
+        const fresh = catalog?.ensureFresh(s.agent);
+        if (fresh) {
+          let timer;
+          try { await Promise.race([fresh, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]); }
+          finally { clearTimeout(timer); }
+        }
+      }
+      const selected = modelSelection(s, agentCfg);
+      if (selected.required && selected.missing && (!isAcp || acp.warm(s.id))) {
+        throw Object.assign(new Error(modelUnavailable(s, selected.wanted)), { action: 'pick-model' });
+      }
+      if (selected.wanted && selected.wanted !== selected.model && selected.missing) {
+        const note = `Модель «${selected.wanted}» недоступна. Ход запускается с ${selected.model ? `моделью «${selected.model}»` : 'моделью по умолчанию GigaCode'}.`;
+        if (!store.messages(s.id).some(m => m.text === note)) addMessage(s, { kind: 'system', text: note });
       }
       const dropped = droppedGrades(s);
       const note = dropped.length && `⚠ Недоступные модели: ${dropped.map(([g, id]) => `${g} → ${id}`).join(', ')} — субагент на этом уровне запустится с моделью по умолчанию`;
@@ -2195,13 +2282,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const notice = retry || (s.externalSessionId && !items[0]?.steer?.person) ? '' : steerNotice(items[0], r);
       if (notice) prompt = cmd ? `${prompt}\n\n${notice}` : prompt.startsWith('/') ? `${prompt.split('\n', 1)[0]}\n\n${notice}\n\n${prompt.slice(prompt.indexOf('\n') + 1)}` : `${notice}\n\n${prompt}`;
       if (r.compressing) prompt = compress;
-      methodContext = !r.compressing && !r.recoveringAcp ? hooks.nativeMethodPrompt?.(s) : null;
+      if (s.investigationOnly && !r.compressing) {
+        const taskContext = nextInvestigation === true && investigationTaskContext(db.tasks.find((task) => task.id === s.taskId));
+        prompt = ['[harness] Исследование на чтение. Объясни причины или расхождения и укажи источники. Не меняй файлы, ветку или статус задачи и не запускай исполнителей для правок.', prompt, taskContext].filter(Boolean).join('\n\n');
+      }
+      methodContext = !s.investigationOnly && !r.compressing && !r.recoveringAcp ? hooks.nativeMethodPrompt?.(s) : null;
       s.worktreeRulesSent = true;
       // the project's allow rules (allow_project) join the session's own on every turn
       const projectTools = (s.workspaceId && db.prefs?.allowedToolsByWorkspace?.[s.workspaceId]) || [];
-      const restricted = documentationOnly(s) || nativeLead(s) || s.routingId || s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
+      const restricted = s.investigationOnly || documentationOnly(s) || nativeLead(s) || s.routingId || s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
       const turnSession = restricted
-        ? { ...s, readOnly: true, approvalMode: routedApprovalMode(s.workflow?.approvalMode || s.approvalMode || agentCfg.approvalMode), grantsOnce: [], allowedTools: [] }
+        ? { ...s, readOnly: true, approvalMode: s.investigationOnly ? 'plan' : routedApprovalMode(s.workflow?.approvalMode || s.approvalMode || agentCfg.approvalMode), grantsOnce: [], allowedTools: [] }
         : { ...s, ...(approvalOnce ? { approvalMode: approvalOnce } : {}), grantsOnce, ...(projectTools.length ? { allowedTools: [...new Set([...(s.allowedTools || []), ...projectTools])] } : {}) };
       if (agentCfg.transport !== 'acp' && prompt.length + (prompt.match(/["\\]/g)?.length ?? 0) + (methodContext?.text?.length ?? 0) > ARGV_PROMPT_MAX) {
         // the CLI reads files only inside its workspace dirs: the prompt's own folder joins them for this turn
@@ -2224,12 +2315,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
       const ctx = turnCtx(turnSession, agentCfg, prompt);
+      r.turnSandbox = ctx.agentCfg.autoSandbox;
+      attemptedModel = { ...selected, model: ctx.session.model };
       if (r.recoveringAcp) {
         ctx.acpRecovery = true;
         ctx.noBuiltinAgent = true;
       }
       if (agentCfg.transport === 'acp') {
-        const revision = JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd, turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!ctx.acpRecovery]);
+        const revision = JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd, turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!turnSession.investigationOnly, !!ctx.acpRecovery]);
         if (s.warm && r.mcpRevision !== revision) acp.drop(s.id);
         r.mcpRevision = revision;
       }
@@ -2240,7 +2333,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // «Как запущен агент»: what this turn really ran with, on its user message
       const runInfo = {
         cliMode: s.effectiveApprovalMode, sandbox: ctx.agentCfg.autoSandbox || null, allowedTools: launcher.allowed?.(ctx) ?? [],
-        model: s.model || agentCfg.model || null, transport: agentCfg.transport || 'headless', includeDirs: s.includeDirs || [],
+        model: ctx.session.model || null, transport: agentCfg.transport || 'headless', includeDirs: s.includeDirs || [],
       };
       const carrier = userMsgs.at(-1) || store.messages(s.id).findLast((m) => m.kind === 'user');
       if (carrier) updateMessage(s, Object.assign(carrier, { runInfo }));
@@ -2269,12 +2362,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       r.registryTimer = setInterval(() => pollRegistry(s), REGISTRY_POLL_MS);
       const env = sessionEnv({ ...ctx, config, exe }, launcher);
+      r.connection = { key: connectionKey(exe, configuredAgent), transport: agentCfg.transport };
       const firstEventTimeoutMs = agentCfg.firstEventTimeoutMs || launcher.defaults.firstEventTimeoutMs || 30000;
       const onEvent = (ev) => {
         if (startup.firstEventMs === undefined) {
           startup.firstEventMs = Math.round(performance.now() - startedAt);
           if (config.session?.startupTiming) console.info('[startup]', JSON.stringify({ agent: s.agent, ...startup }));
         }
+        if (isAcp && ev.type === 'session') observeConnection(s, { state: 'observed', reason: null });
         applyEvent(s, ev);
       };
       if (agentCfg.transport === 'acp') {
@@ -2287,10 +2382,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
         handle = acp.turn({
           sid: s.id, agent: s.agent, keepAlive: () => liveBackgrounds(s.id).length > 0, launcher, ctx, command: exe, cwd: s.cwd, env, logFile: turnFiles(s, r.turn).logFile, roots: [s.cwd, ...(s.includeDirs || []), attachmentsDir(s.id)],
-          idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 30) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
+          idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 15) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
           externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: !!r.recoveringAcp,
           policy: JSON.stringify([turnSession.approvalMode || agentCfg.approvalMode, turnSession.allowedTools, turnSession.grantsOnce, turnSession.includeDirs, !!r.recoveringAcp]),
           onEvent, startup,
+          observeModels: catalog && (source => catalog.observe(s.agent, source)),
+          knownModels: catalog && (() => catalog.known(s.agent)),
+          defaultModel: catalog && (() => catalog.current(s.agent)),
           onPromptActivity: () => { steerState('cli_activity'); confirmContext(); },
           ...(interactive ? { onFollowup: ({ sessionId, promptId, text }) => {
             if (find(s.id) !== s || r.turn !== deliveryTurn || r.stopRequested || sessionId !== s.externalSessionId
@@ -2341,6 +2439,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (agentCfg.transport !== 'acp') store.flush();
       peekStart(s, r, agentCfg.transport === 'acp' ? path.join(runDir(s.id), 'acp.err.txt') : turnFiles(s, r.turn).errFile);
       res = await handle.done;
+      if (!res.stopped && !r.stopRequested && (res.error || res.timedOut || res.authTimedOut || !res.eventCount && !res.sawResult)) {
+        observeConnection(s, { state: 'error', reason: res.credentials ? 'managed-credentials' : res.timedOut || res.authTimedOut ? 'timeout' : 'turn' });
+      }
     } catch (e) {
       res = e.beforeStart ? { stopped: true, stderrTail: '', eventCount: 0 } : { error: e.message, action: e.action };
     } finally {
@@ -2362,9 +2463,55 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (isAcp && res.promptSent && !res.promptFailure && !res.sawResult && !res.stopped && items.some((item) => item.clientMessageId)) {
       res.sideEffectPossible = true;
     }
+    const configForAgent = config.agents[s.agent];
+    const rejectedAtLaunch = !isAcp && handle && attemptedModel && !res.eventCount && !res.priorOutput && !res.sawResult
+      && !res.stopped && !r.stopRequested && modelRejectedAtLaunch(configForAgent, res.stderrTail);
+    if (rejectedAtLaunch) {
+      const attempted = attemptedModel;
+      if (configForAgent.modelsDiscovery?.prompt) catalog?.discover(s.agent).catch(() => {});
+      if (attempted.required || !attempted.model || items.some(item => item.modelRetried) || r.compressing) {
+        res.action = 'pick-model';
+        res.error = attempted.model ? modelUnavailable(s, attempted.model) : 'GigaCode отклонил модель по умолчанию. Выберите доступную модель.';
+      } else {
+        // The CLI rejected --model before emitting activity. Replay this batch once without that model.
+        s.rejectedLaunchModel = attempted.model.toLowerCase();
+        s.queue.unshift(...items.filter(item => !deliveryCancelled(s.id, item)).map(item => ({ ...item, recorded: true, modelRetried: true })));
+        s.queued = s.queue.length;
+        addMessage(s, { kind: 'system', text: `Модель «${attempted.model}» снята с запуска. Повторяю ход с доступной моделью.` });
+        res.code = 0;
+        res.error = null;
+        res.priorOutput = true;
+        res.stderrTail = '';
+      }
+    }
+    const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
+    const startupSignature = failureText.match(SANDBOX_START_FAILURE)?.[0];
+    const sandboxFailure = r.turnSandbox && !res.stopped && !r.stopRequested && !res.detached &&
+      (res.error || !res.sawResult)
+      && (startupSignature || r.sandboxOperationFailure || failureText.match(SANDBOX_OPERATION_FAILURE)?.[0]);
+    const sandboxBeforeSend = !!sandboxFailure && (isAcp ? !res.promptSent :
+      !!startupSignature && !r.sandboxOperationFailure && !res.eventCount && !res.priorOutput && !res.sawResult);
+    if (sandboxFailure) {
+      const phase = sandboxBeforeSend ? 'startup' : 'operation';
+      const first = recordSandboxFailure(s, phase, sandboxFailure);
+      res.sandboxFailure = true;
+      res.error = sandboxBeforeSend
+        ? 'Песочница GigaCode не запустилась. Режим подтверждения и песочница сохранены. Отправьте очередь вручную после проверки.'
+        : 'Ход не завершился после ошибки песочницы GigaCode. Режим подтверждения и песочница сохранены. Перед продолжением проверьте результат операции.';
+      if (first) hooks.notify?.({ kind: 'error', sessionId: s.id, taskId: s.taskId, text: res.error });
+      if (!r.recoveringAcp) s.sandboxBlocked = true;
+    }
     const delivered = res.sawResult && !res.error && !res.stopped && (!r.compressing || !r.stopRequested);
-    const unsent = isAcp ? !res.promptSent : !handle;
-    const state = delivered ? 'completed' : unsent ? (r.compressing ? 'cancelled' : 'queued') : 'unknown_delivery';
+    const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend;
+    if (isAcp && res.promptSent && !res.stopped && modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
+      res.action = 'pick-model';
+      if (configForAgent.modelsDiscovery?.prompt) catalog?.discover(s.agent).catch(() => {});
+    }
+    if (res.action === 'pick-model') s.modelBlocked = true;
+    const retryableInput = item => (!r.compressing || item.from === 'user') && !deliveryCancelled(s.id, item);
+    const state = delivered ? 'completed' : unsent
+      ? (r.compressing && !(sandboxBeforeSend && items.some(retryableInput)) ? 'cancelled' : 'queued')
+      : 'unknown_delivery';
     if (r.compressing) {
       s.compression.state = res.stopped || r.stopRequested ? 'stopped' : delivered ? 'completed' : 'failed';
     }
@@ -2376,15 +2523,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.queued = s.queue.length;
     }
     if (closed && !handle) {
-      // the harness shut down while this turn waited for its slot: its messages go back to the queue (on disk) and
-      // the next start of the harness takes them — not «Остановлено пользователем», nothing lost
-      s.queue.unshift(...items.filter((it) => !deliveryCancelled(s.id, it)).map((it) => ({ ...it, recorded: true })));
+      // A shutdown before launch retains unsent input. An explicit Stop still takes precedence.
+      const queuedIds = new Set(s.queue.map((item) => item.id));
+      const stopped = r.stopRequested || s.stopping || s.status === 'stopped';
+      s.queue.unshift(...items.filter((item) => !queuedIds.has(item.id) && !deliveryCancelled(s.id, item)).map((item) => ({ ...item, recorded: true })));
       Object.assign(r, { running: false, handle: null });
-      Object.assign(s, { status: 'idle', phase: null, startWait: 0, queued: s.queue.length });
+      Object.assign(s, { status: stopped ? 'stopped' : 'idle', stopping: false, phase: null, startWait: 0, queued: s.queue.length });
       return;
     }
     if (s.startWait) s.startWait = 0;
     if (s.startNote) s.startNote = null;
+    if (sandboxFailure && !r.recoveringAcp) {
+      if (sandboxBeforeSend) {
+        s.queue.unshift(...items.filter(retryableInput).map(item => ({ ...item, recorded: true })));
+        s.queued = s.queue.length;
+      }
+      finishTurn(s, res);
+      return;
+    }
     if (r.compressing && !delivered && !acpRecoveryReason(res)) {
       if (!res.stopped && !r.stopRequested) res.error = `${res.error || 'Сжатие не завершилось'}. Очередь сохранена и ждёт вашего решения.`;
       finishTurn(s, res);
@@ -2404,6 +2560,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // every way a start fails counts toward one streak: past START_STREAK_MAX nothing retries by itself any more
     // (the busy, start and revive retries each had their own count, and together they looked like an endless restart)
     const failedStart = !res.eventCount && !res.sawResult && !res.priorOutput && !r.stopRequested && !res.detached && (!!res.error || res.timedOut || (res.code != null && res.code !== 0));
+    if (res.authTimedOut) s.lastStartFailure = 'authorization';
+    else if (failedStart) s.lastStartFailure = res.timedOut ? 'timeout' : 'process';
+    else if (res.sawResult && !res.error) s.lastStartFailure = null;
     s.startFailStreak = failedStart ? (s.startFailStreak || 0) + 1 : res.eventCount ? 0 : s.startFailStreak || 0;
     const giveUp = s.startFailStreak >= START_STREAK_MAX;
     // the start collided with another process of the agent («Extension store is busy»): the same messages again in a few
@@ -2424,7 +2583,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       t.unref?.();
       return;
     }
-    if (res.error && (isAcp ? unsent : !res.eventCount && !handle?.pid) && !res.sawResult && !r.stopRequested && find(s.id)) {
+    if (res.error && (unsent || !isAcp && !res.eventCount && !handle?.pid) && !res.sawResult && !r.stopRequested && find(s.id)) {
       // the process never started (spawn error, config, unknown model): the messages wait in the queue, not lost
       s.queue.unshift(...items.map((it) => ({ ...it, recorded: true })));
       s.queued = s.queue.length;
@@ -2456,7 +2615,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         t.unref?.();
       } else {
         if (BROKEN_INSTALL.test(`${res.error}\n${res.stderrTail || ''}`)) res.error += '\nGigaCode на этой машине установлен не полностью: его лаунчер не находит свой node или файлы CLI (так бывает во время или после неудачного обновления, или когда харнесс запускает старую копию: путь в agents.gigacode.command). Сам больше не повторяю. Проверьте `gigacode --version` и `where gigacode` в терминале; когда GigaCode заработает, нажмите «Повторить».';
-        res.error += `\nСообщений в очереди: ${s.queue.length} — уйдут со следующим сообщением или после смены модели.`;
+        res.error += res.action === 'pick-model'
+          ? `\nСообщений в очереди: ${s.queue.length} — выберите модель или обновите каталог и отправьте очередь.`
+          : `\nСообщений в очереди: ${s.queue.length} — уйдут со следующим сообщением или после смены модели.`;
       }
     }
     if (res.eventCount && (!isAcp || !unsent)) {
@@ -2471,10 +2632,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    *  the one it starts on (the chat's choice or the configured default). */
   function contextLimit(s) {
     const model = s.cliModel ?? catalog?.running(s.agent, s.model) ?? null;
-    const listed = model && catalog ? catalog.merged(s.agent).find((e) => baseId(e.id) === baseId(model)) : null;
-    // no window: a suffix in the id when the listing had one, else the family's size (the backend gives every Qwen4,
-    // DeepSeek, GLM and GigaChat-3/4 a 262k window; an unknown family or a newer GigaChat keeps the ring empty)
-    return contextSize(listed?.context ?? String(model ?? '').match(/-(\d+[km])$/i)?.[1]) ?? modelContextWindow(model);
+    const models = catalog?.merged(s.agent) ?? [];
+    const ids = models.filter(e => e.available === true).map(e => e.id);
+    const actual = catalogueHit(ids, model) || model;
+    const listed = models.find(e => e.id === actual);
+    return contextSize(listed?.context ?? String(actual ?? '').match(/-(\d+[km])$/i)?.[1])
+      ?? (ids.length ? null : modelContextWindow(actual));
   }
 
   /**
@@ -2722,7 +2885,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const verified = !!other.externalSessionId && !other.acpRecovery && !other.interrupted &&
         ['idle', 'done'].includes(other.status) && store.messages(other.id).some((m) => m.kind === 'assistant' && !!m.text);
       if (verified) mergeLegacyChat(root, other, true);
-      else if (config.agents[root.agent]?.transport === 'acp') {
+      else if (sessionTransport(root) === 'acp') {
         root.pendingContinuityIds = [...new Set([...(root.pendingContinuityIds || []), other.id])];
         delete item.continuedTo;
         if (!root.acpRecovery) {
@@ -2758,7 +2921,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (automatic) return null;
       fail(409, 'Дождитесь окончания хода и фоновых операций');
     }
-    if (config.agents[s.agent]?.transport !== 'acp') fail(409, 'Для восстановления нужен запуск в режиме ACP');
+    if (sessionTransport(s) !== 'acp') fail(409, 'Для восстановления нужен запуск в режиме ACP');
     if (automatic && (previous.cancelled || (!previous.resumePreparing && (previous.state !== 'required' || previous.reason !== 'session_terminated' || previous.attemptId)))) return null;
     s.acpRecovery = {
       ...previous, state: 'running', stage: 'preparing', cancelled: false, resumePreparing: false,
@@ -2809,6 +2972,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.closedEarly) return finishLingered(s, r, res);
     clearInterval(r.registryTimer);
     r.running = false;
+    r.executionSuspended = null;
+    admission.wake();
     r.handle = null;
     queueMicrotask(() => hooks.turnReleased?.(s));
     if (r.compressionError) {
@@ -2819,7 +2984,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.cancelPrepared = false;
     const paused = r.pausedForAnswer || cancelledBeforeSend;
     r.pausedForAnswer = false;
-    const woken = r.reviveKill; // stopped by the harness to wake a silent turn, not by the person
+    const reconnecting = !!r.reviveKill; // explicit MCP reconnect initiated by the person
     r.reviveKill = null;
     const steered = r.turn === r.cutAt; // ended by the deadline of a message, not by the person
     r.cutAt = null;
@@ -2829,7 +2994,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       r.steerAt = r.turn;
     }
     r.cutWhy = null;
-    const stopped = (res.stopped || r.stopRequested) && !paused && !woken && !steered;
+    const stopped = (res.stopped || r.stopRequested) && !paused && !steered && !reconnecting;
     const unadopted = r.unadopted;
     if (r.compressing && s.compression?.state === 'running') {
       s.compression.state = stopped ? 'stopped' : res.sawResult && !res.error ? 'completed' : 'failed';
@@ -2848,14 +3013,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       cancelPending(s, { keepOptional: true });
       status = 'stopped'; // already set by stop(); a late exit never overwrites it
       if (!r.cur?.delegationBlocked) addMessage(s, { kind: 'system', text: 'Остановлено пользователем' });
-    } else if (steered) {
+    } else if (steered || reconnecting) {
       status = 'idle'; // the person's message starts the next turn: nothing was stopped by the person
-    } else if (woken) {
-      status = 'idle';
     } else if (unadopted && !res.sawResult) {
       // the saved pid is gone or now belongs to another process: what the file had is shown, the rest is lost
       markInterrupted(s);
-    } else if (!r.compressing && hookTimedOut(res) && !res.promptActivity && !r.hookRetried && r.lastItems && !r.requeued) { // requeued: back in the queue already, a retry is due
+    } else if (!res.sandboxFailure && !r.compressing && hookTimedOut(res) && res.promptFailure && !res.promptActivity && !res.sideEffectPossible &&
+        !r.hookRetried && r.lastItems && !r.requeued) {
       // a hook of the person's GigaCode did not answer (often a loaded machine at start): said so, which hook if stderr
       // names it, and the turn once more on a fresh process — nothing is switched off behind the person's back
       r.hookRetried = true;
@@ -2874,20 +3038,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const ms = config.agents[s.agent]?.firstEventTimeoutMs || launchers[s.launcherId]?.defaults.firstEventTimeoutMs;
       addMessage(s, { kind: 'error', text: `Нет вывода за ${Math.round(ms / 1000)} с — ход остановлен.${tail(res.stderrTail)}${firstEventHint(s, ms)}` });
       status = 'error';
-    } else if (!res.sawResult && !res.eventCount && /include-partial-messages/i.test(res.stderrTail) && !db.agentMeta[s.agent]?.partialUnsupported && r.lastItems) {
+    } else if (!res.sawResult && !res.eventCount &&
+        /^\s*(?:unknown argument|unknown option|unrecognized argument):\s*(?:--)?include-partial-messages\s*$/im.test(res.stderrTail) &&
+        !db.agentMeta[s.agent]?.partialUnsupported && r.lastItems) {
       // an older CLI without live deltas: remember, and run the same turn again without the flag (never loops)
       db.agentMeta[s.agent] = { ...db.agentMeta[s.agent], partialUnsupported: { at: Date.now() } };
       store.save();
       addMessage(s, { kind: 'system', text: '⚠ Этот CLI не отдаёт мысли по ходу (--include-partial-messages) — они появятся целиком после шага. Повторяю ход.' });
       r.retryItems = r.lastItems;
-    } else if (!res.sawResult && res.code !== 0 && !res.eventCount && /sandbox/i.test(res.stderrTail) && sandboxed(s, config.agents[s.agent] || {}).autoSandbox && r.lastItems) {
-      const why = res.stderrTail.trim().split('\n').find((l) => /sandbox/i.test(l)) || res.stderrTail.trim().split('\n')[0];
-      db.agentMeta[s.agent] = { ...db.agentMeta[s.agent], sandboxBroken: { at: Date.now(), error: why.slice(0, 500) } };
-      store.save();
-      const text = `Песочница GigaCode недоступна: ${why.slice(0, 300)}. «Полный доступ» работает как «Авто-правки» + разрешённые команды.`;
-      hooks.notify?.({ kind: 'error', sessionId: s.id, taskId: s.taskId, text });
-      addMessage(s, { kind: 'system', text: `⚠ ${text} Повторяю ход без песочницы.` });
-      r.retryItems = r.lastItems; // the same turn once more (sandboxBroken now: never loops)
     } else if (!res.sawResult && res.code !== 0) {
       // a fatal CLI error leaves stdout empty and the whole story in stderr: lead with it
       const why = res.stderrTail.trim();
@@ -2915,7 +3073,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const errorKind = status === 'error' ? (s.everStarted ? 'turn' : 'not_started') : null;
     Object.assign(s, { status, errorKind, pid: null, pidStartedAt: null, phase: null, turnOffset: null, lastActivityAt: Date.now(), finishedAt: Date.now(), stalled: false, turnClosing: false });
     if (s.waitingFor === 'auth') s.waitingFor = null;
-    if (config.agents[s.agent]?.transport === 'acp' && s.waitingFor === 'permission') {
+    if (sessionTransport(s) === 'acp' && s.waitingFor === 'permission') {
       for (const msg of store.messages(s.id)) {
         if (msg.kind !== 'permission' || msg.permission?.transport !== 'acp' || msg.permission.resolved) continue;
         hooks.permissionSettled?.(s, msg.permission.id, 'cancelled');
@@ -2925,10 +3083,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.delegatedPermissionId = null;
       refreshWaiting(s);
     }
+    const unknownResult = !stopped && !steered && !reconnecting && !paused && (!res.sawResult || status === 'error') && !s.acpRecovery && !r.compressing &&
+      [...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running');
     settleVirtuals(s);
-    // broke (not the person's stop, not a login, not a missing executable or model) or woken: continue by itself.
-    // An overflow is not "broke": the same prompt is over the window again, so it gets the CLI's own compaction instead
-    const overflow = status === 'error' && CONTEXT_OVERFLOW.test(`${res.error || ''}\n${res.stderrTail || ''}`);
+    if (unknownResult) {
+      markInterrupted(s, 'unknown_result');
+      hooks.notify?.({ kind: 'recovery', sessionId: s.id, taskId: s.taskId ?? null,
+        text: 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.', actions: ['open'] });
+    }
+    const overflow = !res.sandboxFailure && !unknownResult && status === 'error' && CONTEXT_OVERFLOW.test(`${res.error || ''}\n${res.stderrTail || ''}`);
     const cmd = compressionCommand(s);
     const recover = overflow && cmd && !stopped && !r.compressing && !s.overflowCompacted;
     if (recover) {
@@ -2942,12 +3105,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.queued = s.queue.length;
       addMessage(s, { kind: 'system', text: `Контекст переполнен. Запускаю ${cmd} перед продолжением задачи.` });
     }
-    const broke = !s.acpRecovery && !r.compressing && status === 'error' && errorKind === 'turn' && !overflow && !res.authTimedOut && !/Не удалось запустить агента/.test(res.error || '') && store.messages(s.id).findLast((m) => m.kind === 'error')?.action !== 'pick-model';
-    const reason = woken || (broke ? (store.messages(s.id).findLast((m) => m.kind === 'error')?.text.split('\n')[0] || 'ошибка хода').slice(0, 200) : null);
+    const broke = !res.sandboxFailure && !unknownResult && !s.acpRecovery && !r.compressing && status === 'error' && errorKind === 'turn' && !overflow && !res.authTimedOut && !/Не удалось запустить агента/.test(res.error || '') && store.messages(s.id).findLast((m) => m.kind === 'error')?.action !== 'pick-model';
+    const reason = broke ? (store.messages(s.id).findLast((m) => m.kind === 'error')?.text.split('\n')[0] || 'ошибка хода').slice(0, 200) : null;
     // the harness also runs it again by itself when the same messages are retried now or its start is retried later:
     // not over for whoever waits on it (a sub-agent's caller must not get «no_report»/«failed» before that retry)
     const retrying = recover || !!r.retryItems || (!!r.requeued && s.startRetryAt > Date.now());
-    const reviving = !!cancelledBeforeSend || !!s.acpRecovery || (!!reason && !stopped && revivable(s) && !s.queue.length && scheduleRevive(s, reason)) || retrying;
+    const reviving = unknownResult || !!s.sandboxBlocked || !!cancelledBeforeSend || !!s.acpRecovery || (!!reason && !stopped && revivable(s) && !s.queue.length && scheduleRevive(s, reason)) || retrying;
     if (reason && !r.requeued && s.startFailStreak === START_STREAK_MAX) {
       // the start path says this in its own error; a crash at start that the revive would retry is said here, once
       addMessage(s, { kind: 'system', text: `⚠ Агент не стартует ${times(s.startFailStreak)} подряд — больше сам не повторяю, чтобы не крутить перезапуски. «Повторить» запустит снова.` });
@@ -2960,10 +3123,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     hooks.turnClosed?.(s); // a call of this turn that is no longer polled stops being marked as waited for
     if (!r.compressing || stopped) runTurnEnded(s, r, stopped, reviving);
     store.flush(); // a finished turn is never lost to a crash right after it
-    if (s.archiveOnSettle && !s.archived && !s.openQuestionCount && !s.queue?.length) return api.archive(s.id, true); // a settled helper (subagentRetention)
     const resumeAfterStop = r.resumeAfterStop;
     r.resumeAfterStop = false;
-    if (s.acpRecovery) return;
+    if (s.acpRecovery || s.sandboxBlocked) return;
     if (stopped) {
       if (resumeAfterStop && s.queue.length) startTurn(s);
       return;
@@ -2983,7 +3145,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       acp.drop(s.id);
       s.queue.push({ id: newId('q'), from: 'harness', at: Date.now(), text: `[harness] Запрошено переподключение MCP-сервера «${server}». Проверь инструменты и продолжай задачу с того места, где остановился.` });
       startTurn(s);
-    } else if (!s.waitingFor && !(r.compressing && (stopped || status === 'error')) && (!overflow || recover) && (r.retryItems || s.queue.length)) startTurn(s);
+    } else if (!stopped && !unknownResult && !s.waitingFor && !(r.compressing && (stopped || status === 'error')) && (!overflow || recover) && (r.retryItems || s.queue.length)) startTurn(s);
   }
 
   /** The process of a turn already closed at `result` has exited (by itself or killed after exitGraceMs). */
@@ -3011,7 +3173,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     Object.assign(s, { pid: null, pidStartedAt: null, turnOffset: null, turnClosing: false, stopping: false });
     emit(s);
     store.flush();
-    if (s.archiveOnSettle && !s.archived && !s.openQuestionCount && !s.queue?.length) return api.archive(s.id, true);
     const resumeAfterStop = r.resumeAfterStop;
     r.resumeAfterStop = false;
     if (s.queue.length && (s.status !== 'stopped' || resumeAfterStop)) startTurn(s);
@@ -3122,7 +3283,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return [...by.values()];
   }
 
-  // ---- revive: a turn that broke (an error, a dropped connection) or went silent is continued, not dropped ----
+  // ---- revive: continuation after a recoverable error or disconnection ----
   // A few attempts with growing pauses (--resume keeps the context, the worktree keeps the files), then a notification
   // with «Повторить». session.revive = { count, reason, due } | { …, gaveUp } until a turn goes well.
   // a person away for the night: the pauses grow to half an hour; after NOTIFY_AFTER they hear of it, the tries go on
@@ -3166,23 +3327,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
-  // ---- stalled: running, not logging in, no event for session.stallSec while the pid is alive ----
+  // Silence is a signal to inspect. A live provider may still be running a command or waiting on MCP.
   const stallTimer = setInterval(() => {
     const limit = (Number(config.session?.stallSec) || 300) * 1000;
     for (const s of db.sessions) {
       if (s.kind !== 'chat' || s.virtual) continue;
-      const stalled = s.status === 'running' && s.phase !== 'auth' && !s.waitingFor && !!s.pid && Date.now() - (s.lastEventAt || s.lastActivityAt) > limit && isAlive(s.pid);
+      const r = rt.get(s.id);
+      const waiting = s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.bgShells?.length ||
+        hooks.waits?.(s) || s.lastEventKind === 'tool_running' ||
+        [...(r?.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running');
+      const quietMs = Date.now() - (s.lastEventAt || s.lastActivityAt);
+      const stalled = !!(s.status === 'running' && s.phase !== 'auth' && !s.stopping && !waiting && s.pid && quietMs > limit && isAlive(s.pid));
       if (!!s.stalled !== stalled) {
         s.stalled = stalled;
         emit(s);
       }
-      // silent and not inside a tool (a long build is a normal silence): stop it and continue the same session
       const wake = reviveCfg().stallWakeMin;
-      const r = rt.get(s.id);
-      if (stalled && wake && r?.running && !r.compressing && !r.reviveKill && revivable(s) && Date.now() - (s.lastEventAt || s.lastActivityAt) > wake * 60000
-        && ![...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running')) {
-        r.reviveKill = `нет вывода ${wake} мин`;
-        r.handle?.stop();
+      if (stalled && wake && r?.running && r.stallNotifiedTurn !== r.turn && quietMs >= wake * 60000) {
+        r.stallNotifiedTurn = r.turn;
+        hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null,
+          text: 'Агент давно не присылал событий. Откройте чат, чтобы проверить ход.', actions: ['open'] });
       }
     }
   }, (Number(config.session?.stallCheckSec) || 15) * 1000);
@@ -3239,7 +3403,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function mcpCheck(s, r) {
-    if (s.virtual || config.agents[s.agent]?.transport !== 'acp' || !r.procAt || r.mcpWarnedFor === r.procAt) return;
+    if (s.virtual || sessionTransport(s) !== 'acp' || !r.procAt || r.mcpWarnedFor === r.procAt) return;
     if ((r.mcpAt ?? 0) >= r.procAt || Date.now() - r.procAt < (Number(config.session?.mcpGraceSec) || MCP_GRACE_MS / 1000) * 1000) return;
     r.mcpWarnedFor = r.procAt;
     harnessLink(s, 'unverifiable', 'no_handshake_observed');
@@ -3369,6 +3533,29 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
 
     children: (sid) => db.sessions.filter((s) => s.parentId === sid),
+    wakeExecution: admission.wake,
+    executionQueued: admission.waiting,
+    executionSuspended: (id) => !!rt.get(id)?.executionSuspended,
+    async withWorkerWait(sid, wait) {
+      const s = find(sid);
+      const r = s && rt.get(sid);
+      if (!s || !r?.running || r.closedEarly || r.executionSuspended || !executionTask(s)) return wait();
+      const turn = r.turn;
+      const token = {};
+      r.executionSuspended = token;
+      admission.wake();
+      hooks.turnReleased?.(s);
+      try { return await wait(); }
+      finally {
+        const valid = () => !closed && find(sid) === s && r.running && !r.closedEarly && !r.stopRequested &&
+          r.turn === turn && r.executionSuspended === token;
+        if (valid()) await admission.resume(s, valid, () => { r.executionSuspended = null; });
+      }
+    },
+    integrationExecution(owner, id, valid, run) {
+      const scope = () => executionTask({ ...owner, role: 'worker', atRoot: false, virtual: false });
+      return admission.runCheck(scope, id, () => !closed && valid(), run);
+    },
     isRunning: (sid) => runtime(sid).running,
     /** A CLI chat the CLI itself wrote to within CLI_LIVE_MS (server/adopt.js cliLiveAt): read-only here meanwhile. */
     cliLive(sid) {
@@ -3380,6 +3567,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     /** An informational line in a chat that does not wake the agent. */
     note(sid, text) {
       return addMessage(get(sid), { kind: 'system', text });
+    },
+    recordBoundSource(sid, { address, body, readAt, status, reason, metadata }) {
+      const message = addMessage(get(sid), { kind: 'tool', text: 'Чтение связанного источника',
+        tool: { name: 'workflow_read_source', input: { url: address }, status: status === 'read' ? 'ok' : 'error',
+          output: status === 'read' ? body : reason, sourceRead: { address, readAt, status, metadata } } });
+      store.commitTranscript(sid);
+      return message.id;
     },
     /** Models a fresh discovery says are gone for this agent. */
     unavailableModels: (agent) => catalog?.unavailable(agent) ?? { has: () => false },
@@ -3466,6 +3660,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         ...(o.origin ? { origin: o.origin } : {}),
         settingsPath: kind === 'chat' ? path.join(runDir(id), 'settings.json') : null,
         model: o.model || null,
+        ...(o.adaptiveModel ? { adaptiveModel: true } : {}),
         approvalMode: o.approvalMode || null,
         autoReport: typeof o.autoReport === 'boolean' ? o.autoReport : role === 'worker',
         queued: 0,
@@ -3694,6 +3889,7 @@ ${note.trim()}` : text });
       const r = runtime(sid);
       if (s.continuedTo && find(s.continuedTo)) fail(409, 'Работа перенесена в другой чат');
       if (s.acpRecovery) return beginAcpRecovery(s, { expectedAttemptId });
+      if (s.interrupted?.reason === 'unknown_result') fail(409, 'Сначала сверьте результат инструмента в разделе восстановления');
       if (compressionPaused(s)) fail(409, 'Сжатие не завершено. Очередь сохранена. Отправьте команду сжатия или запустите очередь явно.');
       if (s.lastRecovery && s.status !== 'error') return { queued: false, attemptId: s.lastRecovery.attemptId };
       if (r.running && !r.closedEarly) fail(409, 'агент уже работает');
@@ -3743,6 +3939,11 @@ ${note.trim()}` : text });
         r.pty.write(`${text}\r`);
         return { queued: false };
       }
+      if (report && from !== 'user' && (s.archived || s.status === 'stopped') && clientMessageId == null && !internalDeliveryId) {
+        addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report }, r.turn) });
+        store.commitTranscript(s.id);
+        return { queued: false };
+      }
       let receipt;
       if (internalDeliveryId) {
         if (from !== 'harness' || clientMessageId != null) fail(400, 'Внутренняя доставка доступна только Harness');
@@ -3766,8 +3967,8 @@ ${note.trim()}` : text });
         if (report) s.queue = s.queue.filter((q) => !(q.report && q.from === from)); // its newer report says it all
         // work for a hidden chat brings it back: a settled helper its parent re-tasked worked archived, unseen, and its
         // pending «archive once settled» would have archived it again with this very message still queued (dropped)
-        const old = { archived: s.archived, archivedAt: s.archivedAt, archiveOnSettle: s.archiveOnSettle };
-        if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveOnSettle: false });
+        const old = { archived: s.archived, archivedAt: s.archivedAt, archiveSource: s.archiveSource, archiveOnSettle: s.archiveOnSettle };
+        if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
         const boundary = r.running && r.compressing && cut ? 0 : deliveryMode === 'steer' ? s.queue.findIndex((q) => !q.answerTo && !q.cut && q.deliveryMode !== 'steer') : -1;
         s.queue.splice(boundary < 0 ? s.queue.length : boundary, 0, item);
@@ -3792,7 +3993,7 @@ ${note.trim()}` : text });
           fail(503, 'Не удалось сохранить сообщение. Повторите отправку.');
         }
       }
-      if (s.acpRecovery || s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
+      if (s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
         if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
         enqueue();
         s.queued = s.queue.length;
@@ -3833,7 +4034,7 @@ ${note.trim()}` : text });
         // after, and this message goes with the next turn
         const idle = s.queue.length === 1;
         startTurn(s);
-        return result({ queued: !idle });
+        return result({ queued: !idle || admission.waiting(sid) });
       }
       s.queued = s.queue.length;
       if (r.closedEarly) {
@@ -3905,6 +4106,9 @@ ${note.trim()}` : text });
         s.compression = null;
         s.compressedAtHighUsage = true; // explicit send: skip the failed automatic compression
       }
+      s.modelBlocked = false;
+      s.rejectedLaunchModel = null;
+      s.sandboxBlocked = false;
       startTurn(s);
       return emit(s);
     },
@@ -3913,9 +4117,12 @@ ${note.trim()}` : text });
       const s = get(sid);
       if (s.virtual) fail(409, 'внутренний субагент останавливается вместе с родительским чатом');
       const r = runtime(sid);
+      const queuedExecution = admission.cancel(sid);
+      if (queuedExecution && !r.running) { s.status = 'stopped'; store.commitDb(); }
       hooks.stopRequested?.(s);
       revokeMcpAttempt(s, r);
       r.resumeAfterStop = false;
+      s.interrupted = null;
       r.cancelPrepared = false;
       if (r.running && r.compressing) {
         s.compression.state = 'stopped';
@@ -3947,16 +4154,19 @@ ${note.trim()}` : text });
       if (r.selfTurn) { acp.cancelIdle(sid); endSelfTurn(sid); } // a turn it took by itself: cancelled too
       for (const h of r.bgHosts || []) h.terminate?.('post_result_linger'); // the processes kept for them go too
       hooks.waitAbandoned?.(s);
-      if (!r.running && s.waitingFor === 'answer') {
+      if (!r.running) {
+        s.interrupted = null;
         s.status = 'stopped';
-        cancelPending(s, { keepOptional: true });
+        if (s.waitingFor === 'answer') cancelPending(s, { keepOptional: true });
       }
       if (r.running && r.closedEarly) {
         r.stopRequested = true;
         s.stopping = true;
         s.status = 'stopped';
+        emit(s);
+        store.flush();
         r.handle?.terminate?.('post_result_linger');
-        return emit(s);
+        return s;
       }
       if (r.running) {
         r.stopRequested = true;
@@ -3968,12 +4178,15 @@ ${note.trim()}` : text });
         clearInterval(r.cutTimer);
         r.cutTimer = null;
         s.stopping = true;
+        store.flush(); // record Stop before an interrupted shutdown can offer the turn again
         r.handle?.stop();
         if (r.handle && !r.handle.pid) acp.drop(sid); // an ACP process still starting cannot be cancelled: it goes
         r.slotWake?.();
-        if (config.agents[s.agent]?.transport !== 'acp') s.status = 'stopped';
+        if (sessionTransport(s) !== 'acp') s.status = 'stopped';
       }
-      return emit(s);
+      emit(s);
+      store.flush();
+      return s;
     },
 
     mcpAttempt(sid) {
@@ -4086,47 +4299,61 @@ ${note.trim()}` : text });
       return s;
     },
 
-    /** Archive (hide; transcript kept) or unarchive; a working session only with stop: its virtual sub-agents follow. */
-    archive(sid, archived = true, { stop = false } = {}) {
+    /** Archive a chat without deleting its transcript or worktree. */
+    archiveSettled(sid, { source = 'inactivity', held = retainedWorkSessions(db) } = {}) {
+      const s = find(sid);
+      if (!s || s.archived || !settledWorkSession(s) || runtime(sid).running || runtime(sid).pty || held.has(sid)) return false;
+      api.archive(sid, true, { source });
+      return true;
+    },
+
+    archive(sid, archived = true, { stop = false, source = 'manual' } = {}) {
       const s = get(sid);
       const r = runtime(sid);
       const live = (r.running && !r.closedEarly) || !!r.pty;
       if (archived && live && !stop) fail(409, 'сессия работает — остановите её или передайте stop: true');
       if (archived && (live || r.closedEarly)) api.stop(sid); // a process lingering after result is ended
-      for (const x of [s, ...db.sessions.filter((v) => v.virtual && v.parentId === sid)]) {
-        if (!!x.archived === archived) continue;
-        Object.assign(x, { archived, archivedAt: archived ? Date.now() : null });
-        if (archived) cancelPending(x);
-        if (archived) hooks.sessionGone?.(x, 'archived');
-        if (archived) ignoreCli(x);
-        emit(x);
+      if (!!s.archived !== archived) {
+        const settledParent = settledWorkSession(s) || (s.status === 'idle' && !!s.finishedAt);
+        const held = archived && source !== 'parent' && settledParent && !s.waitingFor && !s.queue?.length && !s.openQuestionCount
+          ? retainedWorkSessions(db) : null;
+        Object.assign(s, { archived, archivedAt: archived ? Date.now() : null, archiveSource: archived ? source : null });
+        if (archived) {
+          cancelPending(s);
+          hooks.sessionGone?.(s, 'archived');
+          ignoreCli(s);
+        }
+        emit(s);
+        if (held) for (const child of db.sessions) {
+          const owners = workParents(child);
+          if (owners.length === 1 && owners[0] === sid) api.archiveSettled(child.id, { source: 'parent', held });
+        }
       }
       return s;
     },
 
     /**
-     * sessions.purgeArchivedDays (default 30, 0 = off): chats archived longer ago are deleted with their transcript and
+     * sessions.purgeArchivedDays (default 0, off): chats archived longer ago are deleted with their transcript and
      * run folder — never a pinned one or one a task that is not done still names. Run folders of sessions that no longer
      * exist (a crash between the two writes) go too, once a day old.
      */
     purge(now = Date.now()) {
-      const days = Number(config.sessions?.purgeArchivedDays ?? 30);
+      const days = Number(config.sessions?.purgeArchivedDays ?? 0);
+      if (!(days > 0)) return { sessions: 0, orphans: 0 };
+      const held = retainedWorkSessions(db);
+      const cutoff = now - days * 86400000;
       let n = 0;
-      if (days > 0) {
-        const cutoff = now - days * 86400000;
-        const held = (s) => db.tasks.some((t) => t.assigneeSessionId === s.id && t.status !== 'done');
-        for (const s of db.sessions.filter((x) => x.archived && !x.virtual && !x.pinnedAt && (x.archivedAt || x.lastActivityAt || 0) < cutoff)) {
-          if (!find(s.id) || runtime(s.id).running || held(s)) continue; // a parent removed before may have taken it along
-          api.remove(s.id, { force: true });
-          n++;
-        }
+      for (const s of db.sessions.filter((x) => x.archived && !x.virtual && !x.pinnedAt && (x.archivedAt || x.lastActivityAt || 0) < cutoff)) {
+        if (!find(s.id) || runtime(s.id).running || runtime(s.id).pty || held.has(s.id)) continue;
+        api.remove(s.id, { force: true });
+        n++;
       }
       const known = new Set(db.sessions.map((x) => x.id));
       let orphans = 0;
       try {
         for (const name of fs.readdirSync(path.join(store.dataDir, 'runs'))) {
           const dir = path.join(store.dataDir, 'runs', name);
-          if (known.has(name) || !/^s_\w+$/.test(name) || now - fs.statSync(dir).mtimeMs < 86400000) continue;
+          if (known.has(name) || held.has(name) || !/^s_\w+$/.test(name) || now - fs.statSync(dir).mtimeMs < 86400000) continue;
           fs.rmSync(dir, { recursive: true, force: true });
           orphans++;
         }
@@ -4143,14 +4370,13 @@ ${note.trim()}` : text });
       const days = Number(config.sessions?.autoArchiveDays ?? 7);
       if (!(days > 0)) return 0;
       const cutoff = now - days * 86400000;
-      const liveChild = (s) => db.sessions.some((c) => c.parentId === s.id && !c.virtual && !c.archived && ['running', 'idle'].includes(c.status));
-      const ownsWork = (s) => db.tasks.some((t) => t.assigneeSessionId === s.id && t.status === 'in_progress');
+      const held = retainedWorkSessions(db);
       let n = 0;
       for (const s of db.sessions.filter((x) => !x.archived && !x.virtual && (x.lastActivityAt || 0) < cutoff)) {
         const r = runtime(s.id);
         const idle = s.kind === 'terminal' ? s.status === 'exited' && !r.pty : !r.running && s.status !== 'running';
-        if (!idle || s.waitingFor || s.openQuestionCount || s.interrupted || ownsWork(s) || liveChild(s)) continue;
-        api.archive(s.id, true);
+        if (!idle || held.has(s.id) || workParents(s).some(id => find(id) && !find(id).archived)) continue;
+        api.archive(s.id, true, { source: 'inactivity' });
         n++;
       }
       if (n) console.log(`[harness] auto-archived ${n} inactive session(s)`);
@@ -4162,6 +4388,7 @@ ${note.trim()}` : text });
       const r0 = runtime(sid);
       if (!force && ((r0.running && !r0.closedEarly) || r0.pty)) fail(409, 'сессия работает — остановите её или удалите с ?force=1');
       for (const v of db.sessions.filter((x) => x.virtual && x.parentId === sid)) api.remove(v.id, { force: true });
+      admission.cancel(s.id);
       hooks.sessionGone?.(s, 'removed');
       ignoreCli(s);
       const r = runtime(sid);
@@ -4213,6 +4440,9 @@ ${note.trim()}` : text });
       }
       if ('model' in p) {
         s.model = p.model || null;
+        s.adaptiveModel = false;
+        s.modelBlocked = false;
+        s.rejectedLaunchModel = null;
         s.contextLimit = contextLimit(s);
       }
       if ('autoReport' in p) s.autoReport = p.autoReport;
@@ -4231,7 +4461,7 @@ ${note.trim()}` : text });
       const s = get(sid);
       if (s.kind === 'terminal') return { text: store.termLog(sid).slice(-64 * 1024) };
       try {
-        const isAcp = config.agents[s.agent]?.transport === 'acp';
+        const isAcp = sessionTransport(s) === 'acp';
         const acpFile = path.join(runDir(sid), 'acp.err.txt');
         const file = isAcp && fs.existsSync(acpFile) ? acpFile : path.join(runDir(sid), 'stderr.log');
         const size = fs.statSync(file).size;
@@ -4275,12 +4505,14 @@ ${note.trim()}` : text });
       const drains = runs.map((s, i) => (find(s.id) ? reattach(s, ours[i]) : null));
       await Promise.all(drains.filter((d, i) => d && !ours[i])); // not adopted: only the file is read, at once
       const cut = db.sessions.filter((s) => s.interrupted && s.interrupted.at >= startupAt && !s.interrupted.queued);
+      const protectedLeads = new Set(db.sessions.filter((s) => s.interrupted?.reason === 'unknown_result')
+        .map((s) => leadOf(s).id));
       if (cut.length) {
         // counted as the recovery dialog lists them: one per lead agent, its cut sub-agents with it
         const groups = recoveryGroups(cut.filter((s) => !s.virtual));
         const subs = groups.reduce((n, g) => n + g.subs.length, 0);
         hooks.notify?.({ kind: 'recovery', text: `Прервано агентов: ${groups.length}${subs ? ` (и их субагентов: ${subs})` : ''}` });
-        if (config.recovery?.autoResume) api.recoveryResume(cut.map((s) => s.id));
+        if (config.recovery?.autoResume) api.recoveryResume(cut.filter((s) => !protectedLeads.has(leadOf(s).id)).map((s) => s.id));
       }
       // messages queued before the restart (the person's, or the harness's own «продолжи» after a broken turn) start by
       // themselves only with recovery.autoResume; otherwise the chat is in the recovery dialog: nothing starts unasked
@@ -4298,8 +4530,8 @@ ${note.trim()}` : text });
           if (s.acpRecovery.resumePreparing || config.recovery?.autoResume) beginAcpRecovery(s, { automatic: true });
           continue;
         }
-        if (s.kind !== 'chat' || s.virtual || s.archived || s.status === 'stopped' || !s.queue?.length || runtime(s.id).running) continue;
-        if (compressionPaused(s)) continue;
+        if (s.kind !== 'chat' || s.virtual || s.archived || s.modelBlocked || s.sandboxBlocked || s.status === 'stopped' || !s.queue?.length || runtime(s.id).running) continue;
+        if (compressionPaused(s) || protectedLeads.has(leadOf(s).id) || s.waitingFor || s.pendingQuestion || s.openQuestionCount) continue;
         if (s.compression?.state === 'completed' || config.recovery?.autoResume) startTurn(s);
         else if (!s.interrupted) {
           s.interrupted = { at: Date.now(), reason: 'harness_restart', lastActivity: `в очереди: ${s.queue.length}`, queued: true };
@@ -4324,7 +4556,7 @@ ${note.trim()}` : text });
       const command = agentCfg.contextCommand ?? launchers[agentCfg.launcher]?.defaults.contextCommand;
       if (!command) fail(400, `у агента ${s.agent} нет команды разбивки контекста`);
       const timeout = Math.max(30000, agentCfg.firstEventTimeoutMs || 0);
-      const ask = () => (agentCfg.transport === 'acp' ? acp.helperPrompt(s.agent, command, timeout) : null);
+      const ask = () => (sessionTransport(s) === 'acp' ? acp.helperPrompt(s.agent, command, timeout) : null);
       const viaAcp = await Promise.resolve(ask()).catch(() => null);
       const text = viaAcp || (await printPrompt(s, agentCfg, command));
       const report = parseContextUsage(text);
@@ -4380,7 +4612,8 @@ ${note.trim()}` : text });
         sessions: groups.map(({ lead, subs }) => ({
           id: lead.id, title: lead.title, cwd: lead.cwd, taskId: lead.taskId, role: lead.role,
           interrupted: !!lead.interrupted,
-          reason: (lead.interrupted || subs.find((x) => x.interrupted)?.interrupted)?.reason ?? 'crash',
+          reason: [lead, ...subs].some((s) => s.interrupted?.reason === 'unknown_result') ? 'unknown_result'
+            : (lead.interrupted || subs.find((x) => x.interrupted)?.interrupted)?.reason ?? 'crash',
           at: Math.max(...[lead, ...subs].filter((x) => x.interrupted).map((x) => x.interrupted.at), 0),
           lastActivity: lead.interrupted?.lastActivity ?? null,
           subagents: subs.map((x) => ({ id: x.id, title: x.title, role: x.role })),
@@ -4400,7 +4633,8 @@ ${note.trim()}` : text });
       const wanted = new Set(ids.map(get).map(leadOf).map((x) => x.id).filter((id) => interruptedLeads.has(id)));
       // the lead's cut descendants, and a background sub-agent the crash left running (it has no result to wait for now)
       const cut = () => db.sessions.filter((s) => s.interrupted || (s.background && s.status === 'running'));
-      const groups = recoveryGroups(cut()).filter((g) => wanted.has(g.lead.id));
+      const groups = recoveryGroups(cut()).filter(({ lead }) => wanted.has(lead.id) && lead.status !== 'stopped' &&
+        !lead.waitingFor && !lead.pendingQuestion && !lead.openQuestionCount);
       for (const { lead, subs } of groups) {
         const workers = subs.filter((x) => !x.virtual);
         const builtin = subs.filter((x) => x.virtual);
@@ -4409,8 +4643,14 @@ ${note.trim()}` : text });
           // a built-in sub-agent lived inside the CLI process that is gone: it cannot be continued, only run again
           builtin.length ? `[harness] Встроенные субагенты оборвались вместе с процессом и ответа не дали: ${builtin.map((x) => `«${x.title}»`).join(', ')}. Продолжить их нельзя — если результат ещё нужен, запусти заново.` : '',
         ].filter(Boolean).join('\n\n');
-        const body = [lead.interrupted && !lead.interrupted.queued ? text : '', note].filter(Boolean).join('\n\n');
-        if (body) api.deliver(lead.id, { from: 'user', text: body });
+        const uncertain = [lead, ...subs].some((s) => s.interrupted?.reason === 'unknown_result');
+        const body = [uncertain ? RECOVERY_PROMPT : lead.interrupted && !lead.interrupted.queued ? text : '', note].filter(Boolean).join('\n\n');
+        if (body) {
+          const interrupted = lead.interrupted;
+          if (uncertain) lead.interrupted = null;
+          try { api.deliver(lead.id, { from: 'user', text: body }); }
+          catch (error) { if (uncertain) lead.interrupted = interrupted; throw error; }
+        }
         else {
           // only its queue waited: it goes now
           lead.interrupted = null;
@@ -4444,6 +4684,7 @@ ${note.trim()}` : text });
      */
     async close() {
       closed = true; // nothing starts after this: a woken slot waiter or a retry timer would spawn an agent nobody follows
+      admission.wake();
       clearInterval(stallTimer);
       clearInterval(archiveTimer);
       acp.close();

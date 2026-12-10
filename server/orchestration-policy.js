@@ -45,7 +45,8 @@ export function reviewModels({ available, preferred, writer, completed, cross, s
   if (completed.some((item) => !item.observed || !item.providerSession || !reviewModelFamily(item.model)) ||
     strict && !writerFamily) return null;
   const used = new Set(completed.map((item) => reviewModelFamily(item.model)));
-  const eligible = strict ? different : [...different, ...candidates.filter((id) => reviewModelFamily(id) === writerFamily)];
+  const eligible = strict ? different : [...different, ...candidates.filter(id =>
+    reviewModelFamily(id) === writerFamily && !catalogueHit([writer], id))];
   const families = new Set([...used, ...eligible.map(reviewModelFamily).filter(Boolean)]);
   if (families.size < 2) return null;
   return eligible.find((id) => reviewModelFamily(id) && !used.has(reviewModelFamily(id))) ?? null;
@@ -61,8 +62,13 @@ const SAFE_TOOLS = new Set([
 const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'submit_plan', 'revise_plan']);
 
 export function canCallTool(name, caller, { owner = false } = {}) {
+  if (caller?.investigationOnly) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
+    (ACP_RECOVERY_TOOLS.has(name) || name === 'inspect_context' || name === 'ask');
+  if (name === 'workflow_read_source') return !!caller && caller.kind === 'chat' &&
+    !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.blindReview;
   if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
-    (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review');
+    (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review' ||
+      name === 'workflow_skill' && caller.sddParticipant.stage === 'research');
   if (['sdd_read', 'sdd_report'].includes(name)) return false;
   if (name === 'sdd_research') return documentCycle(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (['sdd_scope', 'sdd_finish'].includes(name)) return documentCycle(caller) && caller.workflow.documentAction !== 'analyse' &&
@@ -71,7 +77,7 @@ export function canCallTool(name, caller, { owner = false } = {}) {
     ['workflow_expect', 'workflow_verify_report', 'workflow_skill', 'read_chat_history', 'whoami'].includes(name);
   if (name === 'workflow_verify_report') return false;
   if (caller?.blindReview) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
-    ['worker_done', 'read_chat_history', 'whoami', 'ask'].includes(name);
+    ['worker_done', 'read_chat_history', 'whoami', 'ask', 'workflow_skill'].includes(name);
   if (name === 'write_sdd_document') return documentationOnly(caller) && canWriteSdd(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (name === 'workflow_skill' && documentationOnly(caller)) return !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (['workflow_prepare', 'workflow_begin_verify', 'workflow_expect', 'workflow_verify', 'workflow_skill'].includes(name)) return nativeWork(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;

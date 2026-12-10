@@ -7,15 +7,18 @@ import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { redactHistory } from './acp-recovery.js';
-import { hasResumeTopics, rankResume, resumeTerms } from './work-resume.js';
+import { hasResumeTopics, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
+import { investigationRequest, investigationTaskContext } from './workflow-intent.js';
+import { configuredTaskKey } from './task-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const digest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const CONTINUE = /^(?:продолж(?:и|аем|ить)|возобнов(?:и|ить)|доработ(?:ай|ать)|resume|continue)(?=$|\s|[,.:!?])/iu;
+const continuationRequest = (text) => CONTINUE.test(text.trim()) || remainingWorkRequest(text);
 export const fullTaskCommand = (text) => /^\/full-task(?:-harness)?(?=$|\s)/i.test(text.trim());
 const routeText = (input, displayText) => {
   const request = displayText && outsideClipboard(displayText).trim();
-  return request && CONTINUE.test(request) ? request : input;
+  return request && (continuationRequest(request) || investigationRequest(request)) ? request : input;
 };
 const question = (text) => /^(?:что|где|почему|зачем|кто|когда|сколько|како[йея]|как\s+(?:работает|устроен[ао]?|найти)|what|where|why|who|when|how\s+does)(?=\s)/iu.test(text) && /\?\s*$/.test(text) && !/\n\s*\S/.test(text);
 const keyPattern = /(?<![\p{L}\p{N}_-])[A-Za-z][A-Za-z0-9_]*-\d+(?![\p{L}\p{N}_-])/gu;
@@ -52,7 +55,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const entry = db.workspaces.find((w) => w.kind === 'root');
     return entry && (id ? entry.id === id : cwd && canonical(entry.path) === canonical(cwd)) ? entry : null;
   };
-  const selectsContinuation = (input, scope = {}) => CONTINUE.test(input.trim()) || !!(scope.workRunId || scope.sessionId)
+  const selectsContinuation = (input, scope = {}) => continuationRequest(input) || !!(scope.workRunId || scope.sessionId)
     || /(?:^|\s)(?:run_id|plan_id|session_id)\s*[:=]/iu.test(input);
   const view = (run) => ({
     id: run.id, strategy: run.strategy, reason: run.reason, state: run.state, revision: run.revision,
@@ -82,11 +85,15 @@ export function createWorkRouting({ store, sessions, config }) {
 
   function selectors(input, scope) {
     input = input.replace(attachmentBlock, '');
+    if (investigationRequest(input) || remainingWorkRequest(input)) {
+      input = input.replace(/https?:\/\/[^\s<>()"`]+/giu, (url) =>
+        configuredTaskKey(url.replace(/[.,;:!?»\]]+$/, ''), config.integrations?.tasks?.urlTemplate) ?? ' ');
+    }
     const read = (label) => new RegExp(`(?:^|\\s)(?:${label})\\s*[:=]\\s*([\\w-]+)(?=$|[\\s,.;!?])`, 'iu').exec(input)?.[1];
     const taskIds = [...new Set((input.match(keyPattern) ?? []).map((key) => key.toUpperCase()))];
     const labeledTask = read('task_id');
-    const exactRun = CONTINUE.test(input) ? /(?<![\w-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])/i.exec(input)?.[0] : null;
-    const exactSession = CONTINUE.test(input) ? /(?<![\w-])s_[0-9a-f]+(?![\w-])/i.exec(input)?.[0] : null;
+    const exactRun = continuationRequest(input) ? /(?<![\w-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])/i.exec(input)?.[0] : null;
+    const exactSession = continuationRequest(input) ? /(?<![\w-])s_[0-9a-f]+(?![\w-])/i.exec(input)?.[0] : null;
     return {
       runId: scope.workRunId ?? read('run_id|plan_id') ?? exactRun,
       sessionId: scope.sessionId ?? read('session_id') ?? exactSession,
@@ -426,18 +433,31 @@ export function createWorkRouting({ store, sessions, config }) {
       return { session: result.session, delivery: deliveryResult, routing: view(run) };
     }
     const query = routeText(input, delivery.displayText);
+    const investigating = investigationRequest(query);
+    const repairing = remainingWorkRequest(query);
     const ref = selectors(query, scope);
-    if (options.ignoreImplicitTask && !scope.taskId) ref.taskIds = [];
+    if (options.ignoreImplicitTask && !scope.taskId && !investigating && !repairing) ref.taskIds = [];
+    if (!investigating && repairing && !ref.runId && !ref.sessionId && !ref.taskIds.length && current?.taskId) {
+      ref.taskIds = [current.taskId.toUpperCase()];
+    }
     const task = ref.taskIds.length === 1 ? findTask(ref.taskIds[0]) : null;
     const knownWork = task && (task.assigneeSessionId || plans().some((plan) => plan.nodes.some((node) => node.taskId === task.id)));
     if (!ref.workspaceIds.length && workspace(task?.workspaceId)) ref.workspaceIds.push(task.workspaceId);
-    const resuming = selectsContinuation(query, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required';
+    const resuming = !investigating && (selectsContinuation(query, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
     const thematic = resuming && CONTINUE.test(query) && hasResumeTopics(query) && !current?.turnCount &&
       !ref.runId && !ref.sessionId && !ref.taskIds.length && !ref.worktree &&
       !ref.workspaceIds.some((id) => !workspace(id)) && !delivery.cut && !delivery.force && delivery.deliveryMode !== 'steer';
     const memory = thematic && !options.selectedCandidate ? await thematicMatches(root, query, ref) : null;
     const found = options.selectedCandidate ? [options.selectedCandidate]
       : memory ? (memory.chosen ? [memory.chosen] : []) : resuming ? await resolve(ref, current) : [];
+    const unspecificRepair = resuming && repairing && !ref.runId && !ref.sessionId &&
+      !ref.taskIds.length && !ref.worktree && !found.length;
+    const repairChoices = unspecificRepair ? await Promise.all(candidates(ref, null, true)
+      .filter((candidate) => (!candidate.run || candidate.run.rootId === root.id) &&
+        (candidate.taskId ? !['done', 'cancelled'].includes(findTask(candidate.taskId.toUpperCase())?.status) :
+          candidate.plan?.nodes.some((node) => node.state !== 'accepted')))
+      .sort((a, b) => b.activity - a.activity).slice(0, 5)
+      .map(async (candidate) => publicChoice(candidate, !sessions.cliLive(candidate.owner.id) && await confirmedWorkspace(candidate)))) : [];
     if (cancelled()) return cancelledResult();
     if (found.length === 1) {
       const { owner, run, taskId, ids, plan } = found[0];
@@ -507,9 +527,12 @@ export function createWorkRouting({ store, sessions, config }) {
       const continuation = plan ? `[harness] Продолжение принятого плана ${plan.id}, ревизия ${plan.revision}. Сохрани состояние узлов и принятые критерии. Сверь plan_status; действующие попытки продолжаются.`
         : '[harness] Продолжение существующего чата. Сохрани назначение, рабочее дерево и подтверждённые результаты.';
       const drift = invalidated.length ? `\nСнимки изменились: ${invalidated.join(', ')}. Старое подтверждение относится только к сохранённому снимку.` : '';
-      const executionText = `${continuation}${drift}\n\n${messageText}`;
+      const source = delivery.sourceId && sessions.get(delivery.sourceId);
+      const copies = source && source.id !== owner.id ? prepareResumeAttachments(source, owner, messageText) : [];
+      const copiedFiles = copies.length ? `\n\nКопии вложений в этом чате:\n${copies.join('\n')}` : '';
+      const executionText = `${continuation}${drift}\n\n${messageText}${copiedFiles}`;
       const sent = sessions.deliver(owner.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
-        ...(thematic || delivery.displayText ? { text: messageText, executionText } : { text: executionText }) });
+        ...(continuationRequest(query) || delivery.displayText || copies.length ? { text: messageText, executionText } : { text: executionText }) });
       checkpoint();
       return { session: owner, routing: { ...view(reuse), strategy: 'reuse' }, delivery: sent };
     }
@@ -524,13 +547,13 @@ export function createWorkRouting({ store, sessions, config }) {
           : ref.workspaceIds.length > 1 ? 'Задание явно охватывает несколько зарегистрированных репозиториев'
             : simple ? 'Обычный вопрос без подтверждённой области записи' : 'Сначала нужна проверка цели и репозитория';
     const blocked = resuming || unresolvedScope;
-    const strategy = !blocked && ref.workspaceIds.length > 1 ? 'delegate' : !blocked && simple ? 'direct' : 'inspect';
+    const strategy = !blocked && ref.workspaceIds.length > 1 && !investigating ? 'delegate' : !blocked && simple ? 'direct' : 'inspect';
     const agentOptions = blocked ? {} : configureAgent({ ...options, agent: options.agent ?? current?.agent });
     const bindings = blocked ? {} : Object.fromEntries(await Promise.all(ref.workspaceIds.map(async (id) => [id, await gitIdentity(workspace(id).path)])));
     if (cancelled()) return cancelledResult();
     const run = { id: randomUUID(), rootId: root.id, owner: null, taskId: ref.taskIds.length === 1 ? findTask(ref.taskIds[0])?.id ?? null : null,
       workspaceIds: ref.workspaceIds.filter((id) => workspace(id)), workspaceBindings: bindings, strategy, reason, state: blocked ? 'selection_required' : 'ready', revision: 1,
-      candidates: memory?.choices ?? found.slice(0, 5).map((candidate) => publicChoice(candidate)),
+      candidates: memory?.choices ?? (repairChoices.length ? repairChoices : found.slice(0, 5).map((candidate) => publicChoice(candidate))),
       requests: admission ? [] : [{ key, revision: 1, kind: strategy, at: Date.now() }] };
     const canAttach = current && !current.turnCount && (!current.routingId || current.workRoute?.state === 'selection_required');
     const session = canAttach ? current : await sessions.create({ ...options, ...agentOptions, kind: 'chat', cwd: root.path, workspaceId: root.id, role: 'coordinator', atRoot: true, prompt: undefined });
@@ -543,14 +566,14 @@ export function createWorkRouting({ store, sessions, config }) {
     records[run.id] = run;
     run.owner = session.id;
     if (admission) bindMessage(admission, run, session, strategy, !blocked);
-    sessions.update(session.id, { ...(task && !blocked ? { taskId: task.id } : {}), ...(options.workflow ? { workflow: options.workflow } : {}), role: 'coordinator', atRoot: true, readOnly: true, approvalMode: agentOptions.approvalMode ?? routedApprovalMode(session.approvalMode),
+    sessions.update(session.id, { ...(task && !blocked && !investigating ? { taskId: task.id } : {}), ...(investigating && !blocked ? { investigationOnly: true } : {}), ...(options.workflow ? { workflow: options.workflow } : {}), role: 'coordinator', atRoot: true, readOnly: true, approvalMode: agentOptions.approvalMode ?? routedApprovalMode(session.approvalMode),
       delegatedApprovalMode: agentOptions.delegatedApprovalMode ?? (blocked ? options.approvalMode ?? current?.delegatedApprovalMode ?? null : null), routingId: run.id, workRoute: view(run) });
     checkpoint();
     if (!blocked && strategy !== 'direct') sessions.note(session.id, `WorkRun ${run.id}. ${reason}.`);
     let sent;
     if (blocked) {
-      const confirmed = memory?.choices.filter((choice) => choice.confirmed) ?? [];
-      if (confirmed.length >= 2) {
+      const confirmed = (memory?.choices ?? repairChoices).filter((choice) => choice.confirmed);
+      if (confirmed.length >= 2 || unspecificRepair) {
         const options = confirmed.map((choice) => ({
           label: choice.title, description: choice.workspaces.map((ws) => ws.name).join(', '), value: choice.sessionId,
         }));
@@ -558,16 +581,21 @@ export function createWorkRouting({ store, sessions, config }) {
         request.message ??= { sourceId: session.id, clientMessageId: randomUUID(), hash: key };
         request.targetId = session.id;
         run.selection = { input: delivery.displayText ? undefined : messageText, scope, displayText: delivery.displayText,
+          ...(confirmed.length ? {} : { exactTargetRequired: true }),
           clientMessageId: request.message.clientMessageId,
           choices: confirmed.map((choice, index) => ({ sessionId: choice.sessionId, runId: choice.runId,
             title: choice.title, label: options[index].label, workspaces: choice.workspaces })) };
-        const msg = sessions.openQuestion(session.id, 'Какую работу продолжить?', options, { source: 'routing', optional: true });
+        const prompt = confirmed.length ? 'Какую работу продолжить?' : 'Укажите ключ сохранённой задачи, ID чата или WorkRun для продолжения.';
+        const msg = sessions.openQuestion(session.id, prompt, options, { source: 'routing', optional: true });
         run.selection.questionId = msg.id;
         run.selection.turn = msg.turn;
         sessions.update(session.id, { workRoute: view(run) });
       } else sessions.note(session.id, reason + '.');
     } else {
-      sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user', text: strategy === 'direct' ? messageText : options.prompt ?? messageText });
+      const taskContext = investigating ? investigationTaskContext(task) : '';
+      sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
+        text: investigating || strategy === 'direct' ? messageText : options.prompt ?? messageText,
+        ...(taskContext ? { executionText: `${messageText}\n\n${taskContext}` } : {}) });
     }
     checkpoint();
     return { session, routing: view(run), delivery: sent };
@@ -588,14 +616,22 @@ export function createWorkRouting({ store, sessions, config }) {
     const text = answer?.trim() ?? '';
     const words = [...resumeTerms(text, 16)];
     const exact = selection.choices.filter((choice, index) => scope.sessionId === choice.sessionId || (scope.workRunId && scope.workRunId === choice.runId) ||
+      (scope.taskId && choice.taskId && findTask(scope.taskId.toUpperCase())?.id === choice.taskId) ||
       text === choice.sessionId || text === choice.label || text === String(index + 1));
     const matches = exact.length || /(?:^|\s)(?:не|not)(?=\s|$)/iu.test(text) ? exact : selection.choices.filter((choice) => {
       const relevant = resumeTerms([choice.title, ...choice.workspaces.map((item) => item.name)].join(' '));
       const requirements = store.resumeTerms(choice.sessionId);
       return words.length && words.every((word) => relevant.has(word) || requirements.has(word));
     });
-    if (matches.length !== 1) fail(422, 'Укажите один вариант из вопроса');
-    const choice = matches[0];
+    let choice = matches.length === 1 ? matches[0] : null;
+    const typedTarget = /^s_[0-9a-f]+$/i.test(text) ? { sessionId: text } :
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(text) ? { workRunId: text } :
+        findTask(text.toUpperCase()) ? { taskId: text } : {};
+    const openTarget = !choice && selection.exactTargetRequired && !selection.targetId
+      ? selectors('', { ...typedTarget, ...scope }) : null;
+    const exactTarget = openTarget && Number(!!openTarget.runId) + Number(!!openTarget.sessionId) + openTarget.taskIds.length === 1
+      ? openTarget : null;
+    if (!choice && !exactTarget) fail(422, 'Укажите один вариант из вопроса или точный ID существующей работы');
     const answerMessage = messageRequest(answer, scope, delivery);
     const withAnswerReceipt = (status) => {
       if (answerMessage && status.routingStatus === 'routed' && !findMessage(answerMessage.sourceId, answerMessage.clientMessageId)) {
@@ -615,8 +651,9 @@ export function createWorkRouting({ store, sessions, config }) {
       return Promise.resolve(withAnswerReceipt(status));
     }
     const other = choosing.get(run.id);
+    const selectionKey = choice?.sessionId ?? digest(exactTarget);
     if (other) {
-      if (other.targetId !== choice.sessionId) fail(409, 'Уже проверяется другой вариант');
+      if (other.targetId !== selectionKey) fail(409, 'Уже проверяется другой вариант');
       return other.result.then(withAnswerReceipt);
     }
     const result = Promise.resolve().then(async () => {
@@ -628,20 +665,32 @@ export function createWorkRouting({ store, sessions, config }) {
         : selection.input;
       const query = routeText(input, selection.displayText);
       const currentScope = selectors(query, selection.scope);
-      const candidate = candidates({ ...currentScope, sessionId: choice.sessionId }, null, true)
-        .find((item) => item.owner.id === choice.sessionId && (!item.run || item.run.rootId === root.id));
+      const inRoot = (item) => !item.run || item.run.rootId === root.id;
+      const resolved = exactTarget ? (await resolve({
+        ...exactTarget, workspaceIds: [...new Set([...currentScope.workspaceIds, ...exactTarget.workspaceIds])],
+      }, null)).filter(inRoot) : null;
+      if (resolved && resolved.length !== 1) fail(422, 'По этому ID нет одной существующей работы в выбранной области');
+      const candidate = resolved?.[0] ?? candidates({ ...currentScope, sessionId: choice.sessionId }, null, true)
+        .find((item) => item.owner.id === choice.sessionId && inRoot(item));
+      if (!choice) choice = { ...publicChoice(candidate), label: text || candidate.title };
       const workspaceIds = choice.workspaces.map((item) => item.id);
-      if (!candidate || (candidate.run?.id ?? candidate.plan?.id ?? null) !== choice.runId ||
+      if (!candidate || exactTarget && !candidate.ids.length || (candidate.run?.id ?? candidate.plan?.id ?? null) !== choice.runId ||
           candidate.ids.length !== workspaceIds.length || !workspaceIds.every((id) => candidate.ids.includes(id)) ||
           sessions.cliLive(choice.sessionId) || !await confirmedWorkspace(candidate)) {
         fail(409, 'Рабочее дерево выбранной работы больше не подтверждено');
       }
-      await runOpen(root, input, { approvalMode: session.approvalMode, selectedCandidate: candidate, answerMessage,
-        choiceLabel: choice.label },
-      selection.scope, session, request.key, { run, request }, { clientMessageId: selection.clientMessageId, displayText: selection.displayText });
+      if (exactTarget) selection.choices.push(choice);
+      try {
+        await runOpen(root, input, { approvalMode: session.approvalMode, selectedCandidate: candidate, answerMessage,
+          choiceLabel: choice.label },
+        selection.scope, session, request.key, { run, request }, { clientMessageId: selection.clientMessageId, displayText: selection.displayText });
+      } catch (error) {
+        if (exactTarget && !selection.targetId) selection.choices.pop();
+        throw error;
+      }
       return messageStatus({ run, request });
     }).finally(() => choosing.delete(run.id));
-    choosing.set(run.id, { targetId: choice.sessionId, result });
+    choosing.set(run.id, { targetId: selectionKey, result });
     return result;
   }
 

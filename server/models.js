@@ -51,8 +51,9 @@ export function parseModelIds(text, pattern = null) {
 export function parseCatalogue(text, context = null) {
   const answer = String(text).match(/Available models:\s*([^\n]+)/i)?.[1];
   if (!answer) return null;
-  const ids = answer.split(/[,;]/).map((s) => s.trim().replace(/\.$/, '')).filter((s) => s && /[A-Za-z]/.test(s) && /\d/.test(s) && s.includes('-'));
-  return ids.length ? ids.map((id) => (context ? { id, context } : { id })) : null;
+  const ids = answer.split(/[,;]/).map(s => s.trim().replace(/\.$/, ''));
+  if (ids.some(id => !/^[\w./-]+$/.test(id) || !/[A-Za-z]/.test(id) || !/\d/.test(id) || !id.includes('-'))) return null;
+  return ids.map(id => context ? { id, context } : { id });
 }
 
 /** The model `/models` marks as current: a `*` on its line (table row or list item), or the one named as default. */
@@ -81,12 +82,25 @@ const family = (id) => id.match(/^[A-Za-z]+/)?.[0].toLowerCase();
 export const baseId = (id) => String(id).toLowerCase().replace(/-\d+[km]$/i, ''); // "-262k" context suffix is optional
 const suffix = (id) => String(id).match(/-(\d+[km])$/i)?.[1] ?? null;
 
-/** The catalogue entry an id names: the same backend model with or without its context suffix ("X-262k" ≈ "X"). */
+/** Exact IDs win. A legacy bare/suffixed alias is safe only when the catalogue has one candidate. */
 export const catalogueHit = (ids, id) => {
-  if (!id) return null;
+  if (typeof id !== 'string' || !id) return null;
+  const entries = [...ids].filter(candidate => typeof candidate === 'string' && candidate);
+  const exact = entries.find(candidate => candidate.toLowerCase() === id.toLowerCase());
+  if (exact) return exact;
   const want = baseId(id);
-  return [...ids].find((k) => baseId(k) === want) ?? null;
+  const candidates = entries.filter(candidate => baseId(candidate) === want);
+  return candidates.length === 1 && (!suffix(id) || !suffix(candidates[0])) ? candidates[0] : null;
 };
+
+export function acpModelCatalogue(value) {
+  const { availableModels, currentModelId } = value || {};
+  if (!Array.isArray(availableModels) || !availableModels.length) return null;
+  const models = availableModels.map(m => ({ id: m?.modelId ?? m?.id }));
+  if (models.some(m => typeof m.id !== 'string' || !m.id.trim())) return null;
+  if (typeof currentModelId !== 'string' || !catalogueHit(models.map(m => m.id), currentModelId)) return null;
+  return { models, current: currentModelId ?? null };
+}
 
 /** Grades the harness knows (the review loop, the UI, agents.<id>.settings.agents.modelGrades). */
 export const GRADES = ['default', 'fast', 'strong', 'review', 'explore'];
@@ -165,7 +179,7 @@ export function resolveSubagentModel({ agentCfg = {}, wanted = null, grade = nul
     if (hit) return { model: hit, grade, note: null };
     if (!known.size) return { model: grades[grade], grade, note: null };
   }
-  if (fallback) return { model: catalogueHit(known, fallback) ?? fallback, grade: null, note: null };
+  if (fallback && (!known.size || catalogueHit(known, fallback))) return { model: catalogueHit(known, fallback) ?? fallback, grade: null, note: null };
   for (const g of GRADES) {
     if (!grades[g]) continue;
     const hit = model(g);
@@ -180,7 +194,7 @@ export function resolveSubagentModel({ agentCfg = {}, wanted = null, grade = nul
  */
 export function scanModelRefs(patterns, models) {
   const families = new Set(models.map((m) => family(m.id)).filter(Boolean));
-  const discovered = models.some((m) => m.available !== null) ? new Set(models.filter((m) => m.available).map((m) => baseId(m.id))) : null;
+  const discovered = models.some((m) => m.available !== null) ? new Set(models.filter((m) => m.available).map((m) => m.id)) : null;
   const refs = [];
   for (const file of (Array.isArray(patterns) ? patterns : []).flatMap(globFiles)) {
     let text;
@@ -189,14 +203,16 @@ export function scanModelRefs(patterns, models) {
     const declared = front.match(/^model:\s*["']?([^"'\r\n#]+?)["']?\s*$/m)?.[1];
     const ids = new Set(declared && /\d/.test(declared) ? [declared] : []);
     for (const { id } of parseModelIds(text)) if (families.has(family(id))) ids.add(id);
-    for (const model of ids) refs.push({ file, model, available: discovered ? discovered.has(baseId(model)) : null });
+    for (const model of ids) refs.push({ file, model, available: discovered ? !!catalogueHit(discovered, model) : null });
   }
   return refs;
 }
 
-export function createModelCatalog({ config, store, getUrl }) {
+export function createModelCatalog({ config, store, getUrl, onChange = () => {} }) {
   const db = store.db;
   const inflight = new Map(); // agentId -> { promise, handle }
+  const applied = new Map();
+  let sequence = 0;
   const meta = (agent) => db.agentMeta[agent] || {}; // reads never create entries
   const maxAgeMs = (agent) => (config.agents[agent]?.modelsDiscovery?.maxAgeHours ?? 24) * 3600000;
   /** Discovery's own wait for the CLI's first word, longer than a chat's: a cold start with every user MCP server on a
@@ -206,26 +222,99 @@ export function createModelCatalog({ config, store, getUrl }) {
     return a.modelsDiscovery?.timeoutMs || Math.max(300000, 2 * (a.firstEventTimeoutMs || launchers[a.launcher]?.defaults.firstEventTimeoutMs || 30000));
   };
 
-  function save(agent, catalog) {
-    db.agentMeta[agent] = { ...db.agentMeta[agent], catalog };
+  function save(agent, ticket, update) {
+    if (ticket < (applied.get(agent) ?? 0)) return false;
+    applied.set(agent, ticket);
+    const previous = meta(agent).catalog;
+    const revision = Math.max(Date.now(), (previous?.revision || 0) + 1);
+    const next = { ...update(previous, revision), revision };
+    db.agentMeta[agent] = { ...db.agentMeta[agent], catalog: next };
     store.save();
+    onChange(agent, next.change?.id !== previous?.change?.id ? next.change : null);
+    return true;
+  }
+
+  function missingAssignments(agent, ids) {
+    const cfg = config.agents[agent];
+    const assignments = Object.entries(cfg?.settings?.agents?.modelGrades || {});
+    if (cfg?.model && cfg.model !== cfg.settings?.agents?.modelGrades?.default) assignments.push(['default', cfg.model]);
+    return assignments.flatMap(([grade, id]) => id && !catalogueHit(ids, id) ? [{ grade, id }] : []);
+  }
+
+  function catalogueChange(agent, revision, previous, missing, fallback, at, added = [], removed = []) {
+    const unreported = missing.filter(entry => !(previous?.missingAssignments || [])
+      .some(old => old.grade === entry.grade && old.id === entry.id));
+    if (!added.length && !removed.length && !unreported.length) return previous?.change;
+    return { id: `${agent}:${revision}`, added, removed, affectedGrades: [...new Set(unreported.map(entry => entry.grade))],
+      ...(unreported.length ? { missing: unreported } : {}), ...(fallback ? { fallback } : {}), at };
+  }
+
+  function accept(agent, ticket, { models, current }, source = 'new') {
+    if (!Array.isArray(models) || !models.length || models.some(m => typeof m?.id !== 'string' || !m.id.trim())) return false;
+    return save(agent, ticket, (previous, revision) => {
+      const list = models.map(m => m.id);
+      const old = previous?.models || [];
+      const oldList = old.map(m => m.id);
+      const matches = (id, from, to) => {
+        const other = catalogueHit(to, id);
+        return other && catalogueHit(from, other)?.toLowerCase() === id.toLowerCase();
+      };
+      const added = old.length ? list.filter(id => !matches(id, list, oldList)) : [];
+      const removed = oldList.filter(id => !matches(id, oldList, list));
+      const missing = missingAssignments(agent, list);
+      const fallback = catalogueHit(list, source === 'new' && current ? current : previous?.providerDefault);
+      const at = Date.now();
+      const change = catalogueChange(agent, revision, previous, missing, fallback, at, added, removed);
+      const previousWindows = new Map(old.map(m => [m.id, m.context ?? suffix(m.id)]));
+      return {
+        models: models.map(m => {
+          const previousId = matches(m.id, list, oldList) ? catalogueHit(oldList, m.id) : null;
+          const context = m.context ?? suffix(m.id) ?? previousWindows.get(previousId);
+          return context ? { ...m, context } : m;
+        }),
+        at, current: catalogueHit(list, current ?? previous?.current), providerDefault: fallback, change, missingAssignments: missing,
+        retired: [...new Set([...(previous?.retired || []), ...removed])].filter(id => !catalogueHit(list, id)).slice(-256),
+      };
+    });
+  }
+
+  function assess(agent) {
+    const previous = meta(agent).catalog;
+    if (!previous?.at || !previous.models?.length) return;
+    const missing = missingAssignments(agent, previous.models.map(m => m.id));
+    if (JSON.stringify(previous.missingAssignments || []) === JSON.stringify(missing)) return;
+    save(agent, applied.get(agent) ?? 0, (current, revision) => ({ ...current, missingAssignments: missing,
+      change: catalogueChange(agent, revision, current, missing, current.providerDefault, Date.now()) }));
+  }
+
+  function observe(agent, source) {
+    const ticket = ++sequence;
+    return (catalogue) => {
+      const observed = acpModelCatalogue(catalogue);
+      return !!observed && accept(agent, ticket, observed, source);
+    };
   }
 
   async function run(agent, entry) {
     const agentCfg = config.agents[agent] || fail(404, `агент ${agent} не найден`);
     const md = agentCfg.modelsDiscovery;
     if (!md?.prompt) fail(400, `не настроен agents.${agent}.modelsDiscovery.prompt`);
-    const prompt = agentCfg.launcher === 'gigacode' && md.prompt === '/models' && !md.pattern ? `/model ${UNKNOWN_MODEL_ID}` : md.prompt;
-    const parseList = (text) => parseCatalogue(text) ?? (prompt === `/model ${UNKNOWN_MODEL_ID}` && !md.pattern ? [] : parseModelIds(text, md.pattern));
-    const prev = meta(agent).catalog;
+    const giga = agentCfg.launcher === 'gigacode';
+    const prompt = giga ? `/model ${UNKNOWN_MODEL_ID}` : md.prompt;
+    const parseList = (text) => parseCatalogue(text) ?? (giga ? [] : parseModelIds(text, md.pattern));
+    const { ticket } = entry;
+    const failed = (error, timedOut = false) => save(agent, ticket, previous => ({
+      ...previous, models: previous?.models || [], at: previous?.at ?? null, error, timedOut, errorAt: Date.now(),
+    }));
     try {
       const launcher = launchers[agentCfg.launcher] || fail(400, `неизвестный лаунчер «${agentCfg.launcher}»`);
-      const known = (catalog) => save(agent, { models: catalog.models, at: Date.now(), current: catalog.current ?? prev?.current ?? null });
+      const known = (catalog) => accept(agent, ticket, catalog);
       if (acpPrompt) {
         // a warm ACP process answers in a hidden session: no extra cold start of the CLI and its MCP servers, and its
         // session/new already names the catalogue (acpPrompt gives that list without any ask; null — no warm process).
         // An ask that comes back as prose (26.11 has no /models) keeps the catalogue the session named.
         const answer = await acpPrompt(agent, prompt).catch(() => null);
+        if (ticket < (applied.get(agent) ?? 0)) return;
         if (answer) {
           const found = answer.models?.length ? answer.models : parseList(answer);
           if (found?.length) return known({ models: found, current: answer.current ?? parseCurrentModel(answer) });
@@ -243,19 +332,19 @@ export function createModelCatalog({ config, store, getUrl }) {
         });
         // a CLI where /models is not a command handed the text to the model: its answer names no catalogue (26.11+)
         const text = out.resultText || out.text;
-        const models = parseList(text);
-        if (models.length) return known({ models, current: parseCurrentModel(text) });
         res = out.res;
         if (res.timedOut) break;
+        const models = parseList(text);
+        if (models.length) return known({ models, current: parseCurrentModel(text) });
       }
       // a timeout is a busy machine, not a broken CLI: said as such, and tried again sooner (ensureFresh)
-      if (res.timedOut) return save(agent, { models: prev?.models || [], at: prev?.at ?? null, error: `CLI не ответил за ${Math.round(timeoutMs / 1000)} с`, timedOut: true, errorAt: Date.now() });
+      if (res.timedOut) return failed(`CLI не ответил за ${Math.round(timeoutMs / 1000)} с`, true);
       // stderr warnings («MCP server(s) failed to start: java-lsp») are not why no model ids came back
       const stderr = res.stderrTail.trim().split('\n').filter((l) => l.trim() && !/^\s*Warning:/i.test(l)).slice(-3).join(' ');
       const why = (res.error && !/^\s*Warning:/i.test(res.error) ? res.error : null) || stderr || 'в ответе нет id моделей';
-      save(agent, { models: prev?.models || [], at: prev?.at ?? null, error: why.slice(0, 500), errorAt: Date.now() });
+      failed(why.slice(0, 500));
     } catch (e) {
-      save(agent, { models: prev?.models || [], at: prev?.at ?? null, error: e.message, errorAt: Date.now() });
+      failed(e.message);
     }
   }
 
@@ -263,7 +352,7 @@ export function createModelCatalog({ config, store, getUrl }) {
 
   function discover(agent) {
     if (!inflight.has(agent)) {
-      const entry = { handle: null };
+      const entry = { handle: null, ticket: ++sequence };
       inflight.set(agent, entry); // before run(): it records its process handle synchronously
       entry.promise = run(agent, entry).finally(() => inflight.delete(agent));
     }
@@ -278,14 +367,15 @@ export function createModelCatalog({ config, store, getUrl }) {
   /** Lazy refresh: starts a background discovery when the catalogue is missing/stale (failures wait maxAge too). */
   function ensureFresh(agent) {
     const a = config.agents[agent];
-    if (!a || a.enabled === false || !a.modelsDiscovery?.prompt || inflight.has(agent)) return;
+    if (!a || a.enabled === false || !a.modelsDiscovery?.prompt) return;
     // tests (test/helpers.js): never start a real CLI in the background — on a machine with GigaCode installed every
     // test server opened a browser login for it
     if (process.env.HARNESS_TEST_NO_REAL_CLI && a.launcher !== 'mock') return;
+    if (inflight.has(agent)) return inflight.get(agent).promise.catch(() => {});
     const c = meta(agent).catalog;
     const last = Math.max(c?.at || 0, c?.errorAt || 0);
     const wait = c?.error ? Math.min(maxAgeMs(agent), RETRY_MS) : maxAgeMs(agent); // «повторю позже»
-    if (!c || Date.now() - last > wait) discover(agent).catch(() => {});
+    if (!c || Date.now() - last > wait) return discover(agent).catch(() => {});
   }
 
   /** Config entries (order, labels) + discovered + seen, deduped; available = in a successful discovery (null = unknown). */
@@ -298,29 +388,38 @@ export function createModelCatalog({ config, store, getUrl }) {
     const a = config.agents[agent] || {};
     const m = meta(agent);
     const discovered = m.catalog?.at ? m.catalog.models : null;
-    const known = discovered && new Set(discovered.map((x) => baseId(x.id)));
-    const byBase = new Map();
-    const add = (entry, fromConfig = false) => {
-      const key = baseId(entry.id);
-      const cur = byBase.get(key);
-      if (!cur) return void byBase.set(key, { ...entry, ...(entry.context || !suffix(entry.id) ? {} : { context: suffix(entry.id) }) });
-      if (!fromConfig && (entry.context || suffix(entry.id))) cur.context = entry.context || suffix(entry.id); // the backend knows best
+    const known = discovered && new Set(discovered.map(x => x.id));
+    const entries = new Map();
+    const add = (entry, configured = false) => {
+      const hit = known && catalogueHit(known, entry.id);
+      const id = hit || entry.id;
+      const key = id.toLowerCase();
+      const current = entries.get(key);
+      const reported = hit && discovered.find(m => m.id === hit);
+      const knownContext = reported?.context ?? (hit ? suffix(id) : null);
+      const configuredContext = configured ? entry.context ?? suffix(entry.id) : null;
+      const context = knownContext ?? configuredContext ?? suffix(id);
+      const contextSource = knownContext || (!configuredContext && context) ? 'known' : context ? 'configured' : null;
+      if (!current) {
+        const { context: _context, ...fields } = entry;
+        entries.set(key, { ...fields, id, ...(context ? { context, contextSource } : {}), available: known ? !!hit : null });
+      } else if (context && !current.context) {
+        current.context = context;
+        current.contextSource = contextSource;
+      }
     };
     for (const e of a.models || []) add(e, true);
     for (const e of m.catalog?.models || []) add(e);
+    for (const id of m.catalog?.retired || []) add({ id });
     for (const id of m.models || []) add({ id });
-    return [...byBase.values()].map((e) => ({ ...e, available: known ? known.has(baseId(e.id)) : null }));
+    return [...entries.values()];
   }
 
-  /** Models known to be unavailable (fresh successful discovery only); `has()` matches with or without the suffix.
-   *  The model the agent is configured with is never reported missing: a bare context suffix (`X-262k` vs `X`) is the
-   *  same backend model, and hiding it would silently switch the agent to something else. */
+  /** Models known to be unavailable (fresh successful discovery only), with or without the context suffix. */
   function unavailable(agent) {
-    const selected = config.agents[agent]?.model;
-    const gone = isFresh(agent)
-      ? new Set(merged(agent).filter((e) => e.available === false && e.id !== selected).map((e) => baseId(e.id)))
-      : new Set();
-    return { has: (id) => !!id && gone.has(baseId(id)), size: gone.size };
+    const available = known(agent);
+    return { has: (id) => !!id && !!available.size && !catalogueHit(available, id),
+      size: available.size ? merged(agent).filter(e => e.available === false).length : 0 };
   }
 
   /** Ids a fresh successful discovery lists (empty: never discovered — nothing can be called missing). */
@@ -335,10 +434,16 @@ export function createModelCatalog({ config, store, getUrl }) {
     const cfg = config.agents[agent] || {};
     const grades = cfg.settings?.agents?.modelGrades || {};
     const chosen = sessionModel ? (GRADES.includes(sessionModel) ? grades[sessionModel] : sessionModel) : null;
-    return chosen || grades.default || cfg.model || defaultModelOf(cfg) || null;
+    const requested = chosen || cfg.model || grades.default || defaultModelOf(cfg) || null;
+    const ids = known(agent);
+    return catalogueHit(ids, requested) || (sessionModel || !ids.size ? requested :
+      catalogueHit(ids, grades.default) || catalogueHit(ids, meta(agent).catalog?.providerDefault));
   }
 
   return {
+    observe,
+    assess,
+    current: (agent) => meta(agent).catalog?.providerDefault ?? null,
     useAcp(fn) {
       acpPrompt = fn;
     },
@@ -351,7 +456,7 @@ export function createModelCatalog({ config, store, getUrl }) {
     isFresh,
     info: (agent) => {
       const c = meta(agent).catalog;
-      return { at: c?.at ?? null, error: c?.error ?? null, timedOut: !!(c?.error && c.timedOut), running: inflight.has(agent) };
+      return { at: c?.at ?? null, revision: c?.revision ?? 0, change: c?.change ?? null, error: c?.error ?? null, timedOut: !!(c?.error && c.timedOut), running: inflight.has(agent) };
     },
     /** Stops discovery runs (they are ours, not user turns) and waits for them, so the data dir is released. */
     async close() {

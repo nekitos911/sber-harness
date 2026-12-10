@@ -9,6 +9,7 @@ import { CODE_ROOT, loadConfig } from '../server/config.js';
 import { git } from '../server/git.js';
 import { runMcpNames } from '../server/launchers.js';
 import { killTree, sameProcess, spawnOptions } from '../server/runner.js';
+import { runSmoke } from './agent-smoke-case.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const OUTPUT = new Set(['assistant', 'thought', 'tool', 'question', 'permission']);
@@ -269,7 +270,7 @@ async function main() {
     process.on('message', async (msg) => {
       if (msg.cancel) { cancelled.abort(); return; }
       try {
-        const result = await runCase(msg, cancelled.signal);
+        const result = await (msg.smoke ? runSmoke(msg, cancelled.signal) : runCase(msg, cancelled.signal));
         if (process.connected) process.send({ result });
       } catch {
         if (process.connected) process.send({ result: { mode: msg.live ? 'live' : 'mock', planned: msg.count, error: 'setup', cleanup: 'unconfirmed' } });
@@ -277,12 +278,14 @@ async function main() {
     });
   } else {
     const args = process.argv.slice(2);
-    if (args.length && (args.length !== 1 || args[0] !== '--live')) {
-      console.error('Usage: node scripts/agent-load-check.mjs [--live]');
+    const smoke = args.length === 1 && args[0] === '--smoke' || args.length === 2 && args[0] === '--smoke-live';
+    if (!smoke && args.length && (args.length !== 1 || args[0] !== '--live')) {
+      console.error('Usage: node scripts/agent-load-check.mjs [--live | --smoke | --smoke-live <authorized-temp-profile>]');
       process.exitCode = 2;
     } else {
-      const live = args[0] === '--live';
-      const cases = live ? [{ live, count: 5, timeoutMs: 120000 }] :
+      const live = args[0] === '--live' || args[0] === '--smoke-live';
+      const cases = smoke ? [{ smoke, live, profile: args[1], count: 4, transport: 'acp', timeoutMs: live ? 150000 : 35000 }] :
+        live ? [{ live, count: 5, timeoutMs: 120000 }] :
         ['headless', 'acp'].flatMap((transport) => [1, 5, 10].map((count) => ({ live, transport, count, timeoutMs: 35000 })));
       const temp = await fs.realpath(os.tmpdir());
       const prefix = 'harness-agent-load-';

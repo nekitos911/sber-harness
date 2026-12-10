@@ -132,6 +132,12 @@ test('scheduler collects two verified writers, checks the detached result and re
   assert.ok(!gitIn(repo, 'for-each-ref', '--format=%(refname)').includes('integration-'));
   assert.ok(fs.existsSync(path.join(cwd, 'new-name.txt')) && fs.existsSync(path.join(cwd, 'new-file.txt')));
   assert.deepEqual(runs.filter((check) => check.combined), [{ cwd, combined: true }]);
+  h.srv.flush();
+  const persisted = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8'));
+  const receipt = Object.values(persisted.orchestrationPlans).find((plan) => plan.owner === owner).nodes[2].evidence.checks[0];
+  const snapshot = await candidateEvidence(cwd);
+  assert.deepEqual([receipt.cwd, receipt.head, receipt.fingerprint, receipt.code], [cwd, snapshot.head, snapshot.fingerprint, 0]);
+  assert.match(receipt.commandDigest, /^[a-f0-9]{64}$/);
   assert.equal((await runStatus()).nodes[2].checkpoints[0].cwd, cwd);
   assert.equal((await submit()).body.nodes[2].integrationPath, cwd);
 

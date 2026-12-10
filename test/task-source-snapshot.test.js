@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { readIssueSnapshot } from '../server/integrations/tasks.js';
-import { makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/onework.sbertrack_getIssue.json', import.meta.url), 'utf8'));
 const config = { integrations: { tasks: { enabled: true, server: 'onework', format: 'onework-markdown',
@@ -13,7 +13,10 @@ test('снимок OneWork читает реальную форму и отли�
   const calls = [];
   const issue = structuredClone(fixture);
   issue.content[0].text = issue.content[0].text.replace('### Attributes', 'Дополнение: [SDD](https://wiki.example/sdd).\n\n### Attributes') +
-    '\n\n**Материалы СА** (`specification`, text)\n  Утверждено;https://wiki.example/sa';
+    '\n\n**Материалы СА** (`specification`, text)\n  Утверждено;https://wiki.example/sa' +
+    '\n\n**Справочные ссылки** (`docs`, text)\n  https://wiki.example/background' +
+    '\n\n**Внешние ссылки** (`misc`, text)\n  https://wiki.example/undecided';
+  issue.content[0].text = issue.content[0].text.replace('Дополнение:', 'Замечания [тут](https://wiki.example/context).\n\nДополнение:');
   const mcp = { callReadTool: async (_, name, args) => {
     calls.push({ name, args });
     return name === 'sbertrack_getIssue' ? issue : { content: [{ type: 'text', text: 'PROJ-14904 **relates** -> PROJ-20000' }] };
@@ -28,12 +31,108 @@ test('снимок OneWork читает реальную форму и отли�
     ['sa', 'https://wiki.example/sa', 'discovered'],
     ['sdd', 'https://wiki.example/sdd', 'discovered'],
   ]);
-  assert.equal(snapshot.referenceLinks.find(({ url }) => url === 'https://wiki.example/spec-14904')?.status, 'not-applicable');
+  assert.equal(snapshot.referenceLinks.find(({ url }) => url === 'https://wiki.example/spec-14904')?.status, 'potential');
+  assert.equal(snapshot.referenceLinks.find(({ url }) => url === 'https://wiki.example/undecided')?.status, 'unknown');
+  assert.equal(snapshot.referenceLinks.find(({ url }) => url === 'https://wiki.example/context')?.status, 'potential');
+  assert.equal(snapshot.referenceLinks.find(({ url }) => url === 'https://wiki.example/background')?.status, 'reference');
   assert.deepEqual(calls.map(({ name }) => name), ['sbertrack_getIssue', 'sbertrack_listLinks']);
   issue.content[0].text = issue.content[0].text.replace('development', 'qa').replace('/sdd)', '/renewed-sdd)');
   const fresh = await readIssueSnapshot({ config, mcp, ref: snapshot.key });
   assert.equal(fresh.fields.Status, 'qa');
   assert.ok(fresh.documentSources.some(({ path }) => path.endsWith('/renewed-sdd')));
+});
+
+test('OneWork, штатное чтение одной ссылки, задача только с СА и блокировка неразрешённого противоречия', async (t) => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'service'));
+  const sa = 'https://wiki.example/team/573';
+  const optional = 'https://wiki.example/reference/auth';
+  const untouched = 'https://wiki.example/team/other';
+  const excluded = 'https://wiki.example/team/unrelated';
+  const issueURL = 'https://tracker.example/swtr/units/all/unit/PROJ-14904';
+  const issue = structuredClone(fixture);
+  issue.content[0].text = issue.content[0].text.replace('https://wiki.example/spec-14904', sa)
+    .replace('### Attributes', `Контекст: [ещё одна ссылка](${untouched}).\n\n### Attributes`) +
+    `\n\n**Справочные ссылки** (\u0060docs\u0060, text)\n  ${optional}` +
+    `\n\n**Ссылки вне области** (\u0060unrelated\u0060, text)\n  ${excluded}`;
+  const put = (file, value) => fs.writeFileSync(path.join(temp, file), JSON.stringify(value));
+  put('onework.sbertrack_getIssue.PROJ-14904.json', issue);
+  put('onework.sbertrack_listLinks.json', { content: [{ type: 'text', text: '' }] });
+  put('docs.read_document.json', { address: sa, status: 'read', contentType: 'text/markdown', body: '## Критерии приёмки\n1. TTL кэша должен быть 30 секунд' });
+  put('reference.read_document.json', { address: optional, status: 'read', body: '# Access Denied\nThis page requires a project account.' });
+  const shim = path.join(temp, 'giga.cmd');
+  fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'aa'.repeat(32) + '"\n');
+  fs.chmodSync(shim, 0o755);
+  const log = path.join(temp, 'calls.ndjson');
+  const mcpServers = Object.fromEntries(['onework', 'docs', 'reference'].map((name) => [name, { transport: 'stdio', command: process.execPath,
+    args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', temp, '--server', name], env: { MOCK_MCP_LOG: log } }]));
+  const h = await startTestServer({ workspaces: { root: temp, repos: ['service'] }, defaultAgent: 'fixture', mcpServers,
+    integrations: { ...config.integrations, documentReaders: [
+      { enabled: true, server: 'docs', urlPrefix: 'https://wiki.example/team' },
+      { enabled: true, server: 'reference', urlPrefix: 'https://wiki.example/reference' },
+    ] }, agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.resolve('scripts/mock-agent.js'), approvalMode: 'default' } },
+  });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const state = () => h.api('GET', '/api/state').then((r) => r.body);
+  const workspaceId = (await state()).workspaces.find((item) => item.path === repo).id;
+  const started = await h.api('POST', '/api/handoff', { input: 'Сделай задачу ' + issueURL, workspaceId, agent: 'fixture' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const id = started.body.session.id;
+  const tool = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const info = () => h.api('GET', `/api/sessions/${id}/workflow`).then((out) => out.body);
+  const idle = (sid) => waitFor(async () => {
+    const item = (await state()).sessions.find((s) => s.id === sid);
+    return item?.nativeWorkflow?.revision && item.turnCount && item.status !== 'running' && !item.turnClosing;
+  }, { what: 'initial provider turn to release its read scope' });
+  await idle(id);
+  assert.equal((await info()).sources.find(({ path }) => path === sa).classification, 'potential');
+  assert.equal((await tool('workflow_read_source', { kind: 'document', address: 'https://wiki.example/team/outside' })).status, 403);
+  assert.equal((await info()).sources.find(({ path }) => path === excluded).classification, 'not-applicable');
+  assert.equal((await tool('workflow_read_source', { kind: 'document', address: excluded })).status, 403);
+  const loaded = await tool('workflow_read_source', { kind: 'document', address: sa });
+  assert.equal(loaded.status, 200, JSON.stringify(loaded.body));
+  assert.equal(loaded.body.status, 'read');
+  assert.equal(loaded.body.address, sa);
+  const missing = await tool('workflow_read_source', { kind: 'document', address: optional });
+  assert.equal(missing.body.status, 'unavailable', JSON.stringify(missing.body));
+  const args = { sources: [{ kind: 'sa', path: sa }, { kind: 'sdd', path: optional }], criteria: ['Сохранить поведение кэша'] };
+  const prepared = await tool('workflow_prepare', args);
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.ok(prepared.body.requirements.some(({ text }) => text === 'TTL кэша должен быть 30 секунд'));
+  assert.equal(prepared.body.needsChange, undefined);
+  assert.equal(prepared.body.auditRequired, undefined);
+  const details = await info();
+  assert.equal(details.sources.find(({ path }) => path === sa).classification, 'required');
+  assert.equal(details.sources.find(({ path }) => path === sa).observedAt, loaded.body.readAt);
+  assert.match(details.sources.find(({ path }) => path === sa).digest, /^[a-f0-9]{64}$/);
+  assert.equal(details.sources.find(({ path }) => path === optional).status, 'unavailable');
+  assert.equal(details.sources.find(({ path }) => path === optional).required, false);
+
+  const sent = await h.api('POST', `/api/sessions/${id}/messages`, { text: 'Уточни расхождение: в постановке TTL 60 секунд, а в СА 30.' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  await waitFor(async () => (await info()).revision > details.revision);
+  const stale = await tool('workflow_prepare', args);
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.match(stale.body.error, /свежий успешный|другому адресу, задаче или ревизии/);
+  const conflict = await tool('workflow_prepare', { ...args, conflict: 'В постановке TTL 60 секунд, а в СА 30' });
+  assert.equal(conflict.status, 200, JSON.stringify(conflict.body));
+  assert.equal((await tool('workflow_prepare', args)).status, 409);
+
+  const analysis = await h.api('POST', '/api/handoff', { input: 'Исследуй задачу ' + issueURL, workspaceId, agent: 'fixture' });
+  assert.equal(analysis.status, 200, JSON.stringify(analysis.body));
+  const analyst = analysis.body.session;
+  assert.equal(analyst.workflow.documentAction, 'analyse');
+  assert.equal(analyst.taskId, null);
+  const analyze = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': analyst.id });
+  await idle(analyst.id);
+  const analysisRead = await analyze('workflow_read_source', { kind: 'document', address: sa });
+  assert.equal(analysisRead.body.status, 'read', JSON.stringify(analysisRead.body));
+  assert.equal((await analyze('write_sdd_document', { path: 'docs/analysis.md', content: '# Findings' })).status, 403);
+  const analystSources = (await h.api('GET', `/api/sessions/${analyst.id}/workflow`)).body.sources;
+  assert.equal(analystSources.find((item) => item.path === sa).status, 'read', JSON.stringify(analystSources));
+  const reads = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(({ tool }) => tool === 'read_document');
+  assert.deepEqual(reads.map(({ args }) => args.url), [sa, optional, sa]);
+  assert.equal(gitIn(repo, 'status', '--porcelain'), '');
 });
 
 test('чужая карточка в ответе MCP не подтверждает источник задачи', async () => {

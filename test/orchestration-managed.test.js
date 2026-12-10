@@ -270,3 +270,21 @@ test('ACP recovery keeps the plan attempt and fences mutation until reconciliati
     assert.equal((await h.api('POST', '/api/sessions/' + workerId + '/continue-in-new-chat', { branch: true })).status, 400);
   } finally { await h.close(); rmrf(root); }
 });
+
+test('a new repository without configured checks does not fail solely because the setting is empty', async t => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'fresh'));
+  const h = await startTestServer({ workspaces: { repos: [repo] } });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const ws = (await state()).workspaces.find((w) => w.isGit);
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
+  const headers = { 'x-harness-session': owner };
+  const accepted = await h.api('POST', '/api/agent/submit_plan', { nodes: [{ id: 'writer', goal: '#done verified', access: 'write', workspaceId: ws.id, acceptance: ['Keep TTL'] }] }, headers);
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  const worker = await waitFor(async () => (await state()).sessions.find((s) => s.parentId === owner && s.plan));
+  await h.api('POST', '/api/agent/worker_done', { status: 'done', attemptId: worker.plan.attemptId, criteria: ['Keep TTL'], summary: 'Claim' }, { 'x-harness-session': worker.id });
+  const plan = (await h.api('POST', '/api/agent/plan_status', {}, headers)).body;
+  assert.doesNotMatch(plan.nodes[0].reason ?? '', /не настроена обязательная проверка/);
+  assert.notEqual(plan.nodes[0].state, 'accepted', 'a prose-only claim has no evidence');
+});

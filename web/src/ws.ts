@@ -6,6 +6,7 @@ import { StreamBatch } from './lib/streamBatch'
 import { stateAgents } from './lib/apiShapes'
 import { isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
 import { applyJobEvent } from './lib/jobs'
+import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/agents'
 import { loadRecovery } from './lib/recovery'
 import { normalizePlans, sddKey } from './lib/sdd'
 import type { AppState, ClientEvent, Message, ServerEvent, Session, SubAgent, Worktree } from './types'
@@ -81,7 +82,10 @@ export function connect() {
       if (socket !== ws) return
       if (cursor < 0) { ws.close(4101, 'state unavailable'); return }
       retry = 0
-      for (const ev of duringSnapshot ?? []) if (ev.seq === undefined || ev.seq > cursor) queue(ev)
+      for (const ev of duringSnapshot ?? []) {
+        if (ev.t === 'agent.models') apply(ev)
+        else if (ev.seq === undefined || ev.seq > cursor) queue(ev)
+      }
       duringSnapshot = null
       if (cursor >= 0 && restarted) toast('Сервер перезапущен — всё восстановлено', 'ok')
       if (cursor >= 0) void loadRecovery()
@@ -97,12 +101,13 @@ export function connect() {
       send({ t: 'streams.limit', ids: [...new Set([...Object.keys(getState().messages), ...loading.keys()])] })
       return
     }
-    if (duringSnapshot && ['task', 'task.del', 'session', 'session.del', 'notify', 'workspaces', 'tracker.sync'].includes(ev.t)) {
+    if (duringSnapshot && ['task', 'task.del', 'session', 'session.del', 'notify', 'workspaces', 'tracker.sync', 'agent.models'].includes(ev.t)) {
       if (duringSnapshot.length >= 4096) { ws.close(4102, 'state resync'); return }
       duringSnapshot.push(ev)
       return
     }
-    queue(ev)
+    if (ev.t === 'agent.models') apply(ev)
+    else queue(ev)
   }
   ws.onclose = () => {
     if (socket !== ws) return
@@ -150,19 +155,27 @@ async function refreshState(ws: WebSocket): Promise<number> {
     const sessions = arr(st.sessions)
     const liveIds = new Set(sessions.map((s) => s.id))
     const workspaces = arr(st.workspaces)
-    setState((s) => ({
-      loaded: true,
-      defaultProjectsDir: st.defaultProjectsDir,
-      tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
-      agents: stateAgents(st.agents), defaultAgent: st.defaultAgent ?? null,
-      shell: st.shell?.command ?? '', integrations: st.integrations ?? { tasks: false, pr: false },
-      features: Array.isArray(st.features) ? st.features : [],
-      version: st.version ?? null,
-      recentFolders: arr(st.recentFolders),
-      messages: Object.fromEntries(Object.entries(s.messages).filter(([id]) => liveIds.has(id))),
-      transcripts: Object.fromEntries(Object.entries(s.transcripts).filter(([id]) => liveIds.has(id))),
-      ...reconcileTabs({ ...s, workspaces }, sessions),
-    }))
+    setState((s) => {
+      const agents = mergeAgentSnapshot(s.agents, stateAgents(st.agents))
+      const agentMeta = { ...s.agentMeta }
+      for (const agent of agents) {
+        const saved = agentMeta[agent.id]
+        if (saved) agentMeta[agent.id] = updateCatalogMeta(saved, agent)
+      }
+      return {
+        loaded: true,
+        defaultProjectsDir: st.defaultProjectsDir,
+        tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
+        agents, agentMeta, defaultAgent: st.defaultAgent ?? null,
+        shell: st.shell?.command ?? '', integrations: st.integrations ?? { tasks: false, pr: false },
+        features: Array.isArray(st.features) ? st.features : [],
+        version: st.version ?? null,
+        recentFolders: arr(st.recentFolders),
+        messages: Object.fromEntries(Object.entries(s.messages).filter(([id]) => liveIds.has(id))),
+        transcripts: Object.fromEntries(Object.entries(s.transcripts).filter(([id]) => liveIds.has(id))),
+        ...reconcileTabs({ ...s, workspaces }, sessions),
+      }
+    })
     // Messages may have been missed while disconnected: reload the transcripts we hold.
     for (const id of recentTranscripts) if (!liveIds.has(id)) recentTranscripts.delete(id)
     const reload = new Set([...Object.keys(getState().messages), ...reloadAfterDisconnect])
@@ -421,6 +434,9 @@ function apply(ev: Frame) {
     case 'notify':
       if (!getState().notifications.some((n) => n.id === ev.n.id)) desktopNotify(ev.n)
       setState((s) => ({ notifications: upsert(s.notifications, ev.n) }))
+      break
+    case 'agent.models':
+      applyAgentCatalog(ev.agent, ev)
       break
     case 'workspaces':
       setState({ workspaces: ev.workspaces })

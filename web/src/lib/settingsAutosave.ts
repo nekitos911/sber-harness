@@ -2,14 +2,16 @@ import { useSyncExternalStore } from 'react'
 import { api } from '../api'
 import { getState, setState } from '../store'
 import type { Settings } from '../types'
-import { loadDraft, saveDraft } from './draft'
+import { loadSettingsDraft, saveSettingsDraft } from './settingsDraft'
 import { createSettingsQueue, equal, fieldValue, fields, withField, type Edit } from './settingsQueue'
 
-const KEY = 'settings-autosave'
 const listeners = new Set<() => void>()
 let snapshot = { edits: [] as Edit[], saving: false, savedAt: 0 }
 let loading: Promise<Settings> | undefined
 let revision = 0
+const storage = (kind: 'sessionStorage' | 'localStorage') => {
+  try { return window[kind] } catch { return undefined }
+}
 
 const queue = createSettingsQueue(async (edit) => {
   const base = getState().settings
@@ -27,12 +29,13 @@ const queue = createSettingsQueue(async (edit) => {
   }
   revision++
   setState({ settings, defaultAgent: settings.defaultAgent })
+  if (edit.path.includes('mcpExclude') || edit.path.includes('subagentMcpExclude')) window.dispatchEvent(new Event('mcp-changed'))
   snapshot = { ...snapshot, savedAt: Date.now() }
 }, () => {
   snapshot = { ...snapshot, edits: queue.entries(), saving: !!queue.active() }
-  saveDraft(KEY, snapshot.edits.length ? snapshot.edits : null)
+  saveSettingsDraft(storage('sessionStorage'), snapshot.edits)
   for (const notify of listeners) notify()
-}, loadDraft<Edit[]>(KEY) ?? [])
+}, loadSettingsDraft(storage('sessionStorage'), storage('localStorage')))
 
 snapshot.edits = queue.entries()
 

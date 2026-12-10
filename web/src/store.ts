@@ -69,7 +69,7 @@ interface Prefs {
   panelWidth: number // the right panel, dragged by its left edge
   panel: boolean
   panelTab: 'files' | 'changes' | 'verdicts' | 'history' | 'overview'
-  theme: Theme | null // null = default (dark)
+  theme: Theme | null // null follows the operating system
   drafts: Record<string, string> // unsent composer text per chat session
 }
 
@@ -93,7 +93,8 @@ export interface State extends Prefs {
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
-  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection'
+  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection' | 'Безопасность' | 'Диагностика'
+  settingsModelAgent: string | null
   settings: Settings | null // loaded on demand (pickers need grades; the settings screen edits it)
   prs: Record<string, PrState | undefined> // key = normPath(cwd): PR of the branch checked out there
   prsMine: Partial<Record<PrKey, PrListState>> // GET /api/prs: «Мои» / «По задачам»
@@ -213,13 +214,13 @@ function readHistory(): Pick<State, 'back' | 'forward'> {
   }
 }
 
-type TabNavigation = Pick<State, 'view' | 'wt' | 'settingsCategory'>
+type TabNavigation = Pick<State, 'view' | 'wt' | 'settingsCategory' | 'settingsModelAgent'>
 
-function saveTabNavigation({ view, wt, settingsCategory }: TabNavigation) {
-  try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory })) } catch { /* storage unavailable */ }
+function saveTabNavigation({ view, wt, settingsCategory, settingsModelAgent }: TabNavigation) {
+  try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory, settingsModelAgent })) } catch { /* storage unavailable */ }
 }
 
-function readPrefs(): Prefs & Pick<State, 'settingsCategory'> {
+function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAgent'> {
   // A new window inherits the latest worktree. Reloads restore this window's own navigation.
   let shared: Partial<Prefs> = {}
   let own: Partial<TabNavigation> = {}
@@ -239,14 +240,16 @@ function readPrefs(): Prefs & Pick<State, 'settingsCategory'> {
   const view = validView(own.view) ? own.view
     : validView(shared.view) && (shared.view.kind === 'wt' || reload) ? shared.view : defaultPrefs.view
   const category = own.settingsCategory
-  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Задачи и Git', 'pr-connection', 'tasks-connection'].includes(category)
+  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'].includes(category)
     ? category : 'Рабочее место'
-  const prefs: Prefs & Pick<State, 'settingsCategory'> = { ...defaultPrefs, ...shared, view, wt, settingsCategory }
+  const settingsModelAgent = typeof own.settingsModelAgent === 'string' ? own.settingsModelAgent : null
+  const prefs = { ...defaultPrefs, ...shared, view, wt, settingsCategory, settingsModelAgent }
   saveTabNavigation(prefs)
   return prefs
 }
 
-const resolveScheme = (pref: Theme | null): Theme => pref ?? 'dark'
+const systemScheme = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+const resolveScheme = (pref: Theme | null): Theme => pref ?? (systemScheme?.matches === false ? 'light' : 'dark')
 
 const prefs = readPrefs()
 let state: State = {
@@ -275,7 +278,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   if (state.theme !== prev.theme) state = { ...state, scheme: resolveScheme(state.theme) }
   if (state.scheme !== prev.scheme) document.documentElement.dataset.theme = state.scheme
   savePrefs(prev)
-  if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory) saveTabNavigation(state)
+  if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory || state.settingsModelAgent !== prev.settingsModelAgent) saveTabNavigation(state)
   if (prev.back !== state.back || prev.forward !== state.forward) {
     try { sessionStorage.setItem(HISTORY_KEY, JSON.stringify({ back: state.back, forward: state.forward })) } catch { /* storage unavailable */ }
   }
@@ -330,6 +333,9 @@ export function useThrottledStore<T>(selector: (s: State) => T, ms: number): T {
 }
 
 document.documentElement.dataset.theme = state.scheme
+systemScheme?.addEventListener?.('change', () => {
+  if (state.theme === null) setState({ scheme: resolveScheme(null) })
+})
 
 // ---------- server features (client/server version skew) ----------
 
@@ -395,6 +401,9 @@ function go(s: State, loc: Loc, wt = s.wt): Partial<State> {
 }
 
 export const openScreen = (screen: Screen) => setState((s) => go(s, { screen }))
+export const openAgentModels = (agent: string) => setState((s) => ({
+  ...go(s, { screen: 'settings' }), settingsCategory: 'Субагенты', settingsModelAgent: agent,
+}))
 
 export function leaveSettings() {
   if (canNavigate(getState(), 'back')) navigate('back')

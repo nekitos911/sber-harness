@@ -3,12 +3,13 @@ import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { resolveInside } from './fs.js';
-import { attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
+import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
+import { documentObservation } from './document-observation.js';
 import { redactHistory } from './acp-recovery.js';
 import { taskIntakeMethod, taskMethod } from './task-method.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { createWorkflowSkillDelivery, workflowSkillPhase } from './workflow-skills.js';
-import { runCheck } from './checks.js';
+import { createWorkflowSkillDelivery, presentMethod, workflowSkillPhase } from './workflow-skills.js';
+import { runCheck, suggestCheck } from './checks.js';
 import { locate } from './runner.js';
 import { coverPlan, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
@@ -30,7 +31,7 @@ const clarificationDigest = (text) => sha(text.trim().replace(/\s+/gu, ' '));
 export const nativeWork = (session) => session?.workflow?.harness === true;
 export const nativeLead = (session) => nativeWork(session) && (!!session.atRoot || !!session.routingId || session.role === 'coordinator');
 
-export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, planFor, childrenFor }) {
+export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, recordCheck, planFor, planNodeFor = () => null, childrenFor }) {
   const runtimeSourceFloor = Date.now();
   const state = store.db.nativeWorkflows ||= {};
   const v = (s) => state[s.id];
@@ -38,8 +39,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     revision: record.revision,
     ...(record.sourceInventory ? { sources: record.sourceInventory } : {}),
     ...(record.coverage ? { coverage: record.coverage } : {}),
-    issues: Object.values(record.issues ?? {}).map(({ key, state, requirementId, revision, attemptId, observation, tool, probe, actual, resolution }) =>
-      ({ id: key, state, requirementId, revision, attemptId, observation, tool, ...(actual !== undefined ? { actual } : {}), ...(probe ? { probe } : {}), ...(resolution ? { resolution: resolution.observation } : {}) })),
+    issues: Object.values(record.issues ?? {}).map(({ key, state, kind, requirementId, revision, attemptId, observation, tool, probe, actual, resolution }) =>
+      ({ id: key, state, kind, requirementId, revision, attemptId, observation, tool, ...(actual !== undefined ? { actual } : {}), ...(probe ? { probe } : {}), ...(resolution ? { resolution: resolution.observation } : {}) })),
     ...(record.lastVerification ? { lastVerification: record.lastVerification } : {}),
     ...(record.previousVerification ? { previousVerification: {
       id: record.previousVerification.id, revision: record.previousVerification.revision, items: record.previousVerification.items,
@@ -53,8 +54,19 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   });
   const sessionScope = (s) => sha(JSON.stringify([s.cwd, s.worktreePath, s.branch, s.workspaceId, nativeLead(s),
     [...(s.workRoute?.workspaceIds ?? [])].sort(), [...(s.includeDirs ?? [])].sort(), s.plan?.planId, s.plan?.revision, s.plan?.attemptId]));
-  const authorityProof = (task) => task ? sha(JSON.stringify([task.id, task.title, task.description, task.workspaceId, task.targets, task.sourceSnapshot?.digest ?? null])) : null;
+  const reviewPolicy = (s, record, count = record.reviewCount) => sha(JSON.stringify([
+    record.revision, sessionScope(s), record.preparedScope, record.authorityProof, sourceProof(record.sources), record.requirementKeys,
+    record.profile, count, record.independentModel === true, record.method?.guidance?.risks ?? [],
+    ...(record.independentModel ? [s.cliModel ?? s.model] : []),
+  ]));
+  const authorityProof = (task) => task ? sha(JSON.stringify([task.id, task.title, task.description, task.workspaceId, task.targets,
+    task.sourceSnapshot?.authorityDigest ?? task.sourceSnapshot?.digest ?? null])) : null;
   const sourceProof = (sources) => sha(JSON.stringify(sources.map((entry) => JSON.stringify([entry.kind, entry.file ?? entry.path, entry.digest])).sort()));
+  const sourceMessageFloor = (s, record) => {
+    const user = new Set(record.user ?? []);
+    return sessions.messages(s.id).reduce((floor, message) => message.kind === 'user' && message.queueId && user.has(message.queueId)
+      ? Math.max(floor, message.at ?? 0) : floor, record.sourceFloor ?? 0);
+  };
   const treeProof = (candidate, trees) => {
     const checked = candidate ? [candidate] : trees;
     return checked?.length && checked.every((tree) => tree.cwd && tree.fingerprint)
@@ -173,7 +185,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     options: (s) => ({ cwd: s.cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
       role: s.sddParticipant?.stage === 'research' || s.workflow?.documentAction === 'analyse' ? 'analyst' : s.workflowVerifier ? 'verifier'
         : s.role === 'reviewer' ? 'reviewer' : s.workflow?.intent === 'draft-sdd' ? 'author' : nativeLead(s) ? 'coordinator' : 'implementer',
-      documentationOnly: s.workflow?.intent === 'draft-sdd' || s.plan?.access === 'read' || !!s.sddParticipant }),
+      documentationOnly: s.workflow?.intent === 'draft-sdd' || s.plan?.access === 'read' || !!s.sddParticipant,
+      disabledSkills: config.agents[s.agent]?.disabledSkills,
+      contextLimit: s.contextLimit, contextTokens: s.context?.tokens, contextEpoch: s.providerAliases?.at(-1)?.retiredAt,
+      turn: s.turnCount, nativeSkill: config.agents[s.agent]?.launcher === 'gigacode' &&
+        s.providerTools?.turn === s.turnCount && s.providerTools.skill }),
   });
   const methodRequest = (s, fields) => ({ ...fields,
     text: sessions.messages(s.id).findLast((m) => m.kind === 'user' && m.from === 'user')?.text?.slice(0, 4000) ?? '' });
@@ -182,6 +198,25 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       methodCycle: cycle.cycle, methodRevision: v(s)?.methodRevision,
       method: taskIntakeMethod(methodRequest(s, { mode: 'draft-sdd' })) };
   };
+  function methodScope(s) {
+    if (s.sddParticipant) {
+      const { owner: ownerId, stage, attempt } = s.sddParticipant;
+      const owner = sessions.find(ownerId);
+      const cycle = store.db.sddCycles?.[ownerId];
+      if (!owner || stage !== 'research' || cycle?.attempt !== attempt || cycle.childId !== s.id || cycle.phase !== 'research') return null;
+      documentMethod(owner, cycle);
+      return { owner, phase: 'requirements' };
+    }
+    if (s.workflow?.documentAction) {
+      const cycle = store.db.sddCycles?.[s.id];
+      if (cycle?.phase !== 'author' || cycle.researched) return null;
+      documentMethod(s, cycle);
+      return { owner: s, phase: 'requirements' };
+    }
+    const ownerId = s.workflowVerifier?.owner ?? (s.role === 'reviewer' ? s.parentId : null);
+    const owner = ownerId ? sessions.find(ownerId) : s;
+    return owner && v(owner) ? { owner, phase: workflowSkillPhase(v(owner), s, owner !== s) } : null;
+  }
   const resolved = (s, record, stage, targetCwd) => {
     const ws = projects().find((w) => w.id === record.workspaceIds?.[0]);
     const cwd = targetCwd ?? (stage === 'verify' ? record.verification?.candidate?.cwd : null) ?? (nativeLead(s) && ws ? ws.path : s.cwd);
@@ -199,9 +234,32 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   function remoteObservation(s, address, record = v(s)) {
     const floor = Math.max(record?.sourceFloor ?? 0, runtimeSourceFloor);
     return sessions.messages(s.id).findLast((m) => {
-      if (m.kind !== 'tool' || m.at < floor || !/(?:^|[_.])(?:read|read_file|read_url|fetch|fetch_url|get|get_page|get_document|get_task)$/i.test(m.tool?.name)) return false;
+      if (m.kind !== 'tool' || m.at < floor || !/(?:^|[_.])(?:workflow_read_source|read|read_file|read_url|fetch|fetch_url|get|get_page|get_document|get_task)$/i.test(m.tool?.name)) return false;
+      if (m.tool.name.toLowerCase().endsWith('workflow_read_source') && !m.tool.sourceRead) return false;
       const input = m.tool.input?.arguments ?? m.tool.input;
-      return input === address || ['url', 'uri', 'path', 'link', 'href', 'documentUrl', 'pageUrl'].some((key) => input?.[key] === address);
+      return input === address || ['address', 'url', 'uri', 'path', 'link', 'href', 'documentUrl', 'pageUrl'].some((key) => input?.[key] === address);
+    });
+  }
+
+  function readObservation(s, address, record = v(s), authority = taskFor(s)) {
+    const observed = remoteObservation(s, address, record);
+    const context = { sessionId: s.id, taskId: authority?.id ?? s.taskId ?? s.workflow?.taskSnapshot?.key ?? null,
+      revision: nativeWork(s) ? record?.revision ?? v(s)?.revision ?? null : store.db.sddCycles?.[s.id]?.revision ?? s.plan?.revision ?? null,
+      snapshotDigest: authority?.sourceSnapshot?.digest ?? s.workflow?.taskSnapshot?.digest ?? null, source: 'document' };
+    const result = documentObservation(observed, address, { floor: Math.max(record?.sourceFloor ?? 0, runtimeSourceFloor), context });
+    return { ...result, observation: observed?.id, attemptedAt: observed?.at };
+  }
+
+  function linkedSources(s, record, authority = taskFor(s)) {
+    const snapshot = authority?.sourceSnapshot ?? s.workflow?.taskSnapshot;
+    const listed = snapshot?.referenceLinks ?? authority?.externalLinks ?? [];
+    return listed.filter((item) => typeof item?.url === 'string').map(({ url, status, reason, name }) => {
+      const current = status === 'not-applicable' && reason === 'Ссылка не обозначена как обязательная СА или SDD' ? 'unknown' : status;
+      const classification = ['unknown', 'potential', 'reference', 'not-applicable'].includes(current) ? current : 'unknown';
+      const read = classification !== 'not-applicable' ? readObservation(s, url, record, authority) : null;
+      return { kind: 'link', path: url, label: name, classification,
+        ...(read?.status === 'read' ? { status: 'read', observedAt: read.readAt, digest: read.digest }
+          : read?.observation ? { status: 'unavailable', attemptedAt: read.attemptedAt, reason: read.reason } : { status: classification, reason }) };
     });
   }
 
@@ -211,13 +269,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       let url;
       try { url = new URL(input.path); } catch { fail(400, 'Некорректная ссылка на источник'); }
       if (url.username || url.password || [...url.searchParams.keys()].some((key) => /token|secret|password|credential|^api[_-]?key$/i.test(key))) fail(400, 'Источник не должен содержать учётные данные');
-      const read = remoteObservation(s, input.path, sourceFloor === undefined ? undefined : { sourceFloor });
-      if (!read || read.tool.status !== 'ok' || typeof read.tool.output !== 'string' || !read.tool.output.trim() || Buffer.byteLength(read.tool.output) > 256000) {
-        fail(409, 'Нужен свежий успешный результат чтения удалённого источника');
-      }
+      const read = readObservation(s, input.path, sourceFloor === undefined ? undefined : { sourceFloor });
+      if (read.status !== 'read') fail(409, read.reason);
       const mentionedChange = input.kind === 'sdd' ? /\/openspec\/changes\/([a-z0-9][a-z0-9_-]*)\//i.exec(url.pathname)?.[1] : undefined;
-      return { kind: input.kind, path: input.path, digest: sha(read.tool.output), observation: read.id, observedAt: read.at,
-        ...(mentionedChange ? { mentionedChange } : {}), lines: normativeLines(read.tool.output, input.kind, url.pathname) };
+      return { kind: input.kind, path: input.path, digest: read.digest, observation: read.observation, observedAt: read.readAt,
+        ...(mentionedChange ? { mentionedChange } : {}), lines: normativeLines(read.body, input.kind, url.pathname) };
     }
     const original = input.path.replaceAll('\\', '/');
     const unsafe = (file) => file.split(/[\\/]/).some((part) =>
@@ -364,9 +420,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (!current || current.digest !== entry.digest) fail(409, 'СА или SDD изменился после подготовки');
       }
       if (entry.observation) {
-        const read = remoteObservation(s, entry.path, record);
-        if (!read || read.tool.status !== 'ok' || typeof read.tool.output !== 'string') fail(409, 'Перечитайте удалённый источник после перезапуска или уточнения');
-        if (sha(read.tool.output) !== entry.digest) fail(409, 'Содержимое удалённого СА или SDD изменилось');
+        const read = readObservation(s, entry.path, record);
+        if (read.status !== 'read') fail(409, 'Перечитайте удалённый источник: ' + read.reason);
+        if (read.digest !== entry.digest) fail(409, 'Содержимое удалённого СА или SDD изменилось');
       }
     }
   }
@@ -380,10 +436,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     const scope = verifyScope(s, record, attempt, actor);
     const issues = updateVerificationIssues(record.issues, outcomes, scope);
     const open = openVerificationIssues({ issues });
-    const issueIds = open.map(({ key }) => key).sort();
+    const issueIds = open.filter((issue) => issue.kind !== 'infrastructure').map(({ key }) => key).sort();
+    const outcome = issueIds.length ? 'failed' : 'unknown';
     const key = sha(JSON.stringify([scope.tree, issueIds]));
     const canRepair = !nativeLead(s) && !s.readOnly && !s.archived && !s.stopping && s.status !== 'stopped' && !attempt.stopped &&
-      open.length > 0 && outcomes.some((item) => item.state === 'failed') && (record.repairRuns ?? 0) < 2 &&
+      issueIds.length > 0 && outcomes.some((item) => item.state === 'failed') && (record.repairRuns ?? 0) < 2 &&
       !record.repairKeys?.includes(key);
     const repairRuns = (record.repairRuns ?? 0) + Number(canRepair);
     const repair = canRepair ? { id: 'repair-' + sha(JSON.stringify([s.id, scope.revision, repairRuns, key])), issueIds, revision: record.revision } : null;
@@ -391,10 +448,10 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     const note = open.length && !repair ? `${reason}. Остались открытые замечания. Автоматический повтор не назначен.` : reason;
     publish(s, { ...record, phase, reason: note, issues, verification: null, repair: repair ?? record.repair, repairRuns,
       repairKeys: repair ? [...(record.repairKeys ?? []), key] : record.repairKeys,
-      lastVerification: { ...scope, outcome: open.length ? 'failed' : 'unknown', reason: note,
+      lastVerification: { ...scope, outcome, reason: note,
         findings: findings.filter((item) => typeof item?.message === 'string').slice(0, 20)
           .map(({ severity, message }) => ({ severity, message: redactHistory(message).slice(0, 300) })) } });
-    return { ...references(current(s)), phase, outcome: open.length ? 'failed' : 'unknown', ...(repair ? { repair: repair.id } : {}) };
+    return { ...references(current(s)), phase, outcome, ...(repair ? { repair: repair.id } : {}) };
   }
 
   return {
@@ -403,36 +460,38 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const record = v(s) ?? blank();
       const facts = references(record);
       if (!diagnostics) return facts;
+      const listed = linkedSources(s, record);
+      const inventory = (record.sourceInventory?.filter((item) => item.kind && item.kind !== 'link') ??
+        record.sources.map(({ kind, path }) => ({ kind, path }))).map((item) => {
+        if (!item.observedAt || !/^https?:\/\//i.test(item.path)) return item;
+        const current = readObservation(s, item.path, record);
+        if (current.status !== 'read') return { ...item, status: 'unavailable', reason: current.reason, attemptedAt: current.attemptedAt };
+        if (current.digest !== item.digest) return { ...item, status: 'stale', reason: 'Содержимое источника изменилось после подготовки' };
+        return { ...item, observedAt: current.readAt };
+      });
+      const fromTracker = (taskFor(s)?.documentSources ?? s.workflow?.taskSnapshot?.documentSources ?? []).map((item) => ({ ...item, classification: 'required' }));
       return { ...facts, profile: record.profile, mode: record.method?.guidance.mode, risks: record.method?.guidance.risks,
         change: record.change ?? s.workflow?.change, authority: record.authority === 'user' ? null : record.authority,
-        sources: record.sourceInventory ?? record.sources.map(({ kind, path }) => ({ kind, path })),
+        sources: [...inventory, ...fromTracker.filter((item) => !inventory.some(({ path, kind }) => path === item.path && kind === item.kind)),
+          ...listed.filter((item) => !inventory.some(({ path }) => path === item.path))],
         skills: Object.entries(record.methodStages ?? {}).flatMap(([scope, rows]) =>
-          rows.map((row) => ({ ...row, id: `${scope}:${row.name}` }))) };
+          rows.map(({ scope: _scope, contentBytes, nativeTurn, listed, ...row }) =>
+            ({ ...presentMethod(row), id: `${scope}:${row.source ?? row.name}` }))) };
     },
     methodPrompt(s) {
-      if (s.sddParticipant) {
-        const { owner: ownerId, stage, attempt } = s.sddParticipant;
-        const owner = sessions.find(ownerId);
-        const cycle = store.db.sddCycles?.[ownerId];
-        if (!owner || stage !== 'research' || cycle?.attempt !== attempt || cycle.childId !== s.id || cycle.phase !== 'research') return null;
-        documentMethod(owner, cycle);
-        return offerMethod(owner, s, 'requirements', 'prompt');
-      }
-      if (s.workflow?.documentAction) {
-        const cycle = store.db.sddCycles?.[s.id];
-        if (cycle?.phase !== 'author' || cycle.researched) return null;
-        documentMethod(s, cycle);
-        return offerMethod(s, s, 'requirements', 'prompt');
-      }
-      const owner = s.parentId && (s.role === 'reviewer' || s.workflowVerifier) ? sessions.find(s.parentId) : s;
-      if (!owner || !v(owner)) return null;
-      return offerMethod(owner, s, workflowSkillPhase(v(owner), s, owner !== s), 'prompt');
+      const scope = methodScope(s);
+      return scope ? offerMethod(scope.owner, s, scope.phase, 'prompt') : null;
+    },
+    methodObserved(s, tool) {
+      const scope = methodScope(s);
+      if (scope) offerMethod.observe(scope.owner, s, scope.phase, tool);
     },
     methodResponse(s, phase) {
       const result = offerMethod(s, s, phase, 'tool-response');
-      if (!result?.text) return undefined;
-      result.confirm();
-      return { name: result.name, text: result.text };
+      if (!result) return undefined;
+      const { confirm, release, ...context } = result;
+      confirm?.();
+      return context;
     },
     async beginTurn(s, items) {
       if (!nativeWork(s)) {
@@ -487,6 +546,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         ...(previous?.verifyProcedure ? { verifyProcedure: previous.verifyProcedure } : {}),
         ...(previous?.issues ? { issues: previous.issues } : {}),
       };
+      record.sourceFloor = sourceMessageFloor(s, { ...record, sourceFloor: previous?.sourceFloor });
       const selected = requirements.flatMap((item) => sddPaths(item.text));
       record.targets = selected.length ? [...new Set(selected)] : previous?.targets ?? [];
       record.method = taskIntakeMethod(methodRequest(s, {
@@ -558,10 +618,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const needsCoverage = nativeLead(s) && (ids.length > 1 || record.coverage || args.coverage != null);
       if (needsCoverage && !record.coverage && !args.coverage) fail(409, 'Разберите исходные сообщения и укажите coverage перед допуском плана');
       const coverage = needsCoverage && prepareCoverage(sessions.messages(s.id), record.user, record.coverage, args.coverage ?? {}, ids);
-      const sourceFloor = sessions.messages(s.id).reduce((floor, message) => message.kind === 'user' &&
-        message.queueId && record.user?.includes(message.queueId) ? Math.max(floor, message.at ?? 0) : floor, record.sourceFloor ?? 0);
+      const sourceFloor = sourceMessageFloor(s, record);
       const discovered = authority?.documentSources ?? [];
-      const references = (authority?.sourceSnapshot?.referenceLinks ?? []).map(({ url, ...item }) => ({ ...item, path: url }));
+      const references = linkedSources(s, { ...record, sourceFloor }, authority);
       const related = authority?.sourceSnapshot?.related ?? [];
       if (related.some((item) => item.status === 'unavailable' || item.kind && !item.description?.trim() && !item.sources?.length)) {
         const reason = 'Связанная задача с обязательным источником СА или SDD недоступна';
@@ -570,29 +629,35 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, reason);
       }
       if (args.sources.some((entry) => !entry || typeof entry.path !== 'string')) fail(400, 'Источник должен содержать путь');
-      const requested = new Map([...args.sources, ...discovered.filter((item) => item.required)]
+      const requested = new Map([...args.sources.map((entry) => {
+        const classification = references.find(({ path }) => path === entry.path)?.classification;
+        if (classification === 'not-applicable' || classification === 'reference' && entry.required !== true) return { ...entry, required: false };
+        return entry;
+      }), ...discovered.filter((item) => item.required)]
         .map((entry) => [entry.kind + ':' + entry.path, entry]));
       if (requested.size > 12) fail(409, 'Разделите задачу с большим числом источников');
       const attempts = await Promise.allSettled([...requested.values()].map((entry) => source(s, entry, cwd, { sourceFloor })));
       const sourceInventory = [...requested.values()].map((entry, index) => {
         const loaded = attempts[index];
-        return { kind: entry.kind, path: entry.path, ...(entry.label ? { label: entry.label } : {}),
-          ...(entry.required ? { required: true } : {}), ...(loaded.status === 'fulfilled'
-            ? { status: 'read', ...(loaded.value.observedAt ? { observedAt: loaded.value.observedAt } : {}) }
+        const classification = entry.required === false ? references.find((item) => item.path === entry.path)?.classification ?? 'reference' : 'required';
+        return { kind: entry.kind, path: entry.path, ...(entry.label ? { label: entry.label } : {}), classification,
+          required: entry.required !== false, ...(loaded.status === 'fulfilled'
+            ? { status: 'read', digest: loaded.value.digest, ...(loaded.value.observedAt ? { observedAt: loaded.value.observedAt } : {}) }
             : { status: 'unavailable', reason: loaded.reason.message }) };
       });
       sourceInventory.push(...references.filter((item) => !sourceInventory.some((entry) => entry.path === item.path)));
-      const missing = attempts.find((item) => item.status === 'rejected');
+      const missing = attempts.find((item, index) => item.status === 'rejected' && sourceInventory[index].required);
       if (missing) {
         if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
         publish(s, { ...record, phase: 'blocked', reason: missing.reason.message, sourceInventory, sourceFloor });
         throw missing.reason;
       }
-      const entries = attempts.map((item) => item.value);
+      const entries = attempts.flatMap((item, index) => item.status === 'fulfilled' && sourceInventory[index].required ? [item.value] : []);
       for (const item of related) if (item.kind && item.description?.trim()) {
         const address = 'OneWork:' + item.key;
         entries.push({ kind: item.kind, path: address, digest: sha(item.description), lines: normativeLines(item.description, item.kind, '') });
-        sourceInventory.push({ kind: item.kind, path: address, status: 'read', required: true, observedAt: authority.sourceSnapshot.readAt });
+        sourceInventory.push({ kind: item.kind, path: address, status: 'read', classification: 'required', required: true,
+          observedAt: authority.sourceSnapshot.readAt, digest: sha(item.description) });
       }
       const sd = entries.some((entry) => entry.kind === 'sdd');
       const sa = entries.some((entry) => entry.kind === 'sa');
@@ -612,7 +677,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, 'Рабочее дерево изменилось до фиксации источников');
       }
         if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
-      const required = args.criteria.map((text, index) => ({ id: `task:${index + 1}`, text: redactHistory(text).slice(0, 360) }));
+      const admittedCriteria = planNodeFor(s)?.acceptance ?? [];
+      const criteria = [...new Set([...args.criteria, ...admittedCriteria])];
+      const required = criteria.map((text, index) => ({ id: `task:${index + 1}`, text: redactHistory(text).slice(0, 360) }));
       for (const [index, entry] of entries.entries()) {
         for (const item of entry.lines) required.push({ id: `${entry.kind}:${index + 1}:${item.line}`, text: item.text, source: { path: entry.path, line: item.line } });
       }
@@ -633,10 +700,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const [verifyProcedure] = selectedNames;
       const openSpec = !!verifyProcedure || args.verifyRequired === true || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
       const method = taskMethod({ cwd, paths: args.paths ?? [], risks: args.risks,
-        requestedCrossReview: args.independentModel === true,
+        requestedCrossReview: args.independentModel === true, preferences: config.orchestration,
+        requiredReview: args.reviewRequired === true || record.reviewRequested === true,
         existingProfile: s.workflow.profile || args.profile || record.profile,
         request: methodRequest(s, { openSpec, mode: sd ? 'sdd' : record.followUp ? 'follow-up' : 'normal', taskRequirements: !!authority,
-          independentTracks: nativeLead(s) ? ids.length : 0, obvious: args.obvious === true, estimatedLines: args.estimatedLines }) });
+          independentTracks: nativeLead(s) ? ids.length : 0, obvious: args.obvious, estimatedLines: args.estimatedLines }) });
       if (method.guidance.scope.confirmExpansion) fail(409, 'Пути реализации требуют согласования области');
       const profile = method.profile;
       const changes = new Map(entries.filter((entry) => entry.changeDirectory).map((entry) => [entry.changeDirectory, entry]));
@@ -654,7 +722,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const preparedScope = sha(JSON.stringify([sessionScope(s), [...ids].sort(), [...new Set((args.paths ?? []).filter((file) => typeof file === 'string' && file.trim()).map((file) => path.resolve(cwd, file)))].sort(),
         provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, method.reviewCount]));
       const requirementKeys = Object.fromEntries(required.map((item, index) => [item.id,
-        sha(JSON.stringify(item.source || item.sourceRefs ? [item.source ?? item.sourceRefs, item.text] : args.criteria[index]))]));
+        sha(JSON.stringify(item.source || item.sourceRefs ? [item.source ?? item.sourceRefs, item.text] : criteria[index]))]));
       const prior = record.previousVerification;
       let carried;
       if (prior?.tree && prior.scope === preparedScope && prior.sources === sourceProof(entries)) {
@@ -666,6 +734,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const next = { ...record, ...(coverage ? { coverage } : {}), ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
         change, changeDirectory, verifyRequired, verifyProcedure, phase: 'implementing', reason: undefined, profile, method,
+        reviewRequested: record.reviewRequested || args.reviewRequired === true,
         reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1, workspaceIds: ids,
         requirements: required, sources: entries, sourceInventory, sourceFloor, authority: authority?.id ?? 'user', authorityProof: provedAuthority, verification: null, preparedScope, requirementKeys, carried,
         sessionScope: sessionScope(s) };
@@ -698,38 +767,50 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return { ...this.detail(s), method, profile, ...(changeDirectory ? { changeDirectory } : {}), ...(next.verifyRequired && !next.change ? { needsChange: true } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
     },
     skill(s, args) {
-      const record = s.workflow?.intent === 'draft-sdd' ? v(s) : current(s);
-      if (!record) return { available: false, name: args.name };
-      if (args.name === 'apply' && args.phase === 'implementation' && record.phase === 'implementing' && record.change && !nativeLead(s)) {
+      const record = v(s);
+      if (record && args.name === 'apply' && args.phase === 'implementation' && record.phase === 'implementing' && record.change && nativeWork(s) && !nativeLead(s)) {
         const { read } = resolved(s, record, 'apply');
         if (!read) return { available: false, name: 'apply' };
         publish(s, { ...record, loadedSkills: [...new Set([...(record.loadedSkills ?? []), 'apply'])] });
         return { available: true, ...read };
       }
-      const found = offerMethod(s, s, workflowSkillPhase(record, s, false), 'workflow-skill', args);
+      const scope = methodScope(s);
+      const found = scope && offerMethod(scope.owner, s, scope.phase, 'workflow-skill', args);
       if (!found) fail(403, 'Навык не относится к выбранному этапу задачи');
       const { confirm, release, ...result } = found;
       confirm?.();
       return result;
     },
-    async beginReview(s) {
+    async beginReview(s, { requested = false, retry = false } = {}) {
       const record = current(s);
-      if (nativeLead(s) || !record.reviewRequired) return null;
-      if (record.phase === 'reviewing') return { pending: true };
-      if (!record.requirements.length) fail(409, 'Сначала подготовьте источники');
+      if (nativeLead(s)) {
+        if (requested) fail(409, 'Ревью назначается исполнителю с конкретным рабочим деревом');
+        return null;
+      }
+      if (!requested && !record.reviewRequired) return null;
+      if (record.phase === 'reviewing' && !retry) return { pending: true };
+      if (!record.requirements.length || ['preparing', 'done', 'failed'].includes(record.phase) || record.needsReconciliation) {
+        fail(409, 'Нет подготовленного результата для независимого ревью');
+      }
       await unchanged(s, record);
       const candidate = await snapshot(s.cwd);
       if (!candidate) fail(409, 'Не удалось зафиксировать дерево для независимого ревью');
       if (v(s) !== record) fail(409, 'Ревизия изменилась');
-      if (record.review?.approved && record.review.candidate.fingerprint === candidate.fingerprint) return null;
-      const prior = record.review?.candidate.fingerprint === candidate.fingerprint ? record.review.completed ?? [] : [];
-      const review = { revision: record.revision, candidate, approved: false, completed: prior };
-      publish(s, { ...record, phase: 'reviewing', review, verification: null });
+      const count = Math.max(record.reviewCount ?? 0, requested ? 1 : 0);
+      const policy = reviewPolicy(s, record, count);
+      const same = record.review?.candidate.fingerprint === candidate.fingerprint && record.review.policy === policy;
+      if (same && record.review.approved && record.review.completed.length >= count) return null;
+      if (record.phase === 'verifying' && (record.verification?.checking || record.verification?.verifier)) {
+        fail(409, 'Финальная проверка уже выполняется');
+      }
+      const review = { revision: record.revision, policy, candidate, approved: false, completed: same ? record.review.completed : [] };
+      publish(s, { ...record, reviewRequested: record.reviewRequested || requested, reviewRequired: true,
+        reviewCount: count, phase: 'reviewing', review, verification: null });
       return { pending: false };
     },
     async acceptReview(s, ids, readReviewer) {
       const record = current(s);
-      if (record.phase !== 'reviewing' || !record.review || !record.requirements.every((item) => ids?.includes(item.id))) {
+      if (record.phase !== 'reviewing' || !record.review || record.review.policy !== reviewPolicy(s, record) || !record.requirements.every((item) => ids?.includes(item.id))) {
         fail(409, 'Ревью не подтвердило каждый пункт текущей ревизии');
       }
       await unchanged(s, record);
@@ -743,7 +824,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           !item.observed || !item.family || !item.providerSession || item.family === reviewer.family || item.providerSession === reviewer.providerSession))) {
         fail(409, 'Кросс-ревью требует разные сессии и подтверждённые семьи моделей');
       }
-      const completed = [...previous, reviewer];
+      const criteria = record.requirements.map(({ id }) => ({ id, key: record.requirementKeys?.[id] ?? id }));
+      const completed = [...previous, { ...reviewer, criteria }];
       const approved = completed.length >= record.reviewCount;
       publish(s, { ...record, phase: 'implementing', review: { ...record.review, approved, completed } });
       return { approved };
@@ -808,8 +890,10 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           const byId = new Map(writers.map((node) => [node.id, node]));
           const checkedIntegration = (node) => {
             const tree = node.evidence.candidates[0];
+            const command = checkFor(node.workspaceId);
             return node.kind === 'integration' && node.integration?.created && node.integration.cwd === tree.cwd &&
-              node.evidence.checks?.some((check) => check.cwd === tree.cwd && check.ok && check.state === 'passed');
+              node.evidence.checks?.some((check) => check.cwd === tree.cwd && check.ok && check.state === 'passed' &&
+                (!node.integration.verificationVersion || check.fingerprint === tree.fingerprint && check.head === tree.head && command && check.commandDigest === sha(command)));
           };
           const lineage = (node, visited = new Set()) => {
             if (visited.has(node.id)) return { ids: [], integrated: false };
@@ -854,7 +938,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (planStamp && JSON.stringify(planProof(planFor(s.id))) !== JSON.stringify(planStamp)) fail(409, 'План изменился при снятии снимков');
       const candidate = trees ? null : await snapshot(s.cwd);
       if (!candidate && !trees) fail(409, 'Не удалось зафиксировать проверяемое рабочее дерево');
-      if (record.reviewRequired && !trees && (!record.review?.approved || record.review.candidate.fingerprint !== candidate.fingerprint)) {
+      if (record.reviewRequired && !trees && (!record.review?.approved || record.review.policy !== reviewPolicy(s, record) || record.review.candidate.fingerprint !== candidate.fingerprint)) {
         fail(409, 'Финальную проверку нужно выполнить после независимого ревью этого снимка');
       }
       let verifyTree = candidate && { cwd: s.cwd, ...candidate };
@@ -917,12 +1001,18 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (selected.resource && compatibility?.comparisons && path.relative(verifyTree.cwd, compatibility.cwd)) {
         fail(409, 'Проверка OpenSpec и сравнение контрактов должны относиться к одному ответственному дереву');
       }
-      const verification = { id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees, resource: selected.resource ?? null,
+      const configured = !nativeLead(s) && checkFor(s.workspaceId);
+      const checkPolicy = configured ? sha(configured) : null;
+      const verification = { checkPolicy, id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees, resource: selected.resource ?? null,
         resourceDigest: selected.read ? sha(selected.read.text) : null };
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
       publish(s, { ...record, phase: 'verifying', verification,
         missingResource: record.change && !trees && !selected.resource ? 'verify' : undefined });
-      return { id: verification.id, requirements: references(record).requirements, resource: selected.read ?? null, change: record.change,
+      const discovered = !configured && !nativeLead(s) && suggestCheck(s.cwd);
+      const candidates = !configured && !nativeLead(s) ? (record.method?.checks ?? []).filter((check) => check.command) : [];
+      return { id: verification.id, ...(discovered || candidates.length ? { suggestedChecks: {
+        ...(discovered ? { project: discovered } : {}), candidates, execution: 'agent-permissions',
+      } } : {}), requirements: references(record).requirements, resource: selected.read ?? null, change: record.change,
         candidate: verification.candidate, ...(compatibility ? { compatibility, trees } : {}), method: selected.resource ? 'installed' : compatibility?.comparisons ? 'compatibility' : 'checklist' };
     },
     bindVerifier(s, id, verifier) {
@@ -933,10 +1023,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     verifierMethod(s, args, actor) {
       const record = current(s);
       const attempt = record.verification;
-      if (record.phase !== 'verifying' || !attempt?.resource || attempt.resource.kind === 'cli' ||
-        attempt.id !== args.id || attempt.verifier !== actor.id || actor.cwd !== attempt.candidate?.cwd ||
-        attempt.checking || attempt.stopped || !actor.mcpLease?.id || args.phase !== 'completion' ||
-        args.name !== attempt.resource.name) fail(409, 'Нужна точная процедура назначенной проверяющей попытки');
+      if (record.phase !== 'verifying' || !attempt || attempt.id !== args.id || attempt.verifier !== actor.id ||
+        actor.cwd !== attempt.candidate?.cwd || attempt.checking || attempt.stopped || !actor.mcpLease?.id ||
+        args.phase !== 'completion') fail(409, 'Нужна точная процедура назначенной проверяющей попытки');
+      if (args.name !== attempt.resource?.name && !/^(?:opsx|openspec)[-:]/iu.test(args.name)) return this.skill(actor, args);
+      if (!attempt.resource || attempt.resource.kind === 'cli' || args.name !== attempt.resource.name) {
+        fail(409, 'Нужна точная процедура назначенной проверяющей попытки');
+      }
       const live = resolved(s, record, 'verify').read;
       if (!live || sha(live.text) !== attempt.resourceDigest || live.file !== attempt.resource.file || live.kind !== attempt.resource.kind) fail(409, 'Ресурс verify изменился');
       const procedure = { id: attempt.id, actor: actor.id, turn: actor.turnCount, lease: actor.mcpLease.id,
@@ -985,6 +1078,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (!Array.isArray(findings) || !findings.every((item) => item && ['CRITICAL', 'HIGH', 'WARNING', 'SUGGESTION'].includes(item.severity) && typeof item.message === 'string' && item.message.trim())) {
         fail(400, 'Нужны структурированные findings проверяющего');
       }
+      const resolutions = args.resolutions ?? [];
+      if (!Array.isArray(resolutions) || resolutions.length > 120 || resolutions.some((item) => !item ||
+        !['issueId', 'observation', 'quote'].every((key) => typeof item[key] === 'string'))) fail(400, 'Нужны ссылки на свежие наблюдения устранённых замечаний');
       await unchanged(s, record);
       if (verification.plan && JSON.stringify(verification.plan) !== JSON.stringify(planProof(planFor(s.id)))) fail(409, 'План изменился после начала проверки');
       if (nativeLead(s)) {
@@ -996,6 +1092,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (v(s) !== record) fail(409, 'Ревизия изменилась во время проверки');
       const messages = sessions.messages(actor.id);
       const outcomes = outcomeOfProbes(verification, actor, messages);
+      applyObservedFindings(outcomes, findings);
+      applyObservedResolutions(outcomes, record.issues, resolutions);
       const scope = verifyScope(s, record, verification, actor);
       let specificationValidation;
       if (verification.resource) {
@@ -1017,6 +1115,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (unbound.length) {
         return failure(s, record, verification, outcomes, actor, 'Исход отрицательных наблюдений не сопоставлен: ' + unbound.slice(0, 10).join(', '), findings);
       }
+      if (outcomes.some((item) => item.state === 'unavailable') && !outcomes.some((item) => item.state === 'failed')) {
+        return failure(s, record, verification, outcomes, actor, 'Проверяемый сервис временно недоступен. Повторите ту же проверку.', findings);
+      }
       if (args.outcome !== 'passed' || outcomes.some((item) => item.state === 'failed') || findings.some((item) => ['HIGH', 'CRITICAL'].includes(item.severity))) {
         return failure(s, record, verification, outcomes, actor, 'Проверка выявила расхождение или результат не подтверждён', findings);
       }
@@ -1026,7 +1127,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, 'Проверьте каждый обязательный пункт');
       }
       const check = !nativeLead(s) && checkFor(s.workspaceId);
-      if (s.plan?.access === 'write' && !check) fail(409, 'Для узла записи не настроена обязательная проверка');
+      if (verification.checkPolicy !== undefined && verification.checkPolicy !== (check ? sha(check) : null)) {
+        const reason = 'Настроенная проверка проекта изменилась после начала попытки';
+        publish(s, { ...record, phase: 'blocked', reason, verification: null });
+        fail(409, reason);
+      }
+      const needsReview = !nativeLead(s) && record.reviewRequired;
+      const review = needsReview ? record.review : null;
+      if (needsReview && (!review?.approved || review.policy !== reviewPolicy(s, record) || review.revision !== record.revision ||
+          review.candidate?.fingerprint !== verification.candidate?.fingerprint)) fail(409, 'Нужна актуальная независимая оценка критериев');
       const evidence = [];
       const readMessages = contract && attemptToolMessages(messages, verification, actor);
       for (const [id, item] of items) {
@@ -1034,6 +1143,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (!Array.isArray(ids) || ids.some((ref) => typeof ref !== 'string')) fail(400, 'evidence: нужны ID наблюдений');
         const matched = outcomes.filter((entry) => entry.state === 'passed' && entry.requirementId === id && ids.includes(entry.observation) &&
           !specificationOnly(verification, entry.input));
+        const supporting = outcomes.filter((entry) => entry.state === 'supporting' && entry.requirementId === id && ids.includes(entry.observation));
         const reads = new Set();
         for (const pair of contract?.filter(({ requirementId }) => id === 'coverage:' + requirementId) ?? []) {
           for (const { file } of [pair.left, pair.right]) {
@@ -1048,13 +1158,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             reads.add(read.id);
           }
         }
-        if (ids.length !== new Set([...reads, ...matched.map((entry) => entry.observation)]).size) fail(409, `Чужое, устаревшее или неподтверждённое наблюдение пункта ${id}`);
+        if (ids.length !== new Set([...reads, ...[...matched, ...supporting].map((entry) => entry.observation)]).size) fail(409, `Чужое, устаревшее или неподтверждённое наблюдение пункта ${id}`);
+        const projectCheck = !!check && item.projectCheck === true;
         if (verification.resource && !matched.length && !reads.size) fail(409, `Результат пункта ${id} не подтверждён наблюдением реализации`);
-        if (!verification.resource && !matched.length && !(check && item.projectCheck === true) && !nativeLead(s)) {
+        if (!verification.resource && !matched.length && !projectCheck && !nativeLead(s)) {
           fail(409, `Результат пункта ${id} не подтверждён наблюдением`);
         }
-        evidence.push({ id, evidence: matched.length ? `наблюдение ${matched.map((entry) => entry.observation).join(', ')}` :
-          item.projectCheck ? 'сопоставленная проверка проекта: exit 0' : reads.size ? `сравнение файлов: ${[...reads].join(', ')}` : 'принятый снимок Harness',
+        const reviewedBy = review?.completed?.filter((item) => !item.criteria || item.criteria.some((criterion) =>
+          criterion.id === id && criterion.key === (record.requirementKeys?.[id] ?? id))).map((item) => item.id);
+        if (review && (reviewedBy?.length ?? 0) < record.reviewCount) fail(409, `Нужно независимое подтверждение критерия ${id}`);
+        evidence.push({ id, ...(reviewedBy?.length ? { reviewedBy } : {}), evidence: matched.length ? `наблюдение ${matched.map((entry) => entry.observation).join(', ')}` :
+          projectCheck ? 'сопоставленная проверка проекта: exit 0' : reads.size ? `сравнение файлов: ${[...reads].join(', ')}` : 'принятый снимок Harness',
           ...(matched.length ? { observations: matched.map(({ key, observation }) => ({ key, observation })) } : {}) });
       }
       if (outcomes.some((item) => item.state === 'unknown')) return failure(s, record, verification, outcomes, actor, 'Часть проверок не дала интерпретируемого результата', findings);
@@ -1100,6 +1214,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         throw error;
       }
       if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
+      if (result) recordCheck?.(s.workspaceId, { cwd: s.cwd, command: check, code: result.code, ms: result.ms,
+        ok: result.ok, scope: 'worktree', head: verification.candidate?.head ?? null, at: Date.now(),
+        state: result.ok ? 'passed' : result.timedOut ? 'cancelled' : 'failed' });
       if (result) outcomes.push({ key: sha(JSON.stringify(['project-check', check])), observation: `project-check:${verification.id}:${result.code}`,
         tool: 'project-check', actual: result.code, state: result.ok ? 'passed' : result.timedOut || result.code == null ? 'unknown' : 'failed' });
       if (result && !result.ok) return failure(s, record, verification, outcomes, actor, 'Настроенная проверка проекта не пройдена', findings);
@@ -1123,7 +1240,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           (issue.actual !== undefined ? ` Фактическое значение ${JSON.stringify(issue.actual)}.` : '') +
           (issue.probe ? ` Повтори ${issue.tool} ${JSON.stringify(issue.probe.input).slice(0, 800)} с условием ${JSON.stringify(issue.probe.expect)}.` : '')),
         ...(issues.length > 10 ? ['Остальные замечания доступны в деталях workflow.'] : []),
-        'Исправь только связанный дефект, снова запусти workflow_begin_verify и повтори ту же зарегистрированную проверку на новом снимке. При невозможности подтверди блокер.',
+        'Исправь только связанный дефект, снова запусти workflow_begin_verify и повтори ту же зарегистрированную проверку на новом снимке. Для текстового замечания передай resolutions с ID замечания, свежим наблюдением и точной подтверждающей цитатой. При невозможности подтверди блокер.',
       ].join('\n') };
     },
     interruptVerify(s, id, reason) {
@@ -1143,7 +1260,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     async readyToFinish(s) {
       const record = current(s);
       if (!['verified', 'reviewing'].includes(record.phase) || !record.verification?.passed || record.verification.evidenceVersion !== 1 || openVerificationIssues(record).length) fail(409, 'Нет подтверждённой проверки реализации');
+      if (!nativeLead(s) && record.reviewRequired && (!record.review?.approved || record.review.policy !== reviewPolicy(s, record) ||
+          record.review.completed.length < record.reviewCount || record.review.candidate.fingerprint !== record.verification.candidate?.fingerprint)) {
+        fail(409, 'Независимое ревью результата устарело');
+      }
       await unchanged(s, record, { refresh: true });
+      const configured = !nativeLead(s) && checkFor(s.workspaceId);
+      if (record.verification.checkPolicy !== undefined && record.verification.checkPolicy !== (configured ? sha(configured) : null)) {
+        const reason = 'Настроенная проверка проекта изменилась после проверки';
+        if (v(s) === record) publish(s, { ...record, phase: 'blocked', reason, previousVerification: previousVerification(record), verification: null });
+        fail(409, reason);
+      }
       if (record.verifyRequired || record.verification.resource) {
         const proof = record.verification;
         const current = resolved(s, record, 'verify').read;

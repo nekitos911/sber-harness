@@ -44,7 +44,7 @@ export interface Task {
   log: TaskLogEntry[]
   pr?: TaskPr | null // newer servers: PR of task.branch, refreshed in the background
   agentState?: AgentState | null // what the assigned agent (and the harness review) is doing
-  checks?: { round: number; state: 'running' | 'passed' | 'failed'; workerSessionId: string; at?: number; startedAt?: number } | null // «Проверка перед готово»
+  checks?: { round: number; state: 'running' | 'passed' | 'failed' | 'interrupted'; workerSessionId: string; at?: number; startedAt?: number } | null // «Проверка перед готово»
   review?: TaskReview | null // the harness review loop (orchestration.reviewMode "harness")
   externalLinks?: { name: string; url: string }[] // addresses in the tracker task's fields («Внешние ссылки»): the agent reads them first
   createdAt: number
@@ -142,6 +142,7 @@ export interface ResumeChoice {
 }
 
 export interface Session {
+  transport?: 'headless' | 'acp'
   workRoute?: { state: string; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
@@ -222,8 +223,9 @@ export interface Session {
   waitingFor?: 'answer' | 'auth' | 'permission' | null // called `ask` and no reply yet, or needs a login (newer servers)
   stalled?: boolean // running, process alive, but silent for session.stallSec (newer servers)
   includeDirs?: string[] // extra directories the CLI may use (--include-directories), feature include-dirs
-  interrupted?: { at: number; reason: 'harness_restart' | 'reboot' | 'crash'; lastActivity: string | null } | null // a restart cut its turn
-  archived?: boolean // its worktree was removed: hidden from the sidebar, transcript kept
+  interrupted?: { at: number; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; lastActivity: string | null } | null // a restart cut its turn
+  archived?: boolean // archived in storage; transcript kept
+  archiveSource?: 'manual' | 'inactivity' | 'parent' | null
   dismissedAt?: number | null // «Убрать из «Ждут вас»»: its error / cut turn seen at; opening its finished chat too
   pinnedAt?: number | null // «Закрепить вверху» (feature pin): listed under «Закреплённые» at the top of the sidebar
   finishedAt?: number | null // its last turn ended (newer servers); later than dismissedAt = the answer not looked at yet
@@ -322,10 +324,37 @@ export interface Notification {
   expectedTurn?: number
   answered?: boolean // a question answered (in its chat or elsewhere)
   count?: number // the same escalation again: ×N
+  modelCatalog?: ModelCatalogChange & { agent: string }
 }
 
 /** A model in an agent's catalog (config may give a plain string; servers normalize it to {id}). */
 export interface ModelEntry { id: string; label?: string; context?: string; description?: string; available?: boolean | null }
+
+export interface ModelCatalogChange {
+  id: string
+  added: string[]
+  removed: string[]
+  affectedGrades: string[]
+  missing?: { grade: string; id: string }[]
+  fallback?: string | null
+  at?: number
+}
+
+export interface ModelCatalog {
+  at: number | null
+  revision?: number
+  change?: ModelCatalogChange | null
+  error?: string | null
+  timedOut?: boolean
+  running?: boolean
+}
+
+export interface ModelCatalogUpdate {
+  models?: (ModelEntry | string)[]
+  catalog?: ModelCatalog | null
+  catalogRevision?: number
+  defaultModel?: string | null
+}
 
 export interface AgentInfo {
   id: string
@@ -336,17 +365,31 @@ export interface AgentInfo {
   approvalModeLabels?: Record<string, string>
   enabled: boolean
   models?: (ModelEntry | string)[]
+  catalog?: ModelCatalog | null
+  catalogRevision?: number
   defaultModel?: string | null // what a chat on «по умолчанию» really runs (from /api/state)
   compressCommand?: string | null // e.g. «/compress»: what «Сжать контекст» sends
   contextCommand?: string | null // e.g. «/context»: the per-category breakdown (later)
 }
 
-/** GET /api/agents/:id/info: how the CLI resolves and what the last session reported (system/init). */
+export interface AgentTransportObservation {
+  state: 'observed' | 'working' | 'error'
+  auth?: 'ok' | 'required'
+  version?: string
+  reason?: 'managed-credentials' | 'timeout' | 'turn' | null
+  at: number
+}
+
+export type AgentVersionProbe = { state: 'ok'; version: string | null; at: number }
+  | { state: 'failed'; reason: 'timeout' | 'exit'; at: number }
+
+/** GET /api/agents/:id/info: current executable and evidence from actual checks and sessions. */
 export interface AgentMeta {
   id: string
-  resolved: { ok: boolean; command?: string; node?: string; entry?: string; identity: boolean; error?: string }
+  resolved: { ok: boolean; found?: boolean; command?: string; node?: string; entry?: string; identity: boolean; error?: string }
+  connection?: { probe: AgentVersionProbe | null; transports: Partial<Record<'headless' | 'acp', AgentTransportObservation>> }
   auth?: 'ok' | 'required' | 'unknown'
-  catalog?: { at: number | null; error?: string | null; timedOut?: boolean; running?: boolean } | null // timedOut: the CLI was too slow (a busy machine), not broken
+  catalog?: ModelCatalog | null
   modelRefs?: { file: string; model: string; available: boolean | null }[]
   commands?: Record<string, 'installed' | 'missing' | 'different'>
   userCommands?: string[] // the person's own commands and skills in the agent's folders (the first-run setup offers them)
@@ -416,6 +459,7 @@ export interface SubAgent {
 export type Grade = 'default' | 'fast' | 'strong' | 'review' | 'explore'
 
 export interface AgentSettings {
+  sandboxBroken?: { at: number; error: string } | null
   approvalMode: string | null
   approvalModes: string[]
   approvalModeLabels?: Record<string, string>
@@ -461,10 +505,39 @@ export interface McpConfigInfo {
   custom: McpServerSettings[]
 }
 
+export interface ProjectCheckRun {
+  at: number
+  scope: 'repository' | 'worktree'
+  cwd: string
+  command: string
+  head: string | null
+  ok: boolean
+  state: 'passed' | 'failed' | 'cancelled' | 'stale'
+  code: number | null
+  ms: number
+  output?: string
+}
+
+export interface ProjectSettingsSummary {
+  id: string
+  name: string
+  cwd: string
+  isGit: boolean
+  repository: string | null
+  head: string | null
+  base: { effective: string; detected: string | null; source: 'remote' | 'local' | 'override' | 'fallback'; override: string | null }
+  worktreeRoot: string | null
+  sddStorage: string | null
+  reviewMode?: 'builtin' | 'harness'
+  instructions: string[]
+  extensions: string[]
+  check: { discovered: string | null; configured: string | null; inherited: string | null; override: string | null; effective: string | null; lastRun: ProjectCheckRun | null }
+}
+
 export interface Settings {
   user?: { setupDone?: boolean } // the first-run setup was finished or skipped
   // «Проверка перед готово»: the project's own command the harness runs after the agent reports (suggested: from the repo's files)
-  checks?: { byWorkspace: Record<string, string>; maxRounds: number; timeoutMin: number; suggested?: Record<string, string> }
+  checks?: { byWorkspace: Record<string, string | null>; maxRounds: number; timeoutMin: number; suggested?: Record<string, string> }
   permissions?: { allowedToolsByWorkspace?: Record<string, string[]> } // «Разрешать всегда в этом проекте»
   reworkPromptPresets?: string[] // «Доработать» templates offered for every agent
   workspaces?: { root?: string | null; rootResolved?: string | null; rootAuto?: boolean } // projects folder; null = auto (deepest common parent)
@@ -482,6 +555,7 @@ export interface Settings {
   mcpSecretNames?: string[] // names of the secrets those servers use (never the values)
   git: {
     defaultBase?: string
+    baseByWorkspace?: Record<string, string | null>
     branchTemplate?: string
     portBranchTemplate?: string
     commitTitleTemplate?: string
@@ -491,7 +565,8 @@ export interface Settings {
     via?: 'agent' | 'harness' // commit / push / PR through the agent (its hooks and skills run) or git from the harness
   }
   tasks: { refreshSec: number }
-  orchestration?: { reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
+  orchestration?: { strategy?: 'adaptive' | 'solo' | 'team'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
+    reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings
   integrations?: {
     tasks?: { enabled?: boolean; space?: string | string[]; urlTemplate?: string; statusMap?: Record<string, string>; closedStatuses?: string[]; includeClosed?: boolean; onStartTransition?: string | null }
@@ -524,6 +599,7 @@ export interface FsEntry { name: string; path: string; dir: boolean; size: numbe
 export interface FsFile { path: string; content: string; size: number; binary: boolean }
 
 export type ServerEvent =
+  | ({ t: 'agent.models'; agent: string } & ModelCatalogUpdate)
   | { t: 'tracker.sync'; status: Pick<Integrations, 'tasksCheckedAt' | 'tasksSyncing' | 'tasksProblem'> }
   | { t: 'task'; task: Task }
   | { t: 'task.del'; id: string }
@@ -548,7 +624,7 @@ export type ClientEvent =
   | { t: 'term.resize'; id: string; cols: number; rows: number }
 
 /** GET /api/recovery: sessions a restart interrupted mid-turn (feature recovery). */
-export interface RecoveryItem { id: string; title: string; cwd: string; taskId: string | null; role: SessionRole; reason: 'harness_restart' | 'reboot' | 'crash'; at: number; lastActivity: string | null; interrupted?: boolean; subagents?: { id: string; title: string; role: SessionRole }[] } // one row per lead: its cut sub-agents are its to decide
+export interface RecoveryItem { id: string; title: string; cwd: string; taskId: string | null; role: SessionRole; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; at: number; lastActivity: string | null; interrupted?: boolean; subagents?: { id: string; title: string; role: SessionRole }[] } // one row per lead: its cut sub-agents are its to decide
 export interface RecoveryState { sessions: RecoveryItem[]; message: string }
 
 /** GET /api/history?cwd=: a chat the agent CLI recorded itself (feature cli-history). */

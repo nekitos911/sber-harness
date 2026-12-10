@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { pickerModels } from './models.ts'
+import { catalogModel, pickerModels } from './models.ts'
 
 test('every catalogue model is listed; unavailable last; settings labels win', () => {
   const state = [
@@ -16,4 +16,22 @@ test('an empty or partial settings list never hides the catalogue', () => {
   assert.equal(pickerModels([{ id: 'a' }, { id: 'b' }, { id: 'c' }] as never, []).length, 3)
   assert.equal(pickerModels([{ id: 'a' }, { id: 'b' }] as never, [{ id: 'b', label: 'B' }] as never).length, 2)
   assert.deepEqual(pickerModels(undefined, ['x']).map((m) => m.id), ['x'])
+})
+
+test('a configured context suffix names a unique wire ID without inventing a context for its successor', () => {
+  const models = pickerModels([{ id: 'Qwen3.8-Flash-Next', available: true }, { id: 'Qwen4-35B', available: true }],
+    [{ id: 'Qwen3.8-Flash-Next-262k', label: 'Qwen 3.8' }])
+  assert.equal(models.length, 2)
+  assert.equal(catalogModel('Qwen3.8-Flash-Next-262k', models)?.id, 'Qwen3.8-Flash-Next')
+  assert.equal(models[0].label, 'Qwen 3.8')
+  assert.equal(models[1].context, undefined)
+  assert.equal(catalogModel('Qwen3.6-35B-262k', models), undefined)
+})
+
+test('two context variants remain distinct and a bare ambiguous ID has no implicit match', () => {
+  const models = [{ id: 'Model-128k', available: true }, { id: 'Model-262k', available: true }]
+  assert.equal(catalogModel('Model', models), undefined)
+  assert.equal(catalogModel('Model-262k', models)?.id, 'Model-262k')
+  assert.equal(catalogModel('Model-1m', models), undefined)
+  assert.equal(catalogModel('Model-128k', [models[1]]), undefined)
 })

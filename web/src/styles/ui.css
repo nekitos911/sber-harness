@@ -168,7 +168,6 @@ button.chip[aria-pressed="true"] { background: var(--signal-soft); color: var(--
 .cleanup-verdict ul { margin: 2px 0 0; padding-left: 16px; }
 .cleanup-verdict[data-outcome="removed"], .cleanup-verdict[data-outcome="hidden"] { color: var(--lamp-done); }
 .cleanup-verdict[data-outcome="failed"] { color: var(--lamp-fail); }
-.sb-cleanup { font-weight: 500; }
 .pr-state[data-state="merged"] { color: var(--pr-merged); }
 .pr-state[data-state="open"] { color: var(--signal); }
 .start-plan { padding: 8px 10px; border-radius: var(--r-1); background: var(--well); border: 1px solid var(--rule); color: var(--ink-2); font-size: var(--fs-md); line-height: 1.5; }

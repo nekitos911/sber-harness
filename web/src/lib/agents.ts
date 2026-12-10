@@ -1,9 +1,10 @@
 import { useEffect } from 'react'
 import { fetchSettings } from './settingsAutosave'
 import { api, ApiError } from '../api'
-import { getState, hasFeature, setState, toast, useFeature, useStore } from '../store'
+import { getState, hasFeature, setState, toast, useFeature, useStore, type State } from '../store'
 import { runAction } from './jobs'
-import type { AgentMeta, Grade, ModelEntry, Settings } from '../types'
+import type { AgentInfo, AgentMeta, Grade, ModelCatalogUpdate, ModelEntry, Settings } from '../types'
+import { catalogOrder, mergeCatalog } from './catalogDelivery'
 
 /** The agent the settings lead with: the default one (mock in the demo), else GigaCode. */
 export const mainAgent = (form: Settings) => (form.agents[form.defaultAgent] ? form.defaultAgent : form.agents.gigacode ? 'gigacode' : Object.keys(form.agents)[0] ?? '')
@@ -18,6 +19,9 @@ export function useOrchestrationSkillAgent() {
 
 // The grades the server knows (server/models.js GRADES); `strong` is the default grade of sub-agents.
 export const GRADES: Grade[] = ['default', 'fast', 'strong', 'review', 'explore']
+export const gradeLabel: Record<Grade, string> = {
+  default: 'Основной агент', fast: 'Быстрые поручения', strong: 'Разработка', review: 'Ревью', explore: 'Исследование',
+}
 
 /** What each grade is for: the settings screen hint and the picker's «уровень: …» line. */
 export const GRADE_ROLES: Record<Grade, string> = {
@@ -67,17 +71,40 @@ export function normMeta(m: AgentMeta): AgentMeta {
   return { ...m, seen }
 }
 
+export const mergeAgentSnapshot = (previous: AgentInfo[], incoming: AgentInfo[]) => incoming.map((agent) =>
+  ({ ...agent, ...mergeCatalog(previous.find((entry) => entry.id === agent.id), agent) }),
+)
+
+export function updateCatalogMeta(meta: AgentMeta, fields: ModelCatalogUpdate): AgentMeta {
+  return { ...meta, catalog: fields.catalog, defaultModel: fields.defaultModel, models: fields.models && normModels(fields.models) }
+}
+
+/** Route snapshot, info, refresh and WS data through the same revision check. */
+export function applyAgentCatalog(id: string, update: ModelCatalogUpdate, meta?: AgentMeta) {
+  let accepted = false
+  setState((s): Partial<State> => {
+    const index = s.agents.findIndex((a) => a.id === id)
+    const previous = s.agents[index] ?? s.agentMeta[id] ?? undefined
+    accepted = catalogOrder(previous, update) >= 0
+    const fields = mergeCatalog(previous, update)
+    const agents = index >= 0 && accepted ? s.agents.map((a, i) => i === index ? { ...a, ...fields } : a) : s.agents
+    const prior = meta ? normMeta(meta) : s.agentMeta[id]
+    return {
+      agents,
+      ...(prior ? { agentMeta: { ...s.agentMeta, [id]: updateCatalogMeta(prior, fields) } } : {}),
+    }
+  })
+  return accepted
+}
+
 export function loadAgentMeta(id: string, force = false, discover = false) {
   if (!hasFeature('agent-info')) { if (!(id in getState().agentMeta)) setState((s) => ({ agentMeta: { ...s.agentMeta, [id]: null } })); return }
   const request = `${id}:${discover}`
   if (inflight.has(request) || (!force && id in getState().agentMeta)) return
   inflight.add(request)
   api<AgentMeta>('GET', `/agents/${encodeURIComponent(id)}/info${discover ? '?discover=1' : ''}`)
-    .then((m) => setState((s) => ({
-      agentMeta: { ...s.agentMeta, [id]: normMeta(m) },
-      agents: m.models ? s.agents.map((a) => a.id === id ? { ...a, models: m.models } : a) : s.agents,
-    })))
-    .catch(() => setState((s) => ({ agentMeta: { ...s.agentMeta, [id]: null } })))
+    .then((m) => applyAgentCatalog(id, m, m))
+    .catch(() => setState((s) => id in s.agentMeta ? {} : { agentMeta: { ...s.agentMeta, [id]: null } }))
     .finally(() => inflight.delete(request))
 }
 
@@ -85,17 +112,11 @@ export const modelRefreshKey = (id: string) => `models:${id}`
 
 export function refreshModels(id: string, onError?: (error: string) => void) {
   return runAction(modelRefreshKey(id), 'Обновляем список моделей', async (jobId) => {
-    const res = await api<{ at: number | null; error?: string; timedOut?: boolean; models?: ModelEntry[] }>('POST', `/agents/${encodeURIComponent(id)}/models/refresh`, undefined, { jobId })
-    const models = res.models
-    setState((s) => {
-      const current = s.agentMeta[id]
-      if (!current) return {}
-      const catalog = { at: res.at ?? current.catalog?.at ?? null, error: res.error, timedOut: res.timedOut, running: false }
-      return {
-        agentMeta: { ...s.agentMeta, [id]: { ...current, catalog, models: models ?? current.models } },
-        agents: models ? s.agents.map((a) => a.id === id ? { ...a, models } : a) : s.agents,
-      }
-    })
+    const res = await api<ModelCatalogUpdate & { at: number | null; error?: string; timedOut?: boolean }>('POST', `/agents/${encodeURIComponent(id)}/models/refresh`, undefined, { jobId })
+    const last = getState().agents.find((agent) => agent.id === id)
+    if (!res.catalog && res.error && last?.catalogRevision === undefined) throw new Error(res.error)
+    const accepted = applyAgentCatalog(id, { ...res, catalog: res.catalog ?? { at: res.at, error: res.error, timedOut: res.timedOut, running: false } })
+    if (!accepted) return
     if (res.error) throw new Error(res.error)
     toast('Список моделей обновлён', 'ok')
   }, { inline: true, onError })

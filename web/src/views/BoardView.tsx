@@ -313,14 +313,18 @@ export function BoardView() {
       )}
 
       <div className="board-area">
-      {onlyMine && mine === 0 ? (
+      {(tasks.length === 0 || (onlyMine && mine === 0)) && creating ? (
+        <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />
+      ) : onlyMine && mine === 0 ? (
         <div className="board-empty">
+          <Columns3 aria-hidden />
           <h2>Нет подтверждённых назначений</h2>
           <p>Показаны только задачи, которые трекер подтвердил как назначенные вам.</p>
           {syncEnabled && <Button variant="primary" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
         </div>
       ) : tasks.length === 0 && (
         <div className="board-empty">
+          <Columns3 aria-hidden />
           <h2>Задач пока нет</h2>
           <p>{syncEnabled ? 'Загрузите задачи, назначенные вам в трекере.' : 'Создайте задачу, чтобы передать её агенту.'}</p>
           {syncEnabled
@@ -328,11 +332,12 @@ export function BoardView() {
             : <Button variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>}
         </div>
       )}
-      {onlyMine && mine === 0 ? null : layout === 'list' ? (
+      {!tasks.length || (onlyMine && mine === 0) ? null : layout === 'list' ? (
         <>
           {creating && <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />}
-          {tasks.length === 0 ? null : listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} onOpen={openTask} /> : (
+          {listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} onOpen={openTask} /> : (
             <div className="board-empty">
+              <Search aria-hidden />
               <h2>Ничего не найдено</h2>
               <p>{query.trim() ? `Нет задач по запросу «${query.trim()}».` : 'Текущие фильтры скрывают все задачи.'}</p>
               <Button size="sm" onClick={() => { setQuery(''); setRepo(''); setShowHidden(false); setAllStatuses(true); filterMine(false) }}>Показать все задачи</Button>
