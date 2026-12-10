@@ -66,6 +66,7 @@ test('a wire alias change is quiet and a missing assignment is announced once wi
   } });
   const observe = id => catalog.observe('fixture', 'new')({ currentModelId: id, availableModels: [{ modelId: id }] });
   assert.equal(observe(legacyAlias), true);
+  assert.equal(catalog.merged('fixture').find(m => m.id === legacyAlias).context, undefined, 'a context suffix alone is not a reported window');
   assert.equal(updates.length, 1);
   assert.deepEqual(updates[0].added, []);
   assert.deepEqual(updates[0].removed, []);
@@ -81,7 +82,7 @@ test('a wire alias change is quiet and a missing assignment is announced once wi
 });
 
 test('ACP new/load publishes the latest catalogue, protects pinned queues and sends exact variant IDs', async t => {
-  const f = await setup(t, 'acp', { configured: [{ id: legacyAlias, context: '262k' }] });
+  const f = await setup(t, 'acp', { configured: [{ id: legacyAlias, context: '262k' }, { id: small, context: '128k' }] });
   const socket = new WebSocket(f.h.srv.url.replace('http:', 'ws:') + '/ws?token=' + f.h.srv.token);
   t.after(() => socket.close());
   const events = [];
@@ -127,7 +128,7 @@ test('ACP new/load publishes the latest catalogue, protects pinned queues and se
   await f.api('PATCH', `/api/sessions/${pinned.id}`, { model: large });
   const resumed = await f.done(pinned.id, 2);
   assert.equal(resumed.cliModel, large);
-  assert.equal(resumed.contextLimit, 262000);
+  assert.equal(resumed.contextLimit, null, 'the wire ID is exact, but the provider did not report this window');
   assert.ok(f.requests().some(r => r.method === 'session/set_model' && r.model === large));
   assert.deepEqual((await f.info()).models.filter(m => m.id.startsWith('Wide')).map(m => m.id), [small, large]);
   await f.api('PATCH', `/api/sessions/${pinned.id}`, { model: small });

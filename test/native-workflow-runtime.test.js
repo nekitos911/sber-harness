@@ -567,6 +567,29 @@ test('a declared negative test may pass; an incidental empty search is not a def
   assert.equal((await s.finish()).status, 200);
 });
 
+for (const [kind, correct] of [['http', true], ['shell', true], ['http', false], ['shell', false]]) test(
+  `expected rejection also checks the reason from the same observation: ${kind}, correct=${correct}`, async t => {
+  const s = await openProbeTask(t);
+  s.change('Reject invalid input');
+  const attempt = await s.begin();
+  const http = kind === 'http';
+  const tool = http ? 'read_api' : 'run_shell_command';
+  const input = http ? { endpoint: 'fixture-cache' } : { command: 'node fixture-check.js' };
+  const expected = 'input temporarily refused';
+  for (const [field, value] of [[http ? 'status' : 'exitCode', http ? 503 : 2], [http ? 'reason' : '$text', expected]]) {
+    assert.equal((await s.expect(attempt, tool, input, { path: [field], op: 'equals', value })).status, 200);
+  }
+  const actual = correct ? expected : 'unrelated failure';
+  const [observed] = await s.emit(1, [{ tool, input, output: JSON.stringify(http ? { status: 503, reason: actual } : {
+    type: 'shell_result', version: 1, directory: s.a, exitCode: 2, signal: null, error: null, outcome: 'completed', truncated: false, output: actual,
+  }) }]);
+  const verified = await s.report(attempt, [observed.id]);
+  assert.equal(verified.body.outcome, correct ? 'passed' : 'failed', JSON.stringify(verified.body));
+  if (correct) assert.deepEqual(verified.body.issues, []);
+  else assert.equal(verified.body.issues[0].actual, actual);
+  assert.equal((await s.finish()).status, correct ? 200 : 409);
+});
+
 test('an unchanged snapshot cannot reopen a repair loop for the same issue', async t => {
   const s = await openProbeTask(t);
   s.change('Implementation lacking TTL');
@@ -842,6 +865,40 @@ test('a transient service observation can recover on the same snapshot with a fr
   const [fresh] = await s.emit(2, [targetOutput(true)]);
   const checked = await s.report(second, [fresh.id]);
   assert.equal(checked.body.outcome, 'passed', JSON.stringify(checked.body));
+  assert.equal((await s.finish()).status, 200);
+});
+
+test('a green build and HTTP success metadata do not override a measured business failure', async t => {
+  const s = await openProbeTask(t);
+  s.change('Use cache');
+  const attempt = await s.begin();
+  const tool = 'read_api';
+  const input = { endpoint: 'fixture-cache' };
+  assert.equal((await s.expect(attempt, tool, input, { path: ['status'], op: 'equals', value: 200 })).status, 200);
+  assert.equal((await s.expect(attempt, tool, input, { path: ['body', 'retained'], op: 'equals', value: true })).status, 200);
+  const [build, request] = await s.emit(1, [
+    { tool: 'run_shell_command', input: { command: 'node build.js' }, output: JSON.stringify({ type: 'shell_result', version: 1,
+      directory: s.a, exitCode: 0, signal: null, error: null, outcome: 'completed', truncated: false, output: 'Build passed' }) },
+    { tool, input, output: JSON.stringify({ status: 200, body: { retained: false } }) },
+  ]);
+  const checked = await s.report(attempt, [build.id, request.id]);
+  assert.equal(checked.body.outcome, 'failed', JSON.stringify(checked.body));
+  assert.equal(checked.body.issues[0].actual, false);
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('a matching shell result from a different tree cannot prove the current candidate', async t => {
+  const s = await openProbeTask(t);
+  s.change('Use cache');
+  const other = makeRepo(path.join(path.dirname(s.a), 'other-candidate'));
+  const attempt = await s.begin();
+  const tool = 'run_shell_command';
+  const input = { command: 'node fixture-check.js' };
+  assert.equal((await s.expect(attempt, tool, input, { path: ['$text'], op: 'equals', value: 'TTL retained' })).status, 200);
+  const [observed] = await s.emit(1, [{ tool, input, output: JSON.stringify({ type: 'shell_result', version: 1,
+    directory: other, exitCode: 0, signal: null, error: null, outcome: 'completed', truncated: false, output: 'TTL retained' }) }]);
+  assert.equal((await s.report(attempt, [observed.id])).status, 409);
+  assert.equal((await s.finish()).status, 409);
 });
 
 test('a native DAG writer in a new repo verifies observations without executing a discovered script on the server', async t => {

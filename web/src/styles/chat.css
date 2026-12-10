@@ -262,8 +262,11 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
   border: 0; border-radius: 50%; transition: opacity 120ms ease, transform 120ms var(--ease-out);
 }
 .composer-send { background: var(--primary); color: var(--primary-ink); }
-.composer-send:disabled { opacity: 0.25; cursor: default; }
-.composer-send:active:not(:disabled), .composer-stop:active { transform: scale(0.94); }
+.composer-send:hover:not(:disabled) { opacity: 0.88; }
+.composer-send:disabled { opacity: var(--control-disabled); cursor: default; }
+@media (prefers-reduced-motion: no-preference) {
+  .composer-send:active:not(:disabled) { transform: scale(var(--control-press-scale)); }
+}
 .composer-send svg { width: 16px; height: 16px; }
 .composer-stop { background: var(--deck-3); color: var(--ink); }
 .composer-stop svg { width: 11px; height: 11px; fill: currentColor; }
@@ -450,7 +453,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-choices { display: grid; gap: 5px; min-inline-size: 0; border: 0; margin: 0; padding: 0; }
 .ask-choice { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 8px; min-height: 33px; padding: 6px 8px; border: 0; border-radius: var(--r-1); cursor: pointer; overflow-wrap: anywhere; }
 .ask-choice kbd { min-width: 18px; padding: 1px 3px; text-align: center; color: var(--ink-3); background: transparent; border: 0; }
-.ask-choice input { margin: 0; accent-color: var(--signal); }
+.ask-choice input { margin: 0; }
 .ask-choice:hover, .ask-written:hover { background: var(--deck-2); }
 .ask-choice[data-selected], .ask-written[data-selected] { background: color-mix(in srgb, var(--lamp-ask) 12%, var(--deck)); }
 .ask-choice[data-selected] kbd { color: var(--ink); font-weight: 700; }
@@ -485,7 +488,6 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .perm-more .disclosure-toggle { height: 22px; font-size: 12px; color: var(--ink-3); }
 .perm-more pre { margin: 4px 0 0; max-height: 200px; overflow: auto; padding: 6px 8px; border-radius: var(--r-1); background: var(--well); font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; }
 .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.btn-outline.btn-danger { background: transparent; color: var(--lamp-fail); border-color: color-mix(in srgb, var(--lamp-fail) 55%, var(--rule)); }
 .perm-note { font-size: 12.5px; }
 .chat-waiting { color: var(--lamp-ask); }
 .chat-working[data-closing] { color: var(--ink-3); }

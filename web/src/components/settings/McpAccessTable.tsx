@@ -1,22 +1,24 @@
 import { Fragment, useId, useState, type ReactNode } from 'react'
 import { Check, MoreHorizontal, Plus, RefreshCw, Server } from 'lucide-react'
+import { mcpObservation } from '../../lib/mcpPresentation'
 
 export type McpEntry = {
   id: string; name: string; source?: string; scope?: string | null; connectionRef?: string
   enabled?: boolean; available?: boolean; workerAvailable?: boolean
   chatConfigurable?: boolean; teamConfigurable?: boolean; reason?: string | null; transport?: string | null
   roles?: ('tasks' | 'pr')[]; reported?: string | null
+  verified?: { state: string; checkedAt: number | null } | null
 }
 const sources: Record<string, string> = {
   user: 'GigaCode', project: 'Проект', agent: 'Профиль', provider: 'Сессия CLI',
   'managed-agent': 'Профиль', 'harness-config': 'Harness', 'harness-imported': 'Импорт из GigaCode',
 }
-type Access = { checked: boolean; disabled: boolean; change: (on: boolean) => void }
+type Access = { checked: boolean; disabled: boolean; state: string; reason: string; change: (on: boolean) => void }
 function AccessCell({ label, access }: { label: string; access: Access }) {
-  return <td className="mcp-table-permission"><label className="mcp-cell-check">
-    <input type="checkbox" aria-label={label} checked={access.checked} disabled={access.disabled} onChange={e => access.change(e.currentTarget.checked)} />
+  return <td className="mcp-table-permission"><label className="mcp-cell-check" data-tip={access.reason}>
+    <input type="checkbox" aria-label={label} aria-description={access.reason} checked={access.checked} disabled={access.disabled} onChange={e => access.change(e.currentTarget.checked)} />
     <span aria-hidden>{access.checked && <Check />}</span>
-  </label></td>
+  </label>{access.state !== 'Наследуется' && <small className="mcp-access-state">{access.state}</small>}</td>
 }
 
 export function McpAccessTable({ entries, access, details, refresh, refreshing, add }: {
@@ -26,7 +28,9 @@ export function McpAccessTable({ entries, access, details, refresh, refreshing, 
   const [detailId, setDetailId] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const id = useId()
-  const filtered = entries.filter(m => !query.trim() || [m.name, sources[m.source ?? ''], m.scope].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+  const filtered = entries.filter(m => !query.trim() || [
+    m.name, sources[m.source ?? ''], m.scope, mcpObservation(m), access(m, false).state, access(m, true).state,
+  ].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
   const n = entries.filter(m => access(m, false).checked).length
   return <div className="mcp-access-table">
     <div className="mcp-table-tools">
@@ -35,12 +39,14 @@ export function McpAccessTable({ entries, access, details, refresh, refreshing, 
         <RefreshCw aria-hidden />{refreshing ? 'Обновляем…' : 'Обновить'}
       </button>
     </div>
-    {entries.length > 10 && <input className="input mcp-table-search" type="search" aria-label="Найти MCP-сервер" placeholder="Найти сервер" value={query} onChange={e => setQuery(e.target.value)} />}
+    <input className="input mcp-table-search" type="search" aria-label="Найти MCP-сервер" placeholder="Имя, источник или состояние" value={query} onChange={e => setQuery(e.target.value)} />
     <table aria-label="Доступ к MCP-серверам"><thead><tr>
       <th scope="col">Сервер / источник</th><th scope="col">Чаты</th><th scope="col">Команда</th><th scope="col"><span className="sr-only">Параметры</span></th>
     </tr></thead><tbody>
       {filtered.map((m, i) => <Fragment key={m.id}><tr>
-        <td><div className="mcp-table-server"><Server aria-hidden /><span>{m.name}<small>{sources[m.source ?? ''] || m.source || 'Источник не указан'}</small></span></div></td>
+        <td><div className="mcp-table-server"><Server aria-hidden /><span>{m.name}<small>
+          {sources[m.source ?? ''] || m.source || 'Источник не указан'} · {mcpObservation(m)}
+        </small></span></div></td>
         <AccessCell label={m.name + ': для чатов'} access={access(m, false)} />
         <AccessCell label={m.name + ': для команды'} access={access(m, true)} />
         <td className="mcp-table-more"><button type="button" className="icon-btn icon-btn-sm" aria-label={'Параметры: ' + m.name}

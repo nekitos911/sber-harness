@@ -265,12 +265,11 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       const fallback = catalogueHit(list, source === 'new' && current ? current : previous?.providerDefault);
       const at = Date.now();
       const change = catalogueChange(agent, revision, previous, missing, fallback, at, added, removed);
-      const previousWindows = new Map(old.map(m => [m.id, m.context ?? suffix(m.id)]));
+      const previousWindows = new Map(old.filter(m => m.contextSource === 'known').map(m => [m.id, m.context]));
       return {
         models: models.map(m => {
-          const previousId = matches(m.id, list, oldList) ? catalogueHit(oldList, m.id) : null;
-          const context = m.context ?? suffix(m.id) ?? previousWindows.get(previousId);
-          return context ? { ...m, context } : m;
+          const context = m.context ?? previousWindows.get(m.id);
+          return context ? { ...m, context, contextSource: 'known' } : m;
         }),
         at, current: catalogueHit(list, current ?? previous?.current), providerDefault: fallback, change, missingAssignments: missing,
         retired: [...new Set([...(previous?.retired || []), ...removed])].filter(id => !catalogueHit(list, id)).slice(-256),
@@ -379,11 +378,7 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
   }
 
   /** Config entries (order, labels) + discovered + seen, deduped; available = in a successful discovery (null = unknown). */
-  /**
-   * One entry per base id (the /models answer says DeepSeek-V4.1-Flash-1017-262k, the CLI and the config
-   * DeepSeek-V4.1-Flash-1017): id = the config id if any, else the discovered one; label from the config; context from
-   * the discovered id's suffix; available = the base id is in a successful discovery (null = unknown).
-   */
+  /** Keep exact wire IDs and attach explicit CLI or configured window sizes. */
   function merged(agent) {
     const a = config.agents[agent] || {};
     const m = meta(agent);
@@ -396,10 +391,9 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       const key = id.toLowerCase();
       const current = entries.get(key);
       const reported = hit && discovered.find(m => m.id === hit);
-      const knownContext = reported?.context ?? (hit ? suffix(id) : null);
-      const configuredContext = configured ? entry.context ?? suffix(entry.id) : null;
-      const context = knownContext ?? configuredContext ?? suffix(id);
-      const contextSource = knownContext || (!configuredContext && context) ? 'known' : context ? 'configured' : null;
+      const knownContext = reported?.contextSource === 'known' ? reported.context : null;
+      const context = knownContext ?? (configured ? entry.context : null);
+      const contextSource = knownContext ? 'known' : 'configured';
       if (!current) {
         const { context: _context, ...fields } = entry;
         entries.set(key, { ...fields, id, ...(context ? { context, contextSource } : {}), available: known ? !!hit : null });

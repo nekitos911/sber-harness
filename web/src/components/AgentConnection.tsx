@@ -77,7 +77,8 @@ export function AgentStatus({ id }: { id: string }) {
         <dt>Авторизация</dt><dd>{auth === 'ok' ? 'Подтверждена ответом модели' : auth === 'required' ? 'CLI запросил вход' : 'Ещё не подтверждена'}</dd>
         <dt>Режим новых чатов</dt><dd>{mode === 'acp' ? 'ACP' : 'Headless'}</dd>
         <dt>Headless</dt><dd>{observedTransport(transports.headless)}</dd>
-        <dt>ACP</dt><dd>{observedTransport(transports.acp)}</dd>
+        <dt>ACP</dt><dd>{observedTransport(transports.acp)}
+          {transports.acp?.state === 'error' && <span> · Для нового чата можно выбрать Headless.</span>}</dd>
       </dl>
       {checkError && <p className="field-error" role="status">{checkError}</p>}
       <Disclosure summary="Подробнее">

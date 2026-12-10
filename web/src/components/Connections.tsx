@@ -4,6 +4,7 @@ import { Plus } from 'lucide-react'
 import { McpAccessTable, type McpEntry } from './settings/McpAccessTable'
 import { api, errorText } from '../api'
 import { loadSettings, useAgentMeta } from '../lib/agents'
+import { mcpAccessDisplay } from '../lib/mcpPresentation'
 import { useFeature } from '../store'
 import { Modal } from './ui/Dialog'
 import { Button, Disclosure, Input, Segmented, Select, Switch, Textarea } from './ui'
@@ -41,7 +42,7 @@ type Role = 'tasks' | 'pr'
 const ROLE_LABEL = { tasks: 'OneWork', pr: 'SourceControl' }
 const ROLE_TITLE: Record<string, string> = { reviewer: 'ревьюер', worker: 'исполнитель', coordinator: 'координатор' }
 
-export function McpServers({ scope, agentId, agentLabel, agents, subagents, searching, tasks, pr, system, tasksEnabled, prEnabled, entries, refreshCatalog, refreshing }: {
+export function McpServers({ scope, agentId, agentLabel, agents, subagents, searching, tasks, pr, tasksEnabled, prEnabled, entries, refreshCatalog, refreshing, onOpenGlobalMcp }: {
   scope: 'all' | 'services' | 'agents'
   agentId: string | null
   agentLabel: string
@@ -50,12 +51,12 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
   searching: boolean
   tasks: ReactNode
   pr: ReactNode
-  system: ReactNode
   tasksEnabled: boolean
   prEnabled: boolean
   entries?: McpEntry[]
   refreshCatalog?: () => void
   refreshing?: boolean
+  onOpenGlobalMcp?: () => void
 }) {
   const supported = useFeature('mcp-connections')
   const meta = useAgentMeta(agentId)
@@ -124,12 +125,10 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
 
   const access = (entry: McpEntry, team: boolean) => {
     const policy = team ? subagents : agents
-    const enabled = team ? entry.workerAvailable : entry.available
-    const editable = team ? entry.teamConfigurable : entry.chatConfigurable
-    const inheritedOff = team && !!agents?.off.includes(entry.name)
-    const checked = !inheritedOff && (editable && policy ? !policy.off.includes(entry.name) : enabled === true)
-    return { checked, disabled: !policy || !editable || inheritedOff,
-      change: (on: boolean) => { if (policy && editable && !inheritedOff) policy.set(flip(policy.off, entry.name, on)) } }
+    const display = mcpAccessDisplay(entry, team, !!agents?.off.includes(entry.name), !!subagents?.off.includes(entry.name),
+      !onOpenGlobalMcp, !!policy)
+    return { ...display,
+      change: (on: boolean) => { if (policy && !display.disabled) policy.set(flip(policy.off, entry.name, on)) } }
   }
   const fallback: McpEntry[] = names.map(ref => {
     const server = byName.get(ref)
@@ -198,11 +197,15 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
     </section>}
     {scope !== 'services' && <section className="settings-section connection-service" data-search="инструменты разработчика GigaCode подключения" id="set-mcp">
       <h2 className="sr-only">MCP агента {agentLabel}</h2>
+      {onOpenGlobalMcp ? <div className="mcp-scope-note">
+        <p>Доступ в выбранном проекте показан для справки. Переопределения для проекта здесь недоступны.</p>
+        <Button size="sm" variant="ghost" onClick={onOpenGlobalMcp}>К глобальным настройкам MCP</Button>
+      </div> : <p className="set-note">Доступ для чатов действует на этот профиль во всех проектах. Доступ для команды задаётся для всей оркестрации. Снять свой запрет можно, снова включив сервер.</p>}
       {errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
         <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>}
       <McpAccessTable entries={entries ?? fallback} access={access} refreshing={!!refreshing || pending.has('list')}
         refresh={() => { refreshCatalog?.(); void run('list', reload) }}
-        add={supported ? () => setEditor({ kind: 'add' }) : undefined}
+        add={supported && !onOpenGlobalMcp ? () => setEditor({ kind: 'add' }) : undefined}
         details={entry => {
           const ref = entry.connectionRef
           const server = ref ? byName.get(ref) : undefined
@@ -210,13 +213,14 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
             {entry.transport && <span>Транспорт · {entry.transport.toUpperCase()}</span>}
             {!!entry.roles?.length && <span>В приложении · {entry.roles.map(r => ROLE_LABEL[r]).join(', ')}</span>}
             {entry.scope && <span>Область · {entry.scope}</span>}
+            <span>Чаты · {access(entry, false).state.toLowerCase()}</span>
+            <span>Команда · {access(entry, true).state.toLowerCase()}</span>
             {entry.reason && <span>{entry.reason}</span>}
             {entry.reported && <span>Последний статус CLI · {entry.reported}</span>}
-            {agents?.off.includes(entry.name) && <span>Профиль отключил сервер. Команда наследует это ограничение.</span>}
-            {server?.agentEditable && server.agentEnabled === false && <Button size="sm" busy={pending.has(server.name)}
+            {!onOpenGlobalMcp && server?.agentEditable && server.agentEnabled === false && <Button size="sm" busy={pending.has(server.name)}
               onClick={() => write(server.name, server, { agentEnabled: true })}>Разрешить подключение в профилях</Button>}
             {ref && errors[ref] && <span className="field-error" role="alert">{errors[ref]}</span>}
-            {server && options(server)}
+            {server && !onOpenGlobalMcp && options(server)}
           </div>
         }} />
       {(from || supported) && <Disclosure className="connection-source" summary="Источник списка" open={searching || undefined}>
@@ -226,10 +230,6 @@ export function McpServers({ scope, agentId, agentLabel, agents, subagents, sear
           {from?.error && <> <span className="field-error">Файл не читается: {from.error}</span></>}
         </p>
       </Disclosure>}
-      <Disclosure className="connection-source" summary="Канал оркестрации Harness" open={searching || undefined}>
-        <p className="set-note">Встроенный канал передаёт задачи и результаты между агентами Harness.</p>
-        {system}
-      </Disclosure>
     </section>}
     {editor && createPortal(<ConnectionEditor editor={editor} credentialsWritable={credentialsWritable} onClose={() => setEditor(null)} onSaved={refresh} />, document.body)}
   </>

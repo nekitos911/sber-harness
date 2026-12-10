@@ -6,6 +6,7 @@ import { redactHistory } from './acp-recovery.js';
 import { agentMcpServersFor, cliReadsMcpFile, gigacodeFacilities, managedMcpDeny, restrictedMcp, roleMcpExclusions } from './launchers.js';
 import { credentialScope, loadSecrets, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
+import { scopedOperationCatalog } from './integrations/bound-source.js';
 import { locate } from './runner.js';
 import { taskSkillCatalog } from './sdd-workflows.js';
 
@@ -40,7 +41,7 @@ function profileMetadata(item) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd, projectDirs, tools }) {
+export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd, projectDirs, workspaceId, tools }) {
   const facilities = agentCfg.launcher === 'gigacode'
     ? gigacodeFacilities({ agentCfg, session, cwd, projectDirs, extensions: true }) : null;
   const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs }).map(({ resource, metadata }) => ({
@@ -65,9 +66,11 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
   const deny = new Set(managedMcpDeny(config, defs));
   const declarations = facilities?.mcpDefinitions ?? [];
   const projected = agentMcpServersFor(config, {
-    agentCfg: { ...agentCfg, mcpExclude: [] }, cwd, definitions: defs, inheritedSettings: nativeSettings,
+    agentCfg: { ...agentCfg, mcpExclude: [] }, cwd, definitions: defs,
+    // Classify the connection before applying the selected workspace's exclusions in scopePolicy.
+    inheritedSettings: nativeSettings.map(settings => ({ mcpServers: settings.mcpServers ?? settings.mcp?.servers })),
   });
-  const actor = session ?? { agent: agentId, role: 'solo', cwd };
+  const actor = session ?? { kind: 'chat', agent: agentId, role: 'solo', cwd, workspaceId };
   const chatDenied = new Set(roleMcpExclusions(config, actor));
   const teamDenied = new Set(roleMcpExclusions(config, { ...actor, role: 'worker' }));
   const profileDenied = new Set(agentCfg.mcpExclude ?? []);
@@ -139,7 +142,7 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
   }
   return {
     commands, skills, profiles: (facilities?.profiles ?? []).map(profileMetadata), hooks: facilities?.hooks ?? [],
-    mcp: rows, system: { name: 'harness', reported: facilities?.mcp.find((entry) => entry.name === 'harness')?.status ?? null },
+    mcp: rows, scopedOperations: scopedOperationCatalog(config, actor, defs), system: { name: 'harness', reported: facilities?.mcp.find((entry) => entry.name === 'harness')?.status ?? null },
     openSpecCli: !!locate('openspec'), sddStorage: typeof agentCfg.sddStorage === 'string' ? agentCfg.sddStorage : null,
   };
 }

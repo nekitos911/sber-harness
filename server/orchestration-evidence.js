@@ -151,37 +151,55 @@ function responseStatus(raw) {
   return [raw?.response, raw].flatMap((response) => httpStatusFields.map((key) => response?.[key])).find(httpStatus);
 }
 
-function evaluateProbe(probe, message, cwd) {
+function evaluateProbe(probe, message, cwd, expectedRejection = false) {
   const { tool } = message;
   const raw = observedData(tool);
   const shell = observedShell(message);
   const { path: keys, op, value } = probe.expect;
   if (((raw?.type === 'shell_result' || /^(?:run_shell_command|shell|exec)$/i.test(tool.name)) && !shell) ||
       (shell && !sameEvidenceTree(shell.directory, cwd))) return { state: 'unknown' };
-  if (shell?.exitCode && keys[0] !== 'exitCode') return { state: 'failed', actual: shell.exitCode };
+  if (shell?.exitCode && keys[0] !== 'exitCode' && !expectedRejection) return { state: 'failed', actual: shell.exitCode };
   if (tool.status === 'running') return { state: 'unknown' };
   const actual = keys[0] === '$text' ? (shell?.output ?? tool.output) : keys.reduce((node, key) =>
     node != null && typeof node === 'object' && Object.hasOwn(node, key) ? node[key] : undefined, raw);
   const passed = actual !== undefined && scalar(actual) &&
     (op === 'contains' ? typeof actual === 'string' && actual.includes(value) : actual === value);
   const statusOnly = httpStatusFields.includes(keys.at(-1)) && httpStatus(actual);
-  if (passed && statusOnly && actual >= 400) return { state: 'passed' }; // explicit negative-response contract
+  const statusPath = keys.length === 1 || keys.length === 2 && keys[0] === 'response';
+  const negativeHttp = statusOnly && statusPath && actual >= 400 && actual === responseStatus(raw);
+  if (passed && (negativeHttp || shell?.exitCode > 0 && keys[0] === 'exitCode')) {
+    return { state: 'passed', expectedRejection: true };
+  }
   const status = responseStatus(raw);
-  if (temporarilyUnavailable.has(status)) return { state: 'unavailable', actual: status };
+  if (temporarilyUnavailable.has(status) && !expectedRejection) return { state: 'unavailable', actual: status };
   if ((tool.status !== 'ok' && !shell) || actual === undefined || !scalar(actual)) return { state: 'unknown' };
   if (statusOnly && passed) return { state: 'supporting' };
   return passed ? { state: 'passed' } : { state: 'failed', actual: typeof actual === 'string' ? redactHistory(actual).slice(0, 300) : actual };
 }
 
 export function outcomeOfProbes(verification, actor, messages) {
-  return Object.values(verification.probes ?? {}).map((probe) => {
+  const cwd = verification.candidate?.cwd ?? actor.cwd;
+  const checks = Object.values(verification.probes ?? {}).map((probe) => {
     const offset = probe.after ? messages.findIndex((message) => message.id === probe.after) : -1;
     const matches = probe.actor === actor.id && probe.turn === (actor.turnCount ?? 0) && probe.lease && (!actor.mcpLease?.id || actor.mcpLease.id === probe.lease) && (!probe.after || offset >= 0) ? messages.slice(offset + 1).filter((message) =>
       message.kind === 'tool' && message.sessionId === actor.id && message.turn === probe.turn &&
       message.tool?.evidenceLease === probe.lease && message.at >= verification.at && ['running', 'ok', 'error'].includes(message.tool?.status) &&
       message.tool.name === probe.tool && digest(canonical(message.tool.input ?? {})) === probe.selector) : [];
-    const results = matches.map((message) => ({ ...evaluateProbe(probe, message, verification.candidate?.cwd ?? actor.cwd), observation: message.id,
-      text: redactHistory(message.tool.output ?? '') }));
+    return { probe, matches };
+  });
+  const rejections = new Set();
+  for (const { probe, matches } of checks) {
+    if (probe.expect.op !== 'equals' || !Number.isInteger(probe.expect.value) ||
+        !['exitCode', ...httpStatusFields].includes(probe.expect.path.at(-1))) continue;
+    for (const message of matches) {
+      if (evaluateProbe(probe, message, cwd).expectedRejection) rejections.add(digest([probe.requirementKey, message.id]));
+    }
+  }
+  return checks.map(({ probe, matches }) => {
+    const results = matches.map((message) => ({
+      ...evaluateProbe(probe, message, cwd, rejections.has(digest([probe.requirementKey, message.id]))),
+      observation: message.id, text: redactHistory(message.tool.output ?? ''),
+    }));
     const last = results.at(-1);
     const unresolved = last?.state === 'passed' ? null : results.findLast((candidate) => candidate.state === 'failed') ?? results.findLast((candidate) => candidate.state === 'unavailable');
     return { ...probe, ...(unresolved ?? last ?? { state: 'unknown' }) };

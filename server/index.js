@@ -14,7 +14,7 @@ import { deriveMcpToken, validMcpLease } from './mcp-lease.js';
 import { fileURLToPath } from 'node:url';
 import { spawn as spawnProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
-import { loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion } from './config.js';
+import { loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
 import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
@@ -475,7 +475,7 @@ export async function startServer(opts = {}) {
         autoSandbox: a.autoSandbox === undefined ? launchers[a.launcher]?.defaults.autoSandbox ?? null : a.autoSandbox,
         sandboxBroken: db.agentMeta?.[id]?.sandboxBroken ?? null,
         allowedTools: a.allowedTools ?? launchers[a.launcher]?.defaults.allowedTools ?? [],
-        transport: a.transport || 'headless',
+        transport: effectiveTransport(a),
         acpIdleMin: a.acpIdleMin ?? a.acpIdleTimeoutMin ?? 15,
         mcpExclude: a.mcpExclude || [],
         mcpExcludeKey: a.mcpExcludeKey || 'mcp.excluded',
@@ -1141,7 +1141,7 @@ export async function startServer(opts = {}) {
     const resolved = resolveAgentView(a);
     const connection = connectionView(meta, resolved.ok && agentConnectionKey(a));
     return {
-      id, resolved, connection, auth: connection.transports[a.transport || 'headless']?.auth ?? 'unknown',
+      id, resolved, connection, auth: connection.transports[effectiveTransport(a)]?.auth ?? 'unknown',
       seen: meta ? seen : null, catalog: catalog.info(id), models: catalog.merged(id),
       defaultModel: catalog.running(id, null), // what a chat on «по умолчанию» really runs, for the picker's label
       commands: shippedStatus(a, 'commands'), skills: shippedStatus(a, 'skills'), userCommands: userCommands(a), identity: identityView(a), sandboxBroken: meta?.sandboxBroken ?? null,
@@ -1457,7 +1457,8 @@ export async function startServer(opts = {}) {
     }
     const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: extensions || query.catalog === '1' });
     if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
-      session: activeSession, cwd, projectDirs: projectDirs ?? [], tools }) };
+      session: activeSession, cwd, projectDirs: projectDirs ?? [],
+      workspaceId: query.workspaceId ?? (cwd && db.workspaces.find((w) => samePath(physicalPath(w.path), cwd))?.id), tools }) };
     const facilities = query.catalog === '1' && activeSession
       ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession }) : null;
     return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };

@@ -81,6 +81,18 @@
   --r-2: 6px;            /* popovers, cards in a list */
   --r-3: 10px;           /* dialogs, settings groups */
   --h-ctl: 30px;
+  --h-ctl-xs: 22px;       /* compact, in-row action */
+  --h-ctl-sm: 24px;
+  --h-ctl-lg: 32px;
+  --control-selected: var(--primary);
+  --control-selected-ink: var(--primary-ink);
+  --control-edge: var(--ink-4);
+  --control-disabled: 0.45;
+  --control-focus-width: 2px;
+  --control-focus-offset: 1px;
+  --control-press-scale: 0.97;
+  --control-danger-fill: color-mix(in srgb, var(--lamp-fail) 88%, var(--ink));
+  --control-danger-ink: var(--primary-ink);
 
   /* spacing: a 4 px grid */
   --sp-1: 4px;

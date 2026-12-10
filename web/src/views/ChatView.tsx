@@ -911,6 +911,7 @@ function WhereLine({ session }: { session: Session }) {
   return (
     <div className="chat-meta" data-tip={session.cwd}>
       {parts.map((p) => <span key={p}>{p}</span>)}
+      {session.transport && <span aria-label="Транспорт этого чата">{session.transport === 'acp' ? 'ACP' : 'Headless'}</span>}
       {showFolder && <span className="mono">{here}</span>}
       {session.branch && <BranchPicker cwd={session.cwd} branch={session.branch}><Branch name={session.branch} /></BranchPicker>}
     </div>

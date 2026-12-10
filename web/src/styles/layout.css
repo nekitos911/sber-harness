@@ -46,8 +46,9 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 }
 .statusbar > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .statusbar .end { margin-left: auto; }
-@media (max-width: 430px) {
+@media (max-width: 520px) {
   .statusbar { gap: 6px; padding-inline: 6px; }
+  .statusbar .conn { flex: none; }
   .statusbar .conn > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 .sb-mcp { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-1); background: none; padding: 0 6px; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
@@ -55,7 +56,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-mcp[data-bad] { color: var(--lamp-fail); }
 .sb-service-warning { width: 13px; height: 13px; }
 @media (max-width: 380px) {
-  .statusbar .sb-mcp[data-bad] .sb-service-text { display: none; }
+  .statusbar .sb-mcp[data-bad] .sb-service-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .statusbar .sb-mcp { gap: 4px; padding-inline: 3px; }
 }
 .skill-status[data-attention] { color: var(--lamp-run); }
@@ -384,8 +385,11 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .sbp-title { padding: 6px 8px 4px; font-weight: 600; color: var(--ink); }
 .sbp-sec { padding: 10px 8px 4px; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-3); }
 .sbp-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--r-1); background: none; color: var(--ink-2); font: inherit; text-align: left; cursor: pointer; }
-.sbp-row:hover, .sbp-row[aria-expanded="true"] { background: var(--deck-3); color: var(--ink); }
-.sbp-row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.sbp-row:hover:not(:disabled), .sbp-row[aria-expanded="true"], .sbp-row:has(> input:checked) { background: var(--deck-3); color: var(--ink); }
+.sbp-row:disabled { opacity: var(--control-disabled); cursor: default; }
+.sbp-row:focus-visible, .sbp-row:has(> input:focus-visible) { outline: var(--control-focus-width) solid var(--focus); outline-offset: -2px; }
+.sbp-radio-list { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+.sbp-radio-list input { width: 14px; height: 14px; flex: none; margin: 0; }
 .sbp-row .muted { color: var(--ink-3); font-size: var(--fs-sm); }
 .sbp-row > svg { width: 14px; height: 14px; color: var(--ink-3); flex: none; }
 .sbp-row .grow { flex: 1; min-width: 0; }

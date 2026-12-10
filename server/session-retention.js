@@ -9,13 +9,15 @@ export function retainedWorkSessions(db) {
   const protectedIds = new Set();
   const trees = new Set();
   const tasks = new Map(db.tasks.map((task) => [task.id, task]));
+  const sessions = new Map(db.sessions.map((session) => [session.id, session]));
   const plans = Object.values(db.orchestrationPlans ?? {});
   const planOwners = new Map(plans.map((plan) => [plan.owner, plan]));
   const protect = (...ids) => { for (const id of ids) if (id) protectedIds.add(id); };
   for (const task of db.tasks) {
     if (task.status !== 'done') protect(task.assigneeSessionId);
     if (['running', 'interrupted'].includes(task.checks?.state)) protect(task.checks.workerSessionId, task.assigneeSessionId);
-    if (['reviewing', 'changes_requested'].includes(task.review?.state)) {
+    if (task.review?.state === 'reviewing' ||
+        task.review?.state === 'changes_requested' && task.status !== 'done' && task.review.workerSessionId === task.assigneeSessionId) {
       protect(task.review.reviewerSessionId, task.review.workerSessionId, task.assigneeSessionId);
     }
     if (task.status !== 'done') for (const id of task.deps ?? []) protect(tasks.get(id)?.assigneeSessionId);
@@ -23,8 +25,11 @@ export function retainedWorkSessions(db) {
   for (const run of Object.values(db.workRuns ?? {})) {
     if (!run?.owner || !['ready', 'selection_required'].includes(run.state)) continue;
     const plan = planOwners.get(run.owner);
-    if (run.state === 'selection_required' || (run.taskId ? tasks.get(run.taskId)?.status !== 'done'
-      : plan ? !plan.settledAt : run.strategy !== 'direct')) trees.add(run.owner);
+    const owner = sessions.get(run.owner);
+    const task = run.taskId && tasks.get(run.taskId);
+    if (!owner || plan?.settledAt || db.nativeWorkflows?.[run.owner]?.phase === 'done') continue;
+    if (run.state === 'selection_required' || (task ? task.status !== 'done'
+      : plan || run.strategy !== 'direct' && !settledWorkSession(owner))) trees.add(run.owner);
   }
   for (const plan of plans) {
     if (plan.settledAt) continue;
@@ -32,7 +37,8 @@ export function retainedWorkSessions(db) {
     for (const node of plan.nodes ?? []) protect(node.sessionId);
   }
   for (const [sid, workflow] of Object.entries(db.nativeWorkflows ?? {})) {
-    if (workflow?.repair || Object.values(workflow?.issues ?? {}).some(issue => issue.state === 'open') ||
+    if (workflow?.phase === 'done') continue;
+    if (Object.values(workflow?.issues ?? {}).some(issue => issue.state === 'open') ||
         (workflow?.verification && !workflow.verification.passed)) protect(sid, workflow?.verification?.verifier);
   }
   for (const [owner, cycle] of Object.entries(db.sddCycles ?? {})) {
@@ -40,8 +46,9 @@ export function retainedWorkSessions(db) {
     else if (cycle.implementationId) {
       const delivery = Object.values(db.deliveryBySession?.[cycle.implementationId] ?? {})
         .find((record) => record.clientMessageId === 'sdd-' + cycle.cycle + '-implementation');
-      const pendingHandoff = cycle.implementationText && !['completed', 'cancelled'].includes(delivery?.state);
-      const implementation = db.sessions.find((session) => session.id === cycle.implementationId);
+      const implementation = sessions.get(cycle.implementationId);
+      const pendingHandoff = implementation && !settledWorkSession(implementation) &&
+        cycle.implementationText && !['completed', 'cancelled'].includes(delivery?.state);
       if (pendingHandoff || implementation && (implementation.status === 'running' || implementation.queue?.length ||
           implementation.pendingQuestion || implementation.interrupted || implementation.acpRecovery ||
           (implementation.taskId && tasks.get(implementation.taskId)?.status !== 'done'))) protect(owner, cycle.implementationId);

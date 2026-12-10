@@ -111,9 +111,9 @@ export function StatusBar() {
       {version && <span className="mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия харнеса'}>v{version.version}</span>}
       <SkillStatus id={canInstall ? skillAgent : null} />
       <button ref={mcpBtn} type="button" className="sb-mcp end" data-bad={needsCheck || undefined}
-        aria-expanded={open} aria-haspopup="dialog" aria-label={label} data-tip="Подключения для задач и PR" onClick={() => setOpen(!open)}>
+        aria-expanded={open} aria-haspopup="dialog" data-tip="Подключения для задач и PR" onClick={() => setOpen(!open)}>
         {needsCheck && <TriangleAlert className="sb-service-warning" aria-hidden />}<span className="sb-service-text">{label}</span>
-        {services.length ? <span className="num">{services.length}</span> : null}
+        {services.length ? <>{' '}<span className="num">{services.length}</span></> : null}
       </button>
       <span className="conn" data-state={conn} title={connection}><span>{connection}</span></span>
       <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label={heading} role="dialog" className="sb-mcp-pop">

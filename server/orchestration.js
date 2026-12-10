@@ -29,7 +29,7 @@ import { applyIntegration, assertTransferablePaths, collectIntegration, integrat
 import { createScheduler, validatePlan } from './orchestration-plan.js';
 import { ACP_RECOVERY_TOOLS, approvalOption, canCallTool, executionPolicy, nativeWorkerGrade, reviewModelFamily, reviewModels } from './orchestration-policy.js';
 import { codeHints, hintsLine, localCopyOf } from './hints.js';
-import { readBoundSource } from './integrations/bound-source.js';
+import { readBoundSource, scopedOperationCatalog } from './integrations/bound-source.js';
 
 const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // agents without a task command (/full-task)
 
@@ -356,7 +356,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   function writerHeld(session) {
     const node = scheduler.get(session.plan?.planId, session.plan?.nodeId)?.node;
+    const checks = session.taskId && tasks.find(session.taskId)?.checks;
     return sessions.isRunning(session.id) || session.workerLiveness?.state === 'unverifiable' && !!session.interrupted ||
+      checks?.state === 'running' && checks.workerSessionId === session.id ||
       (!session.archived && (isActive(session) || (session.interrupted && session.workerLiveness?.state !== 'lost') ||
         (node?.sessionId === session.id && node?.attemptId === session.plan?.attemptId && ['running', 'verifying'].includes(node.state))));
   }
@@ -657,24 +659,35 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   async function workflowReadSource(args, actor) {
-    if (Object.keys(args).some(key => key !== 'kind' && key !== 'address')) fail(400, 'Разрешены только kind и address');
+    if (Object.keys(args).some(key => !['kind', 'address', 'operation'].includes(key))) fail(400, 'Разрешены только kind, address и operation');
+    const generic = args.kind === 'operation' || args.kind === 'operations';
+    if (args.kind === 'operation' && !/^[\w.-]{1,64}$/.test(args.operation ?? '')) fail(400, 'Укажите ID разрешённой операции');
     const state = () => {
       if (!actor || sessions.find(actor.id) !== actor || actor.acpRecovery || !canCallTool('workflow_read_source', actor)) return null;
       const binding = boundTask(actor);
-      if (!binding) return null;
-      const { member, task } = binding;
+      if (!binding && !generic) return null;
+      const { member, task } = binding ?? { member: actor, task: null };
       const workflow = nativeWork(actor) ? native.state(actor) : nativeWork(member) ? native.state(member) : null;
       const revision = workflow?.revision ?? db.sddCycles?.[member.id]?.revision ?? actor.plan?.revision ?? null;
-      const snapshotDigest = task.sourceSnapshot?.digest ?? null;
-      return { task, revision, snapshotDigest, stamp: JSON.stringify([member.id, task.id, actor.mcpLease?.id, actor.plan?.attemptId, revision,
-        snapshotDigest, task.workspaceId, task.sourceSnapshot?.status, task.externalId, task.externalUrl, task.source, task.pr?.url, task.pr?.index,
-        task.sourceSnapshot?.referenceLinks, task.documentSources]) };
+      const snapshotDigest = task?.sourceSnapshot?.digest ?? null;
+      return { task, revision, snapshotDigest, stamp: JSON.stringify([member.id, task?.id, actor.mcpLease?.id, actor.plan?.attemptId, revision,
+        actor.agent, actor.workspaceId, actor.cwd, actor.role, actor.readOnly, snapshotDigest, task?.workspaceId, task?.sourceSnapshot?.status,
+        task?.externalId, task?.externalUrl, task?.source, task?.pr?.url, task?.pr?.index, task?.sourceSnapshot?.referenceLinks, task?.documentSources]) };
     };
     const before = state();
     if (!before) fail(403, 'У сессии нет доступной привязанной задачи');
-    const result = await readBoundSource({ config, mcp, actor, task: before.task, kind: args.kind, address: args.address });
-    if (state()?.stamp !== before.stamp) fail(409, 'Область источника изменилась во время чтения');
-    const read = { ...result, metadata: { ...result.metadata, taskId: before.task.id, sessionId: actor.id,
+    if (args.kind === 'operations') {
+      if (args.operation != null || args.address != null) fail(400, 'Список операций не принимает аргументы');
+      return { operations: scopedOperationCatalog(config, actor)
+        .filter((op) => op.available && (op.mode === 'verify' || before.task))
+        .map(({ id, mode }) => ({ id, mode })) };
+    }
+    const assertScope = () => { if (state()?.stamp !== before.stamp) fail(409, 'Область источника изменилась во время чтения'); };
+    const result = await readBoundSource({ config, mcp, actor, task: before.task, kind: args.kind,
+      address: args.address, operation: args.operation, authorize: assertScope });
+    assertScope();
+    if (generic && result.status !== 'read') return result;
+    const read = { ...result, metadata: { ...result.metadata, taskId: before.task?.id, sessionId: actor.id,
       revision: before.revision, snapshotDigest: before.snapshotDigest } };
     return { ...read, observation: sessions.recordBoundSource(actor.id, read) };
   }
@@ -1078,7 +1091,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // ---- sub-agents as real chats: worker_run / harness `agent` (Level 2) ----
 
   const runWaiters = new Map(); // sessionId -> [resolve]
-  const READ_ONLY_TOOLS = new Set(['read_chat_history', 'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report', 'workflow_read_source']);
+  const READ_ONLY_TOOLS = new Set(['read_chat_history', 'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report']);
   const questionTimers = new Map();
   const QUESTION_PICKUP_MS = 60000; // a waiting parent polls every ≤25 s (harness-mcp WAIT_SLICE_MS)
 
@@ -1379,6 +1392,15 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     tasks.update(task.id, { checks: { workerSessionId: worker.id, round, state: 'running', startedAt: Date.now(), summary, report }, agentState: 'checking' }, 'harness');
     sessions.note(worker.id, `Проверка проекта (раунд ${round}): ${list.map((t) => t.command).join('; ')}`);
     const results = [];
+    const currentRound = () => {
+      const current = tasks.find(task.id);
+      return current?.assigneeSessionId === worker.id && current.checks?.workerSessionId === worker.id &&
+        current.checks.round === round && current.checks.state === 'running';
+    };
+    const stopped = () => worker.stopping || worker.status === 'stopped';
+    const interrupt = () => {
+      if (currentRound()) tasks.update(task.id, { checks: { ...tasks.get(task.id).checks, state: 'interrupted', at: Date.now() }, agentState: 'failed' }, 'harness');
+    };
     for (const t of list) {
       let evidence;
       try {
@@ -1390,7 +1412,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         results.push({ ...t, ok: false, state: 'not_run', code: null, ms: 0, output: 'Рабочее дерево недоступно или его снимок не подтверждён' });
         continue;
       }
-      const result = await runCheck({ cwd: t.cwd, command: t.command, timeoutMs: checkCfg().timeoutMin * 60000 });
+      let result;
+      try {
+        result = await sessions.integrationExecution(worker, `project-check:${worker.id}:${round}`,
+          () => currentRound() && !stopped(),
+          () => runCheck({ cwd: t.cwd, command: t.command, timeoutMs: checkCfg().timeoutMin * 60000 }));
+      } catch { return interrupt(); }
+      if (stopped()) return interrupt();
+      if (!currentRound()) return;
       const current = await candidateEvidence(t.cwd, gitCfg().excludeFromCommit).catch(() => null);
       const stable = current?.fingerprint === evidence.fingerprint;
       results.push({ ...t, ...result, ok: result.ok && stable, evidence, state: !stable ? 'stale' : result.ok ? 'passed' : result.timedOut ? 'cancelled' : 'failed', output: stable ? result.output : 'Снимок изменился за время проверки' });
@@ -1399,7 +1428,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     if (!results.length) results.push({ command: 'проверка проекта', cwd: null, ok: false, state: 'not_run', code: null, ms: 0, output: 'Нет доступной обязательной команды' });
     const fresh = tasks.find(task.id);
-    if (!fresh || fresh.assigneeSessionId !== worker.id || fresh.checks?.workerSessionId !== worker.id || fresh.checks.round !== round) return; // the task moved on meanwhile
+    if (stopped()) return interrupt();
+    if (!currentRound()) return;
     const failed = results.filter((r) => !r.ok);
     const line = (r) => `${r.command} (${r.cwd ? path.basename(r.cwd) : 'без рабочего дерева'}): ${r.ok ? 'ок' : r.state === 'not_run' || r.state === 'stale' ? r.output : r.timedOut ? `не уложилась в ${checkCfg().timeoutMin} мин` : `код ${r.code}`}, ${Math.round(r.ms / 1000)} с`;
     tasks.addLog(task.id, 'harness', `Проверка, раунд ${round}: ${failed.length ? 'не прошла' : 'пройдена'}`, 'checks', { round, ok: !failed.length, results: results.map(({ command, cwd, ok, code, ms, state, evidence }) => ({ command, cwd, ok, code, ms, state, evidence })) });
@@ -1990,7 +2020,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const ask = asking.get(id);
     if (!ask || ask.sid !== sid) return { done: true, answer: null };
     if (ask.waiters.size >= 8) fail(429, 'Слишком много ожиданий ответа');
-    return new Promise((resolve, reject) => {
+    return sessions.withWorkerWait(sid, () => new Promise((resolve, reject) => {
       const finish = () => {
         clearTimeout(timer);
         ask.waiters.delete(finish);
@@ -2003,7 +2033,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       };
       const timer = setTimeout(finish, Math.min(Math.max(Number(timeoutMs) || 0, 0), 60000));
       ask.waiters.add(finish);
-    });
+    }));
   }
 
   sessions.hooks.takeAnswer = (s, { questionId, text }) => {
@@ -2423,7 +2453,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             }));
         }
         const sources = c && inspectBrief(c, sessions.messages(c.id));
-        return sources ? { ...context, briefSources: sources } : context;
+        const methodContext = a.skill_query ? undefined : native.methodResponse(c, null, { continuationOnly: true });
+        return { ...context, ...(sources && { briefSources: sources }), ...(methodContext?.text && { methodContext }) };
       },
     },
     {
@@ -2500,9 +2531,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_read_source',
-      description: 'Read one source of the current bound task via a configured Harness integration: task (OneWork), pr (SourceControl), or document (exact URL from the task source inventory). Returns a scoped observation and read/unavailable status.',
-      inputSchema: { ...obj({ kind: str('Source kind', { enum: ['task', 'pr', 'document'] }),
-        address: str('Exact URL from the task inventory, only for document') }, ['kind']), additionalProperties: false },
+      description: 'Read a bound task, PR or document, or use operations to list grants and operation to run one by ID, including declared MCP resources at an exact bound URL. A verification returns a literal passed boolean when the result is conclusive.',
+      inputSchema: { ...obj({ kind: str('Source kind', { enum: ['task', 'pr', 'document', 'operations', 'operation'] }),
+        address: str('Exact URL from the task inventory for a document read'),
+        operation: str('Approved operation ID, only for kind=operation') }, ['kind']), additionalProperties: false },
       run: workflowReadSource,
     },
     {
@@ -3061,7 +3093,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   function toolAllowed(name, actor) {
     if (!actor || actor.archived || actor.virtual) return false;
     if (!canCallTool(name, actor)) return false;
-    if (name === 'workflow_read_source' && !boundTask(actor)) return false;
+    if (name === 'workflow_read_source' && !boundTask(actor) &&
+        !scopedOperationCatalog(config, actor).some((op) => op.available && op.mode === 'verify')) return false;
     if (['agent', 'worker_run', 'worker_start'].includes(name) && atDepthLimit(actor)) return false;
     return name !== 'agent' || config.orchestration?.subagents !== 'builtin';
   }

@@ -176,7 +176,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   const successfulTools = (s, after = 0) => sessions.messages(s.id).filter((m) =>
     m.kind === 'tool' && m.at >= after && m.tool?.status === 'ok' && typeof m.tool.output === 'string' && m.tool.output.trim());
   const projects = () => workspaces().filter((w) => w.isGit && !w.kind);
-  const offerMethod = createWorkflowSkillDelivery({ lookup: v, isLead: nativeLead,
+  const offerMethod = createWorkflowSkillDelivery({ lookup: v,
     publish: (s, record) => {
       state[s.id] = record;
       store.commitDb();
@@ -486,8 +486,10 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const scope = methodScope(s);
       if (scope) offerMethod.observe(scope.owner, s, scope.phase, tool);
     },
-    methodResponse(s, phase) {
-      const result = offerMethod(s, s, phase, 'tool-response');
+    methodResponse(s, phase, { continuationOnly = false } = {}) {
+      if (!s || s.investigationOnly) return undefined;
+      const scope = continuationOnly ? methodScope(s) : { owner: s, phase };
+      const result = scope && offerMethod(scope.owner, s, scope.phase, 'tool-response', undefined, { continuationOnly });
       if (!result) return undefined;
       const { confirm, release, ...context } = result;
       confirm?.();
@@ -1174,9 +1176,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (outcomes.some((item) => item.state === 'unknown')) return failure(s, record, verification, outcomes, actor, 'Часть проверок не дала интерпретируемого результата', findings);
       const checking = { ...record, verification: { ...verification, checking: true } };
       publish(s, checking);
-      const result = check && await runCheck({ cwd: s.cwd, command: check, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
-      if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
+      const runProjectCheck = (args) => sessions.withWorkerWait(actor.id, () => sessions.integrationExecution(s, 'native-check:' + verification.id,
+        () => v(s) === checking && !s.stopping && s.status !== 'stopped' && !actor.stopping && actor.status !== 'stopped',
+        () => runCheck({ ...args, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 })));
+      let result;
       try {
+        result = check && await runProjectCheck({ cwd: s.cwd, command: check });
+        if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
         if (contract) {
           const proof = verification.compatibility;
           const trees = await this.acceptedTrees(s);
@@ -1194,7 +1200,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             fail(409, 'Изменилась команда или набор деревьев для проверки совместимости');
           }
           if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
-          const checked = await runCheck({ cwd: proof.cwd, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000, env: {
+          const checked = await runProjectCheck({ cwd: proof.cwd, command, env: {
             HARNESS_COMPATIBILITY_CANDIDATES: JSON.stringify(trees), HARNESS_COMPATIBILITY_DIGEST: proof.treesDigest,
           } });
           if (!checked.ok || !checked.output.split(/\r?\n/).some((line) => line.trim() === 'HARNESS_COMPATIBILITY_OK ' + proof.treesDigest)) {

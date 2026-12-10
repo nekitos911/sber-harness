@@ -118,7 +118,7 @@ test('discovery through the agent CLI, availability against config entries, grad
     // a renamed model stays in the config catalogue: shown greyed, never dropped; its label is kept
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'Old-Model-1-128k', label: 'Старая' }], modelGrades: { review: 'Old-Model-1-128k' } } } });
     const merged = (await h.api('GET', '/api/state')).body.agents.find((a) => a.id === 'mock').models;
-    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', context: '128k', contextSource: 'configured', available: false });
+    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', available: false });
 
     // the catalogue names DeepSeek-V4.1-Flash-1017, the config the same id: one entry, no context invented
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'DeepSeek-V4.1-Flash-1017', label: 'DeepSeek' }] } } });

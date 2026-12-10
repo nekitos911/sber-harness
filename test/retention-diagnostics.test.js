@@ -5,7 +5,7 @@ import path from 'node:path';
 import { CODE_ROOT, loadConfig } from '../server/config.js';
 import { startServer } from '../server/index.js';
 import { retainedWorkSessions } from '../server/session-retention.js';
-import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
+import { makeRepo, startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
 
 test('retention defaults to seven days of inactivity and preserves explicit ageing on upgrade', async (t) => {
   const h = await startTestServer();
@@ -39,6 +39,48 @@ test('one protection set covers a WorkRun tree, checks, SDD handoff, questions a
     sddCycles: { 'sdd-owner': { phase: 'launching', childId: 'sdd-child' }, handoff: { phase: 'done', implementationId: 'implementation' } },
   });
   assert.deepEqual([...held].sort(), sessions.filter((s) => s.id !== 'done').map((s) => s.id).sort());
+});
+
+test('finished WorkRuns and closed issues do not retain completed worker history', () => {
+  const sessions = [
+    { id: 'old', status: 'done' },
+    { id: 'old-writer', status: 'done', parentId: 'old' },
+    { id: 'active', status: 'idle' },
+    { id: 'finished-writer', status: 'done', parentId: 'active' },
+    { id: 'closed', status: 'done' },
+  ];
+  const held = retainedWorkSessions({
+    sessions, tasks: [{ id: 'completed', status: 'done', assigneeSessionId: 'old-writer',
+      review: { state: 'changes_requested', workerSessionId: 'old-writer', reviewerSessionId: 'closed' } }],
+    workRuns: { old: { owner: 'old', state: 'ready', taskId: 'deleted', strategy: 'delegate' },
+      active: { owner: 'active', state: 'ready', strategy: 'delegate' } },
+    orchestrationPlans: { old: { owner: 'old', settledAt: 10 }, active: { owner: 'active', nodes: [{ sessionId: 'finished-writer' }] } },
+    nativeWorkflows: { closed: { phase: 'done', repair: { id: 'old-repair' }, issues: { ttl: { state: 'resolved' } } } },
+    sddCycles: { old: { phase: 'done', implementationId: 'old-writer', implementationText: 'Delivered before receipts existed' } },
+  });
+  assert.deepEqual([...held].sort(), ['active', 'finished-writer']);
+});
+
+test('board rework uses a completed worker and preserves its conversation', async (t) => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'repo'));
+  const h = await startTestServer({ workspaces: { repos: [repo] } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { id: workspaceId } = (await state()).workspaces.find(w => w.isGit);
+  const task = (await h.api('POST', '/api/tasks', { title: 'Reuse completed work', description: '#done Initial work', workspaceId })).body;
+  const started = await h.api('POST', '/api/tasks/' + task.id + '/start', { agent: 'mock' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const worker = started.body.id;
+  await waitFor(async () => (await state()).sessions.some(s => s.id === worker && s.status === 'done'));
+  const reworked = await h.api('POST', '/api/tasks/' + task.id + '/rework', { notes: '#done Revised work' });
+  assert.equal(reworked.status, 200, JSON.stringify(reworked.body));
+  assert.equal(reworked.body.id, worker);
+  await waitFor(async () => (await state()).sessions.some(s => s.id === worker && s.report?.summary === 'Revised work'));
+  const messages = (await h.api('GET', '/api/sessions/' + worker + '/messages')).body;
+  assert.ok(messages.some(m => m.kind === 'user' && m.text.includes('Initial work')));
+  assert.ok(messages.some(m => m.kind === 'user' && m.text.includes('Revised work')));
+  assert.equal((await state()).sessions.filter(s => s.taskId === task.id).length, 1);
 });
 
 test('diagnostics is authenticated, leaves providers idle, and reports only allowed facts', async (t) => {

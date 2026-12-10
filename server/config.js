@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 export const CODE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+export const effectiveTransport = (agent) => (agent?.transport ?? agent?.defaultTransport) === 'acp' ? 'acp' : 'headless';
+
 /**
  * The harness version a person sees in the status bar: the package version `npm run build` bumps, plus the build
  * time. Both come from files that change with each edit, so the label tells one build from another.
@@ -75,6 +77,11 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.agents ||= {};
   for (const profile of Object.values(cfg.agents)) {
     if (profile?.launcher === 'gigacode') profile.maxStarting ??= 2;
+    if (profile) {
+      // Old active chats without transport evidence used the pre-ACP default unless explicitly configured.
+      profile.legacyTransport = effectiveTransport({ transport: profile.transport });
+      profile.transport = effectiveTransport(profile);
+    }
   }
   cfg.agentMcpServers ||= {};
   cfg.mcpDisabled ||= [];

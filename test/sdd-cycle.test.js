@@ -7,7 +7,7 @@ import { locate } from '../server/runner.js';
 import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
-async function setup(t, { openSpec = true, procedure, validate = true } = {}) {
+async function setup(t, { openSpec = true, procedure, validate = true, linkedIssue = false, orchestration } = {}) {
   const tmp = tmpDir();
   const repo = makeRepo(path.join(tmp, 'project'));
   const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
@@ -23,7 +23,29 @@ async function setup(t, { openSpec = true, procedure, validate = true } = {}) {
     fs.writeFileSync(procedureFile, procedure);
   }
   const configOverrides = { workspaces: { root: tmp, repos: ['project'] }, defaultAgent: 'mock', history: { adopt: false },
+    ...(orchestration ? { orchestration } : {}),
     integrations: { tasks: { enabled: false } }, agents: { mock: { modelsDiscovery: null, ...(skillsDir ? { skillsDir } : {}) } } };
+  const issueURL = 'https://tracker.example/swtr/units/all/unit/PROJ-14904';
+  const sa = 'https://wiki.example/team/cache-specification';
+  if (linkedIssue) {
+    const raw = fs.readFileSync(new URL('./fixtures/onework.sbertrack_getIssue.json', import.meta.url), 'utf8');
+    const issue = JSON.parse(raw);
+    issue.content[0].text += '\n\n**Материалы СА** (`specification`, text)\n  ' + sa;
+    for (const [file, body] of Object.entries({
+      'onework.sbertrack_getIssue.PROJ-14904.json': issue,
+      'onework.sbertrack_listLinks.json': { content: [{ type: 'text', text: '' }] },
+      'docs.read_document.json': { address: sa, status: 'read', contentType: 'text/markdown', body: '## Критерии приёмки\n1. TTL кэша 30 секунд.' },
+    })) fs.writeFileSync(path.join(tmp, file), JSON.stringify(body));
+    configOverrides.integrations = {
+      tasks: { enabled: true, server: 'onework', format: 'onework-markdown',
+        urlTemplate: issueURL.replace('PROJ-14904', '{key}'), tools: { get: 'sbertrack_getIssue', links: 'sbertrack_listLinks' } },
+      documentReaders: [{ enabled: true, server: 'docs', urlPrefix: 'https://wiki.example/team' }],
+    };
+    configOverrides.mcpServers = Object.fromEntries(['onework', 'docs'].map((name) => [name, {
+      transport: 'stdio', command: process.execPath,
+      args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', tmp, '--server', name],
+    }]));
+  }
   const h = await startTestServer(configOverrides);
   let srv = h.srv;
   async function restart() {
@@ -45,7 +67,7 @@ async function setup(t, { openSpec = true, procedure, validate = true } = {}) {
     assert.equal(res.status, 200, JSON.stringify(res.body));
     return res.body;
   };
-  return { h, repo, sessions, tool, child, start, restart, cli, procedureFile };
+  return { h, repo, sessions, tool, child, start, restart, cli, procedureFile, issueURL, sa };
 }
 
 test('analytical request starts independent read-only research and forbids document writes', async (t) => {
@@ -75,6 +97,38 @@ const artifacts = new Map([
   ['design.md', '# Design\nCache remains colocated with the service.'],
   ['tasks.md', '# Tasks\n\n- [ ] 1. Keep TTL.'],
 ]);
+
+test('OneWork link prepares and reviews an SDD without starting implementation', async (t) => {
+  const { h, repo, sessions, tool, child, issueURL, sa } = await setup(t, { linkedIssue: true });
+  const response = await h.api('POST', '/api/handoff', {
+    agent: 'mock', input: `Сгенерируй SDD по задаче ${issueURL} для change cache. #hang 6000`,
+  });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const owner = response.body.session;
+  assert.equal(owner.workflow.documentAction, 'create');
+  assert.equal(owner.workflow.taskSnapshot.key, 'PROJ-14904');
+  await waitFor(async () => (await sessions()).some((item) => item.id === owner.id &&
+    item.turnCount && item.status === 'idle' && !item.turnClosing));
+  const document = await tool(owner.id, 'workflow_read_source', { kind: 'document', address: sa });
+  assert.equal(document.body.status, 'read', JSON.stringify(document.body));
+  assert.match(JSON.stringify(document.body), /TTL кэша 30 секунд/);
+  const scope = await tool(owner.id, 'sdd_scope', {});
+  assert.equal(scope.status, 200, JSON.stringify(scope.body));
+  const prefix = 'openspec/changes/cache/';
+  for (const [file, text] of artifacts) {
+    const content = file.endsWith('/spec.md') ? text + ' The TTL SHALL be 30 seconds.' : text;
+    const saved = await tool(owner.id, 'write_sdd_document', { path: prefix + file, content });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(fs.readFileSync(path.join(repo, prefix + file), 'utf8').trim(), content.trim());
+  }
+  assert.equal((await tool(owner.id, 'sdd_finish', {})).status, 200);
+  const reviewer = await child(owner, 'review');
+  const attempt = reviewer.sddParticipant.attempt;
+  for (const file of artifacts.keys()) assert.equal((await tool(reviewer.id, 'sdd_read', { attempt, path: file })).status, 200);
+  const review = await tool(reviewer.id, 'sdd_report', { attempt, summary: 'TTL matches the source', verdict: 'APPROVED', findings: [] });
+  assert.equal(review.status, 200, JSON.stringify(review.body));
+  assert.equal((await sessions()).filter((item) => item.sddImplementationOwner === owner.id).length, 0);
+});
 
 test('OpenSpec CLI creates the change and reports readiness before review, repair and dual handoff', async (t) => {
   const { h, repo, sessions, tool, start, cli } = await setup(t);
@@ -298,6 +352,29 @@ test('handoff manual approval survives restart and refuses a changed tree', asyn
   await waitFor(async () => (await messages()).find((m) => m.text?.includes('Снимок SDD или полномочия изменились')));
   assert.equal((await h.api('POST', `/api/sessions/${s.id}/answer`, decision)).status, 200);
   assert.equal((await sessions()).filter((item) => item.sddImplementationOwner === s.id).length, 0);
+});
+
+test('SDD reviewer waits behind the sole ephemeral executor', async (t) => {
+  const { h, repo, sessions, tool, child, start } = await setup(t, {
+    openSpec: false, orchestration: { maxActiveWorkers: 1, maxWorkersPerTask: 1, maxSubagentDepth: 1 },
+  });
+  fs.mkdirSync(path.join(repo, 'docs'));
+  fs.writeFileSync(path.join(repo, 'docs', 'cache.md'), '# Cache\nMaintain TTL.');
+  const owner = await start('Проведи ревью SDD docs/cache.md.');
+  await waitFor(async () => (await sessions()).some(s => s.id === owner.id && s.turnCount === 1 && s.status === 'idle'));
+  const parent = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body;
+  const busy = await tool(parent.id, 'worker_run', { spec: '#hang 15000', background: true });
+  assert.equal(busy.status, 200, JSON.stringify(busy.body));
+  await waitFor(async () => (await sessions()).find(s => s.id === busy.body.sessionId)?.pid);
+  assert.equal((await tool(owner.id, 'sdd_scope', {})).status, 200);
+  const finish = await tool(owner.id, 'sdd_finish', {});
+  assert.equal(finish.body.phase, 'review', JSON.stringify(finish.body));
+  const reviewer = await child(owner, 'review');
+  assert.equal(reviewer.turnCount, 0);
+  assert.equal(reviewer.pid, null);
+  await h.api('POST', '/api/sessions/' + busy.body.sessionId + '/stop');
+  await waitFor(async () => (await sessions()).some(s => s.id === reviewer.id && s.turnCount === 1));
+  assert.equal((await sessions()).filter(s => s.parentId === owner.id && s.sddParticipant?.stage === 'review').length, 1);
 });
 
 test('review-only first message reviews an existing file without authoring or spawning implementation', async (t) => {

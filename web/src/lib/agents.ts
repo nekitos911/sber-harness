@@ -32,10 +32,6 @@ export const GRADE_ROLES: Record<Grade, string> = {
   explore: 'глубокое исследование кода',
 }
 
-/** Same backend model: a context suffix (-262k) is not a different id. */
-export const sameModel = (a: string | null | undefined, b: string | null | undefined) =>
-  !!a && !!b && String(a).toLowerCase().replace(/-\d+[km]$/i, '') === String(b).toLowerCase().replace(/-\d+[km]$/i, '')
-
 /** Catalog entries may arrive as plain strings from older configs. */
 export const normModels = (list: (ModelEntry | string)[] | undefined): ModelEntry[] =>
   (list ?? []).map((m) => (typeof m === 'string' ? { id: m } : m)).filter((m) => m && m.id)

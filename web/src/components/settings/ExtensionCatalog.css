@@ -66,10 +66,13 @@
 .mcp-table-server > span { min-width: 0; overflow-wrap: anywhere; font-weight: 500; line-height: 1.35; }
 .mcp-table-server small { display: block; font-size: 11.5px; font-weight: 400; color: var(--ink-2); }
 .mcp-table-permission, .mcp-table-more { text-align: center; }
+.mcp-access-state { display: block; margin-top: 2px; color: var(--ink-2); font-size: 11px; line-height: 1.15; overflow-wrap: anywhere; }
+.mcp-scope-note { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--ink-2); font-size: 13px; }
 .mcp-cell-check { position: relative; display: inline-grid; place-items: center; width: 30px; height: 30px; vertical-align: middle; }
 .mcp-cell-check input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .mcp-cell-check span { pointer-events: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid var(--ink-3); border-radius: 50%; }
 .mcp-cell-check input:checked + span { background: var(--ink); color: var(--ground); border-color: var(--ink); }
+.mcp-cell-check input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 3px; }
 .mcp-cell-check input:disabled { cursor: default; }
 .mcp-cell-check input:disabled + span { opacity: .48; }
 .mcp-cell-check span svg { width: 13px; height: 13px; stroke-width: 2.5; }

@@ -60,7 +60,7 @@ function itemSearchText(item: Item) {
   return [item.name, item.event, item.description, item.source, itemSource(item), item.file].filter(Boolean).join(' ')
 }
 
-export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, category, query = '' }: {
+export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, category, query = '', policyRevision = '' }: {
   agentId: string
   scope?: Scope
   scopeControls?: ReactNode
@@ -68,6 +68,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   hookControls?: ReactNode
   category?: Tab
   query?: string
+  policyRevision?: string
 }) {
   const requestedTab = category ?? searchCategory(query)
   const [tab, setTab] = useState<Tab>(requestedTab ?? 'mcp')
@@ -99,7 +100,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
       .then((value) => { if (current) setSaved({ key: requestKey, value }) }, (cause) => { if (current) setError(errorText(cause)) })
       .finally(() => { if (current) setRefreshing(false) })
     return () => { current = false }
-  }, [agentId, requestKey, requestQuery, generation])
+  }, [agentId, requestKey, requestQuery, generation, policyRevision])
   const catalog = response?.extensions
   if (!agentId) return <p className="set-note">Выберите профиль CLI.</p>
   const rows = catalog?.[tab] ?? []

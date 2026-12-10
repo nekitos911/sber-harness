@@ -68,9 +68,9 @@ export function Switch({ checked, onChange, label, disabled, busy }: { checked: 
   )
 }
 
-export function Checkbox({ checked, onChange, children, disabled }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode; disabled?: boolean }) {
+export function Checkbox({ checked, onChange, children, disabled, className }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode; disabled?: boolean; className?: string }) {
   return (
-    <label className="checkbox" data-disabled={disabled || undefined}>
+    <label className={className ? `checkbox ${className}` : 'checkbox'} data-disabled={disabled || undefined}>
       <input type="checkbox" className="sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="checkbox-box" aria-hidden><Check /></span>
       <span className="checkbox-label">{children}</span>
@@ -85,25 +85,27 @@ export interface Segment<T extends string> { value: T; label: ReactNode; hint?: 
 /** Radio group drawn as joined buttons; arrows move the selection like native radios. */
 export function Segmented<T extends string>({ value, options, onChange, label, size = 'md', disabled, initialFocus }: { value: T; options: Segment<T>[]; onChange: (v: T) => void; label: string; size?: 'sm' | 'md'; disabled?: boolean; initialFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
+  const selected = options.findIndex((option) => option.value === value)
+  const tabStop = Math.max(0, selected)
   const onKey = (e: KeyboardEvent) => {
+    if (disabled || options.length === 0 || e.altKey || e.ctrlKey || e.metaKey) return
     const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
-    if (!dir) return
+    const index = e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1 : dir ? (tabStop + dir + options.length) % options.length : -1
+    if (index < 0) return
     e.preventDefault()
-    const i = options.findIndex((o) => o.value === value)
-    const next = options[(i + dir + options.length) % options.length]
-    onChange(next.value)
+    onChange(options[index].value)
     requestAnimationFrame(() => ref.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus())
   }
   return (
     <div ref={ref} className={`segmented segmented-${size}`} role="radiogroup" aria-label={label} onKeyDown={onKey}>
-      {options.map((o) => (
+      {options.map((o, index) => (
         <button
           key={o.value}
           type="button"
           role="radio"
           aria-checked={o.value === value}
-          data-initial-focus={initialFocus && o.value === value ? true : undefined}
-          tabIndex={o.value === value ? 0 : -1}
+          data-initial-focus={initialFocus && index === tabStop ? true : undefined}
+          tabIndex={index === tabStop ? 0 : -1}
           data-tone={o.tone}
           data-tip={o.hint}
           disabled={disabled}

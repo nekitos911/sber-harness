@@ -4,7 +4,7 @@ import { planDone, VERDICT_LABEL } from '../../lib/sdd'
 import { plural } from '../../lib/format'
 import type { SddPlan, SddVerdict } from '../../types'
 import { Markdown } from '../Markdown'
-import { Disclosure } from '../ui'
+import { Checkbox, Disclosure } from '../ui'
 
 /**
  * «Вердикты»: /full-task plans with their progress and a card per verdicted step. `scope` (when the panel shows a
@@ -14,10 +14,7 @@ export function VerdictsTab({ cwd, plans, scope }: { cwd: string; plans: SddPlan
   return (
     <div className="verdicts">
       {scope && (
-        <label className="verdicts-scope">
-          <input type="checkbox" checked={scope.all} onChange={(e) => scope.set(e.target.checked)} />
-          Показать все планы папки
-        </label>
+        <Checkbox className="verdicts-scope" checked={scope.all} onChange={scope.set}>Показать все планы папки</Checkbox>
       )}
       {plans.length === 0 && <p className="wpanel-note">У этого чата нет планов /full-task.</p>}
       {plans.map((p) => {

@@ -221,6 +221,10 @@ export function SettingsView() {
               {(q || category === 'Безопасность') && <SecuritySection form={form} update={update} fieldError={fieldError} main={giga || main} />}
               {(q || category === 'Диагностика') && <>
                 <Diagnostics />
+                <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
+                  <h2>Таймауты MCP</h2>
+                  <Advanced id="mcp-timeouts"><McpTimeoutsRows form={form} update={update} /></Advanced>
+                </section>
                 <RecoverySettings form={form} update={update} />
                 <section className="settings-section" data-search="mock demo тестовые профили мастер setup">
                   <h2>Профили запуска</h2>
@@ -410,9 +414,12 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
   const [picked, setPicked] = useState(defaultId)
   const agentId = form.agents[picked] ? picked : defaultId
   const [workspaceId, setWorkspaceId] = useState('')
+  const policyRevision = useStore(s => JSON.stringify([
+    s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude,
+  ]))
   return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины openspec opsx sdd mcp расширения">
     <h2 className="sr-only">Каталог инструментов</h2>
-    <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId } : undefined} query={query}
+    <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId } : undefined} query={query} policyRevision={policyRevision}
       scopeControls={<div className="extension-scope">{profiles.length > 1 && <>
       <Select label="Профиль каталога" value={agentId} onChange={setPicked} options={profiles.map(a => ({ value: a.id, label: a.label }))} />
     </>}
@@ -420,7 +427,8 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
         options={[{ value: '', label: 'Глобальные настройки' }, ...workspaces.filter(w => !w.kind || w.kind === 'folder').map(w => ({ value: w.id, label: w.name }))]} />
     </div>}
       mcpControls={(entries, refreshCatalog, refreshing) => <McpPage form={form} update={update} main={agentId} fieldError={fieldError}
-        scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing} />}
+        scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
+        onOpenGlobalMcp={workspaceId ? () => setWorkspaceId('') : undefined} />}
       hookControls={form.agents[agentId]?.launcher === 'gigacode' && <div className="set-rows">
         <Row label="Хуки GigaCode" hint="Настройки пользователя и проекта для запусков этого профиля в Harness.">
           <Select label="Хуки GigaCode" value={form.agents[agentId].userHooks === false ? 'off' : 'inherit'}
@@ -469,19 +477,19 @@ function SecuritySection({ form, update, fieldError, main }: SectionProps & { ma
   </section>
 }
 
-function McpPage({ form, update, fieldError, main, scope, entries, refreshCatalog, refreshing }: SectionProps & { main: string; scope: 'all' | 'services' | 'agents'; entries?: McpEntry[]; refreshCatalog?: () => void; refreshing?: boolean }) {
+function McpPage({ form, update, fieldError, main, scope, entries, refreshCatalog, refreshing, onOpenGlobalMcp }: SectionProps & { main: string; scope: 'all' | 'services' | 'agents'; entries?: McpEntry[]; refreshCatalog?: () => void; refreshing?: boolean; onOpenGlobalMcp?: () => void }) {
   const agentId = main
   const a = form.agents[agentId]
   const o = form.orchestration
   const searching = useContext(Searching)
   const label = useStore((s) => s.agents.find((agent) => agent.id === agentId)?.label) ?? agentId
   return <McpServers scope={scope} agentId={agentId || null} agentLabel={label} searching={searching} entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
+    onOpenGlobalMcp={onOpenGlobalMcp}
     agents={a ? { off: a.mcpExclude ?? [], set: (list) => update({ ...form, agents: { ...form.agents, [agentId]: { ...a, mcpExclude: list } } }) } : undefined}
     subagents={o ? { off: o.subagentMcpExclude ?? [], set: (list) => update({ ...form, orchestration: { ...o, subagentMcpExclude: list } }) } : undefined}
     tasksEnabled={!!form.integrations?.tasks?.enabled} prEnabled={!!form.integrations?.pr?.active}
     tasks={<TrackerSection form={form} update={update} fieldError={fieldError} />}
-    pr={<PrSection form={form} update={update} />}
-    system={<McpTimeoutsRows form={form} update={update} />} />
+    pr={<PrSection form={form} update={update} />} />
 }
 
 /** ACP start: the agent waits for every MCP server it is given before it answers session/new; these are the limits. */

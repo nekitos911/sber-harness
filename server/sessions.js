@@ -13,7 +13,7 @@ import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, workflowContext } from './workflow-intent.js';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { CODE_ROOT } from './config.js';
+import { CODE_ROOT, effectiveTransport } from './config.js';
 import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode } from './launchers.js';
 import { runTurn, isAlive, processIdentity, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
@@ -101,9 +101,6 @@ export const contextSize = (v) => {
   const m = String(v ?? '').trim().match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/);
   return m ? Math.round(Number(m[1]) * ({ k: 1e3, m: 1e6 }[m[2]?.toLowerCase()] ?? 1)) : null;
 };
-/** The window a model of this family runs with, for a catalogue that names ids without one (the CLI's own list does):
- *  null for a family nobody stated — a guessed ring is worse than none. */
-export const modelContextWindow = (model) => (/^(qwen|deepseek|glm|gigachat-3|gigachat-4)/i.test(String(model ?? '')) ? contextSize('262k') : null);
 /** Exit codes as signed numbers: Windows reports a forced end as 4294967295 (= -1). */
 /** A tool call whose turn ended without its result (stopped, crashed, the harness restarted): never «running» again. */
 export const UNFINISHED_TOOL = 'Ход закончился без результата этого вызова.';
@@ -308,7 +305,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.approvalMode, settings?.model, settings?.approvalMode, sessionTransport(s)]);
   }
 
-  const sessionTransport = (s) => s.transport ?? (config.agents[s.agent]?.transport === 'acp' ? 'acp' : 'headless');
+  const sessionTransport = (s) => s.transport ?? effectiveTransport(config.agents[s.agent]);
 
   function observeConnection(s, patch) {
     const active = rt.get(s.id)?.connection;
@@ -337,7 +334,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function executionTask(s) {
-    if (s.kind !== 'chat' || s.virtual || !(s.parentId || s.role === 'worker' && !s.atRoot || s.workflow?.harness && !nativeLead(s))) return null;
+    if (s.kind !== 'chat' || s.virtual || !(s.parentId || s.role === 'worker' && !s.atRoot ||
+        s.workflow?.harness && !nativeLead(s) || documentationOnly(s))) return null;
     let root = s;
     const seen = new Set([s.id]);
     while (root.parentId && !seen.has(root.parentId)) {
@@ -635,14 +633,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
   const INTERRUPTED = 'Harness перезапущен, ход прерван — отправьте сообщение, чтобы продолжить (контекст сохраняется через --resume)';
   for (const s of db.sessions) {
+    if (s.contextLimit != null) s.contextLimit = contextLimit(s);
     // «прервана» left from an earlier restart (offered then, neither continued nor dismissed): not offered again — the
     // recovery dialog lists only what this restart cut; the chat keeps its «ход прерван» line and goes on with a message
     if (s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
     if (s.kind === 'chat') {
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
-      if (!s.transport && (s.warm || s.externalSessionId || s.everStarted || s.status === 'running' || s.acpRecovery || db.acpInFlight?.[s.id])) {
+      if (!s.transport && (s.warm || s.externalSessionId || s.everStarted || s.turnCount > 0 ||
+          s.status === 'running' || s.acpRecovery || db.acpInFlight?.[s.id])) {
         const observed = store.messages(s.id).findLast((m) => ['headless', 'acp'].includes(m.runInfo?.transport))?.runInfo.transport;
-        s.transport = s.warm || s.acpRecovery || db.acpInFlight?.[s.id] ? 'acp' : observed ?? sessionTransport(s);
+        s.transport = s.warm || s.acpRecovery || db.acpInFlight?.[s.id] ? 'acp' :
+          observed ?? config.agents[s.agent]?.legacyTransport ?? 'headless';
       }
       if ('runResult' in s) { // db from before `report`
         s.report ??= s.runResult && { ...s.runResult, at: s.lastActivityAt };
@@ -2655,8 +2656,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const ids = models.filter(e => e.available === true).map(e => e.id);
     const actual = catalogueHit(ids, model) || model;
     const listed = models.find(e => e.id === actual);
-    return contextSize(listed?.context ?? String(actual ?? '').match(/-(\d+[km])$/i)?.[1])
-      ?? (ids.length ? null : modelContextWindow(actual));
+    return contextSize(listed?.context);
   }
 
   /**

@@ -15,7 +15,7 @@ let ws;
 before(async () => {
   makeRepo(repo);
   process.env.MOCK_AGENT_ARGV_FILE = argvFile;
-  h = await startTestServer();
+  h = await startTestServer({ agents: { mock: { models: [{ id: 'Qwen-Demo-4', context: '262k' }] } } });
   ws = (await h.api('POST', '/api/workspaces', { path: repo })).body;
 });
 after(async () => {
@@ -252,7 +252,7 @@ test('a turn in a sleeping worktree wakes it', async () => {
 });
 
 test('context ring: session.context from the latest step, contextLimit from the model context (262k); compress command in /api/state', async () => {
-  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#usage' })).body;
+  const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', model: 'Qwen-Demo-4', cwd: repo, prompt: '#usage' })).body;
   await settled(s.id);
   const x = await session(s.id);
   assert.equal(x.context.tokens, 120500);

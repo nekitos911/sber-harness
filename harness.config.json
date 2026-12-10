@@ -44,6 +44,7 @@
   "agents": {
     "gigacode": {
       "launcher": "gigacode",
+      "defaultTransport": "acp",
       "label": "GigaCode",
       "command": null,
       "node": null,

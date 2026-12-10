@@ -529,7 +529,9 @@ export function createSddCycle({ store, sessions, config }) {
         validating.set(s.id, controller);
         sessions.update(s.id, { nativeWorkflow: { ...s.nativeWorkflow, phase: 'verifying' } });
         try {
-          await validateSddChange(record.plan, { signal: controller.signal });
+          await sessions.withWorkerWait(s.id, () => sessions.integrationExecution(s, `sdd-validation:${s.id}:${record.cycle}`,
+            () => get(s) === record && !controller.signal.aborted,
+            () => validateSddChange(record.plan, { signal: controller.signal })));
           const after = await snapshot(s, record);
           assertCurrent(s, record);
           if (after.id !== proof.id || pendingAuthority(s)) fail(409, 'Снимок или полномочия изменились во время валидации OpenSpec');

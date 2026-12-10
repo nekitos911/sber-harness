@@ -77,25 +77,28 @@ test('isolated user and project GigaCode compatibility', { timeout: 175000 }, ()
       assert.equal(result.customProfile.mode, 'default');
       assert.equal(result.customProfile.permissionsWritten, false);
     }
-    const result = results.integration;
     for (const [file, original] of originalSettings) assert.deepEqual(fs.readFileSync(file), original);
-    assert.deepEqual(result.native.hooks, ['user-security', 'project-security']);
-    assert.deepEqual(result.native.mcpResponded, ['user-service', 'project-service']);
-    assert.deepEqual(result.facilities.commands.names, ['fixture-action']);
-    assert.deepEqual(result.facilities.hooks.map(hook => hook.source), ['user', 'project']);
-    assert.ok(result.facilities.localCommands.some(entry => entry.name === 'custom-action' && entry.source === 'project'));
-    for (const [name, source] of [['project-reader', 'project'], ['custom-reader', 'configured'], ['user-reader', 'user'], ['fixture-profile', 'provider']]) {
-      assert.ok(result.facilities.profiles.some(entry => entry.name === name && entry.source === source));
+    const legacy = before && JSON.parse(fs.readFileSync(path.join(before, 'package.json'), 'utf8')).version === '0.1.4';
+    const currentContracts = legacy ? [results.integration] : Object.values(results);
+    for (const result of currentContracts) {
+      assert.deepEqual(result.native.hooks, ['user-security', 'project-security']);
+      assert.deepEqual(result.native.mcpResponded, ['user-service', 'project-service']);
+      assert.deepEqual(result.facilities.commands.names, ['fixture-action']);
+      assert.deepEqual(result.facilities.hooks.map(hook => hook.source), ['user', 'project']);
+      assert.ok(result.facilities.localCommands.some(entry => entry.name === 'custom-action' && entry.source === 'project'));
+      for (const [name, source] of [['project-reader', 'project'], ['custom-reader', 'configured'], ['user-reader', 'user'], ['fixture-profile', 'provider']]) {
+        assert.ok(result.facilities.profiles.some(entry => entry.name === name && entry.source === source));
+      }
+      assert.deepEqual(result.facilities.plugins, { identity: 'unknown' });
+      assert.deepEqual(result.projectProfile.promptHas, ['project-profile']);
+      assert.equal(result.projectProfile.model, 'Fixture-project');
+      assert.deepEqual(result.userProfile.promptHas, ['user-profile']);
+      assert.equal(result.customProfile.readOnly, true);
+      assert.deepEqual(result.customProfile.catalogue, ['read_chat_history', 'whoami']);
+      assert.deepEqual(result.customProfile.mcpResponded, []);
+      assert.deepEqual(result.arrayCoordinatorMcp, ['harness']);
     }
-    assert.deepEqual(result.facilities.plugins, { identity: 'unknown' });
-    assert.deepEqual(result.projectProfile.promptHas, ['project-profile']);
-    assert.equal(result.projectProfile.model, 'Fixture-project');
-    assert.deepEqual(result.userProfile.promptHas, ['user-profile']);
-    assert.equal(result.customProfile.readOnly, true);
-    assert.deepEqual(result.customProfile.catalogue, ['read_chat_history', 'whoami']);
-    assert.deepEqual(result.customProfile.mcpResponded, []);
-    assert.deepEqual(result.arrayCoordinatorMcp, ['harness']);
-    if (results.baseline) {
+    if (legacy) {
       assert.ok(results.baseline.native.hooks.includes('native-hint'));
       assert.deepEqual(results.baseline.projectProfile.promptHas, ['custom-profile']);
       assert.deepEqual(results.baseline.userProfile.promptHas, []);

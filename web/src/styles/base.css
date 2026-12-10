@@ -21,7 +21,9 @@ code, pre, kbd, .mono { font-family: var(--font-mono); font-size: var(--fs-sm); 
 /* Cascadia is a variable font: a hair under regular keeps dense code and ids from reading as bold on dark. */
 code, pre, kbd, .mono, .diff-table, .tool-name, .tool-sum, .tool-file, .branch, .tree-row .agent, input.composer-model, .mcp-item, .worker-meta { font-weight: 350; }
 
-:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+:focus-visible { outline: var(--control-focus-width) solid var(--focus); outline-offset: var(--control-focus-offset); }
+:where(input[type="checkbox"], input[type="radio"]) { accent-color: var(--control-selected); }
+:where(input[type="checkbox"], input[type="radio"]):not(:disabled) { cursor: pointer; }
 ::selection { background: var(--term-sel); color: inherit; }
 input, textarea { caret-color: var(--signal); }
 
@@ -54,17 +56,21 @@ input, textarea { caret-color: var(--signal); }
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 120ms var(--ease-out);
 }
 .btn:hover:not(:disabled) { background: var(--deck-2); color: var(--ink); border-color: var(--rule-strong); }
-.btn:active:not(:disabled) { transform: scale(0.97); }
-.btn:disabled { opacity: 0.45; cursor: default; }
+.btn:active:not(:disabled) { transform: scale(var(--control-press-scale)); }
+.btn:disabled { opacity: var(--control-disabled); cursor: default; }
 .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
 
 .btn-primary { background: var(--primary); color: var(--primary-ink); border-color: transparent; }
 .btn-primary:hover:not(:disabled) { background: var(--primary); color: var(--primary-ink); border-color: transparent; opacity: 0.88; }
 .btn-danger { color: var(--lamp-fail); }
 .btn-danger:hover:not(:disabled) { color: var(--lamp-fail); border-color: var(--lamp-fail); }
+.btn-outline.btn-danger { background: transparent; border-color: color-mix(in srgb, var(--lamp-fail) 55%, var(--rule)); }
+.btn-primary.btn-danger { background: var(--control-danger-fill); color: var(--control-danger-ink); border-color: transparent; }
+.btn-primary.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--control-danger-fill) 90%, var(--ink)); color: var(--control-danger-ink); border-color: transparent; opacity: 1; }
 .btn-ghost { background: transparent; border-color: transparent; }
 .btn-ghost:hover:not(:disabled) { border-color: transparent; }
-.btn-sm { height: 24px; padding: 0 8px; font-size: var(--fs-sm); }
+.btn[aria-pressed="true"]:not(.btn-primary,.btn-danger) { background: var(--deck-3); color: var(--ink); border-color: var(--rule-strong); }
+.btn-sm { height: var(--h-ctl-sm); padding: 0 8px; font-size: var(--fs-sm); }
 
 .icon-btn {
   display: inline-grid; place-items: center; flex-shrink: 0;
@@ -74,10 +80,11 @@ input, textarea { caret-color: var(--signal); }
   transition: background-color 120ms ease, color 120ms ease, transform 120ms var(--ease-out);
 }
 .icon-btn:hover:not(:disabled) { background: var(--deck-2); color: var(--ink); }
-.icon-btn:active:not(:disabled) { transform: scale(0.94); }
-.icon-btn:disabled { opacity: 0.4; cursor: default; }
+.icon-btn:active:not(:disabled) { transform: scale(var(--control-press-scale)); }
+.icon-btn[aria-pressed="true"] { background: var(--deck-3); color: var(--ink); }
+.icon-btn:disabled { opacity: var(--control-disabled); cursor: default; }
 .icon-btn svg { width: 15px; height: 15px; }
-.icon-btn-sm { width: 22px; height: 22px; }
+.icon-btn-sm { width: var(--h-ctl-sm); height: var(--h-ctl-sm); }
 .icon-btn-sm svg { width: 13px; height: 13px; }
 
 /* ---------- fields ---------- */
@@ -263,7 +270,7 @@ kbd {
 
 /* Keep small progress indicators slow while larger surfaces use fades. */
 @media (prefers-reduced-motion: reduce) {
-  .btn:active:not(:disabled), .icon-btn:active:not(:disabled) { transform: none; }
+  .btn:active:not(:disabled), .icon-btn:active:not(:disabled), .composer-send:active:not(:disabled) { transform: none; }
   .spinner { animation-duration: 2.4s; animation-timing-function: linear; }
   .st[data-s="running"] { animation-duration: 2.4s; } /* a slow turn still says «working»; starting keeps its opacity pulse */
   .dialog[open], .auth-card, [data-enter] { animation-name: fade-in !important; }
@@ -283,7 +290,7 @@ pre, code, .diff-table, .edit-lines, .xterm { font-variant-ligatures: none; }
 .toast-job p .muted { color: var(--ink-3); }
 .toast-job .btn { flex-shrink: 0; }
 /* No connection: changing things is off (the tooltip says why). */
-.app[data-conn="closed"] :is(.btn-primary, .composer-send, [data-mutates]) { opacity: 0.45; cursor: not-allowed; }
+.app[data-conn="closed"] :is(.btn-primary, .composer-send, [data-mutates]) { opacity: var(--control-disabled); cursor: not-allowed; }
 .board-loading { padding: 24px; max-width: 720px; }
 .tree-skel { padding: 2px 8px 4px 28px; }
 .contents { display: contents; }

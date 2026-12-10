@@ -25,7 +25,7 @@ async function setup(t, overrides = {}) {
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const state = async () => (await h.api('GET', '/api/state')).body;
   const session = async (id) => (await state()).sessions.find((s) => s.id === id);
-  const open = async (agent = 'mock', prompt) => (await h.api('POST', '/api/sessions', { kind: 'chat', agent, cwd: repo, ...(prompt ? { prompt } : {}) })).body.id;
+  const open = async (agent = 'mock', prompt, cwd = repo) => (await h.api('POST', '/api/sessions', { kind: 'chat', agent, cwd, ...(prompt ? { prompt } : {}) })).body.id;
   const ping = (id) => waitFor(async () => (await session(id))?.pid, { what: `provider started ${id}` });
   const run = async (owner, spec, background = true) => {
     const result = await tool(owner, 'worker_run', { spec, profile: 'Explore', background });
@@ -84,6 +84,51 @@ test('per-task slot is released on a synchronous worker wait and the parent resu
   const parent = await h.run(owner, '#agentmcp Explore #done Grandchild\n#done Parent');
   await waitFor(async () => (await h.state()).sessions.some((s) => s.parentId === parent && s.report?.summary === 'Grandchild'), { what: 'grandchild reports within one slot' });
   await waitFor(async () => (await h.session(parent))?.report?.summary === 'Parent', { what: 'parent resumes' });
+});
+
+test('a blocking addressed question frees the sole execution slot and keeps the writer lease', async t => {
+  const h = await setup(t, { maxActiveWorkers: 1, maxWorkersPerTask: 1, askWaitMin: 1 });
+  const owner = await h.open();
+  const started = await h.tool(owner, 'worker_start', { spec: '#ask Which branch?', worktree: 'new-child', name: 'question-writer' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const writer = started.body.id;
+  const question = await waitFor(async () => (await h.h.api('GET', '/api/sessions/' + writer + '/messages')).body.find(m => m.kind === 'question'));
+  const sibling = await h.run(owner, '#done Ran while writer waited');
+  await waitFor(async () => (await h.session(sibling))?.report?.summary === 'Ran while writer waited', { timeout: 5000 });
+  const competingOwner = await h.open('mock', undefined, (await h.session(writer)).cwd);
+  const duplicate = await h.tool(competingOwner, 'worker_start', { spec: 'Second writer', worktree: 'current' });
+  assert.equal(duplicate.status, 409, JSON.stringify(duplicate.body));
+  assert.equal((await h.tool(owner, 'answer_question', { session_id: writer, question_id: question.id, expected_turn: question.turn, answer: 'develop' })).status, 200);
+});
+
+test('a configured project check queues behind a worker and holds admission until the command exits', async t => {
+  const h = await setup(t, { maxActiveWorkers: 1 });
+  const { id: workspaceId } = (await h.state()).workspaces.find(w => w.isGit);
+  const started = path.join(path.dirname(h.repo), 'check-started');
+  const release = path.join(path.dirname(h.repo), 'check-release');
+  const script = path.join(path.dirname(h.repo), 'check.cjs');
+  fs.writeFileSync(script, `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(started)}, '');
+    const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) clearInterval(timer); }, 40);`);
+  const config = await h.h.api('PUT', '/api/settings', { checks: { byWorkspace: { [workspaceId]: `node "${script}"` } } });
+  assert.equal(config.status, 200);
+  const task = (await h.h.api('POST', '/api/tasks', { title: 'Run required check', workspaceId })).body;
+  const writer = (await h.h.api('POST', '/api/tasks/' + task.id + '/start', { agent: 'mock' })).body.id;
+  await waitFor(async () => (await h.session(writer))?.status === 'idle');
+  const owner = await h.open();
+  const blocker = await h.run(owner, '#hang 15000');
+  await h.ping(blocker);
+  const reported = await h.tool(writer, 'worker_done', { status: 'done', summary: 'Ready to check' });
+  assert.equal(reported.body.checks, 'started', JSON.stringify(reported.body));
+  assert.equal(fs.existsSync(started), false);
+  assert.equal((await h.stop(blocker)).status, 200);
+  let sibling;
+  try {
+    await waitFor(() => fs.existsSync(started), { what: 'the configured command starts' });
+    sibling = await h.run(owner, '#done Ran after the check');
+    assert.equal((await h.session(sibling)).turnCount, 0);
+  } finally { fs.writeFileSync(release, ''); }
+  await waitFor(async () => (await h.session(sibling))?.report?.summary === 'Ran after the check');
+  await waitFor(async () => (await h.state()).tasks.find(x => x.id === task.id)?.checks?.state === 'passed');
 });
 
 test('DAG reader and explicit child use the same permit, and Stop cancels a queued managed turn', async t => {

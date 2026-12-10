@@ -1,4 +1,4 @@
-import { useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Check, ChevronRight, SlidersHorizontal } from 'lucide-react'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { DEFAULT_PREFS, hidesSomething, isDefault, loadPrefs, type ProjectOrder, type SbPrefs, type SortBy } from '../lib/sidebarPrefs'
@@ -52,8 +52,10 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
         <div onPointerDown={(e) => { if (!(e.target as Element).closest('.sbp-sub, .sbp-row[aria-expanded="true"]')) setSub(null) }}>
           <div className="sbp-title">Фильтры чатов и проектов</div>
           <div className="sbp-sec">Показать</div>
-          <Sub id="projects" label="Проекты" value={hidden ? `${projects.length - hidden} из ${projects.length}` : p.folders ? 'Все' : 'Без папок'} sub={sub} setSub={setSub}>
-            <Radio checked={!hidden} onSelect={() => setSbPrefs({ hiddenProjects: [] })}>Все проекты</Radio>
+          <Sub id="projects" label="Видимость проектов" value={hidden ? `${projects.length - hidden} из ${projects.length}` : p.folders ? 'Все' : 'Без папок'} sub={sub} setSub={setSub}>
+            <button type="button" className="sbp-row" disabled={!hidden} onClick={() => setSbPrefs({ hiddenProjects: [] })}>
+              <span className="sbp-check" aria-hidden>{!hidden && <Check />}</span>Показать все проекты
+            </button>
             <div className="sbp-list">
               {projects.map((w) => (
                 <Checkbox key={w.id} checked={!p.hiddenProjects.includes(w.id)}
@@ -67,7 +69,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
           </Sub>
           <SwitchRow label="Из CLI" hint="Чаты, начатые в GigaCode CLI, и рабочие деревья, созданные вне harness" checked={p.showCli} onChange={toggle('showCli')} />
           <Sub id="age" label="Скрывать чаты старше" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
-            {AGES.map(([v, label]) => <Radio key={v} checked={p.chatsMaxAgeDays === v} onSelect={() => setSbPrefs({ chatsMaxAgeDays: v })}>{label}</Radio>)}
+            <RadioList label="Скрывать чаты старше" options={AGES} value={p.chatsMaxAgeDays} onChange={(v) => setSbPrefs({ chatsMaxAgeDays: v })} />
             <p className="sbp-hint">Открытый чат и те, что работают или ждут вас, остаются в списке. Поиск находит и более старые чаты.</p>
           </Sub>
           <div className="sbp-sec">Скрыть рабочие деревья</div>
@@ -79,18 +81,17 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
               options={[{ value: 'none', label: 'Нет' }, { value: 'status', label: 'Статус' }, { value: 'pr', label: 'PR' }, { value: 'project', label: 'Проект' }]} />
           </div>
           {p.group === 'project' && (
-            <Sub id="order" label="Проекты" value={ORDER.find(([v]) => v === p.order)?.[1]} sub={sub} setSub={setSub}>
-              {ORDER.map(([v, label]) => <Radio key={v} checked={p.order === v} onSelect={() => setSbPrefs({ order: v })}>{label}</Radio>)}
+            <Sub id="order" label="Порядок проектов" value={ORDER.find(([v]) => v === p.order)?.[1]} sub={sub} setSub={setSub}>
+              <RadioList label="Порядок проектов" options={ORDER} value={p.order} onChange={(v) => setSbPrefs({ order: v })} />
               {p.order === 'manual' && <p className="sbp-hint">Измените порядок в меню проекта, перетащите его или нажмите Alt+↑ / Alt+↓.</p>}
               {p.order === 'activity' && <p className="sbp-hint">Проект поднимается, когда в нём начинается ход агента; пока указатель над списком, порядок не меняется.</p>}
             </Sub>
           )}
           <Sub id="sort" label="Рабочие деревья" value={SORT.find(([v]) => v === p.sort)?.[1]} sub={sub} setSub={setSub}>
-            {SORT.map(([v, label]) => <Radio key={v} checked={p.sort === v} onSelect={() => setSbPrefs({ sort: v })}>{label}</Radio>)}
+            <RadioList label="Порядок рабочих деревьев" options={SORT} value={p.sort} onChange={(v) => setSbPrefs({ sort: v })} />
           </Sub>
           <Sub id="cards" label="Карточки" value={p.cards === 'compact' ? 'Компактно' : 'Подробно'} sub={sub} setSub={setSub}>
-            <Radio checked={p.cards === 'compact'} onSelect={() => setSbPrefs({ cards: 'compact' })}>Компактно</Radio>
-            <Radio checked={p.cards === 'detailed'} onSelect={() => setSbPrefs({ cards: 'detailed' })}>Подробно</Radio>
+            <RadioList label="Вид карточек" options={[["compact", "Компактно"], ["detailed", "Подробно"]]} value={p.cards} onChange={(cards) => setSbPrefs({ cards })} />
             <div className="sbp-div" />
             <SwitchRow label="Строка действия" checked={p.showAction} onChange={toggle('showAction')} />
             <SwitchRow label="Модель" checked={p.showModel} onChange={toggle('showModel')} />
@@ -138,13 +139,15 @@ function Sub({ id, label, value, sub, setSub, children }: { id: string; label: s
   )
 }
 
-function Radio({ checked, onSelect, children }: { checked: boolean; onSelect: () => void; children: ReactNode }) {
-  return (
-    <button type="button" role="radio" aria-checked={checked} className="sbp-row" onClick={onSelect}>
-      <span className="sbp-check" aria-hidden>{checked && <Check />}</span>
-      <span className="grow">{children}</span>
-    </button>
-  )
+function RadioList<T extends string | number>({ label, options, value, onChange }: { label: string; options: [T, string][]; value: T; onChange: (value: T) => void }) {
+  const name = useId()
+  return <fieldset className="sbp-radio-list">
+    <legend className="sr-only">{label}</legend>
+    {options.map(([choice, text]) => <label key={choice} className="sbp-row">
+      <input type="radio" name={name} checked={value === choice} onChange={() => onChange(choice)} />
+      <span className="grow">{text}</span>
+    </label>)}
+  </fieldset>
 }
 
 function SwitchRow({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (v: boolean) => void }) {

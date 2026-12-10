@@ -72,7 +72,7 @@ async function harness(autoResume = false) {
       defaultAgent: 'mock', recovery: { autoResume }, mcpServersFrom: null, history: { adopt: false }, session: { mcpGraceSec: 3 }, agents: {
         mock: { modelsDiscovery: null },
         acpearly: { launcher: 'mock', transport: 'acp', env: { MOCK_ACP_INIT_DELAY_MS: '950' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
-        acpcompress: { launcher: 'mock', transport: 'acp', compressCommand: '/compress', command: [process.execPath, compressionAgent, compressionLog, compressionGate] },
+        acpcompress: { launcher: 'mock', transport: 'acp', compressCommand: '/compress', models: [{ id: 'Demo-128k', context: '128k' }], command: [process.execPath, compressionAgent, compressionLog, compressionGate] },
         acpmock: { launcher: 'mock', label: 'ACP mock', transport: 'acp', acpClientFs: true, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'], modelsDiscovery: { prompt: '/models', maxAgeHours: 24 } },
         // the same mock: its hooks never answer until the run settings turn them off
         acphooks: { launcher: 'mock', label: 'ACP hooks', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },

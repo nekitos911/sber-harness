@@ -127,7 +127,6 @@
 .deps-list { max-height: 240px; overflow-y: auto; }
 .deps-option { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: var(--r-1); cursor: pointer; font-size: 12.5px; }
 .deps-option:hover { background: var(--deck-2); }
-.deps-option input { accent-color: var(--signal); }
 
 .drawer-section { display: grid; gap: 8px; }
 .drawer-section h3 { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
@@ -305,7 +304,7 @@
 .card-live[data-s="waiting_answer"] .card-live-line, .card-live[data-s="waiting_permission"] .card-live-line { color: var(--signal); }
 .card-changes { flex: none; color: var(--ink-3); }
 .card-actions { display: flex; flex-wrap: wrap; gap: 2px; margin-left: -6px; }
-.btn-xs { height: 22px; padding: 0 6px; gap: 4px; font-size: 11.5px; }
+.btn-xs { height: var(--h-ctl-xs); padding: 0 6px; gap: 4px; font-size: var(--fs-sm); }
 .btn-xs svg { width: 12px; height: 12px; }
 /* «Задачи» as a table: key · task · status · agent · one next step. The key has a column of its own so titles line up. */
 .task-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 24px; display: grid; align-content: start; container: tasklist / inline-size; }

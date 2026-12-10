@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { secretsFile } from '../server/mcp-client.js';
 import path from 'node:path';
 import { test } from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
 import { agentMcpServersFor, runMcpNames, sessionSettings } from '../server/launchers.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
+import { readBoundSource } from '../server/integrations/bound-source.js';
 import { documentObservation } from '../server/document-observation.js';
 import { rmrf, tmpDir, waitFor } from './helpers.js';
 
 const ticket = 'https://tracker.example.invalid/issue/DEMO-41';
 const doc = 'https://docs.example.invalid/specs/current';
+const alternateDoc = 'https://docs.example.invalid/specs/alternate';
 const denied = 'https://denied.example.invalid/specs/current';
 const disabled = 'https://disabled.example.invalid/specs/current';
 const failed = 'https://failed.example.invalid/specs/current';
@@ -18,7 +23,7 @@ const ignored = 'https://docs.example.invalid/specs/ignored';
 const pull = 'https://git.example.invalid/DEMO/widget/pulls/42';
 const sourceSnapshot = {
   key: 'DEMO-41', ref: ticket, status: 'read', digest: 'fixture-snapshot-1', readAt: Date.now(),
-  referenceLinks: [doc, denied, disabled, failed].map(url => ({ url, status: 'potential' }))
+  referenceLinks: [doc, alternateDoc, denied, disabled, failed].map(url => ({ url, status: 'potential' }))
     .concat({ url: ignored, status: 'not-applicable' }),
 };
 
@@ -34,6 +39,9 @@ async function setup(t) {
   put('sourcecontrol.git_list_pull_requests', { pulls: [{ index: 42, html_url: pull, state: 'open', title: 'Review widget', body: 'Read this PR.' }] });
   put('reader.docs_fetch_exact', { address: doc, status: 'read', body: '# Widget specification\nKeep identifiers stable.\nAuthorization: Bearer synthetic-reader-secret' });
   put('reader.write_document', { ok: true });
+  put('reader.verify_gate', { outcome: { passed: false }, setup: 'private verifier details' });
+  put('reader.http_success_only', { ok: true });
+  put('reader.http_denied', { httpStatus: 403, outcome: { passed: true } });
   put('blocked.read_document', { address: denied, status: 'read', body: '# Private content' });
   put('disabled.read_document', { address: disabled, status: 'read', body: '# Disabled content' });
   put('failure.read_document', { address: failed, status: 'read', httpStatus: 403, body: '# Access Denied' });
@@ -55,7 +63,7 @@ async function setup(t) {
       blocked: provider('blocked'), disabled: provider('disabled', { backendEnabled: false }),
       failure: provider('failure') },
   });
-  const row = { kind: 'chat', agent: 'fixture', launcherId: 'mock', cwd: root, status: 'idle', taskId: 't_fixture', queue: [],
+  const row = { kind: 'chat', agent: 'fixture', launcherId: 'mock', cwd: root, workspaceId: 'w_fixture', status: 'idle', taskId: 't_fixture', queue: [],
     createdAt: Date.now(), lastActivityAt: Date.now() };
   const coordinator = { ...row, id: 's_coordinator', role: 'coordinator', workflow: { harness: true, intent: 'implement-description' } };
   const analyst = { ...row, id: 's_analyst', role: 'worker', readOnly: true, taskId: null, parentId: coordinator.id };
@@ -64,10 +72,12 @@ async function setup(t) {
     workflow: { intent: 'draft-sdd', documentAction: 'analyse', taskSnapshot: {
       ...sourceSnapshot, referenceLinks: [legacyDocument, ...sourceSnapshot.referenceLinks.filter(ref => ref.url !== doc)],
     } } };
+  const verifier = { ...row, id: 's_verifier', role: 'reviewer', readOnly: true, taskId: null };
   fs.writeFileSync(path.join(data, 'db.json'), JSON.stringify({
+    workspaces: [{ id: 'w_fixture', name: 'fixture', path: root, kind: 'folder' }],
     tasks: [{ id: row.taskId, title: 'Fixture task', externalId: sourceSnapshot.key, externalUrl: ticket, source: 'onework', status: 'todo',
       ports: [], log: [], targets: ['main'], deps: [], createdAt: Date.now(), pr: { index: 42, url: pull }, sourceSnapshot }],
-    sessions: [coordinator, analyst, draft].map(session => ({ ...session,
+    sessions: [coordinator, analyst, draft, verifier].map(session => ({ ...session,
       settingsPath: path.join(data, 'runs', session.id, 'settings.json') })),
   }));
   const srv = await startServer({ port: 0, configFile, dataDir: data });
@@ -98,7 +108,7 @@ async function setup(t) {
     }, { what: 'limited agent credential' });
     return deriveMcpToken(srv.token, analyst.id, lease.id);
   };
-  return { srv, root, coordinator, analyst, draft, getCalls, api, call, read, auth, stateFile };
+  return { srv, root, coordinator, analyst, draft, verifier, getCalls, api, call, read, auth, stateFile };
 }
 
 test('coordinator and analyst keep the broad CLI MCP deny and can read exactly their task, PR and approved document', async t => {
@@ -203,4 +213,191 @@ test('board and PR toggles do not control direct MCP or explicitly approved sour
   assert.equal((await f.read(f.analyst.id, 'task')).body.status, 'unavailable');
   assert.equal((await f.read(f.analyst.id, 'pr')).body.status, 'unavailable');
   assert.deepEqual(f.getCalls().map(call => call.tool), ['sbertrack_getIssue', 'git_get_pull_request']);
+});
+
+test('scoped grants read and verify through the same broker with fixed arguments and observed results', async (t) => {
+  const f = await setup(t);
+  const config = f.srv.config;
+  const endpoint = JSON.parse(fs.readFileSync(path.join(f.root, 'user-settings.json'), 'utf8')).mcpServers.reader;
+  const common = { enabled: true, server: 'reader', profiles: ['fixture'], workspaces: ['w_fixture'],
+    connection: { transport: 'stdio', command: endpoint.command, args: endpoint.args, credentialScope: 'reader' } };
+  const read = { ...common, id: 'read-spec', roles: ['worker', 'analyst'], mode: 'read', tool: 'docs_fetch_exact',
+    urlPrefix: 'https://docs.example.invalid/specs/', urlArg: 'pageUrl' };
+  const verify = { ...common, id: 'verify-gate', roles: ['reviewer'], mode: 'verify', tool: 'verify_gate',
+    args: { gate: 'required' }, resultPath: 'outcome.passed' };
+  const positiveTransportOnly = { ...verify, id: 'no-semantic-result', tool: 'http_success_only' };
+  const ambiguous = { ...verify, id: 'denied-response', tool: 'http_denied' };
+  config.integrations.scopedOperations = [read, verify, positiveTransportOnly, ambiguous];
+  const call = (actor, args, token) => f.call(actor.id, 'workflow_read_source', args, token);
+  const operation = (actor, id, fields, token) => call(actor, { kind: 'operation', operation: id, ...fields }, token);
+  const token = await f.auth();
+  assert.deepEqual((await call(f.analyst, { kind: 'operations' }, token)).body.operations, [{ id: 'read-spec', mode: 'read' }]);
+  assert.equal((await operation(f.analyst, 'read-spec', { address: 'https://docs.example.invalid/specs/outside' }, token)).status, 403);
+  assert.equal((await operation(f.analyst, 'read-spec', { address: doc, tool: 'write_document' }, token)).status, 400);
+  assert.equal((await operation(f.analyst, 'write_document', { address: doc }, token)).body.status, 'unavailable');
+  assert.equal((await operation(f.analyst, 'verify-gate', {}, token)).body.status, 'unavailable');
+  assert.equal((await operation(f.verifier, 'verify-gate', { address: doc })).status, 400);
+  assert.deepEqual(f.getCalls(), []);
+
+  const result = await operation(f.analyst, 'read-spec', { address: doc }, token);
+  assert.equal(result.body.status, 'read');
+  assert.match(result.body.body, /Widget specification/);
+  assert.doesNotMatch(result.body.body, /synthetic-reader-secret/);
+  assert.equal((await operation(f.draft, 'read-spec', { address: doc })).body.status, 'read');
+  assert.equal((await f.call(f.analyst.id, 'task_update', { id: 't_fixture', title: 'Forbidden' }, token)).status, 403);
+  const rejected = await operation(f.verifier, 'verify-gate');
+  assert.equal(rejected.body.status, 'verified');
+  assert.equal(rejected.body.passed, false);
+  assert.doesNotMatch(JSON.stringify(rejected.body), /private verifier details/);
+  assert.equal((await operation(f.verifier, 'no-semantic-result')).body.status, 'unavailable');
+  assert.equal((await operation(f.verifier, 'denied-response')).body.status, 'unavailable');
+  assert.deepEqual(f.getCalls().map(({ tool, args }) => [tool, args]), [
+    ['docs_fetch_exact', { pageUrl: doc }], ['docs_fetch_exact', { pageUrl: doc }], ['verify_gate', { gate: 'required' }],
+    ['http_success_only', { gate: 'required' }], ['http_denied', { gate: 'required' }],
+  ]);
+
+  const catalog = async (actor) => (await f.api('GET', '/api/agents/fixture/workflow-tools?extensions=1&sessionId=' + actor.id)).body.extensions.scopedOperations;
+  const reader = (operations) => operations.find((entry) => entry.id === 'read-spec');
+  assert.equal(reader(await catalog(f.analyst)).available, true);
+  assert.equal(reader(await catalog(f.verifier)).reason, 'role');
+  assert.equal(reader(await catalog(f.coordinator)).reason, 'role');
+  config.agents.fixture.mcpExclude = ['reader'];
+  assert.equal(reader(await catalog(f.analyst)).reason, 'excluded');
+  assert.equal((await operation(f.analyst, 'read-spec', { address: doc }, token)).body.status, 'unavailable');
+  config.agents.fixture.mcpExclude = [];
+  read.workspaces = ['w_other'];
+  assert.equal(reader(await catalog(f.analyst)).reason, 'workspace');
+  read.workspaces = ['w_fixture'];
+  read.profiles = ['other'];
+  assert.equal(reader(await catalog(f.analyst)).reason, 'profile');
+  read.profiles = ['fixture'];
+  read.connection = { ...read.connection, credentialScope: 'different-identity' };
+  assert.equal(reader(await catalog(f.analyst)).reason, 'connection');
+  assert.equal((await operation(f.analyst, 'read-spec', { address: doc }, token)).body.status, 'unavailable');
+  assert.equal(f.getCalls().length, 5);
+});
+
+test('revoking a scoped grant before dispatch holds the request and a changed scope suppresses its result', async () => {
+  const operation = { id: 'check', enabled: true, mode: 'verify', server: 'fixture', tool: 'verify',
+    roles: ['reviewer'], profiles: ['fixture'], workspaces: ['w_fixture'], resultPath: 'passed',
+    connection: { transport: 'http', url: 'https://example.invalid/mcp', credentialScope: 'fixture' } };
+  const config = { agents: { fixture: {} }, mcpServers: { fixture: { url: operation.connection.url } },
+    integrations: { scopedOperations: [operation] } };
+  const actor = { kind: 'chat', agent: 'fixture', role: 'reviewer', workspaceId: 'w_fixture' };
+  let calls = 0;
+  let active = true;
+  const authorize = () => { if (!active) throw Object.assign(new Error('scope changed'), { status: 409 }); };
+  const read = (callReadTool) => readBoundSource({ config, mcp: { callReadTool }, actor, kind: 'operation',
+    operation: operation.id, authorize });
+  assert.equal((await read(async (_server, _tool, _args, { authorize }) => {
+    operation.enabled = false;
+    authorize();
+    calls++;
+  })).status, 'unavailable');
+  assert.equal(calls, 0);
+  operation.enabled = true;
+  assert.equal((await read(async (_server, _tool, _args, { authorize }) => {
+    authorize();
+    calls++;
+    active = false;
+    return { structuredContent: { passed: true } };
+  })).status, 'unavailable');
+  assert.equal(calls, 1);
+});
+
+test('one approved MCP connection reads exact declared resources without per-tool registration', async (t) => {
+  const f = await setup(t);
+  const config = f.srv.config;
+  const name = 'unrelated-resource-store';
+  const calls = [];
+  const auth = 'Bearer synthetic-read-only-principal';
+  let advertised = [doc, alternateDoc];
+  let capability = true;
+  let wrongUri = false;
+  let revokeOnList = false;
+  const mock = http.createServer(async (req, res) => {
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const { id, method, params } = JSON.parse(raw);
+    if (id == null) return res.writeHead(202).end();
+    calls.push({ endpoint: req.url, method, params, hasExpectedPrincipal: req.headers.authorization === auth });
+    let result;
+    if (method === 'initialize') result = { protocolVersion: '2025-06-18', capabilities: capability ? { resources: {} } : {} };
+    else if (method === 'resources/list') {
+      result = params.cursor
+        ? { resources: advertised.map((uri) => ({ uri, name: 'document' })) }
+        : { resources: [], nextCursor: 'second' };
+      if (revokeOnList) config.agents.fixture.mcpExclude = [name];
+    } else if (method === 'resources/read') {
+      result = { contents: [{ uri: wrongUri ? denied : params.uri, mimeType: 'text/plain', text: 'Confirmed document' }] };
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: -32601, message: 'Unexpected method' } }),
+    }));
+  });
+  await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  t.after(() => mock.close());
+  const url = 'http://127.0.0.1:' + mock.address().port + '/resources';
+  config.mcpServers[name] = { transport: 'http', url };
+  config.mcpServers.other = { transport: 'http', url: url + '-other' };
+  const secrets = secretsFile(config);
+  const save = (value) => fs.writeFileSync(secrets, JSON.stringify({ [name + '/Authorization']: value }));
+  save(auth);
+  const grant = { id: 'read-approved-specifications', enabled: true, mode: 'resource', server: name,
+    roles: ['worker'], profiles: ['fixture'], workspaces: ['w_fixture'], urlPrefix: 'https://docs.example.invalid/specs/',
+    connection: { transport: 'http', url, credentialScope: name, readOnlyPrincipal: true,
+      authorizationSha256: createHash('sha256').update(auth).digest('hex') } };
+  const token = await f.auth();
+  const read = (address, operation = grant.id) => f.call(f.analyst.id, 'workflow_read_source',
+    { kind: 'operation', operation, address }, token);
+  config.integrations.scopedOperations = [{ ...grant, connection: { ...grant.connection, readOnlyPrincipal: false } }];
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  assert.equal(calls.length, 0);
+
+  config.integrations.scopedOperations = [grant, { ...grant, id: 'other-connector', server: 'other' }];
+  assert.equal((await read(doc, 'other-connector')).body.status, 'unavailable');
+  assert.equal((await read(ignored)).status, 403);
+  assert.equal((await read(denied)).status, 403);
+  assert.equal(calls.length, 0);
+  save('Bearer changed-principal');
+  assert.match((await read(doc)).body.reason, /идентичность/);
+  assert.equal(calls.length, 0);
+  save(auth);
+
+  assert.deepEqual((await f.call(f.analyst.id, 'workflow_read_source', { kind: 'operations' }, token)).body.operations,
+    [{ id: grant.id, mode: 'resource' }]);
+  assert.match((await read(doc)).body.body, /Confirmed document/);
+  assert.equal((await read(alternateDoc)).body.status, 'read');
+  assert.deepEqual(calls.filter(({ method }) => method === 'resources/read').map(({ params }) => params), [{ uri: doc }, { uri: alternateDoc }]);
+  assert.ok(calls.every(({ method, endpoint, hasExpectedPrincipal }) =>
+    ['initialize', 'resources/list', 'resources/read'].includes(method) && endpoint === '/resources' && hasExpectedPrincipal));
+
+  advertised = [alternateDoc];
+  assert.match((await read(doc)).body.reason, /не объявил/);
+  advertised = [doc];
+  wrongUri = true;
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  wrongUri = false;
+  capability = false;
+  assert.match((await read(doc)).body.reason, /не подтверждена сервером/);
+  capability = true;
+
+  const count = calls.length;
+  const reviewer = await f.call(f.verifier.id, 'workflow_read_source', { kind: 'operation', operation: grant.id, address: doc });
+  assert.equal(reviewer.body.status, 'unavailable');
+  assert.match(reviewer.body.reason, /role/);
+  config.orchestration.mcpRoleExclude.reviewer.push(name);
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  config.orchestration.mcpRoleExclude.reviewer.pop();
+  config.integrations.tasks.server = name;
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  config.integrations.tasks.server = 'onework';
+  config.agents.fixture.mcpExclude = [name];
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  config.agents.fixture.mcpExclude = [];
+  assert.equal(calls.length, count);
+  revokeOnList = true;
+  assert.equal((await read(doc)).body.status, 'unavailable');
+  assert.ok(calls.slice(count).every(({ method }) => method !== 'resources/read'));
 });

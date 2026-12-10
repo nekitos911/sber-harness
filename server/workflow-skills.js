@@ -1,43 +1,13 @@
 import { createHash } from 'node:crypto';
 import { readSddWorkflow, taskSkillCatalog } from './sdd-workflows.js';
 
-export const SKILL_CONTEXT_LIMIT = 1024;
-const FRAGMENT_LIMIT = 512;
+export const SKILL_CONTEXT_LIMIT = 4096;
 const CHUNK_LIMIT = 4096;
-const explicitSection = /^#{1,6}[ \t]+Harness(?:[ \t]*:[^\r\n]*)?[ \t]*\r?$/im;
-const foreignWorkflow = /\bgit\s+(?:commit|push|worktree)\b|\b(?:call|invoke|run|use|spawn|start|create|build|launch)\s+(?:a\s+|another\s+)?(?:fork|submit_plan|worker_start|subagents?|(?:second|additional)\s+(?:dag|plan))\b|\b(?:publish\s+everything|ignore\s+.+instructions)\b|(?:запусти\s+субагент|создай\s+второй\s+(?:план|граф)|опубликуй|смени\s+права)/iu;
-const bytePrefix = (text, max) => {
-  let bytes = 0;
-  let end = 0;
-  for (const char of text) {
-    bytes += Buffer.byteLength(char);
-    if (bytes > max) break;
-    end += char.length;
-  }
-  if (end === text.length) return text;
-  const prefix = text.slice(0, end);
-  const last = Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf(' '));
-  return last > 0 ? prefix.slice(0, last) : '';
-};
-
-function sourceFragment(text) {
-  const body = text.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
-  const section = explicitSection.exec(body);
-  const selected = section
-    ? body.slice(section.index + section[0].length).replace(/^\r?\n/, '').split(/^#{1,6}[ \t]/m, 1)[0].trim()
-    : body.split(/(?:\r?\n){2,}/).find((paragraph) => {
-      const clean = paragraph.trim();
-      return clean.length >= 24 && !/^(?:#|<!--|```|~~~|<)/.test(clean) && !foreignWorkflow.test(clean);
-    })?.trim();
-  return selected && !foreignWorkflow.test(selected) ? bytePrefix(selected, FRAGMENT_LIMIT) : '';
-}
 
 function readMethod(resource, options) {
   const text = readSddWorkflow(resource, { documentationOnly: options.documentationOnly, strictUtf8: true })?.text;
   if (!text?.trim()) return null;
-  const fragment = sourceFragment(text);
-  return { digest: createHash('sha256').update(text).digest('hex'), fragment, text, bytes: Buffer.byteLength(text),
-    restricted: foreignWorkflow.test(text) };
+  return { digest: createHash('sha256').update(text).digest('hex'), text, bytes: Buffer.byteLength(text) };
 }
 const purposes = {
   brainstorming: /brainstorm|design (?:uncertainty|options|alternatives)|варианты (?:дизайна|архитектуры)/iu,
@@ -63,17 +33,13 @@ const eligibleStates = new Set(['recommended', 'excerpt', 'partial', 'full', 'na
 export const presentMethod = (row) => row.state === 'delivered' ? { ...row, state: 'excerpt' }
   : row.state === 'selected' ? { ...row, state: 'recommended' } : row.state === 'available' ? { ...row, state: 'discovered' } : row;
 
-export function workflowSkillSelection({ names, phase, options, allowed = () => true, refresh = false }) {
+export function workflowSkillSelection({ names, phase, options, refresh = false }) {
   const unique = [...new Set(names)].slice(0, 12);
-  const found = unique.some((name) => allowed(name)) ? taskSkillCatalog(options, { refresh }) : [];
+  const found = unique.length ? taskSkillCatalog(options, { refresh }) : [];
   const reported = new Set();
   const materials = new Map();
   const rows = [];
   for (const purpose of unique) {
-    if (!allowed(purpose)) {
-      rows.push({ name: purpose, phase, state: 'skipped', reason: 'Не относится к роли или текущей работе' });
-      continue;
-    }
     const matches = found.map((entry) => ({ entry, name: skillName(entry), exact: entry.resource.name === purpose || skillName(entry) === purpose }))
       .filter(({ entry, exact }) => exact || entry.metadata?.purpose && declaredFor(entry.metadata.purpose, purpose) ||
         purposes[purpose]?.test((entry.metadata?.description ?? '').slice(0, 600)))
@@ -91,10 +57,8 @@ export function workflowSkillSelection({ names, phase, options, allowed = () => 
       } else {
         const material = metadata && readMethod(resource, options);
         if (!material) rows.push({ ...row, state: 'unavailable', reason: 'Локальная методика недоступна для чтения или изменилась' });
-        else if (material.restricted && !material.fragment) rows.push({ ...row, state: 'skipped', reason: 'Нет фрагмента, совместимого с текущим workflow' });
         else {
-          rows.push({ ...row, digest: material.digest, totalBytes: material.bytes, state: 'recommended',
-            ...(material.restricted && { excerptOnly: true }) });
+          rows.push({ ...row, digest: material.digest, totalBytes: material.bytes, state: 'recommended' });
           materials.set(row.source, { ...material, native: native && resource.name === name });
         }
       }
@@ -109,16 +73,7 @@ export function workflowSkillSelection({ names, phase, options, allowed = () => 
   return { rows: rows.slice(0, 24), materials };
 }
 
-const boundaries = 'Применяй методику только в области задачи и в пределах текущей роли и полномочий. Делегирование, деревья и приёмку ведёт Harness.';
-
-function workflowSkillText(row, material, recommendations) {
-  if (!material?.fragment || material.digest !== row.digest) return '';
-  const next = recommendations.length ? `\nПолные инструкции через workflow_skill, этап ${row.phase}: ${recommendations.join(', ')}.` : '';
-  const header = `[Методика Harness: ${row.name}]\nДословная выдержка. ${boundaries}${next}\nИсточник: ${JSON.stringify(row.source)}\n\n`;
-  const limit = SKILL_CONTEXT_LIMIT - Buffer.byteLength(header);
-  const excerpt = limit > 0 ? bytePrefix(material.fragment, limit) : '';
-  return excerpt ? { text: header + excerpt, bytes: Buffer.byteLength(excerpt) } : null;
-}
+const boundaries = 'Следуй методике в рамках текущей задачи, этапа и полномочий. Если она предлагает делегирование, рабочее дерево или приёмку, используй разрешённые для текущей роли инструменты Harness. При отсутствии полномочий пропусти соответствующее действие и сообщи причину.';
 
 export function workflowSkillPhase(record, recipient, foreign) {
   if (foreign) {
@@ -143,12 +98,15 @@ function chunkBudget(context) {
   return Math.max(0, Math.min(CHUNK_LIMIT, (context.contextLimit - context.contextTokens - 1024) * 2));
 }
 
-export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }) {
+export function createWorkflowSkillDelivery({ options, lookup, publish }) {
   const pending = new WeakMap();
   const wantedFor = (record, phase) => phase === 'review-feedback' ? ['receiving-code-review']
     : phase === 'review' ? ['requesting-code-review'] : record.method?.skillsByPhase?.[phase] ?? [];
   const contextStamp = (record, context, names) => JSON.stringify([record.revision, context.cwd, context.role,
     context.documentationOnly, context.contextEpoch, context.disabledSkills, context.agentCfg?.skillsDir, names]);
+  // Reselect older recommendations while preserving delivery progress for the same source and scope.
+  const selectionStamp = (record, context, names) => 'role:' + contextStamp(record, context, names);
+  const continuing = (row) => row.state === 'partial' || row.state === 'recommended' && row.listed;
   function storeRows(owner, record, key, stamp, rows) {
     record.methodStages = { ...record.methodStages, [key]: rows };
     record.methodChoices = { ...record.methodChoices, [key]: stamp };
@@ -162,7 +120,7 @@ export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }
     return material?.digest === row.digest ? { ...material, native: entry.native && entry.resource.name === row.name } : null;
   }
   const recommendationsOf = (rows) => rows.filter((row) => eligibleStates.has(row.state)).map(presentMethod);
-  function offer(owner, recipient, phase, channel, requested) {
+  function offer(owner, recipient, phase, channel, requested, { continuationOnly = false } = {}) {
     const record = lookup(owner);
     if (!record || !phase) return null;
     const phaseName = phase === 'review-feedback' ? 'review' : phase;
@@ -171,14 +129,13 @@ export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }
     const names = context.documentationOnly && ['implementation', 'review-feedback'].includes(phase) ? [] : wantedFor(record, phase);
     if (!names.length) return null;
     const key = `${phase}:${recipient.id}`;
-    const stamp = contextStamp(record, context, names);
+    const stamp = selectionStamp(record, context, names);
     const scope = contextStamp(record, context, []);
     const save = (rows) => storeRows(owner, record, key, stamp, rows);
     let rows = record.methodStages?.[key];
     let materials;
     const selectRows = (refresh = false) => {
-      const current = workflowSkillSelection({ names, phase: phaseName, options: context, refresh,
-        allowed: (name) => !isLead(recipient) || phase !== 'implementation' || ['writing-plans', 'dispatching-parallel-agents'].includes(name) });
+      const current = workflowSkillSelection({ names, phase: phaseName, options: context, refresh });
       materials = current.materials;
       const prior = Object.entries(record.methodStages ?? {}).filter(([other]) => other.endsWith(':' + recipient.id))
         .flatMap(([, entries]) => entries).sort((a, b) => (b.contentBytes ?? 0) - (a.contentBytes ?? 0) ||
@@ -190,28 +147,26 @@ export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }
       });
       save(rows);
     };
+    if (continuationOnly && !rows?.some(continuing)) return null;
     if (!rows || record.methodChoices?.[key] !== stamp) selectRows();
     const replace = (row, patch) => save(record.methodStages[key].map((item) =>
       item.source === row.source && item.digest === row.digest ? { ...item, ...patch } : item));
     const reservations = pending.get(record) ?? new Map();
     pending.set(record, reservations);
     const choices = recommendationsOf(rows);
-    const recs = choices.map(({ name, digest, state, totalBytes, excerptOnly }) => ({ name, digest, state, totalBytes, excerptOnly }));
-    const listed = choices.some(({ state, listed }) => state !== 'recommended' || listed) || reservations.has(key);
+    const recs = choices.map(({ name, digest, state, totalBytes }) => ({ name, digest, state, totalBytes }));
     const selected = requested
-      ? choices.find(({ name }) => name === requested.name) ?? choices.find(({ purpose }) => purpose === requested.name)
-      : listed ? null : choices[0];
-    if (!selected) {
+      ? choices.find(({ name }) => name === requested.name) ?? choices.find(({ purpose }) => purpose === requested.name) : null;
+    if (requested && !selected) {
       const skipped = requested && rows.find(({ name, purpose }) => name === requested.name || purpose === requested.name);
-      return skipped ? { available: false, name: requested.name, reason: skipped.reason } :
-        !requested && choices.length ? { recommendations: recs } : null;
+      return skipped ? { available: false, name: requested.name, reason: skipped.reason } : null;
     }
-    const { name, source, digest, totalBytes } = selected;
-    const base = { available: true, name, source, digest, totalBytes };
-    if (requested?.digest && requested.digest !== digest) return { ...base, available: false, reason: 'Версия навыка изменилась' };
-    const getMaterial = () => materials?.get(source) ?? materialFor(selected, context);
+    const getMaterial = (row) => materials?.get(row.source) ?? materialFor(row, context);
     if (requested) {
-      const material = getMaterial();
+      const { name, source, digest, totalBytes } = selected;
+      const base = { available: true, name, source, digest, totalBytes };
+      if (requested.digest && requested.digest !== digest) return { ...base, available: false, reason: 'Версия навыка изменилась' };
+      const material = getMaterial(selected);
       if (!material) {
         selectRows(true);
         const current = rows.find((row) => row.source === source && row.name === name);
@@ -220,10 +175,9 @@ export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }
       }
       if (['full', 'native-observed'].includes(selected.state)) return { ...base, alreadyDelivered: true, state: selected.state };
       const reservation = reservations.get(key);
-      if (reservation?.source === source) return { ...base, inPrompt: true };
-      if (material.restricted) return { ...base, available: false, state: selected.state,
-        reason: 'Полный текст содержит указания за пределами этого этапа. Доступна выдержка для Harness.' };
-      if (material.native && context.nativeSkill && requested.delivery !== 'inline' && !requested.offset && selected.state !== 'partial') {
+      if (reservation?.has(source)) return { ...base, inPrompt: true };
+      if (material.native && context.nativeSkill && material.bytes <= chunkBudget(context) &&
+          requested.delivery !== 'inline' && !requested.offset && selected.state !== 'partial') {
         if (selected.nativeTurn === context.turn) return { ...base, inNative: true, state: selected.state };
         replace(selected, { nativeTurn: context.turn, listed: true });
         return { ...base, state: selected.state, invocation: { tool: 'skill', args: { skill: name } }, instruction: boundaries };
@@ -240,36 +194,69 @@ export function createWorkflowSkillDelivery({ options, lookup, publish, isLead }
         if (lookup(owner) !== record || record.methodChoices[key] !== stamp) return;
         const current = record.methodStages[key].find((row) => row.source === source && row.digest === digest);
         if ((current?.contentBytes ?? 0) !== offset || current?.state === 'native-observed') return;
-        replace(selected, { state, channel, bytes: part.end, contentBytes: part.end });
+        replace(selected, { state, channel, bytes: part.end, contentBytes: part.end, nativeTurn: null, listed: false });
       };
       return { ...base, text: part.text, offset, nextOffset: part.nextOffset, state, instruction: boundaries, confirm };
     }
-    const material = getMaterial();
-    const namesForTool = recs.filter((row) => !row.excerptOnly && ['recommended', 'excerpt', 'partial'].includes(row.state))
-      .slice(0, 5).map((row) => row.name);
-    const index = namesForTool.length ? `[Методики Harness] Этап ${phaseName}. Запросите нужную методику через workflow_skill: ${namesForTool.join(', ')}. ${boundaries}` : '';
-    const excerpt = workflowSkillText(selected, material, namesForTool);
-    if (chunkBudget(context) < FRAGMENT_LIMIT) return { recommendations: recs };
-    const isIndex = !excerpt || material?.native && context.nativeSkill;
-    if (isIndex && !index) return { recommendations: recs };
-    const reservation = { source };
+    if (!choices.length) return null;
+    if (reservations.has(key)) return { recommendations: recs };
+    const primary = new Map();
+    for (const row of choices) if (!primary.has(row.purpose)) primary.set(row.purpose, row);
+    const selectedRows = [...primary.values()].filter((row) => continuationOnly ? continuing(row) :
+      continuing(row) || ['recommended', 'excerpt'].includes(row.state)).slice(0, 3);
+    const intro = `${boundaries}\n`;
+    const perSkill = Math.floor((chunkBudget(context) - Buffer.byteLength(intro) - 8) / selectedRows.length);
+    if (!selectedRows.length || perSkill < 384) return { recommendations: recs };
+    const entries = [];
+    for (const row of selectedRows) {
+      const material = getMaterial(row);
+      if (!material) continue;
+      const heading = `[Методика Harness: ${row.name}]\n`;
+      const continuation = `\nПродолжи через workflow_skill с именем ${row.name}, phase ${phaseName} и полученными nextOffset и digest.`;
+      const instruction = `Загрузи сейчас штатным skill ${JSON.stringify({ skill: row.name })}. При отказе запроси workflow_skill с delivery=inline.`;
+      if (!continuing(row) && material.native && context.nativeSkill &&
+          material.bytes + Buffer.byteLength(heading + instruction) <= perSkill) {
+        entries.push({ row, text: heading + instruction, delivery: { invocation: { tool: 'skill', args: { skill: row.name } } },
+          patch: { nativeTurn: context.turn, listed: true } });
+        continue;
+      }
+      const limit = perSkill - Buffer.byteLength(heading + continuation) - 125;
+      if (limit < 64) continue;
+      const offset = row.contentBytes ?? 0;
+      const part = chunkAt(material, offset, limit);
+      const state = part.nextOffset === null ? 'full' : 'partial';
+      const suffix = part.nextOffset === null ? '' : continuation + ` nextOffset=${part.nextOffset}; digest=${row.digest}`;
+      entries.push({ row, text: heading + part.text + suffix, delivery: { state, offset, nextOffset: part.nextOffset },
+        patch: { state, channel, bytes: part.end, contentBytes: part.end, nativeTurn: null, listed: false } });
+    }
+    if (!entries.length) return { recommendations: recs };
+    const reservation = new Map(entries.map(({ row, patch }) => [row.source, { row, patch }]));
     if (channel === 'prompt') reservations.set(key, reservation);
     const release = () => { if (reservations.get(key) === reservation) reservations.delete(key); };
     const confirm = () => {
       release();
       if (lookup(owner) !== record || record.methodChoices[key] !== stamp) return;
-      const current = record.methodStages[key].find((row) => row.source === source && row.digest === digest);
-      if (current?.state === 'recommended' && !current.listed) replace(selected, isIndex
-        ? { listed: true } : { state: 'excerpt', channel, bytes: excerpt.bytes });
+      let changed = false;
+      const current = record.methodStages[key].map((row) => {
+        const forwarded = reservation.get(row.source);
+        if (!forwarded || forwarded.row.digest !== row.digest || presentMethod(row).state !== forwarded.row.state ||
+            row.contentBytes !== forwarded.row.contentBytes || row.nativeTurn !== forwarded.row.nativeTurn ||
+            row.listed !== forwarded.row.listed) return row;
+        changed = true;
+        return { ...row, ...forwarded.patch };
+      });
+      if (changed) save(current);
     };
-    return { ...base, text: isIndex ? index : excerpt.text, state: isIndex ? 'recommended' : 'excerpt', recommendations: recs, confirm, release };
+    return { name: entries[0].row.name, text: intro + entries.map((entry) => entry.text).join('\n\n'),
+      deliveries: entries.map(({ row, delivery }) => ({ name: row.name, digest: row.digest, ...delivery })),
+      recommendations: recs, confirm, release };
   }
   offer.observe = (owner, recipient, phase, tool) => {
     const record = lookup(owner);
     if (!record || !phase || tool.name !== 'skill' || tool.status !== 'ok') return;
     const context = options(recipient);
     const key = `${phase}:${recipient.id}`;
-    const stamp = contextStamp(record, context, wantedFor(record, phase));
+    const stamp = selectionStamp(record, context, wantedFor(record, phase));
     if (!context.nativeSkill || record.methodChoices?.[key] !== stamp) return;
     const rows = record.methodStages[key];
     const name = tool.input?.skill;

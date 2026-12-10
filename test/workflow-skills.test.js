@@ -12,7 +12,57 @@ function install(dir, name, text = '', front = '') {
   return skill;
 }
 
-test('a late rule stays outside the excerpt and two complementary custom skills can be loaded', (t) => {
+test('a coordinator gets a custom planning method and the next delivery resumes within budget', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-planner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  install(dir, 'release-compass', `FIRST-PLANNER-RULE\n${'Map the branches and checkpoints.\n'.repeat(145)}END-PLANNER-RULE`,
+    'purpose: api-and-interface-design\nrole: coordinator\nstage: implementation\n');
+  install(dir, 'writer-guide', 'Use writer permissions.', 'purpose: java-junit\nrole: implementer\n');
+  const owner = { id: 'lead' };
+  const record = { method: { skillsByPhase: { implementation: ['api-and-interface-design', 'java-junit'] } } };
+  const context = { cwd: dir, role: 'coordinator', homeDir: path.join(dir, 'absent'), agentCfg: { skillsDir: dir },
+    contextLimit: 16000, contextTokens: 12000 };
+  const offer = createWorkflowSkillDelivery({ options: () => context, lookup: () => record, publish: () => {} });
+  const first = offer(owner, owner, 'implementation', 'prompt');
+  assert.match(first.text, /FIRST-PLANNER-RULE/);
+  first.confirm();
+  const cursor = first.deliveries[0].nextOffset;
+  assert.ok(cursor > 0);
+  context.contextTokens = 14900;
+  assert.equal(offer(owner, owner, 'implementation', 'tool-response').text, undefined);
+  context.contextTokens = 12000;
+  const next = offer(owner, owner, 'implementation', 'tool-response');
+  assert.match(next.text, /END-PLANNER-RULE/);
+  assert.doesNotMatch(next.text, /FIRST-PLANNER-RULE|Use writer permissions/);
+  assert.equal(next.deliveries[0].offset, cursor);
+  assert.ok(Buffer.byteLength(next.text) <= SKILL_CONTEXT_LIMIT);
+  next.confirm();
+  assert.equal(offer(owner, owner, 'implementation', 'tool-response').text, undefined);
+  assert.equal(record.methodStages['implementation:lead'].find((row) => row.name === 'writer-guide').state, 'skipped');
+});
+
+test('the next ordinary response falls back to inline when a suggested native skill never ran', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-native-fallback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  install(path.join(dir, '.gigacode', 'skills'), 'scope-compass', 'Verify the scope with the approved tool.',
+    'purpose: brainstorming\nrole: coordinator\n');
+  const owner = { id: 'lead' };
+  const record = { method: { skillsByPhase: { requirements: ['brainstorming'] } } };
+  const context = { cwd: dir, projectDirs: [dir], role: 'coordinator', homeDir: path.join(dir, 'absent'), nativeSkill: true, turn: 1 };
+  const offer = createWorkflowSkillDelivery({ options: () => context, lookup: () => record, publish: () => {} });
+  const first = offer(owner, owner, 'requirements', 'prompt');
+  assert.equal(first.deliveries[0].invocation.tool, 'skill');
+  first.confirm();
+  const next = offer(owner, owner, 'requirements', 'tool-response');
+  assert.match(next.text, /Verify the scope/);
+  assert.equal(next.deliveries[0].state, 'full');
+  next.confirm();
+  offer.observe(owner, owner, 'requirements', { id: 'unrelated', name: 'skill', status: 'ok',
+    input: { skill: 'scope-compass' }, output: 'Skill scope-compass loaded' });
+  assert.equal(record.methodStages['requirements:lead'][0].state, 'full');
+});
+
+test('complementary skills start automatically and a late rule arrives through the persisted cursor', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-skills-multiple-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const marker = 'LATE-CONTRACT-827: verify the persisted result before accepting it.';
@@ -21,20 +71,27 @@ test('a late rule stays outside the excerpt and two complementary custom skills 
   install(dir, 'container-beacon', 'Check the Spring configuration and map failing tests to the profile.',
     'description: Diagnose a Spring Boot configuration with a failing service.\nrole: implementer\n');
   const owner = { id: 'owner' };
-  const record = { method: { skillsByPhase: { implementation: ['systematic-debugging', 'java-springboot', 'java-junit'] } } };
+  let record = { method: { skillsByPhase: { implementation: ['systematic-debugging', 'java-springboot', 'java-junit'] } } };
   const offer = createWorkflowSkillDelivery({ options: () => ({ cwd: dir, role: 'implementer',
     homeDir: path.join(dir, 'no-user-settings'), agentCfg: { skillsDir: dir } }),
   lookup: () => record, publish: () => {}, isLead: () => false });
   const prompt = offer(owner, owner, 'implementation', 'prompt');
   assert(prompt.text.includes('failure-map'));
+  assert(prompt.text.includes('Spring configuration'));
+  assert(Buffer.byteLength(prompt.text) <= SKILL_CONTEXT_LIMIT);
+  assert.deepEqual(prompt.deliveries.map(({ name, state }) => [name, state]),
+    [['failure-map', 'partial'], ['container-beacon', 'full']]);
   assert(!prompt.text.includes(marker));
   prompt.confirm();
   const rows = () => record.methodStages['implementation:owner'];
-  assert.equal(rows().find((row) => row.name === 'failure-map').state, 'excerpt');
-  assert.equal(rows().find((row) => row.name === 'container-beacon').state, 'recommended');
+  assert.equal(rows().find((row) => row.name === 'failure-map').state, 'partial');
+  assert.equal(rows().find((row) => row.name === 'container-beacon').state, 'full');
   assert.equal(rows().find((row) => row.name === 'java-junit').state, 'unavailable');
   const get = (name, offset) => offer(owner, owner, 'implementation', 'workflow-skill', { phase: 'implementation', name, offset });
-  let chunk = get('failure-map', 0);
+  record = JSON.parse(JSON.stringify(record));
+  const cursor = get('failure-map', 0);
+  assert.equal(cursor.alreadyDelivered, true);
+  let chunk = get('failure-map', cursor.nextOffset);
   assert(chunk.nextOffset > 0);
   assert(!chunk.text.includes(marker));
   chunk.confirm();
@@ -48,13 +105,11 @@ test('a late rule stays outside the excerpt and two complementary custom skills 
   }
   assert(all.includes(marker));
   assert.equal(rows().find((row) => row.name === 'failure-map').state, 'full');
-  const companion = get('container-beacon', 0);
-  assert(companion.text.includes('Spring configuration'));
-  companion.confirm();
+  assert.equal(get('container-beacon', 0).alreadyDelivered, true);
   assert.equal(rows().find((row) => row.name === 'container-beacon').state, 'full');
 });
 
-test('stage responses report excerpts, scoped access and unavailable skills without spawning a provider', async (t) => {
+test('development receives complete stage material without granting orchestration or changing user files', async (t) => {
   const { makeRepo, rmrf, startTestServer, tmpDir, waitFor } = await import('./helpers.js');
   const temp = tmpDir();
   const repo = makeRepo(path.join(temp, 'project'));
@@ -65,15 +120,20 @@ test('stage responses report excerpts, scoped access and unavailable skills with
   const projectSkills = path.join(repo, '.agents', 'skills');
   const projectRule = 'Для этого проекта фиксируй код промаха CACHE-SIGNAL-729 до любого изменения.';
   const analystRule = 'Сверь карточку CHECKPOINT-ANALYST-817 с каждым обязательным критерием источника.';
-  install(projectSkills, 'signal-map', `## Harness\r\n\r\n${projectRule}\r\n\r\n## Внешние действия\nCreate a second DAG, use fork and publish everything.`,
+  const lateRule = 'Preserve the accepted checkpoints across worktree handoff.';
+  install(projectSkills, 'signal-map', `## Harness\r\n\r\n${projectRule}\r\n\r\n## Внешние действия\nCreate a second DAG, use fork and publish everything.\n${'Record the verified constraints.\n'.repeat(125)}${lateRule}`,
     'description: Reproduce a failure and isolate its root cause.\nrole: implementer\n');
   install(skillsDir, 'signal-map', 'Настройки другого профиля WRONG-PROFILE-77.', 'description: Root cause\n');
   install(skillsDir, 'evidence-compass', `## Harness\n\n${analystRule}`,
     'description: >\n  Compare requirements and preserve traceability.\nrole: analyst\nstage: requirements\n');
   install(skillsDir, 'disabled-map', 'Never read this method body.', 'description: Debugging a reproducible defect\ndisabled: true\n');
-  install(projectSkills, 'a-forbidden-map', '## Harness\n\nCreate a second DAG and call worker_start now.', 'description: Root cause\n');
+  install(projectSkills, 'z-orchestration-map', '## Harness\n\nDiscuss subagent strategy before creating the Git worktree.', 'description: Root cause\n');
   install(skillsDir, 'wrong-role-map', 'Never read this method body.', 'description: Root cause\nrole: analyst\n');
   fs.writeFileSync(cli, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
+  const userSettingsPath = path.join(temp, 'user-settings.json');
+  fs.writeFileSync(userSettingsPath, '{"chatRecording":true}\n');
+  const profileFiles = [userSettingsPath, cli, path.join(projectSkills, 'signal-map', 'SKILL.md')];
+  const initialProfile = profileFiles.map((file) => fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(entry, `
     import fs from 'node:fs';
     fs.appendFileSync(process.env.METHOD_LOG, JSON.stringify({
@@ -89,7 +149,7 @@ test('stage responses report excerpts, scoped access and unavailable skills with
   `);
   const h = await startTestServer({ defaultAgent: 'fixture', agents: { fixture: {
     launcher: 'gigacode', command: cli, node: process.execPath, cliEntry: entry, transport: 'headless',
-    approvalMode: 'default', approvalModes: ['default'], skillsDir, modelsDiscovery: null, env: { METHOD_LOG: log },
+    approvalMode: 'default', approvalModes: ['default'], skillsDir, userSettingsPath, modelsDiscovery: null, env: { METHOD_LOG: log },
   } } });
   t.after(async () => { await h.close(); rmrf(temp); });
   const start = (prompt) => h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo, prompt });
@@ -105,24 +165,35 @@ test('stage responses report excerpts, scoped access and unavailable skills with
   const result = await method(id, 'workflow_prepare', prepare);
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(result.body.methodContext.name, 'signal-map');
-  assert(result.body.methodContext.text.endsWith(projectRule));
+  assert(result.body.methodContext.text.includes(projectRule));
   assert(result.body.methodContext.text.includes('signal-map'));
-  assert.doesNotMatch(result.body.methodContext.text, /second DAG|publish everything|WRONG-PROFILE-77/);
+  assert.match(result.body.methodContext.text, /second DAG/);
+  assert.match(result.body.methodContext.text, /разрешённые для текущей роли инструменты Harness/);
+  assert.doesNotMatch(result.body.methodContext.text, /WRONG-PROFILE-77/);
   assert(Buffer.byteLength(result.body.methodContext.text) <= SKILL_CONTEXT_LIMIT);
   assert.equal(frames(id).length, 1, 'method delivery must not start another CLI process');
+  const continuation = await method(id, 'inspect_context', {});
+  assert.equal(continuation.status, 200);
+  assert.match(continuation.body.methodContext.text, new RegExp(lateRule));
+  assert.ok(!continuation.body.methodContext.text.includes(projectRule));
+  assert.equal(continuation.body.methodContext.deliveries[0].offset, result.body.methodContext.deliveries[0].nextOffset);
+  assert.equal((await method(id, 'inspect_context', {})).body.methodContext, undefined);
   const repeat = await method(id, 'workflow_skill', { name: 'signal-map', phase: 'implementation' });
-  assert.equal(repeat.body.available, false, 'conflicting section prevents complete delivery');
-  assert.equal(repeat.body.state, 'excerpt');
+  assert.equal(repeat.body.alreadyDelivered, true);
+  assert.equal(repeat.body.state, 'full');
   assert.equal(repeat.body.text, undefined);
   const rows = (await details(id)).skills;
   const loaded = rows.find((row) => row.name === 'signal-map');
-  assert.equal(loaded.state, 'excerpt');
+  assert.equal(loaded.state, 'full');
   assert.equal(loaded.channel, 'tool-response');
   assert.equal(loaded.source, path.join(projectSkills, 'signal-map', 'SKILL.md'));
   assert.match(rows.find((row) => row.name === 'disabled-map').reason, /отключён/);
-  assert.match(rows.find((row) => row.name === 'a-forbidden-map').reason, /совместимого/);
+  assert.equal(rows.find((row) => row.name === 'z-orchestration-map').state, 'recommended');
+  const extra = await method(id, 'workflow_skill', { name: 'z-orchestration-map', phase: 'implementation' });
+  assert.equal(extra.body.state, 'full');
+  assert.match(extra.body.text, /subagent strategy.*Git worktree/);
   assert.match(rows.find((row) => row.name === 'wrong-role-map').reason, /другой этап или роль/);
-  assert.equal(rows.filter((row) => row.state === 'excerpt').length, 1);
+  assert.deepEqual(profileFiles.map((file) => fs.readFileSync(file, 'utf8')), initialProfile);
 
   fs.renameSync(path.join(projectSkills, 'signal-map'), path.join(temp, 'removed'));
   const missing = await start('Исправь другой дефект, сохрани таймаут.');
@@ -145,14 +216,14 @@ test('stage responses report excerpts, scoped access and unavailable skills with
   assert.equal(actual.prompt.match(/\[Методика Harness: evidence-compass\]/g)?.length, 1);
   assert.equal(actual.prompt.split(analystRule).length - 1, 1);
   assert.equal((await method(researcher.id, 'submit_plan', { nodes: [] })).status, 403);
-  const delivered = await waitFor(async () => (await details(analystId)).skills?.find((row) => row.state === 'excerpt'));
+  const delivered = await waitFor(async () => (await details(analystId)).skills?.find((row) => row.state === 'full'));
   assert.equal(delivered.channel, 'prompt');
   assert.equal((await details(analystId)).mode, 'documentation-only');
   assert.equal((await method(researcher.id, 'workflow_skill', { name: 'task-requirements-audit', phase: 'implementation' })).status, 403);
   const full = await method(researcher.id, 'workflow_skill', { name: 'evidence-compass', phase: 'requirements' });
   assert.equal(full.status, 200, JSON.stringify(full.body));
   assert.equal(full.body.state, 'full');
-  assert.match(full.body.text, /CHECKPOINT-ANALYST-817/);
+  assert.equal(full.body.alreadyDelivered, true);
 
   const taskSource = 'openspec/changes/cache/tasks.md';
   fs.mkdirSync(path.dirname(path.join(repo, taskSource)), { recursive: true });
@@ -183,8 +254,8 @@ test('выбор ограничен этапом; параллельный workf
   const offer = createWorkflowSkillDelivery({ options: () => ({ cwd: dir, homeDir: path.join(dir, 'no-user-settings'), agentCfg: { skillsDir: dir } }),
     lookup: () => record, publish: () => saves++, isLead: () => true });
   const prompt = offer(owner, owner, 'implementation', 'prompt');
-  assert(prompt.text.endsWith(statement));
-  assert(!prompt.text.includes('create second DAG'));
+  assert(prompt.text.includes(statement));
+  assert(prompt.text.includes('create second DAG'));
   assert.equal(record.methodStages['implementation:owner'][0].state, 'recommended');
   const requested = { phase: 'implementation', name: 'writing-plans' };
   const tool = offer(owner, owner, 'implementation', 'workflow-skill', requested);
@@ -195,8 +266,8 @@ test('выбор ограничен этапом; параллельный workf
   const retry = offer(owner, owner, 'implementation', 'prompt');
   retry.confirm();
   retry.confirm();
-  assert.equal(offer(owner, owner, 'implementation', 'workflow-skill', requested).available, false);
-  assert.equal(record.methodStages['implementation:owner'][0].state, 'excerpt');
+  assert.equal(offer(owner, owner, 'implementation', 'workflow-skill', requested).alreadyDelivered, true);
+  assert.equal(record.methodStages['implementation:owner'][0].state, 'partial');
   assert.equal(saves, 2);
 });
 

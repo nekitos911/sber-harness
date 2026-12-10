@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 import { createNativeWorkflow } from '../server/native-workflow.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
+import { nativeWorkflowSessions } from './fixtures/native-workflow-sessions.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const ref = (messageId, fromLine) => ({ messageId, fromLine, toLine: fromLine });
@@ -24,10 +25,11 @@ function setup(t, config = {}) {
   const messages = [];
   const s = { id: 'lead', atRoot: true, cwd: temp, workflow: { harness: true, intent: 'implement-description' } };
   const store = { db: {}, commitDb() {} };
+  const workflowConfig = { agents: {}, ...config };
+  const sessions = nativeWorkflowSessions(s, messages, workflowConfig);
   let plan;
   const create = () => createNativeWorkflow({
-    store, sessions: { find: () => s, update: (_, data) => Object.assign(s, data), messages: () => messages },
-    config: { agents: {}, ...config }, workspaces: () => workspaces, taskFor: () => null, checkFor: () => null, childrenFor: () => [],
+    store, sessions, config: workflowConfig, workspaces: () => workspaces, taskFor: () => null, checkFor: () => null, childrenFor: () => [],
     planFor: () => plan,
   });
   const flow = create();

@@ -730,9 +730,10 @@ export function createMcpManager(config) {
       ? httpTransport(name, { ...cfg, dispatcher: tlsDispatcher(cfg, config) })
       : stdioTransport(name, cfg, config.root);
     try {
-      await transport.request('initialize', { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: CLIENT_INFO }, ms);
+      const init = await transport.request('initialize', { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: CLIENT_INFO }, ms);
       await transport.notify('notifications/initialized');
-      return { transport, request: async (method, params) => {
+      return { transport, resources: !!init?.capabilities?.resources && typeof init.capabilities.resources === 'object' &&
+        !Array.isArray(init.capabilities.resources), request: async (method, params) => {
         try { return await transport.request(method, params, ms); }
         catch (error) {
           error.message = safeMcpError(config, cfg, error.message);
@@ -771,10 +772,11 @@ export function createMcpManager(config) {
     }
   }
 
-  async function withRead(name, fn) {
+  async function withRead(name, fn, checkConnection) {
     if (closed) fail(503, 'MCP manager is closed');
     let cfg;
     try { cfg = prepared(name); } catch (error) { invalidate(name); throw error; }
+    checkConnection?.(cfg);
     const revision = createHash('sha256').update(JSON.stringify(cfg)).digest('hex');
     const previousFailure = failures.get(name);
     if (previousFailure?.revision === revision && previousFailure.until > Date.now()) {
@@ -790,9 +792,9 @@ export function createMcpManager(config) {
     clearTimeout(entry.timer);
     entry.active++;
     try {
-      const { request, transport } = await entry.connection;
+      const { request, resources } = await entry.connection;
       if (entry.retired) fail(503, 'MCP connection changed');
-      const value = await fn(request, entry);
+      const value = await fn(request, entry, resources);
       if (pool.get(name) === entry) failures.delete(name);
       return value;
     } catch (error) {
@@ -853,12 +855,62 @@ export function createMcpManager(config) {
     catch (error) { error.mutationOutcome = 'rejected'; throw error; }
     return talk(name, cfg, (request, ready) => invoke(request, name, tool, args, ready));
   };
-  const callReadTool = (name, tool, args = {}) => withRead(name, (request, entry) => invoke(request, name, tool, args, entry.cfg));
+  const callReadTool = (name, tool, args = {}, { authorize } = {}) => withRead(name, (request, entry) => {
+    authorize?.();
+    return invoke(request, name, tool, args, entry.cfg);
+  });
+
+  function readDeclaredResource(name, uri, { connection, authorize }) {
+    function checkConnection(cfg) {
+      authorize();
+      const headers = Object.entries(cfg.headers);
+      const auth = headers.length === 1 && headers[0][0].toLowerCase() === 'authorization' && headers[0][1];
+      const pin = connection.authorizationSha256;
+      const principal = pin ? typeof auth === 'string' && createHash('sha256').update(auth).digest('hex') === pin : !headers.length;
+      if (cfg.transport !== 'http' || cfg.url !== connection.url || credentialScope(cfg) !== connection.credentialScope ||
+          cfg.rejectUnauthorized === false || !principal) fail(403, 'MCP resource identity changed');
+    }
+    return withRead(name, async (request, entry, resources) => {
+      if (!resources) fail(424, 'Сервер не объявил поддержку ресурсов MCP');
+      const current = () => {
+        if (entry.retired) fail(409, 'Политика изменилась во время выполнения');
+        const live = prepared(name);
+        checkConnection(live);
+        if (createHash('sha256').update(JSON.stringify(live)).digest('hex') !== entry.revision) {
+          fail(409, 'Политика изменилась во время выполнения');
+        }
+      };
+      const cursors = new Set();
+      let cursor;
+      do {
+        current();
+        const page = await request('resources/list', cursor ? { cursor } : {});
+        if (!Array.isArray(page?.resources) || page.resources.length > 2000 ||
+            page.resources.some((item) => typeof item?.uri !== 'string')) fail(502, 'Сервер вернул некорректный список ресурсов');
+        if (page.resources.some((item) => item.uri === uri)) {
+          current();
+          const response = await request('resources/read', { uri });
+          current();
+          const content = response?.contents;
+          if (!Array.isArray(content) || content.length !== 1 || content[0]?.uri !== uri ||
+              typeof content[0].text !== 'string' || Object.hasOwn(content[0], 'blob')) fail(502, 'Сервер не подтвердил точный текстовый ресурс');
+          return content[0];
+        }
+        cursor = page.nextCursor;
+        if (cursor && (typeof cursor !== 'string' || cursor.length > 2000 || cursors.has(cursor) || cursors.size >= 7)) {
+          fail(424, 'Список ресурсов превысил предел доступных страниц');
+        }
+        cursors.add(cursor);
+      } while (cursor);
+      fail(404, 'Сервер не объявил этот ресурс');
+    }, checkConnection);
+  }
 
   return {
     listTools,
     callTool,
     callReadTool,
+    readDeclaredResource,
     toolsSeen: (name) => seen.get(name) ?? null,
     health: (name) => health.get(name) ?? { state: 'unknown', checkedAt: null },
     recordHealth(name, ok) {

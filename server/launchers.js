@@ -407,8 +407,8 @@ function excludedForActor(config, session, name, agent, workspaces) {
 }
 
 /** Availability for a fixed server-side integration operation, without granting a CLI connection. */
-export function canReadThroughMcp(config, session, name) {
-  const definition = serverDefs(config)[name];
+export function canReadThroughMcp(config, session, name, { definitions = serverDefs(config) } = {}) {
+  const definition = definitions[name];
   if (!name || name === 'harness' || !definition?.enabled) return false;
   const project = projectSettingRoots(session.cwd).map(workspaceSettings);
   return ![name, definition.agentName].filter(Boolean).some(ref =>

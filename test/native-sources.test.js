@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createNativeWorkflow } from '../server/native-workflow.js';
+import { nativeWorkflowSessions } from './fixtures/native-workflow-sessions.js';
 import { makeRepo, rmrf, tmpDir } from './helpers.js';
 
 function setup(t, { storage, includeDirs = [], authority = null } = {}) {
@@ -15,10 +16,11 @@ function setup(t, { storage, includeDirs = [], authority = null } = {}) {
   const s = { id: 's1', cwd, workspaceId: 'ws0', includeDirs: includeDirs.map((dir) => path.join(temp, dir)),
     agent: 'mock', workflow: { harness: true, intent: 'implement-description' } };
   const store = { db: {}, commitDb() {} };
+  const config = { agents: { mock: { skillsDir: path.join(temp, 'clean-skills'), commandsDir: path.join(temp, 'clean-commands'),
+    ...(storage ? { sddStorage: path.join(temp, storage) } : {}) } } };
+  const sessions = nativeWorkflowSessions(s, messages, config);
   const createFlow = () => createNativeWorkflow({
-    store, sessions: { update: (_, data) => Object.assign(s, data), messages: () => messages },
-    config: { agents: { mock: { skillsDir: path.join(temp, 'clean-skills'), commandsDir: path.join(temp, 'clean-commands'),
-      ...(storage ? { sddStorage: path.join(temp, storage) } : {}) } } },
+    store, sessions, config,
     workspaces: () => workspaces, taskFor: () => authority, checkFor: () => 'node -e "0"', planFor: () => null, childrenFor: () => [],
   });
   const flow = createFlow();

@@ -191,9 +191,9 @@ test('cancel a scheduled start without dropping input; branch explicitly with a 
 });
 
 test('compression runs alone before queued work, once at high usage and once on overflow', async () => {
-  const h2 = await startTestServer({ agents: { mock: { compressCommand: '/compress' } } });
+  const h2 = await startTestServer({ agents: { mock: { compressCommand: '/compress', models: [{ id: 'Qwen-Demo-4', context: '262k' }] } } });
   try {
-    const chat = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: '#usagehigh' })).body;
+    const chat = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', model: 'Qwen-Demo-4', cwd: root, prompt: '#usagehigh' })).body;
     const state = async () => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id);
     const settled = (count) => waitFor(async () => { const s = await state(); return s.turnCount === count && !s.pid && !s.turnClosing && s.status !== 'running' && s; }, { timeout: 20000 });
     const send = (text) => h2.api('POST', `/api/sessions/${chat.id}/messages`, { text });
