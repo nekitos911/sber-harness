@@ -4,6 +4,7 @@ import { receivedDocument } from '../document-observation.js';
 import { canReadThroughMcp, mcpSessionRole } from '../launchers.js';
 import { credentialScope, mcpIntegrationRoles, serverDefs, toolResultValue } from '../mcp-client.js';
 import { canCallTool } from '../orchestration-policy.js';
+import { validArtifactPath } from '../required-mcp.js';
 import { readPullRequest } from './pr.js';
 import { readBoundIssue } from './tasks.js';
 
@@ -40,6 +41,17 @@ const atPath = (value, path) => path.split('.').reduce((entry, key) =>
 const withinPrefix = (url, prefix) => prefix && !prefix.search && !prefix.hash && prefix.pathname !== '/' &&
   url.origin === prefix.origin && (url.pathname === prefix.pathname || url.pathname.startsWith(prefix.pathname.replace(/\/$/, '') + '/'));
 
+function validArtifactGrant(op) {
+  const { paths, pathArg, contentArg } = op.artifact ?? {};
+  const validArg = (key) => typeof key === 'string' && /^[a-z][\w-]{0,47}$/i.test(key) &&
+    !(key in Object.prototype) && !/password|credential|secret|authorization|token|key|cookie/i.test(key) && !Object.hasOwn(op.args ?? {}, key);
+  return op.mode === 'verify' && op.artifact && Object.keys(op.artifact).every(key => ['paths', 'pathArg', 'contentArg'].includes(key)) &&
+    Array.isArray(paths) && paths.length > 0 && paths.length <= 32 && paths.every(validArtifactPath) &&
+    validArg(pathArg) && validArg(contentArg) && pathArg !== contentArg &&
+    typeof op.resultPath === 'string' &&
+    !op.resultPath.split('.').some(key => /^(?:constructor|prototype|__proto__)$|password|credential|secret|authorization|token|api[_-]?key|cookies?/i.test(key));
+}
+
 function scopedOperations(config) {
   const operations = config.integrations?.scopedOperations;
   if (!Array.isArray(operations)) return [];
@@ -51,6 +63,7 @@ function scopedOperations(config) {
     ['roles', 'profiles', 'workspaces'].every((key) => Array.isArray(op[key]) && op[key].length &&
       op[key].every((value) => typeof value === 'string' && idPattern.test(value))) &&
     op.connection && typeof op.connection === 'object' && typeof op.connection.credentialScope === 'string' &&
+    (!('artifact' in op) || validArtifactGrant(op)) &&
     (!('args' in op) || op.args && typeof op.args === 'object' && !Array.isArray(op.args) &&
       Buffer.byteLength(JSON.stringify(op.args)) <= 8000) &&
     (op.mode === 'read' && typeof op.urlArg === 'string' && /^\w{1,48}$/.test(op.urlArg) && !(op.urlArg in Object.prototype) && safeUrl(op.urlPrefix) ||
@@ -96,6 +109,31 @@ const uniqueOperations = (config) => {
 
 const standaloneOperation = (op) => op.mode === 'verify' || op.mode === 'resource' && op.allowUnbound === true;
 
+export function validationOperation(config, mcp, actor, req, definitions = serverDefs(config)) {
+  const matches = uniqueOperations(config).filter(op => (!req.operation || op.id === req.operation) &&
+    op.artifact?.paths.includes(req.artifactPath) && op.server === req.server && op.tool === req.tool &&
+    (!req.expect || req.expect.op === 'equals' && req.expect.value === true && req.expect.path.join('.') === op.resultPath) &&
+    !scopeReason(config, actor, op, definitions) && validationConnection(mcp, op));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function artifactValidationOperation(config, mcp, actor, id, file, definitions = serverDefs(config)) {
+  const op = uniqueOperations(config).find(row => row.id === id);
+  return op?.artifact?.paths.includes(file) && !scopeReason(config, actor, op, definitions) && validationConnection(mcp, op) ? op : null;
+}
+
+function validationConnection(mcp, op) {
+  const pin = op.connection;
+  // For a validation grant, an omitted HTTP authorization pin means an unauthenticated connection.
+  return pin.transport === 'http'
+    ? mcp.scopedConnectionAvailable(op.server, { ...pin, readOnlyPrincipal: true }, true)
+    : mcp.scopedConnectionAvailable(op.server, pin);
+}
+
+export function validationArguments(op, req, artifact) {
+  return { ...op.args, [op.artifact.pathArg]: req.artifactPath, [op.artifact.contentArg]: artifact.content };
+}
+
 export function scopedOperationCatalog(config, actor, definitions, { unbound = false } = {}) {
   const operations = uniqueOperations(config);
   if (!operations.length) return [];
@@ -115,7 +153,8 @@ export function scopedGateway(config, mcp, actor, task, action, args) {
   const defs = serverDefs(config);
   const allowed = scopedOperationCatalog(config, actor, defs, { unbound: !task }).filter(op => op.available);
   const visible = new Set(allowed.map(op => op.id));
-  const usable = op => visible.has(op.id) && mcp.scopedConnectionAvailable(op.server, op.connection, op.mode === 'resource');
+  const usable = op => visible.has(op.id) && (op.artifact ? validationConnection(mcp, op) :
+    mcp.scopedConnectionAvailable(op.server, op.connection, op.mode === 'resource'));
   const brief = op => ({ id: op.id, effect: op.mode === 'verify' ? 'VALIDATE' : 'READ' });
   if (action === 'search') {
     const { query = '', offset = 0, limit = 20 } = args;
@@ -130,14 +169,20 @@ export function scopedGateway(config, mcp, actor, task, action, args) {
   if (!op || !usable(op)) fail(403, 'Операция недоступна для этой сессии');
   const properties = { operation: { type: 'string', const: op.id } };
   const required = ['operation'];
+  const artifactPaths = op.artifact && [...new Set(op.artifact.paths)];
+  if (artifactPaths) {
+    properties.artifactPath = { type: 'string', enum: artifactPaths };
+    if (artifactPaths.length > 1) required.push('artifactPath');
+  }
   if (op.mode !== 'verify') {
     properties.address = { type: 'string', format: 'uri', maxLength: 2000, description: 'Exact task-bound URL or explicitly granted resource URI.' };
     required.push('address');
   }
-  return { ...brief(op), inputSchema: { type: 'object', additionalProperties: false, properties, required }, evidence: gatewayEvidence };
+  return { ...brief(op), ...(artifactPaths && { artifactPaths }), inputSchema: { type: 'object', additionalProperties: false, properties, required },
+    evidence: artifactPaths ? { source: 'mediated_validation', canSatisfyArtifactRequirement: true } : gatewayEvidence };
 }
 
-async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document', routeUnavailable }) {
+async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document', routeUnavailable, validation }) {
   const result = (reason) => ({ address: null, operation, status: 'unavailable', reason, readAt: Date.now() });
   const locate = () => uniqueOperations(config).find((op) => op.id === operation);
   const op = locate();
@@ -146,6 +191,10 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
   const reason = scopeReason(config, actor, op, serverDefs(config));
   if (reason) return result('Операция недоступна в этой области: ' + reason);
   let args = op.args ?? {};
+  if (op.artifact) {
+    if (!validation || validation.operation !== before) return result('Нет допустимого артефакта текущей попытки');
+    args = validation.args;
+  }
   if (op.mode !== 'verify') {
     const url = safeUrl(address);
     if (!url || !withinPrefix(url, safeUrl(op.urlPrefix))) fail(403, 'Ссылка вне области разрешённой операции');
@@ -164,6 +213,7 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
       if (JSON.stringify(locate()) !== before || scopeReason(config, actor, op, serverDefs(config))) {
         fail(409, 'Политика изменилась во время выполнения');
       }
+      if (op.artifact) validation.authorize();
     };
     let cleanText = redactHistory;
     let value;
@@ -172,7 +222,17 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
       if (Buffer.byteLength(content.text) > MAX_SOURCE_BYTES) return result('Текст ресурса превышает допустимый размер');
       value = { address: content.uri, status: 'read', body: content.text, contentType: content.mimeType };
     } else {
-      value = toolResultValue(await mcp.callReadTool(op.server, op.tool, args, { authorize: checkScope, connection: op.connection, redact: fn => { cleanText = text => redactHistory(fn(text)); } }));
+      const exactHttpPrincipal = !!op.artifact && op.connection.transport === 'http';
+      const connection = exactHttpPrincipal ? { ...op.connection, readOnlyPrincipal: true } : op.connection;
+      const raw = await mcp.callReadTool(op.server, op.tool, args, { authorize: checkScope, connection, exactHttpPrincipal,
+        redact: fn => { cleanText = text => redactHistory(fn(text)); } });
+      if (op.artifact) {
+        checkScope();
+        const state = validation.observe(raw);
+        if (state === 'unknown') return result('Инструмент не вернул определённый результат проверки');
+        return { address: null, operation, status: 'verified', passed: state === 'passed', readAt: Date.now(), metadata: { source: 'operation' } };
+      }
+      value = toolResultValue(raw);
     }
     checkScope();
     if (op.mode === 'verify') {
@@ -250,8 +310,8 @@ function chooseScopedRead(config, actor, url, { bound }) {
   return { reason: reasons[reason] };
 }
 
-export async function readBoundSource({ config, mcp, actor, task, kind, address, operation, authorize }) {
-  if (kind === 'operation') return scopedOperation({ config, mcp, actor, task, operation, address, authorize });
+export async function readBoundSource({ config, mcp, actor, task, kind, address, operation, authorize, validation }) {
+  if (kind === 'operation') return scopedOperation({ config, mcp, actor, task, operation, address, authorize, validation });
   if (operation !== undefined) fail(400, 'operation используется только для kind=operation');
   if (kind === undefined) {
     if (address != null && !safeUrl(address)) fail(400, 'Нужен точный HTTP(S)-адрес источника');

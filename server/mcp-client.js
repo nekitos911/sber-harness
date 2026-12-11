@@ -886,10 +886,10 @@ export function createMcpManager(config) {
     return pin.authorizationSha256 ? typeof auth === 'string' && createHash('sha256').update(auth).digest('hex') === pin.authorizationSha256 : !headers.length;
   }
 
-  const callReadTool = (name, tool, args = {}, { authorize, connection, redact } = {}) => {
+  const callReadTool = (name, tool, args = {}, { authorize, connection, redact, exactHttpPrincipal = false } = {}) => {
     const check = (cfg) => {
       authorize?.();
-      if (connection && !matchesPin(cfg, connection)) fail(403, 'Не подтверждена идентичность подключения');
+      if (connection && !matchesPin(cfg, connection, exactHttpPrincipal)) fail(403, 'Не подтверждена идентичность подключения');
     };
     return withRead(name, async (request, entry) => {
       const current = () => {

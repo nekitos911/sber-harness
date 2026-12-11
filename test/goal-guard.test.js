@@ -69,6 +69,15 @@ test('weakening a required domain check or dropping its consumer edge needs a ta
   assert.doesNotThrow(() => guardGoalRevision(plan, [gate, consumer, { ...sibling, goal: 'new implementation' }], []));
 });
 
+test('a revised plan cannot replace an artifact check with a check of another path or grant', () => {
+  const bound = { ...requirement, artifactPath: 'checked.txt', operation: 'check-artifact' };
+  const original = { ...gate, requiredMcp: [bound] };
+  const plan = makePlan([original, consumer, sibling]);
+  for (const candidate of [requirement, { ...bound, artifactPath: 'other.txt' }, { ...bound, operation: 'different' }]) {
+    assert.throws(() => guardGoalRevision(plan, [{ ...gate, requiredMcp: [candidate] }, consumer, sibling], []), /checked\.txt/);
+  }
+});
+
 test('only an authenticated targeted replacement can change an originally sourced goal and preserve its consumer boundary', () => {
   const title = 'Produce version one';
   const after = 'Produce version two';

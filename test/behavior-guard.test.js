@@ -10,6 +10,23 @@ const build = (id, command = 'npm run build', output = 'Compiler error E101') =>
 const invalid = (id, arg) => ({ id, name: 'read_file', input: { path: arg }, status: 'error', output: 'Invalid argument: path' });
 const edit = { id: 'edit', name: 'write_file', status: 'ok', output: 'changed' };
 
+test('three distinct successful reads of the same input and result produce one advisory', async () => {
+  const state = {};
+  const read = (id, path = 'README.md', output = 'contents') => ({ id, name: 'read_file', input: { path }, output, status: 'ok' });
+  for (const event of [read('1'), read('1'), read('2')]) assert.equal(await observeBehavior(state, event, 1), undefined);
+  assert.match((await observeBehavior(state, read('3'), 1)).text, /те же данные/);
+  assert.equal(await observeBehavior(state, read('4'), 1), undefined);
+  for (const progress of [read('3','other'), read('3','README.md','changed'), edit,
+    { ...read('3'), outputTruncated: true }, { ...read('3'), name:'worker_wait' }]) {
+    const fresh = {};
+    for (const event of [read('1'), read('2'), progress, read('4')]) assert.equal(await observeBehavior(fresh, event, 1), undefined);
+  }
+  const revised = {};
+  await observeBehavior(revised,read('1'),1);
+  await observeBehavior(revised,read('2'),1);
+  assert.equal(await observeBehavior(revised,read('3'),2),undefined);
+});
+
 test('same failure on a committed, dirty and untracked snapshot does not form a repeat; validate again before delivery', async t => {
   const cwd = makeRepo(tmpDir());
   t.after(() => rmrf(cwd));

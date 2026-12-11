@@ -280,6 +280,7 @@ export function acpEvents(update) {
       const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
       return [{ ...(mcpCall && { mcpCall }), type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
         input: known ? input : isEmptyInput(update.rawInput) ? null : update.rawInput,
+        ...(mcpCall && !isEmptyInput(update.rawInput) && { mcpRawInput: true }),
         ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
     }
     case 'tool_call_update': {
@@ -298,7 +299,8 @@ export function acpEvents(update) {
         name ? update._meta?.toolName ? call.input : titleObject(String(update.title ?? '')) : null;
       const native = delegationSource(name, update._meta?.provenance) === 'native';
       const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
-      const out = input != null || name || mcpCall ? [{ ...(mcpCall && { mcpCall }), type: 'tool_input', id: update.toolCallId, input, name, ...(native ? { provenance: 'builtin' } : {}) }] : [];
+      const out = input != null || name || mcpCall ? [{ ...(mcpCall && { mcpCall }), type: 'tool_input', id: update.toolCallId,
+        input, name, ...(!isEmptyInput(update.rawInput) && { mcpRawInput: true }), ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (settled) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
           ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),

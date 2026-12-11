@@ -261,7 +261,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       const signature = JSON.stringify(nodes);
       if (retryMcp !== undefined) {
         const node = dependency(plan, retryMcp);
-        if (!node?.requiredMcp || node.unknown || !['blocked', 'failed'].includes(node.state) || !node.mcpEvidenceMissing) {
+        const staleAcceptance = node?.state === 'accepted' && node.requiredMcp?.some(req => req.artifactPath);
+        if (!node?.requiredMcp || node.unknown || !staleAcceptance && !['blocked', 'failed'].includes(node.state) || !node.mcpEvidenceMissing) {
           fail(409, 'Повтор требует завершённой попытки узла с неподтверждённым requiredMcp');
         }
       }

@@ -281,7 +281,9 @@ export function guardGoalRevision(plan, nodes, messages, negative = () => false,
   const oldById = new Map(oldSpecs.map((s) => [s.id, s]));
   const decisions = own(messages).filter((m) => !m.imported && (!m.sessionId || m.sessionId === plan.owner) &&
     (m.kind === 'question' ? m.question.answeredBy === 'user' : m.from === 'user')).map((m) => ({ at: m.kind === 'question' ? m.question.answeredAt : m.at, target: retirementTarget(m), change: replacement(m) })).filter((d) => d.target || d.change);
-  const mcpLabel = (req) => req.server + '/' + (req.tool ?? '*') + (req.expect ? ' ' + req.expect.path.join('.') + '=' + JSON.stringify(req.expect.value) : '');
+  const mcpLabel = (req) => req.server + '/' + (req.tool ?? '*') +
+    (req.artifactPath ? ' ' + req.artifactPath : '') + (req.operation ? ' (' + req.operation + ')' : '') +
+    (req.expect ? ' ' + req.expect.path.join('.') + '=' + JSON.stringify(req.expect.value) : '');
   const labels = new Map();
   for (const spec of oldSpecs) for (const label of new Set([...goalCriteria(spec), ...(spec.requiredMcp ?? []).map(mcpLabel)].map(conditionKey))) {
     labels.set(label, 1 + (labels.get(label) ?? 0));
@@ -292,7 +294,9 @@ export function guardGoalRevision(plan, nodes, messages, negative = () => false,
     for (const req of spec.requiredMcp ?? []) {
       const label = mcpLabel(req);
       obligations.push({ label, satisfied: (n) => n.requiredMcp?.some((r) =>
-        r.server === req.server && (!req.tool || r.tool === req.tool) && (!req.expect || JSON.stringify(r.expect) === JSON.stringify(req.expect))) });
+        r.server === req.server && (!req.tool || r.tool === req.tool) &&
+        (!req.artifactPath || r.artifactPath === req.artifactPath) && (!req.operation || r.operation === req.operation) &&
+        (!req.expect || JSON.stringify(r.expect) === JSON.stringify(req.expect))) });
     }
     for (const { criterion } of plan.goalConditions ?? []) {
       if (representsGoal(spec, criterion)) obligations.push({ label: criterion, satisfied: (n) => representsGoal(n, criterion) });

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 import { normalize } from '../server/launchers.js';
 import { acpEvents } from '../server/acp.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
 import { mcpResultReceipt, planMcp, requiredMcpFacts } from '../server/required-mcp.js';
 import { makeRepo, tmpDir, rmrf, waitFor, startTestServer } from './helpers.js';
 
@@ -18,6 +20,8 @@ test('qualified provider identities survive headless and ACP; text, wrapper inpu
   assert.ok(!acpEvents(late)[0].mcpCall); // internal Harness service
   const meta = { ...late._meta, serverId: 'fixture', toolName: 'mcp__fixture__validate' };
   assert.equal(acpEvents({ ...late, _meta: meta })[0].mcpCall, meta.toolName);
+  assert.ok(!acpEvents({ ...late, _meta: meta, rawInput: {}, title: 'Validate: {"file":"artifact.txt"}' })[0].mcpRawInput);
+  assert.equal(acpEvents({ ...late, _meta: meta, rawInput: { file: 'artifact.txt' } })[0].mcpRawInput, true);
   assert.ok(!acpEvents({ ...late, _meta: { ...meta, serverId: 'other' } })[0].mcpCall);
   assert.ok(!acpEvents({ ...late, _meta: {}, title: meta.toolName })[0]?.mcpCall);
   for (const wrapper of ['tool_search', 'tool_call']) {
@@ -135,4 +139,204 @@ test('direct ACP worker reports an HTTP 200 negative verdict, then accepts a pos
     assert.equal(report.status, status, JSON.stringify(report.body));
     if (status === 409) assert.match(report.body.error, mode === 'missing' ? /unknown/ : /failed/);
   }
+});
+
+const boundReq = { server: 'fixture', tool: 'validate', artifactPath: 'artifact.txt', operation: 'artifact-check' };
+const bindingGrant = (url, workspaceId, profile) => ({
+  enabled: true, id: boundReq.operation, mode: 'verify', server: boundReq.server, tool: boundReq.tool,
+  roles: ['worker'], profiles: [profile], workspaces: [workspaceId], resultPath: 'outcome.passed',
+  args: { mode: 'strict' }, artifact: { paths: [boundReq.artifactPath], pathArg: 'file', contentArg: 'content' },
+  connection: { transport: 'http', url, credentialScope: boundReq.server },
+});
+
+test('native validation uses the actual qualified tool arguments and only the unchanged file', async (t) => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'repo'));
+  const script = path.join(root, 'validation-agent.cjs');
+  fs.writeFileSync(script, `
+const fs = require('node:fs');
+const prompt = process.argv.join(' ');
+const emit = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+emit({ type: 'init', session_id: 'validation-agent' });
+emit({ type: 'tool_use', tool_name: 'mcp__fixture__validate', tool_id: 'test-validation',
+  parameters: { mode: 'strict', file: prompt.includes('#other') ? 'other.txt' : 'artifact.txt',
+    content: fs.readFileSync(prompt.includes('#wrong-content') ? 'other.txt' : 'artifact.txt', 'utf8') } });
+emit({ type: 'tool_result', tool_id: 'test-validation', status: 'success',
+  output: JSON.stringify({ outcome: { passed: true }, private: 'synthetic-private-output' }) });
+emit({ type: 'result', status: 'success' });
+`);
+  const artifact = path.join(repo, boundReq.artifactPath);
+  fs.writeFileSync(artifact, 'expected fixture bytes');
+  fs.writeFileSync(path.join(repo, 'other.txt'), 'different fixture bytes');
+  const url = 'http://127.0.0.1:9/mcp';
+  const h = await startTestServer({ workspaces: { repos: [repo] }, mcpServers: { fixture: { url } },
+    agents: { fixtureNative: { launcher: 'mock', command: [process.execPath, script] } } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const workspaceId = (await h.api('GET', '/api/state')).body.workspaces.find(ws => ws.isGit).id;
+  h.srv.config.integrations.scopedOperations = [bindingGrant(url, workspaceId, 'fixtureNative')];
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  for (const mode of ['#other', '#wrong-content', '#modified-after', '#match']) {
+    const launch = await call(owner, 'worker_start', { spec: mode, agent: 'fixtureNative', workspace: workspaceId,
+      worktree: 'current', requiredMcp: [boundReq] });
+    assert.equal(launch.status, 200, JSON.stringify(launch.body));
+    const sid = launch.body.id;
+    const msg = await waitFor(async () => (await h.api('GET', '/api/sessions/' + sid + '/messages')).body
+      .find(row => row.tool?.mcpReceipt?.call === 'mcp__fixture__validate'), { what: 'native validation receipt' });
+    assert.equal(msg.tool.input, null);
+    assert.equal(msg.tool.output, null);
+    if (mode === '#modified-after') fs.writeFileSync(artifact, 'updated fixture bytes');
+    const report = await call(sid, 'worker_done', { status: 'done', summary: 'Validation complete.' });
+    assert.equal(report.status, mode === '#match' ? 200 : 409, JSON.stringify(report.body));
+    if (mode === '#modified-after') assert.match(report.body.error, /stale/);
+    if (report.status !== 200) assert.equal((await call(sid, 'worker_done', { status: 'failed', summary: 'Fixture mismatch.' })).status, 200);
+  }
+});
+
+test('read-only plan admits equivalent validation, rejects unsafe input, stale files and revoked grants', async (t) => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'repo'));
+  const artifact = path.join(repo, boundReq.artifactPath);
+  fs.writeFileSync(artifact, 'third snapshot');
+  fs.writeFileSync(path.join(repo, 'second.txt'), 'other approved snapshot');
+  const seen = [];
+  let release, mode = 'hold';
+  const backend = http.createServer(async (req, res) => {
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+    if (id == null) return res.writeHead(202).end();
+    let result = { protocolVersion: '2025-06-18', capabilities: { tools: {} } };
+    if (method === 'tools/call') {
+      seen.push(params);
+      if (mode === 'hold') await new Promise(resolve => { release = resolve; });
+      result = { structuredContent: { outcome: { passed: true, ...(mode === 'unknown' && { verdict: 'NOT_EVALUATED' }) },
+        ...(mode === 'negative' && { verdict: 'REJECTED' }), confidential: 'synthetic-private-output' } };
+    }
+    return res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'fixture-session' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+  t.after(() => { release?.(); backend.close(); backend.closeAllConnections(); });
+  const url = 'http://127.0.0.1:' + backend.address().port + '/mcp';
+  const h = await startTestServer({ workspaces: { repos: [repo] }, mcpServers: { fixture: { url, agentEnabled: false } } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const workspaceId = (await h.api('GET', '/api/state')).body.workspaces.find(ws => ws.isGit).id;
+  const grant = bindingGrant(url, workspaceId, 'mock');
+  grant.artifact.paths.push('second.txt');
+  h.srv.config.integrations.scopedOperations = [grant];
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
+  const call = (id, name, args, token) => h.api('POST', '/api/agent/' + name, args, {
+    'x-harness-session': id, ...(token && { 'x-harness-token': token }),
+  });
+  const { operation: _, ...implicitReq } = boundReq;
+  const nodes = [{
+    id: 'check', goal: '#silent 30000', acceptance: ['verified'], workspaceId, access: 'read',
+    requiredMcp: [implicitReq, { ...implicitReq, artifactPath: 'second.txt' }],
+  }];
+  const submitted = await call(owner, 'submit_plan', { nodes });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const worker = await waitFor(() => {
+    h.srv.flush();
+    return JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).sessions
+      .find(session => session.plan?.nodeId === 'check' && session.mcpLease && session.status === 'running');
+  }, { what: 'scoped-only worker' });
+  assert.equal(worker.readOnly, true);
+  assert.ok(!worker.mcpInclude?.includes('fixture'));
+  const token = deriveMcpToken(h.srv.token, worker.id, worker.mcpLease.id);
+  await waitFor(async () => (await h.api('GET', '/api/agent/tools', undefined, {
+    'x-harness-session': worker.id, 'x-harness-token': token,
+  })).status === 200, { what: 'active worker lease' });
+  const execute = (artifactPath = 'artifact.txt') => call(worker.id, 'mcp_call', { operation: boundReq.operation, artifactPath }, token);
+  const done = () => call(worker.id, 'worker_done', { attemptId: worker.plan.attemptId, criteria: ['verified'],
+    status: 'done', summary: 'checked' }, token);
+  const description = (await call(worker.id, 'mcp_describe', { operation: boundReq.operation }, token)).body;
+  assert.deepEqual(description.artifactPaths, ['artifact.txt', 'second.txt']);
+  assert.deepEqual(description.evidence, { source: 'mediated_validation', canSatisfyArtifactRequirement: true });
+  assert.equal((await call(worker.id, 'mcp_call', { operation: boundReq.operation }, token)).status, 400);
+  assert.equal((await execute('unapproved.txt')).status, 403);
+  fs.unlinkSync(artifact);
+  const duplicate = { ...grant, id: 'alternate-artifact-check' };
+  h.srv.config.integrations.scopedOperations.push(duplicate);
+  assert.equal((await execute()).status, 409);
+  assert.match((await done()).body.error, /denied/);
+  h.srv.config.integrations.scopedOperations.pop();
+  assert.equal((await done()).status, 409);
+  assert.equal((await execute()).status, 409);
+  fs.writeFileSync(artifact, 'token=synthetic-do-not-export');
+  assert.equal((await execute()).status, 409);
+  assert.equal(seen.length, 0);
+  fs.writeFileSync(artifact, 'first snapshot');
+  h.srv.config.mcpServers.fixture.headers = { Authorization: 'Bearer unapproved-principal' };
+  assert.equal((await execute()).status, 403);
+  delete h.srv.config.mcpServers.fixture.headers;
+  const alias = path.join(repo, 'hardlink.txt');
+  fs.linkSync(artifact, alias);
+  assert.equal((await execute()).status, 409);
+  fs.unlinkSync(alias);
+  assert.equal((await call(worker.id, 'mcp_call', { operation: boundReq.operation, artifactPath: 'artifact.txt' })).status, 409);
+  assert.equal((await call(worker.id, 'mcp_call', { operation: boundReq.operation, artifactPath: 'artifact.txt', address: 'other.txt' }, token)).status, 400);
+  const pending = execute();
+  await waitFor(() => release, { what: 'validator invocation' });
+  fs.writeFileSync(artifact, 'second snapshot');
+  release();
+  assert.equal((await pending).status, 409);
+  assert.deepEqual(seen[0], { name: 'validate', arguments: { mode: 'strict', file: 'artifact.txt', content: 'first snapshot' } });
+  mode = 'negative';
+  assert.equal((await execute()).body.passed, false);
+  assert.match((await done()).body.error, /failed/);
+  mode = 'unknown';
+  assert.equal((await execute()).body.passed, undefined);
+  assert.match((await done()).body.error, /unknown/);
+  mode = 'hold';
+  release = null;
+  const older = execute();
+  await waitFor(() => release, { what: 'older concurrent validation' });
+  mode = 'negative';
+  assert.equal((await execute()).body.passed, false);
+  mode = 'success';
+  release();
+  const superseded = (await older).body;
+  assert.equal(superseded.passed, true, JSON.stringify(superseded));
+  assert.equal(superseded.evidence.satisfiesRequiredMcp, false);
+  assert.match((await done()).body.error, /failed/);
+  assert.equal((await execute()).body.evidence.satisfiesRequiredMcp, true);
+  fs.writeFileSync(artifact, 'third snapshot');
+  assert.equal((await call(owner, 'plan_status', {})).body.nodes[0].mcpRequirements[0].state, 'stale');
+  assert.match((await done()).body.error, /stale/);
+  assert.equal((await execute()).body.passed, true);
+  grant.enabled = false;
+  assert.match((await done()).body.error, /stale/);
+  grant.enabled = true;
+  assert.equal((await execute()).body.passed, true);
+  fs.writeFileSync(path.join(repo, 'second.txt'), 'other approved snapshot');
+  assert.equal((await done()).status, 409);
+  assert.equal((await execute('second.txt')).body.evidence.satisfiesRequiredMcp, true);
+  const history = (await h.api('GET', '/api/sessions/' + worker.id + '/messages')).body;
+  assert.doesNotMatch(JSON.stringify(history), /first snapshot|second snapshot|third snapshot|synthetic-private-output|synthetic-do-not-export/);
+  const acceptance = await done();
+  assert.equal(acceptance.body.state, 'accepted', JSON.stringify(acceptance.body));
+  const plan = (await call(owner, 'plan_status', {})).body;
+  assert.equal(plan.nodes[0].mcpRequirements[0].source, 'mediated');
+  const retry = () => call(owner, 'revise_plan', { revision: plan.revision, nodes, retryMcp: 'check' });
+  assert.equal((await retry()).status, 409);
+  fs.writeFileSync(path.join(repo, 'second.txt'), 'modified after acceptance');
+  const finalReport = await call(owner, 'worker_done', { status: 'done', summary: 'Plan complete' });
+  assert.equal(finalReport.status, 409);
+  assert.match(finalReport.body.error, /retryMcp/);
+  const reopened = await retry();
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+  assert.ok(reopened.body.revision > plan.revision);
+
+  // An operator grant also works for an ordinary chat without a plan or requiredMcp.
+  grant.roles.push('solo');
+  const extra = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
+  const standalone = (args) => call(extra, 'mcp_call', { operation: boundReq.operation, ...args });
+  assert.equal((await standalone({})).status, 400);
+  const oneFile = await standalone({ artifactPath: 'second.txt' });
+  assert.equal(oneFile.body.passed, true, JSON.stringify(oneFile.body));
+  assert.equal(oneFile.body.evidence.satisfiesRequiredMcp, false);
+  assert.equal(oneFile.body.observation, undefined);
+  grant.artifact.paths.shift();
+  assert.equal((await standalone({})).body.passed, true);
 });

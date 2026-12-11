@@ -80,6 +80,7 @@ test('current chat and future role use separate scopes; blocked discovery is con
   const deferred = (await call(query)).body.facilities;
   assert.equal(deferred.mcp[0].permissionReason, 'on_request');
   assert.equal(deferred.mcp[0].deferred, true);
+  assert.equal(deferred.mcp[0].permitted, true);
   h.srv.config.orchestration.mcpRoleExclude = { team:['enterprise'] };
   const hardDeny = (await call(query)).body.facilities;
   assert.equal(hardDeny.mcp[0].permissionReason,'team_excluded');

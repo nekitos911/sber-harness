@@ -308,6 +308,10 @@ test('future worker preview matches its admitted run settings while its routed p
   const access = resolveMcpAccess(config, { agentCfg, cwd: repo, session: writer });
   for (const name of ['teamOff', 'projectOff', 'profileOff', 'globalOff', 'workerOff', 'sessionOff']) assert.equal(canRequestMcp(config, writer, name), false, name);
   assert.equal(canReadThroughMcp(config, writer, 'teamOff'), false);
+  // Loading a native server on demand does not require the user to assign it to use an authorized gateway operation.
+  const mediated = { deferred: { ...config.mcpServers.teamOff, agentName: 'deferred', enabled: true } };
+  assert.equal(canReadThroughMcp(config, { ...writer, mcpInclude: [] }, 'deferred', { definitions: mediated }), true);
+  assert.equal(canReadThroughMcp(config, { ...writer, mcpDisabled: ['deferred'] }, 'deferred', { definitions: mediated }), false);
   assert.equal(canRequestMcp(config, { ...writer, mcpInclude: [] }, 'deferred'), true);
   assert.equal(access.permission('unlisted').permissionReason, 'not_agent_connection');
   assert.equal(resolveMcpAccess(config, { agentCfg, cwd: repo, session: caller }).permission('unlisted').permissionReason, 'session_restricted');

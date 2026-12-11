@@ -3127,7 +3127,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('GET', '/api/agent/ask_wait', ({ query, req }) => orch.askWait(callerId(req) || fail(400, 'нужен заголовок x-harness-session'), query.timeoutMs, query.questionId, req.harnessActor ? () => !!agentActor(req) : null));
   route('POST', '/api/agent/steer_response', ({ body, req }) => {
     if (!req.harnessActor) return null;
-    return sessions.reserveSteerReply(req.harnessActor, check(body, { tool: 'string' }).tool);
+    const { tool, input } = check(body, { tool: 'string' });
+    return sessions.reserveSteerReply(req.harnessActor, tool, input);
   });
   route('POST', '/api/agent/:tool', ({ params, body, req }) => {
     if (req.harnessActor) sessions.mcpSeen(callerId(req));

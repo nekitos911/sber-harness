@@ -633,6 +633,8 @@ test('gateway discovers and describes authorized operations offline and calls ex
     { ...verify, id: 'misleading-read-name', mode: 'publish' }, { ...verify, id:'conflicting-effect', effect:'ADMIN' }];
   const token = await f.auth();
   const call = (name, args) => f.call(f.analyst.id, name, args, token);
+  // The backend can perform the explicitly granted READ/VALIDATE without loading the CLI connection for this worker.
+  config.orchestration.subagentMcpExclude = ['reader'];
   const names = (await f.api('GET', '/api/agent/tools', undefined, f.analyst.id, token)).body.map(t => t.name);
   for (const name of ['mcp_search','mcp_describe','mcp_call']) assert.ok(names.includes(name), name);
 

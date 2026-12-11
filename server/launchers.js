@@ -450,8 +450,8 @@ export function canReadThroughMcp(config, session, name, { definitions = serverD
   const definition = definitions[name];
   if (!name || name === 'harness' || !definition?.enabled) return false;
   const project = projectSettingRoots(session.cwd).map(workspaceSettings);
+  // Deferred native loading has no bearing on an authorized, mediated operation.
   return ![name, definition.agentName].filter(Boolean).some(ref =>
-    (session.parentId && config.orchestration?.subagentMcpExclude?.includes(ref)) ||
     excludedForActor(config, session, ref, config.agents[session.agent], project));
 }
 
@@ -521,8 +521,8 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile 
     else if (restricted) permissionReason = 'session_restricted';
     else if (profileDeny.has(name)) permissionReason = 'profile_excluded';
     else if (sessionDeny.has(name)) permissionReason = 'session_disabled';
-    else if (!request && session?.parentId && deferred.has(name) && !session.mcpInclude?.includes(name)) permissionReason = 'on_request';
     else if (!native.has(name) && !Object.hasOwn(injected, name)) permissionReason = 'not_agent_connection';
+    else if (!request && session?.parentId && deferred.has(name) && !session.mcpInclude?.includes(name)) permissionReason = 'on_request';
     return { available: !permissionReason, permissionReason: permissionReason ?? 'available' };
   }
   const runServers = Object.create(null);

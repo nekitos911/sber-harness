@@ -67,18 +67,99 @@ test('lost advice echo stays unconfirmed and the next MCP reply does not repeat 
   assert.equal(f.records('prompts').length, 1);
 });
 
-for (const transport of ['headless', 'acp']) test(transport + ' behavior advice is confirmed only by its tool echo without another turn', async t => {
+for (const transport of ['headless', 'acp']) test(transport + ' behavior advice rides a completed send_message with its result intact', async t => {
   const f = await fixture(t, transport);
   await f.send('#guard-flow', 'original-guard');
   await f.tool('advice');
   const notes = async () => (await f.messages()).filter(m => m.systemInfo === 'behavior-guard');
   assert.match((await notes())[0].text, /Доставка не подтверждена/);
   f.gate('advice.open');
-  await waitFor(() => f.records('mcp').some(r => r.content.some(c => c.text.includes('adviceReceipt'))));
+  const response = await waitFor(() => f.records('mcp')[0]);
+  assert.equal(response.isError, false);
+  assert.equal(response.content.length, 2);
+  assert.match(response.content[1].text, /adviceReceipt/);
   assert.match((await notes())[0].text, /Доставка не подтверждена/);
   f.gate('advice.publish');
   await waitFor(async () => (await notes()).some(m => m.text.includes('Доставка подтверждена')));
+  assert.equal((await f.messages()).find(m => m.tool?.id === 'advice').tool.output, response.content[0].text);
   assert.equal((await notes()).length, 1);
+  const { notifications } = (await f.h.api('GET', '/api/state')).body;
+  assert.equal(notifications.filter(n => n.text === 'Fixture side effect').length, 1);
+  assert.equal(f.records('prompts').length, 1);
+});
+
+test('a successful read loop gets advice through another completed tool, without replay or a new turn', async t => {
+  const f = await fixture(t, 'headless');
+  await f.send('#guard-success', 'repeat-read');
+  await f.tool('advice');
+  f.gate('advice.open');
+  const response = await waitFor(() => f.records('mcp')[0]);
+  assert.match(response.content[1].text, /те же данные/);
+  f.gate('advice.publish');
+  await waitFor(async () => (await f.messages()).some(m => m.systemInfo === 'behavior-guard' && m.text.includes('Доставка подтверждена')));
+  assert.equal(f.records('prompts').length, 1);
+});
+
+test('a pending user message takes priority over advice on the same reply', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#guard-flow', 'original-guard');
+  await f.tool('advice');
+  await f.send('Уточнение', 'guard-user-input');
+  f.gate('advice.open');
+  const response = await waitFor(() => f.records('mcp')[0]);
+  assert.equal(response.content.length, 2);
+  assert.match(response.content[1].text, /Уточнение/);
+  assert.doesNotMatch(response.content[1].text, /adviceReceipt/);
+  f.gate('advice.publish');
+  await waitFor(async () => (await f.receipt('guard-user-input')).state === 'completed');
+  const note = (await f.messages()).find(m => m.systemInfo === 'behavior-guard');
+  assert.match(note.text, /Доставка не подтверждена/);
+  assert.equal(f.records('prompts').length, 1);
+});
+
+test('another ACP call cannot confirm advice even when it echoes the receipt', async t => {
+  const f = await fixture(t, 'acp');
+  f.gate('advice.spoof');
+  f.gate('advice.drop');
+  await f.send('#guard-flow', 'original-guard');
+  await f.tool('advice');
+  f.gate('advice.open');
+  await waitFor(async () => (await f.messages()).some(m => m.tool?.id === 'other' && m.tool.status === 'ok'));
+  assert.match((await f.messages()).find(m => m.systemInfo === 'behavior-guard').text, /Доставка не подтверждена/);
+  f.gate('advice.publish');
+  await f.tool('retry');
+  f.gate('retry.open');
+  const retry = await waitFor(() => f.records('mcp')[1]);
+  f.gate('retry.publish');
+  assert.equal(retry.content.length, 1);
+  assert.match((await f.messages()).find(m => m.systemInfo === 'behavior-guard').text, /Доставка не подтверждена/);
+});
+
+test('a task edit between the MCP response and echo leaves advice unconfirmed', async t => {
+  const f = await fixture(t, 'acp');
+  const { body: task } = await f.h.api('POST', '/api/tasks', { title: 'Guard revision fixture' });
+  assert.equal((await f.h.api('POST', `/api/tasks/${task.id}/assign`, { sessionId: f.chat.id })).status, 200);
+  await waitFor(async () => f.records('prompts').length === 1 &&
+    (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id)?.status === 'idle');
+  await f.send('#guard-flow', 'original-guard');
+  await f.tool('advice');
+  f.gate('advice.open');
+  const response = await waitFor(() => f.records('mcp')[0]);
+  assert.match(response.content[1].text, /adviceReceipt/);
+  assert.equal((await f.h.api('PATCH', `/api/tasks/${task.id}`, { description: 'Revised requirement' })).status, 200);
+  f.gate('advice.publish');
+  const settled = await waitFor(async () => (await f.messages()).find(m => m.tool?.id === 'advice' && m.tool.status === 'ok'));
+  assert.equal(settled.tool.output, response.content[0].text);
+  assert.match((await f.messages()).find(m => m.systemInfo === 'behavior-guard').text, /Доставка не подтверждена/);
+  assert.equal(f.records('prompts').length, 2);
+});
+
+test('ACP with no final MCP reply keeps advice unconfirmed and opens no prompt', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#guard-no-reply', 'original-guard');
+  await waitFor(async () => (await f.receipt('original-guard')).state === 'completed');
+  assert.match((await f.messages()).find(m => m.systemInfo === 'behavior-guard').text, /Доставка не подтверждена/);
+  assert.deepEqual(f.records('mcp'), []);
   assert.equal(f.records('prompts').length, 1);
 });
 

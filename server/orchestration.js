@@ -8,7 +8,7 @@ export { NO_SUBAGENTS, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE }
 // assign/start), ports into extra target branches, preambles, escalation, notifications, commit/PR prefill.
 import { pageChatHistory, redactHistory } from './acp-recovery.js';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { CODE_ROOT } from './config.js';
 import { resolveInside } from './fs.js';
@@ -35,10 +35,11 @@ import { gitIdentity } from './work-routing.js';
 import { assertGoalResults, bindBrief, explicitGoalConditions, goalCriteria, guardGoalRevision, inspectBrief, workerBrief } from './work-brief.js';
 import { applyIntegration, assertTransferablePaths, collectIntegration, completedRepair, integrationManifest, reconcileIntegration, recoverPreparedIntegration, sealIntegration, verifyIntegrationSources } from './work-integration.js';
 import { createScheduler, validatePlan } from './orchestration-plan.js';
-import { planMcp, requiredMcpFacts, requiredMcpSchema } from './required-mcp.js';
+import { evidenceDigest, mcpResultReceipt, planMcp, requiredMcpFacts, requiredMcpSchema, validationArtifact } from './required-mcp.js';
+import { credentialScope, loadSecrets, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { ACP_RECOVERY_TOOLS, approvalOption, canCallTool, isScopedGateway, executionPolicy, nativeWorkerGrade, reviewModelFamily, reviewModels } from './orchestration-policy.js';
 import { codeHints, hintsLine, localCopyOf } from './hints.js';
-import { readBoundSource, scopedGateway, scopedOperationCatalog } from './integrations/bound-source.js';
+import { artifactValidationOperation, readBoundSource, scopedGateway, scopedOperationCatalog, validationArguments, validationOperation } from './integrations/bound-source.js';
 import { extensionCatalog, installedProfiles } from './extension-catalog.js';
 
 const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // agents without a task command (/full-task)
@@ -762,7 +763,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         plan: o.plan, approvalMode: policy.mode, readOnly: policy.readOnly };
       const mcpInclude = requestedMcpInclude(actor, declarations);
       const { permission } = resolveMcpAccess(config, { session: { ...actor, mcpInclude }, cwd, agentCfg: config.agents[agent] });
-      const facts = requiredMcpFacts(declarations.requiredMcp ?? [], permission);
+      const facts = requiredMcpFacts(declarations.requiredMcp ?? [], permission, null, [], undefined,
+        (req) => !!validationOperation(config, mcp, actor, req));
       const denied = facts.find((row) => row.state === 'denied');
       if (denied) fail(409, 'Обязательный MCP недоступен исполнителю: ' + denied.server + ' (' + denied.permissionReason + ')');
       return { ...(mcpInclude.length && { mcpInclude }), ...(!o.plan && {
@@ -866,7 +868,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (o.plan) store.commitDb?.();
         const promptTask = task && { ...task, ...patch };
         let text = o.spec ? `${inPlaceNote}${o.spec}` : o.reworkNotes ? reworkPrompt(promptTask, s, o.reworkNotes) : taskPrompt(promptTask, s, { notes: o.notes, exactRef: o.initial?.exactRef });
-        if (s.requiredMcp) text += '\n\nОбязательная проверка MCP до worker_done: ' + s.requiredMcp.map((r) => r.server + '/' + (r.tool ?? '*')).join(', ');
+        if (s.requiredMcp) text += '\n\nОбязательная проверка MCP до worker_done: ' + s.requiredMcp.map(mcpRequirementLabel).join(', ');
         if (s.optionalMcp) text += '\nДополнительные ресурсы MCP: ' + s.optionalMcp.map((r) => r.server + '/' + (r.tool ?? '*')).join(', ');
         if (o.initial) o.initial.send(s, text);
         else sessions.deliver(s.id, { from: by, text });
@@ -1340,6 +1342,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (config.orchestration?.strategy === 'plan' || !owner || owner.stopping || owner.status === 'stopped' || node.access === 'write' && openWorkConflict(owner)) return false;
       if (dependencies.some((dep) =>
         dep.access === 'write' && dep.workspaceId === node.workspaceId && dep.sessionId && sessions.isRunning(dep.sessionId))) return false;
+      if (dependencies.some(dep => !boundMcpCurrent(dep))) return false;
       if (node.requiredMcp) {
         const ws = findWs(node.workspaceId);
         const cwd = dependencies.find((dep) => dep.workspaceId === ws.id && dep.access === 'write')?.evidence?.candidates?.[0]?.cwd ?? ws.path;
@@ -1375,18 +1378,111 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   function requestedMcpInclude(actor, declarations) {
     const { permission } = resolveMcpAccess(config, { session: actor, agentCfg: config.agents[actor.agent], cwd: actor.cwd });
-    return [...new Set([...(declarations.requiredMcp ?? []), ...(declarations.optionalMcp ?? [])].map((row) => row.server))]
+    return [...new Set([...(declarations.requiredMcp ?? []), ...(declarations.optionalMcp ?? [])]
+      .filter(row => !row.artifactPath || !validationOperation(config, mcp, actor, row)).map((row) => row.server))]
       .filter((name) => permission(name).permissionReason === 'on_request' && permission(name, { request: true }).available);
   }
 
-  function recordMcpFacts(node, actor, observed = false) {
+  const mcpRequirementsOf = (actor) => actor.plan?.requiredMcp ?? actor.requiredMcp ?? [];
+  const mcpAttemptOf = (actor) => actor.plan?.attemptId ?? actor.mcpAttemptId;
+
+  function mcpRequirementLabel({ server, tool, artifactPath, operation }) {
+    return server + '/' + (tool ?? 'доступный инструмент') +
+      (artifactPath ? ` для ${artifactPath} (${operation ? `mcp_call с operation="${operation}"` : 'найди операцию через mcp_search'})` : '');
+  }
+
+  function validationContext(actor, req, source, { launchedAccess, routeOnly = false, standaloneOperation } = {}) {
+    const attempt = mcpAttemptOf(actor);
+    if (actor.stopping || actor.status === 'stopped' ||
+        !standaloneOperation && (!attempt || !mcpRequirementsOf(actor).some(row => isDeepStrictEqual(row, req)))) return null;
+    const secrets = loadSecrets(config);
+    const definitions = serverDefs(config, undefined, secrets);
+    const op = standaloneOperation ? artifactValidationOperation(config, mcp, actor, standaloneOperation, req.artifactPath, definitions) :
+      validationOperation(config, mcp, actor, req, definitions);
+    if (!op) return null;
+    const def = definitions[op.server];
+    const scope = credentialScope(def);
+    const fields = config.mcpCredentialFields?.[scope];
+    const scopedSecrets = [...secrets.values()].filter(({ name }) => name.toLowerCase().startsWith(scope.toLowerCase() + '/') ||
+      name.toLowerCase().startsWith(scope.toLowerCase() + '_'));
+    const envFields = [...JSON.stringify([fields, def.headers, def.env]).matchAll(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g)]
+      .map(([, name]) => process.env[name]);
+    let nativeDef;
+    if (source === 'native') {
+      const access = launchedAccess ?? resolveMcpAccess(config, { session: actor, agentCfg: config.agents[actor.agent], cwd: actor.cwd, definitions });
+      nativeDef = access.definitionOf(req.server);
+      const sameConnection = def.transport === 'http' && nativeDef
+        ? sameMcpConnection({ ...nativeDef, headers: {} }, { ...def, headers: {} }) : sameMcpConnection(nativeDef, def);
+      if (!access.permission(req.server).available || !sameConnection ||
+          /\$\{(?:env|secret):|\$secret:/.test(JSON.stringify(nativeDef))) return null;
+      const pin = op.connection;
+      const credentialOverride = !!fields || !!scopedSecrets.length;
+      if (def.transport === 'http') {
+        const headers = Object.entries(nativeDef.headers ?? {});
+        if (pin.authorizationSha256) {
+          if (headers.length !== 1 || headers[0][0].toLowerCase() !== 'authorization' || typeof headers[0][1] !== 'string' ||
+              createHash('sha256').update(headers[0][1]).digest('hex') !== pin.authorizationSha256) return null;
+        } else if (headers.length || credentialOverride) return null;
+        if ((nativeDef.rejectUnauthorized ?? true) !== (def.rejectUnauthorized ?? true)) return null;
+      } else if (!path.isAbsolute(def.command) || (nativeDef.cwd ?? null) !== (pin.cwd ?? null) ||
+        Object.keys(nativeDef.env ?? {}).length || credentialOverride) return null;
+    }
+    const route = createHmac('sha256', store.token).update(JSON.stringify([actor.id, attempt, actor.plan?.planId, actor.plan?.nodeId, actor.plan?.revision ?? 1,
+      actor.workspaceId, actor.agent, actor.profile, mcpSessionRole(actor), actor.readOnly, actor.approvalMode,
+      req, op, def, nativeDef, source, fields, scopedSecrets, envFields])).digest('hex');
+    if (routeOnly) return route;
+    const artifact = validationArtifact(actor.cwd, req.artifactPath);
+    const knownSecrets = [...secrets.values()].map(({ value }) => value).concat(envFields);
+    if (!artifact || knownSecrets.some(value => typeof value === 'string' && value.length && artifact.content.includes(value))) return null;
+    return { op, artifact, route, proof: evidenceDigest([route, artifact.stamp]) };
+  }
+
+  sessions.hooks.nativeMcpRoutes = (actor, launchedAccess) => {
+    const routes = new Map();
+    for (const req of mcpRequirementsOf(actor)) {
+      if (!req.artifactPath) continue;
+      const route = validationContext(actor, req, 'native', { launchedAccess, routeOnly: true });
+      if (route) routes.set(evidenceDigest(req), route);
+    }
+    return routes;
+  };
+
+  sessions.hooks.nativeMcpBindings = (actor, call, input, routes) => {
+    if (!routes?.size) return [];
+    if (!gatewayActorActive(actor)) return [];
+    return mcpRequirementsOf(actor).filter(req => req.artifactPath && call === `mcp__${req.server}__${req.tool}`).flatMap(req => {
+      const key = evidenceDigest(req);
+      const ctx = validationContext(actor, req, 'native');
+      if (!ctx || routes.get(key) !== ctx.route || !isDeepStrictEqual(validationArguments(ctx.op, req, ctx.artifact), input)) return [];
+      return [{ key, proof: ctx.proof, resultPath: ctx.op.resultPath.split('.') }];
+    });
+  };
+
+  function readMcpFacts(node, actor, observed) {
     const { permission } = resolveMcpAccess(config, { session: actor, agentCfg: config.agents[actor.agent], cwd: actor.cwd });
-    const facts = requiredMcpFacts(node.requiredMcp, permission, actor, observed ? sessions.messages(actor.id) : []);
+    return requiredMcpFacts(node.requiredMcp, permission, actor, observed ? sessions.messages(actor.id) : [],
+      (req, source) => validationContext(actor, req, source)?.proof,
+      (req) => !!validationOperation(config, mcp, actor, req));
+  }
+
+  function recordMcpFacts(node, actor, observed = false) {
+    const facts = readMcpFacts(node, actor, observed);
     if (JSON.stringify(facts) !== JSON.stringify(node.mcpRequirements)) {
       node.mcpRequirements = facts;
       store.save();
     }
     return facts;
+  }
+
+  function boundMcpCurrent(node) {
+    if (!node.requiredMcp?.some(req => req.artifactPath)) return true;
+    const worker = node.sessionId && sessions.find(node.sessionId);
+    return !!worker && readMcpFacts(node, worker, true).every(row => !row.artifactPath || row.state === 'passed');
+  }
+
+  function assertBoundPlanArtifacts(nodes) {
+    const stale = nodes.find(node => !boundMcpCurrent(node));
+    if (stale) fail(409, 'Проверка артефакта устарела. Повторите узел через retryMcp: ' + stale.id);
   }
 
   async function checkMcpReport(worker, node) {
@@ -1507,7 +1603,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       node.attemptRevision === actor.plan.revision && ['running', 'verifying'].includes(node.state);
   }
 
-  async function workflowReadSource(args, actor, gateway, scoped) {
+  async function workflowReadSource(args, actor, gateway, scoped, stillAuthorized) {
     if (!gateway && Object.keys(args).some(key => !['kind', 'address', 'operation'].includes(key))) fail(400, 'Разрешены только kind, address и operation');
     const generic = !!gateway || args.kind === 'operation' || args.kind === 'operations';
     if (args.kind === 'operation' && !/^[\w.-]{1,64}$/.test(args.operation ?? '')) fail(400, 'Укажите ID разрешённой операции');
@@ -1520,13 +1616,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const workflow = nativeWork(actor) ? native.state(actor) : nativeWork(member) ? native.state(member) : null;
       const revision = workflow?.revision ?? db.sddCycles?.[member.id]?.revision ?? actor.plan?.revision ?? null;
       const snapshotDigest = task?.sourceSnapshot?.digest ?? null;
-      return { task, revision, snapshotDigest, stamp: JSON.stringify([member.id, task?.id, actor.mcpLease?.id, actor.plan?.attemptId, revision,
+      return { task, revision, snapshotDigest, stamp: JSON.stringify([member.id, task?.id, actor.mcpLease?.id, mcpAttemptOf(actor), revision,
         actor.agent, actor.workspaceId, actor.cwd, mcpSessionRole(actor), actor.readOnly, snapshotDigest, task?.workspaceId, task?.sourceSnapshot?.status, task?.sourceSnapshot?.ref,
         task?.externalId, task?.externalUrl, task?.source, task?.pr?.url, task?.pr?.index, task?.sourceSnapshot?.referenceLinks, task?.documentSources]) };
     };
     const before = state();
     if (!before) fail(403, 'У сессии нет доступной привязанной задачи');
     let evidence;
+    let validation;
+    let settleValidation;
+    let validationReceipt;
     if (gateway) {
       const description = scopedGateway(config, mcp, actor, before.task, gateway, args);
       if (gateway !== 'call') return description;
@@ -1535,6 +1634,41 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
       evidence = description.evidence;
       args = { ...args, kind: 'operation' };
+      if (description.artifactPaths) {
+        const [first] = description.artifactPaths;
+        const artifactPath = args.artifactPath ?? (description.artifactPaths.length === 1 ? first : null);
+        if (!artifactPath) fail(400, 'Укажите artifactPath из схемы операции');
+        if (!description.artifactPaths.includes(artifactPath)) fail(403, 'Файл не разрешён для операции');
+        args.artifactPath = artifactPath;
+        const requirements = mcpRequirementsOf(actor).filter(req => req.artifactPath === artifactPath &&
+          validationOperation(config, mcp, actor, req)?.id === args.operation);
+        const lease = scoped ? sessions.mcpAttempt(actor.id)?.id : null;
+        if (requirements.length && !lease) fail(409, 'Для зачёта проверки нужна активная попытка');
+        const context = (req) => validationContext(actor, req, 'mediated');
+        const standalone = () => validationContext(actor, { artifactPath }, 'mediated', { standaloneOperation: args.operation });
+        const contexts = requirements.map(context);
+        const ctx = requirements.length ? contexts[0] : standalone();
+        if (!ctx || contexts.some(item => !item)) fail(409, 'Артефакт проверки недоступен');
+        const authorize = () => {
+          if (stillAuthorized && !stillAuthorized() || scoped && sessions.mcpAttempt(actor.id)?.id !== lease ||
+              (requirements.length ? requirements.some((req, i) => context(req)?.proof !== contexts[i].proof) : standalone()?.proof !== ctx.proof)) {
+            fail(409, 'Артефакт или полномочия проверки изменились');
+          }
+        };
+        const observed = requirements.length ? requirements : [{ server: ctx.op.server, tool: ctx.op.tool, artifactPath }];
+        const bindings = observed.map((req, i) => ({
+          key: evidenceDigest(req), proof: (contexts[i] ?? ctx).proof, resultPath: ctx.op.resultPath.split('.'),
+        }));
+        const call = `mcp__${ctx.op.server}__${ctx.op.tool}`;
+        validation = { operation: JSON.stringify(ctx.op), args: validationArguments(ctx.op, { artifactPath }, ctx.artifact), authorize,
+          observe(raw) {
+            validationReceipt = mcpResultReceipt(observed, call, { output: raw }, 'passed', bindings);
+            return validationReceipt.state;
+          },
+        };
+        validation.unavailable = () => mcpResultReceipt(observed, call, {}, 'unknown', bindings);
+        if (requirements.length) settleValidation = sessions.beginRequiredValidation(actor.id, args.operation, lease);
+      } else if (Object.hasOwn(args, 'artifactPath')) fail(400, 'Операция не принимает artifactPath');
     }
     if (args.kind === 'operations') {
       if (args.operation != null || args.address != null) fail(400, 'Список операций не принимает аргументы');
@@ -1543,9 +1677,25 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         .map(({ id, mode }) => ({ id, mode })) };
     }
     const assertScope = () => { if (state()?.stamp !== before.stamp) fail(409, 'Область источника изменилась во время чтения'); };
-    const result = await readBoundSource({ config, mcp, actor, task: before.task, kind: args.kind,
-      address: args.address, operation: args.operation, authorize: assertScope });
-    assertScope();
+    let result;
+    try {
+      result = await readBoundSource({ config, mcp, actor, task: before.task, kind: args.kind,
+        address: args.address, operation: args.operation, authorize: assertScope, validation });
+      assertScope();
+      if (validation) {
+        validation.authorize();
+        const receipt = validationReceipt ?? validation.unavailable();
+        const observation = settleValidation?.(receipt);
+        const state = receipt.state;
+        const node = actor.plan ? scheduler.get(actor.plan.planId, actor.plan.nodeId)?.node : actor;
+        const satisfied = observation && node?.mcpRequirements?.some(row => row.observation === observation && row.state === 'passed');
+        return { ...result, ...(observation && { observation }), evidence: { source: 'mediated_validation', artifactPath: args.artifactPath,
+          boundToArtifact: !!validationReceipt, satisfiesRequiredMcp: !!satisfied, state } };
+      }
+    } catch (error) {
+      settleValidation?.(null);
+      throw error;
+    }
     if (generic && result.status !== 'read') return evidence ? { ...result, evidence } : result;
     const read = { ...result, metadata: { ...result.metadata, taskId: before.task?.id, sessionId: actor.id,
       revision: before.revision, snapshotDigest: before.snapshotDigest } };
@@ -1610,8 +1760,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       profile?.body,
       `Задание ${node.id}: ${node.goal}`,
       `Критерии приёмки:\n${node.acceptance.map((rule) => '- ' + rule).join('\n')}`,
-      node.requiredMcp && 'Обязательная проверка MCP в этой попытке: ' + node.requiredMcp.map(({ server, tool }) =>
-        server + '/' + (tool ?? 'доступный инструмент')).join(', ') + '. Выполни вызов перед worker_done. При ошибке сообщи фактическую причину.',
+      node.requiredMcp && 'Обязательная проверка MCP в этой попытке: ' + node.requiredMcp.map(mcpRequirementLabel)
+        .join(', ') + '. Выполни вызов перед worker_done. При ошибке сообщи фактическую причину.',
       node.optionalMcp && 'Дополнительно можно использовать MCP: ' + node.optionalMcp.map(({ server, tool }) => server + '/' + (tool ?? '*')).join(', '),
       node.sourceRefs && workerBrief(sessions.messages(owner.id), node),
       'Для технического вопроса к команде используй ask с answer_authority: "technical", fact_key и source_nodes — ID независимых узлов чтения, которым поручена проверка факта. В отчёте такого узла укажи проверенный факт строкой fact_key: значение. Согласования пользователя требуют обычного ask.',
@@ -1860,8 +2010,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     if (outcome === 'accepted') {
       assertWorkUnblocked(session);
-      const { node } = scheduler.assert({ ...session.plan, sessionId: session.id });
+      const { node, plan } = scheduler.assert({ ...session.plan, sessionId: session.id });
       const facts = requireMcpEvidence(session, node);
+      assertBoundPlanArtifacts(plan.nodes.filter(dep => node.dependencies.includes(dep.id)));
       if (facts) evidence = { ...evidence, requiredMcp: facts };
     }
     const combined = scheduler.get(session.plan.planId, session.plan.nodeId)?.node.integration;
@@ -2307,6 +2458,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const permissionReason = access?.permissionReason ?? row.permissionReason ?? null;
       const deferred = catalogScope === 'agent' && permissionReason === 'on_request' && canRequestMcp(config, actor, name);
       return { name, source, enabled: enabled ?? null, configured: source !== 'provider',
+        permitted: direct || deferred || mediated.length > 0,
         reported: current ? reported ?? null : null, verified: current && verified ? { state: verified.state, checkedAt: verified.checkedAt } : null,
         connectionState: current ? row.connectionState ?? 'unknown' : 'unknown', connectionReason: current ? row.connectionReason ?? 'connection_unknown' : 'connection_unknown',
         connectionSource: current ? row.connectionSource ?? 'not_checked' : 'not_checked',
@@ -2430,6 +2582,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const resourceWait = waits && waits[sessionId ?? `plan:${plan.id}:${id}`];
       const summary = forChat && !node.clarification && typeof node.evidence?.summary === 'string'
         ? truncateBytes(redactHistory(node.evidence.summary), 480) : null;
+      const boundWorker = !forChat && node.requiredMcp?.some(req => req.artifactPath) && sessionId && sessions.find(sessionId);
+      const facts = boundWorker ? readMcpFacts(node, boundWorker, true) : node.mcpRequirements;
       return {
         id, goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800),
         dependencies, taskId, workspaceId, workspace: findWs(workspaceId)?.name, ...(node.agent && { agent: node.agent }),
@@ -2443,7 +2597,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         ...(checkpoint && { checkpointPath: checkpoint.cwd, checkpoint: { source: checkpoint.source,
           sourceDigest: checkpoint.sourceDigest, before: checkpoint.before, after: checkpoint.after } }),
         ...(node.optionalMcp && { optionalMcp: node.optionalMcp }), ...(node.mcpCheckpoint && { mcpCheckpoint: node.mcpCheckpoint }),
-        ...(node.requiredMcp && { requiredMcp: node.requiredMcp, mcpRequirements: node.mcpRequirements ?? node.requiredMcp.map((req) => ({ ...req, state: 'unknown' })) }),
+        ...(node.requiredMcp && { requiredMcp: node.requiredMcp, mcpRequirements: facts ?? node.requiredMcp.map((req) => ({ ...req, state: 'unknown' })) }),
         ...(writePaths && { writePaths }), ...(requirementIds && { requirementIds }),
       };
     });
@@ -2534,8 +2688,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       try { actor = assignmentActor(owner, { ...node, profile: p.name }, cwd, agent, selected); }
       catch { return false; }
       if (write && actor.readOnly) return false;
-      return (node.requiredMcp ?? []).every(({ server, tool }) => canRequestMcp(config, actor, server) &&
-        (!p.tools?.length || p.tools.some(t => t === 'mcp__' + server || (tool ? t === 'mcp__' + server + '__' + tool : t.startsWith('mcp__' + server + '__')))));
+      return (node.requiredMcp ?? []).every(req => {
+        const { server, tool } = req;
+        if (req.artifactPath) return !!validationOperation(config, mcp, actor, req);
+        return canRequestMcp(config, actor, server) &&
+          (!p.tools?.length || p.tools.some(t => t === 'mcp__' + server || (tool ? t === 'mcp__' + server + '__' + tool : t.startsWith('mcp__' + server + '__'))));
+      });
     }).slice(0, 12).map(p => p.name);
   }
 
@@ -2561,7 +2719,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (target.readOnly || node.profile && !profileChoices(owner, node, cwd, agent,
         installedProfiles({ agentCfg: config.agents[agent], cwd, projectDirs: [cwd] }).filter(p => p.name === node.profile)).length) return false;
     const candidate = resolveMcpAccess(config, { session: target, agentCfg: config.agents[agent], cwd });
-    return node.requiredMcp.every(({server}) => {
+    return node.requiredMcp.every(req => {
+      if (req.artifactPath) return !!validationOperation(config, mcp, target, req);
+      const { server } = req;
       const def = primary.definitionOf(server);
       return def && typeof def === 'object' && isDeepStrictEqual(def, candidate.definitionOf(server)) &&
         ['available', 'profile_excluded'].includes(primary.permission(server, { request: true }).permissionReason) &&
@@ -4182,7 +4342,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const awaitingNative = nativeWork(s) && ['reviewing', 'verifying'].includes(native.state(s).phase);
     if (s.plan && (stopped || (!awaitingNative && !reported && queueEmpty && !s.waitingFor))) {
       const node = scheduler.get(s.plan.planId, s.plan.nodeId)?.node;
-      settlePlan(s, stopped ? 'cancelled' : 'blocked', null, stopped ? 'Исполнитель остановлен' : node?.mcpEvidenceMissing ? node.reason : 'Ход завершён без отчёта');
+      if (node?.sessionId === s.id && node.attemptId === s.plan.attemptId && node.attemptRevision === s.plan.revision) {
+        settlePlan(s, stopped ? 'cancelled' : 'blocked', null, stopped ? 'Исполнитель остановлен' : node.mcpEvidenceMissing ? node.reason : 'Ход завершён без отчёта');
+      }
     }
     if ((stopped && s.targetRepair) || (s.workflowVerifier?.target && (stopped || !reported && queueEmpty && !s.waitingFor))) {
       delivery.helperEnded(s, s.targetRepair ? 'repair' : 'verifier');
@@ -5017,6 +5179,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }, (node) => sessions.find(node.sessionId)?.createdAt);
         const conditions = explicitGoalConditions(sessions.messages(c.id), tasks.find(c.taskId)?.description,
           verified.flatMap(goalCriteria), previous.goalConditions, previous);
+        const retry = a.retryMcp && previous.revision === a.revision && previous.nodes.find(node => node.id === a.retryMcp);
+        if (retry?.state === 'accepted' && retry.requiredMcp?.some(req => req.artifactPath)) retry.mcpEvidenceMissing = !boundMcpCurrent(retry);
         const plan = scheduler.revise(c.id, a.revision, verified, baselines, a.retryMcp, conditions.length || previous.goalConditions ? conditions : undefined, outstanding);
         routing?.reflectPlan(c, plan);
         return planAdmissionView(plan);
@@ -5095,9 +5259,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'mcp_call',
-      description: 'Execute one selected scoped READ or VALIDATE. For VALIDATE check passed in a verified response. Native requiredMcp needs its own evidence.',
-      inputSchema: { ...obj({ operation: str('Operator-declared operation ID'), address: str('Exact approved READ address') }, ['operation']), additionalProperties: false },
-      run: (args, caller, scoped) => workflowReadSource(args, caller, 'call', scoped),
+      description: 'Execute one authorized scoped READ or VALIDATE. A bound VALIDATE may satisfy the matching artifact requirement in this attempt.',
+      inputSchema: { ...obj({ operation: str('Operator-declared operation ID'), address: str('Exact approved READ address'),
+        artifactPath: str('Exact artifact listed in the operation schema', { maxLength: 500 }) }, ['operation']), additionalProperties: false },
+      run: (args, caller, scoped, stillAuthorized) => workflowReadSource(args, caller, 'call', scoped, stillAuthorized),
     },
     {
       name: 'workflow_read_source',
@@ -5592,6 +5757,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (a.status === 'done' && routedCoordinator(c) && c.taskId && !ownedPlan) fail(409, 'У WorkRun нет подтверждённого плана выполнения');
         if (a.status === 'done' && ownedPlan) {
           if (ownedPlan.nodes.some((node) => node.state !== 'accepted' || node.unknown || node.clarification)) fail(409, 'у плана остались непринятые узлы');
+          assertBoundPlanArtifacts(ownedPlan.nodes);
           const revision = ownedPlan.revision;
           for (const n of ownedPlan.nodes) {
             if (!n.requiredMcp && !ownedPlan.goalConditions?.some((c) => goalCriteria(n).includes(c.criterion))) continue;
@@ -5601,6 +5767,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             }
           }
           if (ownedPlan.revision !== revision || ownedPlan.nodes.some((n) => n.state !== 'accepted' || n.unknown || n.clarification)) fail(409, 'План изменился при проверке результатов');
+          assertBoundPlanArtifacts(ownedPlan.nodes);
           assertGoalResults(ownedPlan, explicitGoalConditions(sessions.messages(c.id), tasks.find(c.taskId)?.description,
             ownedPlan.nodes.flatMap(goalCriteria), ownedPlan.goalConditions, ownedPlan), undefined, true);
         }
@@ -5871,6 +6038,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const confirmed = await native.readyToFinish(worker);
     if (confirmed !== record) fail(409, 'Попытка изменилась во время приёмки');
     if (node && !node.acceptance.every((criterion) => args.criteria?.includes(criterion))) fail(409, 'В отчёте отсутствуют критерии узла');
+    assertBoundPlanArtifacts(scheduler.ownerPlan(worker.id)?.nodes.filter(entry => entry.state === 'accepted') ?? []);
     if (task && managedDelivery(task)) {
       const proof = confirmed.verification;
       const originals = proof.candidate ? [proof.candidate] : proof.trees ?? [];
@@ -6158,7 +6326,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         throw error;
       }
-      return tool.run(a, caller, scoped);
+      return tool.run(a, caller, scoped, stillAuthorized);
     },
 
     /** POST /api/tasks/:id/assign */

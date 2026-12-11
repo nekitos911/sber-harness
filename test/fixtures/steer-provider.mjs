@@ -59,18 +59,22 @@ async function tool(id, name, args) {
 async function prompt(text) {
   if (env.HARNESS_PARENT_SESSION_ID && text.includes('#linger-child')) return gate('child.finish');
   append('prompts.jsonl', text);
-  if (text.endsWith('#guard-flow')) {
+  const successfulReads = text.endsWith('#guard-success');
+  if (successfulReads || text.endsWith('#guard-flow') || text.endsWith('#guard-no-reply')) {
+    const args = { path: successfulReads ? 'README.md' : '' };
+    const output = successfulReads ? 'Same file contents' : 'Invalid argument: path';
     for (let n = 0; n < 3; n++) {
-      const id = 'failed-' + n;
+      const id = (successfulReads ? 'read-' : 'failed-') + n;
       if (mode === 'acp') {
-        update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'read_file', status: 'in_progress', rawInput: { path: '' } });
-        update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed', rawOutput: 'Invalid argument: path' });
+        update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'read_file', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: successfulReads ? 'completed' : 'failed', rawOutput: output });
       } else {
-        emit({ type: 'tool_use', tool_name: 'read_file', tool_id: id, parameters: { path: '' } });
-        emit({ type: 'tool_result', tool_id: id, status: 'error', output: 'Invalid argument: path' });
+        emit({ type: 'tool_use', tool_name: 'read_file', tool_id: id, parameters: args });
+        emit({ type: 'tool_result', tool_id: id, status: successfulReads ? 'success' : 'error', output });
       }
     }
-    await tool('advice', 'whoami', {});
+    if (text.endsWith('#guard-no-reply')) return;
+    await tool('advice', 'send_message', { to: 'user', body: 'Fixture side effect' });
     if (fs.existsSync(path.join(cwd, 'advice.drop'))) await tool('retry', 'whoami', {});
     return;
   }

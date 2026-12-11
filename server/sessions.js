@@ -7,7 +7,7 @@ import { samePath, insidePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import { structuredObservation } from './orchestration-evidence.js';
 import os from 'node:os';
-import { stripVTControlCharacters } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import path from 'node:path';
 import { clipboardLabelText } from './clipboard-attachments.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
@@ -32,16 +32,18 @@ import { continuationCheckpoint, continuationEvidence, inspectContinuationTree }
 import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
 import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
 import { parseContextUsage, contextBreakdown, contextGauge } from './context-usage.js';
-import { steerInput, steerNotice, steerReply } from './steer.js';
+import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
 import { autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
 
-import { behaviorRevision, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, verifyBuildAdvice } from './behavior-guard.js';
+import { behaviorRevision, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, successfulQuery, verifyBuildAdvice } from './behavior-guard.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const artifactMcpCall = (s, call) => call && (s.plan?.requiredMcp ?? s.requiredMcp)?.some(req =>
+  req.artifactPath && call === `mcp__${req.server}__${req.tool}`);
 // Windows caps a whole command line at 32767 UTF-16 units (Linux one argument at 128 KiB): a longer prompt goes in a file
 const ARGV_PROMPT_MAX = 24000;
 export const newId = (prefix, bytes = 4) => `${prefix}_${randomBytes(bytes).toString('hex')}`;
@@ -749,6 +751,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const workspaceAuto = auto.includes(ownApproval) ||
       (s.plan?.access === 'read' && auto.includes(ownerApproval) && ownApproval === 'default' && !s.profile);
     const access = resolveMcpAccess(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s });
+    const r = runtime(s.id);
+    if (r.cur) r.cur.nativeMcpRoutes = hooks.nativeMcpRoutes?.(s, access);
     return {
       prompt,
       session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
@@ -1425,8 +1429,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const sub = delegationProjection(s, ev, c);
         const planMcp = (s.plan?.requiredMcp || s.requiredMcp) && s.mcpLease?.id;
         const evidenceLease = (nativeWork(s) || s.workflowVerifier || planMcp) && s.mcpLease?.id;
-        c.tools.set(ev.id, addMessage(s, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: ev.input, output: null, status: 'running',
-          ...(planMcp && { mcpAttempt: s.plan?.attemptId ?? s.mcpAttemptId, ...(ev.mcpCall && { mcpCall: ev.mcpCall }) }),
+        const protectedCall = planMcp && artifactMcpCall(s, ev.mcpCall);
+        const duplicate = c.tools.has(ev.id);
+        const input = sessionTransport(s) !== 'acp' || ev.mcpRawInput ? ev.input : null;
+        if (protectedCall && input != null && !duplicate) (c.mcpBindings ??= new Map()).set(ev.id, {
+          bindings: hooks.nativeMcpBindings?.(s, ev.mcpCall, input, c.nativeMcpRoutes) ?? [],
+          empty: Object.keys(input).length === 0,
+        });
+        c.tools.set(ev.id, addMessage(s, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: protectedCall ? null : ev.input, output: null, status: 'running',
+          ...(planMcp && { mcpAttempt: s.plan?.attemptId ?? s.mcpAttemptId, ...(ev.mcpCall && { mcpCall: ev.mcpCall }),
+            ...(duplicate && { mcpIdentityConflict: true }) }),
           ...(c.autoApproved?.delete(ev.id) ? { autoApproved: true } : {}),
           ...(evidenceLease ? { evidenceLease } : {}), ...(sub ? { subSessionId: sub } : {}) } }));
         break;
@@ -1444,8 +1456,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const m = c.tools.get(ev.id);
         if (!m) break;
         const name = ev.name || m.tool.name;
-        const input = ev.input ?? m.tool.input;
-        if ((s.plan?.requiredMcp || s.requiredMcp) && ev.mcpCall && m.tool.evidenceLease === s.mcpLease?.id) m.tool.mcpCall = ev.mcpCall;
+        const runningCall = m.tool.status === 'running' && m.tool.evidenceLease && m.tool.evidenceLease === s.mcpLease?.id;
+        if ((s.plan?.requiredMcp || s.requiredMcp) && ev.mcpCall && runningCall) {
+          if (m.tool.mcpCall && m.tool.mcpCall !== ev.mcpCall) {
+            m.tool.mcpIdentityConflict = true;
+          } else m.tool.mcpCall = ev.mcpCall;
+        }
+        const protectedCall = artifactMcpCall(s, m.tool.mcpCall) || artifactMcpCall(s, ev.mcpCall);
+        if (protectedCall) m.tool.mcpArtifact = true;
+        if (protectedCall && runningCall && ev.input != null && !m.tool.mcpIdentityConflict &&
+            (sessionTransport(s) !== 'acp' || ev.mcpRawInput)) {
+          const records = c.mcpBindings ??= new Map();
+          const old = records.get(ev.id);
+          const bindings = hooks.nativeMcpBindings?.(s, m.tool.mcpCall, ev.input, c.nativeMcpRoutes) ?? [];
+          if (!old || old.empty) {
+            records.set(ev.id, { empty: Object.keys(ev.input).length === 0, bindings });
+          } else old.bindings = old.bindings.filter(row => bindings.some(next => next.key === row.key && next.proof === row.proof));
+        }
+        const input = protectedCall ? null : ev.input ?? m.tool.input;
         if (name === m.tool.name && input === m.tool.input && ev.provenance !== 'builtin' && !ev.mcpCall) break;
         if (TODO_TOOL.test(name)) notePlan(s, input?.todos);
         const sub = m.tool.subSessionId ?? delegationProjection(s, { ...ev, name, input }, c);
@@ -1463,11 +1491,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (c.questions?.has(ev.id)) break;
         const m = c.tools.get(ev.id);
         const wasRunning = m?.tool.status === 'running';
-        const confirmed = wasRunning && c.guard?.flight && confirmAdvice(c.guard, { id: ev.id, name: m.tool.name, lease: s.mcpLease?.id }, ev.isError ? null : ev.output);
-        if (confirmed) {
-          updateMessage(s, Object.assign(confirmed.note, { text: confirmed.note.text.replace('Доставка не подтверждена.', 'Доставка подтверждена ответом инструмента.') }));
-          ev = { ...ev, output: ev.output.slice(0, -confirmed.text.length) };
-        }
+        if (wasRunning && c.guard?.flight) ev = observeAdviceReply(s, r, c, ev, m.tool);
         const reply = observeSteerReply(s, r, ev, m);
         if (reply !== null) {
           resetBehavior(c.guard); // The agent received new input in this turn.
@@ -1478,9 +1502,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ? ev.observation.exitCode : gigaShellExitCode(String(ev.output ?? ''), m.tool.input?.command ?? m.tool.input?.cmd));
         const status = ev.isError || (Number.isInteger(mutationExit) && mutationExit !== 0) ? 'error' : 'ok';
         const observation = (nativeWork(s) || s.workflowVerifier) && structuredObservation(ev.observation);
+        const protectedCall = m?.tool?.mcpArtifact || artifactMcpCall(s, m?.tool?.mcpCall);
         const denied = denialOf(config.agents[s.agent], ev, m?.tool?.name);
         // headless -p cannot wait for a confirmation, so the CLI denied: ask the user instead
-        if (denied) permissionCard(s, { toolId: ev.id, tool: denied.tool, input: m?.tool?.input ?? null, reason: denied.reason });
+        if (denied) permissionCard(s, { toolId: ev.id, tool: denied.tool, input: m?.tool?.input ?? null,
+          reason: protectedCall ? 'Вызов инструмента проверки отклонён' : denied.reason });
         // a harness sub-agent call that the CLI cut (its MCP timeout, «Request timed out»): the sub-agent goes on, and its
         // result must reach this agent as a message — the call that would have returned it is gone
         // (GigaCode reports the harness's agent tool under the bare name «agent», like its built-in one)
@@ -1493,10 +1519,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (status === 'ok' && !denied) mcpUsed(s, m?.tool?.name);
         const sh = !ev.isError && /^(run_shell_command|bash|shell|exec_command|exec)$/i.test(m?.tool?.name ?? '') && backgroundShell(ev.output);
         if (m) {
-          if (m.tool.mcpCall && m.tool.status === 'running' && m.tool.evidenceLease && m.tool.evidenceLease === s.mcpLease?.id &&
+          const bindings = c.mcpBindings?.get(ev.id)?.bindings;
+          c.mcpBindings?.delete(ev.id);
+          if (m.tool.mcpCall && !m.tool.mcpIdentityConflict && m.tool.status === 'running' && m.tool.evidenceLease && m.tool.evidenceLease === s.mcpLease?.id &&
             m.turn === r.turn && m.tool.mcpAttempt === (s.plan?.attemptId ?? s.mcpAttemptId) && ev.id) {
             const receipt = mcpResultReceipt(s.plan?.requiredMcp ?? s.requiredMcp, m.tool.mcpCall, ev,
-              status === 'error' || denied ? 'failed' : ev.unconfirmed ? 'unknown' : 'passed');
+              status === 'error' || denied ? 'failed' : ev.unconfirmed ? 'unknown' : 'passed', bindings);
             if (receipt) m.tool.mcpReceipt = { ...receipt, attemptId: m.tool.mcpAttempt, revision: s.plan?.revision ?? 1 };
           }
           const source = delegationSource(m.tool.name);
@@ -1506,7 +1534,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (managedDelegation() && source === 'ambiguous' && !owned && !m.tool.subSessionId && !ev.isError && backgroundLaunch(ev.output)) {
             stopNativeDelegation(s, c, 'builtin_background_result', true);
           }
-          m.tool = { ...m.tool, ...shellResultMetrics(m, ev), output: ev.output, status, ...(observation ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
+          m.tool = { ...m.tool, ...(protectedCall ? {} : shellResultMetrics(m, ev)), output: protectedCall ? null : ev.output, status,
+            ...(observation && !protectedCall ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
           const creation = c.worktreeCreations?.get(ev.id);
           c.worktreeCreations?.delete(ev.id);
           if (creation && m.tool.name === 'run_shell_command' && m.tool.input?.command === creation.command &&
@@ -1514,7 +1543,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             hooks.confirmWorktreeCreation?.(s, creation)?.catch(() => {});
           }
           updateMessage(s, m);
-          if (wasRunning && r.running && !r.handle?.reattached && !r.stopRequested && !s.waitingFor && !r.compressing && !r.recoveringAcp && (c.guard || m.tool.status === 'error' || m.tool.exitCode)) {
+          if (wasRunning && r.running && !r.handle?.reattached && !r.stopRequested && !s.waitingFor && !r.compressing && !r.recoveringAcp && (c.guard || m.tool.status === 'error' || m.tool.exitCode || successfulQuery(m.tool))) {
             const state = c.guard ??= {};
             const revision = behaviorRevision(s, db);
             void observeBehavior(state, m.tool, revision, { cwd: s.cwd, observation: ev.observation }).then(suggestion => {
@@ -2349,7 +2378,45 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (state !== 'dispatching') store.commitTranscript(s.id);
   }
 
-  function reserveSteerReply(sid, tool, checked) {
+  function adviceTurnLive(s, r, c, lease, revision) {
+    return find(s.id) === s && r.cur === c && r.running && !r.closedEarly && !r.stopRequested &&
+      !r.selfTurn && !r.compressing && !r.recoveringAcp && !r.handle?.reattached &&
+      !s.stopping && !s.waitingFor && !s.openQuestionCount && !s.pendingQuestion && !s.interrupted && !s.acpRecovery &&
+      api.mcpAttempt(s.id)?.id === lease && behaviorRevision(s, db) === revision;
+  }
+
+  function reserveAdviceReply(s, r, tool, call, lease, input) {
+    const c = r.cur;
+    const state = c.guard;
+    const pending = state?.pending;
+    if (!pending?.note || state.flight || !canCarryAdvice(tool) || !input || !isDeepStrictEqual(call.input ?? {}, input)) return null;
+    const { turn } = r;
+    const { revision } = state;
+    const eligible = () => adviceTurnLive(s, r, c, lease, revision) && r.turn === turn &&
+      !s.queue.length && !r.cutTimer && !db.steerInFlight?.[s.id] && !state.collecting && state.pending === pending &&
+      call.status === 'running' && c.tools.get(call.id)?.tool === call &&
+      [...c.tools.values()].every(m => m.tool === call || m.tool.status !== 'running') &&
+      ![...(c.questions?.values() ?? [])].includes(null);
+    if (!eligible()) return null;
+    const reserve = () => eligible() ? reserveAdvice(state, { id: call.id, name: call.name, lease, turn, revision }, revision) : null;
+    return state.snapshot ? verifyBuildAdvice(state, s.cwd).then(ok => ok ? reserve() : null) : reserve();
+  }
+
+  function observeAdviceReply(s, r, c, ev, call) {
+    const flight = c.guard.flight;
+    if (flight.id !== ev.id || flight.name !== call.name || flight.turn !== r.turn) return ev;
+    const restored = splitAdviceEcho(ev, flight.text, sessionTransport(s));
+    const stillLive = adviceTurnLive(s, r, c, flight.lease, flight.revision);
+    const confirmed = confirmAdvice(c.guard, { id: ev.id, name: call.name, lease: flight.lease },
+      restored && stillLive && !ev.isError && !ev.unconfirmed ? ev.output : null);
+    if (confirmed) {
+      const { note } = confirmed;
+      updateMessage(s, Object.assign(note, { text: note.text.replace('Доставка не подтверждена.', 'Доставка подтверждена ответом инструмента.') }));
+    }
+    return restored ?? ev;
+  }
+
+  function reserveSteerReply(sid, tool, input) {
     const s = find(sid);
     const r = rt.get(sid);
     const lease = api.mcpAttempt(sid)?.id;
@@ -2359,7 +2426,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.cutTimer && target?.id !== r.cutTarget) return null;
     const calls = [...(r.cur?.tools?.values() ?? [])].filter(m => m.tool.status === 'running' &&
       [`mcp__harness__${tool}`, `harness.${tool}`].includes(m.tool.name));
-    if (calls.length !== 1) return null;
+    if (calls.length !== 1 || r.cur.guard?.flight?.id === calls[0].tool.id) return null;
     let remaining = STEER_REPLY_BYTES;
     const items = [];
     for (const item of s.queue) {
@@ -2369,21 +2436,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       remaining -= bytes;
       items.push(item);
     }
-    if (!items.length) {
-      if (!r.cur.guard?.pending) return null;
-      // Only a read-only Harness reply can carry advice. User input and forced interruption always take priority.
-      if (s.queue.length || r.stopRequested || r.cutTimer ||
-          !['inspect_context', 'whoami', 'task_get', 'read_chat_history'].includes(tool)) return null;
-      const call = calls[0].tool;
-      const state = r.cur.guard;
-      if (!state.pending.note || state.collecting || state.revision !== behaviorRevision(s, db)) return null;
-      if (state.snapshot && !checked) {
-        const current = r.cur;
-        return verifyBuildAdvice(state, s.cwd).then(ok => ok && r.cur === current && lease === s.mcpLease?.id &&
-          current.tools.get(call.id)?.tool === call && call.status === 'running' ? reserveSteerReply(sid, tool, true) : null);
-      }
-      return reserveAdvice(state, { id: call.id, name: call.name, lease }, state.revision);
-    }
+    if (!items.length) return reserveAdviceReply(s, r, tool, calls[0].tool, lease, input);
     const flight = { token: newId('steer', 16), turn: r.turn, lease, toolId: calls[0].tool.id,
       toolName: calls[0].tool.name, items };
     const previousQueue = s.queue;
@@ -4687,6 +4740,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           output: status === 'read' ? body : reason, sourceRead: { address, readAt, status, metadata } } });
       store.commitTranscript(sid);
       return message.id;
+    },
+    beginRequiredValidation(sid, operation, lease) {
+      const s = get(sid);
+      const attemptId = s.plan?.attemptId ?? s.mcpAttemptId;
+      const revision = s.plan?.revision ?? 1;
+      const message = addMessage(s, { kind: 'tool', text: 'Проверка артефакта MCP',
+        tool: { name: 'mcp_call', input: { operation }, output: null, status: 'running', evidenceLease: lease } });
+      return (receipt) => {
+        if (find(sid) !== s) return message.id;
+        message.tool.status = receipt?.state === 'passed' ? 'ok' : 'error';
+        if (receipt) message.tool.mcpReceipt = { ...receipt, source: 'mediated', attemptId, revision };
+        updateMessage(s, message);
+        store.commitTranscript(sid);
+        if (receipt) hooks.requiredMcpObserved?.(s);
+        return message.id;
+      };
     },
     /** Models a fresh discovery says are gone for this agent. */
     unavailableModels: (agent) => catalog?.unavailable(agent) ?? { has: () => false },

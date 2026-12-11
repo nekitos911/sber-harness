@@ -227,7 +227,9 @@ async function handle(msg, notify = () => {}) {
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (process.env.HARNESS_SESSION_ID && name !== 'ask') {
           // A bounded probe can append a block to this final response without replacing the tool result.
-          const steer = await api('POST', '/api/agent/steer_response', { tool: name },
+          const steer = await api('POST', '/api/agent/steer_response', {
+            tool: name, ...(Buffer.byteLength(JSON.stringify(args)) <= 8192 && { input: args }),
+          },
             { scope, until: Date.now(), signal: AbortSignal.timeout(1500) }).catch(() => null);
           if (typeof steer?.text === 'string') content.push({ type: 'text', text: steer.text });
         }

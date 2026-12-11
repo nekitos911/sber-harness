@@ -6,6 +6,9 @@ import { samePath } from './workspace-paths.js';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const transient = /timed?\s*out|timeout|retry.after|temporar|rate.limit|\b429\b|ECONN|unknown.delivery|unknown.result|ожида|таймаут/i;
 const permanent = /invalid (?:argument|param|input)|validation error|required (?:field|argument)|missing required|permission denied|access denied|forbidden|лишнее поле|нет прав|доступ запрещён/i;
+// Queries for stable data only. Repeated polls, shell commands and writes can be useful even with identical output.
+const query = /^(?:read_file|readfile|glob|grep|search_file_content|list_directory|(?:mcp__harness__|harness\.)(?:mcp_search|mcp_describe|workspace_list|read_chat_history|workflow_read_source|mcp_call))$/i;
+export const successfulQuery = tool => tool.status === 'ok' && query.test(tool.name) && !tool.outputTruncated;
 const shell = /^(?:run_shell_command|bash|shell|exec_command|exec)$/i;
 const build = /^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:build|test|typecheck)|(?:(?:\.[/\\])?(?:mvnw?|gradlew?)(?:\.bat|\.cmd)?|cargo|dotnet|go|cmake|make)\s+(?:test|build|check|compile|--build))\b/i;
 let sampling = false;
@@ -42,8 +45,9 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
   if (state.collecting) { resetBehavior(state); return; }
   if (state.revision !== revision) { resetBehavior(state); state.revision = revision; }
   const failedExit = Number.isInteger(tool.exitCode) && tool.exitCode !== 0;
-  if (!(failedExit || tool.status === 'error') || typeof output !== 'string' || !output || output.length > 8192 ||
-      transient.test(output) || (!failedExit && !permanent.test(output))) { resetBehavior(state); return; }
+  const success = successfulQuery(tool) && !failedExit;
+  if ((!success && !failedExit && tool.status !== 'error') || typeof output !== 'string' || output.length > 8192 ||
+      (!success && (!output || transient.test(output) || (!failedExit && !permanent.test(output))))) { resetBehavior(state); return; }
   if (state.ids?.includes(tool.id)) return;
   (state.ids ??= []).push(tool.id);
   if (state.ids.length > 16) state.ids.shift();
@@ -52,6 +56,14 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
   if (args.length > 8192) { resetBehavior(state); return; }
   const op = digest(JSON.stringify([tool.name, args]));
   let diagnostic = output;
+  if (success && /(?:__|\.)(?:workflow_read_source|mcp_call)$/.test(tool.name)) {
+    let result;
+    try { result = JSON.parse(output); } catch { /* An opaque gateway reply cannot prove a repeated success. */ }
+    if (!(result?.status === 'read' || result?.status === 'verified' && result.passed === true)) { resetBehavior(state); return; }
+    // The observation timestamp changes on each read. Keep the actual data, address, verdict and other metadata.
+    const { readAt, ...observed } = result;
+    diagnostic = JSON.stringify(observed);
+  }
   const isShell = shell.test(tool.name);
   if (isShell) {
     if (!failedExit || !localBuild(tool, cwd, observation?.directory) || sampling ||
@@ -74,19 +86,23 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
     else diagnostic = output.replace(/\r?\nProcess Group PGID: \d+\s*$/, '');
     if (diagnostic.length > 8192 || transient.test(diagnostic)) { resetBehavior(state); return; }
   }
-  const key = digest(JSON.stringify([op, tool.exitCode, diagnostic]));
+  const key = digest(JSON.stringify([op, success, tool.exitCode, diagnostic]));
   const steps = state.steps ??= [];
   if (state.issued) {
     if (!steps.some(step => step.key === key)) state.pending = null;
     return;
   }
-  steps.push({ op, key });
+  steps.push({ op, key, success });
   if (steps.length > 4) steps.shift();
   const [a, b, c, d] = steps;
   const repeat = steps.length >= 3 && steps.slice(-3).every(step => step.key === key);
-  const cycle = d && a.op !== b.op && a.key === c.key && b.key === d.key;
+  const cycle = d && steps.every(step => step.success === success) && a.op !== b.op && a.key === c.key && b.key === d.key;
   if (!repeat && !cycle) return;
   state.issued = true;
+  if (success) return state.pending = {
+    text: 'Повторные запросы чтения вернули те же данные. Используй уже полученный результат или уточни, какие новые сведения нужны.',
+    expires: Date.now() + 60000,
+  };
   const text = cycle ? 'Два неудачных вызова повторились в порядке A/B/A/B с прежними результатами.'
     : isShell ? 'Три сборки вернули одну ошибку. После каждой наблюдался тот же Git-снимок.'
       : 'Три одинаковых вызова вернули одну ошибку.';

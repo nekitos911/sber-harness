@@ -33,3 +33,21 @@ export function steerInput({ text, agentMessage, planUserInput }) {
 export function steerReply(token, items) {
   return `\n\n[harness] Сообщения к текущему ходу. Поле role определяет автора. Учти сообщения перед следующим действием.\n${JSON.stringify({ delivery: token, messages: items.map(steerInput) })}`;
 }
+
+// Advice can ride a successful final MCP reply. A question and explicit completion have their own turn semantics.
+export const canCarryAdvice = tool => !['ask', 'worker_done'].includes(tool);
+
+export function splitAdviceEcho(event, text, transport) {
+  if (typeof event.output !== 'string' || !event.output.endsWith(text)) return null;
+  let { output, resultBlocks } = event;
+  output = output.slice(0, -text.length);
+  if (resultBlocks) {
+    const last = resultBlocks.at(-1);
+    const block = last?.type === 'content' ? last.content : last;
+    if (block?.type !== 'text' || block.text !== text) return null;
+    resultBlocks = resultBlocks.slice(0, -1);
+  }
+  // ACP joins its content blocks with a newline before normalizing the tool result.
+  if (transport === 'acp') output = output.replace(/\n$/, '');
+  return { ...event, output, ...(resultBlocks && { resultBlocks }) };
+}
