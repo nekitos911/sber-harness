@@ -39,12 +39,15 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const gauge = session.contextGauge
   const gaugeUsed = gauge?.used ?? used
   const usedLabel = gaugeUsed == null ? '—' : tokens(gaugeUsed)
-  const limitLabel = gauge?.limitDisplay ?? (gauge?.limit ? tokens(gauge.limit) : null)
-  const share = gauge?.percent == null ? null : Math.max(0, Math.min(1, gauge.percent / 100))
-  const pct = gauge?.percent == null ? null : Math.round(gauge.percent * 10) / 10
-  const basis = gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
+  const nominal = gauge?.percent == null && window && !window.stale && window.limit > 0 && gaugeUsed != null && gaugeUsed >= 0
+    ? 100 * gaugeUsed / window.limit : null
+  const percent = gauge?.percent ?? nominal
+  const limitLabel = nominal != null ? shownWindow : gauge?.limitDisplay ?? (gauge?.limit ? tokens(gauge.limit) : null)
+  const share = percent == null ? null : Math.max(0, Math.min(1, percent / 100))
+  const pct = percent == null ? null : Math.round(percent * 10) / 10
+  const basis = nominal != null ? 'Номинальное окно' : gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
   const remaining = gauge?.remaining == null ? null : (gauge.basis === 'auto' ? 'До автосжатия' : 'Свободно в эффективном окне') + ' · ' + tokens(gauge.remaining)
-  const level = ({ hard: 'critical', auto: 'high', warn: 'mid', safe: 'low', unknown: 'unknown' } as const)[gauge?.level ?? 'unknown']
+  const level = nominal != null ? 'nominal' : ({ hard: 'critical', auto: 'high', warn: 'mid', safe: 'low', unknown: 'unknown' } as const)[gauge?.level ?? 'unknown']
   const hint = pct != null && limitLabel ? `Контекст${gauge?.estimated ? ' · оценка' : ''}: ${pct}% (${usedLabel}/${limitLabel}). ${basis}. ${remaining ?? ''}`
     : `Контекст: ${usedLabel} токенов${shownWindow ? ', номинальное окно ' + shownWindow : ''}`
   const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
@@ -59,6 +62,7 @@ export function ContextRing({ session, running }: { session: Session; running: b
     {pct != null && <div className="ctx-bar" data-level={level} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,pct)} aria-label={basis} aria-valuetext={hint}>
       <span style={{ width: `${Math.min(100,pct)}%` }} />
     </div>}
+    {nominal != null && <small className="muted">Доля номинального окна модели</small>}
     {remaining && <small className="muted">{remaining} токенов</small>}
   </>
   return (
@@ -95,7 +99,7 @@ export function ContextRing({ session, running }: { session: Session; running: b
           <Button size="sm" busy={busy} disabled={running || busy} onClick={() => void sendCompress()} tip={running ? 'Дождитесь конца хода' : `Отправить агенту ${compress}`}>Сжать контекст</Button>
         )}
         {open && agent?.contextCommand && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
-          sessionId={session.id} model={modelId} running={!!(running || session.stopping || session.archived || session.waitingFor || session.queued || session.interrupted || session.acpRecovery)}
+          sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={!!(running || session.stopping || session.archived || session.waitingFor || session.queued || session.interrupted || session.acpRecovery)}
           requestInChat={() => { setOpen(false); void deliver(session.id, agent.contextCommand + ' detail', 'queue') }} />}
       </Popover>
     </>

@@ -147,13 +147,13 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const [previous, setPrevious] = useState(reveal)
   if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
   const connected = useStore((s) => s.conn === 'open')
-  const { tools, pendingShells, liveCalls, failed, uncertain, cancelled, summary } = useMemo(() => {
+  const { tools, pendingShells, foregroundLive, failed, uncertain, cancelled, summary } = useMemo(() => {
     const tools = msgs.filter((m) => m.tool)
     const shells = tools.flatMap((m) => m.tool?.bgShell ? [m.tool.bgShell] : [])
     const foreground = tools.filter((m) => !m.tool!.bgShell)
     return {
       tools, pendingShells: shells.filter((s) => s.state === 'running'),
-      liveCalls: live ? foreground.filter((m) => m.tool!.status === 'running').length : 0,
+      foregroundLive: live ? foreground.filter((m) => m.tool!.status === 'running') : [],
       failed: foreground.filter((m) => !missingToolResult(m.tool!, live) && toolStatus(m.tool!) === 'error').length +
         shells.filter((s) => s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0)).length,
       uncertain: foreground.filter((m) => missingToolResult(m.tool!, live)).length + shells.filter((s) => s.state === 'lost').length,
@@ -164,6 +164,8 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const now = Date.now()
   const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
   useElapsed(now, verified > 0)
+  const liveCalls = connected ? foregroundLive.length : 0
+  const doing = liveCalls ? toolRunSummary(foregroundLive, true, cwd) : verified ? 'Выполняется в фоне' : ''
   const active = verified + liveCalls
   const running = active > 0
   const unknown = uncertain + pendingShells.length - verified
@@ -180,7 +182,9 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
         summary={<>
           <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
           <span className="tool-run-overview">
-            <span className="tool-run-text">{tools.length} {plural(tools.length, 'операция', 'операции', 'операций')}</span>
+            <span className="tool-run-text" data-live={running || undefined} title={doing || undefined}>
+              {tools.length} {plural(tools.length, 'операция', 'операции', 'операций')}{doing && ` · ${doing}`}
+            </span>
           </span>
           <span className="step-meta">
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}

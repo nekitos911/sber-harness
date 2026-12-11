@@ -41,6 +41,11 @@ function AttFace({ a, n, cwd }: { a: Att; n: number; cwd: string }) {
 }
 
 const dismissedFollowups = new Map<string, string>()
+const AUTONOMY_HINT = {
+  consult: 'Агент согласует с вами важные решения, которые вы ему не поручили.',
+  independent: 'Агент сам решает технические вопросы. Обратится к вам, если работа заблокирована или нужно разрешение.',
+  no_questions: 'Агент сам разбирает технические вопросы. Если требования противоречат друг другу, отметит проблему и продолжит независимые задачи.',
+}
 const DELIVERY_PREF = 'harness.composer.delivery'
 const DELIVERY_MODES = [
   { value: 'steer', label: 'Приоритетное уточнение', hint: 'С ответом инструмента Harness или следующим ходом перед обычной очередью.' },
@@ -429,13 +434,13 @@ export function Composer({ session, active, force = false }: { session: Session;
           />
         )}
         {autonomy && (session.parentId || session.virtual
-          ? <span className="composer-mode-icon inherited" role="img" tabIndex={0} aria-label={'Самостоятельность унаследована · ' + autonomy} data-tip={'Унаследовано от координатора · ' + autonomy}><AutonomyIcon aria-hidden /></span>
+          ? <span className="composer-mode-icon inherited" role="img" tabIndex={0} aria-label={'Режим координатора · ' + autonomy} data-tip={'Режим координатора. ' + AUTONOMY_HINT[session.autonomy!]}><AutonomyIcon aria-hidden /></span>
           : <Select size="sm" label="Самостоятельность" className="composer-mode-icon" placement="top-start"
-              description={'Самостоятельность · ' + autonomy} triggerIcon={<AutonomyIcon aria-hidden />}
+              compactHints description={'Когда агент задаёт вопросы. ' + AUTONOMY_HINT[session.autonomy!]} triggerIcon={<AutonomyIcon aria-hidden />}
               value={session.autonomy!} options={[
-                { value: 'consult', label: 'Согласование' },
-                { value: 'independent', label: 'Самостоятельно' },
-                { value: 'no_questions', label: 'Без вопросов' },
+                { value: 'consult', label: 'Согласование', hint: AUTONOMY_HINT.consult },
+                { value: 'independent', label: 'Самостоятельно', hint: AUTONOMY_HINT.independent },
+                { value: 'no_questions', label: 'Без вопросов', hint: AUTONOMY_HINT.no_questions },
               ]} onChange={async value => {
                 const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
                 if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))

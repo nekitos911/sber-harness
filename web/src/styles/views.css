@@ -400,6 +400,7 @@
 .model-catalog-entry summary { display: grid; grid-template-columns: 12px minmax(0, 1fr) 9ch 16px; align-items: center; gap: 8px; padding: 8px 0; list-style: none; cursor: pointer; }
 .model-load-hit { display: inline-flex; align-items: center; justify-content: center; width: 12px; min-height: 14px; vertical-align: middle; flex: none; }
 .model-load-hit > i { height: 7px; width: 7px; border-radius: 50%; background: var(--lamp-off); }
+.model-load-hit:has(small) { width: auto; gap: 4px; font-size: var(--fs-sm); }
 .model-load-hit > [data-load="low"] { background: var(--lamp-done); }
 .model-load-hit > [data-load="elevated"] { background: var(--full-access); }
 .model-load-hit > [data-load="high"] { background: var(--lamp-fail); }

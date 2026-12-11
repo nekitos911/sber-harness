@@ -66,10 +66,17 @@ export interface WtFacts { main: boolean; detached: boolean; sleeping: boolean; 
 
 /** A worktree the filters hide; the caller keeps the ones needing attention and the one on screen. */
 export function filteredOut(p: SbPrefs, w: WtFacts): boolean {
-  return (p.hideSleeping && w.sleeping) || (p.hideMain && w.main) || (p.hideAgentMade && w.createdBy === 'agent') ||
-    // «Из CLI» off: made outside (older ones count so), unless harness chats work in it
-    (!p.showCli && !w.main && !w.chats && (!w.createdBy || w.createdBy === 'external')) ||
-    (p.hideDetached && w.detached) || (p.hideEmpty && w.empty)
+  return !!worktreeFilterReason(p, w)
+}
+
+export function worktreeFilterReason(p: SbPrefs, w: WtFacts) {
+  if (p.hideSleeping && w.sleeping) return 'фильтр спящих деревьев'
+  if (p.hideMain && w.main) return 'фильтр основных копий'
+  if (p.hideAgentMade && w.createdBy === 'agent') return 'фильтр деревьев агентов'
+  if (!p.showCli && !w.main && !w.chats && (!w.createdBy || w.createdBy === 'external')) return 'фильтр «Из CLI»'
+  if (p.hideDetached && w.detached) return 'фильтр деревьев без ветки'
+  if (p.hideEmpty && w.empty) return 'фильтр пустых деревьев'
+  return ''
 }
 
 export type StatusGroup = 'attention' | 'busy' | 'idle' | 'done' | 'error'

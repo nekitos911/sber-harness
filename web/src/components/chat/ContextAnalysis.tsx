@@ -7,7 +7,7 @@ interface Report {
   model: string | null; at: number | null; source: 'cli-helper' | 'cli-session' | 'catalogue' | null; stale?: boolean
   nominalPrecision?: 'exact' | 'approximate' | null; policyPrecision?: 'exact' | 'approximate' | null
   scope: 'estimate' | 'unknown' | 'active'; precision: 'exact' | 'approximate' | null
-  used: number | null; estimatedUsed: number | null; free?: number | null; estimatedFree?: number | null
+  used: number | null; usageAt?: number | null; estimatedUsed: number | null; free?: number | null; estimatedFree?: number | null
   effective: number | null; nominal: number | null; reserve: number | null
   thresholds?: { warn?: number | null; auto?: number | null; hard?: number | null } | null
   displays?: Partial<Record<'nominal' | 'effective' | 'reserve' | 'warn' | 'auto' | 'hard', string>>
@@ -54,8 +54,8 @@ function Category({ row, total, color, searching }: { row: ContextRow; total: nu
   </li>
 }
 
-export function ContextAnalysis({ sessionId, model, running, requestInChat }: {
-  sessionId: string; model: string | null; running: boolean; requestInChat: () => void
+export function ContextAnalysis({ sessionId, model, running, liveUsed, liveAt, requestInChat }: {
+  sessionId: string; model: string | null; running: boolean; liveUsed?: number; liveAt?: number; requestInChat: () => void
 }) {
   const [report, setReport] = useState<Report | null>(null)
   const [error, setError] = useState('')
@@ -84,7 +84,8 @@ export function ContextAnalysis({ sessionId, model, running, requestInChat }: {
   const filtered = sorted(filterRows(rows, query.trim().toLocaleLowerCase()))
   const colorOf = (label: string) => colors[Math.max(0, rows.findIndex(row => row.label === label)) % colors.length]
   const free = report?.scope === 'estimate' ? report.estimatedFree : report?.free
-  const amount = report?.scope === 'estimate' ? report.estimatedUsed : report?.used
+  const amount = report?.scope === 'estimate' ? report.estimatedUsed
+    : liveUsed != null && (report?.used == null || (liveAt ?? 0) >= (report.usageAt ?? 0)) ? liveUsed : report?.used
   const segments = rows.map(row => ({ n: row.tokens, color: colorOf(row.label) }))
   if (free != null) segments.push({ n: free, color: 'var(--deck-3)' })
   if (report?.reserve != null) segments.push({ n: report.reserve, color: 'var(--ink-4)' })
@@ -92,9 +93,9 @@ export function ContextAnalysis({ sessionId, model, running, requestInChat }: {
   const limits = [['Предупреждение', report?.thresholds?.warn], ['Автосжатие', report?.thresholds?.auto], ['Жёсткий предел', report?.thresholds?.hard]] as const
   return <section className="ctx-analysis">
     <div className="ctx-analysis-head"><strong>Разбивка контекста</strong>
-      <Button size="sm" variant="ghost" busy={busy} disabled={busy || running}
-        tip={running ? 'Доступен сохранённый отчёт. Обновление возможно после хода.' : 'Запросить /context detail'}
-        onClick={() => void load(true)}>Обновить</Button></div>
+      <Button size="sm" variant="ghost" busy={busy} disabled={busy}
+        tip={running ? 'Обновить показатели текущей сессии' : 'Запросить /context detail'}
+        onClick={() => void load(!running)}>Обновить</Button></div>
     {error && <div><p role="alert">{error}</p><Button size="sm" variant="ghost" disabled={running}
       onClick={requestInChat}>Запросить отчёт в этом чате</Button></div>}
     {rows.length > 0 && total != null && <small className="muted">Доли от номинального окна · {report?.displays?.nominal ?? num.format(total)}</small>}
@@ -107,14 +108,14 @@ export function ContextAnalysis({ sessionId, model, running, requestInChat }: {
       {filtered.length ? <ul className="ctx-categories">{filtered.map((row, i) => <Category key={row.label + i}
         row={row} color={colorOf(row.label)} total={total} searching={!!query.trim()} />)}</ul> : <p>Совпадений нет.</p>}
     </>}
-    {!rows.length && !busy && !error && <p className="muted">{running ? 'Во время хода доступен только сохранённый отчёт.' : 'Подробный отчёт ещё не получен.'}</p>}
+    {!rows.length && !busy && !error && <p className="muted">Разбивка по категориям ещё не получена.</p>}
     <dl className="ctx-rows">{([
       [report?.scope === 'estimate' ? 'Оценочная загрузка' : 'Текущая загрузка', amount, null],
       ['Номинальное окно', total, report?.displays?.nominal], ['Эффективное окно', report?.effective, report?.displays?.effective],
       ['Резерв', report?.reserve, report?.displays?.reserve], [report?.scope === 'estimate' ? 'Оценочно свободно' : 'Свободно', free, null],
       ['Без разбивки', report?.unaccounted, null],
     ] as const).map(([label, amount, display]) => amount != null && <div key={label} className="ctx-stat"><dt>{label}</dt><dd className="num">{display ?? num.format(amount)}</dd></div>)}</dl>
-    {report?.partial && <p className="muted">CLI сообщил часть разбивки.</p>}
+    {report?.partial && rows.length > 0 && <p className="muted">CLI сообщил часть разбивки.</p>}
     {(limits.some(([, n]) => n != null) || report?.tier) && <details className="ctx-thresholds">
       <summary>Пороги сжатия{report?.tier && ' · ' + report.tier}</summary>
       <dl className="ctx-rows">{limits.map(([label, n], index) => n != null && <div className="ctx-stat" key={label}><dt>{label}</dt><dd className="num">{report?.displays?.[(['warn','auto','hard'] as const)[index]] ?? num.format(n)}</dd></div>)}</dl>

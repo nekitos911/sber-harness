@@ -4353,9 +4353,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * worktree whose root contains the cwd (longest prefix, a sub-folder included) and its repository; otherwise the
    * deepest registered folder.
    */
+  function sharedFolderPlacement(cwd) {
+    const root = db.workspaces.find(w => w.kind === 'root' && samePath(w.path, cwd));
+    return root && { workspaceId: root.id, worktreePath: null, system: false, branch: null };
+  }
+
   function idlePlacement(cwd, selected) {
     const system = ['chats', 'terms', 'runs'].some((d) => insidePath(path.join(store.dataDir, d), cwd));
     if (system) return { workspaceId: null, worktreePath: null, system, branch: null };
+    const shared = sharedFolderPlacement(cwd);
+    if (shared) return shared;
     const tree = git.localWorktree(cwd);
     const folders = db.workspaces.filter((w) => !w.isGit && insidePath(w.path, cwd));
     const folder = folders.sort((a, b) => b.path.length - a.path.length)[0];
@@ -4381,6 +4388,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // the harness's own folders (default chat folders, login terminal, model discovery, run files); a projects
     // folder inside the data dir (the demo's <dataDir>/projects) is an ordinary place
     if (['chats', 'terms', 'runs'].some((d) => insidePath(path.join(store.dataDir, d), cwd))) return { workspaceId: null, worktreePath: null, system: true };
+    const shared = sharedFolderPlacement(cwd);
+    if (shared) return shared;
     // A chat opened from the sidebar already names its workspace. Confirm its location before scanning unrelated repos.
     if (selected?.isGit) {
       const exact = (await worktreesOf(selected.path)).find((wt) => samePath(wt.path, cwd));

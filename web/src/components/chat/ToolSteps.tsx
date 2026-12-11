@@ -141,15 +141,7 @@ function StepDetails({ message, output, status, streams }: { message: Message; o
     : t.input
   return (
     <div className="step-details">
-      <div className="step-detail-meta">{safeToolText(t.name)} · {fullTime(message.at)}
-        {typeof directory === 'string' && <div className="mono">{safeToolText(directory)}</div>}
-      </div>
-      {command && <div>
-        <pre tabIndex={0} aria-label="Команда">{command}</pre>
-        <CopyTextButton text={command} what="команда" label="Скопировать команду" />
-      </div>}
-      {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />
-        : !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
+      {e && <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />}
       {streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
         ? <>
           {streams.stdout && <pre tabIndex={0} aria-label="Стандартный вывод">{streams.stdout}</pre>}
@@ -158,6 +150,14 @@ function StepDetails({ message, output, status, streams }: { message: Message; o
         </> : output || t.outputTruncated
         ? <ToolOutput message={message} output={output} failed={status === 'error'} />
         : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
+      <details><summary>Технические сведения</summary>
+        <div className="step-detail-meta">{safeToolText(t.name)} · {fullTime(message.at)}
+          {typeof directory === 'string' && <div className="mono">{safeToolText(directory)}</div>}
+        </div>
+        {command && <><pre tabIndex={0} aria-label="Команда">{command}</pre>
+          <CopyTextButton text={command} what="команда" label="Скопировать команду" /></>}
+        {!e && !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
+      </details>
     </div>
   )
 }
@@ -188,7 +188,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
         chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
         summary={<>
           <span className="step-icon" aria-hidden>{icon}</span>
-          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{shell && expanded ? 'Команда' : unknown && !shell ? safeToolText(t.name) : text}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>}
             <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />

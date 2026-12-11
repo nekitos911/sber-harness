@@ -91,7 +91,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       const off = m.available === false
       const sub = [off ? 'нет в последнем списке CLI' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
       out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
-        node: <span className="model-row" data-off={off || undefined}><ModelLoadDot entry={m} />{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
+        node: <span className="model-row" data-off={off || undefined}><ModelLoadDot entry={m} showLabel />{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
       if (catalogModel(id, catalog)) continue
@@ -143,7 +143,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
           placeholder="Найти модель…"
           label="Модели"
           empty="Нет моделей в каталоге агента"
-          footer={<CatalogRefresh agentId={agentId} />}
+          footer={<><small className="muted">Загрузка моделей: серая точка — нет свежих данных.</small><CatalogRefresh agentId={agentId} /></>}
         />
       </Popover>
     </>
