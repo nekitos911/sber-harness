@@ -31,6 +31,7 @@ interface Props<T extends string> {
   invalid?: boolean
   /** Shown in the trigger instead of the option label. */
   display?: ReactNode
+  triggerIcon?: ReactNode
 }
 
 const textOf = (o: Option) => o.text ?? (typeof o.label === 'string' ? o.label : String(o.value))
@@ -64,7 +65,7 @@ function OptionHint({ list, index, children }: { list: RefObject<HTMLDivElement 
 }
 
 /** Button + listbox popover: arrows, Home/End, typeahead, Enter/Space to pick, Esc to close. */
-export function Select<T extends string>({ value, options, onChange, label, description, compactHints, placeholder = 'Выберите…', size = 'md', mono, placement = 'bottom-start', className, disabled, busy, autoFocus, invalid, display }: Props<T>) {
+export function Select<T extends string>({ value, options, onChange, label, description, compactHints, placeholder = 'Выберите…', size = 'md', mono, placement = 'bottom-start', className, disabled, busy, autoFocus, invalid, display, triggerIcon }: Props<T>) {
   const [open, setOpen] = useState(false)
   const [hintSource, setHintSource] = useState<'keyboard' | 'pointer' | 'touch' | null>(null)
   const btn = useRef<HTMLButtonElement>(null)
@@ -118,9 +119,9 @@ export function Select<T extends string>({ value, options, onChange, label, desc
           }
         }}
       >
-        {sel?.icon}
+        {triggerIcon ?? <>{sel?.icon}
         <span className="select-value" data-placeholder={!sel || undefined}>{display ?? (sel ? sel.label : placeholder)}</span>
-        <ChevronDown className="select-chev" aria-hidden />
+        <ChevronDown className="select-chev" aria-hidden /></>}
       </button>
       {description && <span className="sr-only" id={`${id}-description`}>{description}</span>}
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} matchWidth role="presentation" initialFocus={list}>

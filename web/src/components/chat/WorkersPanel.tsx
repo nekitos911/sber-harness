@@ -1,16 +1,18 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, ChevronUp, Clipboard, FolderGit2, SquareTerminal, Users, X } from 'lucide-react'
-import { openSession, openWorktree, useStore } from '../../store'
+import { openSession, openWorktree, showPanel, useStore } from '../../store'
+import { PlanProgress } from '../PlanProgress'
+import { workerName, workerPlan } from '../../lib/workerName'
 import { ensureMessages } from '../../ws'
-import { basename, fullTime, plural } from '../../lib/format'
+import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
-import { sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import { sessionVisualState, STATE_LABEL, teamProgress } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
-import { mcpParts, toolKind } from '../../lib/toolRun'
+import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import type { Session, SubAgent } from '../../types'
 import { copy } from '../WorktreeMenu'
-import { StatusIcon, SubStateIcon, subStateLabel } from '../bits'
+import { StatusIcon, SubStateIcon, statusText, subStateLabel } from '../bits'
 import { Button, IconButton, Popover } from '../ui'
 
 const CURRENT_SUBAGENT = new Set(['queued', 'working', 'restarting', 'compacting', 'waiting', 'blocked', 'unverifiable'])
@@ -21,25 +23,34 @@ interface Owner extends BackgroundActivity {
 }
 
 type Panel = 'workers' | 'commands'
-type Team = { workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState> }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
+type Team = { summary: string; workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState>; starting: boolean; queued: boolean }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
 
 const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
 
 /** The right inspector keeps the history. These controls show current activity even when it is open. */
-export function WorkersPanel({ sessionId }: { sessionId: string }) {
+export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionId: string }) {
   const teamKey = useStore((state) => {
     const { live, done } = dockRows(state.sessions, sessionId)
     const own = state.sessions.find((s) => s.id === sessionId)
-    const workers = [...live, ...done.filter((s) => workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
-      .map(({ s, indent }) => ({ id: s.id, indent, state: workerActivityState(s) })).filter(({ state }) => state !== 'inactive')
+    const workers = [...live, ...done.filter((s) => s.executionQueued || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
+      .filter(({ s }) => !s.archived)
+      .map(({ s, indent }) => ({ id: s.id, indent, state: workerActivityState(s), starting: s.phase === 'starting', queued: !!(s.executionQueued || s.startWait) }))
+      .filter(({ state, queued }) => queued || state !== 'inactive')
     const family = [...live.map(({ s }) => s), ...done].filter((s) => !s.archived)
     const sources = [...(own && !own.archived ? [own] : []), ...family]
       .filter((s) => hasCurrentTurn(s) || s.bgShells?.length)
       .map((s) => s.id)
-    return JSON.stringify({ workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources })
+    return JSON.stringify({ summary: teamProgress([...live.map(row => row.s), ...done], own?.orchestrationPlan).summary, workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources })
   })
-  const { workers, family, sources } = useMemo(() => JSON.parse(teamKey) as Team, [teamKey])
+  const { workers: allWorkers, family, sources, summary } = useMemo(() => JSON.parse(teamKey) as Team, [teamKey])
   const connected = useStore((s) => s.conn === 'open')
+  const owner = useStore(s => s.sessions.find(session => session.id === sessionId))
+  const plan = owner?.orchestrationPlan
+  const workers = useMemo(() => {
+    if (!plan) return allWorkers
+    const represented = new Set(plan.nodes.map(n => n.sessionId))
+    return allWorkers.filter(w => !represented.has(w.id))
+  }, [plan, allWorkers])
   const sub = useStore((s) => s.subagents[sessionId]?.items ?? EMPTY_ITEMS)
   const internal = useMemo(() => standaloneRegistryAgents(sub, family).filter((a) => CURRENT_SUBAGENT.has(a.state)), [sub, family])
   const commandKey = useStore((s) => {
@@ -68,17 +79,19 @@ export function WorkersPanel({ sessionId }: { sessionId: string }) {
   const toggle = (next: Panel) => { setPanel(panel === next ? null : next); setSelected(null); returnTo.current = null }
   const workerCount = workers.length + internal.length
   const commandCount = commands.length || (selected ? 1 : 0)
-  const runningWorkers = connected ? workers.filter((w) => w.state === 'active').length : 0
+  const runningWorkers = connected ? workers.filter((w) => w.state === 'active').length + internal.filter(a => a.state === 'working').length : 0
   const waitingWorkers = workers.filter((w) => w.state === 'waiting').length + internal.filter((a) => ['waiting', 'blocked'].includes(a.state)).length
   const lostWorkers = workers.filter((w) => w.state === 'lost').length
-  const unknownWorkers = workerCount - runningWorkers - waitingWorkers - lostWorkers
+  const startingWorkers = workers.filter((w) => w.starting && !w.queued && w.state === 'unknown').length
+  const queuedWorkers = workers.filter((w) => w.queued && (w.state === 'unknown' || w.state === 'inactive')).length
+  const unknownWorkers = workerCount - runningWorkers - waitingWorkers - lostWorkers - startingWorkers - queuedWorkers
   const runningCommands = connected ? commands.filter((c) => backgroundActivityRunning(c, activityNow)).length : 0
   const unknownCommands = commands.length - runningCommands
   const workerLabel = runningWorkers ? `Работают · ${runningWorkers}` : `Исполнители · ${workerCount}`
   const commandLabel = runningCommands
-    ? `${runningCommands === 1 ? 'Выполняется' : 'Выполняются'} ${runningCommands} ${plural(runningCommands, 'команда', 'команды', 'команд')}`
-    : `Фоновые команды · ${commandCount}`
-  const workerNotes = [waitingWorkers && `Ждут · ${waitingWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
+    ? `Фоновые процессы · ${runningCommands} ${runningCommands === 1 ? 'выполняется' : 'выполняются'}`
+    : `Фоновые процессы · ${commandCount}`
+  const workerNotes = [summary, waitingWorkers && `Ждут · ${waitingWorkers}`, startingWorkers && `Запуск · ${startingWorkers}`, queuedWorkers && `В очереди · ${queuedWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
   const commandNotes = unknownCommands ? `Не подтверждены · ${unknownCommands}` : ''
   const rowId = (row: Owner) => `${baseId}-${row.owner}-${row.id}`
 
@@ -97,18 +110,25 @@ export function WorkersPanel({ sessionId }: { sessionId: string }) {
     }
   }, [selected])
 
-  if (!workerCount && !commandCount) return null
+  const onlyHelper = !plan && !internal.length && family.length === 1 ? family[0] : undefined
+  if (!plan && !commandCount && !workerCount && !summary && !onlyHelper) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата">
-      {workerCount > 0 && (
+      {plan && <PlanProgress plan={plan} live title={owner?.title} />}
+      {onlyHelper && <SingleHelper id={onlyHelper.id} />}
+      {!onlyHelper && workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
           icon={<Users aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'workers'}
-          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} onClick={() => toggle('workers')}>
+          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} tip={workerNotes || undefined} onClick={() => toggle('workers')}>
           {runningWorkers > 0 && <span className="chat-activity-live" aria-hidden />}
           <span>{workerLabel}</span>{workerNotes && <span className="chat-activity-counts">{workerNotes}</span>}
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
+      {!plan && !onlyHelper && !workerCount && !!summary && <Button size="sm" variant="ghost" className="chat-activity-toggle"
+        tip={workerNotes || undefined} icon={<Users aria-hidden />} onClick={() => showPanel('overview')}>
+        <span>Команда</span><span className="chat-activity-counts">{workerNotes}</span>
+      </Button>}
       {commandCount > 0 && (
         <Button ref={commandsButton} size="sm" variant="ghost" className="chat-activity-toggle"
           icon={<SquareTerminal aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'commands'}
@@ -139,6 +159,17 @@ export function WorkersPanel({ sessionId }: { sessionId: string }) {
       </Popover>
     </div>
   )
+})
+
+function SingleHelper({ id }: { id: string }) {
+  const session = useStore(st => st.sessions.find(s => s.id === id))
+  const plan = useStore(st => workerPlan(session, st.sessions))
+  if (!session) return null
+  const name = workerName(session, plan)
+  return <Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<StatusIcon session={session} />}
+    aria-label={`Открыть чат «${name.primary}»`} onClick={() => openSession(id)} tip={session.worktreePath || session.cwd}>
+    <span>{name.primary}</span><span className="muted">{session.virtual ? 'Наблюдение' : ROLE[session.role]} · {statusText(session)}</span>
+  </Button>
 }
 
 function useCommandClock(commands: Owner[]) {
@@ -156,13 +187,13 @@ function useCommandClock(commands: Owner[]) {
 const toolLabel = (name: string) => toolKind(name) === 'mcp' ? mcpParts(name).filter(Boolean).join(' / ') : name
 
 function workerState(s: Session, tool: string, connected: boolean): string {
+  const state = sessionVisualState(s)
+  if (state === 'queued' || state === 'starting') return state === 'queued' && s.startWait ? `В очереди на запуск: ${s.startWait}` : STATE_LABEL[state]
   const live = s.workerLiveness?.state
   if (live === 'lost') return 'Попытка прервана'
   if (live === 'unverifiable') return 'Процесс не подтверждён'
   if (live === 'settled') return 'Попытка завершена'
   if (s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'Ждёт координатора'
-  const state = sessionVisualState(s)
-  if (state === 'starting') return s.startWait ? `В очереди на запуск: ${s.startWait}` : STATE_LABEL[state]
   if (state === 'running') return tool ? `Последнее действие: ${toolLabel(tool)}`
     : connected && workerActivityState(s) === 'active' ? STATE_LABEL[state] : 'Процесс не подтверждён'
   return STATE_LABEL[state]
@@ -175,12 +206,14 @@ const AgentRow = memo(function AgentRow({ id, indent, connected }: { id: string;
 
 function AgentRowView({ session: s, indent, connected }: { session: Session; indent: number; connected: boolean }) {
   const tool = useCurrentTool(s)
-  const title = s.title || s.id
+  const plan = useStore(st => workerPlan(s, st.sessions))
+  const title = workerName(s, plan).primary || s.id
   const tree = s.worktreePath
   const status = workerState(s, tool, connected)
   const model = sidebarModel(s)
   const activity = workerActivityState(s)
-  const uncertain = activity === 'unknown' || (!connected && activity === 'active')
+  const starting = s.phase === 'starting' || !!(s.executionQueued || s.startWait)
+  const uncertain = !starting && (activity === 'unknown' || (!connected && activity === 'active'))
   const icon = s.workerLiveness?.state === 'lost' ? <SubStateIcon state="interrupted" />
     : s.workerLiveness?.state === 'settled' ? <SubStateIcon state="done" />
       : uncertain ? <SubStateIcon state="unverifiable" /> : <StatusIcon session={s} />
@@ -188,11 +221,12 @@ function AgentRowView({ session: s, indent, connected }: { session: Session; ind
   return (
     <li className={`chat-activity-row chat-activity-depth-${Math.min(indent, 3)}`}>
       <button type="button" className="chat-activity-entry" aria-label={`Открыть чат «${title}»`}
-        aria-description={`${modelName}. ${status}`} onClick={() => openSession(s.id)}>
+        aria-description={[ROLE[s.role], modelName, status].filter(Boolean).join('. ')} onClick={() => openSession(s.id)}>
         {icon}
         <span className="chat-activity-text">
           <strong className="ellipsis" data-tip={title} data-tip-trunc>{title}</strong>
           <span className="chat-activity-meta">
+            {s.role && <span>{ROLE[s.role]}</span>}
             <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
             <span className="ellipsis" data-tip={status} data-tip-trunc>{status}</span>
             {tree && <span className="ellipsis" data-tip={tree}>{basename(tree)}</span>}
@@ -236,11 +270,11 @@ function CommandRow({ id, command, running, select }: { id: string; command: Own
   const source = sourceName(owner, command.owner)
   return (
     <li className="chat-activity-row">
-      <button type="button" id={id} className="chat-activity-entry" aria-label={`Посмотреть команду: ${command.label}`}
+      <button type="button" id={id} className="chat-activity-entry" aria-label={`Посмотреть команду: ${safeToolText(command.label)}`}
         aria-description={`${source}. ${status}`} onClick={select}>
         <SquareTerminal aria-hidden />
         <span className="chat-activity-text">
-          <span className="mono ellipsis" data-tip={command.label} data-tip-trunc>{command.label}</span>
+          <span className="mono ellipsis" data-tip={safeToolText(command.label)} data-tip-trunc>{safeToolText(command.label)}</span>
           <span className="chat-activity-meta"><span className="ellipsis" data-tip={source} data-tip-trunc>{source}</span><span>{status}</span></span>
         </span>
       </button>
@@ -278,8 +312,8 @@ function CommandView({ command, backButton, running, back, close }: {
       {details?.invocation ? (
         <div className="chat-command-argv">
           {details.kind === 'argv' && <span className="muted">Аргументы запуска</span>}
-          <pre tabIndex={0} aria-label="Запуск команды">{details.invocation}</pre>
-          <Button size="sm" variant="ghost" icon={<Clipboard aria-hidden />} onClick={() => copy(details.invocation, 'команда')}>Копировать</Button>
+          <pre tabIndex={0} aria-label="Запуск команды">{safeToolText(details.invocation)}</pre>
+          <Button size="sm" variant="ghost" icon={<Clipboard aria-hidden />} onClick={() => copy(safeToolText(details.invocation), 'команда')}>Копировать</Button>
         </div>
       ) : <p className="muted">Точный запуск неизвестен.</p>}
       <div className="chat-command-info muted">
@@ -291,7 +325,7 @@ function CommandView({ command, backButton, running, back, close }: {
       </div>
       {details?.output.trim() ? <div>
         <strong>Последние строки вывода</strong>
-        <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{details.output}</pre>
+        <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{safeToolText(details.output)}</pre>
       </div> : <p className="muted">Вывода пока нет.</p>}
     </section>
   )

@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 export const CODE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export const effectiveTransport = (agent) => (agent?.transport ?? agent?.defaultTransport) === 'acp' ? 'acp' : 'headless';
+export const ACP_POOL_DEFAULTS = { acpMaxLoaded: 8, acpMaxWarm: 2 };
+export function validAcpLimit(key, value) {
+  return Number.isInteger(value) && value >= (key === 'acpMaxLoaded' ? 1 : 0) && value <= 50;
+}
 
 /**
  * The harness version a person sees in the status bar: the package version `npm run build` bumps, plus the build
@@ -75,9 +79,15 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.dataDir = path.resolve(root, expandHome(dataDir || cfg.dataDir || './data'));
   cfg.host ||= '127.0.0.1';
   cfg.agents ||= {};
-  for (const profile of Object.values(cfg.agents)) {
+  for (const [id, profile] of Object.entries(cfg.agents)) {
     if (profile?.launcher === 'gigacode') profile.maxStarting ??= 2;
     if (profile) {
+      const idleMin = 'acpIdleMin' in profile ? profile.acpIdleMin : profile.acpIdleTimeoutMin;
+      profile.acpIdleMin = idleMin === undefined ? 30 : idleMin ?? 0;
+      for (const [key, fallback] of Object.entries(ACP_POOL_DEFAULTS)) {
+        if (profile[key] === undefined) profile[key] = fallback;
+        if (!validAcpLimit(key, profile[key])) throw new Error(`agents.${id}.${key}: недопустимый лимит ACP`);
+      }
       // Old active chats without transport evidence used the pre-ACP default unless explicitly configured.
       profile.legacyTransport = effectiveTransport({ transport: profile.transport });
       profile.transport = effectiveTransport(profile);
@@ -94,7 +104,7 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.terminal = { autoRespawn: true, ...cfg.terminal };
   cfg.recovery = { autoResume: false, message: 'Был перезапуск, твой предыдущий ход прервался. Продолжи с того места, где остановился — сначала проверь текущее состояние рабочего дерева.', ...cfg.recovery };
   cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1,
-    strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: 4, maxWorkersPerTask: 3, ...cfg.orchestration };
+    strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: 4, maxWorkersPerTask: 3, maxConcurrentChecks: 1, minFreeMemoryMiB: 0, ...cfg.orchestration };
   cfg.orchestration.review = { grade: 'review', maxRounds: 2, agent: null, ...cfg.orchestration.review };
   cfg.board = {
     columns: [

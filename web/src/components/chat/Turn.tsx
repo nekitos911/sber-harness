@@ -1,41 +1,54 @@
-import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { Check, ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { memo, useContext, useMemo, useRef, useState } from 'react'
+import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
-import { toast, useFeature } from '../../store'
+import { toast, useFeature, useStore } from '../../store'
 import { openFile, REVEAL } from '../WorktreeMenu'
-import { basename, normPath, plural } from '../../lib/format'
-import { fileEdit, summarizeInput, toPerson } from '../../lib/toolcall'
+import { basename, fullTime, normPath, plural } from '../../lib/format'
+import { fileEdit, toPerson } from '../../lib/toolcall'
 import { useElapsed } from '../../lib/live'
+import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
 import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
 import { DiffLines } from '../DiffLines'
 import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
 import { isSubagentTool } from './SubagentCard'
-import { longDur, RunImages, StepList } from './ToolSteps'
-import { isChatTechnicalNote, safeToolInput, safeToolText, shellCommand, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
-import { compactionModelNote, type quietCompactionTurns } from './contextCompaction'
+import { BackgroundShellStep, ChatModeContext, type ChatMode, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
+import { isChatTechnicalNote, missingToolResult, safeToolText, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { compactionModelNote, isContextCompacting, type quietCompactionTurns } from './contextCompaction'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
   | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number } // until: when a thought ended; count: a repeated ⚠
+  | { kind: 'technical'; key: string; msgs: Message[] }
+  | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
   | { kind: 'tools'; key: string; msgs: Message[] }
   | { kind: 'head'; key: string; start: number; end: number | null }
   | { kind: 'files'; key: string; msgs: Message[] }
   | { kind: 'new'; key: string }
   | { kind: 'compacted'; key: string }
 
-const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !m.tool.bgShell && !isSubagentTool(m.tool) && !toPerson(m.tool)
+const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool) && !toPerson(m.tool)
+
+// Keep actionable notices visible even when the provider tagged them as routine metadata.
+const routineNote = (m: Message) => isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
+  m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
 
 /**
  * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
-export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression']): Item[] {
-  const list = messages.filter(m => !isChatTechnicalNote(m) &&
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
+  const list = messages.filter(m => (mode !== 'normal' || !routineNote(m)) &&
     (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action))
   const out: Item[] = []
+  const turns = new Map<number, Message[]>()
+  for (const message of list) {
+    const turn = turns.get(message.turn)
+    if (turn) turn.push(message)
+    else turns.set(message.turn, [message])
+  }
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
   for (let i = 0; i < list.length; i++) {
@@ -45,32 +58,34 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     if (m.kind === 'system' && compact && compactionModelNote(m)) continue
     if (m.kind === 'user' && m.answerTo) continue
     if (m.kind === 'system' && m.text.trim().startsWith('⚠')) {
-      const seen = warnings.get(m.text.trim())
+      const seen = warnings.get(`${m.turn}|${m.text.trim()}`)
       if (seen) { seen.count = (seen.count ?? 1) + 1; continue }
     }
     const prev = list[i - 1]
-    const next = list[i + 1]
     if (!compact && !newDone && m.at > newSince! && m.kind !== 'user') { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
     // Turn header right after the turn's user message(s), when the turn's start is on this page.
-    if (!compact && m.kind !== 'user' && prev?.kind === 'user' && prev.deliveryVia !== 'mcp' && prev.turn === m.turn) {
+    if (mode === 'diagnostic' && !compact && m.kind !== 'user' && prev?.kind === 'user' && prev.deliveryVia !== 'mcp' && prev.turn === m.turn) {
       out.push(...head(list, i - 1, runningTurn, lastActivity))
     }
-    if (isGroupable(m)) {
-      // A run: tool calls of one turn in a row, with the thoughts between them (not a thought that ends it).
-      const run = [m]
-      let j = i + 1
-      for (;;) {
-        let k = j
-        while (k < list.length && list[k].kind === 'thought' && list[k].turn === m.turn) k++
-        if (k >= list.length || !isGroupable(list[k]) || list[k].turn !== m.turn) break
-        run.push(...list.slice(j, k + 1))
-        j = k + 1
-      }
-      i = j - 1
-      out.push(run.length > 1 ? { kind: 'tools', key: `tools-${m.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
+    if (routineNote(m)) {
+      const first = i
+      while (list[i + 1]?.turn === m.turn && routineNote(list[i + 1])) i++
+      out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
+    } else if (isGroupable(m)) {
+      // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.
+      const start = i
+      while (list[i + 1]?.turn === m.turn && isGroupable(list[i + 1])) i++
+      const run = list.slice(start, i + 1)
+      out.push(run.length > 1 || toolKind(m.tool!.name) !== 'edit'
+        ? { kind: 'tools', key: `tools-${m.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
+    } else if (m.kind === 'thought') {
+      const first = i
+      while (list[i + 1]?.kind === 'thought' && list[i + 1].turn === m.turn) i++
+      out.push({ kind: 'thoughts', key: m.id, msgs: list.slice(first, i + 1),
+        until: list[i + 1]?.at ?? (m.turn === runningTurn ? null : list[i].at) })
     } else {
-      const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m, until: m.kind === 'thought' ? (next ? next.at : m.turn === runningTurn ? null : m.at) : undefined }
-      if (m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(m.text.trim(), item)
+      const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m }
+      if (m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)
       if (compact?.request === m && !compact.hasOutcome && m.turn !== runningTurn
         && (m.deliveryState === 'completed' || (compression?.turn === m.turn && compression.state === 'completed'))) {
@@ -79,15 +94,10 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     }
     const after = list[i + 1]
     const turnEnds = !after || after.turn !== list[i].turn
-    if (turnEnds && list[i].turn !== runningTurn) {
-      const turn = list.filter((x) => x.turn === list[i].turn)
-      if (turn.some((x) => x.kind === 'tool' && x.tool?.status !== 'error' && fileEdit(x.tool?.input))) out.push({ kind: 'files', key: `files-${list[i].id}`, msgs: turn })
+    if (turnEnds) {
+      const turn = turns.get(list[i].turn)!
+      if (turn.some((x) => x.kind === 'tool' && x.tool?.status === 'ok' && fileEdit(x.tool.input))) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
     }
-  }
-  // A running turn with only the user's message so far still shows its clock.
-  const last = list[list.length - 1]
-  if (last?.kind === 'user' && last.deliveryVia !== 'mcp' && last.turn === runningTurn && !quiet.has(last.turn)) {
-    out.push(...head(list, list.length - 1, runningTurn, lastActivity))
   }
   return out
 }
@@ -104,9 +114,22 @@ function head(list: Message[], userIdx: number, runningTurn: number | null, last
   while (end + 1 < list.length && list[end + 1].turn === u.turn) end++
   const start = list[first].at
   if (u.imported) return [] // a recorded CLI chat: its timing is not this harness's
-  if (u.turn === runningTurn) return [{ kind: 'head', key: `head-${u.id}`, start, end: null }]
+  if (u.turn === runningTurn) return []
   const stop = end === list.length - 1 ? Math.max(list[end].at, lastActivity) : list[end].at
   return stop - start >= 1000 ? [{ kind: 'head', key: `head-${u.id}`, start, end: stop }] : []
+}
+
+export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
+  const [open, setOpen] = useState(!!reveal)
+  const [previous, setPrevious] = useState(reveal)
+  if (previous !== reveal) { setPrevious(reveal); if (reveal) setOpen(true) }
+  return <div data-mid={msgs[0].id}><Disclosure className="msg tool tool-run" open={open} onToggle={setOpen}
+    chevron="end" summary={<><Wrench aria-hidden />Служебные события <span className="num muted">{msgs.length}</span></>}>
+    {msgs.map((m) => <div key={m.id} data-mid={m.id} className="step-details">
+      <span className="step-detail-meta">{fullTime(m.at)}{diagnostic && ` · ${m.systemInfo ?? m.kind} · ${m.id}`}</span>
+      <pre tabIndex={0}>{safeToolText(m.text)}</pre>
+    </div>)}
+  </Disclosure></div>
 }
 
 /** «Работает 14 с» while the turn runs, «Работал 1 мин 20 с» after. */
@@ -117,20 +140,39 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 
 // ---------- tool runs ----------
 
-/** Consecutive tool calls (and the thoughts between them) as one line; expanding lists every step in order. */
+/** A collapsed group keeps every consecutive tool call accessible in its original order. */
 function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd: string; live: boolean; fresh?: boolean; reveal?: { id: string } | null }) {
-  const [open, setOpen] = useState(!!reveal)
+  const mode = useContext(ChatModeContext)
+  const [open, setOpen] = useState(!!reveal || (mode !== 'normal' && msgs.length > 1) || mode === 'diagnostic')
   const [previous, setPrevious] = useState(reveal)
   if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
-  const tools = msgs.filter((m) => m.tool)
-  const running = tools.some((m) => m.tool!.status === 'running')
-  const failed = tools.filter((m) => toolStatus(m.tool!) === 'error').length
+  const connected = useStore((s) => s.conn === 'open')
+  const { tools, pendingShells, liveCalls, failed, uncertain, cancelled, summary } = useMemo(() => {
+    const tools = msgs.filter((m) => m.tool)
+    const shells = tools.flatMap((m) => m.tool?.bgShell ? [m.tool.bgShell] : [])
+    const foreground = tools.filter((m) => !m.tool!.bgShell)
+    return {
+      tools, pendingShells: shells.filter((s) => s.state === 'running'),
+      liveCalls: live ? foreground.filter((m) => m.tool!.status === 'running').length : 0,
+      failed: foreground.filter((m) => !missingToolResult(m.tool!, live) && toolStatus(m.tool!) === 'error').length +
+        shells.filter((s) => s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0)).length,
+      uncertain: foreground.filter((m) => missingToolResult(m.tool!, live)).length + shells.filter((s) => s.state === 'lost').length,
+      cancelled: shells.some((s) => ['killed', 'cancelled', 'canceled'].includes(s.state)),
+      summary: toolRunSummary(tools, live, cwd, true),
+    }
+  }, [msgs, live, cwd])
+  const now = Date.now()
+  const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
+  useElapsed(now, verified > 0)
+  const active = verified + liveCalls
+  const running = active > 0
+  const unknown = uncertain + pendingShells.length - verified
   const Icon = shellOnly(tools) ? SquareTerminal : Wrench
-  const last = running ? tools.findLast((m) => m.tool!.status === 'running' && toolKind(m.tool!.name) === 'shell')?.tool : null
-  const preview = last && !open ? shellCommand(last.input) : ''
+  const firstOpen = useRef(false)
+  if (msgs.length === 1) firstOpen.current = open
   return (
     <div className="tool-run-wrap" data-mid={msgs[0].id} data-enter={fresh || undefined}>
-      <Disclosure
+      {msgs.length === 1 && msgs[0].tool?.bgShell ? <BackgroundShellStep message={msgs[0]} reveal={reveal?.id} /> : msgs.length === 1 ? <ToolStep m={msgs[0]} standalone live={live} open={open} onToggle={setOpen} /> : <Disclosure
         className="msg tool tool-run"
         open={open}
         onToggle={setOpen}
@@ -138,15 +180,20 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
         summary={<>
           <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
           <span className="tool-run-overview">
-            <span className="tool-run-text">{toolRunSummary(tools, running, cwd)}</span>
-            {failed > 0 && <span className="tool-run-fail">С ошибками: {failed}</span>}
+            <span className="tool-run-text">{tools.length} {plural(tools.length, 'операция', 'операции', 'операций')}</span>
           </span>
-          {preview && <span className="tool-run-preview step-command">{preview}</span>}
-          {!running && !failed && <Check className="step-check" aria-label="Вызовы завершены" />}
+          <span className="step-meta">
+            {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
+            {liveCalls > 0 && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
+            {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
+            {failed > 0 && <OperationStatus state="error" label={`${failed} ${plural(failed, 'ошибка', 'ошибки', 'ошибок')}`} />}
+            {!running && !failed && !unknown && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
+          </span>
         </>}
       >
-        <StepList msgs={msgs} live={live} />
-      </Disclosure>
+        <small className="tool-run-breakdown muted">{summary}</small>
+        <StepList msgs={msgs} live={live} firstOpen={firstOpen.current} reveal={reveal?.id} />
+      </Disclosure>}
       <RunImages msgs={tools} cwd={cwd} />
     </div>
   )
@@ -165,7 +212,7 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const files = useMemo(() => {
     const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }>()
     for (const m of msgs) {
-      const e = m.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
+      const e = m.kind === 'tool' && m.tool?.status === 'ok' ? fileEdit(m.tool.input) : null
       if (!e || SERVICE_FILE.test(e.file)) continue
       const key = toolFileKey(e.file, cwd)
       const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [], refs: [] }
@@ -189,9 +236,10 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
       <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <ChevronRight className="chev" aria-hidden />
-        Изменено {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}
+        <FileText className="chev-static" aria-hidden />
+        Изменения за ход · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}
         <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>
+        <ChevronRight className="chev" aria-hidden />
       </button>
       {open && <>
         {files.length > 8 && <input className="input turn-file-search" type="search" aria-label="Найти изменённый файл" placeholder="Имя или путь файла" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(8) }} />}
@@ -261,8 +309,9 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
-      const args = toolKind(t.name) === 'mcp' ? safeToolInput(t.input) : safeToolText(summarizeInput(t.input))
-      return { text: `Выполняет: ${t.name} ${args}`.slice(0, 140), tool: true }
+      const kind = toolKind(t.name)
+      const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
+      return { text: labels[kind], tool: true }
     }
   }
   const last = list[list.length - 1]
@@ -277,61 +326,47 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   return { text: 'Работает…' }
 }
 
-/** The running turn's latest thought with text (null when the CLI sent none). */
-function lastThought(list: Message[]): Message | null {
-  const turn = list.length ? list[list.length - 1].turn : -1
-  for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) if (list[i].kind === 'thought' && list[i].text.trim()) return list[i]
-  return null
-}
-
-/** Bottom line while the agent works: spinner, activity, and «последнее событие 40 с назад» once it goes quiet. */
-export function ActivityLine({ session, list, starting, onCurrentPage }: { session: Session; list: Message[]; starting: string; onCurrentPage: boolean }) {
-  const lastEvent = session.lastEventAt ?? (list.length ? Math.max(list[list.length - 1].at, session.lastActivityAt) : session.lastActivityAt)
-  const quiet = useElapsed(lastEvent, true)
-  const [open, setOpen] = useState(false) // «Думает» unfolded
-  if (session.waitingFor === 'answer' && session.openQuestionCount) return null
-  if (session.waitingFor === 'answer' || session.waitingFor === 'permission') {
-    const Icon = session.waitingFor === 'answer' ? CircleHelp : ShieldAlert
-    // the card may have scrolled far up while the agent kept writing: this line takes you to it
-    const jump = (e: MouseEvent) => {
-      const cards = e.currentTarget.closest('.chat')?.querySelectorAll<HTMLElement>('section.perm-card, .ask-dock')
-      const card = cards?.[cards.length - 1]
-      if (!card) return
-      card.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      card.dataset.flash = ''
-      window.setTimeout(() => { delete card.dataset.flash }, 1200)
-      card.querySelector<HTMLElement>('button, input')?.focus({ preventScroll: true })
-    }
-    return (
-      <div className="chat-working chat-waiting" role="status">
-        <button type="button" className="working-toggle" onClick={jump}>
-          <Icon aria-hidden />{session.waitingFor === 'answer' ? 'Ждёт вашего ответа: показать вопрос' : 'Ждёт вашего разрешения: показать запрос'}
-        </button>
-      </div>
-    )
-  }
-  const act = starting ? { text: starting } : activityOf(list, session.lastEventKind, quiet * 1000)
-  // A finished answer is not news for half a minute; after that silence is worth saying.
-  const showQuiet = !starting && quiet > (act.closing ? 30 : 20)
-  if (act.tool && onCurrentPage) return showQuiet
-    ? <div className="muted num" role="status">Последнее событие {dur(quiet * 1000)} назад</div>
-    : null
-  // «Думает» opens the turn's latest thought, live, when the CLI sends its reasoning at all
-  const thinking = act.text === 'Думает'
-  const thought = thinking ? lastThought(list) : null
-  return (
-    <>
-      <div className="chat-working" data-closing={act.closing || undefined} role="status">
-        <LoaderCircle className="spinner" aria-hidden />
-        {thought
-          ? <button type="button" className="working-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>{act.text}<ChevronRight className="chev" aria-hidden /></button>
-          : <span className="ellipsis">{act.text}</span>}
-        {showQuiet && <span className="muted num nowrap">· последнее событие {dur(quiet * 1000)} назад</span>}
-        {thinking && !thought && quiet > 10 && <span className="muted nowrap">· агент не присылает ход мыслей</span>}
-      </div>
-      {thought && open && <div className="thought-text working-thought">{thought.text}</div>}
-    </>
-  )
+export function ActivityLine({ session, list, waitingTeam }: { session: Session; list: Message[]; waitingTeam?: string }) {
+  const connected = useStore((s) => s.conn === 'open')
+  const refs = useStore(st => st.transcripts[session.id]?.refs)
+  const watched = useMemo(() => session.bgShells?.length ? backgroundActivity(list, refs ?? [], session.bgShells, false) : [],
+    [list, refs, session.bgShells])
+  const lastEvent = session.lastEventAt ?? list.at(-1)?.at ?? session.lastActivityAt
+  const running = session.status === 'running'
+  const turn = session.turnCount ?? list.at(-1)?.turn
+  const started = session.turnStartedAt ?? list.find((m) => m.turn === turn && m.kind === 'user' && m.deliveryVia !== 'mcp')?.at
+  const elapsed = useElapsed(started ?? lastEvent, running || watched.length > 0)
+  const verified = connected ? watched.filter(command => backgroundActivityRunning(command, Date.now())).length : 0
+  const passive = !running && !session.waitingFor && !session.executionQueued && !session.startWait && !session.stopping
+  const plan = session.orchestrationPlan
+  const collectingResults = running && plan?.nodes.length && plan.nodes.every(node => node.state === 'accepted') &&
+    list.some(m => m.turn === turn && m.from === 'harness' && m.clientMessageId === `plan-summary-${plan.id}-${plan.revision}`)
+  const idleLabel = verified ? `Ход завершён · в фоне ${verified} ${plural(verified, 'команда', 'команды', 'команд')}`
+    : session.bgShells?.length ? 'Ход завершён · состояние фоновых команд уточняется' : waitingTeam
+  const quiet = Math.max(0, Math.round((Date.now() - lastEvent) / 1000))
+  const waiting = session.waitingFor === 'answer' || session.waitingFor === 'permission'
+  const unverified = !connected || session.workerLiveness?.state === 'unverifiable' || session.workerLiveness?.state === 'lost'
+  const starting = session.phase === 'starting'
+  const queued = session.executionQueued || session.startWait
+  const pastText = quiet > 3
+  const activity = useMemo(() => activityOf(list, session.lastEventKind, pastText ? 4000 : 0), [list, session.lastEventKind, pastText])
+  const text = passive && idleLabel ? idleLabel : session.stopping ? 'Останавливается'
+    : queued ? 'Ждёт запуска'
+      : session.waitingFor === 'auth' || session.phase === 'auth' ? 'Ждёт входа в CLI'
+        : waiting ? session.waitingFor === 'answer' ? 'Ждёт ответа' : 'Ждёт разрешения'
+          : isContextCompacting(session) ? 'Сжимает контекст'
+            : unverified ? 'Состояние процесса не подтверждено'
+              : starting ? 'Запуск агента'
+                : session.turnClosing ? 'Завершает ход' : session.stalled && !activity.tool ? 'Нет нового вывода'
+                  : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты' : activity.text
+  const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle
+  const showQuiet = running && !starting && quiet > 20
+  return <div className="chat-working chat-current-activity">
+    <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
+    <span className="ellipsis" role="status">{text}</span>
+    {showQuiet && <span className="chat-quiet muted ellipsis">Последнее событие {dur(quiet * 1000)} назад</span>}
+    {running && started !== undefined && <span className="chat-turn-elapsed num" title="Время текущего хода">{longDur(elapsed * 1000)}</span>}
+  </div>
 }
 
 /** The server marked the run stalled: say so plainly, offer to wait or stop. */
@@ -343,7 +378,7 @@ export function StallBanner({ session }: { session: Session }) {
   return (
     <div className="chat-alert chat-stall" role="alert">
       <TriangleAlert aria-hidden />
-      <span>Нет вывода {dur(sec * 1000)}. Процесс жив, но молчит.</span>
+      <span>Нет вывода {dur(sec * 1000)}. {session.workerLiveness?.state === 'verified_running' ? 'Процесс работает.' : 'Состояние процесса не подтверждено.'}</span>
       <span className="grow" />
       <button type="button" className="btn btn-sm" onClick={() => setDismissed(since)}>Подождать</button>
       <StopSessionButton sessionId={session.id} danger />

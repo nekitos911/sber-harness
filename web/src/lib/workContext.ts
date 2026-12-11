@@ -1,0 +1,39 @@
+import type { Session, Workspace, Worktree } from '../types'
+
+export function worktreeCaption(wt: Worktree) {
+  const label = wt.meta?.label
+  if (label && label !== wt.generatedLabel) return label
+  return wt.branch || (wt.generatedLabel ? 'Отдельная рабочая копия' : wt.path.split(/[\\/]/).filter(Boolean).at(-1)) || wt.path
+}
+export function wtKey(cwd: string): string {
+  const windows = /^[a-z]:[/\\]|^\\\\|^\/\//i.test(cwd)
+  const key = windows ? cwd.replaceAll('\\', '/').toLowerCase() : cwd
+  return key.replace(/\/+$/, '') || '/'
+}
+
+export function containingWorktree(cwd: string, paths: string[]): string | null {
+  const here = wtKey(cwd)
+  let best: string | null = null
+  for (const path of paths) {
+    const key = wtKey(path)
+    if ((here === key || here.startsWith(key === '/' ? key : key + '/')) && (!best || key.length > wtKey(best).length)) best = path
+  }
+  return best
+}
+
+/** Git placement and team membership have different lifetimes; this lookup only identifies the physical copy. */
+export function chatLocation(session: Pick<Session, 'cwd' | 'worktreePath' | 'worktreeKind' | 'workspaceId'>,
+  workspaces: Workspace[], trees: Record<string, Worktree[]>) {
+  const recorded = session.worktreePath
+  const rows = Object.entries(trees).flatMap(([workspaceId, list]) => list.map(tree => ({ workspaceId, tree })))
+  const root = recorded || containingWorktree(session.cwd, rows.map(row => row.tree.path))
+  const matched = root ? rows.find(row => wtKey(row.tree.path) === wtKey(root)) : undefined
+  const workspace = workspaces.find(ws => ws.id === matched?.workspaceId)
+    ?? workspaces.find(ws => ws.id === session.workspaceId)
+    ?? workspaces.find(ws => wtKey(ws.path) === wtKey(root || session.cwd))
+  const kind = matched ? matched.tree.main ? 'main' : 'linked'
+    : recorded && session.worktreeKind ? session.worktreeKind
+    : root ? 'tree'
+    : workspace?.kind === 'root' && wtKey(session.cwd) === wtKey(workspace.path) ? 'root' : 'folder'
+  return { workspace, tree: matched?.tree, root: root || session.cwd, kind } as const
+}

@@ -57,10 +57,15 @@ export function shellCommand(input: unknown): string {
   return typeof raw === 'string' ? safeToolText(raw) : ''
 }
 
-const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: [^\r\n]+\r?\nOutput: ?([\s\S]*?)\r?\nError: ?([\s\S]*?)\r?\nExit Code: (-?\d+|\(none\))\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/
+export function shellPreview(input: unknown): string {
+  const first = shellCommand(input).trim().split(/\r?\n/, 1)[0].replace(/\s+/g, ' ')
+  return first.length > 100 ? first.slice(0, 99) + '…' : first
+}
+
+const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: ([^\r\n]+)\r?\nOutput: ?([\s\S]*?)\r?\nError: ?([\s\S]*?)\r?\nExit Code: (-?\d+|\(none\))\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/
 
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; exitCode?: number; durationMs?: number } {
+export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
   const raw = tool.output ?? ''
   const frame = raw.startsWith('Command: ') ? SHELL_FRAME.exec(raw) : null
   const input = obj(tool.input)
@@ -73,19 +78,50 @@ export function shellDetails(tool: ToolCall): { output: string; status: ToolCall
       if (data.type === 'shell_result' && data.version === 1) structured = data
     } catch { /* ordinary tool output */ }
   }
-  const code = tool.exitCode ?? (confirmed && confirmed[4] !== '(none)' ? Number(confirmed[4]) : structured.exitCode)
+  const code = tool.exitCode ?? (confirmed && confirmed[5] !== '(none)' ? Number(confirmed[5]) : structured.exitCode)
   const duration = typeof structured.durationMs === 'number' && Number.isFinite(structured.durationMs) && structured.durationMs >= 0
     ? structured.durationMs : tool.durationMs
   const exitCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
   const durationMs = typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : undefined
-  const result = confirmed ? [confirmed[2], confirmed[3] === '(none)' ? '' : confirmed[3]].filter(Boolean).join('\n')
-    : typeof structured.output === 'string' ? structured.output
+  const directory = confirmed?.[2] ?? structured.directory
+  const stdout = confirmed?.[3] ?? structured.output
+  const stderr = confirmed?.[4] ?? structured.error
+  const separate = typeof stdout === 'string' && typeof stderr === 'string' && stderr !== '(none)' && !!stderr
+  const result = confirmed ? [stdout, separate ? stderr : ''].filter(Boolean).join('\n')
+    : typeof structured.output === 'string' ? [structured.output, separate ? stderr : ''].filter(Boolean).join('\n')
       : typeof structured.text === 'string' ? structured.text : raw
   return {
     output: safeToolText(result), status: tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
     ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(typeof directory === 'string' && directory !== '(root)' ? { directory: safeToolText(directory) } : {}),
+    ...(separate ? { stdout: safeToolText(stdout), stderr: safeToolText(stderr) } : {}),
   }
 }
+
+/** OneWork can return a recorded functionResponse envelope inside MCP's text result. */
+export function mcpFailure(tool: ToolCall): { reason: string; status?: number } | null {
+  if (tool.status !== 'error' || !tool.output || mcpParts(tool.name).join('.') !== 'onework.sbertrack_getIssue') return null
+  const prefix = "MCP tool 'sbertrack_getIssue' reported tool error for function call: "
+  if (!tool.output.startsWith(prefix)) return null
+  const separator = ' with response: '
+  const split = tool.output.indexOf(separator, prefix.length)
+  if (split < 0) return null
+  try {
+    const call = JSON.parse(tool.output.slice(prefix.length, split))
+    const result = JSON.parse(tool.output.slice(split + separator.length))
+    const response = Array.isArray(result) && result.length === 1 ? result[0]?.functionResponse : null
+    if (response?.name !== 'sbertrack_getIssue' || call?.name !== response.name || call.args?.key !== obj(tool.input).key) return null
+    const reason = response.response?.error
+    if (typeof reason !== 'string' || !reason.trim()) return null
+    const missing = /^Issue ([\w.-]+) not found \(404\)$/.exec(reason)
+    return missing && missing[1] === call.args?.key
+      ? { reason: `Задача ${missing[1]} не найдена`, status: 404 } : { reason: safeToolText(reason) }
+  } catch { return null }
+}
+
+/** Older transcripts use the harness's synthetic end-of-turn result for unacknowledged calls. */
+export const missingToolResult = (tool: ToolCall, live: boolean) =>
+  (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')
 
 export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool).status : tool.status
 
@@ -109,7 +145,7 @@ function toolFiles(input: unknown) {
 }
 
 /** «Редактирует 1 файл, выполняет 11 команд, использует 3 интеграции и читает 2 файла» (past tense once nothing runs). */
-export function toolRunSummary(msgs: Message[], running: boolean, cwd = ''): string {
+export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', countsOnly = false): string {
   const count = new Map<ToolKind, Set<string>>()
   for (const m of msgs) {
     if (!m.tool) continue
@@ -121,10 +157,16 @@ export function toolRunSummary(msgs: Message[], running: boolean, cwd = ''): str
     else bucket.add(m.id)
     count.set(group, bucket)
   }
-  const parts = (Object.keys(WORDS) as ToolKind[]).filter((k) => count.has(k)).map((k) => {
+  const order: ToolKind[] = countsOnly ? ['shell', 'read', 'edit', 'mcp', 'search', 'agent', 'other'] : Object.keys(WORDS) as ToolKind[]
+  const parts = order.filter((k) => count.has(k)).map((k) => {
     const n = count.get(k)!.size
+    if (countsOnly) {
+      if (k === 'read' || k === 'edit') return `${k === 'read' ? 'чтение' : 'правка'} ${n} ${plural(n, ['файла', 'файлов', 'файлов'])}`
+      return `${n} ${plural(n, WORDS[k].noun)}`
+    }
     return `${running ? WORDS[k].now : WORDS[k].past} ${n} ${plural(n, WORDS[k].noun)}`
   })
+  if (countsOnly) return parts.join(' · ')
   const text = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} и ${parts[parts.length - 1]}` : parts[0] ?? ''
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
@@ -160,8 +202,8 @@ export const isMcpStatus = (text: string) => /(^|·\s*)MCP:\s*\S/.test(text.trim
 
 /** Older transcripts have no systemInfo tag. Match only the original startup-note formats. */
 export function isChatTechnicalNote(m: Pick<Message, 'kind' | 'text' | 'systemInfo'>) {
-  if (m.kind !== 'system') return false
-  return !!m.systemInfo || m.text.startsWith('Разрешено автоматически: ') || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
+  if (m.kind !== 'system' || m.systemInfo === 'auto-permission') return false
+  return !!m.systemInfo || isMcpStatus(m.text) || /^Модель: [\w./:-]+$/u.test(m.text) ||
     /^План:\r?\n(?:✓ [^\r\n]+(?:\r?\n✓ [^\r\n]+)*)?$/u.test(m.text) ||
     /^WorkRun [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\. (?:Сначала нужна проверка цели и репозитория|Задание явно охватывает несколько зарегистрированных репозиториев)\.$/iu.test(m.text)
 }

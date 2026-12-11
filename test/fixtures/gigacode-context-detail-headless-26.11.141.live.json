@@ -1,0 +1,25 @@
+[
+  {
+    "type": "system",
+    "subtype": "init",
+    "qwen_code_version": "26.11.141",
+    "model": "GLM-5.3-Flash",
+    "slash_commands": ["context", "model"]
+  },
+  {
+    "type": "assistant",
+    "message": {
+      "content": [{"type": "text", "text": "Command executed successfully."}]
+    }
+  },
+  {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_api_ms": 0,
+    "num_turns": 0,
+    "result": "Command executed successfully.",
+    "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+    "stats": {"tools": {"totalCalls": 0}}
+  }
+]

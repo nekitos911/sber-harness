@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { test } from 'node:test';
+import { ensureRuntime, inspectRuntime } from '../scripts/background.js';
+import { CODE_ROOT } from '../server/config.js';
+import { startServer } from '../server/index.js';
+import { createStore } from '../server/store.js';
+import { tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
+
+async function assertExited(pid, timeout = 10000) {
+  await waitPidGone(pid, timeout);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+}
+
+async function fixture(t, seed = {}) {
+  const root = tmpDir();
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir);
+  fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({ tasks: [], ...seed }));
+  const config = JSON.parse(fs.readFileSync(path.join(CODE_ROOT, 'harness.config.json')));
+  Object.assign(config, { port: 0, dataDir, defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: true } });
+  config.agents.mock.modelsDiscovery = null;
+  config.agents.acpfixture = { launcher: 'mock', transport: 'acp', env: { MOCK_AGENT_ARGV_FILE: path.join(root, 'acp.jsonl') },
+    command: [process.execPath, path.join(CODE_ROOT, 'scripts/mock-acp-agent.js')] };
+  const file = path.join(root, 'config.json');
+  fs.writeFileSync(file, JSON.stringify(config));
+  const options = { dataDir, argv: ['--port', '0'], env: { ...process.env, HARNESS_CONFIG: file, MOCK_AGENT_STATE_DIR: root } };
+  const instances = await Promise.all([ensureRuntime(options), ensureRuntime(options)]);
+  assert.equal(instances[0].instanceId, instances[1].instanceId);
+  let runtime = instances[0];
+  const api = async (method, route, body, token = fs.readFileSync(path.join(dataDir, 'token'), 'utf8')) => {
+    const res = await fetch(runtime.url + route, { method, headers: { 'x-harness-token': token, 'content-type': 'application/json' },
+      body: body && JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    return { status: res.status, data: await res.json() };
+  };
+  const command = (name, body) => api('POST', '/api/runtime/' + name, { instanceId: runtime.instanceId, ...body });
+  t.after(async () => {
+    if (await inspectRuntime(dataDir)) {
+      await command('shutdown', { stopActive: true, confirmed: true }).catch(() => {});
+      await assertExited(runtime.pid);
+    }
+    rmrf(root);
+  });
+  return { dataDir, root, api, command, status: async () => (await api('GET', '/api/runtime/status')).data,
+    get pid() { return runtime.pid; }, restart: async () => { runtime = await ensureRuntime(options); } };
+}
+
+test('pause is durable, drain finishes its existing queue and rejects new work', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.command('pause', { instanceId: 'stale' })).status, 409);
+  assert.equal((await f.command('pause')).data.mode, 'paused');
+  const chat = (await f.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: f.root, prompt: 'queued work' })).data;
+  await sleep(350);
+  assert.equal((await f.status()).active, 0);
+  assert.equal((await f.status()).queued, 1);
+  assert.equal((await f.command('shutdown')).status, 200);
+  await assertExited(f.pid);
+  await f.restart();
+  assert.equal((await f.status()).mode, 'paused');
+  assert.equal((await f.status()).queued, 1);
+  assert.equal((await f.command('drain')).data.mode, 'draining');
+  assert.equal((await f.api('POST', '/api/sessions', { kind: 'chat', cwd: f.root })).status, 409);
+  await assertExited(f.pid, 20000);
+  const disk = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'db.json')));
+  assert.equal(disk.sessions.find(s => s.id === chat.id).queue.length, 0);
+  const messages = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'transcripts', chat.id + '.json')));
+  assert.equal(messages.filter(m => m.kind === 'user' && m.text === 'queued work').length, 1);
+});
+
+test('an accepted blocked plan and unresolved external receipt keep drain cancellable; explicit shutdown preserves both', async t => {
+  const plan = { id: 'p', owner: 'manual-review', revision: 1, nodes: [{ id: 'review', state: 'pending', clarification: { question: 'confirm' }, dependencies: [] }] };
+  const f = await fixture(t, { orchestrationPlans: { p: plan } });
+  // A real pending receipt is an operator reconciliation item, including with no live worker.
+  const dir = path.join(f.dataDir, 'integration-receipts');
+  fs.mkdirSync(dir, { recursive: true });
+  const receipt = path.join(dir, 'a'.repeat(64) + '.pending');
+  fs.writeFileSync(receipt, '{"operation":"push"}');
+  assert.equal((await f.command('drain')).data.unknown, 1);
+  await sleep(1100);
+  assert.match((await f.status()).blockedReason, /сверка/);
+  assert.equal((await f.command('cancel-drain')).data.mode, 'running');
+  fs.renameSync(receipt, receipt + '.resolved');
+  assert.match((await f.command('drain')).data.blockedReason, /плана/);
+  await sleep(700);
+  assert.equal((await f.status()).mode, 'draining');
+  fs.renameSync(receipt + '.resolved', receipt);
+  assert.equal((await f.command('shutdown')).status, 200);
+  await assertExited(f.pid);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{"operation":"push"}');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.dataDir, 'db.json'))).orchestrationPlans.p.nodes[0].state, 'pending');
+});
+
+test('drain accepts the answer to an existing question and waits for the follow-up turn', async t => {
+  const f = await fixture(t);
+  const chat = (await f.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpfixture', cwd: f.root, prompt: '#ask' })).data;
+  const messages = () => f.api('GET', '/api/sessions/' + chat.id + '/messages');
+  const question = await waitFor(async () => (await messages()).data.find(m => m.kind === 'question' && !m.question.answered));
+  assert.equal((await f.command('drain')).data.mode, 'draining');
+  await sleep(600);
+  assert.match((await f.status()).blockedReason, /ответ/);
+  const answer = await f.api('POST', '/api/sessions/' + chat.id + '/answer', { questionId: question.id, expectedTurn: question.turn, answer: 'yes' });
+  assert.equal(answer.status, 200);
+  await waitFor(async () => !await inspectRuntime(f.dataDir), { timeout: 20000 });
+  const transcript = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'transcripts', chat.id + '.json')));
+  assert.ok(transcript.find(m => m.id === question.id).question.answered);
+});
+
+for (const agent of ['mock', 'acpfixture']) {
+  test(agent + ' active work requires confirmation to stop; shutdown keeps the independently queued input', async t => {
+    const f = await fixture(t);
+    const chat = (await f.api('POST', '/api/sessions', { agent, kind: 'chat', cwd: f.root, prompt: agent === 'mock' ? '#silent 120000' : '#effecttool' })).data;
+    const live = await waitFor(async () => (await f.api('GET', '/api/state')).data.sessions.find(s =>
+      s.id === chat.id && s.status === 'running' && (agent === 'mock' ? s.pid : s.externalSessionId)));
+    const settings = JSON.parse(fs.readFileSync(live.settingsPath));
+    if (agent === 'acpfixture') await waitFor(async () => (await f.api('GET', '/api/sessions/' + chat.id + '/messages')).data
+      .some(m => m.tool?.id === 'effect_1' && m.tool.status === 'running'));
+    const actorToken = settings.mcpServers.harness.env.HARNESS_TOKEN;
+    const forbidden = await fetch((await f.status()).url + '/api/runtime/shutdown', { method: 'POST',
+      headers: { 'x-harness-token': actorToken, 'x-harness-session': chat.id, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(forbidden.status, 401);
+    const sent = await f.api('POST', '/api/sessions/' + chat.id + '/messages', { text: 'keep queue', clientMessageId: 'operator-queued-1' });
+    assert.equal(sent.status, 200);
+    assert.equal((await f.command('shutdown')).status, 409);
+    assert.equal((await f.command('shutdown', { stopActive: true })).status, 400);
+    assert.equal((await f.command('shutdown', { stopActive: true, confirmed: true })).status, 200);
+    await assertExited(f.pid, 20000);
+    const agentPid = live.pid || JSON.parse(fs.readFileSync(path.join(f.root, 'acp.jsonl'), 'utf8').trim().split('\n')[0]).pid;
+    await assertExited(agentPid);
+    const disk = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'db.json')));
+    assert.ok(disk.sessions.find(s => s.id === chat.id).queue.some(item => item.clientMessageId === 'operator-queued-1'));
+    if (agent === 'acpfixture') assert.equal(disk.sessions.find(s => s.id === chat.id).interrupted?.reason, 'unknown_result');
+    assert.equal(disk.runtimePaused, true);
+    await f.restart();
+    const restarted = await f.status();
+    assert.equal(restarted.active, 0);
+    assert.equal(restarted.queued, 1);
+    if (agent === 'acpfixture') assert.equal(restarted.unknown, 1);
+  });
+}
+
+test('a stale record naming a live unrelated listener never receives the owner token', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const headers = [];
+  const server = http.createServer((req, res) => {
+    headers.push(req.headers);
+    res.end(JSON.stringify({ ok: true, pid: process.pid, url, dataDir: dir, instanceId: 'wrong', proof: 'wrong' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  fs.writeFileSync(path.join(dir, 'token'), 'owner-secret');
+  fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify({ pid: process.pid, url }));
+  await assert.rejects(inspectRuntime(dir), /идентичность/);
+  assert.equal(headers.length, 1);
+  assert.equal(headers[0]['x-harness-token'], undefined);
+});
+
+test('a live terminal keeps drain open; confirmed shutdown closes its owned process', async t => {
+  const f = await fixture(t);
+  const term = (await f.api('POST', '/api/sessions', { kind: 'terminal', cwd: f.root })).data;
+  assert.equal(term.status, 'idle');
+  assert.equal((await f.command('shutdown')).status, 409);
+  assert.match((await f.command('drain')).data.blockedReason, /терминал/);
+  assert.equal((await f.command('shutdown', { stopActive: true, confirmed: true })).status, 200);
+  await assertExited(f.pid);
+  if (term.pid) await assertExited(term.pid);
+  assert.match(fs.readFileSync(path.join(f.dataDir, 'terms', term.id + '.log'), 'utf8'), /process exited with code/);
+});
+
+test('a startup error while restoring a legacy chat releases its claim without flushing partially recovered state', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const snapshot = JSON.stringify({ tasks: [], sessions: [{ id: 'legacy', kind: 'chat', agent: 'mock',
+    externalSessionId: 'old', queue: [{ id: 'queued', text: 'keep' }] }] });
+  fs.mkdirSync(path.join(dir, 'transcripts'));
+  fs.writeFileSync(path.join(dir, 'db.json'), snapshot);
+  fs.writeFileSync(path.join(dir, 'transcripts', 'legacy.json'), '{');
+  await assert.rejects(startServer({ dataDir: dir, port: 0 }), /legacy.json/);
+  assert.equal(fs.readFileSync(path.join(dir, 'db.json'), 'utf8'), snapshot);
+  const store = createStore(dir);
+  store.close();
+});

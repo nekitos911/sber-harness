@@ -191,7 +191,8 @@ test('cancel a scheduled start without dropping input; branch explicitly with a 
 });
 
 test('compression runs alone before queued work, once at high usage and once on overflow', async () => {
-  const h2 = await startTestServer({ agents: { mock: { compressCommand: '/compress', models: [{ id: 'Qwen-Demo-4', context: '262k' }] } } });
+  const h2 = await startTestServer({ agents: { mock: { compressCommand: '/compress',
+    env: { MOCK_AGENT_CONTEXT_WINDOW: '262000' } } } });
   try {
     const chat = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', model: 'Qwen-Demo-4', cwd: root, prompt: '#usagehigh' })).body;
     const state = async () => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id);
@@ -199,12 +200,36 @@ test('compression runs alone before queued work, once at high usage and once on 
     const send = (text) => h2.api('POST', `/api/sessions/${chat.id}/messages`, { text });
     const log = async () => (await h2.api('GET', `/api/sessions/${chat.id}/messages`)).body.filter((m) => m.kind === 'user').map((m) => m.text);
     assert.ok((await settled(1)).context.tokens >= 230000);
+    assert.equal((await h2.api('GET', `/api/sessions/${chat.id}/context?refresh=1`)).status, 200);
     await send('second task');
     assert.equal((await settled(3)).status, 'idle');
     assert.deepEqual(await log(), ['#usagehigh', '/compress', 'second task']);
     await send('#overflowalways');
     assert.equal((await settled(5)).status, 'error');
     assert.deepEqual((await log()).slice(-2), ['#overflowalways', '/compress']);
+  } finally { await h2.close(); }
+});
+
+test('configured and global windows do not trigger proactive compression', async () => {
+  const h2 = await startTestServer({ agents: {
+    mock: { compressCommand: '/compress', models: [{ id: 'Qwen-Demo-4', context: '262000' }] },
+    fallback: { launcher: 'mock', compressCommand: '/compress', contextFallbackTokens: 262000 },
+  } });
+  try {
+    for (const [agent, source] of [['mock', 'configured'], ['fallback', 'global-fallback']]) {
+      const chat = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent, model: 'Qwen-Demo-4', cwd: root, prompt: '#usagehigh' })).body;
+      const idle = (turnCount) => waitFor(async () => {
+        const current = (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id);
+        return current.status === 'idle' && !current.pid && !current.turnClosing && current.turnCount >= turnCount && current;
+      });
+      const before = await idle(1);
+      assert.ok(before.context.tokens >= 230000);
+      assert.equal(before.contextWindow.source, source);
+      await h2.api('POST', `/api/sessions/${chat.id}/messages`, { text: 'Продолжай работу' });
+      assert.equal((await idle(2)).turnCount, 2);
+      const transcript = (await h2.api('GET', `/api/sessions/${chat.id}/messages`)).body;
+      assert.deepEqual(transcript.filter((m) => m.kind === 'user').map((m) => m.text), ['#usagehigh', 'Продолжай работу']);
+    }
   } finally { await h2.close(); }
 });
 

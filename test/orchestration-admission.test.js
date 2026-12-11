@@ -24,13 +24,14 @@ function setup() {
     get: () => task, find: () => task, update: (_, patch) => Object.assign(task, patch),
     addLog() {}, key: () => 'T-1', list: () => [],
   };
+  const db = { tasks: [task], sessions: records, workspaces: [workspace], notifications: [] };
   const orchestration = createOrchestration({
-    config: { defaultAgent: 'mock', agents: { mock: {} }, root: process.cwd() },
+    config: { git: { defaultBase: 'main' }, defaultAgent: 'mock', agents: { mock: {} }, root: process.cwd() },
     tasks, sessions,
-    store: { db: { tasks: [task], sessions: records, workspaces: [workspace], notifications: [] }, save() {} },
+    store: { db, save() {}, commitDb() {} },
     bus: { send() {} },
   });
-  return { orchestration, caller, reviewer, task, sessions, records };
+  return { orchestration, caller, reviewer, task, sessions, records, db };
 }
 
 test('simultaneous worker_start claims the task before awaiting workspace lookup', async () => {
@@ -75,4 +76,30 @@ test('reports from a previous task owner are rejected', async () => {
   old.report = { status: 'done', summary: 'earlier report', turn: 1 };
   await assert.rejects(orchestration.call('worker_done', { status: 'done', summary: 'replay' }, old.id), { status: 409 });
   assert.equal(old.report.summary, 'earlier report');
+});
+
+test('a direct start respects source and business criteria already bound by a different managed lead', async () => {
+  const { orchestration, caller, records, db, sessions } = setup();
+  caller.workflow = { harness: true };
+  const owner = { ...caller, id: 'managed' };
+  records.push(owner);
+  const criterion = 'A credit keeps its invoice number';
+  const record = {
+    phase: 'implementing', profile: 'FAST', revision: 1, workspaceIds: ['ws'],
+    requirements: [{ id: 'task:1', text: criterion }],
+    sources: [{ kind: 'sa', path: 'requirements.md', digest: 'c'.repeat(64) }],
+    coverage: { requirements: [{ id: 'fiscal', criterion, sourceRefs: [{ digest: 'a'.repeat(64) }] }] },
+  };
+  db.nativeWorkflows[owner.id] = structuredClone(record);
+  db.nativeWorkflows[caller.id] = structuredClone(record);
+  const node = { id: 'billing', goal: 'Apply the credit rule', acceptance: [criterion], requirementIds: ['fiscal'],
+    workspaceId: 'ws', access: 'write', state: 'cancelled', unknown: true };
+  db.orchestrationPlans.plan = { id: 'plan', owner: owner.id, revision: 1, nodes: [node] };
+  const start = () => orchestration.call('worker_start', { workspace: 'ws', spec: 'Preserve fiscal identifiers' }, caller.id);
+  for (let retry = 0; retry < 2; retry++) await assert.rejects(start(), { status: 409, message: /managed.*billing/ });
+  assert.equal(records.length, 3);
+  assert.equal(node.unknown, true);
+  node.acceptance = ['Use a separate sequence for refunds'];
+  sessions.resolveAgent = () => { throw new Error('entered independent launch'); };
+  await assert.rejects(start(), /entered independent launch/);
 });

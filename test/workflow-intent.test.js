@@ -51,6 +51,7 @@ async function setup(t, { installed = true, template, external = false, taskFixt
       args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', path.join(import.meta.dirname, 'fixtures'), '--server', 'onework'] } } } : {}),
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: path.resolve('scripts/mock-agent.js'), commandsDir: commands, sddStorage: storage, approvalMode: 'default', approvalModes: ['default', 'plan'],
+      settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } },
       env: { MOCK_AGENT_ARGV_FILE: log }, modelsDiscovery: null, ...(template !== undefined ? { taskPromptTemplate: template } : {}) } },
   });
   t.after(async () => { await h.close(); rmrf(temp); });

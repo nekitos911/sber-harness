@@ -25,6 +25,7 @@ test('one dispatch per attempt; dependencies wait for both accepted results', as
   assert.deepEqual(starts, ['a', 'b']);
   const a = plan.nodes[0];
   const b = plan.nodes[1];
+  assert.equal(plan.nodes[2].waitReason, 'dependency');
   assert.throws(() => scheduler.settle({ planId: plan.id, nodeId: 'a', attemptId: 'old', sessionId: 'a-sid', outcome: 'accepted' }), { status: 409 });
   scheduler.settle({ planId: plan.id, nodeId: 'a', attemptId: a.attemptId, sessionId: 'a-sid', outcome: 'accepted' });
   await scheduler.drain();
@@ -32,6 +33,7 @@ test('one dispatch per attempt; dependencies wait for both accepted results', as
   scheduler.settle({ planId: plan.id, nodeId: 'b', attemptId: b.attemptId, sessionId: 'b-sid', outcome: 'accepted' });
   await scheduler.drain();
   assert.deepEqual(starts, ['a', 'b', 'c']);
+  assert.equal(plan.nodes[2].waitReason, undefined);
 });
 
 test('a revised plan preserves unchanged accepted nodes and reopens affected descendants', async () => {
@@ -57,6 +59,31 @@ test('a revised plan preserves unchanged accepted nodes and reopens affected des
   assert.deepEqual(starts, ['a', 'b', 'c', 'b']);
   assert.equal(plan.nodes[0].state, 'accepted');
   assert.equal(plan.nodes[2].state, 'pending');
+});
+
+test('a clarification invalidates only its node and consumers without dispatching', async () => {
+  const starts = [];
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    async launch(_, node) { starts.push(node.id); return node.id + '-sid'; },
+  });
+  const plan = scheduler.submit('owner', specs);
+  const meta = (node) => ({ planId: plan.id, nodeId: node.id, attemptId: node.attemptId, sessionId: node.sessionId });
+  await scheduler.drain();
+  const [a, b, c] = plan.nodes;
+  for (const node of [a, b]) scheduler.settle({ ...meta(node), outcome: 'accepted', evidence: { summary: node.id } });
+  await scheduler.drain();
+  const event = scheduler.clarify(meta(a), { id: 'human-event' });
+  assert.equal(scheduler.clarify(meta(a), { id: 'human-event' }), event);
+  await scheduler.drain();
+  assert.equal(plan.revision, 2);
+  assert.deepEqual(event.affected, ['a', 'c']);
+  assert.equal(a.state, 'blocked');
+  assert.equal(a.evidence, null);
+  assert.deepEqual(a.invalidatedEvidence, { summary: 'a' });
+  assert.equal(b.state, 'accepted');
+  assert.deepEqual(b.evidence, { summary: 'b' });
+  assert.throws(() => scheduler.settle({ ...meta(c), outcome: 'accepted' }), { status: 409 });
+  assert.deepEqual(starts, ['a', 'b', 'c']);
 });
 
 test('a failed dispatch checkpoint prevents side effects', async () => {

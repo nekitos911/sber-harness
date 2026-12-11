@@ -16,6 +16,8 @@ import { COLUMNS, statusLabel } from '../lib/format'
 import { byOrder } from '../lib/tasks'
 import type { Task, TaskStatus } from '../types'
 import { TaskCard, type BoardCtx } from '../components/board/TaskCard'
+import { batchOwners } from '../lib/taskBatch'
+import { BatchHandoff } from '../components/board/BatchHandoff'
 import { TaskPage } from '../components/board/TaskPage'
 import { Button, Popover, RefreshButton, Segmented, Select } from '../components/ui'
 import { TaskList } from '../components/board/TaskList'
@@ -69,6 +71,8 @@ export function BoardView() {
   const [showHidden, setShowHiddenState] = useState(() => !!loadDraft<boolean>('board:showHidden'))
   const setShowHidden = (value: boolean) => { setShowHiddenState(value); saveDraft('board:showHidden', value || null) }
   const [drag, setDrag] = useState<{ id: string; cols: Cols; from: TaskStatus } | null>(null)
+  const batchOn = useStore(s => s.features.includes('handoff-task-ids'))
+  const [batchOpen, setBatchOpen] = useState(false)
   const reworkOn = useFeature('rework')
   const importOn = useFeature('tracker-import')
   const [importOpen, setImportOpen] = useState(false)
@@ -110,7 +114,7 @@ export function BoardView() {
     const kids = new Map<string, Task[]>()
     for (const t of tasks) if (t.parentId) kids.set(t.parentId, [...(kids.get(t.parentId) ?? []), t])
     return {
-      byId, kids,
+      byId, kids, owners: batchOwners(sessions),
       sessions: new Map(sessions.map((s) => [s.id, s])),
       workspaces: new Map(workspaces.map((w) => [w.id, w])),
       agents: new Map(agents.map((a) => [a.id, a])),
@@ -273,6 +277,7 @@ export function BoardView() {
         <h1>Задачи</h1>
         <span className="count">{onlyMine ? mine : tasks.length}</span>
         <div className="board-head-actions">
+          {batchOn && <Button size="sm" disabled={!listIds.length} onClick={() => setBatchOpen(true)}>Выбрать задачи</Button>}
           <Button size="sm" variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>
         {importOn && (
           <>
@@ -344,7 +349,7 @@ export function BoardView() {
       {!tasks.length || (onlyMine && mine === 0) ? null : layout === 'list' ? (
         <>
           {creating && <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />}
-          {listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} onOpen={openTask} /> : (
+          {listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} owners={ctx.owners} onOpen={openTask} /> : (
             <div className="board-empty">
               <Search aria-hidden />
               <h2>Ничего не найдено</h2>
@@ -385,6 +390,7 @@ export function BoardView() {
       )}
       </div>
     </div>
+    {batchOpen && <BatchHandoff ids={listIds} ctx={ctx} onClose={() => setBatchOpen(false)} />}
     {openId && <ErrorBoundary area="страницу задачи"><TaskPage key={openId} task={byId.get(openId)} ctx={ctx} /></ErrorBoundary>}
     </>
   )

@@ -29,9 +29,16 @@ const compressionLog = path.join(root, 'compression-prompts.jsonl');
 const compressionGate = path.join(root, 'compression-gate');
 fs.writeFileSync(compressionAgent, String.raw`
   import fs from 'node:fs';
+  import { randomUUID } from 'node:crypto';
   import { createInterface } from 'node:readline';
   import { setTimeout as sleep } from 'node:timers/promises';
   const [log, gate] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  if (args.includes('-p') && args[args.indexOf('-p') + 1] === '/context') {
+    const text = 'Model: Demo-128k  Context window: 128000 tokens';
+    process.stdout.write(JSON.stringify({ type: 'result', status: 'success', result: text }) + '\n');
+    process.exit(0);
+  }
   const emit = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
   let cancelled = false;
   createInterface({ input: process.stdin }).on('line', async (line) => {
@@ -43,7 +50,8 @@ fs.writeFileSync(compressionAgent, String.raw`
     }
     const reply = (result) => emit({ id, result });
     if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
-    if (method === 'session/new') return reply({ sessionId: 'compression-session', models: { currentModelId: 'Demo-128k', availableModels: [{ modelId: 'Demo-128k', name: 'Demo' }] } });
+    // Independent chats need independent native IDs, including when both triggers run in one test.
+    if (method === 'session/new') return reply({ sessionId: randomUUID(), models: { currentModelId: 'Demo-128k', availableModels: [{ modelId: 'Demo-128k', name: 'Demo' }] } });
     if (method === 'session/load') return reply({});
     if (method !== 'session/prompt') return reply(null);
     const text = params.prompt[0].text;
@@ -78,8 +86,11 @@ async function harness(autoResume = false) {
       defaultAgent: 'mock', recovery: { autoResume }, mcpServersFrom: null, history: { adopt: false }, session: { mcpGraceSec: 3 }, agents: {
         mock: { modelsDiscovery: null },
         acpearly: { launcher: 'mock', transport: 'acp', env: { MOCK_ACP_INIT_DELAY_MS: '950' }, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
-        acpcompress: { launcher: 'mock', transport: 'acp', compressCommand: '/compress', models: [{ id: 'Demo-128k', context: '128k' }], command: [process.execPath, compressionAgent, compressionLog, compressionGate] },
+        acpcompress: { launcher: 'mock', transport: 'acp', compressCommand: '/compress', models: [{ id: 'Demo-128k', context: '128000' }], command: [process.execPath, compressionAgent, compressionLog, compressionGate] },
         acpmock: { launcher: 'mock', label: 'ACP mock', transport: 'acp', acpClientFs: true, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'], modelsDiscovery: { prompt: '/models', maxAgeHours: 24 } },
+        acpworker: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')],
+          approvalMode: 'auto', approvalModes: ['default', 'auto'],
+          settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } } },
         // the same mock: its hooks never answer until the run settings turn them off
         acphooks: { launcher: 'mock', label: 'ACP hooks', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
         acpnohooks: { launcher: 'mock', label: 'ACP no hooks', transport: 'acp', userHooks: false, command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')], approvalMode: 'auto', approvalModes: ['default', 'auto'] },
@@ -233,6 +244,15 @@ test('terminal metadata stays on the exact call ID and precedes its result witho
     { type: 'tool_input', id: 'call_wrapper6', name: 'mcp__harness__agent', input: null },
     { type: 'tool_result', id: 'call_wrapper6', output: 'PING-OK', isError: false },
   ]);
+});
+
+test('ACP wrapper rejection distinguishes envelope validation and omits rejected raw arguments', () => {
+  const events = acpEvents({ sessionUpdate: 'tool_call_update', toolCallId: 'refused', status: 'failed',
+    _meta: { toolName: 'tool_call' }, rawInput: { authorization: 'fixture confidential' },
+    rawOutput: '[tool_call bridge refused] params must NOT have additional properties' });
+  assert.deepEqual(events.map((event) => [event.type, event.id, event.isError]), [['tool_result', 'refused', true]]);
+  assert.match(events[0].output, /обёртку.*params.*Заново обнаружь/);
+  assert.doesNotMatch(JSON.stringify(events), /fixture confidential/);
 });
 
 test('a late namespaced MCP tool update keeps the card without inventing a worker chat', async () => {
@@ -486,11 +506,13 @@ test('an idle ACP process is unloaded (warm false) and reloaded with session/loa
 });
 
 test('model discovery asks a warm ACP process in a hidden session (no headless cold start)', async () => {
-  assert.equal((await session(chat.id)).warm, true);
+  const target = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'подготовь тёплое подключение' })).body;
+  await idle(target.id);
+  assert.equal((await session(target.id)).warm, true);
   const r = (await h.api('POST', '/api/agents/acpmock/models/refresh')).body;
   for (const id of ['Qwen-Demo-4', 'GigaChat-4-Demo', 'GLM-5.3-Flash']) assert.ok(r.models.some((m) => m.id === id && m.available), JSON.stringify(r));
   // (a headless run of this ACP-only mock could not answer: the catalogue came from the warm process)
-  assert.ok(!(await said(chat.id)).some((t) => t.includes('GLM-5.3-Flash')), 'the helper session stays out of the chat');
+  assert.ok(!(await said(target.id)).some((t) => t.includes('GLM-5.3-Flash')), 'the helper session stays out of the chat');
 });
 
 test('a GigaCode hook that never answers (hook-execution-response): said so, one retry on a fresh process, hooks stay on', async () => {
@@ -864,6 +886,8 @@ test('autoResume preserves unknown mock mutations, finished mutations, receipts 
     message.kind === 'user' && message.text.includes('Восстановление прерванной работы')));
   await idle(pending.id);
   assert.equal((await session(pending.id)).investigationOnly, true);
+  assert.equal((await h.api('POST', '/api/sessions/' + pending.id + '/revive')).status, 409);
+  assert.equal((await h.api('POST', '/api/sessions/' + pending.id + '/queue/send')).status, 409);
   assert.equal((await session(pending.id)).queue.length, 1);
   assert.equal(fs.readFileSync(effects, 'utf8'), applied);
   await h.srv.close();
@@ -1104,7 +1128,9 @@ test('retrying a worker whose provider failed retains its existing ownership', a
   h = await harness(false);
   const coordinator = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, role: 'coordinator' })).body;
   const headers = { 'x-harness-session': coordinator.id };
-  const worker = (await h.api('POST', '/api/agent/worker_start', { spec: 'Продолжать эту работу', agent: 'acpmock', worktree: 'current' }, headers)).body;
+  const started = await h.api('POST', '/api/agent/worker_start', { spec: 'Продолжать эту работу', agent: 'acpworker', worktree: 'current' }, headers);
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const worker = started.body;
   await idle(worker.id);
   await send(worker.id, '#terminated');
   await waitFor(async () => (await session(worker.id)).acpRecovery?.state === 'required', { what: 'worker needs recovery' });
@@ -1323,6 +1349,10 @@ test('automatic ACP compression from the threshold or overflow drains later inpu
       await h.api('POST', route, { text: '#context-fill' });
       await waitFor(async () => { const s = await session(id); return s.turnCount === 1 && s.status === 'idle'; }, { what: 'high usage reported' });
       assert.equal((await session(id)).context.tokens, 120001);
+      assert.equal((await h.api('GET', `/api/sessions/${id}/context?refresh=1`)).status, 200);
+      const measured = await session(id);
+      assert.equal(measured.contextWindow.source, 'context-command');
+      assert.equal(measured.contextMatchesWindow, true);
       await h.api('POST', route, { text: 'Работа до порога', clientMessageId: 'auto-compression-before' });
     } else await h.api('POST', route, { text: '#overflow-compress', clientMessageId: 'overflow-compression-source' });
     await waitFor(() => compressionPrompts().includes('/compress'), { what: `automatic compression after ${trigger}` });

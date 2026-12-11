@@ -270,7 +270,15 @@ if (prompt === '/models' && !process.env.MOCK_AGENT_MODELS_SILENT) {
     process.exit(0);
   }
 }
-if (prompt === '/context') {
+if (prompt === '/context' || prompt === '/context detail') {
+  if (process.env.MOCK_AGENT_CONTEXT_DELAY_MS) await sleep(Number(process.env.MOCK_AGENT_CONTEXT_DELAY_MS));
+  if (prompt === '/context detail' && process.env.MOCK_AGENT_CONTEXT_ACK_ONLY) {
+    const text = 'Command executed successfully.';
+    emit({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+    emit({ type: 'result', subtype: 'success', is_error: false, duration_api_ms: 0, num_turns: 0, result: text,
+      usage: { input_tokens: 0, output_tokens: 0 }, stats: { tools: { totalCalls: 0 } } });
+    process.exit(0);
+  }
   // the shape of GigaCode's own answer (docs/GIGACODE-FACTS.md): a window line and indented categories
   const contextText = [
     '## Context Usage  ',
@@ -278,7 +286,7 @@ if (prompt === '/context') {
     '*No API response yet. Send a message to see actual usage.*',
     '',
     '**Estimated pre-conversation overhead**  ',
-    `Model: ${model}  Context window: 262.1k tokens  `,
+    `Model: ${model}  Context window: ${process.env.MOCK_AGENT_CONTEXT_WINDOW || '262.1k'} tokens  `,
     '',
     '  System prompt                       5.2k tokens (2.0%)  ',
     '  Built-in tools                     14.2k tokens (5.4%)  ',
@@ -286,7 +294,11 @@ if (prompt === '/context') {
     '  Skills                             13.6k tokens (5.2%)  ',
     '  Startup context                     1.2k tokens (0.4%)  ',
     '',
-    '*Run /context detail for per-item breakdown.*',
+    ...(prompt === '/context detail' ? ['', 'Built-in tools', '  └ read_file      250 tokens', '',
+      'Compaction thresholds', '  Effective window   242.1k tokens', '  Warn threshold   163.5k tokens',
+      '  Auto threshold   183.5k tokens', '  Hard threshold   239.1k tokens', '  Current tier   safe',
+      ...(process.env.MOCK_AGENT_CONTEXT_AUTO_OFF ? ['  Auto-compaction: off'] : [])]
+      : ['*Run /context detail for per-item breakdown.*']),
   ].join('\n');
   emit({ type: 'message', role: 'assistant', content: contextText, delta: true });
   emit({ type: 'result', status: 'success', result: contextText, stats: { input_tokens: 1, output_tokens: 1 } });
@@ -544,7 +556,10 @@ if (review) {
   const [question, ...options] = ask[1].split('|').map((x) => x.trim());
   await harness('ask', { question, ...(options.length ? { options } : {}) });
 }
-else if (/#fail\b/.test(restText)) await harness('worker_done', { summary: 'mock failure', status: 'failed' });
+else if (/#fail\b/.test(restText)) {
+  const attemptId = [...prompt.matchAll(/attemptId: "([^"]+)"/g)].pop()?.[1];
+  await harness('worker_done', { summary: 'mock failure', status: 'failed', attemptId });
+}
 else if (done) {
   const attemptId = [...prompt.matchAll(/attemptId: "([^"]+)"/g)].pop()?.[1];
   const criteriaBlock = prompt.match(/Критерии приёмки:\r?\n([\s\S]*?)(?:\r?\n\r?\n|$)/)?.[1];

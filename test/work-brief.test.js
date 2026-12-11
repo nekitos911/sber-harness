@@ -26,6 +26,7 @@ async function setup(t, transport = 'headless') {
   const h = await startTestServer({
     workspaces: { root: projects, repos: [a, b] },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.join(root, 'scripts', transport === 'acp' ? 'mock-acp-agent.js' : 'mock-agent.js'), transport,
+      settings: { agents: { allowedGrades: ['default', 'explore'], modelGrades: { default: 'Qwen-Demo-4', explore: 'Qwen-Demo-4' } } },
       env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: stateDir }, approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null, freePromptTemplate: '{text}{notes}' } },
   });
   t.after(async () => { await h.close(); rmrf(temp); });

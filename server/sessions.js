@@ -1,5 +1,6 @@
 import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
 import { createExecutionAdmission } from './execution-admission.js';
+import { pendingWorktreeCreation } from './worktree-creation.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
 // terminal sessions (PTY), statuses, transcripts. Orchestration plugs in through hooks (preamble, turnEnded).
 import { samePath, insidePath } from './workspace-paths.js';
@@ -10,26 +11,29 @@ import path from 'node:path';
 import { clipboardLabelText } from './clipboard-attachments.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, workflowContext } from './workflow-intent.js';
+import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
 import { turnWorkBrief } from './work-brief.js';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { CODE_ROOT, effectiveTransport } from './config.js';
 import { agentMcpServersFor, agentProfileText, canRequestMcp, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
-import { runTurn, isAlive, processIdentity, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
+import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
-import { catalogueHit } from './models.js';
+import { catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
 import { mcpChildEnv } from './mcp-client.js';
 import { makeMcpLease, validMcpLease } from './mcp-lease.js';
 import { readRegistry } from './registry.js';
 import { delegatedSessionId, delegationSource } from './delegation.js';
-import { createAcp } from './acp.js';
+import { acpProviderId, createAcp } from './acp.js';
+import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
 import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
-import { parseContextUsage, contextBreakdown } from './context-usage.js';
+import { parseContextUsage, contextBreakdown, contextGauge } from './context-usage.js';
 import { steerInput, steerNotice, steerReply } from './steer.js';
+import { autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
 import * as git from './git.js';
+import { recordGitWrite } from './commit-scope.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -210,7 +214,9 @@ const utf8Locale = () => (process.platform !== 'win32' && !process.env.LANG && !
  * every agent on one store, where they lock each other out («store is busy»).
  */
 export function sessionEnv(ctx, launcher = launchers[ctx.agentCfg.launcher] || {}) {
-  const own = launcher.env?.(ctx) || {};
+  const own = { ...launcher.env?.(ctx), ...(ctx.workspaceRuntime ? {
+    TEMP: ctx.workspaceRuntime, TMP: ctx.workspaceRuntime, TMPDIR: ctx.workspaceRuntime,
+  } : {}) };
   const drop = new Set(launcher.envKeys?.(ctx) || []);
   const env = mcpChildEnv(ctx.config, { ...process.env, ...ctx.agentCfg.env, ...ctx.exe?.env }, ctx.agentMcpServers || {});
   for (const k of drop) if (!(k in own)) delete env[k];
@@ -244,9 +250,41 @@ const brief = (input) => {
 export function createSessions({ config, store, bus, getUrl, catalog = null, crashed = false, issueAgentToken }) {
   const db = store.db;
   const rt = new Map(); // sid -> runtime state (not persisted)
+  const contextReports = new Map();
+  const contextProbes = new Map();
+  const contextReportMaxAge = 5 * 60000;
   store.keepLoaded = (sid) => !!rt.get(sid)?.running; // a streaming turn keeps its transcript in memory
   // agents.<id>.transport "acp": long-lived agent processes; session.warm = its process is loaded
   const acp = createAcp({
+    settings: agent => config.agents[agent] ?? {},
+    memoryFloorMiB: () => config.orchestration?.minFreeMemoryMiB ?? 0,
+    onCapacity: () => admission.wake(),
+    hasWaiters: () => [...rt].some(([sid, r]) => r.waitingForConnection && admission.waiting(sid)),
+    heldBySession(sid, externalId, agent) {
+      const s = find(sid);
+      const r = rt.get(sid);
+      if (!s || s.agent !== agent || s.externalSessionId !== externalId || s.launcherId !== config.agents[agent]?.launcher ||
+          externalCli(s) || providerReserved(s)) return 'provider_identity';
+      if (s.waitingFor || s.openQuestionCount) return 'waiting_' + (s.waitingFor || 'answer');
+      if (r?.running || r?.selfTurn || s.turnClosing || s.stopping || db.acpInFlight?.[sid]) return 'turn';
+      if (s.bgShells?.length || r?.bgHosts?.size || s.shellWakes?.some(w => w.deferUntil > Date.now())) return 'background';
+      if ([...(r?.cur?.tools?.values() ?? [])].some(m => m.tool.status === 'running')) return 'tool_call';
+      if (s.acpRecovery || s.interrupted || s.startBlocked || db.steerInFlight?.[sid] ||
+          Object.values(db.deliveryBySession?.[sid] ?? {}).some(record => record.state === 'unknown_delivery')) return 'unknown_result';
+      return null;
+    },
+    beforeEvict(sid, record) {
+      // External receipts have no reliable session owner; an unresolved receipt protects all candidates.
+      if (pendingMutations(config).length) throw new Error('external_operation');
+      const s = find(sid);
+      const { agentCfg, exe } = resolveAgent(s.agent, s.launcherId);
+      if (acpProviderId(s.agent, s.cwd, connectionKey(exe, agentCfg), agentCfg.isolatedHome) !== record.provider)
+        throw new Error('provider_changed');
+      const previous = s.acpEvicted;
+      s.acpEvicted = record;
+      try { store.commitDb(); } catch (error) { s.acpEvicted = previous; throw error; }
+    },
+    onFileWritten: (sid, file, text) => recordGitWrite(store, file, createHash('sha256').update(text).digest('hex'), sid),
     blocksNative: () => managedDelegation(),
     onIdleEvents(sid, evs, invalidatesFollowup) {
       const current = rt.get(sid);
@@ -275,6 +313,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const find = (sid) => db.sessions.find((s) => s.id === sid);
   const get = (sid) => find(sid) || fail(404, `сессия ${sid} не найдена`);
+  function userInputRestriction(s) {
+    if (s.virtual) return 'Внутренний субагент GigaCode: писать можно в родительский чат.';
+    if (s.blindReview) return 'Слепое ревью получает только постановку, критерии и снимок.';
+    if (s.workflowVerifier || s.sddParticipant) return 'Независимая проверка принимает только назначенную постановку.';
+    return null;
+  }
+  const autonomy = (s) => leadOf(s, { includeArchived: true }).autonomy ?? 'independent';
   const continuityId = (sid) => {
     const seen = new Set([sid]);
     let root = find(sid)?.continuityRootId;
@@ -303,7 +348,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function followupScope(s) {
     const settings = config.agents[s.agent];
     return JSON.stringify([s.agent, s.externalSessionId, s.cwd, s.branch, s.model, s.cliModel,
-      s.approvalMode, settings?.model, settings?.approvalMode, sessionTransport(s)]);
+      s.approvalMode, config.orchestration?.strategy, settings?.model, settings?.approvalMode, sessionTransport(s)]);
   }
 
   const sessionTransport = (s) => s.transport ?? effectiveTransport(config.agents[s.agent]);
@@ -345,6 +390,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       seen.add(parent.id);
       root = parent;
     }
+    if (root.workRoute?.targets?.length) return 'chat:' + root.id;
     let taskId = root.taskId ?? s.taskId;
     const tasks = new Set();
     while (taskId && !tasks.has(taskId)) {
@@ -355,14 +401,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     return taskId ? `task:${taskId}` : `chat:${root.id}`;
   }
-  const admission = createExecutionAdmission({ config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
-    const scope = executionTask(s);
+  const admission = createExecutionAdmission({ canStart: s => {
+    if (sessionTransport(s) !== 'acp') return true;
+    const allowed = acp.canStart(s.id, s.agent);
+    runtime(s.id).waitingForConnection = !allowed;
+    return allowed;
+  }, config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
     const r = rt.get(s.id);
-    return scope && r?.running && !r.closedEarly && !r.executionSuspended ? [scope] : [];
-  }) });
+    if (!r?.running || r.closedEarly || r.executionSuspended) return [];
+    const scope = executionTask(s);
+    return scope ? [scope] : [];
+  }), onChange: budget => bus.send({ t: 'execution.budget', budget }) });
+  admission.setPaused(db.runtimePaused === true);
 
   function emit(s) {
-    admission.wake();
+    if (s.warm && !rt.get(s.id)?.running) acp.changed();
+    const r = rt.get(s.id);
+    const active = !!(r?.running && !r.closedEarly && !r.executionSuspended);
+    if (admission.hasPending() || active !== !!r?.lastAdmissionActive) admission.wake();
+    if (r) r.lastAdmissionActive = active;
     store.save();
     publishSession(s);
     try {
@@ -391,7 +448,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function refreshWaiting(s) {
     const list = store.messages(s.id);
     const open = list.filter((m) => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer);
-    const blocking = open.filter((m) => !m.question.originSessionId && !m.question.optional);
+    const blocking = open.filter((m) => !m.question.originSessionId && !m.question.optional && !m.question.deferredUser);
     if (s.plan) s.pendingPlanQuestions = blocking.map((m) => m.id);
     const waiting = s.waitingFor === 'auth' ? 'auth'
       : list.some((m) => m.kind === 'permission' && m.permission && !m.permission.resolved) ? 'permission'
@@ -426,7 +483,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function addMessage(s, fields) {
     const msg = { id: newId('m', 5), sessionId: s.id, at: Date.now(), kind: 'system', text: '', from: null, tool: null, turn: runtime(s.id).turn, ...fields };
     if (msg.kind === 'question' && msg.question && !msg.question.originSessionId) {
-      if (!msg.question.optional) msg.questionDeadlineAt = questionDeadline(msg);
+      if (!msg.question.optional && !msg.question.deferredUser) msg.questionDeadlineAt = questionDeadline(msg);
       if (s.plan) msg.question = { authority: { kind: 'user' }, ...msg.question, attemptId: s.plan.attemptId, revision: s.plan.revision };
     }
     store.putMessage(s.id, msg);
@@ -435,6 +492,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function teamMessageFields(s, item, turn) {
+    if (item.from === 'harness' && item.planTasks) return { planTasks: item.planTasks };
     if (!item.from || item.from === 'user' || item.from === 'harness') return {};
     const teamIntent = item.report ? 'report' : item.intent === 'question' ? 'question' :
       item.from === s.parentId && turn === 1 ? 'assignment' : 'message';
@@ -532,10 +590,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
-  const approvalRestricted = (s) => !!(s.investigationOnly || documentationOnly(s) || nativeLead(s) ||
+  const planning = () => config.orchestration?.strategy === 'plan';
+  const teamLead = s => !s.parentId && s.role === 'coordinator' && s.workRoute?.executionMode === 'team';
+  const approvalRestricted = (s) => !!(planning() || teamLead(s) || s.investigationOnly || documentationOnly(s) || nativeLead(s) ||
     s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read');
 
-  const restrictedApprovalMode = (s, requested) => s.investigationOnly ? 'plan' :
+  const restrictedApprovalMode = (s, requested) => planning() || s.investigationOnly ? 'plan' :
     routedApprovalMode(s.workflow?.approvalMode || requested);
 
   function approvalPolicy(s) {
@@ -558,7 +618,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.kind !== 'chat' || s.virtual) return s;
     const openQuestionRefs = s.openQuestionRefs ?? (s.openQuestionCount
       ? questionRefs(store.messages(s.id).filter(m => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer)) : []);
-    return { ...s, openQuestionRefs, approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
+    const window = contextWindow(s);
+    const snapshot = cachedContextReport(s);
+    const policy = contextPolicy(s, snapshot);
+    const { profile: _profile, ...usage } = s.context ?? {};
+    const ownership = { state: rt.get(s.id)?.cliHandoff ? 'handoff' : s.origin === 'cli' ? 'unknown' : 'harness',
+      provider: s.launcherId ?? s.agent, externalSessionId: s.externalSessionId ?? null,
+      workspaceId: s.workspaceId ?? null, cwd: s.cwd, lastSyncAt: s.cliSyncedAt ?? null };
+    return { ...s, ownership, contextWindow: window && { ...window, nominal: window.limit, ...policy }, contextLimit: compatibleContextLimit(window),
+      ...(s.context ? { context: usage } : {}), contextMatchesWindow: matchingContextUsage(s),
+      contextGauge: sessionContextGauge(s, policy, snapshot),
+      openQuestionRefs, autonomy: autonomy(s), approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
+      ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
+        ...acp.state(s.id), waiting: !!rt.get(s.id)?.waitingForConnection && admission.waiting(s.id),
+        waitReason: rt.get(s.id)?.waitingForConnection && admission.waiting(s.id) ? acp.waitingReason() : null,
+        lastEviction: s.acpEvicted?.reason ?? null,
+      } } : {}),
+      userInputRestriction: userInputRestriction(s),
       ...(rt.get(s.id)?.cutAt ? { stopping: true } : {}) };
   }
 
@@ -586,12 +662,34 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return sandboxed(s, cfg);
   }
 
-  function modelSelection(s, cfg) {
+  function modelSelection(s, cfg, tried = []) {
     const grades = cfg.settings?.agents?.modelGrades || {};
-    const grade = s.model && Object.hasOwn(grades, s.model);
+    const grade = isModelGrade(cfg, s.model);
     const required = !!s.model && !grade && !s.adaptiveModel;
     const wanted = (grade ? grades[s.model] : s.model || cfg.model || grades.default) || null;
     const known = catalog?.known(s.agent) ?? new Set();
+    const managed = !!(s.parentId || s.plan || s.workflowVerifier || s.targetRepair || s.routingId ||
+      s.role === 'reviewer' || s.role === 'worker' || s.role === 'coordinator');
+    const explicit = s.userModelOverride && s.userModelOverride === s.model && !grade && s.model.toLowerCase() !== 'inherit';
+    const excluded = (id) => !id || !!s.modelExcludedIds?.some(model => catalogueHit([id], model)) ||
+      s.modelExcludedFamilies?.includes(id.split('/').at(-1).match(/^[a-z]+/i)?.[0].toLowerCase());
+    if (explicit && excluded(s.model)) {
+      return { wanted: s.model, model: null, required: true, missing: true, candidates: [], grade: 'review' };
+    }
+    const hasAssignments = Object.values(grades).some(Boolean) || Object.values(cfg.settings?.agents?.modelGradeFallbacks ?? {}).some(list => list?.length);
+    if (!explicit && constrainedModels(cfg) && (managed || grade || cfg.launcher === 'gigacode' && hasAssignments ||
+        !s.model && cfg.settings?.agents?.modelGradeFallbacks?.default?.length)) {
+      const byGrade = gradeChoices(cfg);
+      const key = s.modelGrade || (grade ? s.model : [...byGrade].find(([, list]) => catalogueHit(list, s.model))?.[0])
+        || (s.role === 'reviewer' ? 'review' : 'default');
+      const configured = byGrade.get(key) ?? [];
+      const selected = s.model && !grade && catalogueHit(configured, s.model);
+      const eligible = (id) => !excluded(id) && !tried.some(previous => catalogueHit([id], previous));
+      const choices = [...new Set([selected, ...configured].filter(eligible))];
+      const allowed = known.size ? [...new Set(choices.map(id => catalogueHit(known, id)).filter(eligible))] : choices;
+      return { wanted: s.model && !grade ? s.model : grades[key] ?? wanted, grade: key, required: true,
+        missing: !allowed.length, model: allowed[0] ?? null, candidates: allowed, choices };
+    }
     const rejected = s.rejectedLaunchModel;
     const hit = catalogueHit(known, wanted);
     const omitted = wanted && !required && (rejected === (hit || wanted).toLowerCase() || known.size && !hit);
@@ -629,17 +727,27 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return false;
   }
 
-  function turnCtx(s, agentCfg, prompt) {
+  function turnCtx(s, agentCfg, prompt, selection = modelSelection(s, agentCfg)) {
     const baseConfig = sandboxed(s, agentCfg);
     const cfg = documentationOnly(s) || s.readOnly ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
-    const { model, required } = modelSelection(s, cfg);
+    const { model, required, candidates, choices } = selection ?? modelSelection(s, cfg);
+    const fence = workspaceFenced(s);
+    const parent = s.parentId && find(s.parentId);
+    const ownerApproval = parent && (parent.delegatedApprovalMode ?? parent.approvalMode) || s.approvalMode;
+    const ownApproval = s.approvalMode;
+    const auto = ['auto', 'auto-full', 'auto-edit'];
+    const workspaceAuto = auto.includes(ownApproval) ||
+      (s.plan?.access === 'read' && auto.includes(ownerApproval) && ownApproval === 'default' && !s.profile);
     return {
       prompt,
-      session: { ...s, model },
+      session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
+      autonomy: () => autonomy(find(s.id) ?? s),
+      workspaceToolAllowed: (name) => hooks.workspaceToolAllowed?.(find(s.id), name) === true,
       nativeHookScope: cfg.launcher === 'gigacode' && nativeHookScope(s),
       agentCfg: { ...cfg, model: null },
       acpModel: cfg.launcher === 'gigacode' ? null : model,
       acpWantedModel: model,
+      acpModelChoices: choices ?? candidates,
       requireModel: cfg.launcher === 'gigacode' && required,
       settingsPath: s.settingsPath,
       mcpConfigPath: path.join(runDir(s.id), 'mcp.json'),
@@ -690,11 +798,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
   }
 
-  function failedMutation(r, completed = false) {
-    const calls = [...(r.cur?.tools?.values() ?? [])];
-    const answered = completed && r.cur?.assistant?.text?.trim() && calls.every(({ tool }) => tool?.status !== 'running');
-    return calls.some(({ tool }) => tool?.status === 'error' && mutationTool(tool) &&
-      !(answered && Number.isSafeInteger(tool.exitCode)));
+  function failedMutation(r) {
+    return [...(r.cur?.tools?.values() ?? [])].some(({ tool }) => tool?.status === 'error' && mutationTool(tool));
   }
   const recoveringPlanChats = new Set(db.sessions.filter((s) => s.plan ||
     (s.workflowVerifier || s.role === 'reviewer') && find(s.workflowVerifier?.owner ?? s.parentId)?.plan).map((s) => s.id));
@@ -907,7 +1012,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const info = virtualInfo(ev.name, ev.input, s.agent, s.cwd);
     const v = find(id) || {
       id, kind: 'chat', virtual: true, nativeSource: 'gigacode', title: info.title, agent: s.agent, launcherId: null,
-      cwd: s.cwd, workspaceId: s.workspaceId, worktreePath: s.worktreePath ?? null, system: !!s.system, branch: s.branch, role: 'subagent', parentId: s.id, taskId: s.taskId, status: 'running',
+      cwd: s.cwd, workspaceId: s.workspaceId, worktreePath: s.worktreePath ?? null, worktreeKind: s.worktreeKind ?? null, system: !!s.system, branch: s.branch, role: 'subagent', parentId: s.id, taskId: s.taskId, status: 'running',
       externalSessionId: null, settingsPath: null, model: info.model, approvalMode: null,
       autoReport: false, queued: 0, preview: '', command: null, pid: null, tokensIn: 0, tokensOut: 0, phase: null, turnOffset: null,
       createdAt: now, lastActivityAt: now,
@@ -1098,6 +1203,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       addMessage(s, { kind: 'system', text, link: ev.url });
       hooks.notify?.({ kind: 'info', sessionId: s.id, taskId: s.taskId, text: `${s.title}: ${text}`, link: ev.url });
       observeConnection(s, { state: 'observed', auth: 'required', reason: null });
+      catalog?.refreshLoadIdentity?.(s.agent, true);
       return;
     }
     if (s.phase !== 'streaming' && !(s.phase === 'auth' && ev.type === 'raw')) {
@@ -1121,10 +1227,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (Array.isArray(ev.agents)) {
           s.providerProfiles = [...new Set(ev.agents)].filter(name => typeof name === 'string' && /^[\w.:-]{1,96}$/.test(name)).slice(0, 128);
         }
-        if (ev.mcpServers) s.mcpStatus = mcpServers.map((m) => ({ name: m.name, status: m.status }));
+        if (ev.mcpServers) s.mcpStatus = mcpServers.map((m) => {
+          const prefix = 'mcp__' + m.name + '__';
+          const listed = ev.directTools?.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
+          return { name: m.name, status: m.status, observedAt: Date.now(), ...(listed?.length && { listed }) };
+        });
         const modelChanged = ev.model && ev.model !== s.cliModel;
-        if (ev.model) s.cliModel = ev.model; // what the CLI really runs (for the context limit)
-        if (modelChanged) s.contextLimit = contextLimit(s);
+        if (ev.model) {
+          s.cliModel = ev.model; // what the CLI really runs (for the context limit)
+          s.cliModelTurn = r.turn;
+        }
+        if (modelChanged) {
+          s.compressedAtHighUsage = false;
+          s.contextLimit = contextLimit(s);
+        }
         const mcp = mcpServers.map((m) => `${m.name} ${/^connected$/i.test(m.status) ? '✓' : '✗'}`).join(', ');
         const note = [ev.model && `Модель: ${ev.model}`, mcp && `MCP: ${mcp}`].filter(Boolean).join(' · ');
         // once per session (again only when it changes, e.g. an MCP server went down)
@@ -1147,13 +1263,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           version: ev.version ?? prev?.version ?? null,
           at: Date.now(),
         };
+        if (ev.version && ev.version !== prev?.version) catalog?.refreshLoadIdentity?.(s.agent);
         if (modelChanged) emit(s);
         else store.save();
         break;
       }
       case 'usage': {
         // the context after the latest step (overwritten per step); the session frame is throttled to 1/s
-        s.context = { tokens: ev.contextTokens, at: Date.now(), lastTurn: { input: ev.input, output: ev.output, cacheRead: ev.cacheRead } };
+        s.context = { tokens: ev.contextTokens, at: Date.now(), turn: r.turn, model: s.cliModel ?? null, profile: catalog?.windowProfile(s.agent),
+          lastTurn: { input: ev.input, output: ev.output, cacheRead: ev.cacheRead } };
         s.contextLimit = contextLimit(s);
         if (s.context.tokens < 0.85 * s.contextLimit) s.compressedAtHighUsage = false;
         if (Date.now() - (r.contextAt || 0) >= 1000) {
@@ -1196,6 +1314,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         setWaiting(s, 'permission');
         break;
       }
+      case 'model_fallback':
+        s.modelSelection = { ...s.modelSelection, chosen: ev.model, reason: ev.reason };
+        emit(s);
+        break;
+      case 'model_unconfirmed':
+        s.cliModel = null;
+        s.contextLimit = null;
+        emit(s);
+        break;
       case 'permission_auto': {
         if (ev.toolId) {
           const entry = c.tools.get(ev.toolId);
@@ -1261,6 +1388,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       case 'tool_call': {
         c.assistant = c.thought = null;
+        const creation = pendingWorktreeCreation(s, ev, db.workspaces);
+        if (creation) (c.worktreeCreations ??= new Map()).set(ev.id, creation);
         const qTools = config.agents[s.agent]?.questionTools ?? QUESTION_TOOLS;
         if (qTools.includes(String(ev.name).replace(/^.*[.:]/, ''))) {
           // the CLI's own question: a card the user answers; whatever headless returns for the call stays hidden
@@ -1330,8 +1459,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           else if (/timed? out|timeout|not found in registry/i.test(ev.output || '')) harnessLink(s, 'unverifiable', 'tool_answer_unconfirmed');
         }
         // a tool of an MCP server answered: that server works (ACP lists them without a status, acpMcpList)
-        { const srv = !ev.isError && /^(?:mcp__)?([\w-]+?)(?:__|\.)/.exec(String(m?.tool?.name ?? '')); if (srv) mcpUsed(s, srv[1]); }
-        const sh = !ev.isError && backgroundShell(ev.output);
+        if (status === 'ok' && !denied) mcpUsed(s, m?.tool?.name);
+        const sh = !ev.isError && /^(run_shell_command|bash|shell|exec_command|exec)$/i.test(m?.tool?.name ?? '') && backgroundShell(ev.output);
         if (m) {
           const source = delegationSource(m.tool.name);
           const id = !ev.isError && source !== 'native' && source && delegatedSessionId(ev.output);
@@ -1341,13 +1470,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             stopNativeDelegation(s, c, 'builtin_background_result', true);
           }
           m.tool = { ...m.tool, ...shellResultMetrics(m, ev), output: ev.output, status, ...(observation ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
+          const creation = c.worktreeCreations?.get(ev.id);
+          c.worktreeCreations?.delete(ev.id);
+          if (creation && m.tool.name === 'run_shell_command' && m.tool.input?.command === creation.command &&
+              status === 'ok' && m.tool.exitCode === 0) {
+            hooks.confirmWorktreeCreation?.(s, creation)?.catch(() => {});
+          }
           updateMessage(s, m);
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev);
           if (sh) trackShell(s, m, sh);
         } else {
-          const added = addMessage(s, { kind: 'tool', text: 'tool', tool: { id: ev.id, name: 'tool', input: null, output: ev.output, status } });
-          if (sh) trackShell(s, added, sh);
+          addMessage(s, { kind: 'tool', text: 'tool', tool: { id: ev.id, name: 'tool', input: null, output: ev.output, status } });
         }
         break;
       }
@@ -1405,7 +1539,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     try {
       // the user's own follow-up (not the first turn, every message from the user): no escalation to the user
       const userFollowUp = r.turn > 1 && !!r.lastItems?.length && r.lastItems.every((it) => it.from === 'user');
-      hooks.turnEnded(s, { ...r.flags, stopped, reviving, queueEmpty: !s.queue.length, userFollowUp });
+      hooks.turnEnded(s, { ...r.flags, turn: r.turn, stopped, reviving, queueEmpty: !s.queue.length, userFollowUp });
     } catch (e) {
       console.error('[sessions] turnEnded hook failed:', e);
     }
@@ -1460,6 +1594,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // done with it, and the parent's turn is over: the chat goes to the archive as any settled one — the parent's card
     // keeps the answer and still opens it
     wakeParent(s, v, res.output, res.isError);
+    hooks.claimBackgroundSettled?.(s);
     releaseHeld(s);
     return true;
   }
@@ -1504,6 +1639,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           wakeParent(p, v, 'Оборвался: процесс CLI, внутри которого он работал, завершился без результата.', true);
         }
       }
+      hooks.claimBackgroundSettled?.(p);
     }, () => {});
     addMessage(s, { kind: 'system', text: `Фоновый субагент ${liveBackgrounds(s.id).map((v) => `«${v.title}»`).join(', ')} продолжает работу в прежнем процессе агента; новое сообщение идёт сразу, его ответ придёт агенту сообщением.` });
   }
@@ -1528,6 +1664,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       emit(s);
     }
     r.lastSelfAt = Date.now();
+    if (s.shellWakes?.some((w) => w.deferUntil && w.at <= r.lastSelfAt)) {
+      s.shellWakes = s.shellWakes.filter((w) => !w.deferUntil || w.at > r.lastSelfAt);
+      store.save();
+    }
     for (const ev of evs) applyEvent(s, ev);
     clearTimeout(r.selfTimer);
     r.selfTimer = setTimeout(() => endSelfTurn(sid), SELF_IDLE_MS);
@@ -1593,6 +1733,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * s.bgShells holds the ids of the cards still at work (it survives a restart).
    */
   function trackShell(s, m, sh) {
+    if (m.tool.bgShell) return;
     const cmd = m.tool.input && typeof m.tool.input === 'object' ? m.tool.input.command ?? m.tool.input.cmd : null;
     m.tool = { ...m.tool, bgShell: { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '' } };
     updateMessage(s, m);
@@ -1606,7 +1747,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.shellTimer) return;
     r.shellTimer = setInterval(() => {
       const x = find(s.id);
-      if (x) pollShells(x);
+      if (x && !r.pollingShells) {
+        r.pollingShells = pollShells(x).catch((e) => console.error('[sessions] background status:', e.message)).finally(() => { r.pollingShells = null; });
+      }
       if (!x?.bgShells?.length) {
         clearInterval(r.shellTimer);
         r.shellTimer = null;
@@ -1615,34 +1758,44 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.shellTimer.unref?.();
   }
   const pidAlive = (pid) => !pid || isAlive(pid); // no pid: only its status file tells
-  function pollShells(s) {
-    const left = [];
-    for (const id of s.bgShells || []) {
+  async function pollShells(s) {
+    const settled = new Set();
+    for (const id of [...(s.bgShells || [])]) {
       const m = store.messages(s.id).find((x) => x.id === id);
       const sh = m?.tool?.bgShell;
-      if (!sh || sh.state !== 'running') continue;
+      if (!sh || sh.state !== 'running') {
+        if (!sh && db.writeClaims?.[s.id] && s.interrupted?.reason !== 'unknown_result') markInterrupted(s, 'unknown_result');
+        settled.add(id);
+        continue;
+      }
       const st = shellStatus(readTail(sh.statusFile, 4096));
-      let state = st && st.status !== 'running' ? st.status : null;
+      let state = ['completed', 'exited', 'failed', 'cancelled', 'canceled', 'killed'].includes(st?.status) ? st.status : null;
       // its process is gone and the status file still says «running»: one more look (the file may be written just after)
-      const alive = pidAlive(sh.pid);
+      const birth = !state && st?.status === 'running' && sh.pid && isAlive(sh.pid)
+        ? await processStartTime(sh.pid, { fresh: true }) : null;
+      if (closed || find(s.id) !== s) return;
+      // A replacement process born after the launch receipt cannot be the original command.
+      const reused = birth != null && (sh.pidStartedAt != null ? sh.pidStartedAt !== birth : birth > sh.startedAt);
+      const alive = !reused && pidAlive(sh.pid);
       if (!state && !alive) state = sh.goneAt ? 'lost' : null;
       const tail = sh.outputFile ? readTail(sh.outputFile, 4000).trimEnd().split(/\r?\n/).slice(-15).join('\n') : '';
-      const goneAt = sh.goneAt ?? (!alive ? Date.now() : null);
-      const verifiedAt = !goneAt && sh.pid && alive && st?.status === 'running' ? Date.now() : null;
+      const goneAt = alive ? null : sh.goneAt ?? Date.now();
+      const verifiedAt = alive && birth != null && st?.status === 'running' ? Date.now() : null;
       if (!state) {
         if (tail !== sh.tail || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null)) {
-          m.tool = { ...m.tool, bgShell: { ...sh, tail, goneAt, verifiedAt } };
+          m.tool = { ...m.tool, bgShell: { ...sh, tail, goneAt, verifiedAt, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
           updateMessage(s, m);
         }
-        left.push(id);
         continue;
       }
       m.tool = { ...m.tool, bgShell: { ...sh, state, exitCode: st?.exitCode ?? null, endedAt: Date.now(), tail, verifiedAt: null } };
       updateMessage(s, m);
+      settled.add(id);
       shellDone(s, m.tool.bgShell);
     }
-    if (left.length !== (s.bgShells || []).length) {
-      s.bgShells = left;
+    if (settled.size) {
+      s.bgShells = (s.bgShells || []).filter((id) => !settled.has(id));
+      hooks.claimBackgroundSettled?.(s);
       emit(s);
     }
   }
@@ -1655,26 +1808,34 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const how = { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
     const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\nПродолжай задачу с этим результатом.`;
     const r = runtime(s.id);
-    const w = { text, during: !!(r.running && !r.closedEarly) };
-    const go = () => {
-      (s.shellWakes ||= []).push(w);
-      flushShellWakes(s);
-    };
-    if (!w.during && sessionTransport(s) === 'acp' && acp.warm(s.id)) {
-      const at = Date.now();
-      setTimeout(() => { if ((runtime(s.id).lastSelfAt || 0) < at) go(); }, 30000).unref?.();
-      return;
-    }
-    go();
+    const during = !!(r.running && !r.closedEarly);
+    const at = Date.now();
+    const deferUntil = !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
+    (s.shellWakes ||= []).push({ text, during, at, deferUntil });
+    store.save();
+    flushShellWakes(s);
   }
   function flushShellWakes(s) {
     const p = find(s.id);
     const r = runtime(s.id);
-    if (!p?.shellWakes?.length || (r.running && !r.closedEarly)) return;
-    const ws = p.shellWakes.splice(0);
+    if (closed || !p?.shellWakes?.length || (r.running && !r.closedEarly)) return;
+    const pending = p.shellWakes.splice(0);
+    store.save();
     if (p.archived || p.status === 'stopped') return;
     const last = store.messages(p.id).findLast((x) => x.kind === 'assistant');
-    const send = ws.filter((w) => !w.during || (last && waitsAtEnd(last.text)));
+    const now = Date.now();
+    const send = [];
+    for (const w of pending) {
+      if (w.deferUntil && r.lastSelfAt >= w.at) continue;
+      if (w.deferUntil > now) p.shellWakes.push(w);
+      else if (!w.during || (last && waitsAtEnd(last.text))) send.push(w);
+    }
+    clearTimeout(r.shellWakeTimer);
+    if (p.shellWakes.length) {
+      const due = Math.min(...p.shellWakes.map((w) => w.deferUntil));
+      r.shellWakeTimer = setTimeout(() => flushShellWakes(p), Math.max(0, due - now));
+      r.shellWakeTimer.unref?.();
+    }
     if (!send.length) return;
     try {
       api.deliver(p.id, { from: 'harness', text: send.map((w) => w.text).join('\n\n---\n\n') });
@@ -1816,7 +1977,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function closeAtResult(s, deliveryCompleted) {
     const r = runtime(s.id);
     if (!r.running || r.closedEarly || r.stopRequested) return;
-    if (failedMutation(r, true)) return;
+    if (failedMutation(r)) return;
     if (deliveryCompleted === false && db.acpInFlight?.[s.id]) return; // settle the ambiguous ACP result before opening another prompt
     if (deliveryCompleted) {
       if (r.lastItems) finishDeliveryTranscript(s, { items: r.lastItems, turn: r.turn }, 'completed');
@@ -1835,6 +1996,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     planCheck(s, { res: { sawResult: true }, status, stopped: false, reviving: false });
     settleVirtuals(s);
     mcpCheck(s, r);
+    if (deliveryCompleted) captureNativeContext(s, r, { sawResult: true });
     emit(s);
     flushWakes(s); // background sub-agents that finished during this turn
     armWaitNudge(s);
@@ -1972,6 +2134,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (status === 'failed') wakeParent(s, v, why, true); // stopped by the person: nothing to tell
     }
+    if (status !== 'stopped') hooks.claimBackgroundSettled?.(s);
     releaseHeld(s);
   }
 
@@ -2046,6 +2209,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    */
   function planCheck(s, { res, status, stopped, reviving }) {
     if (config.orchestration?.planCheck === false || s.parentId || s.virtual || s.kind !== 'chat') return false;
+    if (s.orchestrationPlan && !s.orchestrationPlan.settledAt) return false;
     if (stopped || reviving || status === 'error' || !res.sawResult || s.waitingFor || s.queue.length) return false;
     const open = s.planOpen || [];
     const sig = open.join('\n');
@@ -2064,7 +2228,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const line = String(res.stderrTail || '').split('\n').map((l) => l.trim()).filter((l) => /hook/i.test(l) && !HOOK_TIMEOUT.test(l)).at(-1);
     return `Хук ${config.agents[s.agent]?.label || s.agent} не ответил вовремя (hook-execution-response)${line ? `: ${line.slice(0, 300)}` : ''}. Хуки задаются в ~/.gigacode/settings.json (ключ hooks) — проверьте тот, что срабатывает на каждый промпт (UserPromptSubmit) или на старте (SessionStart).`;
   }
-  const CLI_LIVE_MS = 3 * 60000; // the adopt pass runs every minute: a CLI chat written to within this is still in use
+  const historyImports = new Map();
+  const externalCli = (s) => !!(s?.origin === 'cli' && s.externalSessionId);
+  const providerReserved = (s) => !!s.externalSessionId && db.sessions.some((other) =>
+    other.id !== s.id && !other.virtual && other.launcherId === s.launcherId && other.externalSessionId === s.externalSessionId);
   // not worth starting again by itself: the executable, the launcher or the config is wrong (the person fixes it)
   const START_FATAL = /Не удалось запустить агента|ENOENT|нет режима ACP|не найден|неизвестный лаунчер|не настроен|не существует|недоступн|ждёт вход от GigaCode Desktop|CLI closure is missing|unknown (?:argument|option)|invalid (?:argument|request|option|configuration)/i;
   // GigaCode's own launcher cannot find its node or CLI files: an install half updated or broken (or a stale path to an
@@ -2219,6 +2386,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const compressionPaused = (s) => ['failed', 'stopped'].includes(s.compression?.state);
 
   function queueWait(s, queueId) {
+    if (externalCli(s) || providerReserved(s)) return 'cli_ownership';
     if (s.acpRecovery) return 'recovery';
     if (s.interrupted?.reason === 'unknown_result') return 'review';
     const r = runtime(s.id);
@@ -2327,12 +2495,37 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   async function startTurn(s, granted = false) {
     const r = runtime(s.id);
+    if (s.plan && hooks.frozenPlanAttempt?.(s)) {
+      const inputs = s.queue.filter((item) => item.from === 'user' && item.planUserInput);
+      if (inputs.length) {
+        const messages = store.messages(s.id);
+        for (const item of inputs) {
+          if (!messages.some((message) => message.queueId === item.id)) {
+            addMessage(s, { kind: 'user', from: 'user', text: item.text, queueId: item.id, clientMessageId: item.clientMessageId,
+              ...(item.displayText ? { displayText: item.displayText } : {}), deliveryState: 'completed' });
+          }
+        }
+        settleDeliveryItems(s.id, inputs, 'completed');
+        s.queue = s.queue.filter((item) => !inputs.includes(item));
+        s.queued = s.queue.length;
+        store.flush();
+        emit(s);
+      }
+      return;
+    }
+    if (externalCli(s) || providerReserved(s)) return;
     const recoveryReadOnly = s.startBlocked === 'reconciliation' && s.queue?.[0]?.recoveryReadOnly;
     if (recoveringPlanChats.has(s.id)) return;
     if ((s.startBlocked && !recoveryReadOnly) || s.startRetryAt > Date.now() || s.startRetryNotBefore > Date.now() ||
         s.interrupted?.reason === 'unknown_result' || (s.interrupted && s.workerLiveness?.state === 'unverifiable')) return;
     if (closed || r.running || s.modelBlocked || s.sandboxBlocked || worktreeReserved(s) || r.continuing || (s.continuedTo && find(s.continuedTo)) || (s.acpRecovery && !r.recoveringAcp) || !(s.queue?.length || r.retryItems)) return;
     if (!r.recoveringAcp && (s.waitingFor === 'answer' || s.waitingFor === 'permission')) return;
+    const probe = contextProbes.get(s.agent);
+    if (probe) {
+      probe.waiters.add(s.id);
+      probe.cancel?.();
+      return;
+    }
     if (r.closedEarly) {
       // a new turn needs the process to end, and the CLI's background sub-agents live inside it: ending it lost their
       // work. The message waits for them instead (their answers come first), and goes as soon as they are done —
@@ -2380,8 +2573,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const compress = compressionCommand(s);
     const manual = compress ? s.queue.findIndex((it) => it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
     if (compressionPaused(s) && manual < 0 && !r.recoveringAcp && !recoveryReadOnly) return;
-    const high = s.contextLimit > 0 && s.context?.tokens >= 0.85 * s.contextLimit;
-    const proactive = compress && high && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
+    const window = contextWindow(s);
+    s.contextLimit = compatibleContextLimit(window);
+    const high = window?.precision === 'exact' && !window.stale && ['catalogue', 'context-command'].includes(window.source) && matchingContextUsage(s) &&
+      (!s.model || catalogueHit([s.cliModel], s.model)) &&
+      s.context.tokens >= 0.85 * window.limit;
+    const nativeAuto = nativeContextPolicy(s)?.nativeAuto === true;
+    const proactive = compress && high && !nativeAuto && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
     const previousQueue = s.queue.slice();
     const previousInvestigation = s.investigationOnly;
     const investigationMode = (item) => {
@@ -2402,7 +2600,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const beforeCompression = new Set(s.compression?.queuedBefore);
       const standalone = (it) => it.cut || it.answerTo || it.text.trimStart().startsWith('/');
       const boundary = first.cut || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
-        (investigationMode(it) !== firstMode || it.cut || it.steer?.checkpoint ||
+        (investigationMode(it) !== firstMode || it.cut || it.steer?.checkpoint || it.modelRetryBatch !== first.modelRetryBatch ||
           beforeCompression.has(it.id) !== beforeCompression.has(first.id) ||
           priorityMessage(first) && !priorityMessage(it) ||
           transport === 'acp' && (standalone(it) || it.from !== first.from || it.intent !== first.intent || it.deliveryMode !== first.deliveryMode)));
@@ -2445,6 +2643,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.followup = null;
     const beforeTurn = { status: s.status, errorKind: s.errorKind, delegationBlocked: s.delegationBlocked, workerLiveness: s.workerLiveness };
     r.running = true;
+    const releaseConnection = isAcp ? acp.reserve(s.id, s.agent) : null;
     r.executionSuspended = null;
     s.delegationBlocked = null;
     s.workerLiveness = null;
@@ -2468,10 +2667,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         updateMessage(s, msg);
       }
     };
-    Object.assign(s, { status: 'running', stopping: false, errorKind: null, queued: s.queue.length, lastActivityAt: Date.now(), lastEventAt: null, stalled: false, turnClosing: false, startRetryAt: null });
+    const turnStartedAt = Date.now();
+    Object.assign(s, { status: 'running', stopping: false, errorKind: null, queued: s.queue.length, turnStartedAt,
+      lastActivityAt: turnStartedAt, lastEventAt: null, stalled: false, turnClosing: false, startRetryAt: null });
     s.startRetryNotBefore = null;
-    if (s.origin === 'cli' && !s.cliImportedAt) s.cliImportedAt = Date.now(); // an adopted CLI chat: the harness took over
-    if (s.cliLiveAt) s.cliLiveAt = null; // taken over (or the CLI is done): the chat is the harness's now
     hooks.turnStarted?.(s);
     const approvalOnce = s.approvalOnce; // an edit tool allowed once in plan/default mode: this turn only
     delete s.approvalOnce;
@@ -2483,8 +2682,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let handle;
     let methodContext;
     let attemptedModel;
+    let preparingRunSettings = false;
     try {
-      const localStatus = !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
+      const request = items.findLast(item => item.from === 'user' && !item.answerTo);
+      if (request && !s.routingId && !s.parentId && !s.taskId && s.workspaceId && !s.atRoot && !s.orchestrationPlan && !documentationOnly(s) && !s.origin &&
+          (s.role === 'solo' || teamLead(s))) {
+        const input = request.displayText ?? request.text;
+        const preference = config.orchestration?.strategy ?? 'adaptive';
+        const decision = executionChoice(input, { preference, approvalMode: s.approvalMode ?? config.agents[s.agent]?.approvalMode,
+          simple: simpleWorkQuestion(input) || workControlIntent(input) === 'status', investigating: investigationRequest(input), workspaceCount: 1, mayAssess: false });
+        s.workRoute = { state: 'ready', ...decision, workspaceIds: [s.workspaceId] };
+        s.role = decision.executionMode === 'team' ? 'coordinator' : 'solo';
+      }
+      const routedRun = request && db.workRuns?.[s.routingId];
+      if (routedRun?.owner === s.id && routedRun.state === 'ready' && routedRun.preference !== config.orchestration?.strategy) {
+        const decision = executionChoice(request.displayText ?? request.text, { preference: config.orchestration?.strategy,
+          approvalMode: s.delegatedApprovalMode ?? s.approvalMode, simple: routedRun.strategy === 'direct', investigating: s.investigationOnly,
+          workspaceCount: routedRun.workspaceIds.length, targetCount: routedRun.targets?.length ?? s.orchestrationPlan?.nodes.length });
+        decision.assessmentPending &&= !routedRun.assessment && !s.orchestrationPlan;
+        Object.assign(routedRun, decision);
+        s.workRoute = { ...s.workRoute, ...decision };
+      }
+      const localStatus = !planning() && !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
       if (localStatus && !r.compressing && !r.recoveringAcp) {
         if (closed || r.stopRequested) throw Object.assign(new Error('stopped before start'), { beforeStart: true });
         const statusFor = items.map((item) => item.id).filter((id) => !answeredLocally?.has(id));
@@ -2519,21 +2738,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           finally { clearTimeout(timer); }
         }
       }
-      const selected = modelSelection(s, agentCfg);
-      if (selected.required && selected.missing && (!isAcp || acp.warm(s.id))) {
+      const selected = modelSelection(s, agentCfg, items.flatMap(item => item.modelTried || []));
+      s.modelSelection = { grade: selected.grade ?? null, requested: s.model || selected.wanted, chosen: selected.model,
+        primary: selected.grade ? agentCfg.settings?.agents?.modelGrades?.[selected.grade] ?? null : null,
+        reason: items.some(item => item.modelTried?.length) ? 'Предыдущая модель отклонила запрос до исполнения' :
+          selected.grade && selected.model && !catalogueHit([selected.model], agentCfg.settings?.agents?.modelGrades?.[selected.grade])
+            ? 'Выбран доступный вариант разрешённого уровня' : null };
+      const mayProbeModel = isAcp && selected.choices?.length;
+      if (selected.candidates && !selected.model && !mayProbeModel) throw Object.assign(new Error('Нет доступной разрешённой модели уровня ' + selected.grade), { action: 'pick-model' });
+      if (selected.required && selected.missing && !mayProbeModel && (!isAcp || acp.warm(s.id))) {
         throw Object.assign(new Error(modelUnavailable(s, selected.wanted)), { action: 'pick-model' });
       }
-      if (selected.wanted && selected.wanted !== selected.model && selected.missing) {
+      if (!mayProbeModel && selected.wanted && selected.wanted !== selected.model && selected.missing) {
         const note = `Модель «${selected.wanted}» недоступна. Ход запускается с ${selected.model ? `моделью «${selected.model}»` : 'моделью по умолчанию GigaCode'}.`;
         if (!store.messages(s.id).some(m => m.text === note)) addMessage(s, { kind: 'system', text: note });
       }
       const dropped = droppedGrades(s);
-      const note = dropped.length && `⚠ Недоступные модели: ${dropped.map(([g, id]) => `${g} → ${id}`).join(', ')} — субагент на этом уровне запустится с моделью по умолчанию`;
+      const note = dropped.length && `⚠ Недоступные назначения уровней: ${dropped.map(([g, id]) => `${g} → ${id}`).join(', ')}`;
       if (note && !store.messages(s.id).some((m) => m.text === note)) addMessage(s, { kind: 'system', text: note });
       const brief = !r.compressing && !r.recoveringAcp && turnWorkBrief(s, items, db, store.messages(s.id), r.turn);
       const last = items.at(-1);
       let prompt = promptOf(items.map((item) => {
         const executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
+          item.planUserInput ? `[harness] ${item.planUserInput === 'clarification'
+            ? 'Уточнение передано координатору. Область и критерии узла изменяет только допущенный пересмотр плана.'
+            : 'Сообщение пользователя для сведения. Допущенные область и критерии узла продолжают действовать.'}\n${item.text}` :
           item.executionText ?? item.text;
         return { ...item, text: brief && item === last ? `${executionText}\n\n${brief}` : executionText };
       }));
@@ -2592,7 +2821,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const projectTools = (s.workspaceId && db.prefs?.allowedToolsByWorkspace?.[s.workspaceId]) || [];
       const restricted = approvalRestricted(s);
       const turnSession = restricted
-        ? { ...s, readOnly: true, approvalMode: restrictedApprovalMode(s, s.approvalMode || agentCfg.approvalMode), grantsOnce: [], allowedTools: [] }
+        ? { ...s, readOnly: true, approvalMode: restrictedApprovalMode(s, s.approvalMode || agentCfg.approvalMode), ...(planning() ? { investigationOnly: true } : {}), grantsOnce: [], allowedTools: [] }
         : { ...s, ...(approvalOnce ? { approvalMode: approvalOnce } : {}), grantsOnce, ...(projectTools.length ? { allowedTools: [...new Set([...(s.allowedTools || []), ...projectTools])] } : {}) };
       // Investigation forces the launcher's read-only mode independently of the user's selectable modes.
       if (restricted && !s.investigationOnly) checkMode(agentCfg, turnSession.approvalMode);
@@ -2616,18 +2845,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         turnSession.grantsOnce = [];
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
-      const ctx = turnCtx(turnSession, agentCfg, prompt);
+      const ctx = turnCtx(turnSession, agentCfg, prompt, selected);
+      if (workspaceFenced(s) || s.role === 'worker') {
+        const areas = workspaceAreas(store.dataDir, s);
+        ctx.workspaceRuntime = areas.runtime;
+        if (!r.recoveringAcp && !r.compressing) {
+          prompt += `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.`;
+          ctx.prompt = prompt;
+        }
+      }
       r.turnSandbox = ctx.agentCfg.autoSandbox;
       attemptedModel = { ...selected, model: ctx.session.model };
       if (r.recoveringAcp) {
         ctx.acpRecovery = true;
         ctx.noBuiltinAgent = true;
       }
-      if (agentCfg.transport === 'acp') {
-        const revision = JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd, turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!turnSession.investigationOnly, !!ctx.acpRecovery]);
-        if (s.warm && r.mcpRevision !== revision) acp.drop(s.id);
-        r.mcpRevision = revision;
-      }
+      const acpRevision = isAcp && JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd,
+        turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!turnSession.investigationOnly, !!ctx.acpRecovery,
+        ctx.session.workspaceAuto, ctx.workspaceRuntime]);
       beginMcpAttempt(s, agentCfg.transport);
       ctx.harnessMcp.env = harnessEnv(s);
       // the session keeps its chosen mode; the UI shows what the CLI really got (e.g. auto -> auto-edit)
@@ -2642,6 +2877,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fs.mkdirSync(registryDir(s.id), { recursive: true });
       trimRunDir(s.id, r.turn);
       const launchQueuedAt = performance.now();
+      if (isAcp) {
+        preparingRunSettings = !!launcher.settingsChanged;
+        if (s.warm && (r.mcpRevision !== acpRevision || launcher.settingsChanged?.(ctx))) {
+          acp.retireForSettings(s.id);
+          beginMcpAttempt(s, agentCfg.transport);
+          ctx.harnessMcp.env = harnessEnv(s);
+        }
+        preparingRunSettings = false;
+        r.mcpRevision = acpRevision;
+        if (launcher.settingsChanged) await acp.waitForRetired(s.id);
+      }
       const startup = { warm: agentCfg.transport === 'acp' && !!s.warm };
       if (!(agentCfg.transport === 'acp' && s.warm)) await spawnSlot(s.agent, r, s); // a warm ACP process starts nothing
       if (s.sddImplementationOwner && !s.sddImplementationStarted) await hooks.beforeProviderStart?.(s);
@@ -2654,7 +2900,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       };
       if (r.stopRequested || closed) throw Object.assign(new Error('stopped before start'), { beforeStart: true }); // stopped while waiting for its slot
       startup.queueMs = Math.round(performance.now() - launchQueuedAt);
+      preparingRunSettings = !!launcher.settingsChanged;
       launcher.prepare(ctx);
+      preparingRunSettings = false;
       const startedAt = performance.now();
       if (!startup.warm) {
         r.procAt = Date.now();
@@ -2664,6 +2912,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       r.registryTimer = setInterval(() => pollRegistry(s), REGISTRY_POLL_MS);
       const env = sessionEnv({ ...ctx, config, exe }, launcher);
+      if (s.gitCandidate) {
+        git.clearGitLocation(env);
+        Object.assign(env, { GIT_DIR: path.join(s.cwd, '.git'), GIT_WORK_TREE: s.cwd,
+          GIT_INDEX_FILE: path.join(s.cwd, '.git', 'index'), GIT_ALLOW_PROTOCOL: '' });
+      }
       r.connection = { key: connectionKey(exe, configuredAgent), transport: agentCfg.transport };
       const firstEventTimeoutMs = agentCfg.firstEventTimeoutMs || launcher.defaults.firstEventTimeoutMs || 30000;
       const onEvent = (ev) => {
@@ -2683,9 +2936,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           && items.some((item) => item.from === 'user') && !!launcher.acpFollowup
           && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
         handle = acp.turn({
-          sid: s.id, agent: s.agent, keepAlive: () => liveBackgrounds(s.id).length > 0, launcher, ctx, command: exe, cwd: s.cwd, env, logFile: turnFiles(s, r.turn).logFile, roots: [s.cwd, ...(s.includeDirs || []), attachmentsDir(s.id)],
-          idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 15) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
-          externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: !!r.recoveringAcp,
+          sid: s.id, agent: s.agent, keepAlive: () => !!s.bgShells?.length || !!r.bgHosts?.size || liveBackgrounds(s.id).length > 0,
+          launcher, ctx, command: exe, cwd: s.cwd, env, logFile: turnFiles(s, r.turn).logFile, roots: [s.cwd, ...(s.includeDirs || []), attachmentsDir(s.id)],
+          idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 30) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
+          expectedReload: s.acpEvicted?.sessionId === s.externalSessionId ? s.acpEvicted : undefined,
+          providerKey: r.connection.key,
+          externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || !!r.recoveringAcp,
           policy: JSON.stringify([turnSession.approvalMode || agentCfg.approvalMode, turnSession.allowedTools, turnSession.grantsOnce, turnSession.includeDirs, !!r.recoveringAcp]),
           onEvent, startup,
           observeModels: catalog && (source => catalog.observe(s.agent, source)),
@@ -2748,8 +3004,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         observeConnection(s, { state: 'error', reason: res.credentials ? 'managed-credentials' : res.timedOut || res.authTimedOut ? 'timeout' : 'turn' });
       }
     } catch (e) {
-      res = e.beforeStart ? { stopped: true, stderrTail: '', eventCount: 0 } : { error: e.message, action: e.action };
+      const settingsBusy = preparingRunSettings && /^(?:EPERM|EBUSY|EAGAIN)$/.test(e.code ?? '') &&
+        (e.syscall === 'rename' || e.code === 'EBUSY');
+      res = e.beforeStart ? { stopped: true, stderrTail: '', eventCount: 0 }
+        : { error: preparingRunSettings ? `Подготовка настроек запуска (settings.json): ${settingsBusy ? 'временная блокировка' : e.code || 'ошибка записи'}` : e.message,
+          action: e.action, settingsBusy, startTransportFailure: e.startTransportFailure };
     } finally {
+      releaseConnection?.();
       methodContext?.release?.();
     }
     r.releaseSlot?.();
@@ -2766,9 +3027,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!res.sawResult && res.promptSent && !res.promptFailure) res.sideEffectPossible = true;
     }
     const configForAgent = config.agents[s.agent];
+    const promptFailure = res.promptFailure;
+    const quotaMessage = [promptFailure?.message, promptFailure?.details].filter(Boolean).join(' ');
+    const rejectedQuota = isAcp && res.promptSent && !res.promptActivity && !res.sideEffectPossible &&
+      promptFailure?.method === 'session/prompt' && promptFailure.sessionId === res.sessionId &&
+      (promptFailure.httpStatus === 429 || promptFailure.code === 429) &&
+      /(?:model.{0,48}(?:quota|limit)|(?:quota|limit).{0,32}(?:for (?:the )?model|of (?:the )?model))/iu.test(quotaMessage) &&
+      !/\b(?:account|organization|workspace|tenant|global)\b/iu.test(quotaMessage);
     if (isAcp && res.promptSent && !res.sawResult && !res.stopped) {
       if (!res.promptFailure) res.sideEffectPossible = true;
-      if (res.promptFailure && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
+      if (res.promptFailure && !rejectedQuota && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
           !hookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
           !modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
         res.sideEffectPossible = true;
@@ -2776,10 +3044,34 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     const rejectedAtLaunch = !isAcp && handle && attemptedModel && !res.eventCount && !res.priorOutput && !res.sawResult
       && !res.stopped && !r.stopRequested && modelRejectedAtLaunch(configForAgent, res.stderrTail);
+    const rememberRejectedModel = (model) => {
+      const batch = items[0].modelRetryBatch ?? items[0].id;
+      for (const item of items) {
+        item.modelRetryBatch = batch;
+        item.modelTried = [...new Set([...(item.modelTried || []), model])];
+      }
+    };
     if (rejectedAtLaunch) {
       const attempted = attemptedModel;
-      if (configForAgent.modelsDiscovery?.prompt) catalog?.discover(s.agent).catch(() => {});
-      if (attempted.required || !attempted.model || items.some(item => item.modelRetried) || r.compressing) {
+      if (attempted.choices && attempted.model && !r.compressing) rememberRejectedModel(attempted.model);
+      const discovery = configForAgent.modelsDiscovery?.prompt && catalog?.discover(s.agent).catch(() => {});
+      const tried = [...items.flatMap(item => item.modelTried || []), attempted.model].filter(Boolean);
+      let next = !r.compressing && attempted.choices?.length && modelSelection(s, configForAgent, tried).model;
+      if (!next && discovery && !r.compressing && attempted.choices?.some(id => !tried.some(model => catalogueHit([id], model)))) {
+        let timer;
+        try { await Promise.race([discovery, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]); }
+        finally { clearTimeout(timer); }
+        next = modelSelection(s, configForAgent, tried).model;
+      }
+      if (!closed && !r.stopRequested && next) {
+        s.queue.unshift(...items.filter(item => !deliveryCancelled(s.id, item)).map(item => ({ ...item, recorded: true })));
+        s.queued = s.queue.length;
+        addMessage(s, { kind: 'system', text: `CLI отклонил ${attempted.model} до начала хода. Следующая разрешённая модель: ${next}.` });
+        res.code = 0;
+        res.error = null;
+        res.priorOutput = true;
+        res.stderrTail = '';
+      } else if (attempted.required || !attempted.model || items.some(item => item.modelRetried) || r.compressing || r.stopRequested || closed) {
         res.action = 'pick-model';
         res.error = attempted.model ? modelUnavailable(s, attempted.model) : 'GigaCode отклонил модель по умолчанию. Выберите доступную модель.';
       } else {
@@ -2797,7 +3089,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
     const busy = !res.promptSent && !res.promptFailed && !res.promptActivity && !res.sideEffectPossible &&
       !res.eventCount && !res.priorOutput && !res.sawResult && failureText.match(START_BUSY)?.[0];
-    const disposition = isAcp ? acpFailureDisposition(res) : null;
+    const disposition = res.settingsBusy ? { kind: 'retryable' } : isAcp ? acpFailureDisposition(res) : null;
     res.permanentFailure = disposition && disposition.kind !== 'retryable' ? disposition.kind : null;
     if (res.permanentFailure === 'authorization') res.error = `Требуется вход в CLI. ${res.error || ''}`.trim();
     if (res.permanentFailure === 'permission') res.error = `Проверка полномочий отклонена. ${res.error || ''}`.trim();
@@ -2822,18 +3114,43 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.sandboxFailure = phase;
       }
     }
-    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r, true) && (!r.compressing || !r.stopRequested);
-    const promptFailure = res.promptFailure;
+    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r) && (!r.compressing || !r.stopRequested);
+    if (rejectedQuota && res.selectedModel && attemptedModel?.required && !closed && !r.stopRequested && !res.stopped && !r.compressing && !r.recoveringAcp) {
+      rememberRejectedModel(res.selectedModel);
+      const remaining = items.filter(item => !deliveryCancelled(s.id, item)).map(item => ({ ...item, recorded: true }));
+      const next = remaining.length && attemptedModel.choices && modelSelection(s, configForAgent, remaining.flatMap(item => item.modelTried)).model;
+      s.queue.unshift(...remaining);
+      s.queued = s.queue.length;
+      finishDelivery(s, items, deliveryTurn, 'queued');
+      steerState('queued');
+      r.requeued = true;
+      const retry = acpFailureDisposition({ startFailure: promptFailure });
+      s.startRetryNotBefore = retry?.retryAt ?? null;
+      if (next) {
+        s.startRetryAt = Math.max(Date.now() + 100, s.startRetryNotBefore ?? 0);
+        addMessage(s, { kind: 'system', text: `Лимит модели ${res.selectedModel} исчерпан. Следующая разрешённая модель: ${next}.` });
+        finishTurn(s, { ...res, code: 0, error: null, permanentFailure: null, priorOutput: true });
+        armStartRetry(s);
+      } else {
+        s.modelBlocked = true;
+        s.modelBlockedBeforePrompt = true;
+        finishTurn(s, { ...res, action: 'pick-model', permanentFailure: 'model', error: 'Доступные резервные модели этого уровня исчерпаны.' });
+      }
+      return;
+    }
     const overflowRefused = promptFailure && !res.promptActivity && !res.sideEffectPossible &&
       CONTEXT_OVERFLOW.test(`${promptFailure.message ?? ''}\n${promptFailure.details ?? ''}`);
     // A terminal ACP response confirms delivery independently of turn success.
-    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r, res.sawResult && !res.error) && (res.sawResult || overflowRefused);
+    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r) && (res.sawResult || overflowRefused);
     const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend || !!busy;
     if (isAcp && res.promptSent && !res.stopped && modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
       res.action = 'pick-model';
       if (configForAgent.modelsDiscovery?.prompt) catalog?.discover(s.agent).catch(() => {});
     }
-    if (res.action === 'pick-model') s.modelBlocked = true;
+    if (res.action === 'pick-model') {
+      s.modelBlocked = true;
+      s.modelBlockedBeforePrompt = unsent && !res.sideEffectPossible && !res.promptActivity;
+    }
     const retryableInput = item => (!r.compressing || item.from === 'user') && !deliveryCancelled(s.id, item);
     const state = delivered || acknowledged ? 'completed' : unsent
       ? (r.compressing && !(sandboxBeforeSend && items.some(retryableInput)) ? 'cancelled' : 'queued')
@@ -2891,7 +3208,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     else if (res.sawResult && !res.error) s.lastStartFailure = null;
     s.startFailStreak = failedStart ? (s.startFailStreak || 0) + 1 : res.eventCount ? 0 : s.startFailStreak || 0;
     const giveUp = s.startFailStreak >= START_STREAK_MAX;
-    const retryDelays = busy ? BUSY_RETRY_SEC : START_RETRY_SEC;
+    const retryDelays = busy || res.settingsBusy ? BUSY_RETRY_SEC : START_RETRY_SEC;
     const retryCount = s.startRetryCount ?? 0;
     if (unsent && items.some(retryableInput) && !res.stopped && !r.stopRequested && !closed && !giveUp &&
         !res.permanentFailure && !res.action && !START_FATAL.test(failureText) &&
@@ -2900,7 +3217,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const itemsToRetry = items.filter(retryableInput);
       s.queue.unshift(...itemsToRetry.map((item) => ({ ...item, recorded: true })));
       Object.assign(s, { startRetryAt: due, startRetryNotBefore: disposition?.retryAt ?? null,
-        startRetryCount: retryCount + 1, queued: s.queue.length });
+        startRetryCount: retryCount + 1, queued: s.queue.length,
+        startRetryReason: res.settingsBusy ? 'settings_busy' : null,
+        startRetryLimit: retryDelays.length + 1 });
       if (!busy) {
         r.requeued = true;
         res.error = `${res.error || 'Временная ошибка подключения до отправки запроса'}\nПовторю запуск сам через ${Math.ceil((due - Date.now()) / 1000)} с (попытка ${retryCount + 2} из ${retryDelays.length + 1}).`;
@@ -2946,6 +3265,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     if (res.eventCount && (!isAcp || !unsent)) {
       s.startRetryCount = 0; // it started: the next collision gets its retries again
+      s.startRetryReason = null;
+      s.startRetryLimit = null;
       r.startFails = 0;
     }
     if (res.sawResult && !res.error) r.hookRetried = false; // a good turn: the next hook timeout gets its retry again
@@ -2954,35 +3275,250 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   /** The model's context size: the model the CLI reported runs the chat; else, before the first word from the agent,
    *  the one it starts on (the chat's choice or the configured default). */
-  function contextLimit(s) {
-    const model = s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null;
-    if (model && model === s.measuredWindow?.model) return s.measuredWindow.limit;
+  function contextModel(s) { return s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null; }
+  function contextWindow(s) {
+    const model = contextModel(s);
+    if (!model) return null;
     const models = catalog?.merged(s.agent) ?? [];
     const ids = models.filter(e => e.available === true).map(e => e.id);
     const actual = catalogueHit(ids, model) || model;
     const match = catalogueHit(models.filter(e => e.available !== false).map(e => e.id), actual);
     const listed = models.find(e => e.id === match);
-    return contextSize(listed?.context);
+    const window = listed?.contextWindow ?? catalog?.fallbackWindow(s.agent);
+    return window ? { ...window, model: listed?.id ?? model } : null;
+  }
+  function compatibleContextLimit(window) {
+    return window && !window.stale && (window.precision === 'exact' || window.source === 'configured') ? window.limit : null;
+  }
+  function contextLimit(s) { return compatibleContextLimit(contextWindow(s)); }
+  function matchingContextUsage(s) {
+    return !!s.cliModel && s.context?.model === s.cliModel && !!s.context.profile && s.context.profile === catalog?.windowProfile(s.agent);
+  }
+
+  function contextReportScope(s, model, profile) {
+    const actor = config.agents[s.agent];
+    return {
+      identity: JSON.stringify([model, profile]),
+      state: JSON.stringify([followupScope(s), s.turnCount, s.context?.at, s.status, s.compression?.turn, s.compression?.state,
+        s.mcpStatus, s.mcpInclude, s.providerTools, s.allowedTools, s.grantsOnce, s.includeDirs, s.readOnly,
+        s.investigationOnly, s.workflow?.intent, s.role, s.acpRecovery?.state, s.interrupted?.reason,
+        actor?.mcpExclude, actor?.settings?.tools, actor?.settings?.mcpServers, config.agentMcpServers,
+        db.prefs?.allowedToolsByWorkspace?.[s.workspaceId], actor?.contextCommand]),
+    };
+  }
+
+  function cachedContextReport(s, detail) {
+    const records = contextReports.get(s.id);
+    if (!records) return { cached: null, stale: false };
+    const scope = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent));
+    const candidates = detail === undefined ? [...records.values()] : [records.get(detail)];
+    const sameModel = candidates.filter(item => item?.identity === scope.identity);
+    const cached = sameModel.filter(item => item.state === scope.state).sort((a, b) => b.at - a.at)[0] ?? null;
+    return { cached, stale: !!sameModel.length && (!cached || Date.now() - cached.at >= contextReportMaxAge) };
+  }
+
+  function nativePolicyKey(s) {
+    const profile = s.cliModel && catalog?.windowProfile(s.agent);
+    return profile ? JSON.stringify([s.cliModel.toLowerCase(), profile]) : null;
+  }
+
+  function nativeContextPolicy(s) {
+    const key = nativePolicyKey(s);
+    return key ? db.agentMeta[s.agent]?.nativeContextPolicies?.[key] ?? null : null;
+  }
+
+  function rememberNativeContextPolicy(s, report) {
+    const { effective, reserve, thresholds, nativeAuto, nativeAutoReported, displays, policyPrecision } = report;
+    if (effective == null && !nativeAutoReported && !Object.values(thresholds).some(value => value != null)) return;
+    const key = nativePolicyKey(s);
+    if (!key) return;
+    const actor = db.agentMeta[s.agent] ??= {};
+    const policies = new Map(Object.entries(actor.nativeContextPolicies ?? {}));
+    const previous = policies.get(key);
+    const effectiveChanged = effective != null && previous?.effective != null && effective !== previous.effective;
+    const next = {
+      effective: effective ?? previous?.effective ?? null,
+      reserve: reserve ?? (effectiveChanged ? null : previous?.reserve) ?? null,
+      thresholds: {
+        warn: thresholds.warn ?? (effectiveChanged ? null : previous?.thresholds?.warn) ?? null,
+        auto: thresholds.auto ?? (effectiveChanged || nativeAutoReported ? null : previous?.thresholds?.auto) ?? null,
+        hard: thresholds.hard ?? (effectiveChanged ? null : previous?.thresholds?.hard) ?? null,
+      },
+      nativeAuto: nativeAutoReported ? nativeAuto : previous?.nativeAuto ?? null,
+      displays: { ...(effectiveChanged ? {} : previous?.displays), ...displays },
+      policyScope: 'active', policyAt: Date.now(), policyStale: false, policyPrecision: policyPrecision ?? previous?.policyPrecision ?? null,
+    };
+    for (const [field, value] of Object.entries({ effective: next.effective, reserve: next.reserve, ...next.thresholds })) {
+      if (value == null || !displays[field] && value !== (previous?.thresholds?.[field] ?? previous?.[field])) delete next.displays[field];
+    }
+    policies.delete(key);
+    policies.set(key, next);
+    actor.nativeContextPolicies = Object.fromEntries([...policies].slice(-64));
+    store.save();
+  }
+
+  function contextPolicy(s, snapshot = cachedContextReport(s)) {
+    const native = nativeContextPolicy(s);
+    const report = !snapshot.stale ? snapshot.cached?.report : null;
+    if (native) return { ...native, tier: snapshot.cached?.source === 'cli-session' ? report?.tier ?? null : null };
+    if (!report) return {};
+    const { effective, reserve, thresholds, tier, policyPrecision, nativeAuto, displays } = report;
+    return { effective, reserve, thresholds, tier, policyScope: 'estimate', policyAt: snapshot.cached.at,
+      policyPrecision, policyStale: false, nativeAuto, displays };
+  }
+
+  function sessionContextGauge(s, policy = contextPolicy(s), snapshot = cachedContextReport(s)) {
+    const report = !snapshot.stale ? snapshot.cached?.report : null;
+    const active = snapshot.cached?.source === 'cli-session' && report && !report.startup;
+    const used = matchingContextUsage(s) ? s.context.tokens : active ? report.used : null;
+    const estimatedUsed = !active && report ? contextBreakdown(report, null).estimatedUsed : null;
+    return contextGauge({ used, estimatedUsed, policy });
+  }
+
+  function contextReport(s, detail) {
+    const model = contextModel(s);
+    const window = contextWindow(s);
+    const live = matchingContextUsage(s) ? s.context : null;
+    const { cached, stale } = cachedContextReport(s, detail);
+    const report = cached?.report;
+    const active = cached?.source === 'cli-session' && !report.startup;
+    const snapshot = cachedContextReport(s);
+    const policy = contextPolicy(s, snapshot);
+    const breakdown = report ? contextBreakdown(report, live?.tokens ?? (active ? report.used : null))
+      : { limit: window?.limit ?? null, used: live?.tokens ?? null, free: null, estimatedUsed: null, estimatedFree: null, items: [], partial: true, unaccounted: null };
+    if (active) Object.assign(breakdown, { estimatedUsed: null, estimatedFree: null, free: report.effective != null ? report.free : null });
+    return {
+      model, detail, source: cached?.source ?? (window ? 'catalogue' : null),
+      at: cached?.at ?? window?.at ?? null, stale: !!stale || !cached && !!window?.stale,
+      scope: active ? 'active' : report ? 'estimate' : 'unknown', precision: report?.precision ?? window?.precision ?? null,
+      nominal: report ? report.nominal : window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
+      nominalPrecision: report?.nominalPrecision ?? window?.precision ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
+      reserve: report?.reserve ?? policy.reserve ?? null, thresholds: report?.thresholds ?? policy.thresholds ?? { warn: null, auto: null, hard: null },
+      displays: report?.displays ?? policy.displays ?? {},
+      gauge: sessionContextGauge(s, policy, snapshot),
+      tier: report?.tier ?? null, usageAt: live?.at ?? (active && report.used != null ? cached.at : null),
+      ...breakdown,
+    };
+  }
+
+  function rememberContextReport(s, detail, scope, report, source) {
+    const records = contextReports.get(s.id) ?? new Map();
+    records.set(detail, { ...scope, at: Date.now(), report, source });
+    contextReports.delete(s.id);
+    contextReports.set(s.id, records);
+    while (contextReports.size > 128) contextReports.delete(contextReports.keys().next().value);
+  }
+
+  function captureNativeContext(s, r, res) {
+    const command = config.agents[s.agent]?.contextCommand ?? launchers[s.launcherId]?.defaults.contextCommand;
+    const item = r.lastItems?.length === 1 && r.lastItems[0];
+    const text = item?.text?.trim();
+    if (!command || item?.from !== 'user' || text !== command && text !== `${command} detail` ||
+        !s.cliModel || r.compressing || r.recoveringAcp || res.error || res.stopped || !res.sawResult ||
+        s.context?.turn === r.turn || r.cur?.tools?.size) return;
+    const textOutput = r.cur?.assistant?.text ?? store.messages(s.id).findLast(m => m.kind === 'assistant' && m.turn === r.turn)?.text;
+    const report = parseContextUsage(textOutput);
+    if (report?.model?.toLowerCase() !== s.cliModel.toLowerCase()) return;
+    const profile = catalog?.windowProfile(s.agent);
+    const detail = text === `${command} detail`;
+    rememberContextReport(s, detail, contextReportScope(s, s.cliModel, profile), report, 'cli-session');
+    if (command === '/context') rememberNativeContextPolicy(s, report);
+    if (report.nominal) catalog?.rememberWindow(s.agent, s.cliModel, {
+      limit: report.nominal, precision: report.nominalPrecision, detail,
+      effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
+    }, profile);
+  }
+
+  async function measureContext(s, { refresh = false, detail = false } = {}) {
+    if (s.kind !== 'chat' || s.virtual) fail(400, 'Окно контекста доступно только для обычного чата');
+    if (!refresh) return contextReport(s, detail);
+    const agentCfg = config.agents[s.agent];
+    if (!agentCfg) fail(404, `агент ${s.agent} не найден`);
+    const command = agentCfg.contextCommand ?? launchers[agentCfg.launcher]?.defaults.contextCommand;
+    if (!command) fail(400, `у агента ${s.agent} нет команды разбивки контекста`);
+    const r = runtime(s.id);
+    if (r.running || r.closedEarly || s.turnClosing || s.stopping || s.waitingFor || s.acpRecovery || s.queue?.length || s.bgShells?.length ||
+        liveBackgrounds(s.id).length || db.sessions.some(chat => chat.agent === s.agent && rt.get(chat.id)?.running))
+      fail(409, 'Дождитесь завершения активного хода');
+    const model = contextModel(s);
+    if (!model) fail(409, 'CLI ещё не подтвердил модель чата');
+    const profile = catalog?.windowProfile(s.agent, true);
+    const ids = catalog?.known(s.agent);
+    const actual = ids?.size ? catalogueHit(ids, model) : s.cliModel;
+    if (!actual) fail(409, 'Модель не определена однозначно в каталоге');
+    const prompt = detail ? `${command.trim()} detail` : command;
+    const capability = JSON.stringify([profile, db.agentMeta[s.agent]?.version ?? null, prompt]);
+    const unavailable = 'Headless-команда подтверждает выполнение, но не возвращает чисел. Разбивку можно получить командой /context detail в CLI.';
+    if (db.contextProbeUnsupported?.[capability] > Date.now()) fail(502, unavailable);
+    const scope = contextReportScope(s, model, profile);
+    const key = JSON.stringify([s.id, scope.identity, scope.state, detail]);
+    let active = contextProbes.get(s.agent);
+    if (active && active.key !== key) fail(409, 'Замер для этого профиля уже выполняется');
+    if (!active) {
+      active = { key, waiters: new Set() };
+      contextProbes.set(s.agent, active);
+      active.task = (async () => {
+        const output = await printPrompt(s, agentCfg, prompt, actual, active);
+        const report = parseContextUsage(output);
+        if (!report && /^Command executed successfully\.$/u.test(output.trim())) {
+          const current = Object.entries(db.contextProbeUnsupported ?? {}).filter(([, until]) => until > Date.now());
+          db.contextProbeUnsupported = Object.fromEntries([...current.slice(-127), [capability, Date.now() + 3600000]]);
+          store.save();
+          fail(502, unavailable);
+        }
+        if (!report?.model) fail(502, 'CLI не сообщил окно с именем модели');
+        const observed = ids?.size ? catalogueHit(ids, report.model) : report.model;
+        if (observed?.toLowerCase() !== actual.toLowerCase()) fail(409, 'CLI сообщил окно другой модели');
+        const latest = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent, true));
+        if (find(s.id) !== s || latest.identity !== scope.identity || latest.state !== scope.state)
+          fail(409, 'Модель, инструменты или контекст чата изменились во время замера');
+        if (report.nominal && !catalog?.rememberWindow(s.agent, actual, {
+          limit: report.nominal, precision: report.nominalPrecision, detail,
+          effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
+        }, profile)) fail(409, 'Профиль CLI изменился во время проверки окна');
+        rememberContextReport(s, detail, scope, report, 'cli-helper');
+        s.contextLimit = contextLimit(s);
+        emit(s);
+        return contextReport(s, detail);
+      })().finally(() => {
+        contextProbes.delete(s.agent);
+        for (const id of active.waiters) {
+          const waiting = find(id);
+          if (waiting) startTurn(waiting);
+        }
+      });
+    }
+    return active.task;
   }
 
   /**
    * A one-shot `--print` run of the agent (server/context-usage.js): its stdout as text, no extra MCP servers and no
    * transcript — for questions like «/context» that answer without a conversation.
    */
-  function printPrompt(s, agentCfg, prompt, model) {
+  function printPrompt(s, agentCfg, prompt, model, probe) {
     const { launcher, exe } = resolveAgent(s.agent, s.launcherId);
     const root = path.join(store.dataDir, 'chats', 'probe');
     fs.mkdirSync(root, { recursive: true });
     const dir = fs.mkdtempSync(path.join(root, 'context-'));
     return new Promise((resolve, reject) => {
-      const fake = { ...s, id: path.basename(dir), model, externalSessionId: null, settingsPath: path.join(dir, 'settings.json'), mcp: [] };
-      const ctx = turnCtx(fake, agentCfg, prompt);
+      const fake = { id: path.basename(dir), model, agent: s.agent, launcherId: s.launcherId, cwd: dir,
+        approvalMode: 'default', investigationOnly: true, settingsPath: path.join(dir, 'settings.json') };
+      const ctx = turnCtx(fake, agentCfg, prompt, { model, required: true, candidates: [model] });
+      ctx.chatRecording = false;
       launcher.prepare(ctx);
       let out = '';
       let err = '';
-      let settled = false;
+      let failure = null;
+      let result = '';
       const state = {}; // one turn's parse state: the normalized text events are the answer
-      const child = spawn(exe.file, [...exe.args, ...launcher.buildArgs({ ...ctx, prompt })], spawnOptions({ cwd: s.cwd, env: sessionEnv({ ...ctx, config, exe }, launcher) }, { group: true }));
+      const child = spawn(exe.file, [...exe.args, ...launcher.buildArgs({ ...ctx, prompt })], spawnOptions({
+        cwd: dir, env: { ...sessionEnv({ ...ctx, config, exe }, launcher), NO_BROWSER: 'true' },
+      }, { group: true }));
+      probe.cancel = () => {
+        if (failure) return;
+        failure = Object.assign(new Error('Замер прерван новым ходом'), { status: 409 });
+        endChild(child, 100);
+      };
       let buf = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk) => {
@@ -2993,26 +3529,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           buf = buf.slice(nl + 1);
           if (!line) continue;
           let obj;
-          try { obj = JSON.parse(line); } catch { continue; }
+          try { obj = JSON.parse(line); } catch {
+            if (out.length < 524288) out += line + '\n';
+            continue;
+          }
           for (const ev of launcher.parse(obj, state)) {
-            if ((ev.type === 'text' || ev.type === 'raw') && typeof ev.text === 'string') out += ev.delta ? ev.text : `\n${ev.text}\n`;
+            if (ev.type === 'result' && typeof ev.text === 'string') result = ev.text;
+            if (out.length < 524288 && (ev.type === 'text' || ev.type === 'raw') && typeof ev.text === 'string') out += ev.delta ? ev.text : `\n${ev.text}\n`;
           }
         }
       });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (c) => { err = (err + c).slice(-4000); });
-      child.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
-      child.on('exit', (code) => {
-        if (settled) return;
-        settled = true;
-        if (code === 0) return resolve(out);
+      child.on('error', (e) => { failure ??= e; });
+      child.once('close', (code) => {
+        clearTimeout(timer);
+        if (failure) return reject(failure);
+        if (code === 0) return resolve(out.trim() ? out : result);
         reject(Object.assign(new Error(`агент завершился с кодом ${code}${err.trim() ? `: ${err.trim().split('\n').slice(-3).join(' ')}` : ''}`), { status: 502 }));
       });
-      setTimeout(() => {
-        if (settled) return;
-        settled = true;
+      const timer = setTimeout(() => {
+        failure ??= Object.assign(new Error('агент не ответил о контексте вовремя'), { status: 504 });
         endChild(child);
-        reject(Object.assign(new Error('агент не ответил о контексте вовремя'), { status: 504 }));
       }, Math.max(60000, agentCfg.firstEventTimeoutMs || 0)).unref?.();
     }).finally(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 2 }).catch(() => {}));
   }
@@ -3333,6 +3871,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.compressing && s.compression?.state === 'running') {
       s.compression.state = stopped ? 'stopped' : res.sawResult && !res.error ? 'completed' : 'failed';
     }
+    if (r.compressing && s.compression?.state === 'completed' && s.context?.turn !== r.turn) s.context = null;
     r.stopRequested = false;
     s.stopping = false;
     r.unadopted = false;
@@ -3417,13 +3956,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.delegatedPermissionId = null;
       refreshWaiting(s);
     }
-    let possiblyMutated = false;
-    for (const { tool } of r.cur?.tools?.values() ?? []) {
-      if (mutationTool(tool)) possiblyMutated = true;
-    }
+    const turnTools = [...(r.cur?.tools?.values() ?? [])].map(m => m.tool);
+    const possiblyMutated = turnTools.some(mutationTool);
+    const unfinished = turnTools.filter(tool => tool?.status === 'running');
     const unknownResult = !stopped && !steered && !reconnecting && !paused && !s.acpRecovery && !r.compressing &&
-      (failedMutation(r, res.sawResult && status !== 'error') || (!res.sawResult || status === 'error') &&
-        (possiblyMutated || [...(r.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running')));
+      (failedMutation(r) || (!res.sawResult || status === 'error') &&
+        (possiblyMutated || unfinished.length > 0));
     settleVirtuals(s);
     if (unknownResult) {
       s.status = status = 'error';
@@ -3432,7 +3970,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       hooks.notify?.({ kind: 'recovery', sessionId: s.id, taskId: s.taskId ?? null,
         text: 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.', actions: ['open'] });
     }
-    if (stopped && possiblyMutated && !res.sawResult && !s.acpRecovery) markInterrupted(s, 'unknown_result');
+    // A provider's cancellation reply settles the prompt, not the effect of an unfinished tool.
+    const unfinishedEffect = r.shutdownStop && unfinished.some(tool => !/^(?:read_file|read_text_file|list_directory|glob|grep_search)$/i.test(tool.name));
+    r.shutdownStop = false;
+    if (stopped && !s.acpRecovery && (unfinishedEffect || possiblyMutated && !res.sawResult)) markInterrupted(s, 'unknown_result');
     const overflow = !res.sandboxFailure && !unknownResult && status === 'error' && CONTEXT_OVERFLOW.test(`${res.error || ''}\n${res.stderrTail || ''}`);
     const cmd = compressionCommand(s);
     const recover = overflow && cmd && !stopped && !r.compressing && !s.overflowCompacted;
@@ -3462,6 +4003,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     if (!reason && status !== 'error' && s.revive) s.revive = null; // a turn that went well: the count starts over
     if (status !== 'error' && !r.compressing && !stopped) s.overflowCompacted = false; // the next overflow of this chat gets its own compaction
+    if (status !== 'error' && !stopped) captureNativeContext(s, r, res);
     if (!r.compressing) planCheck(s, { res, status, stopped, reviving }); // queued: the start below takes it
     emit(s);
     hooks.turnClosed?.(s); // a call of this turn that is no longer polled stops being marked as waited for
@@ -3610,9 +4152,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   /** The top-most ancestor still in the harness (not archived): the one that decides about a cut sub-agent. */
-  function leadOf(s) {
+  function leadOf(s, { includeArchived = false } = {}) {
     let x = s;
-    for (let p = x.parentId && find(x.parentId); p && !p.archived; p = p.parentId && find(p.parentId)) x = p;
+    for (let p = x.parentId && find(x.parentId); p && (includeArchived || !p.archived); p = p.parentId && find(p.parentId)) x = p;
     return x;
   }
   /** Interrupted sessions grouped under their leads: { lead, subs } (subs: interrupted descendants of the lead). */
@@ -3730,20 +4272,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   function harnessLink(s, state, reason) {
     if (s.harnessLink?.state === state && s.harnessLink?.reason === reason) return false;
-    s.harnessLink = { state, reason };
+    s.harnessLink = { state, reason, observedAt: Date.now() };
     emit(s);
     return true;
   }
 
   function acpMcpList(s, names) {
-    const seen = new Map((s.warm ? s.mcpStatus || [] : []).map((m) => [m.name, m.status]));
-    s.mcpStatus = names.map((name) => ({ name, status: seen.get(name) === 'connected' ? 'connected' : 'configured' }));
+    const seen = new Map((s.warm ? s.mcpStatus || [] : []).map((m) => [m.name, m]));
+    s.mcpStatus = names.map((name) => seen.get(name)?.status === 'connected' ? seen.get(name) : { name, status: 'configured' });
     emit(s);
   }
-  function mcpUsed(s, name) {
-    const m = s?.mcpStatus?.find((x) => x.name === name);
-    if (!m || m.status !== 'configured') return; // headless reports the real status itself; an unknown name is no server
-    m.status = 'connected';
+  function mcpUsed(s, qualified) {
+    if (typeof qualified !== 'string') return;
+    const name = qualified.replace(/^mcp__/, '');
+    const matches = (s.mcpStatus ?? []).filter(row => name.startsWith(row.name + '__') || name.startsWith(row.name + '.'));
+    if (matches.length !== 1) return;
+    const row = matches[0];
+    const tool = name.slice(row.name.length).replace(/^(?:__|\.)/, '');
+    if (!/^[\w.-]{1,128}$/.test(tool)) return;
+    if (row.status === 'connected' && row.used?.includes(tool)) return;
+    row.status = 'connected';
+    row.observedAt = Date.now();
+    row.used = [...new Set([...(row.used ?? []), tool])].slice(-128);
     emit(s);
   }
 
@@ -3808,8 +4358,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const folder = folders.sort((a, b) => b.path.length - a.path.length)[0];
     if (!tree) return { workspaceId: folder?.id ?? null, worktreePath: null, system, branch: null };
 
+    const placement = { worktreePath: tree.root, worktreeKind: tree.linked ? 'linked' : 'main', system, branch: tree.branch };
     const exact = db.workspaces.find((w) => w.isGit && samePath(w.path, tree.root));
-    if (exact) return { workspaceId: exact.id, worktreePath: tree.root, system, branch: tree.branch };
+    if (exact && !tree.linked) return { workspaceId: exact.id, ...placement };
 
     const mainPath = tree.linked && path.basename(tree.commonDir) === '.git' ? path.dirname(tree.commonDir) : null;
     const mayOwnTree = (w) => {
@@ -3820,7 +4371,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const main = mainPath && db.workspaces.find((w) => w.isGit && samePath(w.path, mainPath));
     const cached = !main && tree.linked && db.workspaces.find((w) => wtLists.get(w.path)?.list.some((t) => samePath(t.path, tree.root)));
     const owner = [selected, main, cached].find(mayOwnTree);
-    return { workspaceId: owner?.id ?? null, worktreePath: tree.root, system, branch: tree.branch };
+    return { workspaceId: owner?.id ?? exact?.id ?? null, ...placement };
   }
 
   async function placeFor(cwd, fresh = false, retry = true, selected = null) {
@@ -3830,7 +4381,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // A chat opened from the sidebar already names its workspace. Confirm its location before scanning unrelated repos.
     if (selected?.isGit) {
       const exact = (await worktreesOf(selected.path)).find((wt) => samePath(wt.path, cwd));
-      if (exact) return { workspaceId: selected.id, worktreePath: exact.path, system: false };
+      if (exact) return { workspaceId: selected.id, worktreePath: exact.path, worktreeKind: exact.main ? 'main' : 'linked', system: false };
     } else if (selected && samePath(selected.path, cwd)) {
       // A normal projects folder has no enclosing .git directory (or .git file for a linked worktree).
       let dir = cwd;
@@ -3845,14 +4396,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const lists = await Promise.all(db.workspaces.filter((x) => x.isGit).map(async (w) => [w, await worktreesOf(w.path, fresh)]));
     for (const [w, list] of lists) {
       for (const t of list) {
-        if (insidePath(t.path, cwd) && (!best || t.path.length > best.path.length)) best = { id: w.id, path: t.path };
+        if (insidePath(t.path, cwd) && (!best || t.path.length > best.path.length)) best = { id: w.id, path: t.path, main: t.main };
       }
     }
     // a worktree created in the last 30 s is not in the cache yet — but a registered non-git folder (the projects folder,
     // a plain folder) is never inside a worktree, so a chat there never pays for a fresh scan of every repo
     const knownFolder = db.workspaces.some((w) => !w.isGit && samePath(w.path, cwd));
     if (!best && !fresh && retry && !knownFolder) return placeFor(cwd, true);
-    if (best) return { workspaceId: best.id, worktreePath: best.path, system: false };
+    if (best) return { workspaceId: best.id, worktreePath: best.path, worktreeKind: best.main ? 'main' : 'linked', system: false };
     const folder = db.workspaces.filter((w) => insidePath(w.path, cwd)).sort((a, b) => b.path.length - a.path.length)[0];
     return { workspaceId: folder?.id ?? null, worktreePath: null, system: false };
   }
@@ -3870,6 +4421,32 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     ignoreCli,
     resolveAgent,
     registryDir,
+    autonomy,
+    proposeAutonomy(sid, { source_message_id, instruction, mode }) {
+      const s = get(sid);
+      if (s.parentId || s.virtual || s.archived || s.continuedTo || s.continuityRootId || s.stopping ||
+          s.status === 'stopped' || s.acpRecovery || s.interrupted?.reason === 'unknown_result' ||
+          s.startBlocked === 'reconciliation' || !api.isRunning(sid)) fail(409, 'Нужен действующий ход ведущего чата');
+      const source = store.messages(sid).findLast((message) => message.kind === 'user' && message.from === 'user' &&
+        !message.answerTo && typeof message.requestText === 'string');
+      const newer = s.queue?.some((item) => item.from === 'user' && typeof item.requestText === 'string' && !item.answerTo);
+      const receipt = source?.clientMessageId ? api.readDelivery(sid, source.clientMessageId)?.receipt : null;
+      if (!source || source.id !== source_message_id || !source.queueId || source.turn !== s.turnCount || newer ||
+          source.clientMessageId && (!receipt || receipt.id !== source.queueId || receipt.state === 'cancelled') ||
+          (s.autonomySetAt >= source.at && autonomy(s) !== mode) || autonomyProposal(source.requestText, instruction) !== mode) {
+        fail(409, 'Режим требует точной, актуальной инструкции из исходного сообщения пользователя');
+      }
+      if (autonomy(s) === mode) return { autonomy: mode, sourceMessageId: source.id };
+      const previous = { autonomy: s.autonomy, autonomySetAt: s.autonomySetAt };
+      Object.assign(s, { autonomy: mode, autonomySetAt: Date.now() });
+      try { store.commitDb(); }
+      catch {
+        Object.assign(s, previous);
+        fail(503, 'Не удалось сохранить самостоятельность');
+      }
+      emit(s);
+      return { autonomy: mode, sourceMessageId: source.id };
+    },
     list: () => db.sessions,
     messageIndex: (sid, id) => store.messageIndex(continuityId(sid), id),
     messages: (sid) => (get(sid), store.messages(continuityId(sid))),
@@ -3888,7 +4465,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
     children: (sid) => db.sessions.filter((s) => s.parentId === sid),
     view: sessionView,
+    executionStats: admission.stats,
     wakeExecution: admission.wake,
+    refreshAcpPool: acp.changed,
+    holdsChildConnection(parent, child) {
+      return child && parent && child.agent === parent.agent && sessionTransport(child) === 'acp' &&
+        rt.get(parent.id)?.running && acp.warm(parent.id) && !acp.warm(child.id) && !rt.get(child.id)?.running && acp.saturated(child.agent);
+    },
+    executionPaused: admission.isPaused,
+    pauseExecution(value) { admission.setPaused(value); hooks.executionPolicyChanged?.(); },
+    cancelQueuedOperations: admission.cancelQueuedOperations,
+    activeChecks: admission.activeChecks,
+    activeRuntimeSessions: () => [...rt].filter(([, r]) => r.running || r.bgHosts?.size || r.selfTurn || r.pty).map(([id]) => id),
     executionQueued: admission.waiting,
     executionSuspended: (id) => !!rt.get(id)?.executionSuspended,
     async withWorkerWait(sid, wait) {
@@ -3907,15 +4495,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (valid()) await admission.resume(s, valid, () => { r.executionSuspended = null; });
       }
     },
-    integrationExecution(owner, id, valid, run) {
+    integrationExecution(owner, id, valid, run, { heavy = true, resourceOwner = owner?.id } = {}) {
       const scope = () => executionTask({ ...owner, role: 'worker', atRoot: false, virtual: false });
-      return admission.runCheck(scope, id, () => !closed && valid(), run);
+      return admission.runCheck(scope, id, () => !closed && valid(), run, heavy, resourceOwner);
     },
     isRunning: (sid) => runtime(sid).running,
-    /** A CLI chat the CLI itself wrote to within CLI_LIVE_MS (server/adopt.js cliLiveAt): read-only here meanwhile. */
+    stoppingBackgroundHost: (sid) => !!rt.get(sid)?.bgHosts?.size && (find(sid)?.stopping || find(sid)?.status === 'stopped'),
+    /** A CLI recording does not provide a lease or prove that its provider has exited. */
     cliLive(sid) {
-      const s = find(sid);
-      return !!s && s.origin === 'cli' && !runtime(sid).running && Date.now() - (s.cliLiveAt || 0) < CLI_LIVE_MS;
+      return externalCli(find(sid));
     },
     attachmentsDir: (sid) => (get(sid), attachmentsDir(sid)),
     subagents: (sid) => (get(sid), readRegistry(registryDir(sid), { idleWindowSec: config.session.idleWindowSec })),
@@ -3932,6 +4520,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     /** Models a fresh discovery says are gone for this agent. */
     unavailableModels: (agent) => catalog?.unavailable(agent) ?? { has: () => false },
+    modelChoicesChanged(agent) {
+      for (const s of db.sessions) {
+        if (s.agent !== agent || !s.modelBlocked || !s.modelBlockedBeforePrompt || s.status === 'stopped' ||
+            s.archived || s.stopping || s.interrupted || s.acpRecovery || !s.queue?.length || runtime(s.id).running) continue;
+        const batch = s.queue[0].modelRetryBatch;
+        const tried = s.queue.filter(item => item.modelRetryBatch === batch).flatMap(item => item.modelTried || []);
+        const selected = modelSelection(s, config.agents[agent], tried);
+        if (!selected.candidates?.length || !catalog?.known(agent)?.size) continue;
+        s.modelBlocked = false;
+        s.modelBlockedBeforePrompt = false;
+        if (s.startRetryNotBefore > Date.now()) s.startRetryAt = s.startRetryNotBefore;
+        emit(s);
+        if (s.startRetryAt > Date.now()) armStartRetry(s);
+        else startTurn(s);
+      }
+    },
     /** The window of the model a chat runs: saved chats from before the field existed get it here, not by a message. */
     contextLimit,
     /** The model catalogue of an agent (orchestration picks sub-agent models by grade); a server without one: no-op. */
@@ -4003,6 +4607,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         cwd,
         workspaceId: place.system ? null : (dormant ? place.workspaceId : ws?.id ?? place.workspaceId),
         worktreePath: place.worktreePath,
+        worktreeKind: place.worktreeKind ?? null,
         system: place.system,
         branch: o.branch ?? place.branch ?? null,
         role,
@@ -4016,6 +4621,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         settingsPath: kind === 'chat' ? path.join(runDir(id), 'settings.json') : null,
         model: o.model || null,
         ...(o.adaptiveModel ? { adaptiveModel: true } : {}),
+        ...(o.modelGrade ? { modelGrade: o.modelGrade } : {}),
+        ...(o.userModelOverride ? { userModelOverride: o.userModelOverride } : {}),
+        ...(o.modelExcludedFamilies ? { modelExcludedFamilies: o.modelExcludedFamilies } : {}),
+        ...(o.modelExcludedIds ? { modelExcludedIds: o.modelExcludedIds } : {}),
         approvalMode: o.approvalMode || null,
         autoReport: typeof o.autoReport === 'boolean' ? o.autoReport : role === 'worker',
         queued: 0,
@@ -4044,13 +4653,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       checkWorktreeReservation(s);
       if (!isDir(cwd)) fail(409, 'Папка чата больше недоступна');
       if (kind === 'chat' && !dormant) {
-        // settings are written now so a write failure is reported before anything starts
+        // Session settings are prepared by the admitted turn so its persisted input can be retried.
         try {
           fs.mkdirSync(registryDir(id), { recursive: true });
-          launchers[s.launcherId].prepare(turnCtx(s, agentCfg, ''));
+          const launcher = launchers[s.launcherId];
+          if (!launcher.settingsChanged) launcher.prepare(turnCtx(s, agentCfg, '', modelSelection(s, agentCfg)));
         } catch (e) {
-          fs.rmSync(runDir(id), { recursive: true, force: true });
-          fail(500, `Не удалось записать настройки сессии (${s.settingsPath}): ${e.message}`);
+          try { fs.rmSync(runDir(id), { recursive: true, force: true }); } catch {}
+          fail(500, `Не удалось подготовить файлы сессии: ${e.code || 'ошибка записи'}`);
         }
       }
       db.sessions.push(s);
@@ -4089,6 +4699,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const msg = store.messages(sid).find((m) => m.kind === 'permission' && m.permission?.id === permissionId) || fail(404, `запрос разрешения ${permissionId} не найден`);
       const p = msg.permission;
       if (p.resolved) fail(409, `уже отвечено: ${p.resolved}`);
+      if (planning() && !p.options.some(o => o.id === optionId && (o.id === 'reject' || o.kind?.startsWith('reject')))) fail(403, 'Режим планирования ограничивает разрешения чтением');
       if (!p.options.some((o) => o.id === optionId)) fail(400, `optionId — один из: ${p.options.map((o) => o.id).join(', ')}`);
       if (p.transport === 'acp') {
         // the agent holds its session/request_permission until this answer
@@ -4131,11 +4742,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 ${note.trim()}` : text });
     },
 
-    openQuestion(sid, text, options, { optional = false, source = 'harness', authority } = {}) {
+    openQuestion(sid, text, options, { optional = false, source = 'harness', authority, deferredUser = false } = {}) {
       const s = get(sid);
       if (store.messages(sid).filter((m) => m.question && !m.question.answered && !m.question.originSessionId).length >= 8) fail(409, 'Сначала закройте открытые вопросы этого чата');
       const msg = addMessage(s, {
-        kind: 'question', question: { ...parseQuestion({ question: text, options, source }), source, ...(optional ? { optional: true } : {}), ...(authority ? { authority } : {}) },
+        kind: 'question', question: { ...parseQuestion({ question: text, options, source }), source, ...(optional ? { optional: true } : {}),
+          ...(authority ? { authority } : {}), ...(deferredUser ? { deferredUser: true } : {}) },
       });
       refreshWaiting(s);
       store.flush();
@@ -4203,7 +4815,7 @@ ${note.trim()}` : text });
         fail(409, 'Вопрос уже закрыт');
       }
       const decision = hooks.authorizeQuestionAnswer?.(s, msg, from, answer);
-      if (!msg.question.optional && questionDeadline(msg) <= Date.now()) {
+      if (!msg.question.optional && !msg.question.deferredUser && questionDeadline(msg) <= Date.now()) {
         api.expireQuestion(sid, questionId);
         fail(409, 'Срок ответа на вопрос истёк');
       }
@@ -4243,11 +4855,12 @@ ${note.trim()}` : text });
     /** «Повторить»: continue a broken chat now (the automatic attempts start over). */
     revive(sid, { expectedAttemptId } = {}) {
       const s = get(sid);
+      if (externalCli(s) || providerReserved(s)) fail(409, 'Владение CLI не подтверждено. Очередь сохранена');
       if (s.kind !== 'chat' || s.virtual) fail(400, 'продолжить можно только чат');
       const r = runtime(sid);
       if (s.continuedTo && find(s.continuedTo)) fail(409, 'Работа перенесена в другой чат');
       if (s.acpRecovery) return beginAcpRecovery(s, { expectedAttemptId });
-      if (s.interrupted?.reason === 'unknown_result') fail(409, 'Сначала сверьте результат инструмента в разделе восстановления');
+      if (s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation') fail(409, 'Сначала сверьте результат инструмента в разделе восстановления');
       if (compressionPaused(s)) fail(409, 'Сжатие не завершено. Очередь сохранена. Отправьте команду сжатия или запустите очередь явно.');
       if (s.lastRecovery && s.status !== 'error') return { queued: false, attemptId: s.lastRecovery.attemptId };
       if (r.running && !r.closedEarly) fail(409, 'агент уже работает');
@@ -4259,7 +4872,7 @@ ${note.trim()}` : text });
       s.startFailStreak = 0;
       if (pendingStart && s.queue.length) {
         startTurn(s);
-        return { queued: false };
+        return { queued: !r.running || admission.waiting(sid) };
       }
       const reason = s.revive?.reason || 'повтор вручную';
       s.revive = null;
@@ -4273,7 +4886,9 @@ ${note.trim()}` : text });
       return { queued: receipt.state === 'queued', receipt: deliveryReceipt(receipt), wait: receipt.state === 'queued' ? queueWait(session, receipt.id) : null };
     },
 
-    recordUserRequest(sid, { text, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey }) {
+    userInputRestriction,
+
+    recordUserRequest(sid, { text, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey, cut = false }) {
       const s = get(sid);
       const queueId = newId('q');
       const message = { kind: 'user', from: 'user', text, requestText: requestText ?? displayText ?? text,
@@ -4285,7 +4900,7 @@ ${note.trim()}` : text });
       }
       const key = deliveryKey(clientMessageId);
       const records = deliveryRecords(s.id);
-      const hash = deliveryHash(text, false, deliveryMode);
+      const hash = deliveryHash(text, cut, deliveryMode);
       const prior = records[key];
       if (prior) {
         if (prior.hash !== hash || prior.routeKey !== routeKey && routeKey !== undefined) fail(409, 'Сообщение уже принято с другим содержимым');
@@ -4308,8 +4923,9 @@ ${note.trim()}` : text });
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText }) {
+    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks }) {
       const s = get(sid);
+      if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
       agentMessage = trustedAgentMessage(from, agentMessage);
       const important = agentMessage?.priority === 'important';
       if (agentMessage) internalDeliveryId ??= newId('agent', 9);
@@ -4339,7 +4955,7 @@ ${note.trim()}` : text });
       }
       if (report && from !== 'user' && clientMessageId == null) {
         const passiveReceipt = internalDeliveryId && store.messages(s.id).some((message) => message.clientMessageId === internalDeliveryId &&
-          message.from === from && message.teamIntent === 'report' && !message.deliveryState);
+          message.from === from && (from === 'harness' || message.teamIntent === 'report') && !message.deliveryState);
         if (passiveReceipt || s.archived || s.status === 'stopped' || agentMessage && (s.stopping || s.report)) {
           if (!passiveReceipt) addMessage(s, { kind: 'user', text, from, ...teamMessageFields(s, { from, report, agentMessage }, r.turn),
             ...(internalDeliveryId ? { clientMessageId: internalDeliveryId } : {}) });
@@ -4369,15 +4985,21 @@ ${note.trim()}` : text });
       }
       const result = (fields) => receipt ? { ...fields, queued: receipt.state === 'queued', receipt: deliveryReceipt(receipt), wait: receipt.state === 'queued' ? queueWait(s, receipt.id) : null } : fields;
       function enqueue() {
+        const mode = from === 'user' && !question && !questionWake && !report && !s.parentId &&
+          typeof requestText === 'string' && autonomyDirective(requestText);
         if (report && !agentMessage) s.queue = s.queue.filter(q => !(q.report && q.from === from && !q.clientMessageId));
         // work for a hidden chat brings it back: a settled helper its parent re-tasked worked archived, unseen, and its
         // pending «archive once settled» would have archived it again with this very message still queued (dropped)
-        const old = { archived: s.archived, archivedAt: s.archivedAt, archiveSource: s.archiveSource, archiveOnSettle: s.archiveOnSettle };
+        const old = { archived: s.archived, archivedAt: s.archivedAt, archiveSource: s.archiveSource, archiveOnSettle: s.archiveOnSettle,
+          autonomy: s.autonomy, autonomySetAt: s.autonomySetAt };
+        if (mode) Object.assign(s, { autonomy: mode, autonomySetAt: Date.now() });
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
         if (from === 'user' && requestText) item.requestText = requestText;
         if (agentMessage) item.agentMessage = agentMessage;
+        if (planUserInput) item.planUserInput = planUserInput;
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
+        if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
         if ((userSteer || important) && !displayText && !executionText &&
             r.running && !r.selfTurn && !r.closedEarly && !r.stopRequested && !r.compressing &&
             !r.recoveringAcp && !s.waitingFor && !s.acpRecovery && !s.interrupted && !/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) &&
@@ -4394,7 +5016,7 @@ ${note.trim()}` : text });
         if (questionWake) {
           (s.questionWakes ||= {})[questionWake] = true;
         }
-        if (!receipt && !cut && !questionWake) return item;
+        if (!receipt && !cut && !questionWake && !mode) return item;
         const records = deliveryRecords(sid);
         if (receipt) records[receipt.key] = receipt;
         try {
@@ -4408,7 +5030,7 @@ ${note.trim()}` : text });
         }
         return item;
       }
-      if (s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryNotBefore > Date.now() ||
+      if (externalCli(s) || providerReserved(s) || s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startRetryNotBefore > Date.now() ||
           s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
         if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
         if (from === 'user' && s.interrupted?.dismissedAt) delete s.interrupted.dismissedAt;
@@ -4513,6 +5135,9 @@ ${note.trim()}` : text });
      */
     sendQueue(sid, { interrupt = false, targetId, expectedTurn } = {}) {
       const s = get(sid);
+      if (userInputRestriction(s)) fail(409, userInputRestriction(s));
+      if (s.plan && hooks.frozenPlanAttempt?.(s)) fail(409, 'Ход узла завершён. Новый запуск требует допуска плана');
+      if (externalCli(s) || providerReserved(s)) fail(409, 'Владение CLI не подтверждено. Очередь сохранена', { wait: 'cli_ownership' });
       const r = runtime(sid);
       const targeted = targetId != null;
       if (targeted && !interrupt) fail(400, 'targetId требует interrupt');
@@ -4521,7 +5146,7 @@ ${note.trim()}` : text });
       if (target?.interruptTurn === r.turn) return s;
       if (!s.queue?.length) fail(409, 'очередь пуста');
       if (s.acpRecovery) fail(409, 'Очередь сохранена. Сначала завершите сверку ACP.', { wait: 'recovery' });
-      if (s.interrupted?.reason === 'unknown_result') fail(409, 'Очередь сохранена. Сначала сверьте результат предыдущего хода.', { wait: 'review' });
+      if (s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation') fail(409, 'Очередь сохранена. Сначала сверьте результат предыдущего хода.', { wait: 'review' });
       if (s.waitingFor) fail(409, 'Очередь сохранена. Сначала завершите ожидаемое действие.', { wait: s.waitingFor });
       if (s.startRetryAt > Date.now()) fail(409, 'Очередь сохранена. Ожидается повтор запуска.', { wait: 'retry' });
       if (r.stopRequested) fail(409, 'Очередь сохранена. Дождитесь остановки.', { wait: 'stop' });
@@ -4561,16 +5186,18 @@ ${note.trim()}` : text });
       return emit(s);
     },
 
-    stop(sid) {
+    stop(sid, { shutdown = false } = {}) {
       const s = get(sid);
+      if (externalCli(s) && !runtime(sid).running) fail(409, 'Внешний CLI можно остановить только из его терминала');
       if (s.virtual) fail(409, 'внутренний субагент останавливается вместе с родительским чатом');
       const r = runtime(sid);
+      r.shutdownStop = shutdown && r.running;
       const queuedExecution = admission.cancel(sid);
       if (queuedExecution && !r.running) { s.status = 'stopped'; store.commitDb(); }
       hooks.stopRequested?.(s);
       revokeMcpAttempt(s, r);
       r.resumeAfterStop = false;
-      s.interrupted = null;
+      if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
       r.cancelPrepared = false;
       if (r.running && r.compressing) {
         s.compression.state = 'stopped';
@@ -4665,20 +5292,23 @@ ${note.trim()}` : text });
 
     cancelRetry(sid) {
       const s = get(sid);
-      if (s.startRetryAt || s.revive?.due) {
+      const scheduled = !!(s.startRetryAt || s.revive?.due);
+      if (scheduled) {
         s.startRetryAt = null;
+        s.startRetryNotBefore = null;
         s.revive = null;
         s.startBlocked = 'cancelled';
         emit(s);
         store.flush();
       }
-      return s;
+      return { ...s, retryCancellation: scheduled ? 'cancelled' : 'not_scheduled' };
     },
 
     async continueInNewChat(sid, { branch = false } = {}) {
       const s = get(sid);
       if (s.kind !== 'chat' || s.virtual) fail(400, 'Выберите самостоятельный чат агента');
       if (!branch) {
+        if (externalCli(s)) fail(409, 'Владение CLI не подтверждено. Можно создать независимое ответвление');
         if (s.acpRecovery) beginAcpRecovery(s);
         else if (!runtime(s.id).running && s.status === 'error') api.revive(sid);
         return s;
@@ -4686,7 +5316,7 @@ ${note.trim()}` : text });
       if (s.parentId || s.readOnly || s.role === 'reviewer') fail(400, 'Выберите самостоятельный чат агента');
       if (s.orchestrationPlan && !s.orchestrationPlan.settledAt) fail(409, 'План нужно продолжить в чате его координатора');
       const r = runtime(sid);
-      if (r.running || r.continuing || api.cliLive(sid) || s.bgShells?.length || liveBackgrounds(sid).length) {
+      if (r.running || r.continuing || s.bgShells?.length || liveBackgrounds(sid).length) {
         fail(409, 'Дождитесь окончания хода и фоновых операций');
       }
       r.continuing = true;
@@ -4694,7 +5324,7 @@ ${note.trim()}` : text });
         const transcript = store.messages(sid);
         if (!transcript.length && !s.queue.length) fail(400, 'В чате пока нет сообщений для ответвления');
         const tree = await inspectContinuationTree(s.cwd);
-        if (!find(sid) || api.cliLive(sid) || s.bgShells?.length || liveBackgrounds(sid).length) fail(409, 'Исходный чат изменился во время подготовки');
+        if (find(sid) !== s || r.running || s.bgShells?.length || liveBackgrounds(sid).length) fail(409, 'Исходный чат изменился во время подготовки');
         const checkpoint = continuationCheckpoint(s, transcript, tree);
         const evidence = redactHistory(continuationEvidence(checkpoint, s, transcript));
         const next = await api.create({
@@ -4713,6 +5343,7 @@ ${note.trim()}` : text });
 
     async restart(sid, { keepContext = false } = {}) {
       const s = get(sid);
+      if (externalCli(s)) fail(409, 'Владение CLI не подтверждено. Можно создать независимое ответвление');
       checkWorktreeReservation(s);
       const r = runtime(sid);
       if (r.running && r.compressing) fail(409, 'Дождитесь окончания сжатия контекста или остановите его');
@@ -4743,6 +5374,7 @@ ${note.trim()}` : text });
         // again (the person has just changed them). The chat keeps its transcript; the old CLI record is not adopted.
         if (s.externalSessionId) ignoreCli(s);
         s.externalSessionId = null;
+        delete s.acpEvicted;
         s.status = 'idle';
         acp.drop(sid);
         emit(s);
@@ -4795,7 +5427,7 @@ ${note.trim()}` : text });
       const cutoff = now - days * 86400000;
       let n = 0;
       for (const s of db.sessions.filter((x) => x.archived && !x.virtual && !x.pinnedAt && (x.archivedAt || x.lastActivityAt || 0) < cutoff)) {
-        if (!find(s.id) || runtime(s.id).running || runtime(s.id).pty || held.has(s.id)) continue;
+        if (!find(s.id) || externalCli(s) || runtime(s.id).running || runtime(s.id).pty || held.has(s.id) || hooks.claimHeldOnRemoval?.(s)) continue;
         api.remove(s.id, { force: true });
         n++;
       }
@@ -4836,7 +5468,9 @@ ${note.trim()}` : text });
 
     remove(sid, { force = false } = {}) {
       const s = get(sid);
+      if (externalCli(s)) fail(409, 'Сессия принадлежит внешнему CLI');
       const r0 = runtime(sid);
+      if (hooks.claimHeldOnRemoval?.(s)) fail(409, 'Сначала завершите фоновую запись или сверьте исход попытки');
       if (!force && ((r0.running && !r0.closedEarly) || r0.pty)) fail(409, 'сессия работает — остановите её или удалите с ?force=1');
       for (const v of db.sessions.filter((x) => x.virtual && x.parentId === sid)) api.remove(v.id, { force: true });
       admission.cancel(s.id);
@@ -4866,6 +5500,10 @@ ${note.trim()}` : text });
     /** strict false (internal callers): an includeDirs entry that no longer exists is dropped, not a 400. */
     patch(sid, p, { strict = true } = {}) {
       const s = get(sid);
+      if ('autonomy' in p) {
+        if (s.kind !== 'chat' || s.parentId || s.virtual) fail(403, 'Самостоятельность задаётся в ведущем чате');
+        if (!autonomyModes.has(p.autonomy)) fail(400, 'Самостоятельность: consult, independent или no_questions');
+      }
       for (const k of ['title', 'approvalMode', 'model']) if (k in p && p[k] !== null && typeof p[k] !== 'string') fail(400, `${k}: нужна строка`);
       for (const k of ['autoReport', 'archived', 'stop', 'dismissed', 'pinned']) if (k in p && typeof p[k] !== 'boolean') fail(400, `${k}: нужно true или false`);
       if ('approvalMode' in p) {
@@ -4893,16 +5531,23 @@ ${note.trim()}` : text });
       if ('archived' in p) api.archive(sid, p.archived, { stop: p.stop === true });
       if (p.title?.trim()) {
         s.title = p.title.trim();
+        if (s.plan) s.planTitleAuto = false;
         delete s.autoTitle;
       }
       if ('model' in p) {
         s.model = p.model || null;
+        s.userModelOverride = s.model;
+        s.modelGrade = null;
         s.adaptiveModel = false;
         s.modelBlocked = false;
+        s.modelBlockedBeforePrompt = false;
         s.rejectedLaunchModel = null;
+        s.startRetryAt = s.startRetryNotBefore > Date.now() ? s.startRetryNotBefore : null;
+        for (const item of s.queue ?? []) delete item.modelTried;
         s.contextLimit = contextLimit(s);
       }
       if ('autoReport' in p) s.autoReport = p.autoReport;
+      if ('autonomy' in p) Object.assign(s, { autonomy: p.autonomy, autonomySetAt: Date.now() });
       if ('includeDirs' in p) s.includeDirs = normalizeIncludeDirs(p.includeDirs, s.cwd, strict); // applies from the next turn
       if ('allowedTools' in p) {
         if (!Array.isArray(p.allowedTools) || p.allowedTools.some((x) => typeof x !== 'string' || !x.trim())) fail(400, 'allowedTools: нужен массив непустых строк');
@@ -4910,7 +5555,10 @@ ${note.trim()}` : text });
       }
       emit(s);
       // messages left queued by a turn that could not start (e.g. unknown model) go once another model is picked
-      if ('model' in p && s.kind === 'chat' && s.queue?.length && !runtime(sid).running) startTurn(s);
+      if ('model' in p && s.kind === 'chat' && s.queue?.length && !runtime(sid).running) {
+        if (s.startRetryAt > Date.now()) armStartRetry(s);
+        else startTurn(s);
+      }
       return s;
     },
 
@@ -5001,7 +5649,20 @@ ${note.trim()}` : text });
           emit(s);
         }
       }
-      for (const s of db.sessions) if (s.bgShells?.length && !s.archived) watchShells(s);
+      for (const s of db.sessions) {
+        if (s.archived && !db.writeClaims?.[s.id]) continue;
+        if (s.bgShells?.length) {
+          const tracked = new Set(s.bgShells);
+          for (const m of store.messages(s.id)) {
+            if (tracked.has(m.id) && m.tool?.bgShell?.verifiedAt != null) {
+              m.tool = { ...m.tool, bgShell: { ...m.tool.bgShell, verifiedAt: null } };
+              updateMessage(s, m);
+            }
+          }
+          watchShells(s);
+        }
+        if (s.shellWakes?.length) flushShellWakes(s);
+      }
       await Promise.all(toRespawn.splice(0).filter((s) => find(s.id)).map(respawnTerminal));
       await hooks.reconcilePlanRecovery?.();
     },
@@ -5013,38 +5674,72 @@ ${note.trim()}` : text });
      * The agent's own «/context» answer as numbers (server/context-usage.js): a hidden session on a warm ACP process,
      * a `--print` run otherwise. Not a turn: no transcript message, no extra process of the chat's own.
      */
-    async contextUsage(sid) {
-      const s = get(sid);
-      const agentCfg = config.agents[s.agent];
-      if (!agentCfg) fail(404, `агент ${s.agent} не найден`);
-      const command = agentCfg.contextCommand ?? launchers[agentCfg.launcher]?.defaults.contextCommand;
-      if (!command) fail(400, `у агента ${s.agent} нет команды разбивки контекста`);
-      const timeout = Math.max(30000, agentCfg.firstEventTimeoutMs || 0);
-      const modelForChat = () => s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null;
-      const model = modelForChat();
-      const selectedModel = s.model;
-      const ask = () => (sessionTransport(s) === 'acp' ? acp.helperPrompt(s.agent, command, timeout, false, { sid, model }) : null);
-      const viaAcp = await ask();
-      const text = viaAcp || (await printPrompt(s, agentCfg, command, model));
-      const report = parseContextUsage(text);
-      if (!report) fail(502, 'агент не сообщил размер контекстного окна');
-      if (modelForChat() !== model || s.model !== selectedModel) fail(409, 'Модель чата изменилась во время проверки окна');
-      if (report.model && model) {
-        const ids = catalog?.known(s.agent);
-        const expected = ids?.size ? catalogueHit(ids, model) : model;
-        const observed = ids?.size ? catalogueHit(ids, report.model) : report.model;
-        if (!expected || !observed || expected.toLowerCase() !== observed.toLowerCase()) fail(409, 'CLI сообщил окно другой модели');
-        s.measuredWindow = { model, limit: report.limit };
-        s.contextLimit = report.limit;
-        emit(s);
-      }
-      return contextBreakdown(report, s.context?.tokens ?? null);
-    },
+    contextUsage: (sid, options) => measureContext(get(sid), options),
 
     /** A CLI history transcript as the past of a harness chat (marked imported; turn 0). */
     importMessages(sid, msgs, turn = 0) {
       get(sid);
       for (const m of msgs) store.putMessage(sid, { from: null, tool: null, ...m, sessionId: sid, turn, imported: true });
+    },
+    async importCliRecord(agent, cwd, rec, msgs, title) {
+      const key = JSON.stringify([agent, rec.id]);
+      if (historyImports.has(key)) {
+        const { session } = await historyImports.get(key);
+        return { session, created: false };
+      }
+      const current = db.sessions.find((s) => !s.virtual && s.agent === agent && s.externalSessionId === rec.id);
+      if (current) return { session: current, created: false };
+      const run = (async () => {
+        const s = await api.create({ kind: 'chat', agent, cwd, title, origin: 'cli' });
+        api.importMessages(s.id, msgs);
+        const updatedAt = rec.updatedAt || Date.now();
+        Object.assign(s, { externalSessionId: rec.id, historyId: rec.id, createdAt: rec.startedAt || updatedAt,
+          lastActivityAt: updatedAt, cliSyncedAt: Date.now(), cliRecordAt: updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null });
+        store.commitTranscript(s.id);
+        store.commitDb();
+        return { session: emit(s), created: true };
+      })();
+      historyImports.set(key, run);
+      try { return await run; }
+      finally { historyImports.delete(key); }
+    },
+
+    async releaseToCli(sid, readRecord) {
+      const s = get(sid);
+      const r = runtime(sid);
+      const provider = s.externalSessionId;
+      if (!provider || !/^[\w.-]+$/.test(provider) || s.kind !== 'chat' || s.virtual || s.parentId || s.readOnly || s.archived ||
+          config.agents[s.agent]?.isolatedHome || s.orchestrationPlan && !s.orchestrationPlan.settledAt) fail(409, 'Нет самостоятельной сессии CLI для передачи');
+      const result = () => ({ sessionId: sid, nativeSessionId: provider, cwd: s.cwd, queued: s.queue.length, resumeArgs: ['--resume', provider] });
+      if (externalCli(s)) {
+        if (s.cliReleasedAt) return result();
+        fail(409, 'Сессия уже относится к внешнему CLI');
+      }
+      if (r.running || r.closedEarly || s.pid || r.continuing || s.waitingFor || s.acpRecovery || s.interrupted?.reason === 'unknown_result' ||
+          s.bgShells?.length || liveBackgrounds(sid).length) fail(409, 'Завершите свой ход и фоновые операции перед передачей CLI');
+      r.continuing = true;
+      try {
+        r.cliHandoff = true;
+        emit(s);
+        acp.retireForSettings(sid);
+        await acp.waitForRetired(sid);
+        const rec = await readRecord(s, provider);
+        if (find(sid) !== s || r.running || s.externalSessionId !== provider || !rec || rec.raw || rec.id !== provider || providerReserved(s)) {
+          fail(409, 'Не удалось подтвердить запись исходной CLI-сессии');
+        }
+        revokeMcpAttempt(s, r);
+        r.mcpProcess = null;
+        s.cliSyncAfter = null;
+        const now = Date.now();
+        const legacy = { origin: s.origin, historyId: s.historyId, cliReleasedAt: s.cliReleasedAt, cliImportedAt: s.cliImportedAt,
+          cliRecordAt: s.cliRecordAt, cliRecordCount: s.cliRecordCount, cliLiveAt: s.cliLiveAt };
+        Object.assign(s, { origin: 'cli', historyId: provider, cliReleasedAt: now, cliImportedAt: now,
+          cliRecordAt: rec.updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: null });
+        try { store.commitDb(); }
+        catch (error) { Object.assign(s, legacy); throw error; }
+        emit(s);
+        return result();
+      } finally { r.cliHandoff = false; r.continuing = false; emit(s); }
     },
 
     /**
@@ -5060,14 +5755,14 @@ ${note.trim()}` : text });
         const place = dormant ? idlePlacement(s.cwd, cur) : await placeFor(s.cwd, false, false);
         // a repository found for the worktree wins; a session outside any worktree keeps the folder it had
         const workspaceId = place.system ? null : place.worktreePath ? place.workspaceId : cur ? s.workspaceId : place.workspaceId;
-        if (s.workspaceId !== workspaceId || (s.worktreePath ?? null) !== place.worktreePath || !!s.system !== place.system) {
-          Object.assign(s, { workspaceId, worktreePath: place.worktreePath, system: place.system });
+        if (s.workspaceId !== workspaceId || (s.worktreePath ?? null) !== place.worktreePath || (s.worktreeKind ?? null) !== (place.worktreeKind ?? null) || !!s.system !== place.system) {
+          Object.assign(s, { workspaceId, worktreePath: place.worktreePath, worktreeKind: place.worktreeKind ?? null, system: place.system });
           moved++;
         }
       }
       for (const v of db.sessions.filter((x) => x.virtual)) {
         const p = find(v.parentId);
-        if (p) Object.assign(v, { workspaceId: p.workspaceId, worktreePath: p.worktreePath ?? null, system: !!p.system });
+        if (p) Object.assign(v, { workspaceId: p.workspaceId, worktreePath: p.worktreePath ?? null, worktreeKind: p.worktreeKind ?? null, system: !!p.system });
       }
       if (moved) {
         store.save();
@@ -5196,7 +5891,12 @@ ${note.trim()}` : text });
           emit(x);
         }
       }
-      return { resumed: [...new Set([...managed, ...groups.map((g) => g.lead.id)])] };
+      const resumed = [...new Set([...managed, ...groups.map((g) => g.lead.id)])];
+      const blocked = selected.filter((s) => !resumed.includes(s.id) && !resumed.includes(leadOf(s).id) &&
+        (s.acpRecovery || s.startBlocked === 'reconciliation' || s.interrupted?.reason === 'unknown_result'))
+        .map((s) => ({ id: s.id, reason: s.waitingFor || s.pendingQuestion || s.openQuestionCount ? 'question' :
+          runtime(s.id).running ? 'running' : s.acpRecovery ? 'acp_recovery' : 'reconciliation' }));
+      return { resumed, ...(blocked.length ? { blocked } : {}) };
     },
     recoveryDismiss(ids, acknowledgeUnknown = false) {
       if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) fail(400, 'sessionIds: нужен массив id сессий');
@@ -5220,6 +5920,7 @@ ${note.trim()}` : text });
      */
     async close() {
       closed = true; // nothing starts after this: a woken slot waiter or a retry timer would spawn an agent nobody follows
+      for (const probe of contextProbes.values()) probe.cancel?.();
       admission.wake();
       clearInterval(stallTimer);
       clearInterval(archiveTimer);
@@ -5227,6 +5928,8 @@ ${note.trim()}` : text });
       const gone = [];
       for (const r of rt.values()) {
         clearInterval(r.registryTimer);
+        clearInterval(r.shellTimer);
+        clearTimeout(r.shellWakeTimer);
         clearInterval(r.peek);
         clearInterval(r.cutTimer);
         clearTimeout(r.steerTimer);

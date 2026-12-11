@@ -7,7 +7,6 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { globDirs, parseHistoryFile, createHistory } from '../server/history.js';
-import { WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, waitFor } from './helpers.js';
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'history', 'HASH', 'chats');
@@ -30,7 +29,7 @@ before(async () => {
   fs.mkdirSync(other, { recursive: true });
   fs.writeFileSync(path.join(other, 'session-other.jsonl'), `${JSON.stringify({ sessionId: 'other-1', type: 'user', content: 'чужой проект' })}\n`);
   process.env.MOCK_AGENT_ARGV_FILE = argvFile;
-  h = await startTestServer({ agents: { mock: { history: { dirs: [path.join(store, '*', 'chats')], command: null } } } });
+  h = await startTestServer({ agents: { gigacode: { enabled: false }, mock: { history: { dirs: [path.join(store, '*', 'chats')], command: null } } } });
 });
 after(async () => {
   delete process.env.MOCK_AGENT_ARGV_FILE;
@@ -66,19 +65,36 @@ test('messages map to transcript shapes: user, thought, assistant, tool (CLI inf
   assert.equal((await h.api('GET', '/api/history/mock/nope/messages')).status, 404);
 });
 
-test('continue: a harness chat with the imported transcript; the next message resumes that CLI session', async () => {
-  const s = (await h.api('POST', `/api/history/mock/${ID}/continue`, { cwd: repo })).body;
+test('import is single-flight, queues input and forks without using the imported provider ID', async () => {
+  const route = `/api/history/mock/${ID}/continue`;
+  const [first, second] = await Promise.all([h.api('POST', route, { cwd: repo }), h.api('POST', route, { cwd: repo })]);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(second.body.id, first.body.id);
+  const s = first.body;
   assert.deepEqual([s.externalSessionId, s.cwd, s.agent], [ID, repo, 'mock']);
   const past = (await h.api('GET', `/api/sessions/${s.id}/messages`)).body;
   assert.ok(past.length >= 4 && past.every((m) => m.imported));
   assert.equal((await h.api('POST', `/api/history/mock/${ID}/continue`, { cwd: repo })).body.id, s.id, 'the linked chat is reused');
   assert.equal((await h.api('GET', `/api/history?cwd=${encodeURIComponent(repo)}`)).body.find((x) => x.id === ID).linkedSessionId, s.id);
 
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'продолжай' });
-  await waitFor(async () => (await h.api('GET', `/api/sessions/${s.id}/messages`)).body.some((m) => m.kind === 'assistant' && m.text.includes(`resumed ${ID}`)), { what: 'resumed turn' });
-  const run = fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((r) => r.env.HARNESS_SESSION_ID === s.id);
-  assert.deepEqual(run.argv.slice(run.argv.indexOf('--resume'), run.argv.indexOf('--resume') + 4), ['--resume', ID, '-p', `продолжай\n\n${WORKTREE_RULE}`]);
-  await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === s.id).status === 'idle', { what: 'idle' });
+  assert.equal((await h.api('POST', route, { cwd: root })).status, 409);
+  const chat = '/api/sessions/' + s.id;
+  const request = { text: 'продолжай', clientMessageId: 'external-session-queued' };
+  const deliveries = await Promise.all([h.api('POST', chat + '/messages', request), h.api('POST', chat + '/messages', request)]);
+  assert.equal(deliveries[0].body.wait, 'cli_ownership');
+  assert.equal(deliveries[0].body.receipt.id, deliveries[1].body.receipt.id);
+  assert.equal((await h.api('POST', chat + '/queue/send')).status, 409);
+  assert.equal((await h.api('POST', chat + '/messages', { text: 'force', force: true })).status, 409);
+  const fork = await h.api('POST', chat + '/continue-in-new-chat', { branch: true });
+  assert.equal(fork.status, 200, JSON.stringify(fork.body));
+  assert.equal(fork.body.externalSessionId, null);
+  await h.api('POST', `/api/sessions/${fork.body.id}/messages`, { text: 'Начни отдельную работу' });
+  const run = await waitFor(() => fs.existsSync(argvFile) && fs.readFileSync(argvFile, 'utf8').trim().split('\n')
+    .map(JSON.parse).find((row) => row.env.HARNESS_SESSION_ID === fork.body.id));
+  assert.ok(!run.argv.includes('--resume'));
+  const original = (await h.api('GET', '/api/state')).body.sessions.find((row) => row.id === s.id);
+  assert.deepEqual(original.queue.map((item) => item.text), ['продолжай']);
+  assert.equal(original.externalSessionId, ID);
 });
 
 test('listing reads only this project\'s chats folders (others: an mtime-cached index), asynchronously', async () => {
@@ -99,4 +115,71 @@ test('listing reads only this project\'s chats folders (others: an mtime-cached 
   } finally {
     fs.promises.readFile = orig;
   }
+});
+
+test('lookup respects configured folder order and stops after the first matching record', async () => {
+  const dirs = ['first', 'second'].map(name => path.join(root, name));
+  for (const dir of dirs) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify({ sessionId: 'duplicate', cwd: dir, messages: [] }));
+  }
+  const history = createHistory({ agents: { mock: { history: { dirs } } } });
+  const readFile = fs.promises.readFile;
+  const reads = [];
+  fs.promises.readFile = (file, ...args) => { reads.push(path.dirname(file)); return readFile(file, ...args); };
+  try {
+    assert.equal(path.dirname((await history.get('mock', 'duplicate')).file), dirs[0]);
+    assert.deepEqual(reads, [dirs[0]]);
+    await history.list([dirs[1]], () => null); // explicit cwd in a non-hash folder
+    assert.equal(path.dirname((await history.get('mock', 'duplicate', dirs[1])).file), dirs[1]);
+    assert.equal(path.dirname((await history.get('mock', 'duplicate', root)).file), dirs[0], 'unknown hint falls back');
+    fs.unlinkSync(path.join(dirs[0], 'record.json'));
+    assert.equal(path.dirname((await history.get('mock', 'duplicate')).file), dirs[1]);
+  } finally { fs.promises.readFile = readFile; }
+});
+
+test('CLI history masks credentials in the preview, title and persisted copy while retaining code and the source file', async () => {
+  const marker = 'fixture-credential-only';
+  const header = 'Authorization: Bearer ' + marker;
+  const args = { headers: { Authorization: 'Bearer ' + marker }, rows: [{ apiKey: marker, tokenCount: 19 }], passwordless: true };
+  const id = 'redaction-fixture';
+  const dir = path.join(store, createHash('sha256').update(repo).digest('hex'), 'chats');
+  const file = path.join(dir, id + '.json');
+  const raw = JSON.stringify({ sessionId: id, cwd: repo, messages: [
+    { type: 'user', content: header },
+    { type: 'assistant', content: header, thoughts: [header], toolCalls: [{ id: 'legacy', name: 'tokenCount', args, result: { password: marker, count: 7 } }] },
+    { type: 'assistant', message: { parts: [{ functionCall: { id: 'modern', name: 'read', args } }] } },
+    { type: 'tool_result', message: { parts: [{ functionResponse: { id: 'modern', response: { output: header } } }] } },
+  ] });
+  fs.writeFileSync(file, raw);
+  const list = (await h.api('GET', '/api/history?cwd=' + encodeURIComponent(repo))).body;
+  assert.match(list.find(row => row.id === id).title, /скрыто/);
+  const route = '/api/history/mock/' + id;
+  const preview = (await h.api('GET', route + '/messages')).body;
+  assert.equal(list.find(row => row.id === id).title, preview[0].text);
+  assert.ok(!JSON.stringify(preview).includes(marker));
+  assert.deepEqual(preview.map(m => m.kind), ['user', 'thought', 'assistant', 'tool', 'tool']);
+  const calls = preview.filter(m => m.tool).map(m => m.tool);
+  for (const call of calls) {
+    assert.deepEqual(call.input, { headers: { Authorization: '[скрыто]' }, rows: [{ apiKey: '[скрыто]', tokenCount: 19 }], passwordless: true });
+    assert.equal(call.status, 'ok');
+  }
+  assert.equal(calls[0].name, 'tokenCount');
+  assert.deepEqual(JSON.parse(calls[0].output), { password: '[скрыто]', count: 7 });
+  assert.match(calls[1].output, /скрыто/);
+  const imported = await h.api('POST', route + '/continue', { cwd: repo });
+  assert.equal(imported.status, 200);
+  assert.equal(imported.body.externalSessionId, id);
+  assert.equal(imported.body.title, preview[0].text);
+  const transcript = (await h.api('GET', '/api/sessions/' + imported.body.id + '/messages')).body;
+  assert.deepEqual(transcript.map(m => m.text), preview.map(m => m.text));
+  for (const name of ['db.json', 'transcripts/' + imported.body.id + '.json']) {
+    assert.ok(!fs.readFileSync(path.join(h.dataDir, name), 'utf8').includes(marker), name);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), raw);
+
+  fs.writeFileSync(path.join(dir, 'raw-redaction.json'), 'Unrecognized recording\n' + header);
+  const unrecognized = await h.api('GET', '/api/history/mock/raw-redaction/messages');
+  assert.match(unrecognized.body[0].text, /скрыто/);
+  assert.ok(!unrecognized.body[0].text.includes(marker));
 });

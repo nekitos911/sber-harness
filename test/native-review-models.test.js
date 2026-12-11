@@ -8,9 +8,11 @@ import { gitIn, makeRepo, rmrf, tmpDir, waitFor } from './helpers.js';
 const writer = 'Alpha-1';
 const alternative = 'Beta-1';
 const third = 'Gamma-1';
+const unassigned = 'Outside-1';
 const finding = 'FIRST_REVIEW_PRIVATE_CONCLUSION';
 
-async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, sharedReviewContext = false, reviewProfile = false, sdd = false } = {}) {
+async function setup(t, { models = [writer, alternative], actual = {}, risks = ['concurrency'], strict = false, planned = false, grades = {}, allowedGrades,
+  sharedReviewContext = false, reviewProfile = false, sdd = false } = {}) {
   const temp = tmpDir();
   const repo = makeRepo(path.join(temp, 'repo'));
   const commandsDir = path.join(temp, 'commands');
@@ -64,7 +66,9 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     integrations: { tasks: { enabled: false } }, orchestration: { review: { promptTemplate: 'Review {title}\n{previous}', ...(reviewProfile ? { profile: 'ttl-specialist' } : {}) } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: fixture,
       transport: 'headless', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null, ...(sdd ? { commandsDir } : {}),
-      settings: { agents: { modelGrades: { default: writer, review: writer, fast: writer, strong: alternative, explore: alternative, ...grades } } } } },
+      settings: { agents: { modelGrades: { default: writer, review: writer, fast: writer, strong: alternative, explore: alternative, ...grades },
+        allowedGrades: allowedGrades ?? ['default', 'review', 'fast', 'strong', 'explore', ...Object.keys(grades)],
+        modelGradeFallbacks: { review: [alternative, third, 'Alpha-2'] } } } } },
   };
   let srv = await startServer({ port: 0, dataDir, configFile, configOverrides });
   const api = async (method, endpoint, body, sessionId) => {
@@ -159,15 +163,23 @@ test('ordinary review may choose a different model in the same family', async t 
 
 test('two available families give two blind independent reviews on different observed families', async t => {
   const h = await setup(t, { models: [writer, alternative, third] });
-  assert.equal((await h.begin()).body.phase, 'reviewing');
+  const started = await h.begin();
+  assert.equal(started.body.phase, 'reviewing', JSON.stringify(started.body));
   const first = await h.review();
   assert.equal(first.seen, alternative);
+  const activeTask = (await h.state()).tasks.find((task) => task.review?.reviewerSessionId === first.id);
+  assert.ok(activeTask);
+  const view = await h.tool(h.id, 'task_get', { id: activeTask.id });
+  assert.equal(view.status, 200);
+  assert.doesNotMatch(JSON.stringify(view.body), new RegExp(first.id));
+  assert.ok(!(await h.tool(h.id, 'worktree_peers', {})).body.peers.some((peer) => peer.id === first.id));
+  assert.equal((await h.tool(h.id, 'worktree_peers', { scope: 'team', session_id: first.id })).status, 403);
   const body = 'Private communication must not reach the reviewer';
   assert.equal((await h.tool(h.id, 'send_message', { to: first.id, body })).status, 403);
   for (const to of ['@all', '@worktree:' + h.repo]) {
     const sent = await h.tool(h.id, 'send_message', { to, body });
     assert.equal(sent.status, 200);
-    assert.equal(sent.body.targets.find((item) => item.target === first.id).code, 403);
+    assert.ok(!sent.body.targets.some(item => item.target === first.id));
   }
   assert.equal((await h.tool(first.id, 'send_message', { to: 'parent', body })).status, 403);
   assert.equal((await h.tool(h.id, 'worker_inspect', { session_id: first.id })).status, 403);
@@ -213,7 +225,7 @@ test('cross-review rejects reuse of a provider conversation across reviewers', a
 });
 
 test('explicit cross-review does not substitute the writer family for a missing second alternative', async t => {
-  const h = await setup(t, { strict: true });
+  const h = await setup(t, { strict: true, models: [writer, alternative, unassigned] });
   assert.equal((await h.begin()).status, 409);
   assert.equal((await h.state()).sessions.find(x => x.id === h.id).nativeWorkflow.phase, 'blocked');
   assert.equal(h.runs().length, 1);
@@ -253,6 +265,32 @@ for (const [profile, risks, implementation] of [
   assert.equal(h.runs().find(run => run.id === dispatched.implement).requested, implementation);
 });
 
+test('target repository discovery and profile preflight keep independent nodes running', async t => {
+  const h = await setup(t, { planned: true, risks: [] });
+  const [repo, consumer] = h.workspaceIds;
+  const inspected = await h.tool(h.id, 'inspect_context', { include_facilities: true, workspace_id: repo, agent: 'fixture' });
+  assert.equal(inspected.status, 200, JSON.stringify(inspected.body));
+  assert.equal(inspected.body.facilities.preview, true);
+  assert.ok(inspected.body.facilities.profiles.some((item) => item.name === 'file-worker' && item.source === 'project'));
+  const other = await h.tool(h.id, 'inspect_context', { workspace_id: consumer });
+  assert.ok(other.body.facilities.profiles.every((item) => item.name !== 'file-worker'));
+  const reader = { id: 'read', goal: 'Locate TTL facts', access: 'read', workspaceId: consumer, acceptance: ['Identify source'] };
+  const writer = { id: 'write', goal: 'Preserve TTL', access: 'write', profile: 'no-such-profile',
+    workspaceId: repo, acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] };
+  const plan = await h.tool(h.id, 'submit_plan', { nodes: [reader, writer] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const blocked = plan.body.nodes.find((node) => node.id === writer.id);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.sessionId, undefined);
+  assert.ok(blocked.profileIssue.alternatives.includes('file-worker'));
+  const active = await waitFor(async () => (await h.state()).sessions.find((s) => s.parentId === h.id && s.plan?.nodeId === 'read'));
+  assert.ok(!(await h.state()).sessions.some((s) => s.parentId === h.id && s.plan?.nodeId === 'write'));
+  const revision = await h.tool(h.id, 'revise_plan', { revision: plan.body.revision, nodes: [reader, { ...writer, profile: 'file-worker' }] });
+  assert.equal(revision.status, 200, JSON.stringify(revision.body));
+  assert.equal(revision.body.nodes.find((node) => node.id === reader.id).sessionId, active.id);
+  await waitFor(async () => (await h.state()).sessions.find((s) => s.parentId === h.id && s.plan?.nodeId === 'write' && s.profile === 'file-worker'));
+});
+
 test('ordinary WorkRun admits independent research with one writer in the selected repo', async t => {
   const h = await setup(t, { planned: 'single', risks: [] });
   const head = gitIn(h.repo, 'rev-parse', 'HEAD');
@@ -276,8 +314,34 @@ test('ordinary WorkRun admits independent research with one writer in the select
   assert.equal(gitIn(h.repo, 'for-each-ref', 'refs/remotes'), '');
 });
 
-test('restart resumes the assigned researcher, blind reviewer and verifier in their original chats', async t => {
-  const h = await setup(t, { planned: 'single', models: [writer, alternative, third], sdd: true });
+test('a DAG node with no allowed model allocates no writer even though the catalogue has models', async t => {
+  const h = await setup(t, { planned: 'single', risks: [], allowedGrades: [], models: [writer, alternative, unassigned] });
+  const [workspaceId] = h.workspaceIds;
+  const submitted = await h.tool(h.id, 'submit_plan', { nodes: [
+    { id: 'implement', goal: 'Implement fallback reading', access: 'write', workspaceId, acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+  ] });
+  if (submitted.status === 200) {
+    const node = await waitFor(async () => {
+      const { nodes = [] } = (await h.tool(h.id, 'plan_status', {})).body;
+      return nodes.find(x => x.id === 'implement' && ['failed', 'blocked'].includes(x.state));
+    }, { what: 'DAG node blocked on model admission' });
+    assert.match(node.reason ?? '', /модел/i);
+    assert.ok(!node.sessionId);
+  } else {
+    assert.equal(submitted.status, 409, JSON.stringify(submitted.body));
+    assert.match(submitted.body.error, /модел/i);
+  }
+  assert.equal(h.runs().length, 1);
+  assert.ok(!(await h.state()).sessions.some(s => s.parentId === h.id));
+  assert.equal(gitIn(h.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm).length, 1);
+});
+
+for (const recovery of ['unchanged', 'automatic cross', 'strict cross']) test(recovery !== 'unchanged'
+  ? `${recovery} recovery replaces an out-of-scope assignment without reusing the writer or first reviewer`
+  : 'restart resumes the assigned researcher, blind reviewer and verifier in their original chats', async t => {
+  const staleAssignment = recovery !== 'unchanged';
+  const strict = recovery === 'strict cross';
+  const h = await setup(t, { planned: 'single', models: [writer, alternative, third], strict, sdd: true });
   const [workspaceId] = h.workspaceIds;
   const submitted = await h.tool(h.id, 'submit_plan', { nodes: [
     { id: 'research', goal: 'Locate TTL entrypoints', access: 'read', workspaceId, acceptance: ['Identify source'] },
@@ -292,6 +356,7 @@ test('restart resumes the assigned researcher, blind reviewer and verifier in th
   const implement = children.find(s => s.plan.nodeId === 'implement');
   const prepared = await h.tool(implement.id, 'workflow_prepare', {
     sources: [{ kind: 'sdd', path: 'openspec/changes/cache/tasks.md' }], criteria: ['Keep TTL'], paths: ['README.md'], risks: ['concurrency'],
+    ...(strict ? { independentModel: true } : {}),
   });
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   fs.appendFileSync(path.join(implement.cwd, 'README.md'), '\nMaintain TTL');
@@ -305,12 +370,19 @@ test('restart resumes the assigned researcher, blind reviewer and verifier in th
   const second = await h.review(first.id, criteria);
   const ids = [research.id, second.id];
   await h.restartFixture(db => {
-    for (const chat of db.sessions.filter(s => ids.includes(s.id))) chat.queue = [];
+    if (staleAssignment) db.agentMeta.fixture.catalog.models.push({ id: unassigned });
+    for (const chat of db.sessions.filter(s => ids.includes(s.id))) {
+      chat.queue = [];
+      if (staleAssignment) chat.model = unassigned;
+    }
   });
   for (const id of ids) await waitFor(() => h.runs().filter(run => run.id === id).length === 2);
   const prompts = h.runs();
   assert.match(prompts.findLast(run => run.id === research.id).prompt, /Locate TTL entrypoints/);
+  assert.equal(prompts.findLast(run => run.id === research.id).requested, alternative);
   const blind = prompts.findLast(run => run.id === second.id);
+  assert.equal(blind.requested, second.requested, JSON.stringify({ writer: implement.cliModel, firstReview: first.seen,
+    selection: (await h.state()).sessions.find(s => s.id === second.id)?.modelSelection }));
   assert.match(blind.prompt, /reviewAttempt/);
   assert.doesNotMatch(blind.prompt, new RegExp(finding));
   const after = (await h.state()).sessions;
@@ -319,14 +391,17 @@ test('restart resumes the assigned researcher, blind reviewer and verifier in th
   const restoredSecond = await h.review(first.id, criteria);
   const approved = await restoredSecond.report();
   assert.equal(approved.body.verdict, 'APPROVED', JSON.stringify(approved.body));
+  if (staleAssignment) return;
   assert.equal((await h.api('POST', '/api/sessions/' + second.id + '/stop')).status, 200);
   const verify = await h.tool(implement.id, 'workflow_begin_verify', {});
   const verifier = verify.body.verifierSessionId;
   assert.ok(verifier, JSON.stringify(verify.body));
-  await waitFor(() => h.runs().some(run => run.id === verifier));
+  const before = await waitFor(() => h.runs().find(run => run.id === verifier));
+  assert.ok([writer, alternative, third].includes(before.requested));
   await h.restartFixture(db => { db.sessions.find(s => s.id === verifier).queue = []; });
   await waitFor(() => h.runs().filter(run => run.id === verifier).length === 2);
   const verifyPrompt = h.runs().findLast(run => run.id === verifier).prompt;
+  assert.equal(h.runs().findLast(run => run.id === verifier).requested, before.requested);
   assert.ok(verifyPrompt.includes(verify.body.id));
   assert.match(verifyPrompt, /workflow_verify_report/);
   assert.equal((await h.state()).sessions.filter(s => s.workflowVerifier?.owner === implement.id).length, 1);

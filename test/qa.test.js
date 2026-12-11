@@ -263,20 +263,39 @@ test('context ring: session.context from the latest step, contextLimit from the 
   assert.equal(agents.find((a) => a.id === 'mock').compressCommand, null);
 });
 
-test('the ring breakdown: GET /sessions/:id/context parses the agent\'s own /context, adds the reported total', async () => {
+test('the ring breakdown: GET /sessions/:id/context parses the agent\'s own /context, adds the reported total', async (t) => {
+  // A context probe requires an idle provider profile, including sessions other tests may have started.
+  const h = await startTestServer({ agents: { mock: { models: [{ id: 'Qwen-Demo-4', context: '262k' }] } } });
+  t.after(() => h.close());
+  const session = async id => (await h.api('GET', '/api/state')).body.sessions.find(item => item.id === id);
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#usage' })).body;
-  await settled(s.id);
-  const r = await h.api('GET', `/api/sessions/${s.id}/context`);
+  await waitFor(async () => { const chat = await session(s.id); return chat.context?.lastTurn && !chat.pid && !chat.turnClosing && chat.status === 'idle'; });
+  const cached = await h.api('GET', `/api/sessions/${s.id}/context?detail=1`);
+  assert.equal(cached.body.source, null);
+  assert.deepEqual(cached.body.items, []);
+  const r = await h.api('GET', `/api/sessions/${s.id}/context?detail=1&refresh=1`);
   assert.equal(r.status, 200, r.body?.error);
-  assert.equal(r.body.limit, 262100);
-  assert.equal((await session(s.id)).contextLimit, 262100, 'an identified CLI report updates the ring for this chat');
+  assert.equal(r.body.limit, 242100);
+  assert.equal(r.body.nominal, 262100);
+  const measured = await session(s.id);
+  assert.equal(measured.contextLimit, null, 'a rounded report is not a hard window');
+  assert.equal(measured.contextWindow.limit, 262100);
+  assert.equal(measured.contextWindow.precision, 'approximate');
+  assert.equal(measured.contextWindow.source, 'context-command');
+  const peer = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', model: measured.cliModel, cwd: repo })).body;
+  assert.equal((await session(peer.id)).contextWindow.limit, r.body.nominal);
   assert.equal(r.body.used, 120500); // the session's own count, not the probe's start-up estimate
   assert.equal(r.body.partial, true);
   assert.deepEqual(r.body.items.map((x) => [x.label, x.tokens]), [
     ['System prompt', 5200], ['Built-in tools', 14200], ['Memory files', 17600], ['Skills', 13600], ['Startup context', 1200],
   ]);
-  assert.equal(r.body.unaccounted, 120500 - 51800);
+  assert.equal(r.body.estimatedUsed, 51800);
+  assert.equal(r.body.unaccounted, null);
+  assert.equal(r.body.scope, 'estimate');
+  assert.equal(r.body.items[1].children[0].label, 'read_file');
+  assert.deepEqual((await h.api('GET', `/api/sessions/${s.id}/context?detail=1`)).body, r.body);
   assert.equal((await h.api('GET', '/api/sessions/s_nope/context')).status, 404);
   // the probe is not a turn: the chat's transcript and the number of its own runs are untouched
-  assert.equal((await messages(s.id)).filter((m) => m.kind === 'user').length, 1);
+  const recorded = (await h.api('GET', `/api/sessions/${s.id}/messages`)).body;
+  assert.equal(recorded.filter((m) => m.kind === 'user').length, 1);
 });

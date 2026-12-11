@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cliLive, sessionIndicatorState, sessionVisualState as v, stateSummary } from './sessionState.ts'
+import { cliLive, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
 
 test('priority: waiting answer beats stalled beats starting beats running', () => {
   assert.equal(v({ kind: 'chat', status: 'running', waitingFor: 'answer', stalled: true }), 'waiting_answer')
@@ -34,11 +34,21 @@ test('one visible status prioritizes addressed questions, permissions and errors
   assert.equal(sessionIndicatorState({ kind: 'chat', status: 'idle' }, true), 'kids')
 })
 
-test('cliLive: a CLI chat GigaCode wrote in the last 3 min, unless the harness itself runs it', () => {
-  const at = 1_000_000
-  assert.equal(cliLive({ origin: 'cli', status: 'idle', cliLiveAt: at }, at + 60_000), true)
-  assert.equal(cliLive({ origin: 'cli', status: 'idle', cliLiveAt: at }, at + 180_000), false)
-  assert.equal(cliLive({ origin: 'cli', status: 'running', cliLiveAt: at }, at), false)
-  assert.equal(cliLive({ origin: null, status: 'idle', cliLiveAt: at }, at), false)
-  assert.equal(cliLive({ origin: 'cli', status: 'idle', cliLiveAt: null }, at), false)
+test('external CLI ownership depends on the native ID and origin', () => {
+  assert.equal(cliLive({ origin: 'cli', externalSessionId: 'native-id' }), true)
+  assert.equal(cliLive({ origin: null, externalSessionId: 'native-id' }), false)
+  assert.equal(cliLive({ origin: 'cli', externalSessionId: null }), false)
+})
+
+test('three stopped workers, retained output and a failed report accept zero plan nodes', () => {
+  const progress = teamProgress([
+    { status: 'stopped' },
+    { status: 'stopped', report: { status: 'stopped', summary: 'Правки сохранены', at: 1 } },
+    { status: 'stopped', report: { status: 'failed', summary: 'Ошибка', at: 1 } },
+  ], { id: 'plan', revision: 1, nodes: [
+    { id: 'a', goal: 'a', state: 'cancelled' }, { id: 'b', goal: 'b', state: 'blocked' }, { id: 'c', goal: 'c', state: 'failed' },
+  ] })
+  assert.deepEqual([progress.stopped, progress.failed, progress.blocked, progress.reported, progress.accepted], [3, 1, 1, 0, 0])
+  assert.equal(progress.issue, 'Заблокировано узлов: 1 · Ошибки узлов: 1 · Исполнителей с ошибкой: 1')
+  assert.equal(teamProgress([{ status: 'done' }]).summary, '')
 })

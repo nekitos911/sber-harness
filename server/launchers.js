@@ -51,7 +51,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CODE_ROOT } from './config.js';
 import { serverDefs, serversFromFile } from './mcp-client.js';
-import { writeAtomic } from './store.js';
+import { atomicContentChanged, writeAtomic } from './store.js';
 import { locate, resolveCommand } from './runner.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -125,6 +125,8 @@ export function normalize(o, state = {}) {
     case 'system':
       if (o.subtype === 'init') {
         const strings = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.name)).filter((x) => typeof x === 'string') : []);
+        const advertised = strings(o.tools);
+        const directTools = advertised.filter(name => /^mcp__[\w.-]{1,96}__[\w.-]{1,128}$/.test(name)).slice(0, 512);
         body.push({
           type: 'init',
           model: o.model ?? null,
@@ -132,7 +134,8 @@ export function normalize(o, state = {}) {
           mcpServers: Array.isArray(o.mcp_servers) ? o.mcp_servers.map((s) => ({ name: String(s.name), status: String(s.status) })) : [],
           agents: strings(o.agents),
           version: o.qwen_code_version ?? o.agent_code_version ?? o.claude_code_version ?? o.version ?? null,
-          ...(strings(o.tools).includes('skill') ? { nativeSkill: true } : {}),
+          ...(advertised.includes('skill') ? { nativeSkill: true } : {}),
+          ...(directTools.length ? { directTools } : {}),
         });
       }
       break;
@@ -530,9 +533,10 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     : agentCfg, rest, session?.cwd);
   // sub-agents through the harness (orchestration.subagents «harness»): the CLI's own `agent` tool is switched off, so
   // the agent cannot slip past the rule into an invisible, sandboxed built-in sub-agent (agents.<id>.toolsExcludeKey)
-  const denied = session?.workflowVerifier ? ['agent', 'fork', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
+  const denied = session?.workspaceFence ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
+    : session?.workflowVerifier ? ['agent', 'fork', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
     : coordinator ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory'] : noBuiltinAgent ? ['agent', 'fork'] : [];
-  const blocked = denied.length ? toolExclusion(noBuiltinAgent && agentCfg.launcher === 'gigacode'
+  const blocked = denied.length ? toolExclusion((noBuiltinAgent || session?.workspaceFence) && agentCfg.launcher === 'gigacode'
     ? { ...agentCfg, toolsExcludeKey: 'tools.exclude' } : agentCfg, rest, denied, session?.cwd) : {};
   return {
     ...rest,
@@ -796,9 +800,8 @@ export function agentProfileText(agentCfg, cwd, name) {
 export const DEFAULT_ALLOWED_TOOLS = ['git', 'mvn', 'mvnw', 'gradle', 'gradlew', 'npm', 'npx', 'node', 'java', 'python', 'py', 'pytest', 'dir', 'ls', 'type', 'cat', 'findstr', 'rg', 'where', 'echo']
   .map((c) => `run_shell_command(${c})`);
 
-/** A read-only sub-agent (a «plan» profile, run as default because plan mode refuses the harness tools): looks, never changes. */
-export const READ_ONLY_ALLOWED_TOOLS = ['git status', 'git diff', 'git log', 'git show', 'git branch', 'git ls-files', 'git rev-parse', 'git blame', 'dir', 'ls', 'type', 'cat', 'findstr', 'rg', 'where']
-  .map((c) => `run_shell_command(${c})`); // VERIFY on the target: a «git status» pattern matches by prefix
+/** Restricted reads are authorized against exact paths or handled by workspace_ops. */
+export const READ_ONLY_ALLOWED_TOOLS = Object.freeze([]);
 
 export const FULL_ACCESS_MODES = ['auto', 'auto-full'];
 
@@ -821,9 +824,10 @@ export function routedApprovalMode(mode) {
 
 /** The turn's allow-list: the agent's list (auto-edit/default turns) + the chat's + one-turn grants, deduplicated. */
 function allowedList(defaults, { session, agentCfg }) {
-  if (session.investigationOnly || routedCoordinator(session) || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
+  if (session.readOnly) return READ_ONLY_ALLOWED_TOOLS;
+  if (session.workspaceFence || session.investigationOnly || routedCoordinator(session) || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
   const mode = cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode);
-  const agentList = session.readOnly ? READ_ONLY_ALLOWED_TOOLS : agentCfg.allowedTools ?? defaults.allowedTools ?? [];
+  const agentList = agentCfg.allowedTools ?? defaults.allowedTools ?? [];
   // auto+sandbox needs none (the CLI asks nobody there), plan only reads. No `*` shorthand: whether GigaCode takes it is
   // unverified (docs/GIGACODE-FACTS.md, п. 13), and a list is what the CLI is known to accept.
   const base = ['auto-edit', 'default'].includes(mode) ? agentList : [];
@@ -899,8 +903,10 @@ function geminiFamily(id, defaults, resolve) {
     },
     envKeys: (ctx) => [ctx.agentCfg.settingsEnv || defaults.settingsEnv].filter(Boolean),
     prepare(ctx) {
-      writeAtomic(ctx.settingsPath, JSON.stringify(sessionSettings(ctx), null, 2));
+      const data = JSON.stringify(sessionSettings(ctx), null, 2);
+      if (atomicContentChanged(ctx.settingsPath, data)) writeAtomic(ctx.settingsPath, data);
     },
+    settingsChanged: (ctx) => atomicContentChanged(ctx.settingsPath, JSON.stringify(sessionSettings(ctx), null, 2)),
     mcpRevision(ctx) {
       const { mcp, mcpServers: { harness, ...run } } = sessionSettings(ctx);
       const user = readSettings(ctx.agentCfg.userSettingsPath || userSettingsFile());

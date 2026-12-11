@@ -14,6 +14,22 @@ let h;
 let wsCore;
 let coord;
 
+test('one offline checkout preserves its identity and the inventory of reachable siblings', async () => {
+  const tree = path.join(root, 'offline-test');
+  const held = path.join(root, 'offline-held');
+  gitIn(core, 'worktree', 'add', '--detach', tree, 'HEAD');
+  fs.renameSync(tree, held);
+  try {
+    const response = await h.api('GET', '/api/workspaces/' + wsCore.id + '/worktrees?enrich=1');
+    assert.equal(response.status, 200);
+    const offline = response.body.find(row => path.resolve(row.path) === tree);
+    assert.equal(offline.available, false);
+    assert.equal(offline.dirty, null);
+    assert.equal(offline.ahead, null);
+    assert.equal(response.body.find(row => row.main).enriched, true);
+  } finally { fs.renameSync(held, tree); }
+});
+
 before(async () => {
   makeRepo(core);
   makeRepo(app);

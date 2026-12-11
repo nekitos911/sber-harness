@@ -14,6 +14,7 @@ const init = {
   type: 'init', model: 'DeepSeek-V4.1-Flash-1017', slashCommands: ['clear', 'compress', 'full-task'], mcpServers: MCP,
   agents: ['general-purpose', 'java-reviewer'], version: '26.10.109',
   nativeSkill: true,
+  directTools: ['mcp__onework__sbertrack_findIssues'],
 };
 
 // GigaCode (Qwen-Code / Claude style), reconstructed from the target machine: test/fixtures/README.md

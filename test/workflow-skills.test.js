@@ -136,13 +136,15 @@ test('development receives complete stage material without granting orchestratio
   const initialProfile = profileFiles.map((file) => fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(entry, `
     import fs from 'node:fs';
+    const modelArg = process.argv.indexOf('--model');
+    const model = modelArg >= 0 ? process.argv[modelArg + 1] : 'fixture';
     fs.appendFileSync(process.env.METHOD_LOG, JSON.stringify({
       prompt: process.argv[process.argv.indexOf('-p')+1],
       id: process.env.HARNESS_SESSION_ID,
       fullTask: process.env.GIGACODE_FULL_TASK_HINT,
       excludes: JSON.parse(fs.readFileSync(process.env.GIGACODE_SYSTEM_SETTINGS_PATH)).tools?.exclude,
     }) + '\\n');
-    console.log(JSON.stringify({type:'system',subtype:'init',session_id:process.env.HARNESS_SESSION_ID,model:'fixture'}));
+    console.log(JSON.stringify({type:'system',subtype:'init',session_id:process.env.HARNESS_SESSION_ID,model}));
     console.log(JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text:'Исходные требования получены.'}]}}));
     if (process.argv.some((arg) => arg.includes('evidence-compass'))) await new Promise((resolve) => setTimeout(resolve, 1500));
     console.log(JSON.stringify({type:'result',status:'success'}));
@@ -150,6 +152,8 @@ test('development receives complete stage material without granting orchestratio
   const h = await startTestServer({ defaultAgent: 'fixture', agents: { fixture: {
     launcher: 'gigacode', command: cli, node: process.execPath, cliEntry: entry, transport: 'headless',
     approvalMode: 'default', approvalModes: ['default'], skillsDir, userSettingsPath, modelsDiscovery: null, env: { METHOD_LOG: log },
+    settings: { agents: { allowedGrades: ['default', 'explore', 'review'],
+      modelGrades: { default: 'fixture', explore: 'fixture', review: 'fixture-review' } } },
   } } });
   t.after(async () => { await h.close(); rmrf(temp); });
   const start = (prompt) => h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo, prompt });

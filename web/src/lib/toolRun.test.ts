@@ -1,7 +1,8 @@
 // Run: node --test web/src/lib/toolRun.test.ts
+import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary } from './toolRun.ts'
+import { mcpFailure, missingToolResult, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
@@ -16,7 +17,7 @@ test('only routine session metadata moves out of the conversation', () => {
   assert.equal(isChatTechnicalNote({ kind: 'system', text: 'План:\n✓ ответить' }), true)
   assert.equal(isChatTechnicalNote({ kind: 'system', text: 'План:\n✓ прочитать\n… проверить' }), false)
   assert.equal(isChatTechnicalNote({ kind: 'assistant', text: 'План:\n✓ ответить' }), false)
-  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Разрешено автоматически: run_shell_command git status' }), true)
+  assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Разрешено автоматически: run_shell_command git status' }), false)
   assert.equal(isChatTechnicalNote({ kind: 'user', text: 'Разрешено автоматически: run_shell_command git status' }), false)
 })
 
@@ -81,6 +82,9 @@ test('shell details use an explicit result, never stdout or the next call for ti
   const framed = 'Command: npm test\nDirectory: (root)\nOutput: suite failed\nError: (none)\nExit Code: 7\nSignal: (none)\nProcess Group PGID: (none)'
   assert.deepEqual(shellDetails(call(framed)), { output: 'suite failed', status: 'error', exitCode: 7 })
   assert.equal(shellDetails(call('done', { durationMs: 125 })).durationMs, 125)
+  assert.deepEqual(shellDetails(call(JSON.stringify({ type: 'shell_result', version: 1, output: 'stdout', error: 'stderr', directory: 'D:/repo' }))), {
+    output: 'stdout\nstderr', status: 'ok', directory: 'D:/repo', stdout: 'stdout', stderr: 'stderr',
+  })
   assert.equal(shellDetails(call(framed.replace('npm test', 'pwd'))).exitCode, undefined)
 })
 
@@ -103,4 +107,38 @@ test('mixed summaries count equivalent paths once and count individual MCP calls
     msg('mcp__fixture__lookup', {}), msg('mcp__fixture__lookup', {}),
   ]
   assert.equal(toolRunSummary(calls, false, 'D:/Repo'), 'Отредактировал 2 файла, сделал 2 вызова MCP и прочитал 1 файл')
+})
+
+test('a folded shell preview stays on one redacted line', async () => {
+  const { shellPreview } = await import('./toolRun.ts')
+  const preview = shellPreview({ command: 'mvn test --token fixture-private ' + 'D:/repo/'.repeat(40) + '\nnext' })
+  assert.equal(preview.length, 100)
+  assert.ok(preview.endsWith('…'))
+  assert.match(preview, /\[скрыто\]/)
+  assert.doesNotMatch(preview, /fixture-private|\n|next/)
+})
+
+test('a missing provider result stays unknown after the turn', () => {
+  const started = { id: 'tool', name: 'run_shell_command', input: { command: 'build' }, status: 'running' as const, output: null }
+  assert.equal(missingToolResult(started, true), false)
+  assert.equal(missingToolResult(started, false), true)
+  assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, false), true)
+  assert.equal(missingToolResult({ ...started, status: 'error', output: 'permission denied' }, false), false)
+})
+
+test('OneWork failure status comes only from the matching function response', () => {
+  const fixture = JSON.parse(fs.readFileSync(new URL('../../../test/fixtures/onework.tool-error.json', import.meta.url), 'utf8'))
+  const tool = { id: 'mcp', name: 'mcp__onework__sbertrack_getIssue', input: { key: 'PROJ-99001' },
+    status: 'error' as const, output: String(fixture.content[0].text) }
+  assert.deepEqual(mcpFailure(tool), { reason: 'Задача PROJ-99001 не найдена', status: 404 })
+  assert.equal(mcpFailure({ ...tool, output: 'expected 404 but got no response' }), null)
+  assert.equal(mcpFailure({ ...tool, input: { key: 'OTHER-1' } }), null)
+  assert.equal(mcpFailure({ ...tool, status: 'ok' }), null)
+  assert.equal(mcpFailure({ ...tool, name: 'mcp__other__sbertrack_getIssue' }), null)
+})
+
+test('one mixed group counts commands, read and edited paths, and MCP calls', () => {
+  const messages = [msg('read_file', { path: 'a.md' }), msg('write_file', { path: 'b.md' }),
+    msg('mcp__onework__sbertrack_getIssue', {}), ...Array.from({ length: 15 }, () => msg('shell', { command: 'git status' }))]
+  assert.equal(toolRunSummary(messages, false, '', true), '15 команд · чтение 1 файла · правка 1 файла · 1 вызов MCP')
 })

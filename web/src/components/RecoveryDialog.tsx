@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { api, errorText, tryApi } from '../api'
+import { useMemo, useRef, useState } from 'react'
+import { api, ApiError, errorText } from '../api'
 import { closeDialog, openSession, setState, toast, useStore } from '../store'
 import { ago, basename, plural } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -24,6 +24,8 @@ export function RecoveryDialog() {
   const [message, setMessage] = useState(() => loadDraft<string>('recovery:message') ?? recovery?.message ?? '')
   const [resumed, setResumed] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const submitting = useRef(false)
   const reasons = useMemo(() => [...new Set(items.map((s) => REASON[s.reason] ?? s.reason))].join(' · '), [items])
   const left = items.filter((s) => !resumed.has(s.id))
   const chosen = left.filter((s) => picked.has(s.id))
@@ -31,24 +33,32 @@ export function RecoveryDialog() {
   const edit = (v: string) => { setMessage(v); saveDraft('recovery:message', v === recovery?.message ? null : v) }
   const toggle = (id: string, on: boolean) => setPicked((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n })
   const dismiss = async (id: string) => {
-    if ((await tryApi('POST', '/recovery/dismiss', { sessionIds: [id] })) === undefined) return
-    setItems((list) => list.filter((x) => x.id !== id))
-    setState((s) => ({ recovery: s.recovery && s.recovery.sessions.length > 1 ? { ...s.recovery, sessions: s.recovery.sessions.filter((x) => x.id !== id) } : null }))
+    if (submitting.current) return
+    submitting.current = true
+    setBusy(true)
+    setFeedback('')
+    try {
+      const result = await api<{ dismissed: string[] }>('POST', '/recovery/dismiss', { sessionIds: [id] }, { timeoutMs: 12000 })
+      if (!result.dismissed?.includes(id)) throw new Error('Сервер не подтвердил скрытие уведомления.')
+      setItems((list) => list.filter((x) => x.id !== id))
+      void loadRecovery(false)
+    } catch (e) { setFeedback(errorText(e)) }
+    finally { submitting.current = false; setBusy(false) }
   }
   const resume = async (rows: RecoveryItem[]) => {
-    if (busy || !rows.length) return
+    if (submitting.current || !rows.length) return
+    submitting.current = true
+    setFeedback('')
     setBusy(true)
     try {
-      const { resumed: ids } = await api<{ resumed: string[] }>('POST', '/recovery/resume', { sessionIds: rows.map((s) => s.id), message: message.trim() || undefined })
-      setResumed((r) => new Set([...r, ...ids]))
-      saveDraft('recovery:message', null)
-      if (!ids.length) {
-        closeDialog()
-        await loadRecovery(false)
-        if (rows.length === 1) openSession(rows[0].id)
-        toast('Состояние уже изменилось. Проверьте последний ход в чате.', 'info')
+      const { resumed: ids } = await api<{ resumed: string[] }>('POST', '/recovery/resume', { sessionIds: rows.map((s) => s.id), message: message.trim() || undefined }, { timeoutMs: 12000 })
+      if (!ids?.length) {
+        setFeedback('Сервер не подтвердил продолжение. Проверьте текущий ход в чате.')
+        void loadRecovery(false)
         return
       }
+      setResumed((r) => new Set([...r, ...ids]))
+      saveDraft('recovery:message', null)
       setState((s) => {
         const rest = s.recovery?.sessions.filter((x) => !ids.includes(x.id)) ?? []
         return { recovery: rest.length ? { ...s.recovery!, sessions: rest } : null }
@@ -57,8 +67,11 @@ export function RecoveryDialog() {
       if (ids.length === 1) openSession(ids[0])
       else toast(`Передано на продолжение: ${ids.length}`, 'ok')
     } catch (e) {
-      toast(`Не удалось продолжить: ${errorText(e)}`, 'error')
+      setFeedback(e instanceof ApiError && e.responseLost
+        ? 'Ответ сервера потерян. Проверьте состояние чатов перед повтором.' : errorText(e))
+      void loadRecovery(false)
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
@@ -76,6 +89,7 @@ export function RecoveryDialog() {
       onSubmit={() => (left.length ? void resume(chosen) : closeDialog())}
     >
       <p className="muted">{reasons ? `${reasons}. ` : ''}В этих чатах осталась незавершённая работа. История и рабочие деревья сохранены.</p>
+      {feedback && <p className="field-error" role="status">{feedback}</p>}
       {left.length > 1 && <Checkbox checked={chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map((it) => it.id) : []))}>Выбрать все</Checkbox>}
       <ul className="recovery-list">
         {items.map((it) => {
@@ -105,7 +119,7 @@ export function RecoveryDialog() {
               {done ? <span className="recovery-state">продолжена</span>
                 : <MenuButton label={`Действия: ${it.title}`} icon={<Ellipsis />} align="right" items={[
                   { label: 'Посмотреть переписку', onSelect: () => { closeDialog(); openSession(it.id) } },
-                  { label: 'Убрать из восстановления', onSelect: () => void dismiss(it.id) },
+                  ...(it.reason !== 'unknown_result' ? [{ label: 'Скрыть уведомление', onSelect: () => void dismiss(it.id) }] : []),
                 ]} />}
             </li>
           )

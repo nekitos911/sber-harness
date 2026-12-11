@@ -163,3 +163,43 @@ button.ov-next:hover { background: var(--deck-2); }
 .ov-history-preview .dc { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .recorded-diff .diff-scroll { padding-bottom: 12px; }
 .recorded-diff-path { flex: 1; min-width: 0; color: var(--ink-2); font-size: 12px; }
+
+.plan-progress > .disclosure-head > .disclosure-toggle { align-items: center; gap: var(--sp-2); }
+.plan-progress .disclosure-toggle > svg { align-self: center; flex: none; width: 14px; height: 14px; }
+.plan-progress .num { color: var(--ink-2); }
+.chat-plan { width: 100%; min-width: 0; margin-block: 4px; background: var(--lane); border: 1px solid var(--rule); border-radius: var(--r-2); }
+.plan-dependencies { padding: 4px 8px; color: var(--ink-2); }
+.plan-workspace { max-width: 30%; font-size: var(--fs-sm); color: var(--ink-3); }
+.plan-node { position: relative; display: grid; gap: 2px; padding: 3px var(--sp-2); min-width: 0; border-top: 1px solid var(--rule-soft); }
+.plan-node-title::after { content: ""; position: absolute; inset: 0; }
+.plan-actions button { position: relative; z-index: 1; }
+.plan-state { display: inline-flex; }
+.plan-state svg { width: 14px; height: 14px; flex: none; }
+.plan-node-head, .plan-actions { display: flex; align-items: center; gap: var(--sp-2); }
+.plan-node-title { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+button.plan-node-title { display: flex; align-items: center; gap: var(--sp-2); border: 0; background: transparent; padding: 3px 0; text-align: left; color: var(--ink); }
+.plan-state { font-size: var(--fs-sm); color: var(--ink-2); }
+.plan-actions { justify-content: flex-end; gap: 2px; min-width: 70px; }
+.plan-node-title { text-align: left; }
+.plan-node p { margin: 0; font-size: var(--fs-sm); overflow-wrap: anywhere; color: var(--ink-2); }
+.plan-node-details { position: relative; padding-block: 4px; white-space: pre-line; }
+.plan-node[data-state="running"] .plan-state { color: var(--lamp-run); }
+.plan-node[data-state="verifying"] .plan-state { color: var(--lamp-ask); }
+.plan-node[data-state="accepted"] .plan-state { color: var(--lamp-done); }
+.plan-node:is([data-state="blocked"], [data-state="failed"]) .plan-state { color: var(--lamp-fail); }
+
+.chat-plan > .disclosure-head > .disclosure-toggle { width: 100%; justify-content: flex-start; padding-inline: 8px; }
+.chat-plan .plan-label { margin-inline-end: auto; }
+.chat-plan .plan-node-list { max-height: min(24vh, 192px); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.plan-label { max-width: min(46%, 42ch); }
+.plan-group-toggle { display: flex; align-items: center; gap: var(--sp-2); width: 100%; padding: 4px 8px; border: 0; background: transparent; color: var(--ink-2); text-align: left; }
+.plan-group-toggle:hover, .plan-group-toggle:focus-visible { background: var(--deck-2); color: var(--ink); }
+.plan-group-toggle .num { font-variant-numeric: tabular-nums; }
+.plan-state svg[data-s="blocked"] { color: var(--lamp-fail); }
+.plan-state svg:is([data-s="reported"], [data-s="verifying"]) { color: var(--lamp-ask); }
+button.plan-node-title:hover { text-decoration: underline; }
+@media (hover: hover) {
+  .plan-node:not(:hover):not(:focus-within) .plan-actions:not([data-expanded]) { opacity: 0; pointer-events: none; }
+}
+
+.plan-secondary { color: var(--ink-3); font-weight: 400; }

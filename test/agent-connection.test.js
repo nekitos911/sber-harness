@@ -65,7 +65,7 @@ test('transport changes apply to new chats and do not switch a started chat', as
   const info = (await h.api('GET', '/api/agents/pinned/info')).body;
   assert.equal(info.connection.transports.headless.state, 'working');
   assert.equal(info.auth, 'unknown', 'headless authorization does not establish ACP authorization');
-  assert.equal((await h.api('GET', '/api/settings')).body.agents.pinned.acpIdleMin, 15);
+  assert.equal((await h.api('GET', '/api/settings')).body.agents.pinned.acpIdleMin, 30);
 });
 
 test('bundled ACP default leaves saved Headless or ACP and approval settings intact after reload', async (t) => {

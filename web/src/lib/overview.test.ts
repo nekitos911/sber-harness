@@ -45,17 +45,10 @@ test('timeline: people, helpers, errors, commits in time order', () => {
   assert.deepEqual(timeline(list, [kid]).map((e) => `${e.kind}:${e.text}`), ['user:Задача', 'sub-start:k', 'sub-end:k', 'git:git commit -m x', 'error:Упал', 'harness:Готово'])
 })
 
-test('a harness agent call finds its chat: by the id in its output, else by its prompt', () => {
-  const kids = [
-    { id: 'old', createdAt: 5, first: 'Проверь  тесты' }, // before the call
-    { id: 'k1', createdAt: 12, first: 'Проверь тесты\nподробно' },
-    { id: 'k2', createdAt: 15, first: 'Другое' },
-    { id: 'k3', createdAt: 20 }, // transcript not loaded
-  ]
-  assert.equal(childOfCall({ at: 10, prompt: 'x', output: '{"sessionId":"s9","placement":"current"}' }, kids), 's9')
-  assert.equal(childOfCall({ at: 10, prompt: 'Проверь тесты подробно', output: null }, kids), 'k1')
-  assert.equal(childOfCall({ at: 10, prompt: 'Нет такого', output: 'работает в фоне' }, kids), null)
-  assert.equal(childOfCall({ at: 10, prompt: '', output: null }, kids), null)
+test('a managed tool receipt names the session; a prompt or progress message does not', () => {
+  assert.equal(childOfCall('{"sessionId":"s9","placement":"current"}'), 's9')
+  assert.equal(childOfCall('Проверь тесты'), null)
+  assert.equal(childOfCall(null), null)
 })
 
 test('plain inline text of a markdown line', () => {
@@ -138,7 +131,7 @@ test('coordinator decisions stay discoverable among the workers who wait', () =>
   assert.equal(workerGroup({ ...running, pendingPlanQuestions: ['q'] }, 'running'), 'wait')
   assert.equal(workerGroup({ ...running, delegatedPermissionId: 'p' }, 'running'), 'wait')
   assert.equal(workerGroup({ ...running, archived: true }, 'error'), 'fail')
-  assert.equal(workerGroup(running, 'stopped'), 'done')
+  assert.equal(workerGroup(running, 'stopped'), 'stop')
 })
 
 test('activity keeps watched and explicitly requested background commands separate from foreground calls', () => {

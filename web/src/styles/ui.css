@@ -122,7 +122,7 @@
 }
 .segmented-md button { min-height: calc(var(--h-ctl) - 4px); }
 .segmented button:hover:not(:disabled) { color: var(--ink); background: var(--deck-2); }
-.segmented button[aria-checked="true"] { background: var(--deck-3); color: var(--ink); }
+.segmented button[aria-checked="true"] { background: var(--selected-bg); color: var(--selected-text); }
 .segmented button[data-tone="access"][aria-checked="true"] { background: var(--full-access-soft); color: var(--full-access); }
 .segmented button[data-tone="access"]:not([aria-checked="true"]) { color: color-mix(in srgb, var(--full-access) 70%, var(--ink-3)); }
 .segmented button:disabled { opacity: var(--control-disabled); cursor: default; }

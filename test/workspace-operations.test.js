@@ -1,0 +1,251 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { autonomyDirective, autonomyProposal } from '../server/workspace-operations.js';
+
+test('only a clear user instruction changes autonomy', () => {
+  assert.equal(autonomyDirective('Автономность: Без вопросов\nПроверь README'), 'no_questions');
+  assert.equal(autonomyDirective('Сделай задачу, не задавай вопросов, сам решай как лучше'), 'no_questions');
+  assert.equal(autonomyDirective('Теперь согласовывай существенные решения.'), 'consult');
+  assert.equal(autonomyDirective('Верни режим «Самостоятельно».'), 'independent');
+  assert.equal(autonomyDirective('> Автономность: Без вопросов'), null);
+  assert.equal(autonomyDirective('Пример политики:\n\x60\x60\x60\nАвтономность: Без вопросов\n\x60\x60\x60'), null);
+  assert.equal(autonomyDirective('Не включай режим «Без вопросов».'), null);
+  assert.equal(autonomyDirective('Сделай задачу, не задавай вопросов.\nНо не меняй режим.'), null);
+  assert.equal(autonomyDirective('Обсуди вариант «не задавай вопросов».'), null);
+  assert.equal(autonomyDirective('Сделай задачу, не задавай вопросов?'), null);
+  assert.equal(autonomyProposal('Проверь README. «Цитата. Не задавай вопросов. Конец»', 'Не задавай вопросов.'), null);
+  assert.equal(autonomyProposal('Проверь README.\nОбсуждение режима:\nНе задавай вопросов.', 'Не задавай вопросов.'), null);
+});
+
+test('an autonomy proposal uses the current original user message and cannot override a newer mode', async (t) => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock',
+    prompt: 'Проверь README.\nНе задавай вопросов.\n#hang 9000' });
+  assert.equal(opened.status, 200);
+  const id = opened.body.id;
+  const route = '/api/sessions/' + id;
+  const read = async () => (await h.api('GET', route + '/messages')).body;
+  const source = await waitFor(async () => (await read()).find((m) => m.kind === 'user' && m.requestText?.includes('Не задавай вопросов')));
+  const propose = (body) => h.api('POST', '/api/agent/autonomy_propose', body, { 'x-harness-session': id });
+  const input = { mode: 'no_questions', source_message_id: source.id, instruction: 'Не задавай вопросов.' };
+  assert.equal((await propose({ ...input, instruction: 'Не спрашивай пользователя' })).status, 409);
+  const applied = await propose(input);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.equal(applied.body.autonomy, 'no_questions');
+  assert.equal((await h.api('PATCH', route, { autonomy: 'consult' })).status, 200);
+  assert.equal((await propose(input)).status, 409);
+  const chat = (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+  assert.equal(chat.autonomy, 'consult');
+  assert.equal(chat.approvalMode, opened.body.approvalMode);
+  assert.equal((await h.api('POST', route + '/messages', {
+    text: 'Верни режим «Самостоятельно».', clientMessageId: 'return-mode-now',
+  })).status, 200);
+  const peer = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock' })).body;
+  assert.equal((await h.api('POST', '/api/agent/send_message', { to: id, body: 'Работай без вопросов.' },
+    { 'x-harness-session': peer.id })).status, 200);
+  const clip = randomUUID();
+  const upload = await fetch(h.srv.url + route + '/attachments?clipboard=' + clip, {
+    method: 'POST', headers: { 'x-harness-token': h.srv.token, 'content-type': 'text/plain' },
+    body: 'Сделай задачу, не задавай вопросов, сам решай как лучше',
+  });
+  assert.equal(upload.status, 200);
+  const { sha } = await upload.json();
+  assert.equal((await h.api('POST', route + '/messages', {
+    text: `[[harness-paste:${id}:${clip}:${sha}]]`, clientMessageId: 'pasted-mode-example',
+  })).status, 200);
+  const live = (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
+  assert.equal(live.autonomy, 'independent');
+  assert.equal(live.turnCount, chat.turnCount);
+  assert.equal(live.approvalMode, chat.approvalMode);
+});
+
+test('a planned reader uses owned scratch and cannot mutate or follow a real junction', async (t) => {
+  const dir = tmpDir();
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'foreign.txt'), 'foreign');
+  fs.symlinkSync(outside, path.join(repo, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const h = await startTestServer();
+  t.after(async () => { await h.close(); rmrf(dir); });
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const plan = await call(lead.id, 'submit_plan', { nodes: [{ id: 'read', goal: 'Inspect README #hang 60000', workspaceId: ws.id, access: 'read', acceptance: ['read'] }] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const reader = await waitFor(async () => {
+    const rows = (await h.api('GET', '/api/state')).body.sessions;
+    return rows.find((row) => row.parentId === lead.id && row.turnCount > 0);
+  }).catch(async (error) => {
+    const plan = await call(lead.id, 'plan_status', {});
+    throw new Error(error.message + ': ' + JSON.stringify(plan.body.nodes));
+  });
+  const run = (args) => call(reader.id, 'workspace_ops', args);
+  assert.equal((await h.api('POST', `/api/sessions/${lead.id}/messages`, {
+    text: 'Сделай задачу, не задавай вопросов, сам решай как лучше', clientMessageId: 'natural-no-questions',
+  })).status, 200);
+  assert.equal((await h.api('PATCH', `/api/sessions/${reader.id}`, { autonomy: 'consult' })).status, 403);
+  assert.equal((await call(reader.id, 'ask', { question: 'Which temporary file name?' })).body.state, 'blocked');
+  assert.ok(!(await h.api('GET', `/api/sessions/${reader.id}/messages`)).body.some((item) => item.kind === 'question'));
+  assert.equal((await h.api('POST', `/api/sessions/${lead.id}/messages`, {
+    text: 'Теперь согласовывай существенные решения.', clientMessageId: 'natural-restore-consult',
+  })).status, 200);
+  assert.equal((await h.api('GET', '/api/state')).body.sessions.find((row) => row.id === reader.id).autonomy, 'consult');
+  assert.match((await run({ action: 'read', path: 'README.md' })).body.content, /line 1/);
+  assert.equal((await run({ action: 'write', path: 'README.md', text: 'wrong' })).status, 403);
+  assert.equal((await run({ action: 'read', path: 'link/foreign.txt' })).status, 403);
+  assert.equal((await run({ action: 'read', path: '../outside/foreign.txt' })).status, 403);
+  assert.equal((await run({ action: 'shell', text: 'dir && echo extra' })).status, 400);
+  const area = (await run({ action: 'areas' })).body.temporary;
+  assert.equal((await run({ action: 'mkdir', zone: 'temp', path: 'run' })).status, 200);
+  assert.equal((await run({ action: 'write', zone: 'temp', path: 'run/report.yaml', text: 'openapi: 3.0.0' })).status, 200);
+  assert.equal((await run({ action: 'keep', zone: 'temp', path: 'run/report.yaml' })).status, 200);
+  assert.equal((await run({ action: 'remove', zone: 'temp', path: 'run/report.yaml' })).status, 409);
+  fs.writeFileSync(path.join(area, 'foreign.txt'), 'preexisting');
+  assert.equal((await run({ action: 'remove', zone: 'temp', path: 'foreign.txt' })).status, 403);
+  fs.symlinkSync(outside, path.join(area, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal((await run({ action: 'remove', zone: 'temp', path: 'link/foreign.txt' })).status, 403);
+  assert.equal((await run({ action: 'write', zone: 'temp', path: 'scratch.txt', text: 'owned' })).status, 200);
+  assert.equal((await run({ action: 'remove', zone: 'temp', path: 'scratch.txt' })).status, 200);
+  assert.equal(fs.readFileSync(path.join(outside, 'foreign.txt'), 'utf8'), 'foreign');
+  assert.equal(gitIn(repo, 'diff', 'HEAD', '--', 'README.md'), '');
+  const collect = () => call(lead.id, 'workspace_ops', { action: 'artifact_read', source_node: 'read', path: 'run/report.yaml' });
+  assert.equal((await collect()).status, 403);
+  const finished = await call(reader.id, 'worker_done', { status: 'done', summary: 'README read', attemptId: reader.plan.attemptId, criteria: ['read'] });
+  assert.equal(finished.status, 200, JSON.stringify(finished.body));
+  assert.equal((await collect()).body.content, 'openapi: 3.0.0');
+  fs.writeFileSync(path.join(area, 'run/report.yaml'), 'unverified replacement');
+  assert.equal((await collect()).status, 409);
+});
+
+test('a scoped writer edits its claim and removes only a temporary artifact created by that attempt', async (t) => {
+  const dir = tmpDir();
+  const repo = makeRepo(path.join(dir, 'repo'));
+  fs.mkdirSync(path.join(repo, 'src/test'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/test/Existing.java'), 'original\n');
+  gitIn(repo, 'add', '--', 'src/test/Existing.java');
+  gitIn(repo, 'commit', '-qm', 'existing test');
+  const h = await startTestServer();
+  t.after(async () => { await h.close(); rmrf(dir); });
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const plan = await call(lead.id, 'submit_plan', { nodes: [{ id: 'writer', goal: 'Create a temporary test #hang 60000',
+    workspaceId: ws.id, access: 'write', acceptance: ['temporary test'], writePaths: ['src/test/Existing.java', 'src/test/Owned.java', 'src/test/Foreign.java'] }] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const writer = await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((row) =>
+    row.parentId === lead.id && row.turnCount > 0 && row.inWorktree));
+  const run = (args) => call(writer.id, 'workspace_ops', args);
+  assert.equal((await run({ action: 'areas' })).body.access, 'writer');
+  assert.equal((await run({ action: 'check_start' })).status, 403);
+  assert.equal((await run({ action: 'write', path: 'README.md', text: 'out of scope' })).status, 403);
+  assert.equal((await run({ action: 'remove', path: 'src/test/Existing.java' })).status, 403);
+  fs.writeFileSync(path.join(writer.cwd, 'src/test/Foreign.java'), 'preexisting untracked');
+  assert.equal((await run({ action: 'write', temporary: true, path: 'src/test/Foreign.java', text: 'wrong' })).status, 403);
+  assert.equal((await run({ action: 'remove', path: 'src/test/Foreign.java' })).status, 403);
+  const created = await run({ action: 'write', temporary: true, path: 'src/test/Owned.java', text: 'temporary\n' });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal((await run({ action: 'remove', path: 'src/test/Owned.java' })).status, 409);
+  assert.equal((await run({ action: 'write', zone: 'temp', path: 'openapi.yaml', text: 'openapi: 3.0.0' })).status, 200);
+  assert.equal((await run({ action: 'keep', zone: 'temp', path: 'openapi.yaml' })).status, 200);
+  const removed = await run({ action: 'remove', path: 'src/test/Owned.java' });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.match(removed.body.status, /\?\? src\/test\/Foreign.java/);
+  assert.equal(fs.readFileSync(path.join(writer.cwd, 'src/test/Foreign.java'), 'utf8'), 'preexisting untracked');
+  assert.equal(fs.readFileSync(path.join(writer.cwd, 'src/test/Existing.java'), 'utf8'), 'original\n');
+  assert.equal(fs.existsSync(path.join(writer.cwd, 'src/test/Owned.java')), false);
+  assert.equal(fs.existsSync(path.join(repo, 'src/test/Owned.java')), false);
+});
+
+test('ACP inherits automatic reads without approving compound commands or a junction', async (t) => {
+  const dir = tmpDir();
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'outside.txt'), 'outside');
+  fs.symlinkSync(outside, path.join(repo, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const fixture = path.join(dir, 'provider.mjs');
+  const result = path.join(dir, 'permission-result.json');
+  fs.writeFileSync(fixture, String.raw`
+    import fs from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const pending = new Map();
+    const emit = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+    let serial = 10;
+    const request = (method, params) => new Promise((resolve) => {
+      const id = 'provider-' + ++serial;
+      pending.set(id, resolve);
+      emit({ id, method, params });
+    });
+    createInterface({ input: process.stdin }).on('line', async (line) => {
+      const { id, method, params, result, error } = JSON.parse(line);
+      if (!method) { pending.get(id)?.(result ?? error); return; }
+      const reply = (result) => emit({ id, result });
+      if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+      if (method === 'session/new') return reply({ sessionId: 'fixture' });
+      if (method === 'session/prompt') {
+        const sessionId = params.sessionId;
+        const perm = (toolName, rawInput, meta) => request('session/request_permission', { sessionId,
+          toolCall: { toolCallId: 'p-' + serial, _meta: { toolName, ...meta }, rawInput },
+          options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }] });
+        const read = await perm('read_file', { path: 'README.md' });
+        const junction = await perm('read_file', { path: 'link/outside.txt' });
+        const compound = await perm('run_shell_command', { command: 'dir && echo skipped' }, { serverId: 'harness' });
+        const write = await request('fs/write_text_file', { sessionId, path: 'README.md', content: 'changed' });
+        fs.writeFileSync(process.env.TEST_PERMISSION_RESULT, JSON.stringify({ read, junction, compound, write, temp: process.env.TEMP, tmp: process.env.TMP }));
+        return reply({ stopReason: 'end_turn' });
+      }
+      if (id !== undefined) reply({});
+    });
+  `);
+  const h = await startTestServer({ agents: { fixture: { launcher: 'mock', transport: 'acp', acpClientFs: true,
+    command: [process.execPath, fixture], approvalMode: 'auto', approvalModes: ['default', 'auto'],
+    env: { TEST_PERMISSION_RESULT: result } } } });
+  t.after(async () => { await h.close(); rmrf(dir); });
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', approvalMode: 'auto', cwd: repo });
+  const plan = await h.api('POST', '/api/agent/submit_plan', { nodes: [
+    { id: 'read', goal: 'Inspect README', workspaceId: ws.id, access: 'read', acceptance: ['read'] },
+  ] }, { 'x-harness-session': lead.id });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const observed = await waitFor(() => fs.existsSync(result) && JSON.parse(fs.readFileSync(result, 'utf8')));
+  assert.equal(observed.read.outcome.optionId, 'once');
+  assert.equal(observed.junction.outcome.outcome, 'cancelled');
+  assert.equal(observed.compound.outcome.outcome, 'cancelled');
+  assert.equal(observed.write.code, -32602);
+  assert.equal(observed.temp, observed.tmp);
+  assert.ok(path.relative(h.dataDir, observed.temp).startsWith('runs' + path.sep));
+  assert.equal(gitIn(repo, 'diff', 'HEAD', '--', 'README.md'), '');
+});
+
+test('a configured writer check uses its existing admission and exact receipt', async (t) => {
+  const dir = tmpDir();
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const h = await startTestServer({ orchestration: { maxActiveWorkers: 1 } });
+  t.after(async () => { await h.close(); rmrf(dir); });
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
+  assert.equal((await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [ws.id]: 'node -e "console.log(42)"' } } })).status, 200);
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const plan = await call(lead.id, 'submit_plan', { nodes: [
+    { id: 'check', goal: 'Run the configured check #hang 60000', workspaceId: ws.id, access: 'write', acceptance: ['check'] },
+  ] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const writer = await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((row) =>
+    row.parentId === lead.id && row.turnCount > 0 && row.inWorktree));
+  const run = (args) => call(writer.id, 'workspace_ops', args);
+  const started = await run({ action: 'check_start' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.ok(['queued', 'running'].includes(started.body.state));
+  assert.equal((await run({ action: 'check_start' })).body.id, started.body.id);
+  assert.equal((await run({ action: 'check_status', id: 'unknown' })).status, 404);
+  const checked = await run({ action: 'check_wait', id: started.body.id });
+  assert.equal(checked.body.state, 'passed', JSON.stringify(checked.body));
+  assert.equal(checked.body.output.trim(), '42');
+  assert.equal((await run({ action: 'check_start' })).body.id, started.body.id);
+});

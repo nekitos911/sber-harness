@@ -63,7 +63,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     const prompt = process.argv[process.argv.indexOf('-p')+1];
     if (prompt?.includes('Local review fixture')) {
       fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:process.env.HARNESS_SESSION_ID}})+'\\n');
-      process.stdout.write(JSON.stringify({type:'system',subtype:'init',session_id:'fixture-reviewer',model:'fixture-review-model'})+'\\n');
+      process.stdout.write(JSON.stringify({type:'system',subtype:'init',session_id:'fixture-reviewer',model:'GLM-5.3-Flash'})+'\\n');
       await new Promise(resolve=>setTimeout(resolve,3000));
     }
     else if (${!!probeFixture} && !prompt?.includes('Проверка только чтением.')) {
@@ -72,7 +72,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       const count = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse).filter(row => row.env.HARNESS_SESSION_ID === id).length : 0;
       fs.appendFileSync(log, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:id}})+'\\n');
       const row = value => process.stdout.write(JSON.stringify(value) + '\\n');
-      row({type:'system',subtype:'init',session_id:id,model:'fixture-model'});
+      row({type:'system',subtype:'init',session_id:id,model:'Qwen-Demo-4'});
       const file = ${JSON.stringify(gate)} + '/' + id + '-' + (count + 1);
       const manual = ${probeFixture === 'manual'};
       const waitForFile = (name) => new Promise((resolve, reject) => {
@@ -99,7 +99,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     else {
       const row = value => process.stdout.write(JSON.stringify(value) + '\\n');
       fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:process.env.HARNESS_SESSION_ID}})+'\\n');
-      row({type:'system',subtype:'init',session_id:'fixture-verifier',model:'fixture-model'});
+      row({type:'system',subtype:'init',session_id:'fixture-verifier',model:'Qwen-Demo-4'});
       const gate = ${JSON.stringify(gate)} + '/' + process.env.HARNESS_SESSION_ID;
       for (let i=0; i<600 && !fs.existsSync(gate); i++) await new Promise(resolve=>setTimeout(resolve,50));
       const mode = ${JSON.stringify(verificationMode)};
@@ -135,6 +135,11 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: transport === 'acp' ? acpFixture : fixture,
       transport, commandsDir: commands, approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
+      settings: { agents: {
+        allowedGrades: ['default', 'fast', 'middle', 'senior', 'explore', 'review'],
+        modelGrades: { default: 'Qwen-Demo-4', fast: 'Qwen-Demo-4', middle: 'Qwen-Demo-4', senior: 'Qwen-Demo-4',
+          explore: 'Qwen-Demo-4', review: 'GLM-5.3-Flash' },
+      } },
       taskPromptTemplate: '/full-task {taskUrl}{notes}', freePromptTemplate: '/full-task-harness {text}{notes}',
       reworkPromptTemplate: '/full-task {taskUrl} Extra: {notes}',
       env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: providerState, ...(ponytail ? {
@@ -258,6 +263,34 @@ test('a scoped requirements conflict holds claims and acceptance until its exact
   const claim = await s.tool(id, 'worktree_claim', { paths: ['README.md'] });
   assert.equal(claim.status, 200, JSON.stringify(claim.body));
   finishTurn(2);
+});
+
+test('no_questions records an addressed hold without blocking the chat or fabricating an answer', async t => {
+  const s = await setup(t);
+  const { id } = (await s.open(implementation)).body;
+  await s.prompt(id);
+  assert.equal((await s.h.api('PATCH', '/api/sessions/' + id, { autonomy: 'no_questions' })).status, 200);
+  assert.equal((await s.tool(id, 'ask', { question: 'Which optional sample should I use?' })).body.state, 'blocked');
+  assert.equal((await s.messages(id)).some((message) => message.kind === 'question'), false);
+  const prepared = await s.tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'],
+    paths: ['README.md'], obvious: true, estimatedLines: 5 });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  const asked = await s.tool(id, 'ask', { question: 'The two required TTL values conflict',
+    subtype: 'requirements_conflict', expected_revision: prepared.body.revision });
+  assert.equal(asked.status, 200, JSON.stringify(asked.body));
+  assert.equal(asked.body.state, 'blocked');
+  assert.equal(asked.body.delivered, undefined);
+  const entry = (await s.messages(id)).find((message) => message.id === asked.body.questionId);
+  assert.equal(entry.question.deferredUser, true);
+  assert.equal(entry.question.answer, undefined);
+  assert.notEqual((await s.session(id)).waitingFor, 'answer');
+  assert.ok(!(await s.state()).notifications.some((notice) => notice.questionId === entry.id));
+  assert.equal((await s.tool(id, 'worker_done', { status: 'done', summary: 'Cannot accept yet' })).status, 409);
+  const answer = await s.h.api('POST', '/api/agent/answer_question', {
+    session_id: id, question_id: entry.id, expected_turn: entry.turn, answer: 'Keep the original TTL',
+  });
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  await waitFor(async () => (await s.session(id)).nativeWorkflow?.revision === prepared.body.revision + 1);
 });
 
 test('ordinary entry preserves STRICT and independent review across a clarification', async t => {
@@ -1034,7 +1067,7 @@ for (const restartAfterVerify of [false, true]) test(restartAfterVerify
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) })).json();
     try {
       const resumed = await waitFor(async () => (await api('/api/sessions/' + worker.id + '/messages'))
-        .find(message => message.clientMessageId === `plan-continue-${worker.plan.attemptId}-${worker.id}`), {
+        .find(message => message.clientMessageId === `plan-continue-${worker.plan.attemptId}-${worker.id}-after-${evidence.turn}`), {
         what: 'the known verification result allows a continuation',
       });
       assert.match(resumed.text, /Критерии workflow/);

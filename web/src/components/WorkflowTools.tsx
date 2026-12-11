@@ -1,8 +1,11 @@
-import { useEffect, useId, useState } from 'react'
-import { ChevronDown, RefreshCw, Search, TriangleAlert } from 'lucide-react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { BookOpen, Check, ChevronDown, LoaderCircle, RefreshCw, Search, TriangleAlert, X } from 'lucide-react'
 import { api, errorText } from '../api'
 import type { Session } from '../types'
-import { Disclosure, IconButton } from './ui'
+import { activeTabOfView, useActiveCwd, useFeature, useStore } from '../store'
+import { loadAgentMeta, useAgentMeta, useOrchestrationSkillAgent } from '../lib/agents'
+import { HarnessSkillInstall } from './HarnessSkillInstall'
+import { IconButton, Popover } from './ui'
 
 type Stage = NonNullable<NonNullable<Session['nativeWorkflow']>['missingResource']>
 const names: Record<Stage, string> = {
@@ -49,53 +52,101 @@ function Catalog({ catalog }: { catalog: Resource[] }) {
     </div>
   </div>
 }
-type Facilities = {
-  commands: { turn: number; names: string[] } | null
-  hooks: { source: string; event: string; state: 'configured' | 'disabled' }[]
-  mcp: { name: string; status: string }[]
+type Availability = {
+  scopeLabel: string
+  resources: Record<Stage, Resource | null>
+  catalog: Resource[]
+  facilities?: { commands: { names: string[] } | null }
 }
-type Availability = { scopeLabel: string; resources: Record<Stage, Resource | null>; catalog?: Resource[]; facilities?: Facilities }
-const scopeNames: Record<string, string> = { user: 'пользователь', project: 'проект', agent: 'агент' }
-const mcpStates: Record<string, string> = { connected: 'подключён', configured: 'настроен', disconnected: 'отключён', failed: 'ошибка' }
 
-export function WorkflowTools({ agent, query, missing }: { agent: string; query: string; missing?: Stage }) {
-  const [results, setResults] = useState<Availability | null>(null)
+export function WorkflowTools() {
+  const preferred = useOrchestrationSkillAgent()
+  const cwd = useActiveCwd()
+  const tab = useStore(activeTabOfView)
+  const chatId = tab?.startsWith('s:') ? tab.slice(2) : null
+  const chatAgent = useStore(s => s.sessions.find(chat => chat.id === chatId && chat.kind === 'chat')?.agent)
+  const missing = useStore(s => s.sessions.find(chat => chat.id === chatId)?.nativeWorkflow?.missingResource)
+  const agent = useStore(s => chatAgent
+    ? s.agents.find(profile => profile.id === chatAgent && profile.launcher === 'gigacode')?.id
+    : preferred)
+  const connected = useStore(s => s.conn === 'open')
+  const canCheck = useFeature('workflow-tools')
+  const query = chatId && chatAgent ? 'sessionId=' + encodeURIComponent(chatId) : cwd ? 'cwd=' + encodeURIComponent(cwd) : ''
+  return <ScopedWorkflowTools key={JSON.stringify([agent, query, connected])} agent={agent ?? null}
+    connected={connected} canCheck={canCheck} query={query} missing={missing} />
+}
+
+function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
+  agent: string | null; connected: boolean; canCheck: boolean; query: string; missing?: Stage
+}) {
+  const meta = useAgentMeta(connected ? agent : null)
+  const skill = meta?.skills?.['harness-orchestration']
+  const anchor = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
+  const [result, setResult] = useState<Availability | null>(null)
   const [error, setError] = useState('')
-  const [retry, setRetry] = useState(0)
-  const [loading, setLoading] = useState(true)
+  const [generation, setGeneration] = useState(0)
   useEffect(() => {
-    let active = true
-    setLoading(true)
-    setResults(null)
-    setError('')
-    api<Availability>('GET', `/agents/${encodeURIComponent(agent)}/workflow-tools${query}${query ? '&' : '?'}catalog=1`)
-      .then((value) => { if (active) setResults(value) })
-      .catch((e) => { if (active) setError(errorText(e)) })
-      .finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
-  }, [agent, query, retry])
-  const found = Object.values(results?.resources ?? {}).filter(Boolean).length
-  const catalog = results?.catalog ?? Object.entries(results?.resources ?? {}).flatMap(([stage, r]) => r ? [{ ...r, stage }] : [])
-  const needed = missing && !results?.resources[missing] ? names[missing] : ''
-  const facilities = results?.facilities
-  return <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec" aria-busy={loading}>
-    <div className="sb-workflow-tools-head"><span className="spec-catalog-title">OpenSpec</span>
-      {!!catalog.length && <span className="spec-stage-count num" aria-label={`Доступно этапов: ${found} из ${Object.keys(names).length}`}>{found}/{Object.keys(names).length} этапов</span>}
-      <IconButton label="Проверить инструменты OpenSpec снова" icon={<RefreshCw />} disabled={loading} onClick={() => setRetry((n) => n + 1)} />
-    </div>
-    {results?.scopeLabel && <span className="spec-catalog-scope">{results.scopeLabel === 'Настройки агента и пользователя' ? 'Общие настройки' : results.scopeLabel}</span>}
-    {error ? <p role="status">{error}</p> : loading ? <p role="status">Проверяем навыки и команды…</p>
-      : !catalog.length ? <p className="muted">В этой области навыки и команды OpenSpec не найдены.</p>
-      : <Catalog key={agent + query} catalog={catalog} />}
-    {needed && !loading && !error && <p className="field-warn"><TriangleAlert aria-hidden />Для задачи нужен инструмент «{needed}».</p>}
-    {facilities && (facilities.commands?.names.length || facilities.hooks.length || facilities.mcp.length) ? (
-      <Disclosure summary="Возможности текущего чата">
-        <ul className="workflow-catalog">
-          {facilities.commands?.names.map(name => <li key={'cmd-' + name}>/{name}</li>)}
-          {facilities.hooks.map(h => <li key={h.source + h.event}>{h.event} · {scopeNames[h.source]} · {h.state === 'disabled' ? 'отключён' : 'настроен'}</li>)}
-          {facilities.mcp.map(m => <li key={'mcp-' + m.name}>{m.name} · {mcpStates[m.status] ?? m.status}</li>)}
-        </ul>
-      </Disclosure>
-    ) : null}
-  </section>
+    if (!connected || !canCheck || !agent) return
+    const controller = new AbortController()
+    // Discard transient tabs before scanning the selected project's files.
+    const timer = window.setTimeout(() => {
+      api<Availability>('GET', '/agents/' + encodeURIComponent(agent) + '/workflow-tools?catalog=1&' + query,
+        undefined, { signal: controller.signal }).then(value => {
+          if (!controller.signal.aborted) setResult(value)
+        }, cause => { if (!controller.signal.aborted) setError(errorText(cause)) })
+    }, 150)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [agent, connected, canCheck, query, generation])
+  const refresh = () => {
+    setError(''); setResult(null); setGeneration(n => n + 1)
+    if (agent && connected) loadAgentMeta(agent, true)
+  }
+  const catalog = result?.catalog ?? []
+  const reported = result?.facilities?.commands?.names.filter(name => /^\/?(?:opsx|openspec)[:-]/i.test(name)) ?? []
+  const stages = Object.keys(names) as Stage[]
+  const found = stages.filter(stage => result?.resources?.[stage]).length
+  const loaded = useStore(st => st.loaded)
+  const harnessLabel = skill === 'installed' ? 'установлен' : skill === 'missing' ? 'нет навыка' : skill === 'different' ? 'другая версия' : 'нет данных'
+  const opsxLabel = result ? catalog.length ? found + '/' + stages.length : reported.length ? 'сообщено CLI' : 'не найден'
+    : error ? 'ошибка проверки' : canCheck ? 'проверяем…' : 'нет данных'
+  const pending = connected && (!loaded || (agent && !skill && !result && canCheck && !error && meta === undefined))
+  const common = !connected ? 'Нет связи' : pending ? 'Проверяем…' : !agent ? 'Нужен профиль GigaCode'
+    : !skill && !result ? error ? 'Ошибка проверки' : 'Нет данных' : null
+  const description = common ? 'Harness и OPSX · ' + common : 'Harness ' + harnessLabel + ', OPSX ' + opsxLabel
+  const warning = connected && (skill === 'missing' || skill === 'different' || result && !catalog.length && !reported.length)
+  return <>
+    <button type="button" ref={anchor} className="sb-mcp sb-skills" data-bad={warning || undefined}
+      aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки Harness и OPSX: ' + description}
+      title={description}
+      onClick={() => setOpen(v => !v)}>
+      {common ? <>
+        {pending ? <LoaderCircle className="spinner" aria-hidden /> : <BookOpen aria-hidden />}
+        <span>Harness и OPSX</span><span className="sb-skills-detail">{common}</span>
+      </> : <>
+        {warning ? <TriangleAlert className="sb-service-warning" aria-hidden /> : skill === 'installed' ? <Check aria-hidden /> : <BookOpen aria-hidden />}
+        <span>Harness{skill === 'installed' ? '' : ' · ' + harnessLabel}</span>
+        <span className="sb-skills-detail">OPSX {opsxLabel}</span>
+      </>}
+    </button>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки Harness и OPSX" className="sb-mcp-pop sb-skills-pop">
+      <div className="sb-mcp-head"><strong>Навыки Harness и OPSX</strong>
+        <IconButton label="Закрыть" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} /></div>
+      {!connected ? <p role="status">Нет связи с Harness.</p> : !agent ? <p role="status">В этой области нет профиля GigaCode.</p> : <>
+        <HarnessSkillInstall id={agent} />
+        <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
+          <div className="sb-workflow-tools-head"><strong>OpenSpec (OPSX)</strong>
+            <IconButton label="Проверить навыки и команды снова" icon={<RefreshCw />} onClick={refresh} /></div>
+          {result && <p className="spec-catalog-scope">{result.scopeLabel} · этапов с найденными файлами: {found} из {stages.length}</p>}
+          {!canCheck ? <p role="status">Проверка OPSX недоступна на этом сервере.</p>
+            : error ? <p role="alert">{error}</p> : !result ? <p role="status">Проверяем файлы…</p>
+            : catalog.length ? <Catalog catalog={catalog} /> : <p>Файлы навыков и команд OPSX не найдены.</p>}
+          {result && found < stages.length && <p className="muted">Нет файлов для этапов: {stages.filter(stage => !result.resources[stage]).map(stage => names[stage]).join(', ')}.</p>}
+          {missing && result && !result.resources[missing] && <p className="field-warn">Для текущей задачи требуется «{names[missing]}».</p>}
+          {reported.length > 0 && <details><summary>Команды, о которых сообщил CLI ({reported.length})</summary>
+            <ul className="workflow-catalog">{reported.map(name => <li key={name}><code>/{name.replace(/^\//, '')}</code></li>)}</ul></details>}
+        </section>
+      </>}
+    </Popover>
+  </>
 }

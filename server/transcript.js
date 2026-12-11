@@ -5,11 +5,26 @@ export class Transcript {
   entries = new Map();
   needsSeparator = false;
 
+  needsSnapshot = false;
+
+  static validSnapshot(value) {
+    return Array.isArray(value) && value.every(record => record && typeof record.id === 'string');
+  }
+
   constructor(snapshot, journal) {
     for (const record of snapshot) this.restore(record);
-    for (const line of journal.split('\n')) {
-      if (!line) continue;
-      try { this.restore(JSON.parse(line)); } catch { /* a partial final line after a crash */ }
+    const lines = journal.split('\n');
+    for (const [index, line] of lines.entries()) {
+      if (!line.trim()) continue;
+      let record;
+      try { record = JSON.parse(line); }
+      catch (error) {
+        if (index < lines.length - 1) throw new Error(`Повреждена строка журнала ${index + 1}`, { cause: error });
+        this.needsSnapshot = true;
+        break;
+      }
+      if (!record || typeof record.id !== 'string') throw new Error(`Некорректная запись журнала в строке ${index + 1}`);
+      this.restore(record);
     }
     this.needsSeparator = !!journal && !journal.endsWith('\n');
   }

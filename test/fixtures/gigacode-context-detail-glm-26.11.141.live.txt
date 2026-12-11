@@ -1,0 +1,59 @@
+Использование контекста
+
+Пока нет ответа от API. Отправьте сообщение, чтобы увидеть фактическое использование.
+
+Оценочные накладные расходы перед беседой
+Модель: GLM-5.3-Flash  Контекстное окно: 262.1k токенов
+
+  Системная подсказка        4.4k токенов (1.7%)
+  Встроенные инструменты    13.1k токенов (5.0%)
+  Файлы памяти                 0 токенов (0.0%)
+  Навыки                     2.0k токенов (0.8%)
+  Стартовый контекст          833 токенов (0.3%)
+
+Compaction thresholds
+  Effective window         242.1k токенов
+  Warn threshold            163.5k токенов
+  Auto threshold            183.5k токенов
+  Hard threshold            239.1k токенов
+  Current tier                       safe
+
+Встроенные инструменты
+  └ agent                  2.7k токенов
+  └ workflow               2.1k токенов
+  └ run_shell_command      1.6k токенов
+  └ ask_user_question       751 токенов
+  └ read_file               676 токенов
+  └ edit                    612 токенов
+  └ exit_plan_mode          592 токенов
+  └ update_goal             502 токенов
+  └ artifact                429 токенов
+  └ tool_search             394 токенов
+  └ write_file              353 токенов
+  └ propose_goal            334 токенов
+  └ grep_search             301 токенов
+  └ notebook_edit           291 токенов
+  └ list_agents             282 токенов
+  └ glob                    266 токенов
+  └ list_directory          261 токенов
+  └ enter_plan_mode         260 токенов
+  └ tool_call               148 токенов
+  └ display_image           136 токенов
+  └ get_goal                124 токенов
+
+Навыки
+  └ goal-draft              157 токенов
+  └ batch                   152 токенов
+  └ extension-creator       135 токенов
+  └ gigacode-helper          119 токенов
+  └ workflow-authoring      104 токенов
+  └ new-app                 103 токенов
+  └ simplify                102 токенов
+  └ dataviz                  97 токенов
+  └ agent-delegation         94 токенов
+  └ loop                     89 токенов
+  └ review                   89 токенов
+  └ workflow-creator         86 токенов
+  └ stuck                    83 токенов
+  └ batch-api                 0 токенов
+  └ coordinate                0 токенов

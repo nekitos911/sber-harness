@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowUp, ChevronDown, ChevronUp, Clock, FileText, Hand, ListChecks, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
-import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
+import { ArrowUp, ChevronDown, ChevronUp, Clock, Compass, FileText, Hand, ListChecks, MessageCircleOff, MessagesSquare, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { api, ApiError, apiBlobUrl, errorText, qs, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { openFile } from '../WorktreeMenu'
 import { PastedTextChip } from './PastedTextChip'
@@ -13,7 +13,7 @@ import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../../lib/agents'
 import { attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
-import { deliver, deliveryWaitLabel, type DeliveryMode } from '../../lib/outbox'
+import { deliver, deliveryCancelled, deliveryWaitLabel, readDelivery, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -199,7 +199,7 @@ export function Composer({ session, active, force = false }: { session: Session;
     setCaret(input.selectionStart)
   }
 
-  const send = async () => {
+  const send = async (clarification = false) => {
     if (submitted.current || sendingPastes.current || uploads) return
     const original = getState().drafts[session.id] ?? ''
     let draft = original.trim()
@@ -241,7 +241,8 @@ export function Composer({ session, active, force = false }: { session: Session;
     const canInterrupt = current?.status === 'running' && current.turnCount === session.turnCount &&
       !current.turnClosing && !current.stopping && !current.waitingFor && !current.acpRecovery && !isContextCompacting(current)
     const mode = slashCommand ? 'queue' : nextMode === 'interrupt' && !canInterrupt ? 'steer' : nextMode
-    void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt')
+    void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt',
+      session.plan && clarification ? 'clarification' : undefined)
     setInterrupt(false)
     update('')
     setAttachments([])
@@ -281,7 +282,11 @@ export function Composer({ session, active, force = false }: { session: Session;
   const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
   const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
     : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
+  const autonomy = session.autonomy && { consult: 'С консультациями', independent: 'Самостоятельно', no_questions: 'Без вопросов' }[session.autonomy]
+  const AutonomyIcon = session.autonomy === 'no_questions' ? MessageCircleOff : session.autonomy === 'consult' ? MessagesSquare : Compass
   const modeDescription = [
+    session.readOnly && 'Доступ к рабочей области: только чтение.',
+    autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
     policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
     cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
     lastLaunch?.runInfo ? `Песочница этого запуска: ${lastLaunch.runInfo.sandbox ?? 'выключена'}.` : null,
@@ -328,7 +333,7 @@ export function Composer({ session, active, force = false }: { session: Session;
         data-followup={!!followup || undefined}
         aria-describedby={followup ? descriptionId : undefined}
         aria-keyshortcuts={followup ? 'Tab ArrowRight Escape' : undefined}
-        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : running && !session.turnClosing ? 'Сообщение к текущей работе' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : 'Задайте вопрос. @ добавит файл, / вызовет команду')}
+        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : session.orchestrationPlan || session.role === 'coordinator' ? 'Уточнить общую задачу…' : session.plan || session.parentId ? 'Уточнить задачу исполнителя…' : running && !session.turnClosing ? 'Сообщение к текущей работе' : 'Задайте вопрос. @ добавит файл, / вызовет команду')}
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}
@@ -406,13 +411,14 @@ export function Composer({ session, active, force = false }: { session: Session;
             label={policy?.scope === 'delegated' ? 'Подтверждения исполнителей' : 'Режим подтверждений'}
             description={modeDescription}
             compactHints
-            className={FULL_ACCESS.has(mode) ? 'mode-select mode-access' : 'mode-select'}
+            className={'composer-mode-icon' + (FULL_ACCESS.has(mode) ? ' mode-access' : '')}
+            triggerIcon={<ShieldCheck aria-hidden />}
             placement="top-start"
             value={mode}
             busy={modePending}
             invalid={!!modeError}
             onChange={(m) => void setMode(m)}
-            display={modeShort(mode)}
+            display={session.readOnly ? 'Только чтение · ' + modeShort(mode) : modeShort(mode)}
             options={modes.map((m) => {
               const Icon = FULL_ACCESS.has(m) ? ShieldCheck : m === 'plan' ? ListChecks : m === 'auto-edit' || m === 'acceptEdits' ? Pencil : Hand
               const disabled = !!policy && !policy.options.includes(m)
@@ -422,6 +428,18 @@ export function Composer({ session, active, force = false }: { session: Session;
             })}
           />
         )}
+        {autonomy && (session.parentId || session.virtual
+          ? <span className="composer-mode-icon inherited" role="img" tabIndex={0} aria-label={'Самостоятельность унаследована · ' + autonomy} data-tip={'Унаследовано от координатора · ' + autonomy}><AutonomyIcon aria-hidden /></span>
+          : <Select size="sm" label="Самостоятельность" className="composer-mode-icon" placement="top-start"
+              description={'Самостоятельность · ' + autonomy} triggerIcon={<AutonomyIcon aria-hidden />}
+              value={session.autonomy!} options={[
+                { value: 'consult', label: 'Согласование' },
+                { value: 'independent', label: 'Самостоятельно' },
+                { value: 'no_questions', label: 'Без вопросов' },
+              ]} onChange={async value => {
+                const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
+                if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
+              }} />)}
         <span className="grow" />
         <ModelPicker
           agentId={session.agent}
@@ -432,7 +450,7 @@ export function Composer({ session, active, force = false }: { session: Session;
           onChange={(model) => void setModel(model)}
         />
         <ContextRing session={session} running={running} />
-        <div className="composer-actions" data-split={hasDraft && running || undefined}>
+        <div className="composer-actions" data-split={hasDraft && (running || !!session.plan) || undefined}>
           {showStop ? (
             <button type="button" className="composer-stop" disabled={stopPending} onClick={() => void stopSession(session)}
               aria-label={session.executionQueued ? 'Остановить ожидающий ход' : 'Остановить агента'}
@@ -446,12 +464,15 @@ export function Composer({ session, active, force = false }: { session: Session;
               <ArrowUp aria-hidden />
             </button>
           )}
-          {hasDraft && running && (
+          {hasDraft && (running || session.plan) && (
             <Select size="sm" className="delivery-menu" label="Способ доставки сообщения"
-              description={deliveryTip}
-              display="" value={nextMode} options={canInterruptTurn ? DELIVERY_MODES : DELIVERY_MODES.slice(0, 2)}
+              description={running ? deliveryTip : 'Выберите назначение сообщения'}
+              display="" value={running ? nextMode : 'send'} options={[
+                ...(running ? canInterruptTurn ? DELIVERY_MODES : DELIVERY_MODES.slice(0, 2) : [{ value: 'send', label: 'Сообщение исполнителю' }]),
+                ...(session.plan ? [{ value: 'clarification', label: 'Отправить уточнение требований', hint: 'Координатор получит запрос на пересмотр плана.' }] : []),
+              ]}
               compactHints disabled={slash || compacting}
-              placement="top-end" onChange={chooseDeliveryMode} />
+              placement="top-end" onChange={v => { if (v === 'clarification') void send(true); else if (v !== 'send') chooseDeliveryMode(v) }} />
           )}
         </div>
       </div>
@@ -479,6 +500,8 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
   const resuming = useRef(false)
+  const [resumingUi, setResumingUi] = useState(false)
+  const [feedback, setFeedback] = useState('')
   const cancelling = useRef(new Set<string>())
   const oldest = queue.reduce((at, item) => Math.min(at, item.at), Infinity)
   const age = useElapsed(oldest, Number.isFinite(oldest))
@@ -488,27 +511,42 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
   const running = session.status === 'running'
   const interruptPending = queue.some(item => item.interruptTurn != null && item.interruptTurn === session.turnCount)
   const compacting = isContextCompacting(session)
-  const wait = session.acpRecovery ? 'recovery' : session.interrupted?.reason === 'unknown_result' ? 'review' : session.stopping ? 'stop' : session.waitingFor ??
+  const wait = session.origin === 'cli' && session.externalSessionId ? 'cli_ownership' : session.acpRecovery ? 'recovery' : (session.interrupted?.reason === 'unknown_result' || session.startBlocked === 'reconciliation') ? 'review' : session.stopping ? 'stop' : session.waitingFor ??
     (session.sandboxBlocked ? 'sandbox' : retry > 0 ? 'retry' : session.executionQueued ? 'admission' : session.startWait ? 'slot' :
       compacting ? 'compression' : session.phase === 'starting' ? 'start' : running || session.turnClosing ? 'turn' : 'paused')
-  const waitLabel = wait === 'retry' && retry > 0 ? `Повтор запуска через ${retry} с` :
+  const waitLabel =
     deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
   const resume = async (interrupt = false, targetId?: string) => {
     if (resuming.current) return
     resuming.current = true
+    setResumingUi(true)
+    setFeedback('')
     try {
-      const current = await tryApi<Session>('POST', `/sessions/${session.id}/queue/send`,
+      const current = await api<Session>('POST', `/sessions/${session.id}/queue/send`,
         { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
-      if (current) setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
-    } finally { resuming.current = false }
+      if (!current?.id) throw new Error('Состояние очереди не подтверждено.')
+      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
+      setFeedback(interrupt ? 'Запрос прерывания принят.' : 'Запрос возобновления принят.')
+    } catch (e) {
+      setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
+    } finally { resuming.current = false; setResumingUi(false) }
   }
   const take = async (id: string) => {
     if (cancelling.current.has(id)) return false
     cancelling.current.add(id)
+    const clientId = queue.find((item) => item.id === id)?.clientMessageId
+    setFeedback('')
     try {
-      const current = await tryApi<Session>('DELETE', `/sessions/${session.id}/queue/${id}`, undefined, { timeoutMs: 5000, allowDisconnected: true })
-      if (current) setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
-      return !!current
+      const current = await api<Session>('DELETE', `/sessions/${session.id}/queue/${id}`, undefined, { timeoutMs: 5000, allowDisconnected: true })
+      if (!current?.id) throw new Error('Отмена не подтверждена.')
+      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
+      return true
+    } catch (e) {
+      const observed = clientId ? await readDelivery(session.id, clientId).catch(() => null) : null
+      if (deliveryCancelled(observed)) return true
+      setFeedback(observed?.receipt?.state === 'completed' || observed?.receipt?.state === 'cli_activity'
+        ? 'Агент уже получил сообщение.' : errorText(e))
+      return false
     } finally { cancelling.current.delete(id) }
   }
   // «Изменить»: out of the queue, back into the input (after what is typed there) to fix and send again
@@ -526,12 +564,13 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
           <span>В очереди: {queue.length} · {waitLabel}</span>
         </button>
         <span className="cq-age num" data-tip="Время ожидания самого раннего сообщения">{age < 60 ? `${age} с` : `${Math.floor(age / 60)} мин`}</span>
-        {wait === 'paused' && <button type="button" className="link-btn" onClick={() => void resume()}>Возобновить очередь</button>}
-        {wait === 'sandbox' && <button type="button" className="link-btn" onClick={() => void resume()}
+        {wait === 'paused' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}>Возобновить очередь</button>}
+        {wait === 'sandbox' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}
           data-tip="Передать после проверки настроек и результата предыдущего хода">Передать ожидающие сообщения</button>}
-        {wait === 'turn' && running && !session.turnClosing && !interruptPending && <button type="button" className="link-btn" onClick={() => void resume(true)}
+        {wait === 'turn' && running && !session.turnClosing && !interruptPending && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume(true)}
           data-tip="Завершить ход на безопасной границе и передать сообщения в новый ход с контекстом остановки">Прервать ход и передать очередь</button>}
       </div>
+      {feedback && <p className="cq-feedback" role="status">{feedback}</p>}
       {shown && <div className="cq-items" role="list">{queue.map((q) => (
         <div key={q.id} className="cq-item" role="listitem">
           <Clock aria-hidden />
@@ -544,7 +583,7 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
             {q.agentMessage?.priority === 'important' && <span className="cq-steer muted">Важное сообщение агента</span>}
             {q.from === 'user' && q.deliveryMode === 'steer' && !q.cut && wait === 'turn' && running && !session.turnClosing &&
               !interruptPending &&
-              <button type="button" className="link-btn" onClick={() => void resume(true, q.id)}
+              <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume(true, q.id)}
                 aria-label={`Передать на безопасной границе «${(q.displayText ?? q.text).trim().split(/\r?\n/, 1)[0].slice(0, 100)}»`}
                 data-tip="Передать это уточнение вместе с ответом Harness или прервать ход после завершения текущего действия">
                 Передать на безопасной границе
@@ -552,7 +591,9 @@ function QueueList({ session, restore }: { session: Session; restore: (body: str
           </div>
           <span className="cq-actions">
             {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
-            <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" onClick={() => void take(q.id)}><X /></button>
+            <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Отменить до передачи" onClick={() => void take(q.id).then((cancelled) => {
+              if (cancelled) toast('Сообщение отменено до передачи', 'ok')
+            })}><X /></button>
           </span>
         </div>
       ))}</div>}

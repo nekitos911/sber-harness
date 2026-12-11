@@ -1,23 +1,26 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { ArrowRight, Bot, Check, ChevronRight, Circle, CircleHelp, ExternalLink, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
-import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, type RecordedEditRef } from '../../store'
+import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, wtKey, type RecordedEditRef } from '../../store'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } from '../../lib/format'
 import { api, errorText, qs } from '../../api'
 import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
 import { fileEdit, fileEditPath } from '../../lib/toolcall'
-import { dur, PLAN_STATE, sessionVisualState, workflowStage } from '../../lib/sessionState'
+import { dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/sessionState'
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
 import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, type ChatEvent, type TreeNode } from '../../lib/overview'
-import type { GitStatus, Message, Session, SessionPlan, SubAgent, Task } from '../../types'
+import type { GitStatus, Message, Session, SubAgent, Task } from '../../types'
 import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Disclosure } from '../ui'
 import { DiffLines } from '../DiffLines'
 import type { DiffLine } from '../../lib/diff'
 import { Markdown } from '../Markdown'
 import { editLines, SERVICE_FILE } from '../chat/Turn'
+import { TeamTreeList } from './TeamTrees'
+import { workerName, workerPlan } from '../../lib/workerName'
+import { nodeStatus, planCounts } from '../../lib/planProgress'
 import { PagedList } from '../PagedList'
 
 /** The chat's original task: one line (a command with its task key and title) and its full text without the preamble. */
@@ -32,6 +35,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const sessions = useStore((s) => s.sessions)
   const tail = useStore((s) => s.messages[sessionId])
   const task = useStore((s) => s.tasks.find((t) => t.id === session?.taskId))
+  const tasks = useStore((s) => s.tasks)
   const registry = useStore((s) => s.subagents[sessionId])
   const nodes = useMemo(() => descendants(sessions, sessionId), [sessions, sessionId])
   useEffect(() => ensureMessages(sessionId), [sessionId])
@@ -39,6 +43,9 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const evidence = work.transcripts[sessionId]
   const list = tail || evidence?.length ? evidence ?? tail : undefined
   if (!session) return null
+  const owner = session.plan && sessions.find(s => s.orchestrationPlan?.id === session.plan!.planId)
+  const ownNode = owner?.orchestrationPlan?.nodes.find(n => n.sessionId === session.id)
+  const plan = session.orchestrationPlan
   const first = list && firstTask(list)
   const t = first ? chatTask(first, task) : null
 
@@ -56,14 +63,26 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
             {task.externalUrl && <a className="icon-btn icon-btn-sm" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере"><ExternalLink /></a>}
           </div>
         )}
+        {!!task?.deps.length && <div className="panel-facts"><strong>Зависимости задачи</strong>{task.deps.map((id) => {
+          const dep = tasks.find((t) => t.id === id)
+          return dep ? <button className="link-file" key={id} onClick={() => openTask(id)}>{dep.title} · {dep.status === 'done' ? 'готово' : 'ожидается'}</button>
+            : <span key={id}>{id} · нет данных</span>
+        })}</div>}
+        {task?.checks && <p>Проверки задачи · {{ passed: 'пройдены', failed: 'не пройдены', running: 'выполняются', interrupted: 'прерваны' }[task.checks.state]} · раунд {task.checks.round}</p>}
         {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
         <Attention session={session} nodes={nodes} messages={list} />
         {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
-        {session.orchestrationPlan && <PlanProgress plan={session.orchestrationPlan} />}
+        {plan && <p className="muted">План команды · принято {planCounts(plan).accepted} из {plan.nodes.length}</p>}
+        {owner && ownNode && <div className="panel-facts"><strong>{ownNode.goal.split('\n')[0]}</strong>
+          <span>{nodeStatus(ownNode, session)}</span>
+          {ownNode.evidence?.summary && <p>{ownNode.evidence.summary}</p>}
+          <button type="button" className="link-file" onClick={() => openSession(owner.id)}>К координатору</button>
+        </div>}
       </section>
       <WorkerSections nodes={nodes} session={session} registry={registry} />
-      <WorkSummary session={session} work={work} />
+      {work.workspaces.some((w) => w.kind === 'root' && wtKey(w.path) === wtKey(session.cwd))
+        ? <TeamTreeList cwd={session.cwd} section="changes" observed={work} id={sessionId} onlyRelated /> : <WorkSummary session={session} work={work} />}
       <Changes list={work.messages} cwd={session.cwd} sessions={work.here} />
       {list && <Timeline list={list} kids={nodes.filter((n) => n.depth === 0).map((n) => n.s)} sessionId={sessionId} sessions={sessions} />}
     </div>
@@ -210,28 +229,6 @@ function ReviewFindings({ review }: { review: NonNullable<Task['review']> }) {
     </div>
   </Disclosure>
 }
-const PLAN_ISSUE = new Set(['blocked', 'failed', 'cancelled'])
-
-function PlanProgress({ plan }: { plan: SessionPlan }) {
-  const accepted = plan.nodes.filter((node) => node.state === 'accepted').length
-  const issues = plan.nodes.filter((node) => PLAN_ISSUE.has(node.state)).length
-  return <Disclosure className="ov-plan" summary={<>
-    <strong>План</strong>
-    <span className="muted num">Принято {accepted} из {plan.nodes.length}</span>
-    {issues > 0 && <span className="muted num">Требуют проверки: {issues}</span>}
-  </>}>
-    <PagedList size={8} items={plan.nodes} render={({ id, goal, sessionId, workspace, state, reason, integrationPath }) => (
-      <div className="ov-plan-row" data-state={state} key={id}>
-        {sessionId ? <button type="button" className="link-file" onClick={() => openSession(sessionId)}>{goal}</button> : <strong>{goal}</strong>}
-        <span className="muted">{[PLAN_STATE[state], workspace].filter(Boolean).join(' · ')}</span>
-        {integrationPath && <button className="link-file" type="button" title={integrationPath}
-          onClick={() => { openWorktreeOverview(integrationPath); showPanel('changes') }}>Открыть объединённые изменения</button>}
-        {reason && <p className="muted">{reason}</p>}
-      </div>
-    )} />
-  </Disclosure>
-}
-
 function Attention({ session, nodes, messages }: { session: Session; nodes: TreeNode[]; messages?: Message[] }) {
   const state = sessionVisualState(session)
   const awaiting = state === 'waiting_answer' || state === 'waiting_permission' || state === 'auth'
@@ -264,7 +261,7 @@ function Attention({ session, nodes, messages }: { session: Session; nodes: Tree
 }
 
 const GROUPS = [
-  ['fail', 'Ошибки'], ['wait', 'Ждут решения'], ['run', 'В работе'], ['done', 'Завершённые'],
+  ['fail', 'Ошибки'], ['wait', 'Ждут решения'], ['run', 'В работе'], ['stop', 'Остановлены'], ['done', 'Без активности'],
 ] as const
 
 function registryGroup(state: SubAgent['state']): (typeof GROUPS)[number][0] {
@@ -283,12 +280,11 @@ function WorkerSections({ nodes, session, registry }: {
   if (!nodes.length && !items.length && !registry?.problems.length) return null
   const home = normPath(session.worktreePath || session.cwd)
   const total = nodes.length + items.length
-  const finished = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === 'done').length +
-    items.filter((s) => registryGroup(s.state) === 'done').length
+  const { summary } = teamProgress(nodes.map(n => n.s))
   return <section className="wpanel-section ov-workers">
-    <Disclosure defaultOpen={nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
-      items.some((s) => registryGroup(s.state) !== 'done')} summary={<><strong>Команда</strong><span className="muted num">{total}</span>
-      {finished > 0 && <span className="muted ov-section-end">Завершено {finished}</span>}
+    <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
+      items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong><span className="muted num">{total}</span>
+      {summary && <span className="muted ov-section-end">{summary}</span>}
     </>}>
       {GROUPS.map(([group, label]) => {
         const chats = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === group)
@@ -339,6 +335,8 @@ export function TaskFold({ head, full, onTop, open: controlled, onToggle, overvi
 /** A helper: state, model, time, where it worked; its report (or last answer) folds out under it; the title opens it. */
 export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string; compact?: boolean }) {
   const s = n.s
+  const plan = useStore(st => workerPlan(s, st.sessions))
+  const name = workerName(s, plan)
   const line = useStateLine(s)
   const now = useNow()
   const [open, setOpen] = useState(false)
@@ -353,7 +351,7 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
   const fold = () => { if (!open && !summary) ensureMessages(s.id); setOpen(!open) }
   const place = s.worktreePath || s.cwd
   const end = s.status === 'running' ? now : s.finishedAt ?? s.report?.at ?? s.lastActivityAt
-  const model = s.model ?? s.cliModel
+  const model = s.cliModel ?? s.model
   const result = summary || last || s.preview.trim()
   const role = s.virtual ? 'GigaCode' : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
   return (
@@ -362,8 +360,8 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
       <div className="ov-sub-row">
         <button type="button" className="ov-fold" aria-expanded={open} aria-label={open ? 'Скрыть отчёт' : 'Показать отчёт'} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
         <StatusIcon session={s} />
-        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={compact ? s.title : `Открыть чат «${s.title}»`}>
-          {!compact && role && <span className="role-tag">{role}</span>}{compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
+        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={name.details}>
+          {!compact && role && <span className="role-tag">{role}</span>}{plan ? name.primary : compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
         </button>
         <span className="muted num nowrap">{compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? dur(Math.max(0, end - s.createdAt)) : line || dur(Math.max(0, end - s.createdAt))}</span>
       </div>

@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import { useStore } from '../store'
 import { ensureMessages } from '../ws'
 import type { Session } from '../types'
-import { CLI_LIVE_MS, cliLive, dur, sessionVisualState, STATE_LABEL } from './sessionState'
+import { cliLive, dur, sessionVisualState, STATE_LABEL } from './sessionState'
 
 /** Name of the tool the session is running right now (from its transcript, when loaded). */
 export function useCurrentTool(s: Session) {
@@ -20,15 +20,27 @@ export function useCurrentTool(s: Session) {
   })
 }
 
+export const TabVisible = createContext(true)
+const ticks = new Set<() => void>()
+let timer: number | undefined
 
-/** Re-render every second while `on`. */
+/** One browser timer for visible clocks. Reading Date.now() when a tab returns catches it up immediately. */
 function useSecondTick(on: boolean) {
+  const visible = useContext(TabVisible)
   const [, tick] = useState(0)
   useEffect(() => {
-    if (!on) return
-    const t = window.setInterval(() => tick((n) => n + 1), 1000)
-    return () => window.clearInterval(t)
-  }, [on])
+    if (!on || !visible) return
+    const update = () => tick(n => n + 1)
+    ticks.add(update)
+    timer ??= window.setInterval(() => ticks.forEach(fn => fn()), 1000)
+    return () => {
+      ticks.delete(update)
+      if (!ticks.size) {
+        window.clearInterval(timer)
+        timer = undefined
+      }
+    }
+  }, [on, visible])
 }
 
 /** Whole seconds left until `at` (a start the harness will retry by itself), ticking; 0 once due or unset. */
@@ -38,16 +50,8 @@ export function useCountdown(at: number | null | undefined) {
   return Math.max(0, left)
 }
 
-/** cliLive(s), re-checked when its 3 min run out: the chat unlocks by itself. */
 export function useCliLive(s: Session) {
-  const [, tick] = useState(0)
-  const live = cliLive(s, Date.now())
-  useEffect(() => {
-    if (!live || !s.cliLiveAt) return
-    const t = window.setTimeout(() => tick((n) => n + 1), s.cliLiveAt + CLI_LIVE_MS - Date.now() + 50)
-    return () => window.clearTimeout(t)
-  }, [live, s.cliLiveAt])
-  return live
+  return cliLive(s)
 }
 
 /** Seconds since `since`, ticking every second while `on` (cold starts take 30-60 s, a 30 s clock is too coarse). */

@@ -1,5 +1,5 @@
 // «Взять в работу» without a sure repository starts in the projects folder: the agent (/full-task) picks the repos and
-// creates the worktrees itself; the harness links those worktrees to the task by the key in their branch.
+// creates the worktrees itself; a similarly named branch alone cannot bind a checkout.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -44,7 +44,7 @@ test('the repository named in the task (high confidence) gets the worktree', asy
   await stopAll();
 });
 
-test('no sure repository: the projects folder, no worktree; worktrees the agent creates later are linked by the key', async () => {
+test('no sure repository: the projects folder, no worktree; matching branch names do not establish ownership', async () => {
   const t = (await h.api('POST', '/api/tasks', { title: 'Общая доработка расчёта' })).body;
   assert.equal(t.suggestedWorkspace, null);
   const s = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
@@ -65,18 +65,15 @@ test('no sure repository: the projects folder, no worktree; worktrees the agent 
   assert.ok(!prompt.includes('Stay on your branch'), 'the agent creates branches itself here');
   await stopAll();
 
-  // the agent (outside the harness) makes its worktree by its own rules
+  // These external Git commands have no agent-owned receipt.
   const wtPath = path.join(root, 'payments-service-worktrees', t.id);
   gitIn(payments, 'worktree', 'add', '-q', '-b', `feature/${t.id}`, wtPath);
   gitIn(payments, 'worktree', 'add', '-q', '-b', `feature/${t.id}0-other`, path.join(root, 'payments-service-worktrees', 'other'));
-  await h.api('GET', `/api/workspaces/${wp.id}/worktrees`); // a list refresh links it
-  const linked = await task(t.id);
-  assert.deepEqual(linked.worktrees, [{ workspaceId: wp.id, path: wtPath, branch: `feature/${t.id}` }], 'whole-word key match only');
-  assert.deepEqual([linked.branch, linked.workspaceId], [`feature/${t.id}`, wp.id]);
-  assert.ok(linked.log.some((l) => l.type === 'worktree' && l.text === `Агент создал рабочее дерево: payments-service · feature/${t.id}`));
-
   await h.api('GET', `/api/workspaces/${wp.id}/worktrees`);
-  assert.equal((await task(t.id)).worktrees.length, 1, 'linked once');
+  const linked = await task(t.id);
+  assert.deepEqual(linked.worktrees ?? [], []);
+  assert.deepEqual([linked.branch, linked.workspaceId], [null, null]);
+  assert.ok(!linked.log.some(l => l.type === 'worktree'));
 });
 
 test('location root is honoured even with a sure repository; an explicit workspaceId wins over everything', async () => {

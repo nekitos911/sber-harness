@@ -70,7 +70,8 @@ test('OneWork, штатное чтение одной ссылки, задача
     integrations: { ...config.integrations, documentReaders: [
       { enabled: true, server: 'docs', urlPrefix: 'https://wiki.example/team' },
       { enabled: true, server: 'reference', urlPrefix: 'https://wiki.example/reference' },
-    ] }, agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.resolve('scripts/mock-agent.js'), approvalMode: 'default' } },
+    ] }, agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.resolve('scripts/mock-agent.js'), approvalMode: 'default',
+      settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } } } },
   });
   t.after(async () => { await h.close(); rmrf(temp); });
   const state = () => h.api('GET', '/api/state').then((r) => r.body);

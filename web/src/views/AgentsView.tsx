@@ -1,15 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, LayoutList, MessageSquarePlus, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
-import { getState, openDialog, openSession, openTask, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
-import { Loading, StatusIcon } from '../components/bits'
+import { getState, openDialog, openSession, openTask, openWorktree, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
+import { useSbPrefs } from '../components/WorkspaceParams'
+import { workerName, workerPlan } from '../lib/workerName'
+import { PlanProgress } from '../components/PlanProgress'
+import { useSettings } from '../lib/agents'
+import { Loading, StatusIcon, statusText } from '../components/bits'
 import { Checkbox, Chip, MenuButton, Select, type MenuItem } from '../components/ui'
 import { WaitingItem } from './InboxView'
 import { ago, basename, fullTime, plural, ROLE } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { doneForReview, waitsForMe } from '../lib/pending'
-import { sessionVisualState, STATE_LABEL } from '../lib/sessionState'
+import { sessionVisualState, teamProgress } from '../lib/sessionState'
 import { useStateLine } from '../lib/live'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
 import { sidebarModel } from '../lib/sidebarAgents'
@@ -21,7 +25,7 @@ const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Пр
 const FILTERS: Filter[] = ['all', 'run', 'you', 'review', 'blocked', 'fail', 'done', 'archive']
 const EMPTY: Record<Filter, string> = {
   all: 'Пока нет работ', you: 'Никто не ждёт вас', run: 'Сейчас никто не работает', fail: 'Ошибок нет',
-  done: 'Завершённых работ пока нет', review: 'Работ на проверку нет', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
+  done: 'Нет работ без активности', review: 'Работ на проверку нет', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
 }
 const PAGE = 24
 const TEAM_PAGE = 12
@@ -31,14 +35,14 @@ type LocationOf = (s: Session) => { name: string; repo: boolean }
 
 const openPanel = (id: string, tab: 'overview' | 'changes') => { openSession(id); showPanel(tab) }
 
-function locationOf(workspaces: Workspace[], trees: Record<string, Worktree[]>): LocationOf {
+function locationOf(workspaces: Workspace[], trees: Record<string, Worktree[]>, names: Record<string, string>): LocationOf {
   const projects = new Map(workspaces.map((w) => [w.id, w]))
   const owners = new Map(Object.entries(trees).flatMap(([id, list]) => list.map((w) => [wtKey(w.path), id] as const)))
   return (s) => {
     const worktree = wtKey(s.worktreePath || s.cwd)
     const project = projects.get(owners.get(worktree) || s.workspaceId || '')
       ?? workspaces.find((w) => wtKey(w.path) === worktree)
-    return project ? { name: project.kind === 'root' ? 'Общая папка' : project.name, repo: project.isGit }
+    return project ? { name: project.kind === 'root' ? 'Общая папка' : names[project.id] || project.name, repo: project.isGit }
       : { name: basename(s.worktreePath || s.cwd) || 'Вне проектов', repo: false }
   }
 }
@@ -82,8 +86,18 @@ export function AgentsView() {
   useEffect(() => saveDraft('agents:query', query || null), [query])
   useEffect(() => saveDraft('agents:group', group), [group])
 
+  const policy = useSettings()?.orchestration
+  const budget = useStore(s => s.executionBudget)
+  const queuedExecutions = budget?.executionQueued ?? sessions.filter(s => !s.archived && s.executionQueued).length
+  const planQueue = useMemo(() => {
+    const plans = new Map(sessions.filter(s => !s.archived && s.orchestrationPlan && !s.orchestrationPlan.settledAt)
+      .map(s => [s.orchestrationPlan!.id, s.orchestrationPlan!]))
+    const nodes = [...plans.values()].flatMap(plan => plan.nodes)
+    return { total: nodes.length, pending: nodes.filter(node => node.state === 'pending').length }
+  }, [sessions])
   const archive = filter === 'archive'
-  const project = useMemo(() => locationOf(workspaces, trees), [workspaces, trees])
+  const { projectNames } = useSbPrefs()
+  const project = useMemo(() => locationOf(workspaces, trees, projectNames), [workspaces, trees, projectNames])
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
   const taskOf = useMemo(() => taskLookup(tasks), [tasks])
   const doneNotices = useMemo(() => new Set(notices.filter((n) => n.kind === 'done' && !n.read && n.sessionId).map((n) => n.sessionId!)), [notices])
@@ -100,7 +114,7 @@ export function AgentsView() {
   const blocked = active.filter(r => r.blocked).length
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
-    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], project(s).name, s.cwd, s.worktreePath, s.branch,
+    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []), project(s).name, s.cwd, s.worktreePath, s.branch,
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
   const showFinished = useStore(st => showFinishedSubagents(st.settings))
@@ -162,10 +176,17 @@ export function AgentsView() {
     <div className="agents-view">
       <header className="view-head ag-view-head">
         <h1>Агенты</h1>
+        {policy?.maxActiveWorkers && <span className="ag-limits" data-tip="Максимальное число параллельных запусков">
+          Слоты {budget ? `${budget.usedSlots}/` : ''}{policy.maxActiveWorkers}{policy.maxWorkersPerTask && ` · на задачу ${policy.strategy === 'solo' ? 1 : policy.maxWorkersPerTask}`}{queuedExecutions > 0 && ` · в очереди ${queuedExecutions}`}
+          {budget && ` · проверки ${budget.activeBuilds}/${policy.maxConcurrentChecks ?? 1}`}
+          {!!budget?.waitingForBuild && ` · ждут проверки ${budget.waitingForBuild}`}
+          {!!budget?.waitingForMemory && ` · ждут памяти ${budget.waitingForMemory}`}
+          {planQueue.total > 0 && ` · узлов в планах ${planQueue.total}, ждут запуска ${planQueue.pending}`}
+        </span>}
         <span className="grow" />
         <div className="search ag-search">
           <Search aria-hidden />
-          <input className="input" type="search" placeholder="Ключ, задача, проект или агент" aria-label="Поиск работ" value={query}
+          <input className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
             onChange={(e) => { setQuery(e.target.value); reset() }} />
         </div>
         <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
@@ -248,7 +269,7 @@ function Model({ session }: { session: Session }) {
   const configured = useStore((s) => s.agents.find((agent) => agent.id === session.agent)?.defaultModel)
   const { id, source } = sidebarModel(session, configured)
   return <span className="ag-model mono" data-tip={id ? `${source}: ${id}` : source}>
-    {id ? <>{source === 'Запрошенная модель' ? <span className="muted">Выбрана </span> : <span className="sr-only">{source}: </span>}{id}</> : source}
+    {id ? <>{source === 'Модель' ? <span className="sr-only">Модель: </span> : <span>{source === 'Запрошенная модель' ? 'Выбрана' : 'Из настроек'} </span>}{id}</> : source}
   </span>
 }
 
@@ -264,7 +285,9 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const recovery = useFeature('recovery')
   const reconnect = useFeature('agent-reconnect')
   const selectingTask = task ? { title: task.title, key: task.externalId ?? task.id } : undefined
-  const title = agentWorkTitle(s.title, selectingTask)
+  const ownPlan = useStore(st => workerPlan(s, st.sessions))
+  const delegatePlan = useStore(st => workerPlan(who, st.sessions))
+  const title = ownPlan ? workerName(s, ownPlan).primary : agentWorkTitle(s.title, selectingTask)
   const key = selectingTask?.key ?? agentTaskKey(s.title)
   const position = project(s)
   const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
@@ -278,7 +301,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
     requestAnimationFrame(() => document.getElementById(detailId)?.focus())
   }
   const showReply = () => replyTo(who.id)
-  const checkWork = r.cat === 'done' && (r.review || !!s.finishedAt || s.status === 'done' || !!s.report?.summary)
+  const checkWork = r.cat === 'done' && state !== 'stopped' && (r.review || s.status === 'done' || !!s.report?.summary || !!s.preview?.trim())
   let primary = 'Открыть чат'
   let run = () => openSession(who.id)
   if (s.archived) { primary = 'Открыть чат'; run = () => openSession(s.id) }
@@ -286,15 +309,17 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   else if (state === 'auth') primary = 'Открыть вход'
   else if (state === 'interrupted') primary = 'Открыть чат'
   else if (r.cat === 'fail') primary = 'Открыть ошибку'
+  else if (s.orchestrationPlan?.nodes.some(n => n.state !== 'accepted')) { primary = 'Открыть план'; run = () => openPanel(s.id, 'overview') }
   else if (checkWork) { primary = r.review ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }
 
   const stateLabel = s.archived ? 'В архиве' : state === 'interrupted' ? 'Прервано'
     : state === 'error' ? who.errorKind === 'not_started' ? 'Сбой запуска' : 'Ошибка шага'
     : r.review ? 'На проверку' : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
-    : r.cat === 'run' && catOf(state) === 'you' ? 'Ждёт решения команды' : STATE_LABEL[state]
+    : r.cat === 'run' && catOf(state) === 'you' ? 'Ждёт решения команды' : statusText(who)
   const busy = r.kids.filter((x) => !x.archived && (catOf(sessionVisualState(x)) === 'run' || x.bgShells?.length)).length
+  const progress = teamProgress(r.kids, s.orchestrationPlan)
   const attention = r.kids.filter((x) => !x.archived && ['you', 'fail'].includes(catOf(sessionVisualState(x)))).length
-  const teamLabel = [`${r.finished}/${r.kids.length} готово`, busy > 0 && `${busy} в работе`, attention > 0 && `${attention} требуют внимания`].filter(Boolean).join(' · ')
+  const teamLabel = [progress.summary, busy > 0 && `В работе ${busy}`, attention > 0 && `Требуют внимания ${attention}`].filter(Boolean).join(' · ')
   const resume = (interrupted: boolean) => {
     const id = encodeURIComponent(who.id)
     openDialog({
@@ -358,17 +383,18 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
               : !title.endsWith(key) && <span className="ag-key mono">{key}</span>)}
           </div>
           <div className="ag-meta">
-            <span className="ag-state">{stateLabel}</span>
+            <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>
             <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
-            {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{who.title || who.id}</span>}
+            {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
             {s.queued > 0 && <span>В очереди {s.queued}</span>}
           </div>
         </div>
         <div className="ag-context">
-          {r.kids.length > 0 && <span className="ag-team-count" role="img" aria-label={`Исполнители: ${teamLabel}`} data-tip={teamLabel}>
-            <UsersRound aria-hidden /><span className="num">{r.finished}/{r.kids.length}</span> {busy > 0 ? `· ${busy} в работе` : 'готово'}
-          </span>}
-          {!r.kids.length && <Model session={s} />}
+          <span className="ag-identity">{s.role && <span>{ROLE[s.role]}</span>}<Model session={s} /></span>
+          {(r.kids.length > 0 || s.orchestrationPlan) && <button type="button" className="ag-team-count" onClick={toggleOpen}
+            aria-expanded={open} aria-label={`Команда: ${r.kids.length}. ${teamLabel}`}>
+            <UsersRound aria-hidden /><span>{teamLabel || `Исполнители: ${r.kids.length}`}</span>
+          </button>}
         </div>
         <time className="ag-time muted num" dateTime={new Date(who.lastActivityAt).toISOString()} data-tip={fullTime(who.lastActivityAt)}>{ago(who.lastActivityAt, now)}</time>
         <div className="ag-actions">
@@ -380,13 +406,13 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
       {detail && <div id={detailId} className="ag-detail" tabIndex={-1}>
         {detail.reply && [s, ...r.kids, ...r.related].map((x) => x.id === detail.reply && waitsForMe(x) ? <WaitingItem key={x.id} s={x} /> : null)}
         <div className="ag-detail-foot">
-          {!!r.kids.length && <Model session={s} />}
           <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => openPanel(s.id, 'changes')}><FolderGit2 aria-hidden />Файлы и изменения</button>
           {r.related.length > 0 && <details className="ag-related"><summary>Связанные чаты ({r.related.length})</summary>
             <ul>{r.related.map((x) => <li key={x.id}><button type="button" className="btn btn-sm btn-ghost" onClick={() => openSession(x.id)}>{agentWorkTitle(x.title)} <span className="muted">{project(x).name}</span></button></li>)}</ul>
           </details>}
         </div>
+        {s.orchestrationPlan && <PlanProgress plan={s.orchestrationPlan} />}
         {r.team.some((n) => !n.s.archived) && <section aria-label="Команда">
           <h3>Команда</h3>
           <TeamList nodes={r.team.filter((n) => !n.s.archived)} project={project} onReply={replyTo} />
@@ -401,19 +427,24 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
 }
 
 function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: LocationOf; onReply?: (id: string) => void }) {
+  const sessions = useThrottledStore(st => st.sessions, 300)
   const [limit, setLimit] = useState(TEAM_PAGE)
   return <>
     <ul className="ag-team">
       {nodes.slice(0, limit).map(({ s, depth }) => {
         const path = s.worktreePath ?? s.cwd
+        const name = workerName(s, workerPlan(s, sessions))
         return (
         <li key={s.id} className={`ag-member ag-depth-${Math.min(depth, 3)}`} data-depth={depth}>
           <StatusIcon session={s} />
           <div className="ag-member-main">
-            <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={s.title}>{agentWorkTitle(s.title)}</button>
+            <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={name.details}>{agentWorkTitle(name.primary)}</button>
+            {name.secondary && <span className="muted">{name.secondary}</span>}
             <div className="ag-meta">
               {s.role && <span>{ROLE[s.role]}</span>}
-              <span data-tip={path}>{s.branch || basename(path) || project(s).name}</span>
+              <button type="button" className="ag-workplace" data-tip={path} onClick={() => openWorktree(path)}>
+                {project(s).name}{s.worktreePath && basename(path) !== project(s).name && ` / ${basename(path)}`}{s.branch && ` · ${s.branch}`}
+              </button>
               <MemberStatus session={s} />
               <Model session={s} />
             </div>
@@ -429,5 +460,5 @@ function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: L
 
 function MemberStatus({ session }: { session: Session }) {
   const line = useStateLine(session)
-  return <span>{line || STATE_LABEL[sessionVisualState(session)]}</span>
+  return <span>{line || statusText(session)}</span>
 }

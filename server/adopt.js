@@ -1,5 +1,5 @@
 // CLI chats are ordinary chats: what the agent CLI recorded itself (server/history.js) becomes a harness chat session
-// (origin 'cli', externalSessionId = the record's session id), grouped like any chat and continued with --resume.
+// (origin 'cli', externalSessionId = the record's session id), without giving Harness the external provider lease.
 // Archived / deleted adopted chats are remembered in db.cliIgnored and never adopted again.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const HELPER_RUN = /\[harness\] (Ты — субагент|You are a (WORKER|REV
 /** A record of a helper the harness ran (a sticky `lastIndex` of the shared regex would skip the next record). */
 const isHelperRun = (text) => { HELPER_RUN.lastIndex = 0; return HELPER_RUN.test(text); };
 const SETTLE_MS = 15000; // after a harness turn the CLI may still write that turn into its record
-/** A chat of the agent CLI: continued with --resume, never given the harness preamble. */
+/** A chat whose provider is the external CLI. */
 export const CLI_ORIGIN = 'cli';
 const sha = (p) => createHash('sha256').update(p).digest('hex');
 const inside = (dir, p) => { const r = path.relative(dir, p); return !r.startsWith('..') && !path.isAbsolute(r); };
@@ -95,20 +95,21 @@ export function createAdopter({ config, store, sessions, history }) {
   /** The adopted chat follows its record: replaced before the first harness turn, appended after CLI-side activity. */
   function refresh(s, rec, msgs) {
     if ((rec.updatedAt || 0) <= (s.cliRecordAt || 0) || sessions.isRunning(s.id)) return false;
-    if (!s.cliImportedAt) {
-      sessions.importMessages(s.id, msgs);
-    } else if (s.cliSyncAfter) {
-      if (Date.now() < s.cliSyncAfter) return false; // the harness's own turn is still being recorded
-      sessions.update(s.id, { cliSyncAfter: null, cliRecordCount: rec.messages.length, cliRecordAt: rec.updatedAt });
-      return false; // those were the harness turns: nothing new from the CLI side
-    } else {
-      const fresh = msgs.filter((m) => Number(m.id.match(/^h_(\d+)_/)?.[1] ?? -1) >= (s.cliRecordCount || 0));
-      if (!fresh.length) return false;
-      sessions.importMessages(s.id, fresh, s.turnCount || 0);
-    }
-    // the CLI itself wrote this: the chat is read-only here for a while (sessions.cliLive)
-    sessions.update(s.id, { cliRecordAt: rec.updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null, lastActivityAt: Math.max(s.lastActivityAt || 0, rec.updatedAt || 0) });
-    return true;
+    if (s.cliSyncAfter && Date.now() < s.cliSyncAfter) return false;
+    if (!s.cliSyncAfter && rec.messages.length < (s.cliRecordCount ?? 0)) return false;
+    const cursor = s.cliSyncAfter ? rec.messages.length : (s.cliRecordCount ?? 0);
+    let service = false;
+    const fresh = msgs.filter((m) => {
+      if (Number(m.id.match(/^h_(\d+)_/)?.[1] ?? -1) < cursor) return false;
+      if (m.kind === 'user') service = HELPER_PROMPT.test(m.text.trim()) || HARNESS_BLOCK.test(m.text) || isHelperRun(m.text);
+      return !service;
+    });
+    if (fresh.length) sessions.importMessages(s.id, fresh, s.turnCount || 0);
+    sessions.update(s.id, { cliSyncedAt: Date.now(), cliRecordAt: rec.updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null, lastActivityAt: Math.max(s.lastActivityAt || 0, rec.updatedAt || 0) });
+    if (s.cliSyncAfter) sessions.update(s.id, { cliSyncAfter: null });
+    if (fresh.length) store.commitTranscript(s.id);
+    store.commitDb();
+    return !!fresh.length;
   }
 
   /** Records touched since `since` (the adoptDays window); `since` null reads every record ever written. */
@@ -120,7 +121,7 @@ export function createAdopter({ config, store, sessions, history }) {
   async function pass({ since = Date.now() - Number(config.history?.adoptDays ?? 14) * 86400000 } = {}) {
     if (config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
     const ignored = new Set(db.cliIgnored || []);
-    const owned = new Map(db.sessions.filter((s) => s.externalSessionId).map((s) => [s.externalSessionId, s]));
+    const owned = new Map(db.sessions.filter((s) => s.externalSessionId).map((s) => [JSON.stringify([s.agent, s.externalSessionId]), s]));
     const folders = await knownFolders();
     const records = recordFolders();
     let adopted = 0;
@@ -130,7 +131,7 @@ export function createAdopter({ config, store, sessions, history }) {
     for (const { agent, rec } of await recent(since)) {
       if (rec.raw || /\.runtime\.json$/i.test(rec.file) || ignored.has(rec.id)) continue;
       const msgs = historyMessages(rec, agent);
-      const own = owned.get(rec.id);
+      const own = owned.get(JSON.stringify([agent, rec.id]));
       // adopted before this fix: a helper's run shown as a CLI chat goes to the archive (still openable)
       if (own?.origin === 'cli' && !own.archived && isHelperRun(msgs.find((m) => m.kind === 'user')?.text ?? '')) { sessions.archive(own.id, true); continue; }
       // a chat already of this record — a harness chat opened from it in the UI, or one adopted before — is not adopted again
@@ -154,11 +155,9 @@ export function createAdopter({ config, store, sessions, history }) {
       const runOfHarness = !!cwd && inside(store.dataDir, cwd) && !records.some((d) => inside(d, cwd));
       if (!cwd || runOfHarness) cwd = await adoptableFolder(rec, msgs, records);
       if (!cwd) continue; // unknown folder, or a run of the harness itself
-      const s = await sessions.create({ kind: 'chat', agent, cwd, title: adoptedTitle(rec, msgs), origin: CLI_ORIGIN });
-      sessions.importMessages(s.id, msgs);
-      sessions.update(s.id, { createdAt: rec.startedAt || rec.updatedAt || s.createdAt, externalSessionId: rec.id, historyId: rec.id, lastActivityAt: rec.updatedAt || Date.now(), cliRecordAt: rec.updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null });
+      const { session: s, created } = await sessions.importCliRecord(agent, cwd, rec, msgs, adoptedTitle(rec, msgs));
       touched.set(s.id, rec.id);
-      adopted++;
+      if (created) adopted++;
     }
     // a chat deleted from the harness while its record stays is not a record of the person to adopt: the record is
     // remembered as ignored, so it never comes back as a «CLI chat» of the same or another folder

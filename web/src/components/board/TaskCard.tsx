@@ -4,7 +4,8 @@ import { PRIORITY } from '../../lib/format'
 import { pendingDeps, taskKey, trackerDiffers, unusualTargets } from '../../lib/tasks'
 import type { AgentInfo, Priority, Session, Task, Workspace } from '../../types'
 import { StatusIcon, statusText } from '../bits'
-import { dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import type { batchOwners } from '../../lib/taskBatch'
+import { PLAN_STATE, dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { useCurrentTool, useStateLine, useTurnStart } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { ago, normPath, plural } from '../../lib/format'
@@ -15,6 +16,7 @@ import { agentChip, chipStates, type ChipChat } from '../../lib/agentChip'
 import { tryApi } from '../../api'
 
 export interface BoardCtx {
+  owners: ReturnType<typeof batchOwners>
   byId: Map<string, Task>
   kids: Map<string, Task[]>
   sessions: Map<string, Session>
@@ -36,7 +38,8 @@ export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx:
   const kids = ctx.kids.get(task.id) ?? []
   const kidsDone = kids.filter((k) => k.status === 'done').length
   // a blocked task gets no hand-off button: its «блок: …» chip already says why
-  const canStart = (task.status === 'backlog' || task.status === 'todo') && session?.status !== 'running' && !waiting.length
+  const owner = ctx.owners.get(task.id)
+  const canStart = !owner && (task.status === 'backlog' || task.status === 'todo') && session?.status !== 'running' && !waiting.length
   const startRef = useRef<HTMLButtonElement>(null)
   const [starting, setStarting] = useState(false) // the same «Передать агенту» popover as in the task drawer
 
@@ -84,6 +87,8 @@ export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx:
           </span>
         )}
       </div>
+      {owner && <button type="button" className="btn btn-sm card-start" onPointerDown={stop} onKeyDown={stop}
+        onClick={e => { e.stopPropagation(); openSession(owner.session.id) }}>{PLAN_STATE[owner.state]} · К координатору</button>}
       {canStart && (
         <button
           type="button"

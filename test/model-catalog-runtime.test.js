@@ -14,7 +14,7 @@ const small = 'Wide-70B-128k';
 const large = 'Wide-70B-262k';
 const legacyAlias = 'New-35B-262k';
 
-async function setup(t, transport, { defaultId = undefined, configured = [], discovery = {} } = {}) {
+async function setup(t, transport, { defaultId = undefined, configured = [], discovery = {}, gradeSettings = {} } = {}) {
   const root = tmpDir();
   const stateFile = path.join(root, 'provider.json');
   const log = path.join(root, 'provider.ndjson');
@@ -26,7 +26,8 @@ async function setup(t, transport, { defaultId = undefined, configured = [], dis
     launcher: 'gigacode', command, node: process.execPath, cliEntry: fileURLToPath(new URL('./fixtures/model-catalog-agent.mjs', import.meta.url)),
     transport, approvalMode: 'default', approvalModes: ['default', 'plan'], model: defaultId ?? null, quickArgs: [],
     models: configured, modelsDiscovery: { prompt: '/models', maxAgeHours: 24, timeoutMs: 2000, ...discovery },
-    settings: { agents: { modelGrades: { default: defaultId ?? null, fast: old, explore: old } } },
+    settings: { agents: { modelGrades: { default: defaultId ?? old, fast: old, explore: old }, allowedGrades: ['default', 'fast', 'explore'],
+      modelGradeFallbacks: { default: [bare], fast: [bare], explore: [bare] }, ...gradeSettings } },
     env: { CATALOG_FIXTURE_STATE: stateFile, CATALOG_FIXTURE_LOG: log },
   } } });
   t.after(async () => { await h.close(); rmrf(root); });
@@ -45,6 +46,8 @@ async function setup(t, transport, { defaultId = undefined, configured = [], dis
   const done = (id, count = 1) => waitFor(async () => {
     const s = await session(id);
     const messages = await api('GET', `/api/sessions/${id}/messages`);
+    assert.ok(s.startRetryAt || !s.modelBlocked && s.status !== 'error', JSON.stringify({ status: s.status, blocked: s.modelBlocked, selection: s.modelSelection,
+      retry: s.startRetryAt, messages: messages.slice(-4).map(m => m.text), wire: requests().slice(-8) }));
     return s.status === 'idle' && messages.filter(m => m.kind === 'assistant').length >= count ? s : null;
   }, { what: 'fixture response' });
   return { h, root, set, api, open, get, session, requests, prompt, info, refresh, done };
@@ -82,7 +85,8 @@ test('a wire alias change is quiet and a missing assignment is announced once wi
 });
 
 test('ACP new/load publishes the latest catalogue, protects pinned queues and sends exact variant IDs', async t => {
-  const f = await setup(t, 'acp', { configured: [{ id: legacyAlias, context: '262k' }, { id: small, context: '128k' }] });
+  const f = await setup(t, 'acp', { configured: [{ id: legacyAlias, context: '262k' }, { id: small, context: '128k' }],
+    gradeSettings: { modelGrades: { default: null, fast: old, explore: old } } });
   const socket = new WebSocket(f.h.srv.url.replace('http:', 'ws:') + '/ws?token=' + f.h.srv.token);
   t.after(() => socket.close());
   const events = [];
@@ -102,18 +106,24 @@ test('ACP new/load publishes the latest catalogue, protects pinned queues and se
   await waitFor(() => f.requests().filter(r => r.method === 'session/new').length === 2, { what: 'older background request captured' });
   f.set([bare, small, large], bare);
   const fresh = await f.open({});
-  await f.prompt(fresh.id, 'default');
-  const completed = await f.done(fresh.id);
+  let completed;
+  let newest;
+  try {
+    await f.prompt(fresh.id, 'default');
+    completed = await f.done(fresh.id);
+    newest = (await f.info()).catalog;
+  } finally {
+    fs.writeFileSync(gate, '');
+    const observed = await slow;
+    if (newest) assert.equal(observed.catalog.revision, newest.revision, 'delayed old snapshot cannot win');
+  }
   assert.equal(completed.cliModel, bare);
   assert.equal(completed.contextLimit, 262000, 'only a deliberately configured alias can carry context');
   assert.equal((await f.info()).models.find(m => m.id === bare).contextSource, 'configured');
-  const newest = (await f.info()).catalog;
   assert.deepEqual(newest.change.added, [bare, small, large]);
   assert.deepEqual(newest.change.removed, [old]);
   assert.deepEqual(newest.change.affectedGrades.sort(), ['explore', 'fast']);
   assert.equal(newest.change.fallback, bare);
-  fs.writeFileSync(gate, '');
-  assert.equal((await slow).catalog.revision, newest.revision, 'delayed old snapshot cannot win');
   await waitFor(() => events.some(e => e.t === 'agent.models' && e.catalog.change?.id === newest.change.id), { what: 'catalog push' });
   assert.equal((await f.get()).notifications.filter(n => n.modelCatalog?.id === newest.change.id).length, 1);
   assert.equal((await f.info()).models.find(m => m.id === old).available, false);
@@ -149,8 +159,8 @@ test('ACP new/load publishes the latest catalogue, protects pinned queues and se
   await f.api('PATCH', `/api/sessions/${fresh.id}`, { includeDirs: [] });
   await f.prompt(fresh.id, 'complete-load');
   const loaded = await f.done(fresh.id, 3);
-  assert.equal(loaded.cliModel, 'Another-Model-9');
-  assert.equal(loaded.contextLimit, null, 'the previous configured window stays with its own model');
+  assert.equal(loaded.cliModel, bare, 'the reported provider default cannot replace the configured fallback');
+  assert.equal(loaded.contextLimit, 262000);
   assert.ok((await f.info()).models.some(m => m.id === 'Another-Model-9' && m.available));
   const change = (await f.info()).catalog.change.id;
   assert.equal((await f.refresh()).catalog.change.id, change);
@@ -166,7 +176,7 @@ test('headless retries a provably rejected default only once, or keeps the exact
   f.set([bare, small], bare);
   const sent = await f.prompt(chat.id, 'old-default');
   assert.equal((await f.done(chat.id, 2)).cliModel, bare);
-  assert.deepEqual(f.requests().filter(r => r.method === 'headless').map(r => r.argvModel), [old, old, null]);
+  assert.deepEqual(f.requests().filter(r => r.method === 'headless').map(r => r.argvModel), [old, old, bare]);
   assert.ok(f.requests().filter(r => r.method === 'discovery').every(r => r.argvModel === null));
   const user = (await f.api('GET', `/api/sessions/${chat.id}/messages`)).filter(m => m.clientMessageId === 'message-old-default');
   assert.equal(user.length, 1);
@@ -178,7 +188,9 @@ test('headless retries a provably rejected default only once, or keeps the exact
   const blocked = await f.prompt(chat.id, 'no-provider-default');
   await waitFor(async () => (await f.session(chat.id)).modelBlocked, { what: 'missing default hold' });
   assert.equal((await f.session(chat.id)).queue[0].id, blocked.receipt.id);
-  assert.equal((await f.refresh()).catalog.change.id, previous.catalog.change.id);
+  const invalidDiscovery = (await f.refresh()).catalog;
+  assert.equal(invalidDiscovery.at, previous.catalog.at);
+  assert.equal(invalidDiscovery.change?.id, previous.catalog.change?.id);
   assert.deepEqual((await f.info()).models, previous.models);
   const requests = f.requests().filter(r => r.method === 'headless').length;
   await f.prompt(chat.id, 'wait-for-choice');
@@ -198,7 +210,7 @@ test('headless retries a provably rejected default only once, or keeps the exact
       return session?.cliModel ? session : null;
     }, { what: 'role uses a live model' });
     assert.equal(launched.cliModel, bare);
-    assert.equal(f.requests().filter(row => row.method === 'headless').at(-1).argvModel, null);
+    assert.equal(f.requests().filter(row => row.method === 'headless').at(-1).argvModel, bare);
   }
 });
 
@@ -221,6 +233,132 @@ test('a warm ACP rejection after session/prompt is never replayed', async t => {
   await f.done(chat.id, 2);
   assert.equal(f.requests().filter(r => r.method === 'session/prompt').length, 3);
 });
+
+test('worker_start, worker_run, agent and retry stay inside configured grades when the caller pinned a different model', async t => {
+  const outside = 'Outside-77B';
+  const restricted = 'Restricted-10B';
+  const f = await setup(t, 'headless', { gradeSettings: { modelGrades: { default: old, review: restricted }, allowedGrades: ['default'],
+    modelGradeFallbacks: { default: [bare] } } });
+  f.set([old, bare, restricted, outside], outside);
+  await f.refresh();
+  const caller = await f.open({ model: outside });
+  await f.prompt(caller.id, 'user-picked');
+  assert.equal((await f.done(caller.id)).cliModel, outside);
+  const call = (tool, args) => f.h.api('POST', '/api/agent/' + tool, args, { 'x-harness-session': caller.id });
+  const count = (await f.get()).sessions.length;
+  for (const [tool, args] of [['worker_start', { spec: 'Read worker fixture' }], ['worker_run', { spec: 'Read sub-agent fixture', background: true }],
+    ['agent', { prompt: 'Read alias fixture', run_in_background: true }]]) {
+    for (const model of [outside, restricted, 'review']) {
+      const refused = await call(tool, { ...args, model });
+      assert.equal(refused.status, 409, `${tool}/${model}: ${JSON.stringify(refused.body)}`);
+    }
+  }
+  assert.equal((await f.get()).sessions.length, count);
+  let workerId;
+  for (const [tool, args] of [['worker_start', { spec: 'Read worker fixture' }], ['worker_run', { spec: 'Read sub-agent fixture', background: true }],
+    ['agent', { prompt: 'Read alias fixture', run_in_background: true }]]) {
+    const r = await call(tool, args);
+    assert.equal(r.status, 200, `${tool}: ${JSON.stringify(r.body)}`);
+    const id = r.body.sessionId ?? r.body.id;
+    if (tool === 'worker_start') workerId = id;
+    await waitFor(async () => (await f.session(id)).cliModel === old, { what: `${tool} configured model` });
+  }
+  await f.api('PATCH', `/api/sessions/${workerId}`, { model: outside });
+  await f.prompt(workerId, 'specific-worker-chat');
+  await waitFor(async () => {
+    const s = await f.session(workerId);
+    return s.cliModel === outside && !s.pid && s.status === 'idle';
+  }, { what: 'the explicit choice applies to that worker chat' });
+  await f.api('POST', `/api/sessions/${workerId}/stop`);
+  const retry = await call('worker_retry', { session_id: workerId });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.notEqual(retry.body.id, workerId);
+  await waitFor(async () => (await f.session(retry.body.id)).cliModel === old, { what: 'the replacement chat starts on the grade' });
+});
+
+test('fresh GigaCode automatic chat blocks when only an unauthorized provider default is available', async t => {
+  const f = await setup(t, 'headless', { gradeSettings: { allowedGrades: ['default'], modelGradeFallbacks: {} } });
+  f.set([large], large);
+  await f.refresh();
+  const chat = await f.open({});
+  const receipt = await f.prompt(chat.id, 'closed-pool');
+  await waitFor(async () => {
+    assert.equal(f.requests().filter(row => row.method === 'headless').length, 0, 'outside-pool provider default must never launch');
+    return (await f.session(chat.id)).modelBlocked;
+  }, { what: 'no authorized default' });
+  assert.equal((await f.session(chat.id)).queue[0].id, receipt.receipt.id);
+  assert.equal(f.requests().filter(row => row.method === 'headless').length, 0);
+});
+
+test('an ACP model quota uses the next available grade fallback after Retry-After with the same receipt', async t => {
+  const f = await setup(t, 'acp', { gradeSettings: { allowedGrades: ['default'], modelGradeFallbacks: { default: [small, bare] } } });
+  const chat = await f.open({});
+  f.set([old, bare, large], large, { refusals: { [old]: { message: 'The quota for the model was exhausted', retryAfter: '1' } } });
+  const sent = await f.prompt(chat.id, 'model-quota');
+  assert.equal((await f.done(chat.id)).cliModel, bare);
+  const prompts = f.requests().filter(r => r.method === 'session/prompt');
+  assert.deepEqual(prompts.map(r => r.model), [old, bare]);
+  assert.ok(prompts[1].at - prompts[0].at >= 1000, JSON.stringify(prompts));
+  const [message, ...duplicate] = (await f.api('GET', `/api/sessions/${chat.id}/messages`)).filter(m => m.clientMessageId === 'message-model-quota');
+  assert.equal(message.queueId, sent.receipt.id);
+  assert.deepEqual(duplicate, []);
+});
+
+test('exhausted ACP grade reserves leave the receipt queued without trying the provider default', async t => {
+  const f = await setup(t, 'acp');
+  const chat = await f.open({});
+  const refusal = { message: 'The quota for the model was exhausted' };
+  f.set([old, bare, large], large, { refusals: { [old]: refusal, [bare]: refusal } });
+  const sent = await f.prompt(chat.id, 'quota-exhausted');
+  const blocked = await waitFor(async () => {
+    const s = await f.session(chat.id);
+    assert.ok(s.status !== 'error' || s.modelBlocked || s.startRetryAt, JSON.stringify({ selection: s.modelSelection, wire: f.requests() }));
+    return s.modelBlocked && s;
+  }, { what: 'exhaustion blocks pending input' });
+  assert.equal(blocked.queue[0]?.id, sent.receipt.id);
+  assert.deepEqual(f.requests().filter(r => r.method === 'session/prompt').map(r => r.model), [old, bare]);
+  const receipt = await f.api('GET', `/api/sessions/${chat.id}/delivery/message-quota-exhausted`);
+  assert.equal(receipt.receipt.state, 'queued');
+});
+
+test('switching models during Retry-After retains the refused receipt and the next request boundary', async t => {
+  const f = await setup(t, 'acp');
+  f.set([old, bare, large], old, { refusals: { [old]: { message: 'The quota for the model was exhausted', retryAfter: '2' } } });
+  const chat = await f.open({});
+  const first = await f.prompt(chat.id, 'refused-request');
+  await waitFor(async () => (await f.session(chat.id)).startRetryAt > Date.now(), { what: 'provider cooldown scheduled' });
+  const later = await f.prompt(chat.id, 'separate-request');
+  await f.api('PATCH', `/api/sessions/${chat.id}`, { model: large });
+  assert.equal((await f.done(chat.id, 2)).cliModel, large);
+  const calls = f.requests().filter(row => row.method === 'session/prompt');
+  assert.deepEqual(calls.map(row => row.model), [old, large, large]);
+  assert.ok(calls[1].at - calls[0].at >= 2000, JSON.stringify(calls));
+  assert.match(calls[1].prompt, /refused-request/);
+  assert.doesNotMatch(calls[1].prompt, /separate-request/);
+  assert.match(calls[2].prompt, /separate-request/);
+  for (const [key, sent] of [['refused-request', first], ['separate-request', later]]) {
+    const done = await f.api('GET', `/api/sessions/${chat.id}/delivery/message-${key}`);
+    assert.equal(done.receipt.id, sent.receipt.id);
+    assert.equal(done.receipt.state, 'completed');
+  }
+  assert.equal((await f.session(chat.id)).startRetryAt, null);
+});
+
+for (const [label, refusal] of [['account throttle', { message: 'Account request limit exceeded' }],
+  ['account quota mentioning the model', { message: 'Account quota reached for the model' }],
+  ['model quota after a tool call', { message: 'The quota for the model was exhausted', effect: true }]]) {
+  test(`ACP ${label} cannot replay the prompt on another model`, async t => {
+    const f = await setup(t, 'acp');
+    const chat = await f.open({});
+    f.set([old, bare], old, { refusals: { [old]: refusal } });
+    await f.prompt(chat.id, label.replaceAll(' ', '-'));
+    const route = `/api/sessions/${chat.id}/messages`;
+    const delivery = await waitFor(async () => (await f.api('GET', route)).find(m => m.kind === 'user' && m.deliveryState === 'unknown_delivery'),
+      { what: 'unsafe replay held by the ACP recovery gate' });
+    assert.ok(delivery.queueId);
+    assert.deepEqual(f.requests().filter(r => r.method === 'session/prompt').map(r => r.model), [old]);
+  });
+}
 
 test('real turns share headless refresh in flight and warm ACP checks its TTL without a discovery prompt', async t => {
   const guard = process.env.HARNESS_TEST_NO_REAL_CLI;
@@ -258,4 +396,31 @@ test('real ACP catalogue reports unsuffixed Qwen IDs without a measured window s
   assert.ok(snapshot.models.some(m => m.id === 'Qwen3.8-Flash-Next'));
   assert.ok(snapshot.models.some(m => m.id === 'Qwen4-35B'));
   assert.ok(snapshot.models.every(m => m.context === undefined));
+  const catalog = createModelCatalog({ config: { agents: { fixture: { launcher: 'mock' } } }, store: { db: { agentMeta: {} }, save() {} } });
+  assert.equal(catalog.observe('fixture', 'new')(source.models), true);
+  for (const model of catalog.merged('fixture')) {
+    assert.equal(model.available, true);
+    assert.deepEqual(model.load, { level: 'unknown', source: null, at: null, expiresAt: null });
+    assert.equal(model.contextWindow, undefined);
+  }
+});
+
+test('one catalogue refresh coalesces requests without changing a pinned model or inventing load', async t => {
+  const f = await setup(t, 'headless');
+  const chat = await f.open({ model: old });
+  f.set([old, bare, large], old, { delayDiscovery: 200 });
+  const [first, second] = await Promise.all([f.refresh(), f.refresh()]);
+  assert.equal(first.catalog.revision, second.catalog.revision);
+  assert.deepEqual(f.requests().map(row => row.method), ['discovery']);
+  const items = Object.fromEntries((await f.info()).models.map(model => [model.id, model]));
+  for (const id of [old, bare, large]) {
+    assert.deepEqual(items[id].load, { level: 'unknown', source: null, at: null, expiresAt: null });
+  }
+  assert.equal(items[large].available, true);
+  assert.equal((await f.session(chat.id)).model, old);
+  assert.equal((await f.session(chat.id)).cliModel ?? null, null);
+  f.set([old, bare, large], old, { badDiscovery: true });
+  await f.refresh();
+  assert.equal((await f.info()).models.find(model => model.id === old).load.at, items[old].load.at, 'a failed refresh cannot manufacture an observation');
+  assert.equal((await f.session(chat.id)).model, old);
 });

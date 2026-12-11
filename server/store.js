@@ -18,55 +18,168 @@ const BAK_EVERY_MS = 10000; // the .bak is the last good copy, refreshed at most
 const bakAt = new Map(); // file -> last backup time
 
 export function writeAtomic(file, data, backup = false, strict = false) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data);
-  if (backup && Date.now() - (bakAt.get(file) || 0) >= BAK_EVERY_MS) {
-    try {
-      fs.copyFileSync(file, `${file}.bak`);
-      bakAt.set(file, Date.now());
-    } catch {}
-  }
+  const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let owned = false;
   try {
+    const fd = fs.openSync(tmp, 'wx');
+    owned = true;
+    try {
+      fs.writeFileSync(fd, data);
+      if (strict) fs.fsyncSync(fd);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch {}
+      throw error;
+    }
+    fs.closeSync(fd);
+    if (backup && Date.now() - (bakAt.get(file) || 0) >= BAK_EVERY_MS) {
+      const stagedBackup = tmp + '.bak';
+      try {
+        if (fs.existsSync(file)) {
+          fs.copyFileSync(file, stagedBackup, fs.constants.COPYFILE_EXCL);
+          let destination = file + '.bak';
+          if (typeof backup === 'function') {
+            try {
+              if (!backup(JSON.parse(fs.readFileSync(stagedBackup, 'utf8')))) throw new SyntaxError();
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) throw error;
+              destination = corruptCopyName(file);
+            }
+          }
+          fs.renameSync(stagedBackup, destination);
+          if (destination === file + '.bak') bakAt.set(file, Date.now());
+        }
+      } finally { fs.rmSync(stagedBackup, { force: true }); }
+    }
     fs.renameSync(tmp, file);
   } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e; // keep the previous complete file; flush retries a sharing violation
+    if (owned) try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
   }
 }
 
-/** JSON of a file; a corrupt one (not a missing one) is set aside as .corrupt-<ts> and its .bak used, reported via onRestore. */
-function readJson(file, fallback, onRestore = () => {}) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    if (e.code === 'ENOENT') return fallback;
-    console.error(`[store] cannot read ${file}: ${e.message}`);
-    try {
-      const data = JSON.parse(fs.readFileSync(`${file}.bak`, 'utf8'));
-      try { fs.renameSync(file, `${file}.corrupt-${Date.now()}`); } catch {}
-      onRestore(file);
-      return data;
-    } catch {
-      return fallback;
+export function atomicContentChanged(file, data) {
+  try { return fs.readFileSync(file, 'utf8') !== data; }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return true;
+  }
+}
+
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const rows = value => Array.isArray(value) && value.every(object);
+const corruptCopyName = file => `${file}.corrupt-${Date.now()}-${randomBytes(4).toString('hex')}`;
+
+function validDb(db) {
+  const lists = ['tasks', 'workspaces', 'sessions', 'notifications'];
+  const maps = ['seq', 'agentMeta', 'deliveryBySession'];
+  return object(db) && [...lists, ...maps].some(key => key in db)
+    && lists.every(key => !(key in db) || rows(db[key]))
+    && maps.every(key => !(key in db) || object(db[key]))
+    && (db.sessions ?? []).every(s => !('queue' in s) || rows(s.queue))
+    && Object.values(db.deliveryBySession ?? {}).every(receipts => object(receipts) && Object.values(receipts).every(object));
+}
+
+function readJson(file, fallback, valid, onRestore) {
+  function read(name) {
+    const raw = fs.readFileSync(name, 'utf8');
+    const value = JSON.parse(raw);
+    if (!valid(value)) throw new SyntaxError('Некорректная структура данных');
+    return { value, raw };
+  }
+  try { return read(file).value; }
+  catch (primary) {
+    if (primary.code !== 'ENOENT' && !(primary instanceof SyntaxError)) throw primary;
+    let backup;
+    try { backup = read(file + '.bak'); }
+    catch (error) {
+      if (primary.code === 'ENOENT' && error.code === 'ENOENT') return fallback();
+      throw new Error(`Не удалось восстановить ${file} из .bak (${primary.code ?? primary.name}, ${error.code ?? error.name})`, { cause: error });
     }
+    if (primary.code !== 'ENOENT') {
+      fs.copyFileSync(file, corruptCopyName(file), fs.constants.COPYFILE_EXCL);
+    }
+    writeAtomic(file, backup.raw, false, true);
+    onRestore(file);
+    return backup.value;
   }
 }
 
-export function createStore(dataDir) {
+// A nonempty directory cannot replace another nonempty directory. A dead owner's unique
+// tombstone stays nonempty so two concurrent recoveries cannot rename the successor away.
+const localClaims = new Set();
+function claimWriter(dataDir, staleClaim) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const active = path.join(dataDir, '.store-writer');
+  const id = `${process.pid}-${Date.now()}-${randomBytes(12).toString('hex')}`;
+  const candidate = path.join(dataDir, '.store-claim-' + id);
+  fs.mkdirSync(candidate);
+  function cleanup() {
+    fs.rmSync(path.join(candidate, id), { force: true });
+    fs.rmdirSync(candidate);
+  }
+  try {
+    fs.writeFileSync(path.join(candidate, id), '', { flag: 'wx' });
+    for (let attempt = 0; ; attempt++) {
+      try { fs.renameSync(candidate, active); break; }
+      catch (error) {
+        if (attempt >= 8 || !['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+        let entries;
+        try { entries = fs.readdirSync(active); }
+        catch (readError) { if (readError.code === 'ENOENT') continue; throw readError; }
+        const [owner] = entries;
+        const match = /^(\d+)-(\d+)-[0-9a-f]{24}$/.exec(owner);
+        if (entries.length !== 1 || !match) throw error;
+        const pid = Number(match[1]);
+        let alive = localClaims.has(owner);
+        if (pid !== process.pid) {
+          try { process.kill(pid, 0); alive = true; }
+          catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
+        }
+        if (alive && owner !== staleClaim) throw Object.assign(new Error(`Каталог данных занят процессом ${pid}: ${dataDir}`),
+          { code: 'ELOCKED', claim: owner, ownerPid: pid, claimedAt: Number(match[2]) });
+        const tombstone = path.join(dataDir, '.store-dead-' + owner);
+        try { fs.renameSync(active, tombstone); }
+        catch (move) {
+          if (move.code !== 'ENOENT' && !fs.existsSync(tombstone)) throw move;
+        }
+      }
+    }
+  } catch (error) { cleanup(); throw error; }
+  localClaims.add(id);
+  return () => {
+    fs.renameSync(active, candidate);
+    localClaims.delete(id);
+    cleanup();
+  };
+}
+
+export function createStore(dataDir, staleClaim) {
+  const release = claimWriter(dataDir, staleClaim);
+  try { return openStore(dataDir, release); }
+  catch (error) { release(); throw error; }
+}
+
+function openStore(dataDir, release) {
   for (const d of ['transcripts', 'terms', 'runs']) fs.mkdirSync(path.join(dataDir, d), { recursive: true });
   const dbFile = path.join(dataDir, 'db.json');
+  const tokenFile = path.join(dataDir, 'token');
+  function newDb() {
+    const remnants = fs.readdirSync(dataDir).some(name => name.startsWith('db.json.'));
+    const history = fs.existsSync(tokenFile) && ['transcripts', 'runs', 'terms'].some(dir => fs.readdirSync(path.join(dataDir, dir)).length);
+    if (remnants || history) throw new Error(`Отсутствуют ${dbFile} и .bak, но остались файлы хранилища`);
+    return {};
+  }
   const restored = [];
-  const db = { seq: { task: 0 }, tasks: [], workspaces: [], sessions: [], notifications: [], agentMeta: {}, ...readJson(dbFile, {}, (f) => restored.push(f)) };
+  const db = { seq: { task: 0 }, tasks: [], workspaces: [], sessions: [], notifications: [], agentMeta: {}, ...readJson(dbFile, newDb, validDb, (f) => restored.push(f)) };
   let onNotice = null;
   /** A notification about a restored file (db.notifications + the live channel once index.js connects it). */
   function restoredNotice(file) {
-    const n = { id: `n_${randomBytes(4).toString('hex')}`, at: Date.now(), read: false, kind: 'error', sessionId: null, taskId: null, text: `${path.basename(file)} был повреждён — восстановлено из резервной копии` };
+    const n = { id: `n_${randomBytes(4).toString('hex')}`, at: Date.now(), read: false, kind: 'error', sessionId: null, taskId: null, text: `${path.basename(file)} — восстановлено из резервной копии` };
     db.notifications.push(n);
     mark('db');
     onNotice?.(n);
   }
 
-  const tokenFile = path.join(dataDir, 'token');
   let token = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '';
   if (!token) {
     token = randomBytes(24).toString('hex');
@@ -96,8 +209,19 @@ export function createStore(dataDir) {
   const termSize = new Map(); // sid -> chars in the log file
   let dbAt = 0;
 
+  function finishSnapshot(sid) {
+    const transcript = transcripts.get(sid);
+    const journal = journalOf(sid);
+    if (transcript.needsSnapshot && fs.existsSync(journal)) fs.renameSync(journal, corruptCopyName(journal));
+    else fs.rmSync(journal, { force: true });
+    transcript.needsSeparator = false;
+    transcript.needsSnapshot = false;
+    journalSize.delete(sid);
+  }
+
   /** Cheap writes (timer): journals and appends; `full` (turn end, exit, signals): every file whole, journals folded in. */
-  function flush(full = true) {
+  function flush(full = true, durable = false) {
+    if (closed) return;
     clearTimeout(timer);
     timer = null;
     let failed = false;
@@ -116,11 +240,13 @@ export function createStore(dataDir) {
           later = true;
           continue;
         }
-        if (kind === 't' && !full && fs.existsSync(file) && (journalSize.get(sid) || 0) < JOURNAL_MAX) {
+        if (kind === 't' && !full && !transcripts.get(sid).needsSnapshot && fs.existsSync(file) && (journalSize.get(sid) || 0) < JOURNAL_MAX) {
           const transcript = transcripts.get(sid);
           const separator = transcript.needsSeparator ? '\n' : '';
           const lines = separator + [...(changed.get(sid)?.values() ?? [])].map((m) => `${transcript.record(m)}\n`).join('');
+          transcript.needsSnapshot = true; // a partial append on failure must be compacted before the next append
           fs.appendFileSync(journalOf(sid), lines);
+          transcript.needsSnapshot = false;
           transcript.needsSeparator = false;
           journalSize.set(sid, (journalSize.get(sid) || 0) + Buffer.byteLength(lines));
         } else if (kind === 'term' && !full && fs.existsSync(file) && (termSize.get(sid) || 0) + (termTail.get(sid) || '').length < TERM_LOG_MAX * 2) {
@@ -128,12 +254,9 @@ export function createStore(dataDir) {
           termSize.set(sid, (termSize.get(sid) || 0) + (termTail.get(sid) || '').length);
         } else {
           const text = data();
-          writeAtomic(file, text, kind !== 'term');
-          if (kind === 't') {
-            fs.rmSync(journalOf(sid), { force: true });
-            transcripts.get(sid).needsSeparator = false;
-            journalSize.delete(sid);
-          }
+          const backup = key === 'db' ? validDb : kind === 't' && Transcript.validSnapshot;
+          writeAtomic(file, text, backup, durable);
+          if (kind === 't') finishSnapshot(sid);
           if (kind === 'term') termSize.set(sid, text.length);
           if (key === 'db') dbAt = Date.now();
         }
@@ -141,11 +264,12 @@ export function createStore(dataDir) {
         if (kind === 'term') termTail.delete(sid);
         dirty.delete(key);
       } catch (e) {
+        dirty.add(key);
         failed = true; // stays dirty (e.g. an antivirus holds the file): written on the retry
         console.error(`[store] write ${file} failed: ${e.message}`);
       }
     }
-    if ((failed || later) && !closed) timer = setTimeout(() => flush(false), failed ? RETRY_MS : DB_EVERY_MS);
+    if ((failed || later) && !closed) timer = setTimeout(() => flush(false), failed ? RETRY_MS : DEBOUNCE_MS);
     evict();
   }
 
@@ -155,13 +279,23 @@ export function createStore(dataDir) {
     timer ||= setTimeout(() => flush(false), DEBOUNCE_MS);
   }
 
+  function checkpoint() {
+    flush(true, true);
+    if (dirty.size) throw new Error('Не удалось сохранить данные: ' + [...dirty].join(', '));
+  }
+
   let keepLoaded = () => false; // sessions.js: a transcript with a running turn is never evicted
   function getTranscript(sid) {
+    if (closed) return transcripts.get(sid) ?? new Transcript([], '');
     let transcript = transcripts.get(sid);
     if (transcript) {
       transcripts.delete(sid); // Map order = least recently used first
     } else {
-      const snapshot = readJson(path.join(dataDir, 'transcripts', `${sid}.json`), [], restoredNotice);
+      const file = path.join(dataDir, 'transcripts', `${sid}.json`);
+      const snapshot = readJson(file, () => {
+        if (fs.existsSync(journalOf(sid))) throw new Error(`Отсутствуют ${file} и .bak, но остался журнал`);
+        return [];
+      }, Transcript.validSnapshot, restoredNotice);
       let journal = '';
       try { journal = fs.readFileSync(journalOf(sid), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       transcript = new Transcript(snapshot, journal);
@@ -183,9 +317,18 @@ export function createStore(dataDir) {
     }
   }
 
-  const onExit = () => flush(true);
+  const onExit = () => { flush(true); closed = true; release(); };
   process.on('exit', onExit);
   for (const f of restored) restoredNotice(f);
+
+  function discard() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    timer = null;
+    process.off('exit', onExit);
+    release();
+  }
 
   return {
     db,
@@ -193,17 +336,18 @@ export function createStore(dataDir) {
     dataDir,
     save: () => mark('db'),
     commitDb() {
-      writeAtomic(dbFile, JSON.stringify(db), true, true);
+      if (closed) return;
+      writeAtomic(dbFile, JSON.stringify(db), validDb, true);
       dbAt = Date.now();
       dirty.delete('db');
     },
     commitTranscript(sid, compare) {
+      if (closed) return;
       const transcript = getTranscript(sid);
       if (compare) transcript.sort(compare);
       const file = path.join(dataDir, 'transcripts', `${sid}.json`);
-      writeAtomic(file, transcript.snapshot(), true, true);
-      fs.rmSync(journalOf(sid), { force: true });
-      journalSize.delete(sid);
+      writeAtomic(file, transcript.snapshot(), Transcript.validSnapshot, true);
+      finishSnapshot(sid);
       changed.delete(sid);
       dirty.delete(`t:${sid}`);
     },
@@ -211,6 +355,8 @@ export function createStore(dataDir) {
     set keepLoaded(fn) { keepLoaded = fn; },
     loadedTranscripts: () => transcripts.size,
     flush: () => flush(true),
+    checkpoint,
+    discard,
     messages: (sid) => getTranscript(sid).messages,
     resumeTerms(sid) {
       const terms = resumeIndex.get(sid) ?? resumeRequirements(getTranscript(sid).messages);
@@ -221,6 +367,7 @@ export function createStore(dataDir) {
     },
     messageIndex: (sid, id) => getTranscript(sid).entries.get(id)?.index ?? -1,
     putMessage(sid, msg) {
+      if (closed) return msg;
       if (msg.kind === 'user' || msg.kind === 'question') resumeIndex.delete(sid);
       getTranscript(sid).put(msg);
       if (!changed.has(sid)) changed.set(sid, new Map());
@@ -250,6 +397,7 @@ export function createStore(dataDir) {
       return dir;
     },
     removeSessionFiles(sid) {
+      if (closed) return;
       resumeIndex.delete(sid);
       transcripts.delete(sid);
       termLogs.delete(sid);
@@ -265,11 +413,9 @@ export function createStore(dataDir) {
       fs.rmSync(path.join(dataDir, 'terms', `${sid}.log`), { force: true });
     },
     close() {
-      flush();
-      closed = true;
-      clearTimeout(timer);
-      timer = null;
-      process.off('exit', onExit);
+      if (closed) return;
+      checkpoint();
+      discard();
     },
   };
 }

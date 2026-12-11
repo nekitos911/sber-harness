@@ -30,7 +30,7 @@
   --primary-ink: #161616;
   --signal: #6aa7f5;      /* links, focus, "waiting for you" */
   --signal-soft: rgba(106, 167, 245, 0.14);
-  --focus: rgba(106, 167, 245, 0.75);
+  --focus: var(--signal);
 
   --lamp-run: #f0a33a;    /* working */
   --lamp-wait: #6aa7f5;   /* waiting for input */
@@ -59,7 +59,7 @@
   --syn-keyword: #c792ea;
   --syn-string: #a5d6a7;
   --syn-number: #f5b97a;
-  --syn-comment: #6a6a6a;
+  --syn-comment: var(--ink-3);
   --syn-fn: #82b1ff;
   --syn-type: #72d0c4;
   --syn-prop: #d6d6d6;
@@ -84,6 +84,8 @@
   --h-ctl-xs: 22px;       /* compact, in-row action */
   --h-ctl-sm: 24px;
   --h-ctl-lg: 32px;
+  --selected-bg: var(--deck-3);
+  --selected-text: var(--ink);
   --control-selected: var(--primary);
   --control-selected-ink: var(--primary-ink);
   --control-edge: var(--ink-4);
@@ -143,7 +145,7 @@
   --primary-ink: #ffffff;
   --signal: #2a64c0;      /* 5.7:1 on white, 5.0:1 on signal-soft */
   --signal-soft: rgba(42, 100, 192, 0.1);
-  --focus: rgba(42, 100, 192, 0.65);
+  --focus: var(--signal);
 
   --lamp-run: #9a5a00;    /* amber dark enough for text: 5.5:1 */
   --lamp-wait: #2a64c0;
@@ -172,7 +174,7 @@
   --syn-keyword: #8a3fd1;
   --syn-string: #2e7d32;
   --syn-number: #b5560f;
-  --syn-comment: #8e8e8e;
+  --syn-comment: var(--ink-3);
   --syn-fn: #2559c7;
   --syn-type: #0b7d73;
   --syn-prop: #2a2a2a;
@@ -186,4 +188,10 @@
   --shadow-pop: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 2px 4px rgba(0, 0, 0, 0.05), 0 12px 28px rgba(0, 0, 0, 0.12);
   --shadow-lift: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 8px 20px rgba(0, 0, 0, 0.14);
   --scrim: rgba(0, 0, 0, 0.25);
+}
+
+@media (forced-colors: active) {
+  :root { --selected-bg: Highlight; --selected-text: HighlightText; --focus: Highlight; }
+  :is(.tab[data-active], .tree-sess[aria-current="true"], .nav-item[aria-current="page"],
+    .wpanel-tab[aria-selected="true"], .segmented button[aria-checked="true"]) { forced-color-adjust: none; }
 }

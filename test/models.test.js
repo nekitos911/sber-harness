@@ -45,8 +45,8 @@ test('current model: the row /models marks with *', () => {
   assert.equal(parseCurrentModel('| Qwen3.8-Flash-Next-262k | 262k |'), null);
 });
 
-test('sub-agent model by grade: role grade, an explicit grade or id, a gone model is a note and the default', () => {
-  const agentCfg = { settings: { agents: { modelGrades: GRADED } } };
+test('sub-agent model uses allowed grades and ordered configured fallbacks', () => {
+  const agentCfg = { settings: { agents: { modelGrades: GRADED, allowedGrades: Object.keys(GRADED) } } };
   const known = new Set(IDS);
   const pick = (o) => resolveSubagentModel({ agentCfg, known, ...o });
 
@@ -54,8 +54,7 @@ test('sub-agent model by grade: role grade, an explicit grade or id, a gone mode
   assert.deepEqual(pick({ grade: 'review' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
   assert.deepEqual(pick({ grade: 'explore' }), { model: 'Qwen-Demo-4', grade: 'explore', note: null });
   // a caller's model is matched against the catalogue like any other id: the suffix is not part of the model
-  assert.deepEqual(pick({ fallback: 'DeepSeek-V4.1-Flash-1017-262k' }), { model: 'DeepSeek-V4.1-Flash-1017', grade: null, note: null });
-  // no role and no model of the caller: a grade that is there, else none (the CLI default) — still a start
+  assert.deepEqual(pick({ fallback: 'DeepSeek-V4.1-Flash-1017-262k' }), { model: 'DeepSeek-V4.1-Flash-1017', grade: 'default', note: null });
   assert.deepEqual(pick({}), { model: 'DeepSeek-V4.1-Flash-1017', grade: 'default', note: null });
   const noDefault = { settings: { agents: { modelGrades: { review: 'GLM-5.3-Flash-262k' } } } };
   assert.deepEqual(resolveSubagentModel({ agentCfg: noDefault, known, fallback: 'Model-From-The-Caller-262k' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
@@ -63,37 +62,39 @@ test('sub-agent model by grade: role grade, an explicit grade or id, a gone mode
 
   // the config id without the context suffix takes the catalogue's own spelling
   assert.deepEqual(pick({ wanted: 'fast' }), { model: 'Qwen-Demo-4', grade: 'fast', note: null });
-  // an explicit id is matched with or without the suffix, an unknown one is passed as typed
+  // An ID requested by an agent still has to resolve to an allowed assignment.
   assert.equal(pick({ wanted: 'glm-5.3-flash' }).model, 'GLM-5.3-Flash');
-  assert.equal(pick({ wanted: 'Some-New-Model-262k' }).model, 'Some-New-Model-262k');
+  assert.throws(() => pick({ wanted: 'Some-New-Model-262k' }), { status: 409 });
   // «inherit» is not an id: the sub-agent keeps its own model, same as with nothing asked — the CLI dies on such an argv
   // («The selected model 'inherit' is not present in the current backend catalogue»)
   assert.deepEqual(pick({ wanted: 'inherit', grade: 'review' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
-  assert.deepEqual(pick({ wanted: 'Inherit', fallback: 'DeepSeek-V4.1-Flash-1017-262k' }), { model: 'DeepSeek-V4.1-Flash-1017', grade: null, note: null });
+  assert.deepEqual(pick({ wanted: 'Inherit', fallback: 'DeepSeek-V4.1-Flash-1017-262k' }), { model: 'DeepSeek-V4.1-Flash-1017', grade: 'default', note: null });
 
-  // a grade whose model left the catalogue: no model (the CLI default) plus a note naming the grade and the model, never an error
-  const gone = pick({ wanted: 'strong', known: new Set(['GLM-5.3-Flash-262k']) });
-  assert.equal(gone.model, null);
-  assert.equal(gone.note, 'Модель уровня «strong» (DeepSeek-V4.1-Flash-1017) не найдена в каталоге — запуск с моделью по умолчанию');
+  assert.throws(() => pick({ wanted: 'strong', known: new Set(['GLM-5.3-Flash-262k']) }), { status: 409 });
   // the catalogue changed under us: a role grade gone from it still starts the sub-agent on a grade that is there
   assert.deepEqual(pick({ grade: 'review', known: new Set(['Qwen-Demo-4']) }), { model: 'Qwen-Demo-4', grade: 'fast', note: null });
-  // Every configured model is gone: leave the CLI on its default.
-  assert.deepEqual(pick({ grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
-  assert.deepEqual(pick({ grade: 'review', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
-  const noGradesThere = { settings: { agents: { modelGrades: { review: 'Gone-A-262k', fast: 'Gone-B-262k' } } } };
-  assert.deepEqual(resolveSubagentModel({ agentCfg: noGradesThere, grade: 'review', fallback: 'Model-From-The-Caller-262k', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
-  assert.deepEqual(resolveSubagentModel({ agentCfg: noGradesThere, grade: 'review', known: new Set(['Brand-New-Model-262k']) }), { model: null, grade: null, note: null });
+  assert.throws(() => pick({ grade: 'review', fallback: 'Brand-New-Model-262k', known: new Set(['Brand-New-Model-262k']) }), { status: 409 });
+  assert.throws(() => resolveSubagentModel({ agentCfg: { launcher: 'gigacode' }, known }), { status: 409 });
+  const restricted = { launcher: 'gigacode', settings: { agents: { modelGrades: { ...GRADED, review: 'Missing-Model' },
+    allowedGrades: ['review'], modelGradeFallbacks: { review: ['Absent-Reserve', 'Qwen-Demo-4', 'GLM-5.3-Flash'] } } } };
+  assert.equal(resolveSubagentModel({ agentCfg: restricted, wanted: 'review', known }).model, 'Qwen-Demo-4');
+  assert.equal(resolveSubagentModel({ agentCfg: restricted, wanted: 'review', known: new Set(['GLM-5.3-Flash']) }).model, 'GLM-5.3-Flash');
+  assert.throws(() => resolveSubagentModel({ agentCfg: restricted, wanted: 'fast', known }), { status: 409 });
+  assert.throws(() => resolveSubagentModel({ agentCfg: restricted, wanted: GRADED.default, known }), { status: 409 });
+  const fallbackOnly = { launcher: 'gigacode', settings: { agents: { allowedGrades: ['middle'], modelGradeFallbacks: { middle: ['GLM-5.3-Flash'] } } } };
+  assert.equal(resolveSubagentModel({ agentCfg: fallbackOnly, wanted: 'middle', known }).model, 'GLM-5.3-Flash');
   // no discovery at all: nothing is called missing, grades resolve by their config
   assert.deepEqual(pick({ wanted: 'review', known: new Set() }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
 
   // the agent file's own `model:`: used while the catalogue has it; renamed away — the role grade and a note, not a dead id
-  assert.deepEqual(pick({ profileModel: 'glm-5.3-flash', grade: 'review' }), { model: 'GLM-5.3-Flash', grade: null, note: null });
+  assert.deepEqual(pick({ profileModel: 'glm-5.3-flash', grade: 'review' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
   assert.deepEqual(pick({ profileModel: 'review' }), { model: 'GLM-5.3-Flash', grade: 'review', note: null });
   const renamed = pick({ profileModel: 'Old-Model-1', grade: 'review' });
-  assert.deepEqual([renamed.model, renamed.grade, renamed.note], ['GLM-5.3-Flash', 'review', 'Модели «Old-Model-1» из файла агента нет в каталоге — запуск на GLM-5.3-Flash']);
-  // the caller's explicit choice still wins over the file; no catalogue — the file's id is trusted
+  assert.equal(renamed.model, 'GLM-5.3-Flash');
+  assert.equal(renamed.grade, 'review');
+  assert.match(renamed.note, /Old-Model-1/);
   assert.equal(pick({ wanted: 'fast', profileModel: 'Old-Model-1' }).model, 'Qwen-Demo-4');
-  assert.equal(pick({ profileModel: 'Old-Model-1', known: new Set() }).model, 'Old-Model-1');
+  assert.equal(pick({ profileModel: 'Old-Model-1', known: new Set() }).model, GRADED.default);
 
   // profiles by role: reviewers review, searchers fast, a read-only explorer explore, file workers fast, a plain one no role
   assert.equal(profileGrade({ name: 'java-reviewer' }), 'review');
@@ -118,12 +119,13 @@ test('discovery through the agent CLI, availability against config entries, grad
     // a renamed model stays in the config catalogue: shown greyed, never dropped; its label is kept
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'Old-Model-1-128k', label: 'Старая' }], modelGrades: { review: 'Old-Model-1-128k' } } } });
     const merged = (await h.api('GET', '/api/state')).body.agents.find((a) => a.id === 'mock').models;
-    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', available: false });
+    const unknownLoad = { level: 'unknown', source: null, at: null, expiresAt: null };
+    assert.deepEqual(merged[0], { id: 'Old-Model-1-128k', label: 'Старая', available: false, load: unknownLoad });
 
     // the catalogue names DeepSeek-V4.1-Flash-1017, the config the same id: one entry, no context invented
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'DeepSeek-V4.1-Flash-1017', label: 'DeepSeek' }] } } });
     const deduped = (await h.api('GET', '/api/state')).body.agents.find((a) => a.id === 'mock').models.filter((m) => /^deepseek/i.test(m.id));
-    assert.deepEqual(deduped, [{ id: 'DeepSeek-V4.1-Flash-1017', label: 'DeepSeek', available: true }]);
+    assert.deepEqual(deduped, [{ id: 'DeepSeek-V4.1-Flash-1017', label: 'DeepSeek', available: true, load: unknownLoad }]);
     await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ id: 'Old-Model-1-128k', label: 'Старая' }] } } });
     const info = (await h.api('GET', '/api/agents/mock/info')).body;
     assert.ok(info.catalog.at > 0 && info.catalog.error === null);
@@ -146,7 +148,7 @@ test('discovery through the agent CLI, availability against config entries, grad
   }
 });
 
-test('sub-agents by API: the model follows the profile grade, a gone grade model is a note, `strong` saves as a grade', async () => {
+test('sub-agents by API: role grades, missing models, configured fallback and persisted strong grade', async () => {
   const agentsDir = path.join(root, 'агенты');
   fs.mkdirSync(agentsDir, { recursive: true });
   const profile = (name, extra) => fs.writeFileSync(path.join(agentsDir, `${name}.md`), `---\nname: ${name}\n${extra}---\nТело профиля.\n`);
@@ -177,14 +179,17 @@ test('sub-agents by API: the model follows the profile grade, a gone grade model
     // an explicit id keeps the catalogue spelling; a context suffix is the same model
     assert.equal(await modelOf(await child({ profile: 'implementer', model: 'deepseek-v4.1-flash-1017', spec: '#done ок' })), 'DeepSeek-V4.1-Flash-1017');
 
-    // a grade with no model in the catalogue: the CLI default plus a note in the chat
+    // Missing grade blocks before any new worker exists.
     assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { modelGrades: { ...GRADED, review: 'Gone-Model-9-128k' } } } })).status, 200);
     await h.api('POST', '/api/agents/mock/models/refresh');
-    const sid = await child({ model: 'review', spec: '#done ок' });
-    assert.equal(await modelOf(sid), null);
-    const msgs = (await h.api('GET', `/api/sessions/${sid}/messages`)).body;
-    const note = msgs.find((m) => m.kind === 'system' && m.text.startsWith('Модель уровня'));
-    assert.match(note.text, /«review» \(Gone-Model-9-128k\) не найдена в каталоге — запуск с моделью по умолчанию/);
+    const count = (await h.api('GET', '/api/state')).body.sessions.length;
+    const refused = await h.api('POST', '/api/agent/worker_run', { model: 'review', spec: '#done ок' }, hdr);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal((await h.api('GET', '/api/state')).body.sessions.length, count);
+    assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: {
+      allowedGrades: ['review'], modelGradeFallbacks: { review: ['Qwen-Demo-4', 'GLM-5.3-Flash'] },
+    } } })).status, 200);
+    assert.equal(await modelOf(await child({ model: 'review', spec: '#done ок' })), 'Qwen-Demo-4');
   } finally {
     await h.close();
   }

@@ -26,7 +26,8 @@ function canShare(plan, node, other) {
 }
 
 export function validatePlan(nodes, workspaceExists) {
-  if (!Array.isArray(nodes) || !nodes.length || nodes.length > 24) fail(400, 'План должен содержать от 1 до 24 узлов');
+  if (!Array.isArray(nodes) || !nodes.length) fail(400, 'План должен содержать хотя бы один узел');
+  if (nodes.length > 50 && !nodes.every(node => node?.taskId)) fail(400, 'Для плана свыше 50 узлов привяжите существующие карточки');
   const ids = new Set();
   const cleaned = nodes.map((node) => {
     if (!node || !/^[a-zA-Z0-9_-]{1,48}$/.test(node.id ?? '') || ids.has(node.id)) fail(400, 'Нужен уникальный ID узла');
@@ -99,16 +100,10 @@ export function validatePlan(nodes, workspaceExists) {
     if (sources.length < 2 || sources.some((source) => source.kind || source.access !== 'write' || source.workspaceId !== node.workspaceId)) {
       fail(400, 'Узлу integration нужны минимум два узла записи из одного workspace');
     }
-    for (const [index, left] of sources.entries()) {
-      if (!left.writePaths) continue;
-      for (const right of sources.slice(index + 1).filter((source) => source.writePaths)) {
-        const priorWriters = cleaned.some((prior) => prior.access === 'write' && prior.workspaceId === node.workspaceId &&
-          (dependsOn(left, prior.id) || dependsOn(right, prior.id)));
-        if (priorWriters ||
-          left.writePaths.some((file) => right.writePaths.some((other) => overlaps(portableKey(file), portableKey(other))))) {
-          fail(409, `Узлы ${left.id} и ${right.id} не имеют независимых областей одного change`);
-        }
-      }
+    const scoped = sources.filter(source => source.writePaths);
+    if (scoped.length > 1 && scoped.some(source => cleaned.some(prior => prior.access === 'write' &&
+      prior.workspaceId === node.workspaceId && dependsOn(source, prior.id)))) {
+      fail(409, 'Параллельные источники интеграции должны начинаться с одной независимой базы');
     }
   }
   const taskIds = cleaned.map((node) => node.taskId).filter(Boolean);
@@ -116,16 +111,22 @@ export function validatePlan(nodes, workspaceExists) {
   return cleaned;
 }
 
-export function createScheduler({ records, save, allowedWorkspace, launch, canLaunch = () => true, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3, startPaused = false }) {
+export function createScheduler({ records, save, allowedWorkspace, launch, checkProfile = () => null, canLaunch = () => true, independentWriters = () => false, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3, startPaused = false }) {
   let draining;
   let wake = false;
   let lastStarted;
+  const launches = new Set();
   let paused = startPaused;
   const limit = (value) => typeof value === 'function' ? value() : value;
   const plans = () => Object.values(records);
   const dependency = (plan, id) => plan.nodes.find((node) => node.id === id);
   const slots = (plan) => plan.nodes.filter((node) => ACTIVE.has(node.state) && !parked(node)).length;
   const ownerPlan = (owner) => plans().find((plan) => plan.owner === owner);
+  const pendingNode = (owner, node) => {
+    const profileIssue = checkProfile(owner, node);
+    return profileIssue ? { ...node, state: 'blocked', reason: profileIssue.reason, profileIssue } : {
+      ...node, ...(node.kind === 'integration' && { integrationVersion: 2 }), state: 'pending' };
+  };
 
   function tick() {
     wake = true;
@@ -133,14 +134,20 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
     draining = Promise.resolve().then(async () => {
       while (wake) {
         wake = false;
-        const batch = [];
-        const current = plans();
+        let started = false;
+        const current = plans().filter(plan => !plan.settledAt);
         let available = limit(globalLimit) - current.reduce((sum, plan) => sum + slots(plan), 0);
         const offset = current.findIndex((plan) => plan.id === lastStarted) + 1;
         for (const plan of [...current.slice(offset), ...current.slice(0, offset)]) {
-          let allowed = Math.min(available, limit(runLimit) - slots(plan));
+          let allowed = Math.min(available, limit(runLimit) - slots(plan), current.length > 1 ? 1 : Infinity);
+          let waitsChanged = false;
+          const waiting = (node, reason) => {
+            if (node.waitReason === reason) return;
+            node.waitReason = reason;
+            waitsChanged = true;
+          };
           for (const node of plan.nodes) {
-            if (node.state !== 'pending') continue;
+            if (node.state !== 'pending' || node.clarification) continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
             if (deps.some((dep) => BLOCKED.has(dep.state) && !dep.unknown)) {
               node.state = 'blocked';
@@ -149,14 +156,21 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
               wake = true;
               continue;
             }
-            if (allowed <= 0 || !deps.every((dep) => dep.state === 'accepted')) continue;
+            if (!deps.every((dep) => dep.state === 'accepted')) { waiting(node, 'dependency'); continue; }
+            if (allowed <= 0) { waiting(node, 'slot'); continue; }
             const leases = node.access === 'write' ? plans().flatMap((run) => run.nodes
               .filter((other) => other.access === 'write' && (OWNS_ATTEMPT.has(other.state) || other.unknown ||
-                (other.writePaths || node.writePaths) && writerHeld(other)))
+                other !== node && writerHeld(other, node)))
               .map((other) => ({ run, other }))) : [];
-            if (leases.some(({ run, other }) => other.workspaceId === node.workspaceId && (run !== plan || !canShare(plan, node, other)))) continue;
             let permitted;
-            try { permitted = await canLaunch(node, deps, plan, leases); }
+            try {
+              const exclusive = leases.filter(({ run, other }) => other.workspaceId === node.workspaceId && (run !== plan || !canShare(plan, node, other)));
+              if (exclusive.length && !await independentWriters(node, exclusive)) {
+                waiting(node, 'writer');
+                continue;
+              }
+              permitted = await canLaunch(node, deps, plan, leases);
+            }
             catch (error) {
               if (plan.nodes.includes(node) && node.state === 'pending') {
                 node.state = 'blocked';
@@ -166,8 +180,10 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
               }
               continue;
             }
-            if (!permitted || !plan.nodes.includes(node) || node.state !== 'pending' ||
+            if (!plan.nodes.includes(node) || node.state !== 'pending' ||
               !node.dependencies.every((id) => dependency(plan, id)?.state === 'accepted')) continue;
+            if (!permitted) { waiting(node, 'admission'); continue; }
+            delete node.waitReason;
             node.attemptId = randomUUID();
             node.attemptRevision = plan.revision;
             node.state = 'dispatching';
@@ -175,7 +191,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
             allowed--;
             available--;
             lastStarted = plan.id;
-            batch.push(Promise.resolve().then(() => {
+            started = true;
+            const launching = Promise.resolve().then(() => {
               checkpoint();
               return launch(plan.owner, node, plan);
             }).then((sid) => {
@@ -190,10 +207,11 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
                 node.reason = error.message;
                 save(plan);
               }
-            }));
+            }).finally(() => { launches.delete(launching); tick(); });
+            launches.add(launching);
           }
+          if (waitsChanged) save(plan);
         }
-        await Promise.all(batch);
         for (const plan of plans()) {
           if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state) && !node.unknown)) {
             plan.settledAt = Date.now();
@@ -201,7 +219,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
             onSettled(plan);
           }
         }
-        if (batch.length) wake = true;
+        if (started && available > 0) wake = true;
       }
     }).finally(() => {
       draining = null;
@@ -210,13 +228,13 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
   }
 
   return {
-    submit(owner, input, baselines) {
+    submit(owner, input, baselines, targets) {
       const nodes = validatePlan(input, allowedWorkspace);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
       if (existing?.signature === signature) return existing;
       if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии');
-      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => ({ ...node, state: 'pending' })) };
+      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
       records[plan.id] = plan;
       try {
         checkpoint();
@@ -250,13 +268,52 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
         fail(409, 'Останови затронутые попытки и проверь неизвестные эффекты перед пересмотром');
       }
       const history = [...(plan.history ?? []), { revision: plan.revision, nodes: plan.nodes.filter((node) => affected.has(node.id)) }].slice(-8);
-      const fresh = nodes.map((node) => affected.has(node.id) ? { ...node, state: 'pending' } : dependency(plan, node.id));
+      const fresh = nodes.map(node => {
+        const old = dependency(plan, node.id);
+        if (!affected.has(node.id)) return old;
+        const sameCard = old?.taskId && old.workspaceId === node.workspaceId && node.access === 'write' && !node.kind;
+        return pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node);
+      });
+      const prior = { revision: plan.revision, nodes: plan.nodes, signature: plan.signature, history: plan.history,
+        baselines: plan.baselines, settledAt: plan.settledAt };
       Object.assign(plan, { revision: plan.revision + 1, nodes: fresh, signature, history, ...(baselines ? { baselines } : {}), settledAt: null });
+      try { checkpoint(); }
+      catch (error) { Object.assign(plan, prior); throw error; }
       save(plan);
       tick();
       return plan;
     },
     ownerPlan,
+    clarify(meta, input) {
+      const { plan, node } = this.assert(meta);
+      if (plan.clarifications?.[input.id]) return plan.clarifications[input.id];
+      const affected = new Set([node.id]);
+      for (let size = 0; size !== affected.size;) {
+        size = affected.size;
+        for (const candidate of plan.nodes) if (candidate.dependencies.some((id) => affected.has(id))) affected.add(candidate.id);
+      }
+      const previous = { revision: plan.revision, settledAt: plan.settledAt, clarifications: plan.clarifications };
+      const rows = plan.nodes.filter((candidate) => affected.has(candidate.id));
+      const snapshots = rows.map((candidate) => ({ state: candidate.state, evidence: candidate.evidence, reason: candidate.reason,
+        clarification: candidate.clarification, invalidatedEvidence: candidate.invalidatedEvidence }));
+      const event = { ...input, revision: plan.revision + 1, affected: [...affected] };
+      for (const candidate of rows) {
+        candidate.clarification = event.id;
+        if (candidate.evidence) candidate.invalidatedEvidence = candidate.evidence;
+        candidate.evidence = null;
+        if (candidate.state === 'accepted' || candidate.state === 'pending') candidate.state = 'blocked';
+        candidate.reason = 'Требования уточнены пользователем. Координатору нужно пересмотреть затронутые узлы.';
+      }
+      Object.assign(plan, { revision: event.revision, settledAt: null, clarifications: { ...plan.clarifications, [event.id]: event } });
+      try { checkpoint(); }
+      catch (error) {
+        Object.assign(plan, previous);
+        rows.forEach((candidate, index) => Object.assign(candidate, snapshots[index]));
+        throw error;
+      }
+      save(plan);
+      return event;
+    },
     get(planId, nodeId) {
       const plan = records[planId];
       const node = plan && dependency(plan, nodeId);
@@ -281,7 +338,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
       }
     },
     finishIntegration(plan, node, evidence) {
-      if (node.kind !== 'integration' || node.state !== 'dispatching' || records[plan.id] !== plan || !plan.nodes.includes(node)) {
+      if (node.kind !== 'integration' || node.state !== 'dispatching' || node.clarification ||
+          records[plan.id] !== plan || !plan.nodes.includes(node)) {
         fail(409, 'Попытка интеграции уже неактуальна');
       }
       Object.assign(node, { state: 'accepted', evidence });
@@ -296,6 +354,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
     },
     settle(meta) {
       const { plan, node } = this.assert(meta);
+      if (node.clarification && ['accepted', 'verifying'].includes(meta.outcome)) fail(409, 'Нужен пересмотр требований координатором');
       if (terminal.has(node.state)) return node;
       if (!['verifying', ...terminal].includes(meta.outcome)) fail(400, 'Неизвестный результат попытки');
       if (meta.outcome === 'cancelled' && node.recovery?.kind === 'unknown') node.unknown = true;
@@ -338,7 +397,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, canLa
     },
     wake: tick,
     async drain() {
-      while (draining) await draining;
+      while (draining || launches.size) await Promise.all([draining, ...launches]);
     },
   };
 }

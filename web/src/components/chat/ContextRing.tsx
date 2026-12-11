@@ -1,15 +1,20 @@
 import { useRef, useState } from 'react'
 import { useStore } from '../../store'
-import { tryApi } from '../../api'
 import { catalogModel } from '../../lib/models'
 import { deliver } from '../../lib/outbox'
 import { tokens } from '../../lib/format'
 import { normModels, useSettings } from '../../lib/agents'
 import type { Session } from '../../types'
 import { Button, Popover } from '../ui'
+import { ContextAnalysis } from './ContextAnalysis'
 
 const R = 7
 const C = 2 * Math.PI * R
+const whole = new Intl.NumberFormat('ru-RU')
+const windowSources = {
+  'context-command': 'Команда CLI', catalogue: 'Каталог CLI',
+  'catalogue-label': 'Имя в каталоге CLI', configured: 'Резерв модели', 'global-fallback': 'Общий резерв',
+}
 
 /**
  * How full the model's context window is: a small ring left of «Отправить» (neutral < 60 %, amber to 85 %, red above),
@@ -20,30 +25,29 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const [open, setOpen] = useState(false)
   const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [checking, setChecking] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
-  const used = session.context?.tokens
   const compress = agent?.compressCommand
   const ctx = session.context
+  const used = session.cliModel && ctx?.model && ctx.model !== session.cliModel ? undefined : ctx?.tokens
   // the chat's model, else what the CLI reported it runs, else the agent's default (a grade is not a model id)
   const modelId = session.cliModel || session.model || agent?.defaultModel || (grades.default && agent?.models?.some((m) => (typeof m === 'string' ? m : m.id) === grades.default) ? grades.default : null)
-  const limit = session.contextLimit
-  // a model whose window is unknown (not in its name, not in the catalogue): the tokens still show, without a share
-  const share = limit && used != null ? Math.min(1, used / limit) : null
-  const usedLabel = used == null ? '—' : tokens(used)
-  const pct = share == null ? null : Math.round(share * 100)
-  const level = share == null ? 'unknown' : share > 0.85 ? 'high' : share >= 0.6 ? 'mid' : 'low'
-  const hint = pct != null && limit ? `Контекст: ${pct}% (${usedLabel} из ${tokens(limit)})`
-    : used != null ? `Контекст: ${usedLabel} токенов, размер окна неизвестен` : 'Контекст: расход токенов пока неизвестен'
-  const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
   const model = catalogModel(modelId, normModels(agent?.models))
-  const checkWindow = async () => {
-    if (checking) return
-    setChecking(true)
-    try { await tryApi('GET', '/sessions/' + encodeURIComponent(session.id) + '/context') }
-    finally { setChecking(false) }
-  }
+  const sessionWindow = session.contextWindow?.model === (model?.id ?? modelId) ? session.contextWindow : null
+  const window = model?.available !== false ? sessionWindow ?? model?.contextWindow : null
+  const shownWindow = window ? window.displays?.nominal ?? (window.precision === 'approximate' ? tokens(window.limit) : whole.format(window.limit)) : null
+  const gauge = session.contextGauge
+  const gaugeUsed = gauge?.used ?? used
+  const usedLabel = gaugeUsed == null ? '—' : tokens(gaugeUsed)
+  const limitLabel = gauge?.limitDisplay ?? (gauge?.limit ? tokens(gauge.limit) : null)
+  const share = gauge?.percent == null ? null : Math.max(0, Math.min(1, gauge.percent / 100))
+  const pct = gauge?.percent == null ? null : Math.round(gauge.percent * 10) / 10
+  const basis = gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
+  const remaining = gauge?.remaining == null ? null : (gauge.basis === 'auto' ? 'До автосжатия' : 'Свободно в эффективном окне') + ' · ' + tokens(gauge.remaining)
+  const level = ({ hard: 'critical', auto: 'high', warn: 'mid', safe: 'low', unknown: 'unknown' } as const)[gauge?.level ?? 'unknown']
+  const hint = pct != null && limitLabel ? `Контекст${gauge?.estimated ? ' · оценка' : ''}: ${pct}% (${usedLabel}/${limitLabel}). ${basis}. ${remaining ?? ''}`
+    : `Контекст: ${usedLabel} токенов${shownWindow ? ', номинальное окно ' + shownWindow : ''}`
+  const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
   const sendCompress = async () => {
     if (!compress) return
     setBusy(true)
@@ -51,10 +55,11 @@ export function ContextRing({ session, running }: { session: Session; running: b
     try { await deliver(session.id, compress, 'queue') } finally { setBusy(false) }
   }
   const summary = <>
-    <div className="ctx-head"><strong>Контекст</strong><span className="num">{limit ? `${usedLabel}/${tokens(limit)}` : usedLabel}</span></div>
-    {pct != null && <div className="ctx-bar" data-level={level} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} aria-label="Заполнение контекста">
-      <span style={{ width: `${pct}%` }} />
+    <div className="ctx-head"><strong>Контекст{gauge?.estimated ? ' · оценка' : ''}</strong><span className="num">{pct != null ? `${usedLabel}/${limitLabel} · ${pct}%` : usedLabel}</span></div>
+    {pct != null && <div className="ctx-bar" data-level={level} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,pct)} aria-label={basis} aria-valuetext={hint}>
+      <span style={{ width: `${Math.min(100,pct)}%` }} />
     </div>}
+    {remaining && <small className="muted">{remaining} токенов</small>}
   </>
   return (
     <>
@@ -67,11 +72,13 @@ export function ContextRing({ session, running }: { session: Session; running: b
           {share != null && share > 0 && <circle cx="9" cy="9" r={R} className="ctx-fill" strokeDasharray={C} strokeDashoffset={C * (1 - share)} transform="rotate(-90 9 9)" />}
         </svg>
       </button>
-      {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}{!limit && <small>Размер окна неизвестен</small>}</div>}
+      {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}
+        {pct == null && <small>{window ? `Окно ${shownWindow}${window.stale ? ' · устарело' : ''}` : 'Размер окна неизвестен'}</small>}
+      </div>}
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}
-        {used == null && <span className="muted">Агент пока не сообщил расход токенов.</span>}
+        {used == null && <span className="muted">{gauge?.estimated ? 'До первого ответа API показана оценка CLI.' : 'Агент пока не сообщил расход токенов.'}</span>}
         <dl className="ctx-rows">
           {(turn.input !== undefined || turn.output !== undefined) && (
             <><dt>Последний ход</dt><dd className="num">
@@ -79,13 +86,17 @@ export function ContextRing({ session, running }: { session: Session; running: b
             </dd></>
           )}
           {session.tokensIn + session.tokensOut > 0 && <><dt>Всего в сессии</dt><dd className="num">вход {tokens(session.tokensIn)}, выход {tokens(session.tokensOut)}</dd></>}
-          <dt>Модель</dt><dd>{model?.label ?? modelId ?? 'Модель не определена'} · {limit ? `окно ${tokens(limit)}` : 'размер окна неизвестен'}</dd>
+          <dt>{session.cliModel ? 'Модель' : 'Выбрана'}</dt>
+          <dd>{model?.label && model.label !== modelId ? `${model.label} (${modelId})` : modelId ?? 'Не определена'}</dd>
+          <dt>Окно</dt><dd>{window ? `${shownWindow} · ${windowSources[window.source]}${window.stale ? ' · устарело' : ''}`
+            : 'CLI пока не сообщил размер'}</dd>
         </dl>
         {compress && (
           <Button size="sm" busy={busy} disabled={running || busy} onClick={() => void sendCompress()} tip={running ? 'Дождитесь конца хода' : `Отправить агенту ${compress}`}>Сжать контекст</Button>
         )}
-        {agent?.contextCommand && !limit && modelId && <Button size="sm" variant="ghost" busy={checking} disabled={checking}
-          onClick={() => void checkWindow()} tip={`Запросить ${agent.contextCommand} для выбранной модели`}>Узнать размер окна</Button>}
+        {open && agent?.contextCommand && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
+          sessionId={session.id} model={modelId} running={!!(running || session.stopping || session.archived || session.waitingFor || session.queued || session.interrupted || session.acpRecovery)}
+          requestInChat={() => { setOpen(false); void deliver(session.id, agent.contextCommand + ' detail', 'queue') }} />}
       </Popover>
     </>
   )

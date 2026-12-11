@@ -63,7 +63,7 @@ export function requestCloseTabs(cwd: string, keys: string[], onClosed?: () => v
 }
 
 /** Why delete / archive are off while GigaCode writes this chat in a terminal (the menus' tooltip, the toast). */
-export const CLI_LIVE_TIP = 'Этот чат сейчас ведёт GigaCode в терминале — удалить или убрать в архив можно, когда он закончит'
+export const CLI_LIVE_TIP = 'История внешнего CLI. Harness не подтвердил освобождение сессии.'
 
 /** «Переподключить MCP»: a new agent process (its MCP servers start again) on the same CLI session — context kept. */
 export function reconnectMcp(s: Pick<Session, 'id'>) {
@@ -114,7 +114,7 @@ export async function dismissSession(s: Session) {
  */
 export async function archiveSession(s: Session, archived = true, { stop = false } = {}): Promise<boolean> {
   const before = getState().sessions.find((x) => x.id === s.id) ?? s
-  if (archived && cliLive(before, Date.now())) { toast(CLI_LIVE_TIP, 'info'); return false }
+  if (archived && cliLive(before)) { toast(CLI_LIVE_TIP, 'info'); return false }
   if (archived && !stop && isLive(before)) { openDialog({ kind: 'session-archive', id: s.id }); return false }
   setState((st) => ({ sessions: st.sessions.map((x) => (x.id === s.id ? { ...x, archived } : x)) }))
   if (archived) closeSessionTab(s.id)
@@ -137,7 +137,7 @@ export async function archiveSession(s: Session, archived = true, { stop = false
 export async function archiveMany(list: Session[]) {
   let done = 0
   for (const s of list) {
-    if (cliLive(s, Date.now()) || isLive(s)) continue
+    if (cliLive(s) || isLive(s)) continue
     try {
       const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, { archived: true })
       if (!saved?.archived) continue
@@ -164,7 +164,7 @@ export function StopSessionButton({ sessionId, danger }: { sessionId: string; da
 
 /** Delete with its history. Called from the confirm dialog, so a working one is stopped by the server (?force=1). */
 export async function deleteSession(s: Session) {
-  if (cliLive(getState().sessions.find((x) => x.id === s.id) ?? s, Date.now())) { toast(CLI_LIVE_TIP, 'info'); return false }
+  if (cliLive(getState().sessions.find((x) => x.id === s.id) ?? s)) { toast(CLI_LIVE_TIP, 'info'); return false }
   if ((await tryApi<unknown>('DELETE', `/sessions/${encodeURIComponent(s.id)}?force=1`)) === undefined) return false
   closeSessionTab(s.id)
   setState((st) => ({ sessions: without(st.sessions, s.id) }))
@@ -173,7 +173,7 @@ export async function deleteSession(s: Session) {
 
 /** The one menu of a session (sidebar row, agents card): rename, stop, archive, delete. */
 export function sessionMenu(s: Session, rename?: () => void): MenuItem[] {
-  const lock = cliLive(s, Date.now()) ? { disabled: true, tip: CLI_LIVE_TIP } : {} // built when the menu opens: fresh enough
+  const lock = cliLive(s) ? { disabled: true, tip: CLI_LIVE_TIP } : {}
   return [
     ...(s.kind === 'chat' && !s.virtual && !isLive(s) ? [{ label: 'Создать отдельное ответвление', onSelect: () => void continueInNewChat(s, true), ...lock }] : []),
     ...(rename ? [{ label: 'Переименовать', icon: <Pencil />, onSelect: rename }] : []),

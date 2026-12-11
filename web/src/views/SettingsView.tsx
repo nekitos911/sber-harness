@@ -1,3 +1,6 @@
+import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
+import { ModelCatalog } from '../components/settings/ModelCatalog'
+import { ModelLoadDot } from '../components/pickers/ModelLoadDot'
 import { Row, SaveError, SaveErrors } from '../components/settings/Row'
 import { Diagnostics } from '../components/settings/Diagnostics'
 import { ExtensionCatalog } from '../components/settings/ExtensionCatalog'
@@ -5,19 +8,19 @@ import type { McpEntry } from '../components/settings/McpAccessTable'
 import { OrchestrationPreferences } from '../components/settings/OrchestrationPreferences'
 import { matchesSettingSearch } from '../lib/settingsSearch'
 import { createPortal } from 'react-dom'
-import { createContext, Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Modal } from '../components/ui/Dialog'
 import { ChipsInput } from '../components/ChipsInput'
 import { DEFAULT_REWORK } from '../components/board/Rework'
 import { FolderPicker } from '../components/FolderPicker'
-import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, Check, ChevronRight, CircleCheck, GitPullRequest, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, Check, ChevronRight, GitPullRequest, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../api'
 import { leaveSettings, openScreen, setState, toast, useFeature, useStore } from '../store'
 import { AgentStatus } from '../components/AgentConnection'
 import { desktopNotifyOn, setDesktopNotify } from '../lib/notify'
 import { ago, COLUMNS, plural } from '../lib/format'
-import { runAction, useActionJob } from '../lib/jobs'
-import { FULL_ACCESS, gradeLabel, GRADE_ROLES, GRADES, mainAgent, loadAgentMeta, modeHint, modeShort, modelRefreshKey, refreshModels, useAgentMeta } from '../lib/agents'
+import { useActionJob } from '../lib/jobs'
+import { FULL_ACCESS, gradeLabel, GRADE_ROLES, GRADES, mainAgent, modeHint, modeShort, modelRefreshKey, refreshModels, useAgentMeta } from '../lib/agents'
 import { catalogModel, pickerModels } from '../lib/models'
 import { useNow } from '../lib/useNow'
 import { isMac, modKey, shortcut } from '../lib/keys'
@@ -148,6 +151,11 @@ export function SettingsView() {
   const giga = form.agents[MAIN] ? MAIN : Object.keys(form.agents).find(id => form.agents[id].launcher === 'gigacode') || ''
   const others = Object.keys(form.agents).filter((id) => id !== giga)
   const page = CATEGORIES.find((c) => c.name === (category === 'pr-connection' ? 'tasks-connection' : category)) ?? CATEGORIES[0]
+  const servicePage = (name: string) => name === 'Безопасность' || name === 'Диагностика'
+  const categoryLink = ({ name, label, Icon }: typeof CATEGORIES[number]) => (
+    <button type="button" key={name} aria-label={label} aria-current={page.name === name ? 'page' : undefined}
+      onClick={() => setState({ settingsCategory: name })}><Icon aria-hidden />{name === 'MCP' ? 'Инструменты' : label}</button>
+  )
   const status = saving ? 'Сохраняется…' : recentlySaved && !edits.length ? 'Сохранено' : ''
   const failures = errors.length > 0 && <Button size="sm" variant="ghost" className="settings-failures" aria-expanded={showFailures}
     aria-controls="settings-failures" onClick={() => {
@@ -177,12 +185,12 @@ export function SettingsView() {
               <div className="settings-links">
               {q ? (found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
                 : <p className="settings-nav-empty">Ничего не найдено</p>)
-                : CATEGORIES.map(({ name, label, Icon }) => (
-                  <Fragment key={name}>
-                    <button type="button" aria-label={label} aria-current={page.name === name ? 'page' : undefined}
-                      onClick={() => setState({ settingsCategory: name })}><Icon aria-hidden />{name === 'MCP' ? 'Инструменты' : label}</button>
-                  </Fragment>
-                ))}
+                : <>
+                  {CATEGORIES.filter(c => !servicePage(c.name)).map(categoryLink)}
+                  <Disclosure key={String(servicePage(page.name))} defaultOpen={servicePage(page.name)} summary="Администрирование">
+                    {CATEGORIES.filter(c => servicePage(c.name)).map(categoryLink)}
+                  </Disclosure>
+                </>}
               </div>
               <div className="settings-mobile-menu"><Select label="Раздел настроек" value={page.name} onChange={(name) => { setQuery(''); setState({ settingsCategory: name }) }}
                 options={CATEGORIES.map(({ name, label, Icon }) => ({ value: name, label, icon: <Icon aria-hidden /> }))} /></div>
@@ -424,8 +432,7 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
     <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId } : undefined} query={query} policyRevision={policyRevision}
       skillControls={gigaProfiles.some(a => a.id === agentId) && !workspaceId ? <details className="extension-methods">
         <summary>Навык оркестрации Harness</summary>
-        <InstallFile id={agentId} kind="skills" name="harness-orchestration" target="~/.gigacode/skills/harness-orchestration/SKILL.md"
-          title="Навык оркестрации" action="Установить навык" />
+        <HarnessSkillInstall id={agentId} />
       </details> : undefined}
       onOpenIntegrations={() => setState({ settingsCategory: 'tasks-connection' })}
       scopeControls={<div className="extension-scope">
@@ -550,12 +557,23 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
                 options={[{ value: 'headless', label: 'На каждое сообщение (Headless)' }, { value: 'acp', label: 'Процесс на чат (ACP)' }]} />
             </Row>
         )}
-        {primary && acpOn && a.transport === 'acp' && (
-          <Row label="Простой выгружает процесс через" hint="Неактивный чат освобождает память; следующее сообщение снова запустит процесс.">
+        {acpOn && a.transport === 'acp' && (
+          <>
+          <Row label="Простой выгружает процесс через" hint="Выгружаются чаты, для которых провайдер поддерживает загрузку исходной сессии. Если загрузка не удастся, сообщение останется в очереди.">
             <Select label="Простой выгружает процесс через" value={!a.acpIdleMin ? 'never' : String(a.acpIdleMin)}
               onChange={(v) => set({ acpIdleMin: v === 'never' ? 0 : Number(v) })}
               options={[{ value: '15', label: '15 мин' }, { value: '30', label: '30 мин' }, { value: '60', label: '60 мин' }, { value: 'never', label: 'никогда' }]} />
           </Row>
+          {(['acpMaxLoaded', 'acpMaxWarm'] as const).map(key => {
+            const loaded = key === 'acpMaxLoaded'
+            const value = a[key] ?? (loaded ? 8 : 2)
+            const label = loaded ? 'Всего подключений ACP' : 'Подключений в простое'
+            return <Row key={key} label={label} hint={loaded ? 'При достижении лимита новые чаты ждут своей очереди.' : 'Сначала выгружаются давно не использованные чаты, для которых провайдер поддерживает восстановление.'}>
+              <Select label={label} value={String(value)} onChange={v => set({ [key]: Number(v) })}
+                options={[...new Set([...(loaded ? [] : [0]), 1, 2, 4, 8, 12, 20, 50, value])].sort((a,b) => a-b).map(n => ({ value: String(n), label: String(n) }))} />
+            </Row>
+          })}
+          </>
         )}
       </div>
       <Advanced id={`agent-${id}`}>
@@ -643,16 +661,29 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
             <Row label="Модель по умолчанию" error={gone(a.model ?? undefined) ? 'Назначенная модель недоступна' : undefined}>
               <ModelPicker variant="field" agentId={id} label="Модель по умолчанию" value={a.model}
                 onChange={(model) => set({ model })} placement="bottom-start" emptyText={awaiting ? 'Выберите модель' : 'как в CLI'} />
-              <CatalogStatus id={id} />
             </Row>
           </div>
           <div className="set-rows">
-            {GRADES.map((g) => (
+            {GRADES.map((g) => {
+              const reserves = a.modelGradeFallbacks?.[g] ?? []
+              const save = (ids: string[]) => set({ modelGradeFallbacks: { ...a.modelGradeFallbacks, [g]: ids } })
+              const remaining = catalog.filter(m => m.available !== false && m.id !== a.modelGrades[g] && !reserves.includes(m.id))
+              return (
               <Row key={g} label={gradeLabel[g]} hint={GRADE_ROLES[g]} error={gone(a.modelGrades[g] ?? undefined) ? 'Модель этого уровня недоступна' : undefined}>
                 <ModelPicker variant="field" agentId={id} label={`Модель уровня ${g}`} value={a.modelGrades[g] ?? null} placement="bottom-start" emptyText="Автоматически"
                   onChange={(m) => set({ modelGrades: { ...a.modelGrades, [g]: idOf(m ?? undefined) ?? null } })} />
+                <details className="grade-reserves"><summary>Резервные модели{reserves.length ? ` (${reserves.length})` : ''}</summary>
+                  {reserves.map((model, index) => <div key={model}>
+                    <span>{index + 1}. <ModelLoadDot entry={catalogModel(model, catalog)} /> {catalogModel(model, catalog)?.label ?? model}{gone(model) && <small className="field-warn"> · недоступна</small>}</span>
+                    <button type="button" className="icon-btn" disabled={!index} aria-label={`Поднять ${model}`}
+                      onClick={() => { const next = [...reserves]; next.splice(index - 1, 0, ...next.splice(index, 1)); save(next) }}><ArrowUp /></button>
+                    <button type="button" className="icon-btn" aria-label={`Убрать ${model} из резерва`} onClick={() => save(reserves.filter(id => id !== model))}><X /></button>
+                  </div>)}
+                  {remaining.length > 0 && <Select label={`Добавить резерв для ${gradeLabel[g]}`} placeholder="Добавить модель…" value=""
+                    options={remaining.map(m => ({ value: m.id, label: m.label ?? m.id, icon: <ModelLoadDot entry={m} /> }))} onChange={model => save([...reserves, model])} />}
+                </details>
               </Row>
-            ))}
+            )})}
             <Row label="Разрешённые уровни" hint="Какие уровни агенту можно запрашивать.">
               <div className="chips">
                 {GRADES.map((g) => {
@@ -662,22 +693,7 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
               </div>
             </Row>
           </div>
-          {catalog.length > 0 && (
-            <Disclosure className="settings-catalog" summary={<h3>Каталог моделей <span className="muted num">{catalog.length}</span></h3>}>
-              <p className="set-note">Список приходит от CLI; здесь только подписи, которые видны в выборе модели.</p>
-              <div className="catalog-list">
-                {catalog.map((m, i) => (
-                  <div key={m.id} className="catalog-row" data-off={m.available === false || undefined}>
-                    <span className="mono ellipsis" data-tip={m.id}>{m.id}</span>
-                    {m.context && <span className="muted">{m.context}</span>}
-                    {m.available === false && <span className="field-warn">недоступна</span>}
-                    <Input aria-label={`Подпись ${m.id}`} value={m.label ?? ''} placeholder={m.id}
-                      onChange={(e) => set({ models: catalog.map((x, j) => (j === i ? { ...x, label: e.target.value || undefined } : x)) })} />
-                  </div>
-                ))}
-              </div>
-            </Disclosure>
-          )}
+          <ModelCatalog catalog={catalog} settings={a} set={set} refresh={<CatalogStatus id={id} />} />
         </>
       )}
 
@@ -1225,14 +1241,14 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
               onChange={(v) => update({ ...form, orchestration: { ...form.orchestration, showFinishedSubagents: v } })} />
           </Row>
         )}
-        {form.sessions !== undefined && (
+      </div>
+      {form.sessions !== undefined && <Advanced id="chat-retention" label="Хранение истории чатов">
+        <div className="set-rows">
           <Row label="Автоархив неактивных чатов через" hint="Чаты без активности дольше этого уходят в архив. История сохраняется, вернуть чат можно на экране «Агенты».">
             <Select label="Автоархив неактивных чатов" value={!form.sessions.autoArchiveDays ? 'off' : String(form.sessions.autoArchiveDays)}
               onChange={(v) => update({ ...form, sessions: { ...form.sessions, autoArchiveDays: v === 'off' ? 0 : Number(v) } })}
               options={[{ value: 'off', label: 'выкл' }, { value: '1', label: '1 день' }, { value: '3', label: '3 дня' }, { value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }]} />
           </Row>
-        )}
-        {form.sessions !== undefined && (
           <Row label="Удалять архив через" hint="Чаты в архиве дольше этого удаляются вместе с историей и логами. Закреплённые и привязанные к незакрытой задаче остаются.">
             <Select label="Удалять архив через" value={!(form.sessions.purgeArchivedDays ?? 0) ? 'off' : String(form.sessions.purgeArchivedDays ?? 0)}
               onChange={(v) => {
@@ -1242,9 +1258,8 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
               }}
               options={[{ value: 'off', label: 'никогда' }, { value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }, { value: '90', label: '90 дней' }]} />
           </Row>
-        )}
-
-      </div>
+        </div>
+      </Advanced>}
       {purge !== null && createPortal(<Modal title="Удалять архивные чаты раньше?" submitLabel="Подтвердить удаление" danger
         onClose={() => setPurge(null)} onSubmit={() => { savePurge(purge); setPurge(null) }}>
         <p>Архивные чаты старше {plural(purge, 'дня', 'дней', 'дней')} будут удалены вместе с историей и логами. Восстановить их нельзя.</p>
@@ -1298,8 +1313,16 @@ function RecoverySettings({ form, update }: Omit<SectionProps, 'fieldError'>) {
 function InterfaceSection() {
   const theme = useStore((s) => s.theme)
   const [on, setOn] = useState(desktopNotifyOn)
-  const supported = 'Notification' in window
-  const denied = supported && Notification.permission === 'denied'
+  const desktop = useStore(s => s.desktop)
+  const [close, setClose] = useState('ask')
+  const [draining, setDraining] = useState(false)
+  const showError = (e: unknown) => toast(errorText(e), 'error')
+  useEffect(() => {
+    void desktop?.preferences?.().then(p => { setClose(p.close); setOn(p.notifications) }).catch(showError)
+    void desktop?.runtimeMode?.().then(mode => setDraining(mode === 'draining')).catch(showError)
+  }, [desktop?.preferences])
+  const supported = !!desktop?.preferences || 'Notification' in window
+  const denied = !desktop?.preferences && supported && Notification.permission === 'denied'
   return (
     <section className="settings-section" id="set-ui">
       <h2>Оформление и уведомления</h2>
@@ -1308,52 +1331,20 @@ function InterfaceSection() {
         <Row label="Тема">
           <Segmented label="Тема" value={theme ?? 'system'} onChange={(v) => setState({ theme: v === 'system' ? null : v })} options={[{ value: 'system', label: 'Системная' }, { value: 'dark', label: 'Тёмная' }, { value: 'light', label: 'Светлая' }]} />
         </Row>
-        <Row label="Уведомления на рабочем столе" hint={denied ? 'Браузер запретил уведомления для этой страницы: разрешите их в настройках сайта.' : 'Вопросы агентов, готовые задачи и ошибки, пока вкладка в фоне.'}>
+        {desktop?.preferences && <Row label="При закрытии последнего окна" hint="Чтобы вернуться к фоновой работе, откройте Harness снова.">
+          <Select label="При закрытии последнего окна" value={close} onChange={v => void desktop.preferences!({ close: v }).then(p => setClose(p.close)).catch(showError)}
+            options={[{ value: 'ask', label: 'Спрашивать каждый раз' }, { value: 'background', label: 'Продолжать в фоне' }, { value: 'tray', label: 'Оставлять значок в трее' }, { value: 'drain', label: 'Завершить очередь и выйти' }, { value: 'stop', label: 'Остановить работу и выйти' }]} />
+        </Row>}
+        {draining && <Row label="Сервер завершает очередь"><Button onClick={() => void desktop?.cancelDrain?.().then(() => setDraining(false)).catch(showError)}>Отменить завершение</Button></Row>}
+        <Row label="Уведомления на рабочем столе" hint={denied ? 'Браузер запретил уведомления для этой страницы: разрешите их в настройках сайта.' : 'Вопросы агентов, готовые задачи и ошибки в фоне.'}>
           <Switch label="Уведомления на рабочем столе" checked={on} disabled={!supported || denied}
-            onChange={(v) => void setDesktopNotify(v).then((res) => { setOn(res); if (v && !res) toast('Браузер не разрешил уведомления', 'error') })} />
+            onChange={(v) => desktop?.preferences ? void desktop.preferences({ notifications: v }).then(p => setOn(p.notifications)).catch(showError) : void setDesktopNotify(v).then((res) => { setOn(res); if (v && !res) toast('Браузер не разрешил уведомления', 'error') })} />
         </Row>
       </div>
     </section>
   )
 }
 
-/** A file shipped with the harness (skill or command): written into ~/.gigacode only on an explicit, confirmed click. */
-export function InstallFile({ id, kind, name, target, title, action, confirmOnOpen = false, onCancel }: { id: string; kind: 'skills' | 'commands'; name: string; target: string; title: string; action: string; confirmOnOpen?: boolean; onCancel?: () => void }) {
-  const meta = useAgentMeta(id)
-  const [confirm, setConfirm] = useState(confirmOnOpen)
-  const key = `install:${id}:${kind}:${name}`
-  const busy = !!useActionJob(key)
-  const [error, setError] = useState<string | null>(null)
-  const installOn = useFeature('skills-install')
-  const state = meta?.[kind]?.[name]
-  if (!installOn) return <span className="set-hint">Установка из интерфейса недоступна в этой версии сервера.</span>
-  if (!meta || !state) return null
-  const install = () => runAction(key, 'Устанавливаем файл', async () => {
-    setError(null)
-    await api('POST', `/agents/${encodeURIComponent(id)}/${kind}/install`, { name, force: state === 'different' || undefined })
-    setConfirm(false)
-    toast(`Установлено: ${title}`, 'ok')
-    loadAgentMeta(id, true)
-  }, { inline: true, onError: setError })
-  return (
-    <div className="install-cmd">
-      {state === 'installed' ? <span className="ok-text"><CircleCheck className="ok" aria-hidden />{title}: установлен в GigaCode</span>
-        : state === 'different' ? <span className="field-warn"><TriangleAlert aria-hidden />{title}: в GigaCode другая версия</span>
-          : <span className="field-warn"><TriangleAlert aria-hidden />{title}: не установлен в GigaCode</span>}
-      {state !== 'installed' && !confirm && <Button size="sm" onClick={() => setConfirm(true)}>{state === 'different' ? 'Обновить' : action}</Button>}
-      {confirm && state !== 'installed' && (
-        <div className="install-confirm" role="alertdialog" aria-label="Подтверждение установки">
-          <span>Записать файл <span className="mono">{kind === 'skills' && name === 'harness-orchestration' ? meta.orchestrationSkillPath || target : target}</span>?{state === 'different' && ' Текущий файл будет перезаписан.'}</span>
-          <Button size="sm" variant={state === 'different' ? 'danger' : 'primary'} className={state === 'different' ? 'btn-primary' : undefined} busy={busy} onClick={() => void install()}>
-            {busy ? 'Записываем…' : state === 'different' ? 'Перезаписать' : 'Установить'}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setConfirm(false); setError(null); onCancel?.() }}>Отмена</Button>
-          {error && <span className="field-error" role="alert">{error}</span>}
-        </div>
-      )}
-    </div>
-  )
-}
 
 /**
  * «Проверка перед «готово»»: the project's own command (tests, lint) that the harness runs in the agent's worktree once it
@@ -1411,13 +1402,13 @@ function ChecksCard({ form, update, project }: { form: Settings; update: (s: Set
 }
 
 /** Per-section «Расширенные»: closed by default, remembered in this browser. */
-function Advanced({ id, children }: { id: string; children: ReactNode }) {
+function Advanced({ id, children, label = 'Расширенные настройки' }: { id: string; children: ReactNode; label?: string }) {
   const key = `harness.settings.adv.${id}`
   const [open, setOpen] = useState(() => { try { return localStorage.getItem(key) === '1' } catch { return false } })
   const searching = useContext(Searching)
   return (
     <Disclosure className="settings-adv" open={open || searching} onToggle={(v) => { setOpen(v); try { localStorage.setItem(key, v ? '1' : '0') } catch { /* not remembered */ } }}
-      summary={<span>Расширенные настройки</span>}>
+      summary={<span>{label}</span>}>
       {children}
     </Disclosure>
   )

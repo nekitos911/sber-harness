@@ -1,4 +1,19 @@
 const EXECUTE = ['сделай', 'реализуй', 'выполни'];
+// Bind bulk execution to board identities before any worker slots are allocated.
+export function batchTaskTargets(text, tasks, workspaceIds) {
+  const match = /^(?:(?:выполни|сделай|реализуй|возьми(?: в работу)?) все задачи (?:с (названием|меткой|припиской|признаком)|под названием)|(run|implement|complete) all tasks (named|titled|tagged|labelled|labeled))\s+[«"“]?([^«»"“”\r\n]+?)[»"”]?[.!]?$/iu.exec(text.trim());
+  if (!match) return null;
+  const field = (match[1] ?? match[3] ?? '').toLowerCase();
+  const label = ['меткой', 'tagged', 'labeled', 'labelled'].includes(field);
+  const marker = ['припиской', 'признаком'].includes(field);
+  const query = match[4].trim().toLowerCase();
+  return tasks.filter(task => !task.hidden && task.status !== 'done' &&
+    (!workspaceIds.length || workspaceIds.includes(task.workspaceId)) &&
+    ((label || marker) && task.labels?.some(value => value.toLowerCase() === query) ||
+      (marker ? task.title.toLowerCase().includes(query) : !label && task.title.toLowerCase() === query)))
+    .map(({ id: taskId, externalId, workspaceId }) => ({ taskId, externalId: externalId ?? null, workspaceId }));
+}
+
 export function nearWord(word, expected) {
   if (word === expected) return true;
   if (Math.abs(word.length - expected.length) > 1) return false;

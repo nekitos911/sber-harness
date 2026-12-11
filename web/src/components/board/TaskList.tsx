@@ -11,12 +11,12 @@ import { StatusIcon, statusText } from '../bits'
 import { Button } from '../ui'
 import { taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
 import { HandoffPopover } from './Rework'
-import { chipChat } from './TaskCard'
+import { chipChat, type BoardCtx } from './TaskCard'
 
 let taskListScroll = 0
 
 /** «Задачи» as a table: key, title, the board status (and the tracker's when it differs), the agent's state, one next step. */
-export function TaskList({ ids, byId, sessions, onOpen }: { ids: string[]; byId: Map<string, Task>; sessions: Map<string, Session>; onOpen: (id: string) => void }) {
+export function TaskList({ ids, byId, sessions, owners, onOpen }: { owners: BoardCtx['owners']; ids: string[]; byId: Map<string, Task>; sessions: Map<string, Session>; onOpen: (id: string) => void }) {
   const scroll = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = taskListScroll }, [])
   return (
@@ -30,18 +30,18 @@ export function TaskList({ ids, byId, sessions, onOpen }: { ids: string[]; byId:
       </div>
       {ids.map((id) => {
         const t = byId.get(id)
-        return t ? <TaskRow key={id} t={t} byId={byId} sessions={sessions} session={t.assigneeSessionId ? sessions.get(t.assigneeSessionId) : undefined} onOpen={onOpen} /> : null
+        return t ? <TaskRow key={id} t={t} byId={byId} sessions={sessions} owner={owners.get(id)?.session} session={t.assigneeSessionId ? sessions.get(t.assigneeSessionId) : undefined} onOpen={onOpen} /> : null
       })}
     </div>
   )
 }
 
-function TaskRow({ t, byId, sessions, session, onOpen }: { t: Task; byId: Map<string, Task>; sessions: Map<string, Session>; session?: Session; onOpen: (id: string) => void }) {
+function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Session; t: Task; byId: Map<string, Task>; sessions: Map<string, Session>; session?: Session; onOpen: (id: string) => void }) {
   const [handing, setHanding] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const attention = taskAttentionChat(t, sessions)
   const blocked = pendingDeps(t, byId)
-  const target = attention ?? session
+  const target = attention ?? owner ?? session
   return (
     <div className="task-row" role="row" data-child={t.parentId ? true : undefined} data-status={t.status}>
       <span role="cell" className="mono task-row-key">{t.parentId ? t.externalId ?? t.id : taskKey(t, byId)}</span>
@@ -66,7 +66,7 @@ function TaskRow({ t, byId, sessions, session, onOpen }: { t: Task; byId: Map<st
         {/* one next step per row: the agent's chat once there is one, else the hand-off (a done task is reworked from its page) */}
         {target ? (
           <Button size="sm" variant={attention ? 'primary' : 'ghost'} icon={<MessageSquare />} onClick={() => openSession(target.id)}>
-            {attention ? taskAttentionLabel(attention) : t.status === 'done' ? 'Открыть результат' : session?.role === 'coordinator' ? 'К координатору' : 'Открыть чат'}
+            {attention ? taskAttentionLabel(attention) : t.status === 'done' ? 'Открыть результат' : target.role === 'coordinator' ? 'К координатору' : 'Открыть чат'}
           </Button>
         ) : t.status !== 'done' && blocked.length === 0 && (
           <>

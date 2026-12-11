@@ -1,4 +1,4 @@
-import { baseId, catalogueHit } from './models.js';
+import { baseId, catalogueHit, gradeChoices } from './models.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { documentationOnly } from './workflow-intent.js';
 import { canWriteSdd, documentCycle } from './sdd-cycle.js';
@@ -8,11 +8,13 @@ const approvalRank = (mode) => FULL_ACCESS_MODES.includes(mode) ? 3 : ['plan', '
 
 export function executionPolicy(config, { caller, agent, requested, readOnly = false, profile = false, delegatedMode = null }) {
   const agentConfig = config.agents[agent] ?? {};
-  const parentMode = caller && (delegatedMode ?? caller.approvalMode ?? config.agents[caller.agent]?.approvalMode ?? 'default');
+  const parentMode = caller && (delegatedMode ?? (caller.readOnly ? caller.approvalMode : caller.delegatedApprovalMode ?? caller.approvalMode) ??
+    config.agents[caller.agent]?.approvalMode ?? 'default');
   const planProfile = profile && requested === 'plan';
   let mode = (requested === 'inherit' ? null : requested) ?? parentMode ?? agentConfig.approvalMode ?? null;
   if (parentMode && mode !== parentMode && !(approvalRank(mode) >= 0 && approvalRank(mode) < approvalRank(parentMode))) mode = parentMode;
-  const restriction = readOnly || planProfile || mode === 'plan' || (caller?.readOnly && !delegatedMode);
+  const delegatedWriter = !!delegatedMode && routedCoordinator(caller) && !caller.investigationOnly;
+  const restriction = readOnly || planProfile || mode === 'plan' || caller?.readOnly === true && !delegatedWriter;
   if (planProfile) mode = 'default';
   if (restriction) mode = routedApprovalMode(mode);
   if (mode && agentConfig.approvalModes?.length && !agentConfig.approvalModes.includes(mode)) {
@@ -23,11 +25,11 @@ export function executionPolicy(config, { caller, agent, requested, readOnly = f
 }
 
 export function nativeWorkerGrade(agentConfig, profile, readOnly, known = new Set(), roleGrade = null) {
-  const grades = agentConfig?.settings?.agents?.modelGrades || {};
   const order = readOnly ? [roleGrade, 'explore', 'fast']
     : profile === 'STRICT' ? ['senior', 'strong']
       : profile === 'STANDARD' ? ['middle', 'default'] : ['fast'];
-  return order.find((grade) => grade && grades[grade] && (!known.size || catalogueHit(known, grades[grade]))) ?? null;
+  const choices = gradeChoices(agentConfig ?? {}, known);
+  return order.find(grade => choices.get(grade)?.length) ?? null;
 }
 
 export function reviewModelFamily(model) {
@@ -59,9 +61,17 @@ const SAFE_TOOLS = new Set([
   'send_message', 'ask', 'worker_done', 'plan_status', 'inspect_context', 'read_chat_history', 'question_list', 'answer_question',
 ]);
 
-const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'submit_plan', 'revise_plan']);
+const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revise_plan']);
 
-export function canCallTool(name, caller, { owner = false } = {}) {
+const PLANNING_TOOLS = new Set([...ACP_RECOVERY_TOOLS, 'plan_status', 'inspect_context', 'ask', 'workflow_read_source']);
+
+export function canCallTool(name, caller, { owner = false, planning = false } = {}) {
+  if (planning && caller && !PLANNING_TOOLS.has(name)) return false;
+  if (name === 'assess_work') return routedCoordinator(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.investigationOnly && !caller.acpRecovery;
+  if (name === 'autonomy_propose') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
+    !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.acpRecovery && !caller.investigationOnly &&
+    !caller.workflowVerifier && !caller.blindReview && !caller.sddParticipant && !caller.targetRepair &&
+    caller.role !== 'reviewer' && !documentationOnly(caller) && (!caller.readOnly || routedCoordinator(caller));
   if (name === 'workflow_read_source') return !!caller && caller.kind === 'chat' &&
     !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.blindReview && !caller.acpRecovery;
   if (caller?.investigationOnly) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
@@ -88,6 +98,10 @@ export function canCallTool(name, caller, { owner = false } = {}) {
     return !!caller.routingId && caller.atRoot && !caller.taskId && caller.approvalMode !== 'plan';
   }
   if (caller.sddImplementationOwner && !nativeWork(caller)) return SAFE_TOOLS.has(name);
+  if (caller.workRoute?.executionMode === 'team' && caller.role === 'coordinator') {
+    const legacy = caller.taskId && !caller.routingId && !caller.orchestrationPlan && caller.workRoute.preference !== 'team';
+    return ROUTED_TOOLS.has(name) || !!legacy && name === 'worker_start';
+  }
   if (nativeLead(caller)) return ROUTED_TOOLS.has(name) || name === 'worker_start';
   if (routedCoordinator(caller)) {
     return ROUTED_TOOLS.has(name);

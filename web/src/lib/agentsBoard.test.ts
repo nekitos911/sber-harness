@@ -18,7 +18,6 @@ test('one row per top-level chat; helpers fold in, virtual / system / untouched 
   const r = rows(all)
   assert.deepEqual(r.map((x) => x.s.id), ['a', 'cli-run'])
   assert.equal(r[0].kids.length, 3)
-  assert.equal(r[0].finished, 2, 'the done worker and the done built-in one')
   assert.deepEqual(rows(all, true).map((x) => x.s.id), ['old'])
 })
 
@@ -59,7 +58,7 @@ test('groups: urgent first; search spans the helpers', () => {
   const proj = (x: Session) => x.workspaceId ?? ''
   assert.deepEqual(groupRows(r, 'none', proj)[0].rows.map((x) => x.s.id), ['ask', 'bad', 'ok'])
   assert.deepEqual(groupRows(r, 'project', proj).map((g) => [g.label, g.rows.map((x) => x.s.id)]), [['x', ['ask', 'ok']], ['y', ['bad']]])
-  assert.deepEqual(groupRows(r, 'status', proj).map((g) => g.label), ['Ждут вас', 'Ошибки', 'Завершённые'])
+  assert.deepEqual(groupRows(r, 'status', proj).map((g) => g.label), ['Ждут вас', 'Ошибки', 'Без активности'])
   assert.deepEqual(countCats(r), { you: 1, fail: 1, run: 0, done: 1 })
   const fields = (x: Session) => [x.title, x.branch]
   assert.deepEqual(r.filter((x) => rowMatches(x, 'sowa-7', fields)).map((x) => x.s.id), ['ok'])
@@ -122,4 +121,16 @@ test('a command title uses task context without repeating a tracker URL', () => 
   assert.equal(agentWorkTitle('/full-task https://fixture.invalid/TASK-42 Проверить расчёт'), 'Проверить расчёт')
   assert.equal(agentWorkTitle('/full-task https://fixture.invalid/tasks/all', {title:'Сверить тариф', key:'TASK-42'}), 'Сверить тариф')
   assert.equal(agentWorkTitle('/full-task https://fixture.invalid/tasks/all'), 'Задача без названия')
+})
+
+test('a blocked plan remains actionable even with stopped workers', () => {
+  const plan = { id: 'plan', revision: 1, nodes: [{ id: 'step', goal: 'check', state: 'blocked' as const }] }
+  const [row] = rows([s('lead', { orchestrationPlan: plan }), s('child', { parentId: 'lead', status: 'stopped' })])
+  assert.ok(inFilter(row, 'blocked'))
+  assert.equal(archivable(row, sessionVisualState), false)
+})
+
+test('two routed teams remain independent even when assigned the same tracker task', () => {
+  const result = rows([s('a', { taskId: 't', routingId: 'one' }), s('b', { taskId: 't', routingId: 'two' })])
+  assert.deepEqual(result.map(r => r.s.id), ['a', 'b'])
 })

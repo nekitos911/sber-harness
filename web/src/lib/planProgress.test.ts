@@ -1,0 +1,86 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { coordinatorPlanStatus, groupPlanNodes, nodeFacts, nodeStatus, planCounts, planLiveCount } from './planProgress.ts'
+import type { Session, SessionPlan } from '../types'
+
+const node = (state: SessionPlan['nodes'][number]['state'], extra: Partial<SessionPlan['nodes'][number]> = {}) => ({ id: 'api', goal: 'API', state, ...extra })
+const plan = (...nodes: SessionPlan['nodes']) => ({ id: 'p', revision: 1, nodes })
+test('pending work has no implied slot, process or accepted result', () => {
+  assert.equal(nodeStatus(node('pending')), 'ожидает запуска')
+  assert.equal(nodeStatus(node('pending', { waitReason: 'slot' })), 'ожидает слота')
+  assert.equal(nodeStatus(node('pending', { waitReason: 'dependency' })), 'ожидает зависимости')
+  assert.equal(nodeStatus(node('running'), {status:'stopped'} as Session), 'исполнитель остановлен')
+  assert.equal(nodeStatus(node('running'), {report:{status:'done'}} as Session), 'отчёт получен')
+  assert.equal(nodeStatus(node('verifying'), undefined, 'build'), 'ожидает слота проверки')
+  assert.equal(nodeStatus(node('running'), undefined, 'memory'), 'ожидает свободной памяти')
+  const p = plan(node('cancelled'), node('blocked'), node('accepted', { unknown: true }))
+  assert.equal(planCounts(p).accepted, 0)
+  assert.equal(planCounts(p).settled, false)
+  assert.equal(nodeStatus(p.nodes[2]), 'результат не подтверждён')
+})
+test('idle coordinator waits for its own unsettled work; user input and a settled plan take precedence', () => {
+  const owner = { status: 'idle' as const, orchestrationPlan: plan(node('running'), node('pending')) }
+  assert.equal(coordinatorPlanStatus(owner), 'Ожидает исполнителей')
+  assert.equal(coordinatorPlanStatus({...owner, waitingFor: 'permission'}), '')
+  assert.equal(coordinatorPlanStatus({...owner, status:'running'}), '')
+  assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('blocked'))}), 'План требует внимания')
+  assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('accepted'))}), 'План выполнен')
+  assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('verifying'))}), 'Ожидает проверки результатов')
+})
+
+test('only observed workers of running nodes in this plan contribute to the live count', () => {
+  const members = new Set(['active', 'starting', 'lost', 'answer', 'reported'])
+  const sessions = [
+    { id: 'active', pid: 1 }, { id: 'elsewhere', pid: 2 },
+    { id: 'starting', pid: 3, phase: 'starting' },
+    { id: 'lost', pid: 4, workerLiveness: { state: 'lost' } },
+    { id: 'answer', pid: 5, waitingFor: 'answer' }, { id: 'reported', pid: 6, report: { status: 'done' } },
+  ].map(s => ({ ...s, status: 'running' }) as Session)
+  assert.equal(planLiveCount(sessions, members), 1)
+})
+
+test('10/20/50/100 nodes partition exactly once in stable scheduler order', () => {
+  const states = ['accepted', 'running', 'blocked', 'pending', 'failed', 'verifying', 'recovering', 'cancelled'] as const
+  for (const size of [10, 20, 50, 100]) {
+    const p = plan(...Array.from({ length: size }, (_, i) => node(states[i % states.length], { id: 'n' + i, sessionId: 's' + i, unknown: i % 9 === 0 })))
+    const sessions = p.nodes.map(n => ({id:n.sessionId, status:'running', pid:12}) as Session)
+    const groups = groupPlanNodes(p, sessions, {}, true)
+    const ids = groups.flatMap(g => g.rows.map(r => r.node.id))
+    assert.equal(ids.length, size)
+    assert.equal(new Set(ids).size, size)
+    assert.deepEqual(groupPlanNodes(p, sessions.toReversed(), {}, true), groups)
+    for (const group of groups) assert.deepEqual(group.rows.map(r => r.node), p.nodes.filter(n => group.rows.some(r => r.node === n)))
+    assert.equal(groups.find(g => g.key === 'accepted')?.rows.length || 0, planCounts(p).accepted)
+    assert.ok(groups.find(g => g.key === 'unknown')?.rows.length)
+  }
+})
+test('receipt, admission, lost connection and outcomes use the same facts for label, icon and group', () => {
+  const running = node('running')
+  const s = { status:'running', pid:14 } as Session
+  assert.deepEqual(nodeFacts(running, s), { group:'running', icon:'running', label:'в работе' })
+  assert.equal(nodeFacts(running, s, 'memory').group, 'resource')
+  assert.equal(nodeFacts(running, s, undefined, false).group, 'unknown')
+  assert.equal(nodeFacts(running, {...s, pid:null}).group, 'unknown')
+  assert.equal(nodeFacts(running, {...s, openQuestionCount:1}).icon, 'waiting_answer')
+  assert.equal(nodeFacts(running, {...s, report:{status:'done', at:1}}).group, 'reported')
+  assert.equal(nodeFacts(node('accepted'), {...s, status:'stopped'}, 'slot').group, 'accepted')
+  assert.equal(nodeFacts(node('accepted', {unknown:true}), s).group, 'unknown')
+  assert.equal(planCounts(plan(node('accepted',{waitReason:'clarification'}))).accepted, 0)
+  assert.equal(nodeFacts(node('pending', {waitReason:'dependency'})).icon, 'dependency')
+  assert.equal(nodeFacts(node('running'), {...s, workerLiveness:{state:'lost',reason:'gone',attemptId:'a'}}).group,'interrupted')
+})
+
+
+test('a budget wait left from the previous observation cannot hide a stopped worker or a user request', () => {
+  const running = node('running')
+  assert.equal(nodeFacts(running, {status:'stopped'} as Session, 'memory').group, 'stopped')
+  assert.equal(nodeFacts(running, {waitingFor:'permission'} as Session, 'slot').icon, 'waiting_permission')
+})
+test('regrouping a single changed result preserves the relative order of every other node', () => {
+  const p = plan(...['c','a','b','d'].map(id => node('pending',{id})))
+  const previous = groupPlanNodes(p, [], {}, true)
+  const updated = {...p,nodes:p.nodes.map(n => n.id === 'a' ? {...n,state:'accepted' as const} : n)}
+  const next = groupPlanNodes(updated, [], {}, true)
+  assert.deepEqual(previous[0].rows.map(r => r.node.id), ['c','a','b','d'])
+  assert.deepEqual(next.map(g => g.rows.map(r => r.node.id)), [['c','b','d'],['a']])
+})

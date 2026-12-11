@@ -1,7 +1,8 @@
 import { useId, useState, type CSSProperties } from 'react'
+import { loadWorktreesOf } from '../ws'
 import { ownerWorkspace } from '../lib/actions'
 import { HistoryList } from './HistoryList'
-import { Files, FolderOpen, GitCompareArrows, History, LayoutList, ShieldCheck, X } from 'lucide-react'
+import { Files, FolderOpen, GitCompareArrows, History, LayoutList, X } from 'lucide-react'
 import { failCount, useSdd } from '../lib/sdd'
 import { VerdictsTab } from './panel/VerdictsTab'
 import { ErrorBoundary } from './ErrorBoundary'
@@ -11,6 +12,7 @@ import { basename } from '../lib/format'
 import { refreshGit, useGit } from '../lib/git'
 import { Branch } from './bits'
 import { BranchPicker } from './pickers/BranchPicker'
+import { TeamTrees } from './panel/TeamTrees'
 import { FilesTab } from './panel/FilesTab'
 import { ChangesTab } from './panel/ChangesTab'
 import { OverviewTab } from './panel/OverviewTab'
@@ -23,6 +25,7 @@ const clampPanel = (w: number) => Math.round(Math.min(Math.max(window.innerWidth
 export function WorkspacePanel() {
   const cwd = useActiveCwd()
   const [refreshing, setRefreshing] = useState(false)
+  const [refreshId, setRefreshId] = useState(0)
   const tab = useStore(panelPreference)
   const panelId = useId()
   const panelWidth = useStore((s) => s.panelWidth)
@@ -39,7 +42,7 @@ export function WorkspacePanel() {
   const plans = useSdd(cwd, allPlans ? null : activeSession)
   const openOn = useFeature('open')
   const historyOn = useFeature('cli-history')
-  const fails = failCount(plans)
+  const shared = project?.kind === 'root' && wtKey(project.path) === wtKey(cwd ?? '')
   const overviewByDefault = useStore(panelOverviewDefault)
   const issues = useStore((s) => s.sessions.find((session) => session.id === activeSession)?.nativeWorkflow?.openIssues ?? 0)
 
@@ -47,11 +50,10 @@ export function WorkspacePanel() {
   const name = project && wtKey(project.path) !== wtKey(cwd) ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
 
   const tabs = [
-    ...(activeSession ? [{ key: 'overview' as const, label: 'Обзор', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' }] : []),
+    { key: 'overview' as const, label: 'Работа', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' },
     { key: 'files' as const, label: 'Файлы', Icon: Files },
-    { key: 'changes' as const, label: 'Изменения', Icon: GitCompareArrows, count: changed, countLabel: 'изменённых файлов', countClass: 'count-run' },
-    ...(plans?.length || allPlans ? [{ key: 'verdicts' as const, label: 'Вердикты', Icon: ShieldCheck, count: fails, countLabel: 'провалено шагов', countClass: 'count-fail' }] : []),
-    ...(historyOn ? [{ key: 'history' as const, label: 'История CLI', Icon: History }] : []),
+    { key: 'changes' as const, label: 'Git', Icon: GitCompareArrows, count: changed, countLabel: 'изменённых файлов', countClass: 'count-run' },
+    ...(historyOn ? [{ key: 'history' as const, label: 'История', Icon: History }] : []),
   ]
   const active = resolvePanelTab(tab, tabs.map((item) => item.key), overviewByDefault)
 
@@ -85,7 +87,12 @@ export function WorkspacePanel() {
           {openOn && <IconButton label="Открыть папку в файловом менеджере" icon={<FolderOpen />} onClick={() => openFolder(cwd)} />}
           <RefreshButton compact busy={refreshing} tip="Обновить git-статус" onClick={async () => {
             setRefreshing(true)
-            try { await refreshGit(cwd) } finally { setRefreshing(false) }
+            try {
+              if (shared) {
+                await loadWorktreesOf(workspaces.filter((p) => p.isGit).map((p) => p.id))
+                setRefreshId((n) => n + 1)
+              } else await refreshGit(cwd)
+            } finally { setRefreshing(false) }
           }} />
           <IconButton label="Скрыть панель" icon={<X />} onClick={() => setState({ panel: false, panelOverlay: false })} />
         </div>
@@ -112,13 +119,20 @@ export function WorkspacePanel() {
           </button>
         ))}
       </div>
-      <div className="wpanel-body" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${active}`} tabIndex={0} key={`${cwd}|${active}`}>
-        <ErrorBoundary key={active} area={active === 'overview' ? 'обзор' : active === 'files' ? 'файлы' : active === 'verdicts' ? 'вердикты' : active === 'history' ? 'историю' : 'изменения'}>
-          {active === 'overview' && activeSession ? <OverviewTab key={activeSession} sessionId={activeSession} />
-            : active === 'history' && historyOn ? <div className="wpanel-section"><HistoryList cwd={cwd} /></div>
-            : active === 'files' ? <FilesTab key={cwd} cwd={cwd} status={git?.status ?? null} />
-            : active === 'verdicts' && (plans?.length || allPlans) ? <VerdictsTab cwd={cwd} plans={plans ?? []} scope={activeSession ? { all: allPlans, set: (all) => setAllPlansContext(all ? context : null) } : undefined} />
-              : <ChangesTab key={cwd} cwd={cwd} />}
+      <div className="wpanel-body" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${active}`} tabIndex={0} key={`${context}|${active}|${refreshId}|${git?.status?.branch ?? ''}`}>
+        <ErrorBoundary key={active} area={active === 'overview' ? 'обзор' : active === 'files' ? 'файлы' : active === 'history' ? 'историю' : 'изменения'}>
+          {active === 'overview' ? <>
+            {tab !== 'verdicts' && activeSession && <OverviewTab sessionId={activeSession} />}
+            {!activeSession && (shared ? <TeamTrees cwd={cwd} section="changes" /> : <p className="wpanel-note">Выберите чат этого дерева, чтобы открыть его задачу и план.</p>)}
+            {plans && <details className="work-verdicts" key={tab} open={tab === 'verdicts' || undefined}>
+              <summary>Вердикты и планы папки{failCount(plans) > 0 && ` · провалено: ${failCount(plans)}`}</summary>
+              <VerdictsTab cwd={cwd} plans={plans} scope={activeSession ? { all: allPlans, set: (all) => setAllPlansContext(all ? context : null) } : undefined} />
+            </details>}
+            {tab === 'verdicts' && activeSession && <OverviewTab sessionId={activeSession} />}
+          </> : active === 'history' && historyOn ? <div className="wpanel-section"><HistoryList cwd={cwd} /></div>
+            : active === 'files' && shared ? <TeamTrees cwd={cwd} section="files" />
+            : active === 'files' ? <FilesTab cwd={cwd} status={git?.status ?? null} plans={plans ?? []} />
+            : shared ? <TeamTrees cwd={cwd} section="changes" /> : <ChangesTab cwd={cwd} />}
         </ErrorBoundary>
       </div>
     </aside>

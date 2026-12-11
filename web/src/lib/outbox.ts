@@ -4,6 +4,7 @@ import { getState, sessionContinuityId } from '../store'
 import type { Message, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
+export type UserMessageIntent = 'info' | 'clarification'
 type State = NonNullable<Message['deliveryState']>
 interface Receipt { id: string; clientMessageId: string; state: State; via?: 'mcp' }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
@@ -17,10 +18,12 @@ interface DeliveryResponse {
 
 export interface Outgoing {
   id: string
+  createdAt?: number
   sessionId: string
   text: string
   cut?: boolean
   deliveryMode?: DeliveryMode
+  intent?: UserMessageIntent
   force?: boolean
   error: string | null
   checking: boolean
@@ -39,6 +42,7 @@ const requestOptions = { timeoutMs: 5000, allowDisconnected: true }
 export const deliveryWaitLabel = (wait?: string | null) => ({
   recovery: 'Ждёт сверки ACP',
   review: 'Ждёт сверки результата предыдущего хода',
+  cli_ownership: 'В очереди до подтверждённой передачи управления',
   answer: 'Ждёт ответа на вопрос',
   permission: 'Ждёт решения по разрешению',
   auth: 'Ждёт входа в CLI',
@@ -95,17 +99,13 @@ const route = (o: Pick<Outgoing, 'id' | 'sessionId'>) => `/sessions/${encodeURIC
 function observed(o: Outgoing, response: DeliveryResponse | null) {
   const current = find(o.id)
   if (!current || current.cancelling) return
-  if (response?.routingStatus === 'cancelled' || response?.receipt?.state === 'cancelled') {
-    drop(o.id)
-    return
-  }
   const routingStatus = response?.routingStatus ?? (response?.routing?.state === 'selection_required' ? 'selection_required' : undefined)
   patch(o.id, { receipt: response?.receipt, wait: response?.wait, targetId: response?.sessionId,
     routingStatus, routingReason: response?.routing?.reason,
     legacyAccepted: !routingStatus && !response?.receipt, checking: false, error: null })
 }
 
-async function lookup(o: Outgoing): Promise<DeliveryResponse | null> {
+async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>): Promise<DeliveryResponse | null> {
   try {
     return await api<DeliveryResponse>('GET', route(o), undefined, requestOptions)
   } catch (e) {
@@ -116,7 +116,8 @@ async function lookup(o: Outgoing): Promise<DeliveryResponse | null> {
 
 async function post(o: Outgoing) {
   const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
-    text: o.text, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}), ...(o.force ? { force: true } : {}),
+    text: o.text, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
+    ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
   }, requestOptions)
   observed(o, response)
 }
@@ -156,8 +157,8 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
   }
 }
 
-export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false) {
-  const o: Outgoing = { id: crypto.randomUUID(), sessionId, text, deliveryMode, force, cut, checking: true, error: null }
+export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent) {
+  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent, checking: true, error: null }
   put([...list, o])
   window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
   return reconcile(o, false, true)
@@ -179,19 +180,34 @@ export async function retryOutgoing(id: string) {
   if (o && !o.legacyAccepted) await reconcile(o, !o.routingStatus && !o.receipt, false)
 }
 
+export async function readDelivery(sessionId: string, id: string) {
+  return lookup({ sessionId, id })
+}
+
+export const deliveryCancelled = (r?: DeliveryResponse | null) => r?.routingStatus === 'cancelled' || r?.receipt?.state === 'cancelled'
+
+export async function requestCancelDelivery(sessionId: string, id: string) {
+  let failure: unknown
+  try {
+    const response = await api<DeliveryResponse>('DELETE', route({ sessionId, id }), undefined, requestOptions)
+    if (deliveryCancelled(response)) return { response, error: null }
+  } catch (e) { failure = e }
+  const response = await readDelivery(sessionId, id).catch(() => null)
+  if (deliveryCancelled(response)) return { response, error: null }
+  if (response?.receipt?.state === 'cli_activity' || response?.receipt?.state === 'completed') {
+    return { response, error: 'Агент уже получил сообщение.' }
+  }
+  return { response, error: failure instanceof ApiError && failure.status === 409
+    ? errorText(failure) : 'Отмена не подтверждена. Проверьте квитанцию перед повтором.' }
+}
+
 export async function cancelOutgoing(id: string) {
   const o = find(id)
-  if (!o || o.cancelling) return
+  if (!o || o.cancelling || deliveryCancelled(o)) return
   patch(id, { cancelling: true, error: null })
   try {
-    const result = await api<DeliveryResponse>('DELETE', route(o), undefined, requestOptions)
-    if (result?.routingStatus === 'cancelled' || result?.receipt?.state === 'cancelled') drop(id)
-  } catch (e) {
-    const current = await lookup(o).catch(() => null)
-    if (current?.routingStatus === 'cancelled' || current?.receipt?.state === 'cancelled') drop(id)
-    else patch(id, { receipt: current?.receipt ?? o.receipt, wait: current?.wait, routingStatus: current?.routingStatus ?? o.routingStatus,
-      targetId: current?.sessionId ?? o.targetId, error: errorText(e) })
-  } finally {
-    if (find(id)) patch(id, { cancelling: false })
-  }
+    const { response, error } = await requestCancelDelivery(o.sessionId, id)
+    patch(id, { receipt: response?.receipt ?? o.receipt, wait: response?.wait, routingStatus: response?.routingStatus ?? o.routingStatus,
+      targetId: response?.sessionId ?? o.targetId, error })
+  } finally { if (find(id)) patch(id, { cancelling: false }) }
 }

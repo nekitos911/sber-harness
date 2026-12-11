@@ -5,7 +5,7 @@ import type { GitStatus } from '../types'
 import { parseDiff, type DiffFile } from './diff'
 import { loadWorktreesOf } from '../ws'
 import { useTranscriptContext } from './transcriptContext'
-import { descendants, commandTaskKey, firstTask, branchHasTask } from './overview'
+import { descendants } from './overview'
 import { touchedRoots, type Root } from './toolRun'
 import { basename, normPath } from './format'
 
@@ -123,7 +123,6 @@ export const gsLetter = (s: string) => (s === '?' ? 'U' : s === 'U' ? 'C' : s)
 
 export function useRelatedWorktrees(cwd: string, focus: string | null) {
   const sessions = useStore((s) => s.sessions)
-  const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
   const lists = useStore((s) => s.worktrees)
   // the chat on screen (and its helpers): the folder holds every chat's work, the panel shows this one's
@@ -133,33 +132,31 @@ export function useRelatedWorktrees(cwd: string, focus: string | null) {
   }, [sessions, focus, cwd])
   const transcripts = useTranscriptContext(here, !!focus)
   const messages = useMemo(() => here.flatMap((x) => transcripts[x.id] ?? []), [here, transcripts])
-  const keys = new Set<string>()
-  const key = focus && commandTaskKey(firstTask(transcripts[focus] ?? [])?.text ?? '')
-  if (key) keys.add(key)
-  const ids = new Set(here.map((x) => x.id))
   const running = here.some((x) => x.status === 'running')
   // every project's worktrees (an agent makes its own, e.g. <repo>-worktrees\KEY): which of them its edits are in
-  const gitIds = workspaces.filter((w) => w.isGit && !w.kind).map((w) => w.id)
-  const missing = gitIds.filter((id) => !lists[id]).join()
-  useEffect(() => { void loadWorktreesOf(missing.split(',').filter(Boolean)) }, [missing])
+  const gitIds = workspaces.filter((w) => w.isGit && (!w.kind || w.kind === 'repo')).map((w) => w.id)
+  const missing = gitIds.filter(id => !lists[id]).join()
+  const newPlacements = here.filter(s => s.workspaceId && s.worktreePath && lists[s.workspaceId] &&
+    !lists[s.workspaceId].some(w => wtKey(w.path) === wtKey(s.worktreePath!)))
+  const placementKey = JSON.stringify(newPlacements.map(s => [s.workspaceId, wtKey(s.worktreePath!)]).sort())
+  useEffect(() => {
+    const changed = (JSON.parse(placementKey) as [string, string][]).map(([id]) => id)
+    void loadWorktreesOf([...new Set([...missing.split(',').filter(Boolean), ...changed])])
+  }, [missing, placementKey])
   const rows = new Map<string, { path: string; branch: string | null; repo?: string; dirty?: number | null; edited?: boolean }>()
-  for (const t of tasks.filter((t) => here.some((x) => x.taskId === t.id))) {
-    keys.add((t.externalId || t.id).toUpperCase())
-    for (const w of t.worktrees ?? []) rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === w.workspaceId)?.name, dirty: w.dirty })
-  }
   for (const [wsId, list] of Object.entries(lists)) {
     for (const w of list) {
-      const own = ids.has(w.meta?.createdBySession ?? '') || here.some((x) => normPath(x.worktreePath || x.cwd) === normPath(w.path))
-      if (!own && !branchHasTask(w.branch, keys)) continue
+      const own = here.some((x) => x.id === w.meta?.createdBySession || wtKey(x.worktreePath || x.cwd) === wtKey(w.path))
+      if (!own) continue
       rows.set(normPath(w.path), { path: w.path, branch: w.branch, repo: workspaces.find((x) => x.id === wsId)?.name, dirty: w.dirty })
     }
   }
   // what the agents here edit (also right in a project, without a worktree) and only read, from their steps
   const roots: Root[] = [
-    ...workspaces.filter((w) => w.isGit && !w.kind).map((w) => ({ path: w.path, name: w.name })),
+    ...workspaces.filter((w) => w.isGit && (!w.kind || w.kind === 'repo')).map((w) => ({ path: w.path, name: w.name })),
     ...Object.entries(lists).flatMap(([wsId, list]) => list.map((w) => ({ path: w.path, name: workspaces.find((x) => x.id === wsId)?.name ?? basename(w.path), branch: w.branch }))),
   ]
-  const touched = touchedRoots(messages, roots, new Map(here.map((x) => [x.id, x.cwd])))
+  const touched = touchedRoots(messages.filter((m) => m.tool?.status === 'ok'), roots, new Map(here.map((x) => [x.id, x.cwd])))
   for (const r of touched.edited) {
     const known = rows.get(normPath(r.path))
     const w = Object.values(lists).flat().find((x) => normPath(x.path) === normPath(r.path))

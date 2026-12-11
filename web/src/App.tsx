@@ -21,6 +21,7 @@ import { InboxView } from './views/InboxView'
 import { PrsView } from './views/PrsView'
 import { SettingsView } from './views/SettingsView'
 import { SetupView } from './views/SetupView'
+import { TabVisible } from './lib/live'
 import { ChatView } from './views/ChatView'
 import { DiffView, RecordedDiffView } from './views/DiffView'
 import { HistoryView } from './views/HistoryView'
@@ -159,7 +160,9 @@ export function App() {
             return (
               <section key={id} id={`panel-${id}`} className="tabpanel" role="tabpanel"
                 aria-labelledby={`tab-${id}`} tabIndex={shown ? 0 : undefined} hidden={!shown}>
-                <ErrorBoundary area={t.kind === 'session' ? 'эту сессию' : t.kind === 'file' ? 'файл' : 'изменения'}><TabContent tab={t} active={shown} owner={e.cwd} /></ErrorBoundary>
+                <ErrorBoundary area={t.kind === 'session' ? 'эту сессию' : t.kind === 'file' ? 'файл' : 'изменения'}>
+                  <TabVisible.Provider value={shown}><TabContent tab={t} active={shown} owner={e.cwd} /></TabVisible.Provider>
+                </ErrorBoundary>
               </section>
             )
           }))}

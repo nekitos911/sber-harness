@@ -164,9 +164,22 @@ async function handle(msg, notify = () => {}) {
     case 'tools/list':
       return { tools: await api('GET', '/api/agent/tools') };
     case 'tools/call': {
-      const name = msg.params?.name;
       try {
-        const args = msg.params?.arguments ?? {};
+        const params = msg.params;
+        if (!params || typeof params !== 'object' || Array.isArray(params) ||
+            typeof params.name !== 'string' || !params.name.trim()) {
+          throw new Error('В tools/call.params требуется имя инструмента в name');
+        }
+        const extra = Object.keys(params).find((key) => !['name', 'arguments', '_meta'].includes(key));
+        if (extra !== undefined) {
+          const field = /^[\w.-]{1,60}$/.test(extra) ? ` «${extra}»` : '';
+          throw new Error(`Лишнее поле${field} в tools/call.params. Аргументы инструмента передаются внутри params.arguments`);
+        }
+        if (Object.hasOwn(params, 'arguments') && (!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
+          throw new Error('tools/call.params.arguments должен быть JSON-объектом');
+        }
+        const name = params.name;
+        const args = params.arguments ?? {};
         const scope = {};
         const result = SYNC_RUN_TOOLS.has(name)
           ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)

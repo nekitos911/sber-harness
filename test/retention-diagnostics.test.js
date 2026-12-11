@@ -174,6 +174,8 @@ test('a live tool prevents silence recovery, and a crash keeps its result unknow
   const read = async () => (await h.api('GET', '/api/state')).body.sessions.find((session) => session.id === id);
   const live = await waitFor(async () => { const s = await read(); return s.lastEventKind === 'tool_running' && s; }, { what: 'live tool' });
   assert.equal(live.status, 'running');
+  const claim = sid => h.api('POST', '/api/agent/worktree_claim', { paths: ['effect.txt'] }, { 'x-harness-session': sid });
+  assert.deepEqual((await claim(id)).body, { ok: true });
   await h.api('POST', '/api/sessions/' + id + '/messages', { text: 'synthetic queued input' });
   const stopped = await waitFor(async () => { const s = await read(); return s.interrupted?.reason === 'unknown_result' && s; }, { what: 'unknown tool result' });
   assert.equal(stopped.turnCount, 1);
@@ -182,4 +184,8 @@ test('a live tool prevents silence recovery, and a crash keeps its result unknow
   const alerts = (await h.api('GET', '/api/state')).body.notifications.filter((notice) => notice.sessionId === id);
   assert.deepEqual(alerts.filter((notice) => notice.kind === 'escalation'), []);
   assert.equal((await h.api('POST', '/api/sessions/' + id + '/revive')).status, 409);
+  const second = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: dir, prompt: '#silent' })).body;
+  await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.some(s => s.id === second.id && s.status === 'running'));
+  await h.api('POST', '/api/sessions/' + id + '/stop');
+  assert.deepEqual((await claim(second.id)).body, { ok: false, kind: 'physical_collision', file: 'effect.txt' });
 });

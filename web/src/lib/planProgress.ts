@@ -1,0 +1,103 @@
+import type { ExecutionBudget, Session, SessionPlan } from '../types'
+import { PLAN_STATE, type IndicatorState } from './sessionState.ts'
+
+type Node = SessionPlan['nodes'][number]
+const GROUPS = {
+  attention: 'Ждут решения', blocked: 'Заблокированы', failed: 'Ошибки', unknown: 'Без подтверждения',
+  running: 'Работают', starting: 'Запускаются', verifying: 'На проверке', reported: 'Отчёт получен',
+  dependency: 'Ожидают зависимостей', slot: 'Ожидают слота', resource: 'Ожидают ресурса', pending: 'Ожидают запуска',
+  recovering: 'Восстанавливаются', interrupted: 'Прерваны', stopped: 'Остановлены', cancelled: 'Отменены', accepted: 'Приняты',
+} as const
+
+type Group = keyof typeof GROUPS
+const fact = (group: Group, icon: IndicatorState, label: string) => ({ group, icon, label })
+const resourceLabels = { build: 'ожидает слота проверки', memory: 'ожидает свободной памяти',
+  paused: 'запуски приостановлены', slot: 'ожидает слота', provider: 'ожидает подключения агента' }
+
+function confirmedRunning(s: Session) {
+  return s.status === 'running' && !s.waitingFor && !s.openQuestionCount && !s.stalled && !s.turnClosing &&
+    !s.interrupted && !s.executionQueued && !s.startWait && s.phase !== 'starting' && s.phase !== 'auth' && !s.report &&
+    (s.workerLiveness ? s.workerLiveness.state === 'verified_running' : !!s.pid)
+}
+
+export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitReasons'][string], connected = true) {
+  if (node.unknown) return fact('unknown', 'unknown', 'результат не подтверждён')
+  if (node.waitReason === 'clarification') return fact('attention', 'waiting_answer', 'требуется уточнение')
+  if (node.state === 'accepted') return fact('accepted', 'done', PLAN_STATE.accepted)
+  if (node.state === 'cancelled') return fact('cancelled', 'stopped', PLAN_STATE.cancelled)
+  if (node.state === 'blocked') return fact('blocked', 'blocked', PLAN_STATE.blocked)
+  if (node.state === 'failed') return fact('failed', 'error', PLAN_STATE.failed)
+  if (node.state === 'recovering') return fact('recovering', 'interrupted', PLAN_STATE.recovering)
+  if (node.state === 'pending') {
+    if (node.waitReason === 'dependency') return fact('dependency', 'dependency', 'ожидает зависимости')
+    if (node.waitReason === 'writer') return fact('resource', 'queued', 'ожидает освобождения области записи')
+    if (node.waitReason === 'admission') return fact('resource', 'queued', 'ожидает допуска к запуску')
+    if (node.waitReason === 'slot') return fact('slot', 'queued', 'ожидает слота')
+  }
+  if (node.state === 'running' && s) {
+    if (s.waitingFor === 'permission') return fact('attention', 'waiting_permission', 'ждёт разрешения')
+    if (s.waitingFor === 'answer' || s.openQuestionCount) return fact('attention', 'waiting_answer', 'ждёт ответа')
+    if (s.waitingFor === 'auth' || s.phase === 'auth') return fact('attention', 'auth', 'требуется вход')
+    if (s.interrupted || s.workerLiveness?.state === 'lost') return fact('interrupted', 'interrupted', 'попытка прервана')
+    if (s.status === 'stopped' || s.report?.status === 'stopped') return fact('stopped', 'stopped', 'исполнитель остановлен')
+    if (s.status === 'error' || s.status === 'failed' || ['failed', 'timeout'].includes(s.report?.status ?? '')) return fact('failed', 'error', 'ошибка исполнителя')
+    if (s.report?.status === 'done') return fact('reported', 'reported', 'отчёт получен')
+  }
+  if (wait) return fact(wait === 'slot' || wait === 'build' ? 'slot' : 'resource', 'queued', resourceLabels[wait])
+  if (node.state === 'pending') return fact('pending', 'queued', PLAN_STATE.pending)
+  if (node.state === 'dispatching') return fact('starting', 'starting', PLAN_STATE.dispatching)
+  if (node.state === 'verifying') return fact('verifying', 'verifying', PLAN_STATE.verifying)
+  if (node.state === 'running' && s) {
+    if (s.executionQueued || s.startWait) return fact('slot', 'queued', 'в очереди на запуск')
+    if (s.phase === 'starting') return fact('starting', 'starting', 'запускается')
+    if (connected && confirmedRunning(s)) return fact('running', 'running', 'в работе')
+  }
+  return fact('unknown', 'unknown', 'процесс не подтверждён')
+}
+
+export function nodeStatus(node: Node, session?: Session, wait?: ExecutionBudget['waitReasons'][string]) {
+  return nodeFacts(node, session, wait).label
+}
+
+export function groupPlanNodes(plan: SessionPlan, sessions: Session[], waits: ExecutionBudget['waitReasons'] | undefined, connected: boolean) {
+  const members = new Map(sessions.map(s => [s.id, s]))
+  const buckets = new Map<Group, { node: Node; status: ReturnType<typeof nodeFacts> }[]>()
+  for (const node of plan.nodes) {
+    const session = node.sessionId ? members.get(node.sessionId) : undefined
+    const wait = (node.sessionId && waits?.[node.sessionId]) || waits?.[`plan:${plan.id}:${node.id}`]
+    const status = nodeFacts(node, session, wait, connected)
+    const rows = buckets.get(status.group) ?? []
+    rows.push({ node, status })
+    buckets.set(status.group, rows)
+  }
+  // Fixed group order and the scheduler's node order. Activity timestamps never sort the list.
+  return (Object.keys(GROUPS) as Group[]).flatMap(key => {
+    const rows = buckets.get(key)
+    return rows ? [{ key, label: GROUPS[key], rows }] : []
+  })
+}
+
+export function planCounts(plan: SessionPlan) {
+  const accepted = plan.nodes.filter(n => n.state === 'accepted' && !n.unknown && n.waitReason !== 'clarification').length
+  const complete = plan.nodes.length > 0 && accepted === plan.nodes.length
+  const settled = complete || (!!plan.settledAt && !plan.nodes.some(n => n.unknown || n.waitReason === 'clarification'))
+  return { accepted, complete, settled }
+}
+
+export function planLiveCount(sessions: Session[], runningIds: Set<string | undefined>) {
+  return sessions.filter(s => runningIds.has(s.id) && confirmedRunning(s)).length
+}
+
+export function coordinatorPlanStatus(session?: Pick<Session, 'status' | 'waitingFor' | 'interrupted' | 'orchestrationPlan' | 'openQuestionCount'>) {
+  const plan = session?.orchestrationPlan
+  if (!plan || !session || session.status !== 'idle' || session.waitingFor || session.openQuestionCount || session.interrupted) return ''
+  if (plan.nodes.some(n => n.waitReason === 'clarification')) return 'Требуется уточнение плана'
+  if (plan.nodes.some(n => n.unknown)) return 'Результат требует сверки'
+  if (plan.nodes.some(n => n.state === 'blocked' || n.state === 'failed')) return 'План требует внимания'
+  if (plan.nodes.length && plan.nodes.every(n => n.state === 'accepted')) return 'План выполнен'
+  if (plan.nodes.some(n => n.state === 'verifying')) return 'Ожидает проверки результатов'
+  if (plan.nodes.some(n => n.state === 'running')) return 'Ожидает исполнителей'
+  if (plan.nodes.some(n => n.state === 'pending' || n.state === 'dispatching')) return 'Ожидает запуска исполнителей'
+  if (plan.nodes.some(n => n.state === 'cancelled')) return 'Есть отменённые шаги'
+  return ''
+}

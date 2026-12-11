@@ -120,6 +120,16 @@
 .ag-depth-2 { margin-left: 28px; }
 .ag-depth-3 { margin-left: 42px; }
 
+.ag-limits { color: var(--ink-2); font-size: var(--fs-sm); }
+.ag-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-2); }
+.ag-team-count { justify-self: start; text-align: left; padding: 2px 0; border: 0; background: transparent; color: var(--signal); }
+.ag-workplace { padding: 0; border: 0; background: none; text-align: left; color: var(--signal); overflow-wrap: anywhere; }
+.ag-workplace:hover, .ag-team-count:hover { text-decoration: underline; }
+.ag-context { gap: var(--sp-1); }
+@container agents (max-width: 1050px) {
+  .ag-view-head .ag-search { width: clamp(180px, 23cqi, 300px); }
+}
+
 @container agents (max-width: 820px) {
   .ag-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 9px; }
   .ag-leading { grid-column: 1; grid-row: 1; align-self: start; }

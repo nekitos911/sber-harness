@@ -5,8 +5,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadConfig, readJsonFile } from '../server/config.js';
 
 export const DESKTOP_FLAG = '--harness-desktop';
 const SELF = fileURLToPath(import.meta.url);
@@ -96,17 +98,44 @@ export function electronBinary(root = ROOT, requireFrom, inside = isElectron()) 
   return typeof loaded === 'string' ? loaded : join(dirname(entry), 'dist', readFileSync(join(dirname(entry), 'path.txt'), 'utf8'));
 }
 
-/** `npm run desktop` → Electron with the desktop marker; anything else → the plain server. */
-export function runDesktop(root = ROOT, argv = process.argv, spawnProcess = spawn, electronPath = electronBinary(root)) {
+export function desktopConfig(root, argv, env) {
+  const at = argv.indexOf('--data-dir');
+  const demo = argv.includes('--demo');
+  const own = demo && env.HARNESS_CONFIG ? readJsonFile(resolve(root, env.HARNESS_CONFIG)) : {};
+  return loadConfig({ root, configFile: env.HARNESS_CONFIG, dataDir: at >= 0 ? argv[at + 1] : demo && (own.dataDir || 'data-demo'),
+    overrides: demo ? { port: own.port ?? 4778 } : {} });
+}
+
+export async function prepareDesktopRuntime(root, argv, env = process.env) {
+  const { ensureRuntime, inspectRuntime } = await import('./background.js');
+  const { dataDir, port = 4777, host } = desktopConfig(root, argv, env);
+  const live = await inspectRuntime(dataDir);
+  if (live?.ready) return live;
+  if (!live && port && !argv.includes('--port')) {
+    let selected = 0;
+    for (let candidate = port; candidate <= Math.min(port + 49, 65535); candidate++) {
+      const free = await new Promise(resolve => {
+        const probe = createServer().once('error', () => resolve(false));
+        probe.listen(candidate, host, () => probe.close(() => resolve(true)));
+      });
+      if (free) { selected = candidate; break; }
+    }
+    argv = [...argv, '--port', String(selected)];
+  }
+  return ensureRuntime({ dataDir, root, argv, env, node: process.execPath });
+}
+
+export async function runDesktop(root = ROOT, argv = process.argv, spawnProcess = spawn, electronPath = electronBinary(root), prepare = prepareDesktopRuntime) {
   if (argv.includes('--ui')) {
+    // On Windows a long-lived descendant can hold Electron open even after its quit event.
+    await prepare(root, desktopArgv(argv.slice(2)));
     const window = electronArgs(root, argv, undefined, electronPath);
     const child = spawnProcess(...window, { cwd: root, stdio: 'inherit', windowsHide: false });
-    // Electron's own exit never decides ours: a console (Ctrl+C, a closed terminal, a dev reload) must not end the
-    // window it started, so this entry waits for the window to be closed instead of mirroring its exit code
+    // Console interrupts close only the shell.
     const exitWindows = () => (process.platform === 'win32' ? child.kill() : process.kill(child.pid, 'SIGTERM'));
     process.on('SIGINT', exitWindows);
     process.on('SIGTERM', exitWindows);
-    child.on('exit', () => process.exit(0));
+    child.on('exit', (code) => process.exit(code ?? 1));
     return;
   }
   // no window asked for: the server itself, with the same flags — or the same answers it gives without starting

@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
-import { git, isService } from './git.js';
+import { git as runGit, isService } from './git.js';
 import { candidateEvidence, parentBaseline } from './orchestration-evidence.js';
 import { gitIdentity } from './work-routing.js';
 import { overlaps, portableKey } from './write-scope.js';
 
 const MAX_FILES = 1024;
+const git = (cwd, args, options) => runGit(cwd, ['-c', 'core.hooksPath=/dev/null', ...args], options);
 const MAX_BYTES = 64 * 1024 * 1024;
 const fail = (message) => { throw Object.assign(new Error(message), { status: 409 }); };
 const paths = (stdout) => stdout.split('\0').filter(Boolean);
@@ -105,42 +106,54 @@ async function scopedIndex(cwd) {
   return stagedPaths;
 }
 
-export async function collectIntegration({ repo, base, sources, exclude, allowCommits }) {
+export async function verifyIntegrationSources({ repo, base, baseRef, sources, exclude, allowCommits }) {
   const identity = await gitIdentity(repo);
+  const anchor = baseRef ? (await git(repo, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + baseRef + '^{commit}'])).stdout.trim()
+    : await parentBaseline(repo);
+  if (anchor !== base) fail('HEAD репозитория изменился после допуска плана');
+  for (const source of sources) {
+    const actual = await gitIdentity(source.cwd);
+    if (actual.repo !== identity.repo || actual.tree !== source.tree || source.base !== base) {
+      fail(`Не подтверждены репозиторий, рабочее дерево или общая база для ${source.id}`);
+    }
+    if (source.head !== base) {
+      if (!allowCommits) fail(`Коммиты в ${source.id} запрещены настройкой workerMayCommit`);
+      const ancestry = await git(source.cwd, ['merge-base', '--is-ancestor', base, source.head], { ok: [0, 1] });
+      if (ancestry.code !== 0) fail(`HEAD ${source.id} не наследует общий базовый коммит`);
+    }
+    const now = await candidateEvidence(source.cwd, exclude);
+    if (now.head !== source.head || now.fingerprint !== source.fingerprint) fail(`Снимок ${source.id} устарел`);
+  }
+}
+
+
+export async function collectIntegration({ repo, base, baseRef, sources, exclude, allowCommits, reconcile = false }) {
   const context = sources.map(({ id, cwd }) => `${id} (${cwd})`).join(', ');
   const reason = (error) => fail(`${error.message}. Источники: ${context}`);
-  async function verifySources() {
-    try {
-      if (await parentBaseline(repo) !== base) fail('HEAD репозитория изменился после допуска плана');
-      for (const source of sources) {
-        const actual = await gitIdentity(source.cwd);
-        if (actual.repo !== identity.repo || actual.tree !== source.tree || source.base !== base) {
-          fail(`Не подтверждены репозиторий, рабочее дерево или общая база для ${source.id}`);
-        }
-        if (source.head !== base) {
-          if (!allowCommits) fail(`Коммиты в ${source.id} запрещены настройкой workerMayCommit`);
-          const ancestry = await git(source.cwd, ['merge-base', '--is-ancestor', base, source.head], { ok: [0, 1] });
-          if (ancestry.code !== 0) fail(`HEAD ${source.id} не наследует общий базовый коммит`);
-        }
-        const now = await candidateEvidence(source.cwd, exclude);
-        if (now.head !== source.head || now.fingerprint !== source.fingerprint) fail(`Снимок ${source.id} устарел`);
-      }
-    } catch (error) { reason(error); }
-  }
+  const verifySources = () => verifyIntegrationSources({ repo, base, baseRef, sources, exclude, allowCommits }).catch(reason);
 
   await verifySources();
   const changes = new Map();
+  const parts = [];
+  let sharedFiles = false;
+  let count = 0;
   let bytes = 0;
   try {
     for (const source of sources) {
+      const group = [];
+      parts.push({ source, changes: group });
       const cwd = source.cwd;
       const [tracked, untracked, ignore, staged] = await Promise.all([
         git(cwd, ['--no-optional-locks', 'diff', '--raw', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '-z', base, '--']),
         git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']),
         ignored(cwd),
-        source.writePaths ? scopedIndex(cwd) : null,
+        source.writePaths || reconcile ? scopedIndex(cwd) : null,
       ]);
-      const scope = source.writePaths && new Set(source.writePaths);
+      const scope = source.writePaths?.map((entry) => process.platform === 'win32' ? portableKey(entry) : entry);
+      const owns = (file) => {
+        const key = process.platform === 'win32' ? portableKey(file) : file;
+        return scope?.some((entry) => key === entry || key.startsWith(entry + '/'));
+      };
       const inherited = new Map(Object.entries(source.inherited ?? {}));
       const modes = trackedPaths(tracked.stdout);
       for (const file of new Set([...modes.keys(), ...paths(untracked.stdout)])) {
@@ -149,29 +162,32 @@ export async function collectIntegration({ repo, base, sources, exclude, allowCo
           if (scope) fail(`Закрытый или служебный путь в проверяемой области: ${file}`);
           continue;
         }
-        if (scope && !scope.has(file) && !inherited.has(file)) fail(`Файл вне заявленных путей записи: ${file}`);
+        if (scope && !owns(file) && !inherited.has(file)) fail(`Файл вне заявленных путей записи: ${file}`);
         const oldMode = modes.get(file)?.old ?? '000000';
         const newMode = modes.get(file)?.next ?? '000000';
         if (![oldMode, newMode].every((mode) => ['000000', '100644', '100755'].includes(mode))) fail(`Необычный тип файла Git: ${file}`);
         if (process.platform === 'win32' && oldMode !== newMode && newMode === '100755') fail(`Режим исполняемого файла нельзя перенести без записи в индекс: ${file}`);
         if (process.platform === 'win32' && oldMode === '100755' && newMode === '100644') fail(`Режим исполняемого файла нельзя перенести без записи в индекс: ${file}`);
         const overlap = [...changes.keys()].find((prior) => overlaps(key, prior));
-        if (overlap) fail(`Пересечение путей ${changes.get(overlap).file} и ${file}`);
-        if (changes.size >= MAX_FILES) fail('Суммарный снимок превышает 1024 файла');
+        if (overlap && !(reconcile && changes.get(overlap).file === file)) fail(`Пересечение путей ${changes.get(overlap).file} и ${file}`);
+        if (overlap) sharedFiles = true;
+        if (++count > MAX_FILES) fail('Суммарный снимок превышает 1024 файла');
         const content = await readFile(cwd, file, MAX_BYTES - bytes);
+        if (content && process.platform === 'win32' && oldMode === '100755' && newMode === '100755') content.mode = 0o755;
         bytes += content?.data.length ?? 0;
         const change = { file, content, existed: oldMode !== '000000' };
-        if (inherited.has(file) && !scope?.has(file) && (staged?.has(file) || inherited.get(file) !== changeDigest(change))) {
+        if (inherited.has(file) && !owns(file) && (staged?.has(file) || inherited.get(file) !== changeDigest(change))) {
           fail(`Производный исполнитель изменил файл контрольного снимка вне своей области: ${file}`);
         }
         inherited.delete(file);
+        group.push(change);
         changes.set(key, change);
       }
-      for (const [file] of inherited) if (!scope?.has(file)) fail(`Из производного дерева исчез файл контрольного снимка: ${file}`);
+      for (const [file] of inherited) if (!owns(file)) fail(`Из производного дерева исчез файл контрольного снимка: ${file}`);
     }
   } catch (error) { reason(error); }
   await verifySources();
-  return { changes: [...changes.values()], verifySources };
+  return { changes: [...changes.values()], parts, sharedFiles, verifySources };
 }
 
 export async function applyIntegration(cwd, changes) {
@@ -191,4 +207,149 @@ export async function applyIntegration(cwd, changes) {
   const ignore = await ignored(cwd);
   const newlyIgnored = changes.find(({ file, content }) => content && ignore.has(file));
   if (newlyIgnored) fail(`После объединения файл ${newlyIgnored.file} стал игнорируемым`);
+}
+
+// Materialize only audited blobs. The source index, refs and checkout are never used as scratch space.
+async function snapshotCommit(cwd, base, changes, scratch, name, original = base, sourceCwd = cwd) {
+  const indexFile = path.join(scratch, 'index');
+  const index = (args) => git(cwd, ['--literal-pathspecs', ...args], { indexFile });
+  await index(['read-tree', base]);
+  const blob = path.join(scratch, 'content');
+  for (const { file, content } of changes) {
+    if (!content) {
+      await index(['update-index', '--force-remove', '--', file]);
+      continue;
+    }
+    await fs.writeFile(blob, content.data);
+    const sha = (await git(sourceCwd, ['hash-object', '-w', '--path=' + file, '--', blob])).stdout.trim();
+    const mode = content.mode === 0o755 ? '100755' : '100644';
+    await index(['update-index', '--add', '--cacheinfo', mode, sha, file]);
+  }
+  const tree = (await index(['write-tree'])).stdout.trim();
+  if ((await git(cwd, ['rev-parse', original + '^{tree}'])).stdout.trim() === tree) return original;
+  return integrationCommit(cwd, tree, [original], name);
+}
+
+async function integrationCommit(cwd, tree, parents, name) {
+  return (await git(cwd, ['-c', 'user.name=Harness', '-c', 'user.email=harness@localhost',
+    'commit-tree', tree, ...[...new Set(parents)].flatMap((sha) => ['-p', sha]), '-m', name])).stdout.trim();
+}
+
+async function detachedGitDir(cwd) {
+  const { stdout } = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
+  const [dir, common] = stdout.trimEnd().split(/\r?\n/);
+  if (!path.relative(await fs.realpath(common), await fs.realpath(dir)) ||
+    (await git(cwd, ['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] })).code !== 1) fail('Для интеграции требуется отдельное дерево без ветки');
+  return dir;
+}
+
+export async function reconcileIntegration(cwd, base, captured) {
+  const target = await gitIdentity(cwd);
+  if (captured.parts.length < 2 || new Set(captured.parts.map(({ source }) => source.tree)).size !== captured.parts.length ||
+      (await gitIdentity(captured.parts[0].source.cwd)).repo !== target.repo ||
+      captured.parts.some(({ source }) => source.tree === target.tree) ||
+      await parentBaseline(cwd) !== base) fail('Для объединения требуется отдельное чистое дерево без ветки на общей базе');
+  const dir = await detachedGitDir(cwd);
+  const scratch = await fs.mkdtemp(path.join(dir, 'integration-'));
+  const contributors = [];
+  const conflicts = new Set();
+  const files = captured.changes.map(({ file }) => file);
+  const versions = new Map();
+  const identicalPaths = new Set();
+  const mentions = new Map();
+  for (const { changes } of captured.parts) for (const { file } of changes) mentions.set(file, (mentions.get(file) ?? 0) + 1);
+  const hunks = [];
+  let hunksTruncated = false;
+  try {
+    let head;
+    for (const { source, changes } of captured.parts) {
+      const snapshot = await snapshotCommit(cwd, base, changes, scratch, source.id, source.head, source.cwd);
+      for (const change of changes) {
+        const version = changeDigest(change);
+        const previous = versions.get(change.file);
+        if (previous === version) identicalPaths.add(change.file);
+        else if (previous !== undefined) identicalPaths.delete(change.file);
+        versions.set(change.file, previous === undefined || previous === version ? version : null);
+        if (mentions.get(change.file) > 1) {
+          if (hunks.length >= 32) { hunksTruncated = true; continue; }
+          const diff = await git(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+            '--unified=0', base, snapshot, '--', change.file]);
+          const ranges = [];
+          for (const m of diff.stdout.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gm)) {
+            if (ranges.length === 16) { hunksTruncated = true; break; }
+            ranges.push({ start: Number(m[1]), count: Number(m[2] ?? 1) });
+          }
+          hunks.push({ nodeId: source.id, path: change.file, ranges });
+        }
+      }
+      contributors.push({ nodeId: source.id, head: source.head, snapshot });
+      if (!head) { head = snapshot; continue; }
+      // A repository merge driver may discard a side or execute a command. Only use Git's built-in text/binary handling.
+      for (const ref of [head, snapshot, base]) {
+        for (let offset = 0; offset < files.length; offset += 32) {
+          const attrs = paths((await git(cwd, ['check-attr', '--source=' + ref, '-z', 'merge', '--', ...files.slice(offset, offset + 32)])).stdout);
+          if (attrs.some((value, i) => i % 3 === 2 && !['unspecified', 'unset', 'set', 'text', 'binary'].includes(value))) {
+            fail('Для интеграции требуется стандартное трёхстороннее слияние Git');
+          }
+        }
+      }
+      const result = await git(cwd, ['-c', 'merge.default=text', 'merge-tree', '--write-tree', '--no-messages',
+        '--name-only', '-z', '--merge-base=' + base, head, snapshot], { ok: [0, 1] });
+      const [tree, ...unmerged] = paths(result.stdout);
+      if (result.code && !unmerged.length) fail('Git не сообщил пути конфликта');
+      for (const file of unmerged) conflicts.add(file);
+      head = await integrationCommit(cwd, tree, [head, snapshot], 'Integration candidate');
+    }
+    await captured.verifySources();
+    const names = paths((await git(cwd, ['diff', '--name-only', '--no-renames', '-z', base, head])).stdout);
+    if ([...names, ...conflicts].some((file) => !versions.has(file))) fail('Git создал путь вне проверенного набора изменений');
+    if (await parentBaseline(cwd) !== base) fail('Интеграционное дерево изменилось до подготовки результата');
+    await git(cwd, ['checkout', '--detach', head]);
+    const kind = conflicts.size ? 'text_conflict' : identicalPaths.size ? 'identical_edits' : 'merged';
+    return { kind, mergeKind: kind, base, head, contributors, paths: files, conflicts: [...conflicts], hunks, hunksTruncated,
+      ...(identicalPaths.size && { identicalPaths: [...identicalPaths] }) };
+  } finally { await fs.rm(scratch, { recursive: true, force: true }); }
+}
+
+export async function sealIntegration(cwd, outcome, candidate, changes, exclude, maxRepairs = 2, beforeMove) {
+  const dir = await detachedGitDir(cwd);
+  if (candidate.head !== outcome.head) fail('Изменился закреплённый HEAD интеграции');
+  const dirty = paths((await git(cwd, ['diff', '--name-only', '--no-renames', '-z', 'HEAD'])).stdout);
+  dirty.push(...paths((await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).stdout));
+  if (dirty.some((file) => !outcome.paths.includes(file))) fail('Исправление вышло за границы файлов интеграции');
+  if (outcome.kind === 'text_conflict' && outcome.conflicts.some((file) => !dirty.includes(file) ||
+    /^(?:<{7}|\|{7}|={7}|>{7})(?: |\r?$)/m.test(changes.find((row) => row.file === file)?.content?.data.toString('utf8') ?? ''))) {
+    fail('Остались неразрешённые конфликты объединения');
+  }
+  if (!dirty.length) return candidate.head;
+  if ((outcome.repairs ?? 0) >= maxRepairs) fail('Исчерпаны попытки исправления интеграции');
+  const scratch = await fs.mkdtemp(path.join(dir, 'integration-'));
+  try {
+    const snapshot = await snapshotCommit(cwd, outcome.base, changes, scratch, 'Verified repair files');
+    const tree = (await git(cwd, ['rev-parse', snapshot + '^{tree}'])).stdout.trim();
+    const head = await integrationCommit(cwd, tree, [candidate.head], 'Integration repair');
+    if ((await candidateEvidence(cwd, exclude)).fingerprint !== candidate.fingerprint) fail('Снимок исправления устарел');
+    beforeMove?.({ from: candidate.head, head });
+    await git(cwd, ['read-tree', tree]);
+    await git(cwd, ['update-ref', '--no-deref', 'HEAD', head, candidate.head]);
+    if (await parentBaseline(cwd) !== head) fail('Рабочее дерево не совпадает с зафиксированным исправлением');
+    return head;
+  } finally { await fs.rm(scratch, { recursive: true, force: true }); }
+}
+
+export async function completedRepair(cwd, integration) {
+  const pending = integration.pendingHead;
+  if (!pending || pending.from !== integration.outcome.head || await parentBaseline(cwd) !== pending.head ||
+    (await git(cwd, ['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] })).code !== 1) return false;
+  return (await git(cwd, ['rev-parse', '--verify', 'HEAD^'])).stdout.trim() === pending.from;
+}
+
+export async function recoverPreparedIntegration({ repo, integration, exclude, allowCommits }) {
+  const { base, sources, cwd, outcome, initialCheck, phase } = integration;
+  if (!['prepared', 'checked'].includes(phase)) return false;
+  await verifyIntegrationSources({ repo, base, sources, exclude, allowCommits });
+  if ((await gitIdentity(cwd)).repo !== (await gitIdentity(repo)).repo || await parentBaseline(cwd) !== outcome.head ||
+    (await git(cwd, ['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] })).code !== 1) return false;
+  return phase === 'prepared' || initialCheck?.head === outcome.head &&
+    initialCheck.commandDigest === integration.commandDigest && initialCheck.fingerprint === (await candidateEvidence(cwd, exclude)).fingerprint;
 }

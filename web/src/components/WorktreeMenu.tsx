@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, SquareTerminal, Sun, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
-import { closeDialog, getState, hasFeature, openDialog, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
+import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
+import { archiveMany, CLI_LIVE_TIP } from '../lib/sessionActions'
+import { cliLive } from '../lib/sessionState'
 import { isMac } from '../lib/keys'
 import { newChat, newTerminal, sessionActionKey } from '../lib/actions'
 import { runAction, useActionJob } from '../lib/jobs'
@@ -72,7 +74,11 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
   const canOpen = hasFeature('open')
   const canMeta = hasFeature('worktree-meta')
   const where = { cwd: wt.path, workspaceId: ws.id }
+  const chats = getState().sessions.filter((s) => s.kind === 'chat' && wtKey(s.worktreePath || s.cwd) === wtKey(wt.path))
+  const finished = chats.filter((s) => s.status === 'done' && !s.archived && !cliLive(s))
+  const external = chats.some(cliLive)
   const more: MenuItem[] = [
+    ...(finished.length ? [{ label: `Архивировать завершённые чаты (${finished.length})`, onSelect: () => void archiveMany(finished) }] : []),
     ...(canMeta ? [
       meta.sleeping
         ? { label: 'Разбудить', icon: <Sun />, actionKey: treeMetaKey(wt.path), onSelect: () => void patchMeta(ws.id, wt.path, { sleeping: false }) }
@@ -92,11 +98,15 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     { label: 'Открыть обзор рабочего дерева', icon: <Info />, onSelect: () => { setUnread(wt.path, false); openWorktreeOverview(wt.path) } },
     ...(canOpen ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(wt.path) }] : []),
     { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where), onSelect: () => void newChat(where) },
+    ...(chats.length ? [{ label: 'Связанные чаты', children: chats.map((s) => ({ label: s.title, onSelect: () => openSession(s.id) })) }] : []),
+    ...(task ? [{ label: 'Открыть задачу', onSelect: () => openTask(task.id) }] : []),
+    ...(task?.pr?.url && task.workspaceId === ws.id && task.branch && task.branch === wt.branch && /^https?:\/\//i.test(task.pr.url) ? [{ label: 'Открыть PR', onSelect: () => { window.open(task.pr!.url, '_blank', 'noopener,noreferrer') } }] : []),
+    { label: 'Открыть изменения', onSelect: () => { openWorktreeOverview(wt.path); showPanel('changes') } },
     { label: 'Показать файлы дерева', icon: <FolderOpen />, onSelect: () => { openWorktree(wt.path); showPanel('files') } },
     { label: 'Терминал', icon: <SquareTerminal />, actionKey: sessionActionKey('terminal', where), onSelect: () => void newTerminal(where) },
     { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(wt.path, 'путь') },
     { label: 'Ещё', icon: <Ellipsis />, children: more },
-    ...(!wt.main ? [{ label: 'Удалить рабочее дерево', icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
+    ...(!wt.main ? [{ label: 'Удалить рабочее дерево', disabled: external, hint: external ? CLI_LIVE_TIP : undefined, icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
   ]
 }
 
@@ -171,6 +181,15 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
   const risky = !!(refusal || (wt && ((wt.dirty ?? 0) > 0 || (wt.ahead ?? 0) > 0 || (wt.running ?? 0) > 0)))
 
   const submit = async () => {
+    const state = getState()
+    if (Object.entries(state.dirty).some(([key, dirty]) => dirty && key.startsWith(dirtyKey(path, '')))) {
+      setError('Сохраните открытые изменения редактора перед удалением дерева.')
+      return
+    }
+    if (state.sessions.some((s) => wtKey(s.worktreePath || s.cwd) === wtKey(path) && cliLive(s))) {
+      setError(CLI_LIVE_TIP)
+      return
+    }
     setBusy(true)
     setError(null)
     try {

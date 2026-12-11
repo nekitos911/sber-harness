@@ -53,13 +53,7 @@
       "approvalMode": "auto-edit",
       "approvalModes": ["plan", "default", "auto-edit", "auto"],
       "model": null,
-      "models": [
-        { "id": "Qwen3.8-Flash-Next-262k", "label": "Qwen 3.8 Flash Next", "context": "262k" },
-        { "id": "DeepSeek-V4.1-Flash-1017-262k", "label": "DeepSeek V4.1 Flash", "context": "262k" },
-        { "id": "GLM-5.3-Flash-262k", "label": "GLM 5.3 Flash", "context": "262k" },
-        { "id": "Qwen4-35B", "label": "Qwen 4 35B" },
-        { "id": "GigaChat-3.5-Ultra-Preview-128k", "label": "GigaChat 3.5 Ultra Preview", "context": "128k" }
-      ],
+      "models": [],
       "approvalModeLabels": {
         "plan": "Только план — ничего не меняет",
         "default": "Спрашивать перед действиями",

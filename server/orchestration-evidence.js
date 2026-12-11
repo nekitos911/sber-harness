@@ -302,3 +302,23 @@ export function unboundNegativeResults(messages, verification, actor, outcomes) 
   }
   return [...calls.values()].filter(({ id, code }) => code !== 0 && !bound.has(id)).map(({ id }) => id);
 }
+
+// Compare only bound observations for the same requirement and exact probe. Text similarity is insufficient.
+export function incompatibleIntegrationAssertions(authors) {
+  const seen = new Map();
+  for (const { id, candidate, requirementIds, verification } of authors) {
+    if (!verification?.passed || !candidate?.fingerprint || verification.candidate?.fingerprint !== candidate.fingerprint) continue;
+    const proofs = new Map((verification.items ?? []).flatMap((item) =>
+      (item.observations ?? []).map((ref) => [ref.key, ref.observation])));
+    for (const probe of Object.values(verification.probes ?? {})) {
+      if (!requirementIds?.some((key) => probe.requirementId === 'coverage:' + key) ||
+        !probe.requirementKey || !probe.selector || probe.expect?.op !== 'equals' || !proofs.has(probe.key)) continue;
+      const key = JSON.stringify([probe.requirementId, probe.requirementKey, probe.tool, probe.selector, probe.expect.path]);
+      const prior = seen.get(key);
+      const ref = { nodeId: id, requirementId: probe.requirementId, observation: proofs.get(probe.key), probe: probe.key };
+      if (prior && prior.ref.nodeId !== id && prior.value !== probe.expect.value) return [prior.ref, ref];
+      seen.set(key, { value: probe.expect.value, ref });
+    }
+  }
+  return [];
+}

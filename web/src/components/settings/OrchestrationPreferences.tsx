@@ -15,9 +15,9 @@ export function OrchestrationPreferences({ form, update }: Props) {
   return <section className="settings-section">
     <h2>Оркестрация</h2>
     <div className="set-rows">
-      <Row label="Стратегия выполнения" hint="Один агент ограничивает параллельность задачи. Командная работа предпочитает независимые узлы плана, когда это полезно.">
+      <Row label="Стратегия выполнения" hint="Один агент ограничивает параллельность задачи. Команда распределяет независимые узлы. В режиме планирования агент работает на чтение.">
         <Select label="Стратегия выполнения" value={value.strategy ?? 'adaptive'} onChange={(strategy) => set({ strategy })} options={[
-          { value: 'adaptive', label: 'Адаптивная' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Командная работа' },
+          { value: 'adaptive', label: 'Авто' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Командная работа' }, { value: 'plan', label: 'Только план' },
         ]} />
       </Row>
       <Row label="Глубина выполнения" hint="Риск задачи и обязательные проверки могут повысить глубину.">
@@ -33,6 +33,16 @@ export function OrchestrationPreferences({ form, update }: Props) {
       <Row label="Активных исполнителей одновременно" hint="Общий предел рабочих ходов Harness, включая проверяющих. Прогретые процессы в простое свободны.">
         <Select label="Активных исполнителей одновременно" value={String(value.maxActiveWorkers ?? 4)} options={choices(value.maxActiveWorkers ?? 4)}
           onChange={(n) => set({ maxActiveWorkers: Number(n) })} />
+      </Row>
+      <Row label="Параллельные проверки" hint="Проверки, запускаемые Harness, занимают также слот исполнения.">
+        <Select label="Параллельные проверки" value={String(value.maxConcurrentChecks ?? 1)} options={choices(value.maxConcurrentChecks ?? 1)}
+          onChange={n => set({ maxConcurrentChecks: Number(n) })} />
+      </Row>
+      <Row label="Резерв свободной памяти" hint="При нехватке памяти новые запуски ждут. Для возобновления требуется ещё 128 МиБ сверх резерва.">
+        <Select label="Резерв свободной памяти" value={String(value.minFreeMemoryMiB ?? 0)}
+          options={[...new Set([0, 512, 1024, 2048, 4096, value.minFreeMemoryMiB ?? 0])].sort((a, b) => a - b)
+            .map(n => ({ value: String(n), label: n ? `${n} МиБ` : 'Выключен' }))}
+          onChange={n => set({ minFreeMemoryMiB: Number(n) })} />
       </Row>
       <Row label="Исполнителей на одну задачу" hint={solo ? 'В режиме одного агента выполняется один рабочий ход задачи за раз.' : 'Общий предел также применяется.'}>
         <Select label="Исполнителей на одну задачу" value={String(solo ? 1 : value.maxWorkersPerTask ?? 3)} options={choices(value.maxWorkersPerTask ?? 3)}

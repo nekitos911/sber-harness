@@ -45,7 +45,8 @@ test('stage / unstage paths or all; a staged-only commit leaves the rest', async
   assert.equal(file(await status(), 'README.md').staged, true);
   assert.equal((await post('/api/git/unstage', { paths: ['README.md'] })).status, 200);
   assert.equal(file(await status(), 'README.md').staged, false);
-  await post('/api/git/stage', { all: true });
+  assert.equal((await post('/api/git/stage', { all: true })).status, 409, 'two unknown sources require an explicit set');
+  assert.equal((await post('/api/git/stage', { paths: ['README.md', 'новый файл.txt'] })).status, 200);
   assert.ok((await status()).files.every((f) => f.staged));
   await post('/api/git/unstage', { all: true });
   assert.ok((await status()).files.every((f) => !f.staged));

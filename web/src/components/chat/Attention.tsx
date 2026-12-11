@@ -1,16 +1,17 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
-import { subTitle } from '../../lib/format'
+import { fullTime, plural, subTitle } from '../../lib/format'
 import { ArrowRight, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Eye, Pencil, Plug, ShieldAlert, SquareTerminal, Wrench } from 'lucide-react'
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, restoreQuestionDraft, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
+import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, readQuestionAnswers, restoreQuestionDraft, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
-import { mcpParts, obj, pathOf, toolKind } from '../../lib/toolRun'
-import { summarizeInput } from '../../lib/toolcall'
+import { mcpParts, obj, safeToolInput, safeToolText, shellCommand, toolKind } from '../../lib/toolRun'
+import { gotoMessage } from '../../lib/overview'
 import type { Message, PermissionOption } from '../../types'
 import { Markdown } from '../Markdown'
 import { Button, Disclosure } from '../ui'
+import { CopyTextButton } from './MessageActions'
 
 /** Settled per the server: permission.resolved / choice / answered (the server's word over this browser's memory). */
 export const permissionSettled = (p: NonNullable<Message['permission']>) => p.resolved ?? p.choice ?? (p.answered ? 'answered' : null)
@@ -260,29 +261,91 @@ export function QuestionDock({ sessionId, questions, ref }: { sessionId: string;
 
 export function MessageQuestion({ m }: { m: Message }) {
   const q = m.question
+  const author = useStore((s) => q?.answeredBy && s.sessions.find((session) => session.id === q.answeredBy)?.title)
+  const origin = useStore((s) => q?.originSessionId && s.sessions.find((session) => session.id === q.originSessionId)?.id)
   if (!q) return <div className="msg">{m.text}</div>
-  const label = q.parts?.length ? q.parts.length + ' вопроса' : q.text.split('\n')[0]
-  return <div className="ask-history muted" role="note"><CircleHelp aria-hidden />
-    <span className="ellipsis">{label} · {q.resolved === 'skipped' ? 'пропущен' : q.answer ? 'отвечено' : q.answered ? 'закрыто' : 'ждёт ответа'}</span>
-  </div>
+  const parts: QuestionPart[] = q.parts?.length ? q.parts : [q]
+  const label = parts.length > 1 ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : q.text.split('\n')[0]
+  const result = q.resolved === 'skipped' ? 'Пропущено'
+    : q.resolved === 'cancelled' ? 'Отменено'
+      : q.resolved === 'expired' ? 'Срок истёк'
+        : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : 'Ждёт ответа'
+  const savedAnswer = !['skipped', 'cancelled', 'expired'].includes(q.resolved ?? '') ? q.answer : null
+  const answers = savedAnswer ? readQuestionAnswers(parts, savedAnswer) : null
+  const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author || q.answeredBy
+  const openOrigin = () => {
+    if (!origin) return
+    openSession(origin)
+    if (q.originQuestionId) requestAnimationFrame(() => gotoMessage(origin, q.originQuestionId!))
+  }
+  return <Disclosure className="ask-history" summary={<>
+    <CircleHelp className="ask-history-icon" aria-hidden /><span className="ellipsis">{label} · {result}</span>
+  </>}>
+    <div className="attention-history-body">
+      {parts.map((part, i) => {
+        const answer = answers?.[i]
+        const choices = answer && part.multiSelect && part.options.every((option) => !option.label.includes(', '))
+          ? answer.split(', ') : answer ? [answer] : []
+        const isSelected = (option: QuestionPart['options'][number]) => choices.some((choice) => choice === option.label || choice === option.value)
+        const selected = choices.every((choice) => part.options.some((option) => option.label === choice || option.value === choice))
+        return <section key={i}>
+          <Markdown text={safeToolText(part.text)} />
+          {!!part.options.length && <ul>
+            {part.options.map((option, index) => <li key={index} data-selected={selected && isSelected(option) || undefined}>
+              {safeToolText(option.label)}{selected && isSelected(option) && ' · выбрано'}
+              {option.description && <div className="muted">{safeToolText(option.description)}</div>}
+            </li>)}
+          </ul>}
+          {answer && !selected && <div className="ask-answer-text"><strong>Ответ</strong><div>{safeToolText(answer)}</div></div>}
+        </section>
+      })}
+      {savedAnswer && !answers && <div><strong>Ответ</strong><div className="ask-answer-text">{safeToolText(savedAnswer)}</div></div>}
+      {(answeredBy || q.answeredAt) && <div className="muted">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
+      {origin && <Button size="sm" variant="ghost" onClick={openOrigin}>Открыть исходный вопрос</Button>}
+    </div>
+  </Disclosure>
 }
 
 // ---------- permissions ----------
 
-/** «Выполнить команду: git push origin feature/T-1», «Изменить файл: src/sum.js», «Playwright / click». */
 function actionLine(tool: string, input: unknown): { icon: ReactNode; text: string } {
+  const name = /^\s*[{[]/.test(tool) ? '' : safeToolText(tool)
   const i = obj(input)
-  // GigaCode's ToolCall wrapper puts its JSON arguments in the request title: never show that as the tool's name
-  const name = /^\s*[{[]/.test(tool) ? '' : tool
-  if (typeof i.subagent_type === 'string') return { icon: <Bot />, text: `Запустить субагента ${i.subagent_type}: ${String(i.description ?? summarizeInput(input))}` }
-  if (!name) return { icon: <Wrench />, text: summarizeInput(input) || 'Вызов инструмента' }
+  if (typeof i.subagent_type === 'string') return { icon: <Bot />, text: 'Запустить субагента ' + safeToolText(i.subagent_type) }
   switch (toolKind(tool)) {
-    case 'shell': return { icon: <SquareTerminal />, text: `Выполнить команду: ${String(i.command ?? i.cmd ?? summarizeInput(input))}` }
-    case 'edit': return { icon: <Pencil />, text: `Изменить файл: ${pathOf(input) ?? summarizeInput(input)}` }
-    case 'read': return { icon: <Eye />, text: `Прочитать файл: ${pathOf(input) ?? summarizeInput(input)}` }
-    case 'mcp': { const [server, name] = mcpParts(tool); return { icon: <Plug />, text: `${server ? `${server} / ` : ''}${name}` } }
-    default: return { icon: <Wrench />, text: `${tool}: ${summarizeInput(input)}` }
+    case 'shell': {
+      const command = shellCommand(input)
+      const effect = /(?:^|[&;|]\s*|\s)(?:rm|rmdir|del|erase|Remove-Item|rd)(?=\s|$)/i.test(command)
+        ? 'Удаление файлов или каталогов'
+        : /\bgit\s+push\b/i.test(command) ? 'Публикация изменений'
+          : /\b(?:curl(?:\.exe)?|Invoke-WebRequest|Invoke-RestMethod)\b/i.test(command) ? 'Сетевой запрос' : 'Выполнение команды'
+      return { icon: <SquareTerminal />, text: effect }
+    }
+    case 'edit': return { icon: <Pencil />, text: 'Изменение файла' }
+    case 'read': return { icon: <Eye />, text: 'Чтение файла' }
+    case 'mcp': { const [server, method] = mcpParts(name); return { icon: <Plug />, text: [server, method].filter(Boolean).join(' / ') } }
+    default: return { icon: <Wrench />, text: name || 'Вызов инструмента' }
   }
+}
+
+function PermissionDetails({ permission: p, cwd }: { permission: NonNullable<Message['permission']>; cwd?: string }) {
+  const data = obj(p.input)
+  const command = toolKind(p.name || p.tool) === 'shell' ? shellCommand(p.input) : ''
+  const args = command ? Object.fromEntries(Object.entries(data).filter(([key]) => key !== 'command' && key !== 'cmd')) : p.input
+  const text = command || (p.input != null ? safeToolInput(args, true) : '')
+  const directory = data.cwd ?? data.directory ?? data.workdir ?? cwd
+  const reason = p.reason && safeToolText(p.reason)
+  const pattern = p.pattern && safeToolText(p.pattern)
+  return <div className="attention-history-body">
+    {typeof directory === 'string' && <p className="mono muted">{safeToolText(directory)}</p>}
+    {reason && reason !== command && <p>{reason}</p>}
+    {pattern && pattern !== command && <p>Область разрешения · <code>{pattern}</code></p>}
+    {text && text !== '{}' && <><pre tabIndex={0} aria-label={command ? 'Команда' : 'Аргументы'}>{text}</pre>
+      <CopyTextButton text={text} what={command ? 'команда' : 'аргументы'} /></>}
+    {command && Object.keys(obj(args)).some(key => !['cwd', 'directory', 'workdir'].includes(key)) &&
+      <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
+    {(p.resolvedBy || p.resolvedAt) && <p className="muted">{[p.resolvedBy === 'user' ? 'Пользователь' : p.resolvedBy, p.resolvedAt && fullTime(p.resolvedAt)].filter(Boolean).join(' · ')}</p>}
+  </div>
 }
 
 /** Headless: the CLI already said no; what the buttons do is retry with an allowance, allow for the chat, or leave it. */
@@ -329,7 +392,7 @@ export function PermissionCard({ m }: { m: Message }) {
   const [note, setNote] = useState('')
   const [noteOpen, setNoteOpen] = useState(false) // «Добавить пояснение»: before the decision, never instead of it
   const rejectRef = useRef<HTMLButtonElement>(null)
-  const { icon, text } = actionLine(p.tool, p.input)
+  const { icon, text } = actionLine(p.name || p.tool, p.input)
   const who = from ? `субагент ${subTitle(from.title)?.[0] ?? from.title}: ` : ''
   const options = p.options
   const primary = options.find(isOnce) ?? options.find((o) => !isReject(o))
@@ -352,23 +415,17 @@ export function PermissionCard({ m }: { m: Message }) {
   if (choice) {
     const o = options.find((x) => x.id === choice)
     const rejected = !!o && isReject(o)
-    return (
-      <div className="perm-card perm-done" data-rejected={rejected || undefined} role="note">
-        <ShieldAlert aria-hidden />
-        <span className="ellipsis">{who}{!o // «cancelled» (Stop, a new turn) or an option this client does not know
-          ? `${resolvedText(o, choice)}: ${p.pattern ?? text}`
-          : headless
-            ? (rejected ? `Оставлено отклонённым: ${p.pattern ?? text}` : `Разрешено: ${p.pattern ?? text}${isOnce(o) ? ' · повтор отправлен' : isProject(o) ? ' · для этого проекта' : ' · для этого чата'}`)
-            : `${resolvedText(o, choice)}: ${text}`}</span>
-      </div>
-    )
+    return <Disclosure className="perm-history" summary={<>
+      <ShieldAlert className="ask-history-icon" aria-hidden />
+      <span className="ellipsis">{who}{resolvedText(o, choice)} · {text}</span>
+      {rejected && <span className="sr-only">Действие отклонено</span>}
+    </>}><PermissionDetails permission={p} cwd={here?.cwd} /></Disclosure>
   }
   if (p.delegated && here?.delegatedPermissionId === p.id) {
     return <div className="perm-card perm-done" role="note"><ShieldAlert aria-hidden /><span>Разрешение на чтение ждёт координатора</span></div>
   }
   const onKey = (e: KeyboardEvent) => {
     if ((e.target as Element).matches('textarea, input')) return
-    if (e.key === 'Enter' && primary) { e.preventDefault(); void choose(primary) }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); rejectRef.current?.focus() }
   }
   return (
@@ -377,12 +434,12 @@ export function PermissionCard({ m }: { m: Message }) {
         {who && <span className="perm-from">{who}</span>}
         Агент просит разрешение
       </header>
-      <div className="perm-action"><span className="perm-icon" aria-hidden>{icon}</span><span className="mono">{text}</span></div>
-      {headless && p.pattern && <p className="perm-reason muted">Будет разрешено: <span className="mono">{p.pattern}</span></p>}
-      <Disclosure className="perm-more" summary={<span>Подробности</span>}>
-        {p.reason && <p className="perm-reason muted">{p.reason}</p>/* the CLI's own words, in English: on demand */}
-        <pre>{typeof p.input === 'string' ? p.input : JSON.stringify(p.input, null, 2)}</pre>
-      </Disclosure>
+      <div className="perm-action"><span className="perm-icon" aria-hidden>{icon}</span>
+        <span className="ellipsis">{text}</span>
+        {here?.branch && <span className="ellipsis muted">{safeToolText(here.branch)}</span>}
+      </div>
+      {p.reason && <p className="perm-reason muted ellipsis">{safeToolText(p.reason)}</p>}
+      <Disclosure className="perm-more" summary="Подробности"><PermissionDetails permission={p} cwd={here?.cwd} /></Disclosure>
       <div className="perm-actions">
         {options.map((o) => (
           <Button
@@ -394,9 +451,9 @@ export function PermissionCard({ m }: { m: Message }) {
             busy={busy === o.id}
             disabled={busy !== null && busy !== o.id}
             onClick={() => void choose(o)}
-            data-tip={!headless && optionLabel(o).length > 60 ? optionLabel(o) : undefined}
+            data-tip={!headless && optionLabel(o).length > 60 ? safeToolText(optionLabel(o)) : undefined}
           >
-            {headless ? HEADLESS_LABEL(o) : ACP_LABEL(o)}
+            {safeToolText(headless ? HEADLESS_LABEL(o) : ACP_LABEL(o))}
           </Button>
         ))}
       </div>

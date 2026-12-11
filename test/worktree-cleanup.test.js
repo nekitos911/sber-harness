@@ -23,16 +23,16 @@ before(async () => {
 });
 after(async () => { await h?.close(); rmrf(root); });
 
-function tree(project, branch) {
-  const { repo, workspaceId } = projects[project];
-  const dir = path.join(root, branch);
-  gitIn(repo, 'worktree', 'add', '-qb', branch, dir, 'develop');
-  return { workspaceId, path: dir };
+async function tree(project, branch) {
+  const { workspaceId } = projects[project];
+  const result = await h.api('POST', `/api/workspaces/${workspaceId}/worktrees`, { name: branch, base: 'develop' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  return { workspaceId, path: result.body.path };
 }
 
 test('bulk removes only confirmed rows, keeps branch and history, and repeats without deleting again', async () => {
-  const safe = tree('alpha', 'cleanup-safe');
-  const dirty = tree('beta', 'cleanup-staged');
+  const safe = await tree('alpha', 'cleanup-safe');
+  const dirty = await tree('beta', 'cleanup-staged');
   fs.writeFileSync(path.join(dirty.path, 'new.txt'), 'staged');
   gitIn(dirty.path, 'add', 'new.txt');
   const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: safe.path, prompt: 'Сохрани историю очистки' })).body;
@@ -54,9 +54,9 @@ test('bulk removes only confirmed rows, keeps branch and history, and repeats wi
 });
 
 test('apply rechecks drift, reports partial failure and preserves a successful row on retry', async () => {
-  const vanished = tree('gamma', 'cleanup-unregistered-project');
-  const safe = tree('alpha', 'cleanup-partial-safe');
-  const drift = tree('beta', 'cleanup-drift');
+  const vanished = await tree('gamma', 'cleanup-unregistered-project');
+  const safe = await tree('alpha', 'cleanup-partial-safe');
+  const drift = await tree('beta', 'cleanup-drift');
   const p = await preview([vanished, safe, drift]);
   assert.deepEqual(p.body.rows.map((r) => r.reasons.length), [0, 0, 0]);
   await h.api('DELETE', `/api/workspaces/${vanished.workspaceId}`);
@@ -70,11 +70,11 @@ test('apply rechecks drift, reports partial failure and preserves a successful r
 });
 
 test('refuses pinned trees, active work and unpushed or unintegrated commits, while sleep keeps files', async () => {
-  const pinned = tree('alpha', 'cleanup-pinned');
-  const unmerged = tree('beta', 'cleanup-diverged');
-  const waiting = tree('alpha', 'cleanup-waiting');
-  const terminal = tree('beta', 'cleanup-terminal');
-  const ignored = tree('alpha', 'cleanup-ignored');
+  const pinned = await tree('alpha', 'cleanup-pinned');
+  const unmerged = await tree('beta', 'cleanup-diverged');
+  const waiting = await tree('alpha', 'cleanup-waiting');
+  const terminal = await tree('beta', 'cleanup-terminal');
+  const ignored = await tree('alpha', 'cleanup-ignored');
   await h.api('PATCH', '/api/worktrees/meta', { path: pinned.path, pinned: true });
   gitIn(unmerged.path, 'commit', '--allow-empty', '-qm', 'Not integrated or pushed');
   fs.writeFileSync(path.join(ignored.path, 'ignored.txt'), 'must survive');

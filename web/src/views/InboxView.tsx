@@ -39,8 +39,8 @@ function WaitingForYou({ sessions, waiting, done, escalations, count }: {
   const n = count + escalations.length
   return <>
     {n > 0 && <section className="inbox-waiting" aria-label="Ждут вас">
-      <h2>Требуют решения</h2>
-      {waiting.map(x => <WaitingItem key={x.session.id} s={x.session} showTask request={x} />)}
+      <h2>Требуют решения <span className="count">{n}</span></h2>
+      {waiting.map(x => <WaitingItem key={x.session.id} s={x.session} showTask expanded={waiting.length === 1} request={x} />)}
       {escalations.map((e) => <EscalationItem key={e.id} n={e} />)}
     </section>}
     {done.length > 0 && <section className="inbox-waiting" aria-label="Результаты">
@@ -126,7 +126,7 @@ function DoneItem({ t, s }: { t: Task; s?: Session }) {
 }
 
 /** A waiting chat's open question / permission, answerable in place (also under a row of «Агенты»). */
-export function WaitingItem({ s, showTask, request }: { s: Session; showTask?: boolean; request?: InboxRequest }) {
+export function WaitingItem({ s, showTask, expanded = !showTask, request }: { s: Session; showTask?: boolean; expanded?: boolean; request?: InboxRequest }) {
   useEffect(() => { ensureMessages(s.id) }, [s.id])
   const refs = useStore((st) => st.transcripts[s.id]?.refs)
   const messages = useStore((st) => st.messages[s.id])
@@ -137,7 +137,7 @@ export function WaitingItem({ s, showTask, request }: { s: Session; showTask?: b
     (!request?.questionKeys || request.questionKeys.has(questionIdentity(questionAddress(m)))))
     .map(m => [questionIdentity(questionAddress(m)), m])).values()]
   return (
-    <InboxRow icon={open ? ShieldAlert : CircleHelp} expanded={!showTask} action={open ? 'Рассмотреть' : s.waitingFor === 'auth' ? 'Войти' : 'Ответить'}
+    <InboxRow icon={open ? ShieldAlert : CircleHelp} expanded={expanded} action={open ? 'Рассмотреть' : s.waitingFor === 'auth' ? 'Войти' : 'Ответить'}
       title={open ? `Разрешить ${open.permission!.tool}?` : questions[0]?.question?.parts?.[0]?.text || questions[0]?.question?.text ||
         (s.waitingFor === 'auth' ? 'Требуется вход в CLI' : s.waitingFor === 'permission' ? 'Запрос разрешения' : 'Агент ждёт ответа')}
       source={<><button type="button" onClick={() => openSession(s.id)}>{s.title}</button>
@@ -147,7 +147,9 @@ export function WaitingItem({ s, showTask, request }: { s: Session; showTask?: b
       {questions.length > 0 && <QuestionDock sessionId={s.id} questions={questions} />}
       {s.waitingFor === 'auth'
         ? <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть вход в CLI</button>
-        : !open && !questions.length && <span className="muted">{s.waitingFor === 'permission' ? 'Ждёт разрешения' : 'Ждёт ответа'} · откройте чат</span>}
+        : !open && !questions.length && (showTask
+          ? <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть запрос в чате</button>
+          : <span className="muted">{s.waitingFor === 'permission' ? 'Ждёт разрешения' : 'Ждёт ответа'} · откройте чат</span>)}
     </InboxRow>
   )
 }
@@ -199,6 +201,11 @@ export function InboxView() {
   const list = useMemo(() => notifications.filter((n) => !shownAbove(n) && (
     filter === 'all' || filter === 'error' && errorKinds.has(n.kind) || filter === 'result' && n.kind === 'done'
   )).sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || b.at - a.at), [notifications, shownAbove, filter])
+  const feedGroups = [
+    { title: 'Ошибки и предупреждения', items: list.filter(n => errorKinds.has(n.kind)) },
+    { title: 'Результаты', items: list.filter(n => n.kind === 'done') },
+    { title: 'Уведомления', items: list.filter(n => !errorKinds.has(n.kind) && n.kind !== 'done') },
+  ]
   const unread = unreadCount(notifications, sessions)
   const pending = requests.count + done.length + escalations.length
   const showWaiting = filter === 'all' || filter === 'decision'
@@ -238,11 +245,11 @@ export function InboxView() {
           <Inbox className="empty-icon" aria-hidden />
           <h2>{filter === 'all' ? 'Новых уведомлений нет' : 'В этом разделе пока пусто'}</h2>
         </div>
-      ) : list.length > 0 && (
-        <section className="inbox-feed"><h2>Уведомления</h2><ul className="inbox-list">
-          {list.map((n) => <Item key={n.id} n={n} />)}
+      ) : feedGroups.map(group => group.items.length > 0 && (
+        <section key={group.title} className="inbox-feed"><h2>{group.title} <span className="count">{group.items.length}</span></h2><ul className="inbox-list">
+          {group.items.map((n) => <Item key={n.id} n={n} />)}
         </ul></section>
-      )}
+      ))}
       </div></div>
     </div>
   )
@@ -254,7 +261,7 @@ function Item({ n }: { n: Notification }) {
   const modelAgent = useStore((s) => n.modelCatalog ? s.agents.find((a) => a.id === n.modelCatalog?.agent) : undefined)
   const now = useNow()
   const Icon = ICON[n.kind]
-  const live = n.kind === 'question' && !n.answered && !!session && !session.archived
+  const live = n.kind === 'question' && !settledAsk(n, session ? [session] : [])
   const moot = settledAsk(n, session ? [session] : [])
 
   const read = async () => {

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { expandHome } from './config.js';
+import { redactHistory } from './acp-recovery.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
@@ -17,7 +18,7 @@ export function globDirs(pattern) {
   let found = [root];
   for (const seg of abs.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
     if (!seg.includes('*')) {
-      found = found.map((d) => path.join(d, seg)).filter((d) => fs.existsSync(d));
+      found = found.map((d) => path.join(d, seg)); // the next readdir or final stat checks existence
       continue;
     }
     const re = new RegExp(`^${seg.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i');
@@ -60,12 +61,23 @@ function withoutFolderLine(text) {
   return lines.length > 1 && FOLDER_LINE(lines[0]) ? lines.slice(1).join('\n') : text;
 }
 
-/** A stored tool result: { output, error } of a functionResponse's response, as text. */
+// Tool arguments/results may be JSON objects. Match credential fields exactly so token counts and code identifiers survive.
+const credentialField = /^(?:authorization|proxy-authorization|cookie|set-cookie|access[ _-]?token|refresh[ _-]?token|(?:x-)?api[ _-]?key|client[ _-]?secret|password|token|secret)$/i;
+function redactHistoryValue(value) {
+  if (typeof value === 'string') return redactHistory(value);
+  if (Array.isArray(value)) return value.map(redactHistoryValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key, credentialField.test(key) ? '[скрыто]' : redactHistoryValue(item),
+  ]));
+}
+
+/** A stored tool result: { output, error } of a functionResponse's response before projection. */
 const resultOf = (response) => {
   if (response == null) return null;
   if (typeof response === 'string') return { text: response, error: false };
   const text = response.output ?? response.content ?? response.result ?? response;
-  return { text: typeof text === 'string' ? text : JSON.stringify(text), error: !!(response.isError ?? response.error) };
+  return { text, error: !!(response.isError ?? response.error) };
 };
 
 /** One file -> a record { id, projectHash, cwd, startedAt, updatedAt, model, messages } or { raw: true, ... }. */
@@ -98,7 +110,7 @@ export function parseHistoryFile(file, text) {
 
 /** Recorded messages -> transcript Message shapes (user / thought / assistant / tool), read-only. */
 export function historyMessages(rec, agent) {
-  if (rec.raw) return [{ id: 'h_raw', kind: 'system', text: `Нераспознанный формат истории (${rec.id}):\n${rec.text}`, at: null, imported: true }];
+  if (rec.raw) return [{ id: 'h_raw', kind: 'system', text: redactHistory(`Нераспознанный формат истории (${rec.id}):\n${rec.text}`), at: null, imported: true }];
   const out = [];
   const results = new Map(); // call id -> { text, error, at }: the tool_result lines of GigaCode records
   for (const m of rec.messages) {
@@ -139,11 +151,18 @@ export function historyMessages(rec, agent) {
       const output = c.resultDisplay ?? c.result ?? null;
       out.push({
         id: id(`c${out.length}`), kind: 'tool', text: c.name, at, imported: true,
-        tool: { id: c.id || id('c'), name: c.displayName || c.name, input: c.args ?? null, output: typeof output === 'string' ? output : output == null ? null : JSON.stringify(output), status: /error|fail|cancel/i.test(c.status || '') ? 'error' : 'ok' },
+        tool: { id: c.id || id('c'), name: c.displayName || c.name, input: c.args ?? null, output, status: /error|fail|cancel/i.test(c.status || '') ? 'error' : 'ok' },
       });
     }
   });
-  return out.map((m) => ({ ...m, agent }));
+  return out.map((m) => {
+    const row = { ...m, text: redactHistory(m.text), agent };
+    if (m.tool) {
+      row.tool = redactHistoryValue(m.tool);
+      if (row.tool.output != null && typeof row.tool.output !== 'string') row.tool.output = JSON.stringify(row.tool.output);
+    }
+    return row;
+  });
 }
 
 /** Where the record itself says the CLI ran: its field, else the first line of the first user message (older writes). */
@@ -202,23 +221,25 @@ export function createHistory(config) {
     return { ...rec, cwd: null, projectHash: null };
   }
 
+  const agentDirs = (agent) => (config.agents[agent]?.history?.dirs || []).flatMap(globDirs);
+
   /** Records of `agent`; with `wanted(hash, cwds)` only the folders it accepts are read (the others: a stat). */
-  async function records(agent, wanted = null) {
-    const out = [];
-    for (const dir of (config.agents[agent]?.history?.dirs || []).flatMap(globDirs)) {
+  async function* recordGroups(agent, wanted = null) {
+    for (const dir of agentDirs(agent)) {
+      let group;
       if (wanted) {
         let st;
         try { st = await fs.promises.stat(dir); } catch { continue; }
         let idx = dirIndex.get(dir);
         if (!idx || idx.mtimeMs !== st.mtimeMs) {
-          idx = { mtimeMs: st.mtimeMs, cwds: [...new Set((await dirRecords(dir)).map((r) => r.cwd).filter(Boolean))] };
+          group = await dirRecords(dir);
+          idx = { mtimeMs: st.mtimeMs, cwds: [...new Set(group.map((r) => r.cwd).filter(Boolean))] };
           dirIndex.set(dir, idx);
         }
         if (!wanted(path.basename(path.dirname(dir)), idx.cwds)) continue;
       }
-      out.push(...(await dirRecords(dir)));
+      yield group ?? await dirRecords(dir);
     }
-    return out;
   }
 
   /** sha256 of the cwd and its main-worktree root (Windows: both drive-letter cases, as CLIs differ). */
@@ -239,6 +260,12 @@ export function createHistory(config) {
   const agentsWithHistory = () => Object.keys(config.agents).filter((id) => config.agents[id]?.history?.dirs?.length && config.agents[id].enabled !== false);
 
   return {
+    matches(rec, cwd) {
+      const recorded = rec.cwd || historyFolder(rec);
+      if (!recorded) return hashesFor([cwd]).has(rec.projectHash);
+      try { return same(fs.realpathSync(recorded), fs.realpathSync(cwd)); }
+      catch { return false; }
+    },
     /** Recorded sessions of `paths` (the cwd and its main worktree), newest first. */
     async list(paths, linkedFor) {
       const hashes = hashesFor(paths);
@@ -246,16 +273,18 @@ export function createHistory(config) {
       const out = [];
       for (const agent of agentsWithHistory()) {
         // only this project's <hash>/chats folders, plus folders whose records name this cwd explicitly
-        for (const rec of await records(agent, (hash, cwds) => hashes.has(hash) || cwds.some(ours))) {
-          const mine = rec.cwd ? paths.some((p) => p && same(p, rec.cwd)) : hashes.has(rec.projectHash);
-          if (!mine) continue;
-          const firstUser = rec.messages.find((m) => String(m.type || m.role).toLowerCase() === 'user');
-          out.push({
-            id: rec.id, agent, cwd: rec.cwd || paths[0], file: rec.file, model: rec.model,
-            title: (firstUser ? textOf(firstUser.content) : path.basename(rec.file)).replace(/\s+/g, ' ').trim().slice(0, 80),
-            startedAt: rec.startedAt ?? null, updatedAt: rec.updatedAt ?? null, messages: rec.messages.length,
-            linkedSessionId: linkedFor(agent, rec.id), ...(rec.raw ? { raw: true } : {}),
-          });
+        for await (const group of recordGroups(agent, (hash, cwds) => hashes.has(hash) || cwds.some(ours))) {
+          for (const rec of group) {
+            const mine = rec.cwd ? paths.some((p) => p && same(p, rec.cwd)) : hashes.has(rec.projectHash);
+            if (!mine) continue;
+            const firstUser = rec.messages.find((m) => String(m.type || m.role).toLowerCase() === 'user');
+            out.push({
+              id: rec.id, agent, cwd: rec.cwd || paths[0], file: rec.file, model: rec.model,
+              title: redactHistory(firstUser ? textOf(firstUser.content) : path.basename(rec.file)).replace(/\s+/g, ' ').trim().slice(0, 80),
+              startedAt: rec.startedAt ?? null, updatedAt: rec.updatedAt ?? null, messages: rec.messages.length,
+              linkedSessionId: linkedFor(agent, rec.id), ...(rec.raw ? { raw: true } : {}),
+            });
+          }
         }
       }
       return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -264,14 +293,29 @@ export function createHistory(config) {
     async recent(sinceMs) {
       const out = [];
       for (const agent of agentsWithHistory()) {
-        for (const rec of await records(agent)) if ((rec.updatedAt || 0) >= sinceMs) out.push({ agent, rec: await resolveFolder(rec) });
+        for await (const group of recordGroups(agent)) {
+          for (const rec of group) if ((rec.updatedAt || 0) >= sinceMs) out.push({ agent, rec: await resolveFolder(rec) });
+        }
       }
       return out;
     },
-    async get(agent, id) {
+    async get(agent, id, cwd = null) {
       if (!config.agents[agent]) fail(404, `агент ${agent} не найден`);
-      const rec = (await records(agent)).find((r) => r.id === id) || fail(404, `сессия истории ${id} не найдена`);
-      return resolveFolder(rec);
+      // The list and the import button know the project. Its hash or the explicit-cwd index usually gives one directory.
+      // A stale/missing index or an alias falls through to the ordered legacy search.
+      if (typeof cwd === 'string' && path.isAbsolute(cwd)) {
+        const hashes = hashesFor([cwd]);
+        for (const dir of agentDirs(agent)) {
+          if (!hashes.has(path.basename(path.dirname(dir))) && !dirIndex.get(dir)?.cwds.some(p => same(p, cwd))) continue;
+          const rec = (await dirRecords(dir)).find(r => r.id === id && (r.cwd ? same(r.cwd, cwd) : hashes.has(r.projectHash)));
+          if (rec) return resolveFolder(rec);
+        }
+      }
+      for await (const group of recordGroups(agent)) {
+        const rec = group.find((r) => r.id === id);
+        if (rec) return resolveFolder(rec);
+      }
+      fail(404, `сессия истории ${id} не найдена`);
     },
   };
 }

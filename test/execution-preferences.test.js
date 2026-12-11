@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import os from 'node:os';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
@@ -19,7 +20,8 @@ async function setup(t, overrides = {}) {
     agents: { mock: { agentsDir },
       quotaAcp: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.resolve('scripts/mock-acp-agent.js')], approvalMode: 'default', agentsDir },
       quotaNative: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.resolve('scripts/mock-agent.js'),
-        transport: 'headless', approvalMode: 'default', approvalModes: ['default'], commandsDir, modelsDiscovery: null },
+        transport: 'headless', approvalMode: 'default', approvalModes: ['default'], commandsDir, modelsDiscovery: null,
+        settings: { agents: { allowedGrades: ['default', 'review'], modelGrades: { default: 'Qwen-Demo-4', review: 'GLM-5.3-Flash' } } } },
     }, workspaces: { repos: [repo] } });
   t.after(async () => { await h.close(); rmrf(root); });
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
@@ -48,11 +50,16 @@ test('orchestration settings round-trip without rewriting legacy settings and re
   const defaults = await read();
   assert.deepEqual([defaults.strategy, defaults.depthPreference, defaults.reviewPreference, defaults.maxActiveWorkers, defaults.maxWorkersPerTask],
     ['adaptive', 'auto', 'auto', 4, 3]);
+  assert.deepEqual([defaults.maxConcurrentChecks, defaults.minFreeMemoryMiB], [1, 0]);
+  for (const bad of [{ maxConcurrentChecks: 0 }, { maxConcurrentChecks: 51 }, { minFreeMemoryMiB: -1 }]) {
+    assert.equal((await write(bad)).status, 400);
+  }
   for (const bad of [{ strategy: 'always' }, { depthPreference: 'urgent' }, { reviewPreference: 'never' }, { maxWorkersPerTask: 0 }, { maxActiveWorkers: 2.5 }]) {
     assert.equal((await write(bad)).status, 400);
   }
   fs.writeFileSync(h.srv.config.localConfigFile, JSON.stringify({ orchestration: { privateOnlyPreference: true } }));
-  assert.equal((await write({ strategy: 'solo', depthPreference: 'thorough', reviewPreference: 'requested', maxActiveWorkers: 7, maxWorkersPerTask: 2 })).status, 200);
+  assert.equal((await write({ strategy: 'solo', depthPreference: 'thorough', reviewPreference: 'requested',
+    maxActiveWorkers: 7, maxWorkersPerTask: 2, maxConcurrentChecks: 2, minFreeMemoryMiB: 512 })).status, 200);
   const current = await read();
   assert.deepEqual([current.strategy, current.depthPreference, current.reviewPreference, current.maxActiveWorkers, current.maxWorkersPerTask],
     ['solo', 'thorough', 'requested', 7, 2]);
@@ -60,7 +67,31 @@ test('orchestration settings round-trip without rewriting legacy settings and re
   assert.equal(h.srv.config.orchestration.customPolicy, 'preserve-me');
   const stored = JSON.parse(fs.readFileSync(h.srv.config.localConfigFile, 'utf8'));
   assert.equal(stored.orchestration.maxActiveWorkers, 7);
+  assert.equal(stored.orchestration.maxConcurrentChecks, 2);
+  assert.equal(stored.orchestration.minFreeMemoryMiB, 512);
   assert.equal(stored.orchestration.privateOnlyPreference, true);
+});
+
+test('owner check waits for the configured memory reserve; replacing its registration cancels it before spawn', async t => {
+  const { h, repo } = await setup(t);
+  const ws = (await h.api('GET', '/api/state')).body.workspaces.find(w => w.isGit);
+  const marker = path.join(path.dirname(repo), 'check.log');
+  const script = path.join(path.dirname(repo), 'check.cjs');
+  fs.writeFileSync(script, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.argv[2])`);
+  const command = 'node "' + script + '" ';
+  const change = (suffix, mib) => h.api('PUT', '/api/settings', {
+    checks: { byWorkspace: { [ws.id]: command + suffix } }, orchestration: { minFreeMemoryMiB: mib },
+  });
+  assert.equal((await change('old', Math.ceil(os.totalmem() / 1024 ** 2) + 1)).status, 200);
+  const run = () => h.api('POST', '/api/checks/run', { workspaceId: ws.id });
+  const pending = run();
+  await waitFor(async () => (await h.api('GET', '/api/runtime/status')).body.waitingForMemory === 1);
+  assert.equal((await h.api('GET', '/api/state')).body.executionBudget.activeBuilds, 0);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal((await change('new', 0)).status, 200);
+  assert.equal((await pending).status, 409);
+  assert.equal((await run()).body.ok, true);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'new');
 });
 
 test('explicit worker_start and ephemeral share global admission, and a saturated task does not block another one', async t => {

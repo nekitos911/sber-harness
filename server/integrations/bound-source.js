@@ -104,7 +104,7 @@ export function scopedOperationCatalog(config, actor, definitions, { unbound = f
   })).map((op) => ({ ...op, available: op.reason === null }));
 }
 
-async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document' }) {
+async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document', routeUnavailable }) {
   const result = (reason) => ({ address: null, operation, status: 'unavailable', reason, readAt: Date.now() });
   const locate = () => uniqueOperations(config).find((op) => op.id === operation);
   const op = locate();
@@ -157,6 +157,8 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
     return { address, operation, status: 'read', body: redactHistory(observed.body), readAt: observed.readAt, metadata: { source: sourceKind } };
   } catch (error) {
     if (error.status === 409) return result('Политика изменилась во время выполнения');
+    if (op.mode === 'resource' && (error.status === 424 || ['transport', 'timeout', 'unsupported'].includes(error.kind)) &&
+        error.status !== 401 && error.status !== 403) routeUnavailable?.();
     if (op.mode === 'resource') {
       const reasons = { 403: 'Не подтверждена идентичность подключения ресурса', 404: 'Сервер не объявил точный ресурс',
         424: 'Поддержка ресурса не подтверждена сервером' };
@@ -195,12 +197,18 @@ function chooseScopedRead(config, actor, url, { bound }) {
     (op.mode === 'resource' || (bound && op.mode === 'read')) && withinPrefix(url, safeUrl(op.urlPrefix)));
   if (!operations.length) return {};
   const definitions = serverDefs(config);
+  const candidatesFor = (mode) => operations.filter((op) => op.mode === mode)
+    .map((op) => ({ op, reason: scopeReason(config, actor, op, definitions) }));
   let reason;
   for (const mode of ['resource', 'read']) {
-    const candidates = operations.filter(op => op.mode === mode).map(op => ({ op, reason: scopeReason(config, actor, op, definitions) }));
+    const candidates = candidatesFor(mode);
     const valid = candidates.filter(entry => !entry.reason);
     if (valid.length > 1) return { blocked: true, reason: 'Несколько разрешённых подключений подходят к точному адресу' };
-    if (valid.length === 1) return { operation: valid[0].op.id };
+    if (valid.length === 1) {
+      const readCandidates = mode === 'resource' ? candidatesFor('read').filter((entry) => !entry.reason) : [];
+      const alternative = readCandidates.length === 1 ? readCandidates[0].op : null;
+      return { operation: valid[0].op.id, alternative: alternative?.id, binding: JSON.stringify([valid[0].op, alternative]) };
+    }
     if (candidates.some(entry => entry.reason === 'connection')) return { blocked: true, reason: reasons.connection };
     reason ??= candidates[0]?.reason;
   }
@@ -224,11 +232,17 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
   const automatic = async (choice, resolve) => {
     if (choice.blocked) return unavailable(choice.reason);
     if (!choice.operation) return null;
-    const result = await scopedOperation({ config, mcp, actor, task, operation: choice.operation, address, sourceKind: kind, authorize: () => {
+    const check = () => {
       authorize?.();
-      if (resolve().operation !== choice.operation) fail(409, 'Политика изменилась во время выполнения');
-    } });
-    return { ...result, address };
+      if (resolve().binding !== choice.binding) fail(409, 'Политика изменилась во время выполнения');
+    };
+    const read = (operation, routeUnavailable) =>
+      scopedOperation({ config, mcp, actor, task, operation, address, sourceKind: kind, authorize: check, routeUnavailable });
+    let degraded = false;
+    const result = await read(choice.operation, () => { degraded = true; });
+    if (!degraded || !choice.alternative) return { ...result, address };
+    check();
+    return { ...await read(choice.alternative), address };
   };
   if (kind === 'task') {
     if (address != null) fail(400, 'Для задачи адрес берётся из привязанной карточки');

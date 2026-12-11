@@ -13,7 +13,7 @@ const CAT: Record<VisualState, Cat> = {
 }
 export const catOf = (v: VisualState): Cat => CAT[v]
 export const RANK: Record<Cat, number> = { you: 0, fail: 1, run: 2, done: 3 }
-export const CAT_LABEL: Record<Cat, string> = { you: 'Ждут вас', fail: 'Ошибки', run: 'Работают', done: 'Завершённые' }
+export const CAT_LABEL: Record<Cat, string> = { you: 'Ждут вас', fail: 'Ошибки', run: 'Работают', done: 'Без активности' }
 
 export interface TeamMember { s: Session; depth: number }
 
@@ -25,7 +25,6 @@ export interface Row {
   related: Session[]
   cat: Cat
   who: Session
-  finished: number
   review: boolean
   blocked?: boolean
 }
@@ -109,7 +108,7 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
   for (const s of listed) {
     if (hasListedParent(s)) continue
     const taskId = taskOf(s) ?? sources.get(s.id)?.map(taskOf).find(Boolean) ?? null
-    const key = taskId ? 'task:' + taskId : 'chat:' + s.id
+    const key = s.routingId ? 'run:' + s.routingId : taskId ? 'task:' + taskId : 'chat:' + s.id
     const bundle = bundles.get(key) ?? { taskId, roots: [] }
     bundle.roots.push(s)
     bundles.set(key, bundle)
@@ -148,8 +147,8 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
     const cat = effectiveCat(who)
     const review = cat === 'done' && (!!options.reviews?.has(s.id) || !!taskId && !!options.reviewTasks?.has(taskId))
     const blocked = [s, ...kids, ...related].some(x => !x.archived &&
-      (x.nativeWorkflow?.phase === 'blocked' || ['stalled', 'interrupted'].includes(state(x))))
-    return { s, taskId, kids, team, related: old, cat, who, review, blocked, finished: kids.filter((k) => effectiveCat(k) === 'done').length }
+      (x.nativeWorkflow?.phase === 'blocked' || x.orchestrationPlan?.nodes.some(n => n.state === 'blocked') || ['stalled', 'interrupted'].includes(state(x))))
+    return { s, taskId, kids, team, related: old, cat, who, review, blocked }
   })
 }
 
@@ -201,6 +200,6 @@ export function countCats(rows: Row[]): Record<Cat, number> {
   return n
 }
 
-export const archivable = (r: Row, state: State) => !r.s.archived && r.cat === 'done' && !r.review &&
+export const archivable = (r: Row, state: State) => !r.s.archived && r.cat === 'done' && !r.review && !r.blocked &&
   [r.s, ...r.kids, ...r.related].filter((s) => !s.archived).every((s) => catOf(state(s)) === 'done'
     && !s.turnClosing && !s.queued && !s.waitingFor && !s.bgShells?.length)

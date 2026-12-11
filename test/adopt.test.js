@@ -7,6 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { CODE_ROOT } from '../server/config.js';
+import { startServer } from '../server/index.js';
 import { startTestServer, tmpDir, rmrf, makeRepo, waitFor } from './helpers.js';
 import { cliTitle, isServiceChat } from '../server/adopt.js';
 
@@ -17,7 +21,15 @@ const other = path.join(root, 'чужой');
 const argvFile = path.join(root, 'argv.ndjson');
 const sha = (p) => createHash('sha256').update(p).digest('hex');
 const chats = path.join(store, sha(path.resolve(repo)), 'chats');
+const acpChats = path.join(root, 'acp-history', sha(path.resolve(repo)), 'chats');
+const configOverrides = { history: { adopt: true }, agents: {
+  mock: { modelsDiscovery: null, history: { dirs: [path.join(store, '*', 'chats')] } },
+  acpfixture: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')],
+    env: { MOCK_AGENT_STATE_DIR: path.join(root, 'acp-state'), MOCK_AGENT_ARGV_FILE: argvFile },
+    history: { dirs: [path.join(root, 'acp-history', '*', 'chats')] } },
+} };
 let h;
+let restarted;
 let ws;
 let homeBefore;
 
@@ -36,6 +48,7 @@ before(async () => {
   makeRepo(repo);
   fs.mkdirSync(other, { recursive: true });
   fs.mkdirSync(chats, { recursive: true });
+  fs.mkdirSync(acpChats, { recursive: true });
   record('session-cli.json', 'cli-chat-1', [gigacode('Сделай отчёт по лимитам\nподробности'), answer('Готово')]);
   record('session-rt.runtime.json', 'rt-1', [gigacode('состояние')]);
   record('session-owned.json', 'owned-1', [gigacode('чат из harness'), answer('ок')]);
@@ -52,12 +65,13 @@ before(async () => {
   const home = tmpDir('дом ');
   homeBefore = process.env.USERPROFILE;
   for (const key of ['USERPROFILE', 'HOME']) if (homeBefore && process.env[key]) process.env[key] = home;
-  h = await startTestServer({ history: { adopt: true }, agents: { mock: { history: { dirs: [path.join(store, '*', 'chats')] } } } });
+  h = await startTestServer(configOverrides);
   ws = (await h.api('POST', '/api/workspaces', { path: repo })).body;
 });
 after(async () => {
   delete process.env.MOCK_AGENT_ARGV_FILE;
   if (homeBefore) { process.env.USERPROFILE = homeBefore; process.env.HOME = homeBefore; }
+  await restarted?.close();
   await h.close();
   rmrf(root);
 });
@@ -107,60 +121,74 @@ test('a record naming another folder is not taken for this project', async () =>
   assert.ok((await sessions()).every((s) => s.externalSessionId !== 'elsewhere-1'), JSON.stringify(r.body));
 });
 
-test('«Сбросить статус» starts a fresh CLI session, not --resume: the next turn rereads settings and MCP servers', async () => {
+test('reset and forced deletion cannot take ownership of an imported CLI session', async () => {
   const s = (await sessions()).find((x) => x.externalSessionId === 'cli-chat-1');
   assert.ok(s, 'the adopted CLI chat');
-  const runs = () => fs.existsSync(argvFile) ? fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x.env.HARNESS_SESSION_ID === s.id) : [];
-  const before = runs().length;
-  const turn = async () => { await waitFor(async () => { const x = (await sessions()).find((y) => y.id === s.id); return x.status === 'idle' && !x.pid && !x.turnClosing; }, { what: 'turn' }); };
-  // an ordinary turn continues the CLI session (--resume); the restart takes that away from the next one
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'продолжим' });
-  const continued = await waitFor(() => runs()[before], { what: 'resumed run' });
-  assert.equal(continued.argv[continued.argv.indexOf('--resume') + 1], 'cli-chat-1', 'an ordinary turn continues the CLI session');
-  assert.ok((await sessions()).find((x) => x.id === s.id).cliImportedAt, 'the first harness turn took the chat over');
-  await turn();
-
-  assert.equal((await h.api('POST', `/api/sessions/${s.id}/restart`)).status, 200);
-  assert.equal((await sessions()).find((x) => x.id === s.id).externalSessionId, null);
-  const mark = runs().length;
-  await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'с чистого листа' });
-  const fresh = await waitFor(() => runs()[mark], { what: 'fresh run' });
-  assert.ok(!fresh.argv.includes('--resume'), `no --resume: ${JSON.stringify(fresh.argv)}`);
-  await turn(); // its own CLI session comes with the next turn's stream: the mock reports one, as the real CLI does
-  const own = (await sessions()).find((x) => x.id === s.id);
-  assert.notEqual(own.externalSessionId, 'cli-chat-1', 'no longer on the old CLI session');
+  assert.equal((await h.api('POST', `/api/sessions/${s.id}/restart`)).status, 409);
+  assert.equal((await h.api('DELETE', `/api/sessions/${s.id}?force=1`)).status, 409);
+  assert.equal((await h.api('POST', '/api/history/adopt')).body.adopted, 0);
+  assert.deepEqual((await sessions()).filter((x) => x.externalSessionId === 'cli-chat-1').map(({ id }) => id), [s.id]);
 });
 
-test('an adopted chat whose restarted turn took a new CLI session stays one chat: the old record is not adopted again', async () => {
-  const s = (await sessions()).find((x) => x.id && x.externalSessionId !== 'cli-chat-1' && x.cwd === path.resolve(repo) && x.title === 'Сделай отчёт по лимитам');
-  assert.ok(s, `the chat of the record, now on a fresh CLI session: ${JSON.stringify((await sessions()).map((x) => [x.id, x.title, x.cwd, x.externalSessionId]))}`);
-  // the old record of the chat is not adopted again as another chat of the same folder
-  assert.equal((await h.api('POST', '/api/history/adopt')).body.adopted, 0);
-  assert.equal((await sessions()).filter((x) => x.title === 'Сделай отчёт по лимитам').length, 1);
-
-  await h.api('PATCH', `/api/sessions/${s.id}`, { archived: true });
-  record('session-cli.json', 'cli-chat-1', [gigacode('Сделай отчёт по лимитам'), answer('Готово'), gigacode('и ещё раздел', 3), answer('добавил', 2)], { lastUpdated: at(1) });
-  assert.equal((await h.api('POST', '/api/history/adopt')).body.adopted, 0);
-
-  // a chat deleted from the harness while its record stays is not a record of the person to adopt: the record is never
-  // adopted again as a «CLI chat» of the same or another folder
-  const own = (await sessions()).find((x) => x.externalSessionId === 'owned-1');
-  assert.ok(own, 'the harness chat opened from the record');
-  assert.equal((await h.api('DELETE', `/api/sessions/${own.id}?force=1`)).status, 200);
-  assert.equal((await h.api('POST', '/api/history/adopt')).body.adopted, 0);
-  assert.ok(!(await sessions()).some((x) => x.externalSessionId === 'owned-1'));
-});
-
-test('a CLI chat GigaCode is writing to right now is read-only here: messages and delete wait, «Перехватить» forces', async () => {
-  record('session-live.json', 'cli-live-1', [gigacode('Живой чат в терминале', 2), answer('работаю', 1)], { lastUpdated: new Date().toISOString() });
-  const r = (await h.api('POST', '/api/history/adopt')).body;
+test('a live fixture CLI stays untouched even when its recording timestamp is old', async t => {
+  const nativeId = 'cli-live-1';
+  const file = path.join(chats, 'session-live.json');
+  const doc = { sessionId: nativeId, cwd: repo, lastUpdated: at(10), messages: [gigacode('Живой чат в терминале', 11), answer('работаю', 10)] };
+  const peer = spawn(process.execPath, ['-e',
+    "require('node:fs').writeFileSync(process.argv[1], process.argv[2]); process.stdout.write('ready'); setInterval(() => {}, 1000);",
+    file, JSON.stringify(doc)], { cwd: repo, windowsHide: true });
+  const ended = once(peer, 'exit');
+  t.after(async () => { peer.kill(); await ended; });
+  await once(peer.stdout, 'data');
+  await h.api('POST', '/api/history/adopt');
   const s = (await sessions()).find((x) => x.externalSessionId === 'cli-live-1');
-  assert.ok(s, JSON.stringify({ r, ids: (await sessions()).map((x) => [x.externalSessionId, x.origin, x.archived]) }));
-  assert.ok(s.cliLiveAt > Date.now() - 60000, 'the CLI wrote to it just now');
-  const sent = await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'вмешаюсь' });
-  assert.equal(sent.status, 409);
-  assert.match(sent.body.error, /ведёт GigaCode в терминале/);
-  assert.equal((await h.api('DELETE', `/api/sessions/${s.id}`)).status, 409);
-  assert.equal((await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'перехватываю', force: true })).status, 200);
-  await waitFor(async () => { const x = (await sessions()).find((y) => y.id === s.id); return x.status === 'idle' && !x.pid && !x.cliLiveAt; }, { what: 'taken over' });
+  assert.ok(s);
+  const route = '/api/sessions/' + s.id;
+  assert.equal((await h.api('POST', route + '/stop')).status, 409);
+  assert.equal((await h.api('POST', route + '/messages', { text: 'перехват', force: true })).status, 409);
+  assert.equal((await h.api('POST', route + '/messages', { text: 'очередь', clientMessageId: 'live-cli-queue' })).body.receipt.state, 'queued');
+  assert.doesNotThrow(() => process.kill(peer.pid, 0));
+  assert.equal((await sessions()).find(row => row.id === s.id).turnCount, 0);
+});
+
+test('release waits for the owned ACP process and restores CLI history without replaying the queue', async () => {
+  const created = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpfixture', cwd: repo, prompt: '#slow' });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const { id } = created.body;
+  const route = '/api/sessions/' + id;
+  assert.equal((await h.api('POST', route + '/release-to-cli')).status, 409);
+  const running = await waitFor(async () => (await sessions()).find(row => row.id === id && row.externalSessionId && row.warm));
+  await waitFor(async () => (await sessions()).find(row => row.id === id && row.status === 'idle' && !row.turnClosing));
+  const nativeSessionId = running.externalSessionId;
+  const provider = fs.readFileSync(argvFile, 'utf8').trim().split('\n').map(JSON.parse).find(row => row.env.HARNESS_SESSION_ID === id);
+  assert.ok(provider.pid);
+  const document = { sessionId: nativeSessionId, cwd: repo, lastUpdated: new Date().toISOString(), messages: [gigacode('#slow'), answer('Harness output')] };
+  const file = path.join(acpChats, 'handoff.json');
+  fs.writeFileSync(file, JSON.stringify(document));
+  const released = await h.api('POST', route + '/release-to-cli');
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.deepEqual(released.body.resumeArgs, ['--resume', nativeSessionId]);
+  assert.throws(() => process.kill(provider.pid, 0), { code: 'ESRCH' });
+  assert.equal((await h.api('POST', route + '/messages', { text: 'сохранить в очереди', clientMessageId: 'released-cli-queued' })).body.receipt.state, 'queued');
+  assert.equal((await h.api('POST', route + '/release-to-cli')).body.queued, 1);
+  document.messages.push(gigacode('/models'), answer('service output'), gigacode('CLI follow-up'), answer('CLI response'));
+  document.lastUpdated = new Date(Date.now() + 1000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(document));
+  await h.srv.close();
+  const old = h;
+  restarted = await startServer({ port: 0, dataDir: old.dataDir, configFile: old.configFile,
+    configOverrides: { ...configOverrides, defaultAgent: 'mock', mcpServersFrom: null, recovery: { autoResume: true } } });
+  h.api = async (method, tail, body) => {
+    const response = await fetch(restarted.url + tail, { method, headers: { 'x-harness-token': restarted.token, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  await h.api('POST', '/api/history/adopt');
+  await h.api('POST', '/api/history/adopt');
+  const restored = await messages(id);
+  assert.equal(restored.filter(row => row.text === 'CLI follow-up').length, 1);
+  assert.ok(!restored.some(row => row.text === 'service output' || row.text === 'Harness output'));
+  assert.equal((await h.api('GET', route + '/delivery/released-cli-queued')).body.receipt.state, 'queued');
+  assert.equal((await sessions()).find(row => row.id === id).externalSessionId, nativeSessionId);
+  assert.equal(fs.readFileSync(argvFile, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.env.HARNESS_SESSION_ID === id).length, 1);
 });

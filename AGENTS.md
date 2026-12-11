@@ -20,8 +20,7 @@ npm run typecheck    # UI types
 Демо без GigaCode: в UI создайте чат с агентом `mock` (см. `scripts/mock-agent.js`;
 директивы `#spawn`, `#done`, `#ask` в сообщении запускают оркестрацию).
 
-Ярлык `start-harness.cmd` открывает окно приложения. Работающий на 4777 харнес не останавливается: окно берёт первый
-свободный порт и, если каталог данных занят, свой (`data/<slug>-<port>`). Подробности — `README.md`, раздел «Окно вместо браузера».
+Ярлык `start-harness.cmd` открывает окно для настроенного каталога данных. Окно присоединяется к проверенному Runtime этого каталога или запускает его в фоне. Если порт по умолчанию занят другим приложением, лаунчер подбирает свободный порт для того же каталога. Закрытием последнего окна управляет настройка приложения. Подробности — в разделе [«Окно вместо браузера»](README.md#окно-вместо-браузера).
 
 **Начните с [`docs/HANDOFF.md`](docs/HANDOFF.md)**: что сделано, как работают ключевые сценарии, что
 проверено, а что нет.
@@ -41,7 +40,7 @@ npm run typecheck    # UI types
 | MCP-клиент, используемый самим харнесом (stdio/http, таймауты, секреты) | `server/mcp-client.js` |
 | Git / файлы | `server/git.js`, `server/fs.js` |
 | UI | `web/src/` (React + Vite + TS) |
-| Окно приложения вместо браузера (`npm run desktop`) | `scripts/desktop.js` (запуск: сервер под Node либо окно Electron), `scripts/desktop-app.js` (порт, каталог данных, старт сервера, окно) |
+| Окно приложения вместо браузера (`npm run desktop`) | `scripts/desktop.js` (запуск: сервер под Node либо окно Electron), `scripts/desktop-app.js` (окно и профиль), `scripts/background.js` (запуск и проверка Runtime) |
 | Протокол оркестрации для агентов | `skills/harness-orchestration/SKILL.md` |
 | Моки для GigaCode и MCP | `scripts/mock-agent.js`, `scripts/mock-mcp.js` |
 | Ручной вызов MCP-сервера (инструменты, сырые ответы) | `node scripts/mcp-call.js <server> --list` / `<tool> '<json>'` |

@@ -20,6 +20,7 @@ test('each feature flag has a working route (not 404/405)', async () => {
     const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: 'hi' })).body;
     await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id).status === 'idle');
     const probes = {
+      'handoff-task-ids': ['POST', '/api/handoff', b => typeof b.error === 'string', { input: 'batch', taskIds: [] }],
       'routed-delivery': ['DELETE', `/api/sessions/${chat.id}/delivery/feature-cancel-probe`, (b) => b.receipt?.state === 'cancelled'],
       'workspace-create': ['POST', '/api/workspaces/create', null, { name: '' }],
       branches: ['GET', `/api/git/branches?cwd=${q}`],

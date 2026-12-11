@@ -8,6 +8,7 @@ import { startServer } from '../server/index.js';
 import { createTaskDelivery } from '../server/task-delivery.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
 import { gitIdentity } from '../server/work-routing.js';
+import { mutationReceipt, runMutation } from '../server/integrations/mutations.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 function localApi(server) {
@@ -361,6 +362,17 @@ test('ordinary completion checks exact worktrees, resolves a conflict, publishes
     assert.equal(row.check.head, row.head);
     assert.equal(gitIn(row.cwd, 'rev-parse', 'HEAD'), row.head);
   }
+  const primary = latest(accepted, task.targets[0]);
+  const pushKey = ['checked-target-push', gitIn(primary.cwd, 'remote', 'get-url', 'origin'), primary.branch];
+  const branchRef = 'refs/heads/' + primary.branch;
+  gitIn(origin, 'update-ref', branchRef, gitIn(origin, 'rev-parse', 'refs/heads/' + primary.target));
+  await assert.rejects(runMutation(srv.config, pushKey, async () => { throw new Error('transport disconnected'); }), /transport disconnected/);
+  assert.equal((await api('POST', `/tasks/${task.id}/target-pr-status`, { cwd: primary.cwd, base: primary.target })).status, 409);
+  assert.ok(mutationReceipt(srv.config, pushKey));
+  gitIn(origin, 'update-ref', branchRef, primary.head);
+  await ok('POST', `/tasks/${task.id}/target-pr-status`, { cwd: primary.cwd, base: primary.target });
+  assert.equal(mutationReceipt(srv.config, pushKey), null);
+  assert.deepEqual(mutations(), Array(3).fill('git_create_pull_request'));
   assert.equal((await done()).status, 200);
 
   put(session.cwd, 'follow-up');

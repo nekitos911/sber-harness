@@ -81,7 +81,7 @@ input, textarea { caret-color: var(--signal); }
 }
 .icon-btn:hover:not(:disabled) { background: var(--deck-2); color: var(--ink); }
 .icon-btn:active:not(:disabled) { transform: scale(var(--control-press-scale)); }
-.icon-btn[aria-pressed="true"] { background: var(--deck-3); color: var(--ink); }
+.icon-btn[aria-pressed="true"] { background: var(--selected-bg); color: var(--selected-text); }
 .icon-btn:disabled { opacity: var(--control-disabled); cursor: default; }
 .icon-btn svg { width: 15px; height: 15px; }
 .icon-btn-sm { width: var(--h-ctl-sm); height: var(--h-ctl-sm); }
@@ -216,10 +216,12 @@ kbd {
 /* ---------- toasts ---------- */
 
 .toasts {
-  position: fixed; right: 16px; bottom: 36px; z-index: 50; /* above the 24 px status bar */
+  position: fixed; top: 44px; left: 50%; transform: translateX(-50%); z-index: 50;
+  pointer-events: none;
   display: grid; gap: 8px; width: min(380px, calc(100vw - 32px));
 }
 .toast {
+  pointer-events: auto;
   display: flex; align-items: flex-start; gap: 10px; padding: 9px 8px 9px 12px;
   border-radius: var(--r-2); background: var(--deck-2); box-shadow: var(--shadow-pop);
   transition: opacity var(--t-base) var(--ease-out), transform var(--t-base) var(--ease-out);

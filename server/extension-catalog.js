@@ -41,6 +41,10 @@ function profileMetadata(item) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
+  return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(profileMetadata);
+}
+
 export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd, projectDirs, workspaceId, tools }) {
   const facilities = agentCfg.launcher === 'gigacode'
     ? gigacodeFacilities({ agentCfg, session, cwd, projectDirs, extensions: true }) : null;

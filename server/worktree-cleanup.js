@@ -57,6 +57,7 @@ export function createWorktreeCleanup({ getWorkspace, samePath, keyOf, isPrimary
     const result = { workspaceId: ws.id, project: ws.name, path: wt.path, branch: wt.branch, label: meta.label ?? null, reasons: [] };
     const reasons = result.reasons;
     if (wt.main || isPrimary(wt.path)) reasons.push('Основная папка проекта');
+    if (!wt.main && operation === 'remove' && !['agent', 'user'].includes(meta.createdBy)) reasons.push('Создатель дерева не подтверждён для групповой очистки');
     if (meta.pinned) reasons.push('Дерево закреплено');
     if (wt.locked) reasons.push('Git заблокировал рабочее дерево');
     if (operation === 'sleep' && meta.sleeping) reasons.push('Дерево уже скрыто');

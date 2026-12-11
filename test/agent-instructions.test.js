@@ -14,10 +14,22 @@ test('a verifier receives the evidence protocol and a researcher gets no write i
   const verifier = buildAgentInstructions({ workflowVerifier: true }, { role: 'worker_done', managed: true });
   assert.match(verifier, /workflow_expect/);
   assert.match(verifier, /workflow_verify_report/);
-  assert.doesNotMatch(verifier, /worker_done|worktree_claim|submit_plan/);
+  assert.doesNotMatch(verifier, /worker_done|worktree_claim|submit_plan|inspect_context/);
   const read = buildAgentInstructions({ parentId: 'owner', readOnly: true }, { managed: true });
   assert.match(read, /только на чтение/);
   assert.doesNotMatch(read, /worktree_claim|submit_plan/);
+});
+
+test('routed coordinators and planned workers see their actual orchestration entry points', () => {
+  const route = { id: 'r', strategy: 'inspect' };
+  const owner = buildAgentInstructions({ readOnly: true, role: 'coordinator' }, { route, sourceAccess: true, toolsHint: 'mcp__harness__agent' });
+  assert.match(owner, /submit_plan.*revise_plan/s);
+  assert.match(owner, /workflow_read_source.*operations/);
+  assert.doesNotMatch(owner, /worker_run|worker_start|mcp__harness__agent/);
+  const worker = buildAgentInstructions({ plan: { access: 'read' }, readOnly: true }, { managed: true });
+  assert.match(worker, /inspect_context\.team/);
+  assert.match(worker, /send_message/);
+  assert.doesNotMatch(worker, /submit_plan|worker_start|worktree_claim|mcp__harness__agent/);
 });
 
 test('native execution includes the built-in method with custom skills absent', () => {

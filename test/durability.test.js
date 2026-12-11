@@ -113,6 +113,41 @@ test('a restart in the middle of everything: turn, queue, worker_run wait, revie
   }
 });
 
+test('a background shell finishing during restart keeps its row and delivers its result once', async () => {
+  const dataDir = tmpDir();
+  const cwd = tmpDir();
+  let h = await harness(dataDir);
+  try {
+    const claim = async id => (await fetch(h.srv.url + '/api/agent/worktree_claim', { method: 'POST',
+      headers: { 'x-harness-token': h.srv.token, 'x-harness-session': id, 'content-type': 'application/json' },
+      body: JSON.stringify({ paths: ['held.txt'] }) })).json();
+    const chat = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#bgshell\n#hang 2500' });
+    const card = async () => (await h.messages(chat.id)).find((m) => m.tool?.bgShell);
+    await waitFor(card);
+    assert.deepEqual(await claim(chat.id), { ok: true });
+    const original = await waitFor(async () => {
+      const row = await card();
+      return row?.tool.bgShell.verifiedAt && (await h.session(chat.id)).status === 'idle' && row;
+    }, { what: 'live shell after idle turn' });
+    await h.srv.close();
+    h = await harness(dataDir);
+    const second = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#silent' });
+    await waitFor(async () => (await h.session(second.id)).status === 'running');
+    assert.deepEqual(await claim(second.id), { ok: false, kind: 'physical_collision', file: 'held.txt' });
+    fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: failed\nexit_code: 3\n');
+    await waitFor(async () => (await card())?.tool.bgShell.exitCode === 3 && (await h.session(chat.id)).status === 'idle',
+      { what: 'terminal status after restart' });
+    assert.equal((await card()).id, original.id);
+    assert.equal((await card()).tool.bgShell.state, 'failed');
+    assert.equal((await card()).tool.bgShell.verifiedAt, null);
+    assert.deepEqual((await h.session(chat.id)).bgShells, []);
+    assert.deepEqual(await claim(second.id), { ok: true });
+    await h.api('POST', '/api/sessions/' + second.id + '/stop');
+    const wakes = (await h.messages(chat.id)).filter((m) => m.kind === 'user' && m.from === 'harness' && m.text.includes('код выхода 3'));
+    assert.equal(wakes.length, 1);
+  } finally { await h.srv.close(); rmrf(cwd); rmrf(dataDir); }
+});
+
 test('a saved pid that is alive but started at another time is neither adopted nor killed', async () => {
   assert.equal(await sameProcess(process.pid, Date.now() - 3600000), false);
   assert.equal(await sameProcess(process.pid, await processStartTime(process.pid)), true);

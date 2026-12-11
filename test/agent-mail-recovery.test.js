@@ -54,11 +54,17 @@ test('a real MCP send survives a lost HTTP reply while a new identical call has 
   t.after(() => stdio.kill());
   const outputs = [];
   readRpcFrames(stdio.stdout, (line) => outputs.push(JSON.parse(line)));
-  const send = async (id) => {
+  const invoke = async (id, params) => {
     const offset = outputs.length;
-    stdio.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
-      params: { name: 'send_message', arguments: { to: 'parent', body: 'Same text' } } }) + '\n');
-    const reply = await waitFor(() => outputs.slice(offset).find((r) => r.id === id), { what: 'MCP send result' });
+    stdio.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }) + '\n');
+    return waitFor(() => outputs.slice(offset).find((r) => r.id === id), { what: 'MCP send result' });
+  };
+  const malformed = await invoke(0, { name: 'send_message', to: 'parent', arguments: { body: 'Wrong envelope' } });
+  assert.equal(malformed.result.isError, true);
+  assert.match(malformed.result.content[0].text, /«to».*tools\/call\.params.*params\.arguments/);
+  assert.equal(replies.length, 0);
+  const send = async (id) => {
+    const reply = await invoke(id, { name: 'send_message', arguments: { to: 'parent', body: 'Same text' } });
     assert.equal(reply.result.isError, false, JSON.stringify(reply));
     return JSON.parse(reply.result.content[0].text);
   };
@@ -72,6 +78,9 @@ test('a real MCP send survives a lost HTTP reply while a new identical call has 
   assert.equal(replies[0].response.receipt.id, first.receipt.id);
   assert.notEqual(first.receipt.id, second.receipt.id);
   assert.equal(replayed.receipt.id, first.receipt.id);
+  const invalid = await invoke(3, { name: 'send_message', arguments: { to: 'parent', body: 'Wrong arguments', recipient: 'extra' } });
+  assert.equal(invalid.result.isError, true);
+  assert.match(invalid.result.content[0].text, /«recipient»/);
   const received = await waitFor(async () => {
     const rows = (await messages(h, parent.id)).filter((m) => m.from === child.id && m.text === 'Same text');
     return rows.length >= 2 && rows;

@@ -5,7 +5,7 @@ import { samePath } from './workspace-paths.js';
 import { candidateEvidence, makeEvidenceProbe, outcomeOfProbes } from './orchestration-evidence.js';
 import { runCheck } from './checks.js';
 import { createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
-import { reconcileMutation, runMutation } from './integrations/mutations.js';
+import { mutationReceipt, reconcileMutation, runMutation } from './integrations/mutations.js';
 import { managedDelivery } from './tasks.js';
 const fail = (message) => { throw Object.assign(new Error(message), { status: 409 }); };
 const digest = (command) => createHash('sha256').update(command).digest('hex');
@@ -271,7 +271,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
                 await assertSource(task, run, source);
                 await assertChecked(task, run, rowFor(task, source, primary));
                 return port(task, target, { manifest: source.manifest }, sessions.find(run.owner));
-              });
+              }, { heavy: false });
             } catch (error) {
               if (valid() && !rowFor(task, source, target)?.manifest) savePort(task, {
                 repoId: source.repoId, target, fingerprint: source.fingerprint, workspaceId: source.workspaceId,
@@ -563,6 +563,11 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         let result;
         let refs;
         let updateHead;
+        const push = ['checked-target-push', remote.origin, row.branch];
+        if (observe && !row.alreadyPresent && mutationReceipt(config, push)) {
+          refs = await remoteRefs(row);
+          if (exactRemote(row, refs)) reconcileMutation(config, push);
+        }
         if (updateOnly) {
           const index = ref?.index ?? prIndex(ref?.url);
           if (!index) fail('Нет существующего PR в ' + target);
@@ -578,7 +583,6 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         if (!observe && !['pending', 'unknown', 'merged', 'declined'].includes(ref?.state) && !row.alreadyPresent) {
           refs ??= await remoteRefs(row);
           if (refs.base !== (row.targetBase ?? row.base)) fail('База цели в origin изменилась');
-          const push = ['checked-target-push', remote.origin, row.branch];
           if (refs.head === row.head) reconcileMutation(config, push);
           if (refs.head !== row.head && automatic) {
             if (refs.head && (refs.head !== (updateHead ?? prior?.head) || !await isAncestor(cwd, refs.head, row.head))) fail('Удалённая ветка содержит неподтверждённые коммиты');

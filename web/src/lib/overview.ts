@@ -2,6 +2,7 @@
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
 import type { VisualState } from './sessionState'
+import { wtKey } from './workContext.ts'
 
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
 const HARNESS_BLOCK = /^\s*(\[harness\]|Ты работаешь внутри harness|Субагенты не запускают своих субагентов)/
@@ -41,20 +42,9 @@ export function taskHead(text: string, task?: { key: string; title: string } | n
   return `${line.includes(task.key) ? line : `${line} ${task.key}`} · ${task.title}`
 }
 
-const squash = (t: string) => t.replace(/\s+/g, ' ').trim()
-
-/**
- * The chat of a harness `agent` / `worker_run` call that carries no subSessionId: the sessionId its output names
- * ({ sessionId, placement, background? }), else the newest child started at/after the call whose first message is the
- * call's prompt. `kids`: the calling chat's children with their first user message (undefined: not loaded yet).
- */
-export function childOfCall(call: { at: number; prompt: string; output: string | null }, kids: { id: string; createdAt: number; first?: string }[]): string | null {
-  const named = /"sessionId"\s*:\s*"([^"]+)"/.exec(call.output ?? '')?.[1]
-  if (named) return named
-  const want = squash(call.prompt).slice(0, 200)
-  if (!want) return null
-  const hit = kids.filter((k) => k.createdAt >= call.at - 2000 && k.first !== undefined && squash(taskText(k.first)).startsWith(want))
-  return hit.sort((a, b) => b.createdAt - a.createdAt)[0]?.id ?? null
+/** Legacy managed calls return their child session ID in the tool receipt. */
+export function childOfCall(output: string | null): string | null {
+  return /"sessionId"\s*:\s*"([^"]+)"/.exec(output ?? '')?.[1] ?? null
 }
 
 export interface TreeNode{ s: Session; depth: number }
@@ -87,17 +77,16 @@ export type Bucket = 'run' | 'wait' | 'done' | 'fail' | 'stop'
 /** A helper's state in the counts at the top: its report decides once it settled, else what it is doing. */
 export function bucket(v: VisualState, report?: Session['report']): Bucket {
   if (v === 'waiting_answer' || v === 'waiting_permission' || v === 'auth') return 'wait'
-  if (v === 'running' || v === 'starting' || v === 'stalled') return 'run'
+  if (v === 'running' || v === 'starting' || v === 'stalled' || v === 'queued') return 'run'
   if (v === 'error' || v === 'interrupted' || report?.status === 'failed' || report?.status === 'timeout') return 'fail'
   if (v === 'stopped' || report?.status === 'stopped') return 'stop'
   return 'done'
 }
 
 /** A helper that awaits a coordinator also needs attention when the transcript itself keeps running. */
-export function workerGroup(s: Session, state: VisualState): 'fail' | 'wait' | 'run' | 'done' {
+export function workerGroup(s: Session, state: VisualState): Bucket {
   if (s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'wait'
-  const group = bucket(state, s.report)
-  return group === 'stop' ? 'done' : group
+  return bucket(state, s.report)
 }
 
 export interface Place { path: string; branch: string | null; sessions: number }
@@ -108,7 +97,7 @@ export function places(list: Session[]): Place[] {
   for (const s of list) {
     const path = s.worktreePath || s.cwd
     if (!path) continue
-    const k = path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    const k = wtKey(path)
     const p = out.get(k)
     if (p) { p.sessions++; p.branch ??= s.branch } else out.set(k, { path, branch: s.branch, sessions: 1 })
   }

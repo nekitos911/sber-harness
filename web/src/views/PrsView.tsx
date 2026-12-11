@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Ellipsis, ExternalLink, GitPullRequest, GitPullRequestClosed } from 'lucide-react'
+import { Skeleton } from '../components/bits'
 import { tryApi } from '../api'
 import { openTask, toast, useFeature, useStore, wtKey } from '../store'
 import { loadPr, PR_STATE, reviewText } from '../lib/pr'
@@ -26,6 +27,7 @@ export function PrsView() {
 
 /** Every PR the harness knows: of tasks (task.pr) and of the branch checked out in each worktree. */
 function WorktreePrs() {
+  const loaded = useStore(s => s.loaded)
   const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
   const worktrees = useStore((s) => s.worktrees)
@@ -44,7 +46,7 @@ function WorktreePrs() {
       for (const w of list) {
         const pr = prs[wtKey(w.path)]
         if (!pr || typeof pr !== 'object' || 'error' in pr) continue
-        const task = tasks.find((t) => t.branch && t.branch === w.branch) ?? null
+        const task = tasks.find((t) => t.workspaceId === wsId && t.branch && t.branch === w.branch) ?? null
         out.set(pr.url, { key: pr.url, pr, repo, head: w.branch, task, cwd: w.path })
       }
     }
@@ -56,10 +58,18 @@ function WorktreePrs() {
     return [...out.values()].sort((a, b) => b.pr.updatedAt - a.pr.updatedAt)
   }, [worktrees, workspaces, prs, tasks])
 
+  const gitRoots = workspaces.filter(w => w.isGit)
+  const missing = gitRoots.filter(w => worktrees[w.id]?.length === 0)
+  const waiting = gitRoots.some(w => !worktrees[w.id]) || paths.some(w => prs[wtKey(w.path)] === undefined)
+  const failed = paths.filter(w => {
+    const value = prs[wtKey(w.path)]
+    return value === 'off' || !!value && typeof value === 'object' && 'error' in value
+  })
+  const incomplete = missing.length + failed.length > 0
   const [refreshing, setRefreshing] = useState(false)
   const refresh = async () => {
     setRefreshing(true)
-    try { await Promise.all(paths.map((w) => loadPr(w.path, true))) }
+    try { await Promise.all([...paths.map(w => loadPr(w.path, true)), ...missing.map(w => loadWorktrees(w.id))]) }
     finally { setRefreshing(false) }
   }
   const declineOn = useFeature('pr-decline')
@@ -84,8 +94,15 @@ function WorktreePrs() {
         {enabled && <RefreshButton busy={refreshing} onClick={refresh} tip="Обновить пулл-реквесты рабочих деревьев" />}
       </header>
       {enabled && <IntegrationBanner kind="pr" />}
-      {!enabled ? (
+      {enabled && incomplete && <p className="banner" role="status">Не удалось проверить рабочие деревья. Обновите список для повторной проверки.</p>}
+      {!loaded ? (
+        <div className="prs-list"><Skeleton rows={6} label="Загрузка PR…" /></div>
+      ) : !enabled ? (
         <ConnectPullRequests />
+      ) : !rows.length && waiting ? (
+        <div className="prs-list"><Skeleton rows={6} label="Загрузка PR…" /></div>
+      ) : !rows.length && incomplete ? (
+        <div className="empty"><h2>Список PR не подтверждён</h2></div>
       ) : rows.length === 0 ? (
         <div className="empty">
           <GitPullRequest className="empty-icon" aria-hidden />

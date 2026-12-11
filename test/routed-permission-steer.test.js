@@ -42,7 +42,9 @@ async function setup(t, transport, { defaultMode = 'default', afterMs = 0, teamA
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: path.resolve(transport === 'acp' ? 'scripts/mock-acp-agent.js' : 'scripts/mock-agent.js'),
       transport, approvalMode: defaultMode, approvalModes: ['plan', 'default', 'auto-edit', 'auto'], modelsDiscovery: null,
-      agentsDir: profiles, autoSandbox: null, settings: { hooks: { SessionStart: [] } },
+      agentsDir: profiles, autoSandbox: null, settings: {
+        hooks: { SessionStart: [] }, agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } },
+      },
       ...(teamAccess ? { userSettingsPath, allowedTools: ['profile-tool'], mcpExclude: ['profile-denied'], acpClientFs: true } : {}),
       env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: path.join(temp, 'provider') } } },
   };
@@ -153,7 +155,10 @@ test('ordinary workers inherit shared permissions while a technical route ID pre
     assert.equal(child.approvalMode, 'auto-edit');
     assert.ok(!child.readOnly);
     assert.deepEqual(h.effectiveMcp(child), ['harness', 'project-mcp', 'shared']);
-    assert.deepEqual(cliAllowed(h.records(child.id)[0]), ['profile-tool', 'project-tool']);
+    if (tool === 'worker_start') {
+      assert.deepEqual(cliAllowed(h.records(child.id)[0]), []);
+      assert.ok(h.settings(child.id).tools.exclude.includes('run_shell_command'));
+    } else assert.deepEqual(cliAllowed(h.records(child.id)[0]), ['profile-tool', 'project-tool']);
   }
 });
 
@@ -255,11 +260,16 @@ for (const transport of ['headless', 'acp']) test(`${transport}: routed coordina
   const owner = await h.routed(transport === 'headless' ? 'auto' : undefined);
   assert.equal(h.cliMode(h.records(owner)[0]), 'default');
   assert.ok(h.settings(owner).tools.exclude.includes('run_shell_command'));
-  const writer = await h.launch(owner);
+  const writer = await h.launch(owner, { task: true });
   const first = await h.settle(writer);
   assert.equal(first.approvalMode, 'auto');
-  assert.equal(h.cliMode(h.records(writer)[0]), 'auto-edit');
-  assert.ok(!h.settings(writer).tools.exclude.includes('run_shell_command'));
+  assert.equal(h.cliMode(h.records(writer)[0]), 'default');
+  assert.ok(h.settings(writer).tools.exclude.includes('run_shell_command'));
+  const area = await h.tool(writer, 'workspace_ops', { action: 'areas' });
+  assert.equal(area.body.access, 'writer', JSON.stringify(area.body));
+  assert.equal((await h.tool(writer, 'workspace_ops', { action: 'write', path: 'fixed.txt', text: 'scoped' })).status, 200);
+  assert.equal(fs.readFileSync(path.join(first.cwd, 'fixed.txt'), 'utf8'), 'scoped');
+  assert.equal(fs.existsSync(path.join(h.ws.path, 'fixed.txt')), false);
   assert.ok(!h.settings(writer).disableAllHooks);
   assert.deepEqual(h.settings(writer).hooks, { SessionStart: [] });
   assert.equal((await h.post(writer, 'Extra check', 'writer-warm')).status, 200);
@@ -269,7 +279,9 @@ for (const transport of ['headless', 'acp']) test(`${transport}: routed coordina
   await h.restart();
   assert.equal((await h.post(writer, 'Check after restart', 'writer-restart')).status, 200);
   await h.settle(writer, 3);
-  assert.equal(h.cliMode(h.records(writer).at(-1)), 'auto-edit');
+  assert.equal(h.cliMode(h.records(writer).at(-1)), 'default');
+  assert.equal((await h.session(writer)).approvalMode, 'auto');
+  assert.equal((await h.tool(writer, 'workspace_ops', { action: 'areas' })).body.access, 'writer');
   assert.equal((await h.receipt(writer, 'writer-restart')).state, 'completed');
 });
 
@@ -303,8 +315,8 @@ test('approved writer and read-only node keep separate policies in an admitted p
   const owner = await h.routed('auto', [h.ws.id, h.consumer.id]);
   await h.restart();
   const result = await h.tool(owner, 'submit_plan', { nodes: [
-    { id: 'writer', workspaceId: h.ws.id, access: 'write', goal: 'Implement fallback', acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
-    { id: 'reader', workspaceId: h.consumer.id, access: 'read', goal: 'Inspect the consumer', acceptance: ['Evidence'], profile: 'Explore' },
+    { id: 'writer', workspaceId: h.ws.id, access: 'write', goal: 'Implement fallback\n#hang 15000', acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+    { id: 'reader', workspaceId: h.consumer.id, access: 'read', goal: 'Inspect the consumer\n#hang 15000', acceptance: ['Evidence'], profile: 'Explore' },
   ] });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   const launched = await waitFor(async () => {
@@ -313,13 +325,19 @@ test('approved writer and read-only node keep separate policies in an admitted p
   });
   const [writer, reader] = await Promise.all(['writer', 'reader'].map(id => h.session(launched.find(n => n.id === id).sessionId)));
   assert.equal(writer.approvalMode, 'auto');
-  assert.equal(h.cliMode(h.records(writer.id)[0]), 'auto-edit');
+  assert.equal(h.cliMode(h.records(writer.id)[0]), 'default');
   assert.deepEqual(h.effectiveMcp(writer), ['harness', 'project-mcp', 'shared']);
-  assert.deepEqual(cliAllowed(h.records(writer.id)[0]), ['profile-tool', 'project-tool']);
+  assert.deepEqual(cliAllowed(h.records(writer.id)[0]), []);
+  assert.ok(h.settings(writer.id).tools.exclude.includes('run_shell_command'));
   assert.equal(reader.readOnly, true);
   assert.equal(h.cliMode(h.records(reader.id)[0]), 'default');
   assert.deepEqual(h.effectiveMcp(reader), ['harness']);
   assert.ok(!cliAllowed(h.records(reader.id)[0]).includes('unavailable-to-reader'));
+  const writerArea = await h.tool(writer.id, 'workspace_ops', { action: 'areas' });
+  const readerArea = await h.tool(reader.id, 'workspace_ops', { action: 'areas' });
+  assert.equal(writerArea.body.access, 'writer', JSON.stringify(writerArea.body));
+  assert.equal(readerArea.body.access, 'read-only', JSON.stringify(readerArea.body));
+  assert.equal((await h.tool(reader.id, 'workspace_ops', { action: 'write', path: 'blocked.txt', text: 'must not write' })).status, 403);
 });
 
 test('a user lowering the routed grant survives restart, and worker arguments cannot widen it or move its cwd', async t => {

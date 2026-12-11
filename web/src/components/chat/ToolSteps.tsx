@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, SquareTerminal, Wrench } from 'lucide-react'
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Bot, Brain, Check, CircleHelp, CircleX, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs } from '../../api'
-import { openSession, useFeature } from '../../store'
-import { basename } from '../../lib/format'
-import { mcpParts, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, toolKind } from '../../lib/toolRun'
+import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
+import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
+import { basename, fullTime } from '../../lib/format'
+import { mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind } from '../../lib/toolRun'
 import { emptyInput, fileEdit, summarizeInput } from '../../lib/toolcall'
 import { useElapsed } from '../../lib/live'
 import type { DiffLine } from '../../lib/diff'
@@ -11,7 +12,12 @@ import type { Message, ToolCall } from '../../types'
 import { DiffLines } from '../DiffLines'
 import { openFile } from '../WorktreeMenu'
 import { Disclosure } from '../ui'
+import { CopyTextButton } from './MessageActions'
 import { isSubagentTool } from './SubagentCard'
+
+export const CHAT_MODES = { normal: 'Обычный', detailed: 'Подробный', diagnostic: 'Диагностический' } as const
+export type ChatMode = keyof typeof CHAT_MODES
+export const ChatModeContext = createContext<ChatMode>('normal')
 
 /** 14 с · 1 мин 20 с · 2 ч 5 мин */
 export function longDur(ms: number) {
@@ -23,41 +29,49 @@ export function longDur(ms: number) {
 }
 
 /** A thought, folded: «Размышлял 11 с» (live while thinking); the text is one click away. */
-export function ThoughtBlock({ m, until }: { m: Message; until: number | null }) {
+export const ThoughtBlock = memo(function ThoughtBlock({ m, until, continuation, reveal }: {
+  m: Message; until: number | null; continuation?: Message[]; reveal?: string
+}) {
   const sec = useElapsed(m.at, until === null)
   const ms = until === null ? sec * 1000 : until - m.at
+  const [open, setOpen] = useState(!!reveal)
+  const [previous, setPrevious] = useState(reveal)
+  if (previous !== reveal) { setPrevious(reveal); if (reveal) setOpen(true) }
   return (
-    <Disclosure className="msg msg-thought" summary={<><Brain className="thought-icon" aria-hidden />{until === null ? 'Размышляет' : 'Размышлял'}{(until === null || ms >= 1000) && <span className="num">{longDur(ms)}</span>}</>}>
+    <Disclosure className="msg msg-thought" chevron="end" open={open} onToggle={setOpen} summary={<><Brain className="thought-icon" aria-hidden />
+      <span className="thought-label">{until === null ? 'Размышления' : 'Размышлял'}{(until === null || ms >= 1000) && <> · <span className="num">{longDur(ms)}</span></>}</span></>}>
       <div className="thought-text">{m.text}</div>
+      {continuation?.map((row) => <div key={row.id} className="thought-text" data-mid={row.id}>{row.text}</div>)}
     </Disclosure>
   )
-}
+})
 
 function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
   const input = obj(t.input)
   if (isSubagentTool(t) || toolKind(t.name) === 'agent') {
     const type = [input.subagent_type, input.profile].find((x) => typeof x === 'string' && x) as string | undefined
-    const what = [input.description, input.title, input.prompt, input.spec].find((x) => typeof x === 'string' && x.trim()) as string | undefined
+    const what = [input.description, input.title].find((x) => typeof x === 'string' && x.trim()) as string | undefined
     return { icon: <Bot />, text: <>Субагент{type ? ` ${type}` : ''}{what && <span className="muted">: {what.split('\n')[0].slice(0, 160)}</span>}</> }
   }
   if (/^(skill|activate_skill|use_skill)$/i.test(t.name)) return { icon: <Sparkles />, text: <>Навык {String(input.skill ?? input.name ?? '')}</> }
   const file = pathOf(t.input)
   const now = t.status === 'running' // «Читает» while it runs, «Прочитано» once done
   switch (toolKind(t.name)) {
-    case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
+    case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : t.status === 'error' ? 'Чтение' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
     case 'edit': {
       const e = fileEdit(t.input)
-      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : 'Изменено'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
+      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'error' ? 'Правка' : 'Изменено'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellCommand(t.input) || 'Команда'}</span> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || 'Команда'}</span> }
     case 'search': {
       const query = safeToolText(String(input.pattern ?? input.query ?? input.path ?? ''))
       return { icon: <Search />, text: <>Поиск{query && <> <span className="mono">{query}</span></>}</> }
     }
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
-      const args = safeToolInput(t.input)
-      return { icon: <Plug />, text: <>{server && `${server} / `}{tool} {args !== '{}' && <span className="mono muted">{args.slice(0, 160)}</span>}</> }
+      if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
+      const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined
+      return { icon: <Plug />, text: <>{server && `${server} / `}{tool}{target && <span className="muted"> · {safeToolText(target)}</span>}</> }
     }
     default: return { icon: <Wrench />, text: <><span className="mono">{t.name === 'tool' ? 'Вызов инструмента' : t.name}</span> <span className="muted">{emptyInput(t.input) ? '' : safeToolText(summarizeInput(t.input))}</span></> }
   }
@@ -70,7 +84,14 @@ const subChat = (t: ToolCall) => t.subSessionId
 const editLines = (e: NonNullable<ReturnType<typeof fileEdit>>): DiffLine[] =>
   e.lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
 
-const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово' } as const
+const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
+
+export function OperationStatus({ state, label }: { state: keyof typeof STATUS; label?: string }) {
+  const Icon = { running: LoaderCircle, error: CircleX, ok: Check, unknown: CircleHelp, stopped: Square }[state]
+  return <span className="step-status" data-status={state}>
+    <Icon className={state === 'running' ? 'spinner' : undefined} aria-hidden />{label || STATUS[state]}
+  </span>
+}
 
 function ToolOutput({ message, output, failed }: { message: Message; output: string; failed: boolean }) {
   const [expanded, setExpanded] = useState(false)
@@ -99,6 +120,8 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
   }
   return <>
     <pre tabIndex={0} aria-label="Вывод" data-error={failed}>{expanded ? text : preview}</pre>
+    <CopyTextButton text={expanded ? text : preview} what={long && !expanded ? 'видимая часть вывода' : 'вывод команды'}
+      label={long && !expanded ? 'Скопировать видимую часть вывода' : 'Скопировать вывод'} />
     {long && <button type="button" className="step-link" aria-expanded={expanded} disabled={loading}
       onClick={() => expanded ? setExpanded(false) : void showAll()}>
       {loading ? 'Загрузка…' : expanded ? 'Свернуть вывод' : 'Показать весь вывод'}
@@ -107,66 +130,149 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
   </>
 }
 
-function StepDetails({ message, output, status }: { message: Message; output: string; status: ToolCall['status'] }) {
+function StepDetails({ message, output, status, streams }: { message: Message; output: string; status: ToolCall['status']; streams?: Pick<ReturnType<typeof shellDetails>, 'directory' | 'stdout' | 'stderr'> }) {
   const t = message.tool!
   const e = toolKind(t.name) === 'edit' ? fileEdit(t.input) : null
-  const args = toolKind(t.name) === 'shell' && shellCommand(t.input)
-    ? Object.fromEntries(Object.entries(obj(t.input)).filter(([key]) => key !== 'command' && key !== 'cmd'))
+  const input = obj(t.input)
+  const command = toolKind(t.name) === 'shell' ? shellCommand(t.input) : ''
+  const directory = streams?.directory ?? input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
+  const args = command
+    ? Object.fromEntries(Object.entries(input).filter(([key]) => !['command', 'cmd', 'cwd', 'directory', 'workdir', 'work_dir'].includes(key)))
     : t.input
   return (
     <div className="step-details">
+      <div className="step-detail-meta">{safeToolText(t.name)} · {fullTime(message.at)}
+        {typeof directory === 'string' && <div className="mono">{safeToolText(directory)}</div>}
+      </div>
+      {command && <div>
+        <pre tabIndex={0} aria-label="Команда">{command}</pre>
+        <CopyTextButton text={command} what="команда" label="Скопировать команду" />
+      </div>}
       {e ? <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />
         : !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
-      {output || t.outputTruncated
+      {streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
+        ? <>
+          {streams.stdout && <pre tabIndex={0} aria-label="Стандартный вывод">{streams.stdout}</pre>}
+          <pre tabIndex={0} aria-label="Поток ошибок">{streams.stderr}</pre>
+          <CopyTextButton text={output} what="вывод команды" label="Скопировать вывод" />
+        </> : output || t.outputTruncated
         ? <ToolOutput message={message} output={output} failed={status === 'error'} />
         : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
     </div>
   )
 }
 
-export function ToolStep({ m, standalone = false }: { m: Message; standalone?: boolean }) {
+export function ToolStep({ m, standalone = false, live = false, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
   const t = m.tool!
+  const [localOpen, setLocalOpen] = useState(!!defaultOpen)
+  const expanded = open ?? localOpen
   const shell = toolKind(t.name) === 'shell'
-  const detail = shell ? shellDetails(t) : { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
+  const shellResult = shell ? shellDetails(t) : undefined
+  const detail = shellResult ?? { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
   const { icon, text } = stepLine({ ...t, status })
+  const mode = useContext(ChatModeContext)
+  const mcp = toolKind(t.name) === 'mcp'
+  const failure = mcp ? mcpFailure(t) : null
+  const running = live && status === 'running'
+  const unknown = missingToolResult(t, live)
+  const elapsed = useElapsed(m.at, running)
   const sub = subChat(t)
-  const running = status === 'running'
   const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)
     : null
   return (
     <div className={standalone ? 'msg step step-standalone' : 'step'} data-mid={standalone ? undefined : m.id}
-      data-current={running || undefined} data-error={status === 'error' || undefined}>
+      data-current={running || undefined} data-error={(!unknown && status === 'error') || undefined}>
       <Disclosure
-        chevron="end"
+        chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
         summary={<>
-          <span className="step-icon" aria-hidden>{running ? <LoaderCircle className="spinner" /> : icon}</span>
-          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{text}</span>
+          <span className="step-icon" aria-hidden>{icon}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{shell && expanded ? 'Команда' : unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>}
-            <span className={status === 'error' && exitCode === undefined ? 'step-status' : 'sr-only'} data-status={status}>{STATUS[status]}</span>
+            <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
             {duration && <span className="num">{duration}</span>}
-            {status === 'ok' && exitCode === undefined && <Check className="step-check" aria-hidden />}
+            {running && !duration && elapsed > 0 && <span className="num">{longDur(elapsed * 1000)}</span>}
           </span>
         </>}
       >
-        <StepDetails message={m} status={status} output={shell ? detail.output : safeToolText(detail.output)} />
+        {mcp ? <div className="step-details">
+          {failure ? <strong>{failure.reason}</strong> : detail.output && <ToolOutput message={m} output={safeToolText(detail.output)} failed={false} />}
+          <details><summary>Технические сведения вызова</summary>
+            <div className="step-detail-meta mono">ID вызова · {safeToolText(t.id)} · {fullTime(m.at)}</div>
+            <div className="tool-label">Аргументы</div><pre tabIndex={0}>{safeToolInput(t.input, true)}</pre>
+            <CopyTextButton text={safeToolInput(t.input, true)} label="Скопировать аргументы" what="аргументы" />
+            {failure && <ToolOutput message={m} output={safeToolText(detail.output)} failed={false} />}
+          </details>
+        </div> : <>
+          {mode === 'diagnostic' && <p className="step-detail-meta mono">ID вызова · {safeToolText(t.id)}</p>}
+          <StepDetails message={m} status={status} output={shell ? detail.output : safeToolText(detail.output)} streams={shellResult} />
+        </>}
       </Disclosure>
       {sub && <button type="button" className="step-link" onClick={() => openSession(sub)}>Открыть чат субагента</button>}
     </div>
   )
 }
 
+/** The tool receipt ends the launch call. Only the watcher can confirm the detached process. */
+export function BackgroundShellStep({ message, reveal }: { message: Message; reveal?: string }) {
+  const sh = message.tool!.bgShell!
+  const [open, setOpen] = useState(!!reveal)
+  const [previous, setPrevious] = useState(reveal)
+  if (previous !== reveal) { setPrevious(reveal); if (reveal) setOpen(true) }
+  const cwd = useStore((s) => s.sessions.find((session) => session.id === message.sessionId)?.cwd)
+  const connected = useStore((s) => s.conn === 'open')
+  const mode = useContext(ChatModeContext)
+  const elapsed = useElapsed(sh.startedAt, sh.state === 'running')
+  const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
+  const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
+  const failed = sh.state === 'failed' || (sh.exitCode != null && sh.exitCode !== 0)
+  const state = failed ? 'error' : running ? 'running' : ['cancelled', 'canceled', 'killed'].includes(sh.state) ? 'stopped'
+    : sh.state === 'completed' || sh.state === 'exited' && sh.exitCode === 0 ? 'ok' : 'unknown'
+  const detail = shellActivityDetail(message)!
+  const invocation = safeToolText(detail.invocation)
+  const input = obj(message.tool!.input)
+  const directory = input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
+  const root = cwd && wtKey(cwd)
+  const log = sh.outputFile?.replaceAll('\\', '/')
+  const relative = root && log && !log.split('/').includes('..') && wtKey(log).startsWith(root.replace(/\/$/, '') + '/') ? log.slice(root === '/' ? 1 : root.length + 1) : null
+  return <div className="step" data-background-shell data-current={running || undefined} data-error={failed || undefined}>
+    <Disclosure open={open} onToggle={setOpen} chevron="end" summary={<>
+      <span className="step-icon"><SquareTerminal aria-hidden /><span className="sr-only">Фоновая команда</span></span>
+      <span className="step-text step-command">{invocation || 'Фоновая команда'}</span>
+      <span className="step-meta"><OperationStatus state={state} label={running ? 'В фоне' : undefined} />
+        {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>код {sh.exitCode}</span>}
+        {(running || observedDuration) && <span className="num">{running ? longDur(elapsed * 1000) : observedDuration}</span>}
+      </span>
+    </>}>
+    <div className="step-details">
+      <strong>Фоновая команда</strong>
+      {invocation && <pre tabIndex={0} aria-label="Команда">{invocation}</pre>}
+      <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
+      <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>
+      {sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
+      {sh.tail ? <pre tabIndex={0} aria-label="Последний вывод">{safeToolText(sh.tail)}</pre> : <span>Вывод пока не получен</span>}
+      {relative && cwd ? <button className="step-link" onClick={() => openTab({ kind: 'file', cwd, path: relative })}>Открыть файл лога</button>
+        : sh.outputFile && <div className="mono">Файл лога · {safeToolText(sh.outputFile)}
+          <CopyTextButton text={safeToolText(sh.outputFile)} label="Скопировать путь к логу" what="путь к логу" />
+        </div>}
+      {sh.state === 'running' && <span className="muted">CLI не предоставил отдельную остановку команды.</span>}
+      {mode === 'diagnostic' && <div className="step-detail-meta mono">ID · {safeToolText(sh.id ?? message.tool!.id)}{sh.verifiedAt != null && ` · проверено ${fullTime(sh.verifiedAt)}`}</div>}
+    </div>
+  </Disclosure></div>
+}
+
 /** Expanded rows stay in transcript order, with independent disclosure for each result. */
-export function StepList({ msgs, live }: { msgs: Message[]; live: boolean }) {
+export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; live: boolean; firstOpen?: boolean; reveal?: string }) {
   return (
     <div className="tool-steps">
-      {msgs.map((m, i) => m.kind === 'thought'
-        ? <div key={m.id} className="step step-thought" data-mid={m.id}><ThoughtBlock m={m} until={msgs[i + 1]?.at ?? (live ? null : m.at)} /></div>
-        : <ToolStep key={m.id} m={m} />)}
+      {msgs.map((m, i) => {
+        if (m.tool?.bgShell) return <div key={m.id} data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
+        return <ToolStep key={m.id} m={m} live={live} defaultOpen={i === 0 && firstOpen} />
+      })}
     </div>
   )
 }

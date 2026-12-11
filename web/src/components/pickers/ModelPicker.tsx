@@ -4,9 +4,11 @@ import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
 import { GRADES, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
-import { catalogModel, pickerModels } from '../../lib/models'
+import { catalogModel, compactModelName, pickerModels } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
+import { ModelLoadDot } from './ModelLoadDot'
+import { modelLoad } from '../../lib/modelLoad'
 
 interface Props {
   agentId: string
@@ -89,7 +91,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       const off = m.available === false
       const sub = [off ? 'нет в последнем списке CLI' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
       out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
-        node: <span className="model-row" data-off={off || undefined}>{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
+        node: <span className="model-row" data-off={off || undefined}><ModelLoadDot entry={m} />{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
       if (catalogModel(id, catalog)) continue
@@ -107,7 +109,11 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       : []
 
   // a chat on the agent's default names the model that really runs, and says it is the default
-  const current = value ? selected?.label ?? value : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
+  const reported = variant !== 'field' && live ? catalogModel(live, catalog) : null
+  const actual = variant !== 'field' ? live : null
+  const current = actual ? reported?.label ?? actual : value ? selected?.label ?? value : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
+  const shownEntry = actual ? reported : selected ?? catalogModel(defaultModel, catalog)
+  const choiceHint = actual && value && selected?.id !== reported?.id ? `Запрошена: ${value}. CLI: ${actual}.` : ''
   const isDefault = !value
 
   return (
@@ -119,11 +125,15 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`${label}: ${current}`}
-        data-tip={open || variant === 'field' ? undefined : `${label}: ${current}${isDefault && defaultModel ? (live ? ' · сообщила CLI' : ' · из настроек CLI') : ''}`}
+        aria-description={[choiceHint, modelLoad(shownEntry, Date.now()).text].filter(Boolean).join(' ')}
+        data-tip={open || variant === 'field' ? undefined : choiceHint || `${label}: ${current}${isDefault && defaultModel ? (live ? ' · сообщила CLI' : ' · из настроек CLI') : ''}`}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
-        <span className="select-value" data-default={isDefault || undefined}>{current}</span>
+        {(value || defaultModel || actual) && <ModelLoadDot entry={shownEntry} />}
+        <span className="select-value" data-default={isDefault || undefined}>
+          {variant !== 'field' && !shownEntry?.label && (actual || value || defaultModel) ? compactModelName(current, catalog) : current}
+        </span>
         <ChevronDown className="select-chev" aria-hidden />
       </button>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} className="picker" role="presentation">

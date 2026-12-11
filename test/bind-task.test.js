@@ -23,12 +23,13 @@ after(async () => {
 const state = async () => (await h.api('GET', '/api/state')).body;
 
 test('a projects-folder chat without a task: the worktree its agent made is its own; a task bound later gets it, the branch and the key', async () => {
-  const chat = (await h.api('POST', '/api/handoff', { input: 'поправь кеш в svc' })).body.session;
-  assert.equal(chat.atRoot, true);
-  const wt = path.join(projects, 'svc-worktrees', 'fix-cache');
-  gitIn(svc, 'worktree', 'add', '-q', '-b', 'fix-cache', wt); // what the agent did by itself
+  const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: projects, role: 'coordinator' })).body;
   const ws = (await state()).workspaces.find((w) => w.name === 'svc');
-  await h.api('GET', `/api/workspaces/${ws.id}/worktrees`); // a list refresh links new worktrees
+  const launch = await h.api('POST', '/api/agent/worker_start', { spec: '#done checked', workspace: ws.id, worktree: 'new-top-level', name: 'fix-cache' },
+    { 'x-harness-session': chat.id });
+  assert.equal(launch.status, 200, JSON.stringify(launch.body));
+  const wt = launch.body.cwd;
+  await waitFor(async () => !(await state()).sessions.find(s => s.id === launch.body.id)?.pid && (await state()).sessions.find(s => s.id === launch.body.id)?.status === 'done');
   const listed = (await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body.find((w) => path.resolve(w.path) === path.resolve(wt));
   assert.equal(listed.meta?.createdBySession, chat.id, 'linked to the chat that made it');
 
@@ -45,7 +46,7 @@ test('a projects-folder chat without a task: the worktree its agent made is its 
   await waitFor(async () => { const s = (await state()).sessions.find((x) => x.id === chat.id); return !s.pid && s.status !== 'running'; }, { what: 'settled' });
 });
 
-test('binding a chat that lost its task: the worktrees named after the key (made long before, a release one too) are the task\'s', async () => {
+test('a similarly named branch and directory remain external when a root chat binds a task', async () => {
   const chat = (await h.api('POST', '/api/handoff', { input: 'просто чат' })).body.session;
   await waitFor(async () => { const s = (await state()).sessions.find((x) => x.id === chat.id); return !s.pid && s.status !== 'running'; }, { what: 'settled' });
   const a = path.join(projects, 'svc-worktrees', 'PROJ-88');
@@ -53,8 +54,32 @@ test('binding a chat that lost its task: the worktrees named after the key (made
   gitIn(svc, 'worktree', 'add', '-q', '-b', 'feature/PROJ-88', a);
   gitIn(svc, 'worktree', 'add', '-q', '-b', 'release-fix', b); // the key only in the folder name
   gitIn(svc, 'worktree', 'add', '-q', '-b', 'feature/PROJ-880', path.join(projects, 'svc-worktrees', 'PROJ-880')); // another task
-  const { task } = (await h.api('POST', `/api/sessions/${chat.id}/task`, { ref: 'PROJ-88', rename: false })).body;
-  assert.deepEqual(task.worktrees.map((w) => path.resolve(w.path)).sort(), [path.resolve(a), path.resolve(b)].sort());
+  const detached = path.join(projects, 'svc-worktrees', 'detached');
+  gitIn(svc, 'worktree', 'add', '--detach', detached);
+  const other = makeRepo(path.join(projects, 'other'));
+  const otherTree = path.join(projects, 'other-worktrees', 'PROJ-88');
+  gitIn(other, 'worktree', 'add', '-qb', 'feature/PROJ-88', otherTree);
+  const otherWs = (await h.api('POST', '/api/workspaces', { path: other })).body;
+  const otherList = (await h.api('GET', `/api/workspaces/${otherWs.id}/worktrees`)).body;
+  assert.equal(otherList.find(w => w.path === otherTree).createdBy, 'external');
+  const ws = (await state()).workspaces.find(w => w.name === 'svc');
+  const list = (await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body;
+  assert.ok([a, b, detached].every(p => list.some(w => w.path === p && w.createdBy === 'external' && !w.meta.createdBySession)));
+  const preview = (await h.api('POST', '/api/worktrees/cleanup/preview', { operation: 'remove', rows: [{ workspaceId: ws.id, path: b }] })).body;
+  assert.match(preview.rows[0].reasons.join(' '), /не подтверждён/);
+  const applied = (await h.api('POST', '/api/worktrees/cleanup/apply', { id: preview.id })).body;
+  assert.equal(applied.rows[0].outcome, 'skipped');
+  const { task, renamed } = (await h.api('POST', `/api/sessions/${chat.id}/task`, { ref: 'PROJ-88' })).body;
+  assert.deepEqual(task.worktrees, []);
+  assert.deepEqual(renamed, []);
+  assert.equal(gitIn(b, 'branch', '--show-current'), 'release-fix');
+  assert.equal(gitIn(otherTree, 'branch', '--show-current'), 'feature/PROJ-88');
+  const local = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: b })).body;
+  const manual = (await h.api('POST', `/api/sessions/${local.id}/task`, { ref: 'PROJ-89' })).body;
+  assert.deepEqual(manual.worktrees.map(w => w.path), [b]);
+  assert.deepEqual(manual.renamed, []);
+  assert.equal(gitIn(b, 'branch', '--show-current'), 'release-fix');
+
 });
 
 test('binding needs a key; a pushed branch keeps its name', async () => {

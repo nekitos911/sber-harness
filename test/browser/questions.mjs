@@ -238,6 +238,18 @@ try {
   assert.deepEqual(submissions[0], { pathname: '/api/sessions/' + chat.id + '/answer', data: {
     questionId: original.id, expectedTurn: original.turn, answer: answered.question.answer,
   } });
+  await call('Page.reload');
+  await open(chat.id);
+  const historical = 'document.querySelector(' + JSON.stringify('[data-mid="' + original.id + '"] .ask-history') + ')';
+  await until('closed batch available after reload', () => evaluate('!!' + historical));
+  await evaluate(historical + '.querySelector("button[aria-expanded]").focus()');
+  await enter();
+  assert.match(await evaluate(historical + '.innerText'), /Код · выбрано/);
+  assert.match(await evaluate(historical + '.innerText'), /Тесты · выбрано/);
+  assert.match(await evaluate(historical + '.innerText'), /日本語[\s\S]*Пользователь/);
+  assert.equal(await evaluate(historical + '.querySelector("textarea,button[type=submit]") === null'), true);
+  assert.equal(submissions.length, 1, 'opening history must not submit another answer');
+
   const separate = 'document.querySelector("form.ask-wizard[aria-label=\\"Вопрос агента\\"]")';
   await until('independent question remains open', () => evaluate('!!' + separate));
   await evaluate(separate + '.querySelector("textarea").focus()');

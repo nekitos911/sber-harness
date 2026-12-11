@@ -1,0 +1,171 @@
+﻿import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { readJsonFile } from '../server/config.js';
+import { writeAtomic } from '../server/store.js';
+
+export const closeModes = ['background', 'tray', 'drain', 'stop', 'ask'];
+const labels = ['Продолжить в фоне', 'Оставить значок в трее', 'Завершить очередь и выйти', 'Остановить работу и выйти', 'Остаться'];
+const titles = { question: 'Вопрос агента', permission: 'Нужно разрешение', failed: 'Ошибка', error: 'Ошибка', done: 'Готово', review: 'Ревью', escalation: 'Требуется внимание' };
+
+function currentRuntime(runtime) {
+  const record = readJsonFile(path.join(runtime.dataDir, 'server.json'));
+  return record.pid === runtime.pid && record.url === runtime.url;
+}
+
+export function runtimeClient(runtime) {
+  const token = readFileSync(path.join(runtime.dataDir, 'token'), 'utf8').trim();
+  return async (action = 'status', body) => {
+    if (!currentRuntime(runtime)) throw new Error('Экземпляр сервера изменился. Откройте Harness снова.');
+    const response = await fetch(runtime.url + '/api/runtime/' + action, {
+      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(6000),
+      headers: { 'x-harness-token': token, 'content-type': 'application/json' },
+      body: body && JSON.stringify({ ...body, instanceId: runtime.instanceId }),
+    });
+    if (!response.ok) throw new Error('Сервер отклонил запрос (' + response.status + ').');
+    const status = await response.json();
+    if (status.instanceId !== runtime.instanceId) throw new Error('Изменился экземпляр сервера.');
+    return status;
+  };
+}
+
+export function desktopLifecycle({ api, runtime, icon, show }) {
+  const { app, BrowserWindow, dialog, Menu, Tray, Notification } = api;
+  const request = runtimeClient(runtime);
+  const file = path.join(runtime.dataDir, 'desktop-preferences.json');
+  const stored = readJsonFile(file);
+  let prefs = { close: closeModes.includes(stored.close) ? stored.close : 'ask', notifications: stored.notifications === true };
+  let seen = new Set(Array.isArray(stored.seen) ? stored.seen : []);
+  let initialized = Array.isArray(stored.seen);
+  let tray, timer, refreshing, status, lastMenu, quitting = false;
+  const windows = () => BrowserWindow.getAllWindows();
+  const save = (next = prefs) => {
+    writeAtomic(file, JSON.stringify({ ...next, ...(initialized ? { seen: [...seen] } : {}) }), false, true);
+    prefs = next;
+  };
+  const error = (e) => dialog.showErrorBox('Harness', e.message);
+  const confirmStop = () => dialog.showMessageBoxSync({ type: 'warning', message: 'Остановить агентов, терминалы и сервер?', buttons: ['Отмена', 'Остановить и выйти'], defaultId: 0, cancelId: 0, noLink: true }) === 1;
+  const command = async (action, body = {}) => {
+    status = await request(action, body);
+    if (action === 'shutdown') { quitting = true; app.quit(); }
+    else updateMenu();
+  };
+  function updateMenu() {
+    if (!tray) return;
+    const counts = status ? 'Агенты: ' + (status.activeAgents ?? 'нет данных') + ' · Задачи в очереди: ' + (status.waitingTasks ?? 'нет данных') +
+      ' · Чаты ждут ответа: ' + (status.waitingForUser ?? 'нет данных') : 'Подключение к серверу';
+    const key = counts + status?.mode + status?.blockedReason;
+    if (lastMenu === key) return;
+    const draining = status?.mode === 'draining';
+    const paused = status?.mode === 'paused';
+    const run = (action, body) => command(action, body).catch(error);
+    tray.setToolTip('Harness — ' + counts);
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Открыть Harness', click: () => open() },
+      { label: 'Агенты', click: () => open({ screen: 'agents' }) },
+      { label: counts, enabled: false }, { type: 'separator' },
+      ...(status?.blockedReason ? [{ label: status.blockedReason, enabled: false }] : []),
+      { label: paused ? 'Возобновить запуски' : 'Приостановить новые запуски', enabled: !!status && !draining, click: () => run(paused ? 'resume' : 'pause') },
+      { label: draining ? 'Отменить завершение очереди' : labels[2], enabled: !!status, click: () => run(draining ? 'cancel-drain' : 'drain') },
+      { label: labels[3], enabled: !!status, click: () => { if (confirmStop()) run('shutdown', { stopActive: true, confirmed: true }); } },
+    ]));
+    lastMenu = key;
+  }
+  function ensureTray() {
+    if (tray) return;
+    try {
+      const trayIcon = process.platform === 'darwin' && icon ? api.nativeImage.createFromPath(icon).resize({ height: 18 }) : icon;
+      tray = new Tray(trayIcon);
+      tray.on('click', () => open());
+      updateMenu();
+    } catch {
+      tray?.destroy(); tray = undefined;
+      dialog.showMessageBoxSync({ message: 'Трей недоступен. Работа продолжится в фоне. Чтобы вернуться, откройте Harness снова.', buttons: ['Хорошо'] });
+    }
+  }
+  const links = new WeakMap();
+  function open(target, newWindow = false) {
+    const win = (!newWindow && windows()[0]) || create();
+    if (target) { links.set(win, target); win.webContents.send('desktop:navigate'); }
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus();
+    return win;
+  }
+  async function refresh() {
+    if (refreshing || (!tray && !prefs.notifications && status?.mode !== 'draining')) return;
+    refreshing = true;
+    try {
+      status = await request(prefs.notifications ? 'status?notifications=1' : 'status');
+      updateMenu();
+      if (!prefs.notifications || !Array.isArray(status.notifications)) return;
+      const notes = status.notifications;
+      const next = new Set(notes.map(n => n.id));
+      for (const n of notes) {
+        const title = titles[n.kind] || (n.kind === 'info' && n.taskId ? 'Обновление задачи' : null);
+        if (!initialized || seen.has(n.id) || n.read || !title || BrowserWindow.getFocusedWindow()) continue;
+        const note = new Notification({ title, body: String(n.text).slice(0, 240), icon });
+        note.on('click', () => open(n.sessionId ? { sessionId: n.sessionId } : n.taskId ? { taskId: n.taskId } : { screen: 'inbox' }));
+        note.show();
+      }
+      if (!initialized || next.size !== seen.size || [...next].some(id => !seen.has(id))) {
+        seen = next; initialized = true; save();
+      }
+    } catch {
+      if (!windows().length && !currentRuntime(runtime)) app.quit();
+      else { status = undefined; updateMenu(); }
+    } finally { refreshing = false; }
+  }
+  function watch() {
+    clearInterval(timer);
+    if (tray || prefs.notifications || status?.mode === 'draining') {
+      void refresh();
+      timer = setInterval(refresh, 3000);
+    }
+  }
+  function create() {
+    const win = show();
+    const contents = win.webContents;
+    function handle(channel, fn) {
+      contents.ipc.handle('desktop:' + channel, (event, arg) => {
+        if (event.sender !== contents || event.senderFrame !== contents.mainFrame || event.senderFrame?.origin !== runtime.url) throw new Error('Недоступно для этой страницы.');
+        return fn(arg);
+      });
+    }
+    handle('preferences', patch => {
+      if (patch !== undefined) {
+        if (!patch || (patch.close !== undefined && !closeModes.includes(patch.close)) || (patch.notifications !== undefined && typeof patch.notifications !== 'boolean')) throw new Error('Неизвестная настройка.');
+        if (patch.notifications === true && !Notification.isSupported()) throw new Error('Системные уведомления недоступны.');
+        if (patch.notifications !== undefined && patch.notifications !== prefs.notifications) initialized = false;
+        save({ close: patch.close ?? prefs.close, notifications: patch.notifications ?? prefs.notifications });
+        watch();
+      }
+      return prefs;
+    });
+    handle('destination', () => { const target = links.get(win); links.delete(win); return target; });
+    handle('runtime-mode', async () => (await request()).mode);
+    handle('cancel-drain', () => command('cancel-drain'));
+    let outcome;
+    win.on('close', event => {
+      outcome = undefined;
+      if (quitting || windows().length > 1) return;
+      const action = prefs.close === 'ask' ? closeModes[dialog.showMessageBoxSync(win, { type: 'question', message: 'Что сделать при закрытии окна?', buttons: labels, defaultId: 0, cancelId: 4, noLink: true })] : prefs.close;
+      if (action === 'ask' || (action === 'stop' && !confirmStop())) { event.preventDefault(); return; }
+      outcome = action;
+    });
+    win.on('closed', () => setImmediate(async () => {
+      if (!outcome || windows().length || quitting) return;
+      try {
+        if (outcome === 'stop') return await command('shutdown', { confirmed: true, stopActive: true });
+        if (outcome === 'drain') await command('drain');
+        if (outcome === 'tray' || outcome === 'drain') ensureTray();
+        if (outcome === 'background' && tray) { tray.destroy(); tray = undefined; lastMenu = undefined; }
+        if (!tray && !prefs.notifications) app.quit();
+        else watch();
+      } catch (e) { open(); error(e); }
+    }));
+    return win;
+  }
+  app.on('window-all-closed', () => {});
+  app.on('will-quit', () => { clearInterval(timer); tray?.destroy(); });
+  watch();
+  return { open };
+}

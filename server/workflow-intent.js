@@ -36,17 +36,42 @@ export function workflowContext(workflow) {
 function textIntent(text) {
   const clean = text.trim().replace(/^пожалуйста[,\s]+/iu, '');
   if (!clean || clean.startsWith('/') || /\?$/.test(clean)) return null;
-  const explicit = /^(?:исправь|почини|добавь|реализуй|сделай|переименуй)(?=\s)/iu.test(clean);
+  const explicit = /^(?:fix|implement|add|rename|исправь|почини|добавь|реализуй|сделай|переименуй)(?=\s)/iu.test(clean);
   const linkAsTarget = /^\S+\s+(?:задачу\s+)?(?:по\s+ссылке\s+)?(?:\[[^\]]+\]\()?<?https?:/iu.test(clean);
-  if (explicit && !linkAsTarget && !/^(?:сделай|реализуй)\s+(?:анализ|ревью|обзор|SDD)(?=\s|$)/iu.test(clean)) return /(?:по|согласно)\s+(?:существующему\s+)?SDD\b/iu.test(clean) ? 'implement-sdd' : 'implement-description';
+  if (explicit && !linkAsTarget && !/^(?:сделай|реализуй)\s+(?:анализ|ревью|обзор|SDD)(?=\s|$)/iu.test(clean)) return /(?:according to|from|по|согласно)\s+(?:существующему\s+)?SDD\b/iu.test(clean) ? 'implement-sdd' : 'implement-description';
   return null;
 }
 
 export function workControlIntent(text) {
   const clean = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!?…]+$/, '');
-  if (/^(?:статус|как статус|какой статус|как дела|покажи (?:текущий )?статус|что уже сделано|что осталось|что ещ[её] не готово|status|what is the status|show status)$/.test(clean)) return 'status';
+  if (/^(?:статус|как статус|какой (?:сейчас )?статус|как дела|как продвигается работа|покажи (?:текущий )?статус|что уже сделано|что осталось|что ещ[её] не готово|status(?: update)?|any updates?|how(?:'s| is) it going|what(?:'s| is) (?:the )?(?:current )?status|show (?:the )?status)$/.test(clean)) return 'status';
   if (/^(?:продолжай|продолжи|продолжить|продолжай работу|продолжи работу|continue|keep going)$/.test(clean)) return 'continue';
   return null;
+}
+
+export function simpleWorkQuestion(text) {
+  const clean = outsideClipboard(text).trim().replace(/^(?:пожалуйста|please)[,\s]+/iu, '');
+  if (!clean || /[\r\n]/.test(clean)) return false;
+  // An action after a question still needs ordinary work admission.
+  if (/[?!;]\s*\S|\.\s+\S/u.test(clean) || /(?:,\s*|\s+(?:и|and|then)\s+)(?:исправь|добавь|реализуй|обнови|fix|add|implement|update)(?=\s)/iu.test(clean)) return false;
+  return /^(?:что|где|почему|зачем|кто|когда|сколько|како[йея]|как|what|where|why|who|when|which|how)(?=\s|['’]s\s)/iu.test(clean)
+    || /^(?:объясни|расскажи|explain|can you explain|could you explain)(?=\s)/iu.test(clean);
+}
+
+export const independentWork = text => /(?:^|[^\p{L}])(?:независим[а-яё]*|independent|in parallel|параллельно)(?=$|[^\p{L}])/iu.test(text);
+
+export function executionChoice(text, { preference = 'adaptive', approvalMode, simple, investigating, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
+  const result = (executionMode, reason, assessmentPending = false) => ({ executionMode, reason, preference, assessmentPending });
+  if (preference === 'plan' || approvalMode === 'plan') return result('plan', 'Планирование на чтение. Запись требует перехода к исполнению');
+  if (simple) return result('solo', 'Для ответа достаточно текущего чата');
+  if (investigating) return result('solo', 'Исследование выполняется на чтение');
+  if (preference === 'solo') return result('solo', 'Выбран один исполнитель. Узлы выполняются последовательно');
+  if (workspaceCount > 1) return result('team', 'Задание охватывает несколько зарегистрированных репозиториев');
+  if (preference === 'team' || targetCount > 1 || independentWork(text)) {
+    return result('team', 'Координатор распределяет независимые направления по узлам');
+  }
+  return !mayAssess || workspaceCount && turnBriefIntent(text) !== 'complex' ? result('solo', 'Для локального изменения достаточно одного исполнителя')
+    : result('solo', 'Координатор уточняет объём в этом чате', true);
 }
 
 export function turnBriefIntent(text, { crossRepo } = {}) {
@@ -57,7 +82,7 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
   if (continuationTail(request) !== null && !/^доработа/u.test(request)) return 'remaining';
   const action = /^(?:исправь|почини|добавь|реализуй|сделай|обнови|доработай|выполни|посмотри|разберись|нужно|требуется|implement|fix|add|update)(?=$|[\s,.:!])/iu;
   if (!action.test(request) || /\?$/u.test(request)) return null;
-  const dependencies = /(?:^|[^\p{L}])(?:зависимост[ьи]|совместимост[ьи]|смежн\p{L}*|контракт\p{L}*|нескольк\p{L}*\s+(?:репозитор\p{L}*|сервис\p{L}*))(?=$|[^\p{L}])/iu;
+  const dependencies = /(?:^|[^\p{L}])(?:dependencies|compatibility|contracts?|multiple (?:repositories|services)|зависимост[ьи]|совместимост[ьи]|смежн\p{L}*|контракт\p{L}*|нескольк\p{L}*\s+(?:репозитор\p{L}*|сервис\p{L}*))(?=$|[^\p{L}])/iu;
   const constraints = /(?:^|[^\p{L}])(?:сохрани|не\s+меняй|учти|preserve)(?=$|[^\p{L}])/iu;
   const validation = /(?:^|[^\p{L}])(?:проверь|протестируй|verify)(?=$|[^\p{L}])/iu;
   if (crossRepo || dependencies.test(request) || constraints.test(request) && validation.test(request)) return 'complex';
@@ -66,8 +91,8 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
 
 export function investigationRequest(text) {
   const lead = outsideClipboard(text).trim().split(/\r?\n/u, 1)[0].replace(/^пожалуйста[,\s]+/iu, '');
-  return /^(?:разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)
-    && !/(?:[,;.!]\s*|\s+(?:и|затем|потом)\s+)(?:исправь|почини|поправь|внеси|реализуй)(?=\s|$)/iu.test(lead);
+  return /^(?:investigate why|check whether|research why|compare|find where|найди[,\s]+где|проверь[,\s]+какие|сравни|разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)
+    && !/(?:[,;.!]\s*|\s+(?:и|затем|потом|and|then)\s+)(?:исправь|почини|поправь|внеси|реализуй|fix|implement|change)(?=\s|$)/iu.test(lead);
 }
 
 export function investigationTaskContext(task) {

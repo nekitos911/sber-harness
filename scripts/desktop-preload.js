@@ -18,6 +18,15 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   minimize: () => ipcRenderer.send('desktop:minimize'),
   toggleMaximize: () => ipcRenderer.send('desktop:toggle-maximize'),
   close: () => ipcRenderer.send('desktop:close'),
+  preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
+  runtimeMode: () => ipcRenderer.invoke('desktop:runtime-mode'),
+  cancelDrain: () => ipcRenderer.invoke('desktop:cancel-drain'),
+  onDestination: (callback) => {
+    const read = () => ipcRenderer.invoke('desktop:destination').then(target => { if (target) callback(target); }).catch(() => {});
+    ipcRenderer.on('desktop:navigate', read);
+    read();
+    return () => ipcRenderer.removeListener('desktop:navigate', read);
+  },
   pickFolder: (initial) => ipcRenderer.invoke('desktop:pick-folder', initial),
   // a double click on the title bar maximises the window, as a system one does
   doubleClick: () => ipcRenderer.send('desktop:double-click'),

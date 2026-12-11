@@ -5,7 +5,8 @@ import { getState, openDialog, openScreen, setState, toast, useStore } from '../
 import { loadAgentMeta, useAgentMeta, useSettings } from '../lib/agents'
 import type { Settings } from '../types'
 import { FolderPicker } from '../components/FolderPicker'
-import { Button, Select, Switch } from '../components/ui'
+import { Button, Select } from '../components/ui'
+import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
 import { CliPathFix } from '../components/AgentConnection'
 
 const SKILL = 'harness-orchestration'
@@ -47,7 +48,6 @@ export function SetupView() {
   const root = workspaces.find((w) => w.kind === 'root')
   const projects = workspaces.filter((w) => !w.kind)
   const skill = meta?.skills?.[SKILL]
-  const [installSkill, setInstallSkill] = useState(false)
   const [picking, setPicking] = useState(false)
   const [busy, setBusy] = useState(false)
   // a failed check leaves no meta — and no meta is «still checking», so the screen asks again instead of standing there
@@ -72,7 +72,6 @@ export function SetupView() {
   const finish = async (skip: boolean) => {
     setBusy(true)
     try {
-      if (!skip && installSkill && skill !== 'installed') await api('POST', `/agents/${encodeURIComponent(id)}/skills/install`, { name: SKILL, force: skill === 'different' || undefined })
       const saved = await api<Settings>('PUT', '/settings', { user: { setupDone: true }, ...(!skip && id ? { defaultAgent: id } : {}) })
       setState({ settings: saved, ...(!skip ? { defaultAgent: id } : {}) })
       if (!skip) loadAgentMeta(id, true)
@@ -97,7 +96,7 @@ export function SetupView() {
           <div className="firstrun-body">
             <strong>Агент</strong>
             {agents.filter((a) => a.enabled).length > 1 && (
-              <Select size="sm" label="Агент" value={id} onChange={(v) => { setAgentId(v); setInstallSkill(false) }} options={agents.filter((a) => a.enabled).map((a) => ({ value: a.id, label: a.label }))} />
+              <Select size="sm" label="Агент" value={id} onChange={setAgentId} options={agents.filter((a) => a.enabled).map((a) => ({ value: a.id, label: a.label }))} />
             )}
             {meta === undefined ? <>
               <span className="muted">{(retrying || retried.current) ? 'Не получили ответ от агента.' : 'Проверяем…'}</span>
@@ -127,11 +126,8 @@ export function SetupView() {
 
         {agent?.launcher === 'gigacode' && skill && skill !== 'installed' && (
           <li className="firstrun-step" data-optional>
-            <Switch checked={installSkill} onChange={setInstallSkill} label="Показывать субагентов отдельными чатами" />
             <div className="firstrun-body">
-              <strong>Показывать субагентов отдельными чатами <span className="muted">· необязательно</span></strong>
-              <span className="muted">Субагента запускает агент. У каждого субагента появится свой чат: в нём видно ход работы, ему можно ответить или остановить его.</span>
-              <span className="muted">Для этого в папку агента запишется файл с инструкцией (навык).</span>
+              <HarnessSkillInstall key={id} id={id} />
             </div>
           </li>
         )}

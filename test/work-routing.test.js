@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { addWorktree, worktrees } from '../server/git.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
+import { createMcpManager, toolResultValue } from '../server/mcp-client.js';
+import { teamClaimEvidence, teamIntegrationEvidence } from '../server/orchestration.js';
 import { makeRepo, gitIn, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 async function setup(t) {
@@ -58,6 +61,224 @@ test('обычный вход допускает один план с двумя
   const stale = await h.api('POST', '/api/handoff', { input: 'Продолжи после правок в дереве', workRunId: workRoute.id });
   assert.equal(stale.body.session.id, id);
   assert.deepEqual((await checkpoint()).reconciliation.invalidated, ['a']);
+});
+
+test('a failed writer keeps its card across revision and an accepted sibling keeps its attempt', async (t) => {
+  const { h, state, root, alpha, beta, tool, submit, node } = await setup(t);
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
+    prompt: 'Implement two independent changes', workspaceIds: [alpha.id, beta.id] })).body;
+  const broken = { ...node('a', alpha), goal: 'Check the first change\n#fail first check failed' };
+  const sibling = node('b', beta);
+  const initial = await submit(owner.id, [broken, sibling]);
+  assert.equal(initial.status, 200, JSON.stringify(initial.body));
+  const complete = () => waitFor(async () => {
+    const plan = (await tool(owner.id, 'plan_status', {})).body;
+    return plan.settledAt && plan;
+  }, { timeout: 60000, what: 'both attempts settled' });
+  const first = await complete();
+  assert.deepEqual(first.nodes.map(n => n.state), ['failed', 'accepted']);
+  const cards = (await state()).tasks.map(t => t.id);
+  await waitFor(async () => !(await state()).sessions.find(s => s.id === first.nodes[0].sessionId)?.pid);
+  const change = { revision: first.revision, nodes: [node('a', alpha), sibling] };
+  assert.equal((await tool(owner.id, 'revise_plan', change)).status, 200);
+  assert.equal((await tool(owner.id, 'revise_plan', change)).status, 409);
+  const revised = await complete();
+  assert.deepEqual(revised.nodes.map(n => n.state), ['accepted', 'accepted'], JSON.stringify(revised.nodes));
+  assert.equal(revised.nodes[0].taskId, first.nodes[0].taskId);
+  assert.notEqual(revised.nodes[0].sessionId, first.nodes[0].sessionId);
+  assert.deepEqual(revised.nodes[1], first.nodes[1]);
+  assert.deepEqual((await state()).tasks.map(t => t.id), cards);
+});
+
+test('routed coordinator and sibling repos share discovery and scoped receipts', async (t) => {
+  const { h, state, root, alpha, beta, tool, submit } = await setup(t);
+  const { body: owner } = await h.api('POST', '/api/sessions', {
+    cwd: root.path, kind: 'chat', prompt: 'Обнови общий контракт и проверь оба сервиса\n#hang 12000', workspaceIds: [alpha.id, beta.id],
+  });
+  assert.equal(owner.role, 'coordinator');
+  assert.equal(owner.readOnly, true);
+  const nodes = [alpha, beta].map((repo) => ({
+    id: repo.name, access: 'read', workspaceId: repo.id, goal: '#hang 8000', acceptance: ['contract'],
+  }));
+  const plan = await submit(owner.id, nodes);
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const workers = await waitFor(async () => {
+    const live = (await state()).sessions.filter((s) => s.parentId === owner.id && s.plan && s.pid);
+    return live.length === 2 && live;
+  });
+  const [a, b] = workers;
+  const activeOwner = await waitFor(async () => (await state()).sessions.find((s) => s.id === owner.id && s.pid && s.mcpLease));
+  const scoped = (actor, name, args) => h.api('POST', '/api/agent/' + name, args, {
+    'x-harness-session': actor.id, 'x-harness-token': deriveMcpToken(h.srv.token, actor.id, actor.mcpLease.id),
+  });
+  const discovery = (await scoped(a, 'inspect_context', {})).body;
+  assert.equal(discovery.team.revision, plan.body.revision);
+  assert.ok(discovery.team.members.some((item) => item.sessionId === b.id && item.workspaceId === b.workspaceId && item.canMessage));
+  const foreign = (await h.api('POST', '/api/tasks', { title: 'Unrelated task', workspaceId: beta.id })).body;
+  assert.equal((await scoped(a, 'task_get', { id: foreign.id })).status, 403);
+  const send = (actor, to, subtype = 'info', plan_revision = plan.body.revision) =>
+    scoped(actor, 'send_message', { to, body: 'Contract schema confirmed', subtype, plan_revision });
+  const directed = await send(activeOwner, b.id);
+  assert.equal(directed.status, 200, JSON.stringify(directed.body));
+  assert.equal(directed.body.target, b.id);
+  const sibling = await send(a, b.id, 'dependency_result');
+  assert.equal(sibling.status, 200, JSON.stringify(sibling.body));
+  assert.equal((await send(activeOwner, b.id, 'info', plan.body.revision - 1)).status, 409);
+  assert.equal((await send(a, '@all')).status, 403);
+  const groupArgs = { to: '@all', body: 'Same group operation', client_op_id: 'pinned-plan-recipients' };
+  const broadcast = await scoped(activeOwner, 'send_message', groupArgs);
+  assert.deepEqual(broadcast.body.targets.map((item) => item.target).sort(), workers.map((worker) => worker.id).sort());
+  assert.ok(broadcast.body.targets.every((item) => item.accepted && item.receipt.id));
+  assert.equal((await h.api('POST', '/api/sessions/' + b.id + '/stop')).status, 200);
+  await waitFor(async () => {
+    const snapshot = (await tool(owner.id, 'plan_status', {})).body;
+    return snapshot.nodes.find((node) => node.id === b.plan.nodeId).state === 'cancelled';
+  });
+  const revised = await tool(owner.id, 'revise_plan', { revision: plan.body.revision,
+    nodes: nodes.map((node) => node.id === b.plan.nodeId ? { ...node, goal: 'New attempt #hang 8000' } : node) });
+  assert.equal(revised.status, 200, JSON.stringify(revised.body));
+  const replacement = await waitFor(async () => (await state()).sessions.find((s) => s.id !== b.id &&
+    s.plan?.planId === plan.body.id && s.plan.nodeId === b.plan.nodeId && s.pid));
+  assert.equal((await send(activeOwner, b.id, 'info', revised.body.revision)).status, 403);
+  const retry = await scoped(activeOwner, 'send_message', groupArgs);
+  assert.deepEqual(retry.body.targets.map((item) => item.target).sort(), workers.map((worker) => worker.id).sort());
+  assert.ok(!retry.body.targets.some((item) => item.target === replacement.id));
+});
+
+test('team claim projection checks assignment and physical tree, including background leases', () => {
+  const tree = path.resolve('fixture-tree');
+  const session = { workspaceId: 'ws', worktreePath: tree, status: 'idle' };
+  const node = { id: 'api', attemptId: 'current' };
+  const plan = { id: 'work' };
+  const paths = Array.from({ length: 10 }, (_, n) => n + '.txt');
+  const claim = { workspaceId: 'ws', tree, paths, planId: plan.id, nodeId: node.id, attemptId: node.attemptId,
+    repo: 'private-common-dir', targets: ['release'], base: 'recorded-base' };
+  assert.deepEqual(teamClaimEvidence(claim, session, plan, node),
+    { paths: paths.slice(0, 8), total: 10, targets: ['release'], base: 'recorded-base' });
+  for (const patch of [{ workspaceId: 'other' }, { tree: path.resolve('other-tree') }, { planId: 'old' }, { nodeId: 'other' }, { attemptId: 'old' }]) {
+    assert.equal(teamClaimEvidence({ ...claim, ...patch }, session, plan, node), null);
+  }
+  assert.equal(teamClaimEvidence(undefined, session, plan, node), null);
+});
+
+test('team integration projection preserves the observed failure class and bounds hunk evidence', () => {
+  const node = { id: 'combine', workspaceId: 'ws', state: 'blocked', attemptRevision: 2,
+    integration: { outcome: { base: 'base', head: 'combined', paths: ['same.txt'], kind: 'checks_failed',
+      failedCheck: { commandDigest: 'digest', code: 1, command: 'private command' },
+      hunks: [{ nodeId: 'api', path: 'same.txt', ranges: Array(6).fill({ start: 5, count: 1 }) }] } } };
+  const outcome = teamIntegrationEvidence(node);
+  assert.equal(outcome.kind, 'checks_failed');
+  assert.deepEqual(outcome.conflicts, []);
+  assert.equal(outcome.hunks[0].ranges.length, 4);
+  assert.equal(outcome.hunksTruncated, true);
+  assert.equal(outcome.accepted, false);
+  assert.ok(!JSON.stringify(outcome).includes('private command'));
+  node.integration.outcome.kind = 'path_overlap';
+  assert.equal(teamIntegrationEvidence(node).kind, 'unknown');
+});
+
+test('shared contracts address admitted producers and consumers across Git worktrees and repositories via MCP stdio', async t => {
+  const { h, state, root, alpha, beta, submit } = await setup(t);
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
+    prompt: 'Implement shared API contract across both services\n#hang 60000', workspaceIds: [alpha.id, beta.id] })).body;
+  const nodes = [['api', alpha, 'write'], ['local', alpha, 'read'], ['client', beta, 'read']].map(([id, ws, access]) => ({
+    id, workspaceId: ws.id, access, goal: 'Inspect the shared API fixture\n#hang 60000',
+    acceptance: ['contract checked'], ...(access === 'write' && { writePaths: ['response.json'] }),
+  }));
+  nodes[1].goal = 'Inspect the local API\n#hang 10000\n#done local API checked';
+  nodes.push({ ...nodes[2], id: 'later', dependencies: ['local'] });
+  const submitted = await submit(owner.id, nodes);
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const active = await waitFor(async () => {
+    const all = (await state()).sessions.filter(s => s.pid && s.mcpLease);
+    return all.filter(s => s.parentId === owner.id && s.plan).length === 3 && all;
+  }, { timeout: 30000, what: 'three admitted workers on two Git repositories' });
+  const [writer, local, client] = nodes.map(n => active.find(s => s.plan?.nodeId === n.id));
+  const token = s => deriveMcpToken(h.srv.token, s.id, s.mcpLease.id);
+  const http = (s, tool, args) => h.api('POST', '/api/agent/' + tool, args,
+    { 'x-harness-session': s.id, 'x-harness-token': token(s) });
+  const mcp = createMcpManager({ root: process.cwd(), dataDir: h.dataDir, mcpServersFrom: null,
+    mcpServers: { peerFixture: { transport: 'stdio', command: process.execPath, args: ['mcp/harness-mcp.js'],
+      env: { HARNESS_URL: h.srv.url, HARNESS_TOKEN: token(client), HARNESS_SESSION_ID: client.id } } } });
+  const stdio = async (tool, args) => toolResultValue(await mcp.callTool('peerFixture', tool, args));
+  const plan_revision = submitted.body.revision;
+  fs.writeFileSync(path.join(writer.cwd, 'response.json'), '{}');
+  const coordinator = active.find(s => s.id === owner.id);
+  const address = 'https://git.example.invalid/fixture/client/pulls/42';
+  const name = 'contractReader';
+  const endpoint = { command: process.execPath, args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', h.dataDir, '--server', name] };
+  fs.writeFileSync(path.join(h.dataDir, name + '.read_contract.json'), JSON.stringify({ address, status: 'read', body: 'The client expects items.' }));
+  h.srv.config.mcpServers[name] = { ...endpoint, agentEnabled: false };
+  h.srv.config.integrations.scopedOperations = [{ enabled: true, server: name, id: 'read-contract', mode: 'read', tool: 'read_contract',
+    roles: ['worker'], profiles: ['mock'], workspaces: [beta.id], urlPrefix: 'https://git.example.invalid/fixture/', urlArg: 'url',
+    connection: { ...endpoint, transport: 'stdio', credentialScope: name } }];
+  assert.equal((await h.api('PATCH', '/api/tasks/' + coordinator.taskId, { pr: { url: address, index: 42 } })).status, 200);
+  const facilities = (await http(writer, 'inspect_context', { mcp_query: 'read-contract' })).body.facilities;
+  assert.deepEqual(facilities.peerReads.map(p => [p.id, p.sessionId]), [['read-contract', client.id]]);
+  assert.deepEqual(facilities.scopedOperations, []);
+  const inspect = await http(writer, 'send_message', { to: client.id, subtype: 'read_request', plan_revision,
+    body: 'Read the assigned PR using read-contract, then return the expected response field.' });
+  assert.ok(inspect.body.receipt.id);
+  const read = await stdio('workflow_read_source', { kind: 'pr' });
+  assert.equal(read.body, 'The client expects items.', JSON.stringify(read));
+  assert.ok((await stdio('send_message', { to: writer.id, subtype: 'dependency_result', plan_revision, body: read.body })).receipt.id);
+  const view = await stdio('worktree_peers', { scope: 'team', session_id: writer.id });
+  assert.equal(view.members.length, 1);
+  const peer = view.members[0];
+  assert.deepEqual(peer.planned.paths, ['response.json']);
+  assert.equal(peer.granted, null);
+  assert.equal(peer.accepted, null);
+  assert.equal(peer.git.sameRepository, false);
+  assert.equal(peer.git.targetRelation, 'different_repository');
+  assert.equal(peer.git.sameWorktree, false);
+  assert.deepEqual(peer.git.changes.map(f => f.path), ['response.json']);
+  assert.ok(peer.git.observedAt && peer.git.head);
+  const adjacent = await http(local, 'worktree_peers', { scope: 'team', session_id: writer.id });
+  assert.equal(adjacent.body.members[0].git.sameRepository, true);
+  assert.equal(adjacent.body.members[0].git.sameWorktree, false);
+  const request = { to: writer.id, subtype: 'read_request', body: 'Read the response shape and send the field name', plan_revision };
+  assert.ok((await stdio('send_message', request)).receipt.id);
+  assert.ok((await http(local, 'send_message', request)).body.receipt.id);
+  assert.equal((await http(client, 'worktree_claim', { paths: ['forbidden'] })).status, 403);
+  const proposal = { to: 'parent', subtype: 'contract_proposal', issue_kind: 'api', evidence: 'response.json has no items field',
+    producer_ids: ['api'], consumer_ids: ['client', 'later'], body: 'Expose an items array', plan_revision };
+  const first = await stdio('send_message', proposal);
+  assert.ok(first.proposalId && first.receipt.id);
+  assert.equal((await stdio('send_message', proposal)).receipt.id, first.receipt.id);
+  assert.equal((await http(writer, 'inspect_context', {})).body.team.contracts.length, 0);
+  assert.equal((await http(client, 'worktree_peers', { scope: 'related', session_id: writer.id })).status, 200);
+  assert.equal((await http(local, 'worktree_peers', { scope: 'related', session_id: writer.id })).status, 403);
+  const confirm = { to: 'affected', subtype: 'contract_confirmation', proposal_id: first.proposalId,
+    body: 'Use items for the producer and consumer', plan_revision };
+  assert.equal((await http(writer, 'send_message', confirm)).status, 403);
+  const confirmed = await http(coordinator, 'send_message', confirm);
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.deepEqual(confirmed.body.targets.map(v => v.target).sort(), [writer.id, client.id].sort());
+  assert.deepEqual((await http(coordinator, 'send_message', confirm)).body.targets.map(t => t.receipt.id),
+    confirmed.body.targets.map(t => t.receipt.id));
+  assert.equal((await http(writer, 'inspect_context', {})).body.team.contracts[0].confirmedBy, owner.id);
+  assert.equal((await http(local, 'inspect_context', {})).body.team.contracts.length, 0);
+  assert.equal((await http(client, 'send_message', { ...proposal, to: writer.id })).status, 403);
+  assert.equal((await http(coordinator, 'send_message', { ...confirm, plan_revision: 0 })).status, 409);
+  const unrelated = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: beta.path })).body;
+  assert.equal((await http(client, 'worktree_peers', { scope: 'team', session_id: unrelated.id })).status, 403);
+  assert.equal((await http(client, 'send_message', { ...request, to: unrelated.id })).status, 403);
+  const settled = await http(local, 'worker_done', { status: 'done', summary: 'Inspected local API',
+    attemptId: local.plan.attemptId, criteria: nodes[1].acceptance });
+  assert.equal(settled.status, 200, JSON.stringify(settled.body));
+  const late = await waitFor(async () => (await state()).sessions.find(s => s.plan?.nodeId === 'later' && s.pid && s.mcpLease),
+    { timeout: 25000, what: 'dependent receives the already confirmed contract' }).catch(async error => {
+    const snapshot = (await http(coordinator, 'plan_status', {})).body;
+    throw new Error(error.message + ' ' + JSON.stringify(snapshot.nodes?.map(({ id, state, reason, waitReason }) => ({ id, state, reason, waitReason }))));
+  });
+  const lateView = await http(late, 'inspect_context', {});
+  assert.equal(lateView.body.team.contracts[0].id, first.proposalId);
+  assert.ok(lateView.body.team.members.find(m => m.sessionId === local.id).accepted.snapshots[0].fingerprint);
+  assert.equal((await http(writer, 'send_message', { ...request, to: local.id })).status, 409);
+  const lateNotices = (await state()).sessions.find(s => s.id === late.id).queue
+    .filter(q => q.agentMessage?.subtype === 'contract_confirmation');
+  const history = (await h.api('GET', '/api/sessions/' + late.id + '/messages')).body;
+  assert.equal(lateNotices.length + history.filter(m => m.agentMessage?.subtype === 'contract_confirmation').length, 1);
 });
 
 test('простой вопрос в общей папке открывает один чат без допуска плана', async (t) => {

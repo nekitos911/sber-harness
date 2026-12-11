@@ -1,7 +1,13 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogModel, pickerModels } from './models.ts'
+import { catalogModel, compactModelName, pickerModels } from './models.ts'
+
+test('compact model captions preserve ambiguous provider versions', () => {
+  const id = 'Example-V2-Flash-1017-262k'
+  assert.equal(compactModelName(id, [{ id }]), 'Example V2 Flash')
+  assert.equal(compactModelName(id, [{ id }, { id: 'Example-V2-Flash-1018' }]), id)
+})
 
 test('every catalogue model is listed; unavailable last; settings labels win', () => {
   const state = [

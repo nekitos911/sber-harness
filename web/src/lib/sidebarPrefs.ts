@@ -1,8 +1,8 @@
 /** «Параметры рабочих пространств» (the sidebar's sliders popover): defaults, filters, grouping, ordering — pure. */
 
-export function matchesProject(project: { name: string; path: string }, query: string): boolean {
+export function matchesProject(project: { name: string; path: string }, query: string, alias?: string): boolean {
   const match = query.trim().toLowerCase().replaceAll('\\', '/')
-  return !!match && [project.name, project.path].some((value) => value.toLowerCase().replaceAll('\\', '/').includes(match))
+  return !!match && [project.name, project.path, alias ?? ''].some((value) => value.toLowerCase().replaceAll('\\', '/').includes(match))
 }
 
 export function pinnedChats<T extends { kind: string; pinnedAt?: number | null; archived?: boolean }>(sessions: T[]): T[] {
@@ -15,6 +15,8 @@ export type SortBy = 'activity' | 'name' | 'new' | 'changes'
 export type ProjectOrder = 'manual' | 'alpha' | 'activity'
 
 export interface SbPrefs {
+  teamView: boolean
+  projectNames: Record<string, string>
   hiddenProjects: string[] // «Показать → Проекты»: unchecked ones
   folders: boolean // «Все проекты» and plain folders
   group: GroupBy
@@ -35,7 +37,7 @@ export interface SbPrefs {
 }
 
 export const DEFAULT_PREFS: SbPrefs = {
-  hiddenProjects: [], folders: true, group: 'project', sort: 'activity', order: 'manual', projectOrder: [],
+  teamView: false, projectNames: {}, hiddenProjects: [], folders: true, group: 'project', sort: 'activity', order: 'manual', projectOrder: [],
   cards: 'compact', showAction: true, showModel: true, showTime: true,
   hideSleeping: false, hideMain: false, hideAgentMade: false, hideDetached: false, hideEmpty: false,
   showCli: true, chatsMaxAgeDays: 0,
@@ -53,7 +55,7 @@ export const hidesSomething = (p: SbPrefs) =>
 
 /** Every setting at its default (the manual order is the user's arrangement, not a setting). */
 export const isDefault = (p: SbPrefs) =>
-  (Object.keys(DEFAULT_PREFS) as (keyof SbPrefs)[]).every((k) => k === 'projectOrder' || JSON.stringify(p[k]) === JSON.stringify(DEFAULT_PREFS[k]))
+  (Object.keys(DEFAULT_PREFS) as (keyof SbPrefs)[]).every((k) => k === 'projectOrder' || k === 'projectNames' || JSON.stringify(p[k]) === JSON.stringify(DEFAULT_PREFS[k]))
 
 /** «Скрывать чаты старше N дней»: an idle chat with no activity for N days; one that works or waits for you never is. */
 export function staleChat(p: SbPrefs, s: { lastActivityAt: number; status: string; waitingFor?: string | null }, now: number): boolean {
@@ -80,8 +82,8 @@ const WAITING = new Set(['waiting_answer', 'waiting_permission', 'stalled', 'aut
 export function statusGroup(states: string[], failed: boolean, taskDone: boolean): StatusGroup {
   if (states.some((v) => WAITING.has(v))) return 'attention'
   if (failed || states.includes('error')) return 'error'
-  if (states.some((v) => v === 'running' || v === 'starting')) return 'busy'
-  if (taskDone || (states.length > 0 && states.every((v) => v === 'done'))) return 'done'
+  if (states.some((v) => v === 'running' || v === 'starting' || v === 'queued')) return 'busy'
+  if (taskDone) return 'done'
   return 'idle'
 }
 

@@ -163,7 +163,7 @@ async function refreshState(ws: WebSocket): Promise<number> {
         if (saved) agentMeta[agent.id] = updateCatalogMeta(saved, agent)
       }
       return {
-        loaded: true,
+        loaded: true, executionBudget: st.executionBudget,
         defaultProjectsDir: st.defaultProjectsDir,
         tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
         agents, agentMeta, defaultAgent: st.defaultAgent ?? null,
@@ -326,30 +326,39 @@ export async function loadSubagents(sessionId: string) {
 
 /** A project's worktrees; `enrich` adds dirty/ahead (a git call per worktree, cached on the server) — only for open projects. */
 /** Several repositories' worktree lists in one state change (each change redraws the sidebar). */
-export async function loadWorktreesOf(workspaceIds: string[]) {
+const worktreeRequests = new Map<string, symbol>()
+
+export async function loadWorktreesOf(workspaceIds: string[], enrich = false) {
   if (!workspaceIds.length) return
-  const lists = await Promise.all(workspaceIds.map((id) => api<Worktree[]>('GET', `/workspaces/${encodeURIComponent(id)}/worktrees`).then(arr, () => [] as Worktree[])))
-  setState((s) => {
-    const changed = workspaceIds.filter((id, i) => !sameJson(s.worktrees[id], lists[i]))
-    return changed.length ? { worktrees: { ...s.worktrees, ...Object.fromEntries(changed.map((id) => [id, lists[workspaceIds.indexOf(id)]])) } } : {}
-  })
+  const responses = await Promise.all([...new Set(workspaceIds)].map(async id => {
+    const ticket = Symbol()
+    worktreeRequests.set(id, ticket)
+    try {
+      const list = await api<Worktree[]>('GET', '/workspaces/' + encodeURIComponent(id) + '/worktrees' + (enrich ? '?enrich=1' : ''))
+      return { id, ticket, list: arr(list) }
+    } catch { return { id, ticket, list: null } }
+  }))
+  const changes: Record<string, Worktree[]> = {}
+  for (const { id, ticket, list } of responses) {
+    if (worktreeRequests.get(id) !== ticket) continue
+    worktreeRequests.delete(id)
+    if (!list) continue
+    const previous = getState().worktrees[id]
+    const byPath = new Map((previous ?? []).map(w => [wtKey(w.path), w]))
+    const next = enrich ? list : list.map(w => {
+      const old = byPath.get(wtKey(w.path))
+      return old && old.head === w.head && old.available !== false && w.available !== false && w.dirty == null
+        ? { ...w, dirty: old.dirty, ahead: old.ahead } : w
+    })
+    if (!sameJson(previous, next)) changes[id] = next
+  }
+  if (Object.keys(changes).length) setState(s => ({ worktrees: { ...s.worktrees, ...changes } }))
 }
 
 /** A reload equal to what is held changes nothing: a new worktrees object rebuilt the whole sidebar tree on every turn. */
 export const sameJson = (a: unknown, b: unknown) => a !== undefined && JSON.stringify(a) === JSON.stringify(b)
 
-export async function loadWorktrees(workspaceId: string, enrich = false) {
-  let list: Worktree[] = []
-  try {
-    list = arr(await api<Worktree[]>('GET', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees${enrich ? '?enrich=1' : ''}`))
-  } catch { /* not a git repo or gone: show none */ }
-  setState((s) => {
-    // a plain list (rows at once, the enriched one follows) keeps the dirty/ahead already read: no badge flicker
-    const old = new Map((s.worktrees[workspaceId] ?? []).map((w) => [w.path, w]))
-    const next = enrich ? list : list.map((w) => { const o = old.get(w.path); return o && w.dirty == null ? { ...w, dirty: o.dirty, ahead: o.ahead } : w })
-    return sameJson(s.worktrees[workspaceId], next) ? {} : { worktrees: { ...s.worktrees, [workspaceId]: next } }
-  })
-}
+export const loadWorktrees = (workspaceId: string, enrich = false) => loadWorktreesOf([workspaceId], enrich)
 
 const startingSince = new Map<string, number>()
 
@@ -365,6 +374,11 @@ function noteStart(s: Session) {
 
 function apply(ev: Frame) {
   switch (ev.t) {
+    case 'setup.changed':
+      setState(s => ({ defaultAgent: ev.defaultAgent, ...(s.settings && { settings: {
+        ...s.settings, defaultAgent: ev.defaultAgent, user: { ...s.settings.user, setupDone: ev.done },
+      } }) }))
+      break
     case 'tracker.sync':
       setState((s) => ({ integrations: { ...s.integrations, ...ev.status } }))
       break
@@ -372,20 +386,15 @@ function apply(ev: Frame) {
       applyJobEvent(ev)
       break
     case 'task': {
-      const before = getState().tasks.find((t) => t.id === ev.task.id)?.worktrees ?? null
-      if (before) {
-        for (const w of ev.task.worktrees ?? []) {
-          if (before.some((b) => b.path === w.path)) continue
-          const repo = getState().workspaces.find((x) => x.id === w.workspaceId)?.name ?? w.path
-          toast(`Агент создал рабочее дерево: ${repo}${w.branch ? ` · ${w.branch}` : ''}`, 'ok')
-        }
-      }
       setState((s) => ({ tasks: upsert(s.tasks, ev.task) }))
       break
     }
     case 'task.del':
       for (const f of ['title', 'branch', 'description']) saveDraft(`task:${ev.id}:${f}`, null)
       setState((s) => ({ tasks: without(s.tasks, ev.id) }))
+      break
+    case 'execution.budget':
+      setState({ executionBudget: ev.budget })
       break
     case 'session':
       noteStart(ev.session)

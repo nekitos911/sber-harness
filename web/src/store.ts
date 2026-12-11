@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
-import type { AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
+import type { ExecutionBudget, AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
 import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
 import type { PrState } from './lib/pr'
@@ -82,6 +82,7 @@ export interface State extends Prefs {
   authExpired: boolean // server restarted with a new token: only a reload helps
   scheme: Theme
   tasks: Task[]
+  executionBudget?: ExecutionBudget
   sessions: Session[]
   workspaces: Workspace[]
   notifications: Notification[]
@@ -131,6 +132,10 @@ export interface DesktopBridge {
   minimize: () => void
   toggleMaximize: () => void
   close: () => void
+  preferences?: (patch?: { close?: string; notifications?: boolean }) => Promise<{ close: string; notifications: boolean }>
+  runtimeMode?: () => Promise<string>
+  cancelDrain?: () => Promise<void>
+  onDestination?: (callback: (target: { sessionId?: string; taskId?: string; screen?: 'agents' | 'inbox' }) => void) => () => void
   pickFolder?: (initial?: string) => Promise<string | null>
   onMaximized: (fn: (value: boolean) => void) => (() => void) | void
 }
@@ -149,21 +154,8 @@ export const tabKey = (t: Tab): string => {
   }
 }
 
-export function wtKey(cwd: string): string {
-  const windows = /^[a-z]:[/\\]|^\\\\|^\/\//i.test(cwd)
-  const key = windows ? cwd.replaceAll('\\', '/').toLowerCase() : cwd
-  return key.replace(/\/+$/, '') || '/'
-}
-
-export function containingWorktree(cwd: string, paths: string[]): string | null {
-  const here = wtKey(cwd)
-  let best: string | null = null
-  for (const path of paths) {
-    const key = wtKey(path)
-    if ((here === key || here.startsWith(key === '/' ? key : key + '/')) && (!best || key.length > wtKey(best).length)) best = path
-  }
-  return best
-}
+import { wtKey, containingWorktree } from './lib/workContext.ts'
+export { wtKey, containingWorktree } from './lib/workContext.ts'
 
 export const tabDomId = (cwd: string, key: string) => encodeURIComponent(JSON.stringify([wtKey(cwd), key]))
 
@@ -693,6 +685,7 @@ export const closeDialog = () => setState({ dialog: null })
 
 let toastSeq = 0
 export function toast(text: string, tone: Toast['tone'] = 'info', href?: string) {
+  if (state.toasts.some(t => !t.leaving && t.text === text && t.tone === tone && t.href === href)) return
   const id = ++toastSeq
   setState((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, tone, href }] }))
   window.setTimeout(() => dismissToast(id), tone === 'error' ? 9000 : 5000)

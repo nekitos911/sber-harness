@@ -55,7 +55,9 @@ export const normPath = (p: string) => {
   let n = normed.get(p)
   if (n === undefined) {
     if (normed.size > 5000) normed.clear()
-    normed.set(p, (n = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()))
+    const path = p.replace(/\\/g, '/').replace(/\/+$/, '')
+    n = /^(?:[a-z]:|\/\/)/i.test(path) ? path.toLowerCase() : path
+    normed.set(p, n)
   }
   return n
 }

@@ -4,6 +4,24 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
+test('optional MCP startup warning leaves the independent turn successful', async (t) => {
+  const h = await startTestServer({ agents: { mock: { env: { MOCK_AGENT_MCP_WARNING: '1' } } } });
+  t.after(() => h.close());
+  const started = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', prompt: 'Check the local fixture' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const id = started.body.id;
+  const chat = await waitFor(async () => {
+    const { body } = await h.api('GET', '/api/state');
+    const row = body.sessions.find((session) => session.id === id);
+    return row?.turnCount > 0 && !row.pid && ['idle', 'error'].includes(row.status) && row;
+  });
+  assert.equal(chat.status, 'idle');
+  assert.ok(!chat.interrupted);
+  const { body: messages } = await h.api('GET', '/api/sessions/' + id + '/messages');
+  assert.ok(messages.some((message) => message.kind === 'assistant' && message.text.includes('Done.')));
+  assert.ok(!messages.some((message) => message.kind === 'error'));
+});
+
 test('project discovery preserves other projects and catalog policy matches ordinary and worker launches', async (t) => {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
@@ -22,7 +40,8 @@ test('project discovery preserves other projects and catalog policy matches ordi
     orchestration: { mcpRoleExclude: { worker: ['BuildReports'] } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: path.resolve('scripts/mock-agent.js'), approvalModes: ['default'], approvalMode: 'default',
-      modelsDiscovery: null, transport: 'headless' } },
+      modelsDiscovery: null, transport: 'headless',
+      settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } } } },
   });
   t.after(async () => { await h.close(); rmrf(temp); });
   const api = async (method, endpoint, body, headers) => {

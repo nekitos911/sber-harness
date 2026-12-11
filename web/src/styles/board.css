@@ -1,3 +1,10 @@
+.batch-fields { display: grid; gap: 10px; min-width: 0; border: 0; padding: 0; }
+.batch-list { max-height: min(36vh, 320px); overflow: auto; border-block: 1px solid var(--rule); }
+.batch-list label { display: flex; align-items: flex-start; gap: 8px; padding: 7px 2px; overflow-wrap: anywhere; }
+.batch-list small { display: block; color: var(--ink-3); }
+.batch-plan .collapse > div > div { display: flex; flex-wrap: wrap; gap: 8px; padding-block: 4px; }
+.batch-fields input { accent-color: var(--signal); }
+
 /* ---------- board + agents lanes ---------- */
 
 .board-view, .agents-view, .inbox-view { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; }

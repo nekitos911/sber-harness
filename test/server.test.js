@@ -446,7 +446,8 @@ test('built-in sub-agent activity lands on the parent tool call, not in the main
   assert.equal(vm[2].tool.output, 'no matches');
   const write = await h.api('POST', `/api/sessions/${vid}/messages`, { text: 'hi' });
   assert.equal(write.status, 409);
-  assert.match(write.body.error, /внутренний субагент/);
+  assert.match(write.body.error, /внутренний субагент/iu);
+  assert.deepEqual(await messages(vid), vm);
   assert.ok(!msgs.some((m) => m.kind === 'assistant' && m.text.includes('Reviewing')));
   assert.ok(!msgs.some((m) => m.kind === 'tool' && m.tool.id === 'sub_grep'));
 });
@@ -570,8 +571,12 @@ test('ops: one harness per data dir, a clear message for a busy port; models in 
   assert.ok(mock.models.every((m) => typeof m.id === 'string' && 'available' in m), 'merged catalogue entries');
   const models = [{ id: 'm-1' }, { id: 'm-2', label: 'Model 2', context: '128k' }];
   assert.deepEqual((await h.api('PUT', '/api/settings', { agents: { mock: { models: [' m-1 ', { id: 'm-2', label: 'Model 2', context: '128k' }] } } })).body.agents.mock.models, models);
+  const load = { level: 'unknown', source: null, at: null, expiresAt: null };
   assert.deepEqual((await state()).agents.find((a) => a.id === 'mock').models.slice(0, 2),
-    models.map(m => ({ ...m, ...(m.context ? { contextSource: 'configured' } : {}), available: null })), 'config entries first, availability unknown without discovery');
+    [
+      { ...models[0], available: null, load },
+      { ...models[1], contextSource: 'configured', contextWindow: { limit: 128000, nominal: 128000, precision: 'approximate', source: 'configured' }, available: null, load },
+    ], 'config entries first, availability unknown without discovery');
   assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { models: [{ label: 'no id' }] } } })).status, 400);
 });
 
@@ -587,7 +592,9 @@ test('settings: model catalogue objects, labels, presets, timeouts, flags and tr
   assert.deepEqual(s.integrations.pr, { enabled: 'auto', active: false, me: null, limits: { titleBytes: 100, bodyBytes: 512 } });
   assert.equal(s.chat.steerAfterMs, 30000, 'a message reaches a working agent without waiting for its sub-agents');
   // the names are a list of what the secrets file holds; the values never leave it
-  assert.ok(!/"(?:mcp)?secrets?":|"\w*[tT]oken\w*":/i.test(JSON.stringify(s)));
+  const publicConfig = JSON.stringify(s, (key, value) => key === 'contextFallbackTokens' && (value === null || Number.isSafeInteger(value)) ? undefined : value);
+  assert.ok(!/"(?:mcp)?secrets?":|"\w*[tT]oken\w*":/i.test(publicConfig));
+  assert.ok(!publicConfig.includes(h.srv.token));
 
   const bad = (body) => h.api('PUT', '/api/settings', body).then((r) => r.status);
   assert.equal(await bad({ agents: { mock: { model: 42 } } }), 400);

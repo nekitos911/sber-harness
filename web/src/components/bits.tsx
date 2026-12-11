@@ -1,24 +1,27 @@
-import { Activity, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
-import { sessionIndicatorState, STATE_LABEL, type VisualState } from '../lib/sessionState'
+import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
+import { sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin'>>
 
-function indicator(s: StatusLike, kidsWorking: number) {
+function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
   if (state === 'kids') return { state, label: [
-    kidsWorking && `Работают субагенты: ${kidsWorking}`, shells && `Работают фоновые команды: ${shells}`,
+    kidsWorking && `Исполнители: ${kidsWorking}`, shells && `В фоне: ${shells}`,
   ].filter(Boolean).join(' · ') }
-  if (state === 'error' && s.workerLiveness?.state === 'unverifiable') return { state, label: 'Процесс не подтверждён' }
+  if (state === 'error' && s.workerLiveness?.state === 'unverifiable') return { state: 'unknown' as const, label: 'Процесс не подтверждён' }
   if (state === 'interrupted' && s.workerLiveness?.state === 'lost') return { state, label: 'Попытка прервана' }
-  if (state === 'idle' && s.preview === '' && !s.finishedAt && !s.externalSessionId) return { state, label: 'Ждёт первого сообщения' }
+  if (state === 'idle' && s.turnCount === 0 && !hasMessages && !s.queued && !s.origin && s.preview === '' && !s.finishedAt && !s.externalSessionId) {
+    return { state, label: 'Ждёт первого сообщения' }
+  }
   return { state, label: STATE_LABEL[state] }
 }
 
-export const statusText = (s: StatusLike, kidsWorking = 0) => indicator(s, kidsWorking).label
+export const statusText = (s: StatusLike, kidsWorking = 0, hasMessages = false) => indicator(s, kidsWorking, hasMessages).label
 
-const ICONS: Record<VisualState | 'kids', LucideIcon> = {
+const ICONS: Record<IndicatorState, LucideIcon> = {
+  unknown: CircleHelp, verifying: SearchCheck, reported: ClipboardCheck, dependency: GitMerge, blocked: TriangleAlert,
   waiting_answer: CircleHelp,
   waiting_permission: ShieldAlert,
   stalled: TriangleAlert,
@@ -37,10 +40,14 @@ const ICONS: Record<VisualState | 'kids', LucideIcon> = {
 }
 
 /** The session's state as an icon whose colour and shape differ per state; the words are in aria-label. */
-export function StatusIcon({ session, kidsWorking = 0 }: { session: StatusLike; kidsWorking?: number }) {
-  const { state: v, label } = indicator(session, kidsWorking)
-  const Icon = v === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[v]
-  return <Icon className="st" data-s={v} role="img" aria-label={label} data-tip={label} />
+export function StatusIcon({ session, kidsWorking = 0, hasMessages = false }: { session: StatusLike; kidsWorking?: number; hasMessages?: boolean }) {
+  const { state: v, label } = indicator(session, kidsWorking, hasMessages)
+  return <StateIcon state={v} label={label} />
+}
+
+export function StateIcon({ state, label }: { state: IndicatorState; label: string }) {
+  const Icon = state === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[state]
+  return <Icon className="st" data-s={state} role="img" aria-label={label} data-tip={label} />
 }
 
 const LEGEND: VisualState[] = ['running', 'starting', 'waiting_answer', 'waiting_permission', 'stalled', 'auth', 'idle', 'done', 'error', 'stopped']

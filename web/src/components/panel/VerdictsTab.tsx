@@ -1,3 +1,4 @@
+import { commandOutcome } from '../../lib/panelEvidence'
 import { Check, X } from 'lucide-react'
 import { openTab } from '../../store'
 import { planDone, VERDICT_LABEL } from '../../lib/sdd'
@@ -66,8 +67,8 @@ function VerdictCard({ v, cwd }: { v: SddVerdict; cwd: string }) {
         {!!v.commands?.length && (
           <ul className="verdict-cmds">
             {v.commands.map((c, i) => {
-              const ok = /pass|ok|success|✓|0 fail|exit 0/i.test(c.result) && !/fail|error|✗/i.test(c.result)
-              return <li key={i} className="mono">{ok ? <Check className="ok" aria-label="успех" /> : <X className="bad" aria-label="ошибка" />}<span>{c.cmd}</span><span className="muted">{c.result}</span></li>
+              const outcome = commandOutcome(c.result)
+              return <li key={i} className="mono">{outcome === 'passed' ? <Check className="ok" aria-label="успех" /> : outcome === 'failed' ? <X className="bad" aria-label="ошибка" /> : <span aria-label="нет подтверждения">—</span>}<span>{c.cmd}</span><span className="muted">{c.result}</span></li>
             })}
           </ul>
         )}

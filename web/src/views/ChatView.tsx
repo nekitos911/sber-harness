@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, GitBranch, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
+import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
-import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession, wtKey } from '../store'
+import { closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
-import { ago, basename, normPath, plural } from '../lib/format'
+import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote } from '../lib/toolRun'
 import { useGit } from '../lib/git'
-import { useCliLive, useCountdown, useElapsed, useStartingLabel } from '../lib/live'
+import { useCliLive, useElapsed } from '../lib/live'
 import { planDone, useSdd } from '../lib/sdd'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { VerdictChip } from '../components/panel/VerdictsTab'
@@ -19,21 +19,26 @@ import { isMac } from '../lib/keys'
 import { Button, Dialog, IconButton, Popover } from '../components/ui'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
-import { BranchPicker } from '../components/pickers/BranchPicker'
+import { ChatLocation } from '../components/chat/ChatLocation'
+import { ChatMcpPolicy } from '../components/chat/ChatMcpPolicy'
 import { ChatFailure } from '../components/chat/ChatFailure'
+import { CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { MessageItem } from '../components/chat/MessageItem'
-import { ActivityLine, buildItems, StallBanner, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
+import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
+import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { isMcpStatus, mcpServers } from '../lib/toolRun'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
-import { ownerWorkspace } from '../lib/actions'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { Composer } from '../components/chat/Composer'
+import { PastedTextChip } from '../components/chat/PastedTextChip'
 import { QuestionDock, questionSettled } from '../components/chat/Attention'
+import { workerName, workerPlan } from '../lib/workerName'
+import { coordinatorPlanStatus } from '../lib/planProgress'
 import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
 import { Markdown } from '../components/Markdown'
-import { arrived, cancelOutgoing, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
+import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
@@ -44,27 +49,6 @@ import { chatTask, TaskFold } from '../components/panel/OverviewTab'
 type ScrollAnchor = { id: string; offset: number }
 const PLACEHOLDER = { status: 'idle', phase: null, lastActivityAt: 0 } as Session // hooks run before the session is known
 const EMPTY: Message[] = []
-
-/**
- * A restart cut this chat's turn: continue it here, or let it go («Не нужно») — either way it leaves «Ждут вас»; the
- * «Восстановление сессий» window does the same for many at once.
- */
-function InterruptedBar({ session }: { session: Session }) {
-  const [busy, setBusy] = useState(false)
-  const act = async (what: 'resume' | 'dismiss') => {
-    setBusy(true)
-    await tryApi('POST', `/recovery/${what}`, { sessionIds: [session.id], ...(what === 'dismiss' ? { acknowledgeUnknown: true } : {}) })
-    setBusy(false)
-  }
-  return (
-    <div className="chat-alert chat-alert-soft" role="status">
-      <span>{session.interrupted?.reason === 'unknown_result' ? 'Результат операции требует сверки.' : 'Ход был прерван. Продолжить с того же места?'}</span>
-      <span className="grow" />
-      <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void act('resume')}>{session.interrupted?.reason === 'unknown_result' ? 'Сверить результат' : 'Продолжить'}</button>
-      <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void act('dismiss')}>Не нужно</button>
-    </div>
-  )
-}
 
 export function ChatView({ id, active }: { id: string; active: boolean }) {
   const rootId = useStore((s) => sessionContinuityId(s.sessions, id))
@@ -128,6 +112,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   // Opening (or coming back to) a chat starts at «Новое» when something unread is there, else at the bottom.
   const restored = useRef(false)
   const anchor = useRef<ScrollAnchor | null>(null)
+  const viewportAnchor = useRef<ScrollAnchor | null>(null)
   const seenKey = `seen:${id}`
   // «НОВОЕ» marks what arrived while the chat was not on screen: last read time, taken when it is shown.
   const [mark, setMark] = useState(() => ({ since: loadDraft<number>(seenKey), at: Date.now() }))
@@ -142,6 +127,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (!active || !el || !transcript.current) return
     const ro = new ResizeObserver(() => {
       if (stick.current && !history && !initialScroll.current) el.scrollTop = el.scrollHeight
+      else if (viewportAnchor.current) {
+        const { id, offset } = viewportAnchor.current
+        const row = el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`)
+        if (row && !row.closest('[inert]')) {
+          const delta = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset
+          if (Math.abs(delta) > 1) el.scrollTop += delta
+        }
+      }
       syncBottom(el)
     })
     ro.observe(el)
@@ -198,26 +191,31 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   // A turn whose answer is complete (turnClosing) reads as finished: no activity line, the header says «Работал».
   const running = session?.status === 'running' && !session.turnClosing
   const compacting = isContextCompacting(session)
-  const starting = useStartingLabel(session ?? PLACEHOLDER)
   const lastText = list.length ? list[list.length - 1].text.length : 0
   const lastAt = tail.at(-1)?.at ?? 0
   const runningTurn = compacting ? session?.compression?.turn ?? tail.at(-1)?.turn ?? null : running ? tail.at(-1)?.turn ?? null : null
   const quietTurns = useMemo(() => quietCompactionTurns(list, compressCommand), [list, compressCommand])
   // Messages that arrive while you watch are not «new»: no mark unless something unread was already there.
   const newSince = mark.since !== null && list.some((m) => m.kind !== 'user' && m.at > mark.since! && m.at <= mark.at) ? mark.since : null
-  const items = useMemo(() => buildItems(list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression), [list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression])
+  const [mode, setMode] = useState<ChatMode>(() => {
+    const saved = loadDraft<string>(`events:${id}`)
+    return saved === 'detailed' || saved === 'diagnostic' ? saved : 'normal'
+  })
+  const items = useMemo(() => buildItems(list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode), [list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode])
+  const latestTurn = tail.at(-1)?.turn
+  const dockedFiles = !after && atBottom && latestTurn !== undefined
+    ? items.find(it => it.kind === 'files' && it.msgs[0]?.turn === latestTurn) : undefined
+  const waitingTeam = coordinatorPlanStatus(session ?? undefined)
   const cliLive = useCliLive(session ?? PLACEHOLDER) && !!session
-  const [takenOver, setTakenOver] = useState(false) // «Перехватить» confirmed: this chat's messages go with force
   const questionDock = useRef<((messageId: string) => void) | null>(null)
-  const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && (!cliLive || takenOver)
+  const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && !cliLive
   const dockedQuestions = useMemo(() => new Set(showQuestions ? questions.map((m) => m.id) : []), [questions, showQuestions])
-  if (takenOver && !cliLive) setTakenOver(false) // the terminal let go: next time it takes the chat, ask again
-  const retryIn = useCountdown(session?.startRetryAt ?? session?.revive?.due)
+  const retryPending = !!(session?.startRetryAt || session?.revive?.due)
   const lastError = !history && session?.status === 'error' ? tail.findLast((m) => m.kind === 'error') : null
   const compactError = !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
-    && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryIn
+    && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryPending
   const errorToDisplay = lastError && (quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError)
-  const dockedError = !compactError && !jumpTarget && errorToDisplay && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
+  const dockedError = !compactError && (!session?.interrupted?.dismissedAt || session.interrupted.reason === 'unknown_result') && !jumpTarget && errorToDisplay && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
   const reconnectOn = useFeature('agent-reconnect')
   const closeFind = useCallback(() => {
     setFind(0)
@@ -243,6 +241,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   }
   const pendingGoto = useRef<{ id: string; offset?: number } | null>(null)
   const showMsg = (mid: string, offset?: number) => {
+    viewportAnchor.current = null
     const el = scroller.current
     const col = transcript.current
     if (!el || !col) return
@@ -396,6 +395,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const el = scroller.current
     if (!el) return
     operation.current++
+    viewportAnchor.current = null
     setPaging(false)
     setHistory(null)
     setPageError(null)
@@ -416,7 +416,6 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const reconnect = reconnectOn ? () => void reconnectMcp(session) : undefined
   const chatMenu = (): MenuItem[] => {
     const picked = window.getSelection()?.toString() ?? ''
-    const copyText = (text: string, what: string) => void navigator.clipboard.writeText(text).then(() => toast(`Скопировано: ${what}`, 'ok'), () => toast('Буфер обмена недоступен', 'error'))
     return [
       ...(picked.trim() ? [{ label: 'Копировать', icon: <Copy />, onSelect: () => copyText(picked, 'выделенное') }] : []),
       { label: 'Найти в чате', icon: <Search />, hint: `${isMac ? '⌘' : 'Ctrl'}+F`, onSelect: () => setFind((n) => n + 1) },
@@ -430,11 +429,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       { label: 'Закрыть вкладку', icon: <X />, danger: true, divider: true, hint: `${isMac ? '⌘' : 'Ctrl'}+W`, onSelect: () => closeSessionTab(session.id) },
     ]
   }
-  const takeOver = () => openDialog({
-    kind: 'confirm', title: 'Перехватить чат у терминала?', ok: 'Перехватить',
-    text: 'GigaCode сейчас ведёт этот чат в терминале. Сообщение отсюда пойдёт в ту же сессию CLI и может помешать его работе. Лучше дождаться, пока он закончит.',
-    onConfirm: () => setTakenOver(true),
-  })
+  const branchCli = async () => {
+    const branch = await tryApi<{ id: string }>('POST', `/sessions/${session.id}/continue-in-new-chat`, { branch: true })
+    if (branch?.id) openSession(branch.id)
+  }
 
   const showPage = async (direction: 'before' | 'after') => {
     const edge = direction === 'before' ? before : after
@@ -458,8 +456,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   }
 
   return (
-    <div className="chat" ref={chatRoot} data-find={find > 0 || undefined}>
-      <ChatHeader session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || (cliLive && !takenOver)}
+    <ChatModeContext.Provider value={mode}><div className="chat" ref={chatRoot} data-find={find > 0 || undefined}>
+      <ChatHeader mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
         onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
       <SddStrip cwd={session.cwd} sessionId={session.id} />
       {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}
@@ -482,6 +480,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       <div className="chat-scroll" ref={scroller} tabIndex={-1} onScroll={(e) => {
         const el = e.currentTarget
         syncBottom(el)
+        viewportAnchor.current = stick.current ? null : readAnchor(el)
         window.clearTimeout(scrollTimer.current)
         scrollTimer.current = window.setTimeout(() => { if (el.isConnected) persistRef.current(el) }, 180)
       }}
@@ -494,10 +493,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <button type="button" className="btn" onClick={() => { setLoadError(null); loadMessages(id).catch((e) => setLoadError(errorText(e))) }}>Повторить</button>
             </div>
           )}
-          {messages && list.length === 0 && (
+          {messages && list.length === 0 && !session.orchestrationPlan && (
             <div className="empty chat-empty">
               <h2>{session.virtual ? 'Сообщений пока нет' : 'Опишите задачу агенту'}</h2>
-              {!session.virtual && (!cliLive || takenOver) && (
+              {!session.virtual && !cliLive && (
                 <Button size="sm" onClick={() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus()}>
                   Написать сообщение
                 </Button>
@@ -515,18 +514,22 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
-              case 'tools': return <ToolRun key={it.key} msgs={it.msgs} cwd={session.cwd} live={running} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
+              case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
+                reveal={it.msgs.some((m) => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
+              case 'thoughts': return <div key={it.key} data-mid={it.key}>
+                <ThoughtBlock m={it.msgs[0]} continuation={it.msgs.length > 1 ? it.msgs.slice(1) : undefined} until={it.until}
+                  reveal={it.msgs.some((message) => message.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
+              </div>
+              case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
-              case 'files': return <TurnFiles key={it.key} msgs={it.msgs} cwd={session.cwd} />
+              case 'files': return it === dockedFiles ? null : <TurnFiles key={it.key} msgs={it.msgs} cwd={session.cwd} />
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
               case 'compacted': return <div key={it.key} className="chat-compacted">Команда сжатия завершена</div>
             }
           })}
           {after && <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('after')}>Показать следующие</button>}
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
-          {running && session.phase === 'auth' ? <AuthCard session={session} messages={tail} />
-            : compacting ? <div className="chat-compacting" role="status"><LoaderCircle className="spinner" aria-hidden />Сжимаем контекст…</div>
-              : running && <div className="chat-activity-slot"><ActivityLine session={session} list={tail} starting={starting} onCurrentPage={!history} /></div>}
+          {running && session.phase === 'auth' && <AuthCard session={session} messages={tail} />}
         </div>
       </div>
 
@@ -539,12 +542,17 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         )}
         <div className="chat-col">
           {sessionVisualState(session) === 'stalled' && <StallBanner session={session} />}
+          {dockedFiles?.kind === 'files' && <div className="latest-turn-files">
+            <TurnFiles key={dockedFiles.key} msgs={dockedFiles.msgs} cwd={session.cwd} /></div>}
           <SlowStartHint session={session} />
-          {session.interrupted && !session.interrupted.dismissedAt && !session.acpRecovery && session.status !== 'running' && <InterruptedBar session={session} />}
-          {(session.continuedTo || session.acpRecovery || (session.status === 'error' && !session.interrupted && !compactError) || retryIn > 0) && (
-            <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError} retryIn={retryIn}
+          {(session.continuedTo || session.acpRecovery || session.startBlocked === 'reconciliation' || retryPending ||
+            (session.interrupted && (!session.interrupted.dismissedAt || session.interrupted.reason === 'unknown_result') && !running) ||
+            (session.status === 'error' && !session.interrupted && !compactError)) ? (
+            <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
-          )}
+          ) : active && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
+            session.stopping || !!session.bgShells?.length || waitingTeam)
+            ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} waitingTeam={waitingTeam} /></div> : null}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
           {active && <WorkersPanel sessionId={id} />}
           {session.continuedTo ? null : session.archived ? (
@@ -553,20 +561,21 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <button type="button" className="btn btn-sm" onClick={() => void archiveSession(session, false)}>Вернуть из архива</button>
             </div>
           ) : session.virtual ? (
-            <div className="virtual-bar">
-              <span>Внутренний субагент GigaCode: писать можно в родительский чат.</span>
-              {session.parentId && <button type="button" className="btn btn-sm" onClick={() => openSession(session.parentId!)}>Открыть родительский чат</button>}
-            </div>
-          ) : cliLive && !takenOver ? (
-            <div className="virtual-bar" role="status">
-              <span>Этот чат сейчас ведёт GigaCode в терминале. Чтобы не помешать, пишите сюда, когда он закончит.</span>
-              <button type="button" className="btn btn-sm" onClick={takeOver} data-tip="Писать отсюда, не дожидаясь терминала">Перехватить</button>
-            </div>
-          ) : <Composer session={session} active={active} force={cliLive} />}
-          <WhereLine session={session} />
+            <VirtualChatContact session={session} />
+          ) : session.userInputRestriction ? (
+            <div className="virtual-bar" role="status">{session.userInputRestriction}</div>
+          ) : <>
+            {cliLive && <div className="virtual-bar" role="status">
+              <span>История внешнего CLI. Состояние его процесса неизвестно. Сообщения сохраняются в очереди до передачи управления.</span>
+              <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
+            </div>}
+            {session.plan && <p className="field-hint">Рабочий чат исполнителя плана. Уточнения требований передаются координатору.</p>}
+            <Composer session={session} active={active} />
+          </>}
+          <ChatLocation session={session} />
         </div>
       </div>
-    </div>
+    </div></ChatModeContext.Provider>
   )
 }
 
@@ -617,7 +626,10 @@ function ResumeChoices({ route }: { route: NonNullable<Session['workRoute']> }) 
 
 /** A message on its way (or refused): the person's bubble at once, «Отправляется…», else the error and «Повторить». */
 function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
-  const { text, paths } = splitAttachments(showPastes(o.text).text)
+  const pasted = showPastes(o.text)
+  const { text: raw, paths } = splitAttachments(pasted.text)
+  const text = pasted.refs.length && raw.trim() === '«Вставленный текст»' ? '' : raw
+  const attachments = !!(paths.length || pasted.refs.length)
   const routedDelivery = useStore((s) => s.features.includes('routed-delivery'))
   const target = useStore((s) => o.targetId && s.sessions.find((session) => session.id === sessionContinuityId(s.sessions, o.targetId!)))
   const elsewhere = target && target.id !== outboxSessionId(o)
@@ -629,41 +641,46 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
           : o.routingStatus === 'unknown_delivery' ? 'Исход передачи по маршруту неизвестен · требуется сверка'
             : o.legacyAccepted ? 'Сервер принял запрос' : null
   const viaMcp = o.receipt?.via === 'mcp'
-  const canCancel = !viaMcp && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
+  const cancelled = deliveryCancelled(o)
+  const canCancel = !cancelled && !viaMcp && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
     (!o.receipt || ['queued', 'dispatching'].includes(o.receipt.state))
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
         {paths.length > 0 && <div className="msg-from">Вложений: {paths.length}</div>}
+        {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
         {text && <Markdown text={text} />}
       </div>
-      <div className="msg-out-state">
+      {(o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
         {o.checking || o.cancelling ? <LoaderCircle className="spinner" aria-hidden /> : o.error && <TriangleAlert aria-hidden />}
-        <span role="status">{o.cancelling ? 'Проверяем отмену…' : o.error ?? routingText ?? (o.receipt
+        <span role="status">{o.cancelling ? 'Проверяем отмену…' : cancelled ? 'Сообщение отменено до передачи' : o.error ?? routingText ?? (o.receipt
           ? o.receipt.state === 'queued' ? (waitsForCompaction ? compactionWaitLabel : deliveryWaitLabel(o.wait))
             : o.receipt.state === 'unknown_delivery' ? 'Исход передачи неизвестен · требуется сверка'
               : o.receipt.state === 'dispatching' ? (viaMcp ? 'Ждём подтверждения доставки через инструмент Harness' : 'Принято сервером · готовится передача')
                 : o.receipt.state === 'completed' ? (viaMcp ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён') : 'CLI начал обработку'
           : 'Проверяем приём сообщения…')}</span>
-        {elsewhere && <button type="button" className="btn btn-sm" onClick={() => openSession(target.id)}>Открыть чат назначения</button>}
-        {o.error && !o.legacyAccepted && !o.checking && !o.cancelling && (
-          <button type="button" className="btn btn-sm" onClick={() => void retryOutgoing(o.id)}><RotateCcw />
-            {routedDelivery && !o.routingStatus && !o.receipt ? 'Проверить и повторить приём' : 'Проверить приём'}
-          </button>
+      </div>}
+      <MessageActions at={o.createdAt}>
+        {text.trim() && <CopyTextButton text={text} what={attachments ? 'текст без вложений' : undefined}
+          label={attachments ? 'Скопировать текст без вложений' : undefined} />}
+        {elsewhere && <IconButton size="sm" label="Открыть чат назначения" icon={<ExternalLink />} onClick={() => openSession(target.id)} />}
+        {!cancelled && (o.error || o.receipt?.state === 'unknown_delivery') && !o.legacyAccepted && !o.checking && !o.cancelling && (
+          <IconButton size="sm" icon={<RotateCcw />} onClick={() => void retryOutgoing(o.id)}
+            label={routedDelivery && !o.routingStatus && !o.receipt ? 'Проверить и повторить приём' : 'Проверить приём'} />
         )}
-        {(o.legacyAccepted || o.receipt?.state === 'completed') && (
+        {(cancelled || o.legacyAccepted || o.receipt?.state === 'completed') && (
           <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
         )}
-        {canCancel && (
-          <IconButton size="sm" label="Отменить сообщение" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />
-        )}
-      </div>
+        {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />}
+      </MessageActions>
     </div>
   )
 }
 
-function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, onDelete }: {
-  session: Session; cliLive: boolean; showStop: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void
+const copyText = (text: string, what: string) => void navigator.clipboard.writeText(text).then(() => toast(`Скопировано: ${what}`, 'ok'), () => toast('Буфер обмена недоступен', 'error'))
+
+function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, onReconnect, onDelete }: {
+  mode: ChatMode; onMode: (mode: ChatMode) => void; session: Session; cliLive: boolean; showStop: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void
 }) {
   const changed = useGit(session.cwd)?.status?.files.filter((f) => !f.service).length ?? 0
   const compact = useCompact()
@@ -686,7 +703,21 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
   const cancelTitle = useRef(false)
   useEffect(() => setTitle(session.title), [session.title])
 
-  const displayTitle = chatDisplayTitle(title, task)
+  const stopAction = {
+    label: session.executionQueued ? 'Отменить запуск этого агента' : session.role === 'coordinator' ? 'Остановить ход координатора' : 'Остановить ход этого агента',
+    icon: <Square />, actionKey: `stop:${session.id}`, onSelect: () => void stopSession(session),
+    hint: 'Очередь сообщений сохранится',
+    tip: 'Остановка относится к этому чату и встроенным субагентам его CLI. У исполнителей Harness свои чаты.',
+  }
+  const chooseWorker = { label: 'Выбрать исполнителя', icon: <Bot />, hint: 'Открыть команду', onSelect: () => showPanel('overview') }
+
+  const plan = useStore(st => workerPlan(session, st.sessions))
+  const name = workerName(session, plan)
+  const displayTitle = plan ? name.primary : chatDisplayTitle(title, task)
+  const recorded = useStore(st => !!st.messages[session.id]?.length)
+  const turnStatus = statusText(session, activeKids, recorded)
+  const visibleState = coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
+    ? 'Ожидает исполнителей' : !session.waitingFor && session.nativeWorkflow ? workflowStage(session.nativeWorkflow) : turnStatus)
 
   const saveTitle = async () => {
     setEditing(false)
@@ -704,11 +735,11 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
   return (
     <header className="chat-head chat-session-head">
       <div className="chat-identity">
-        <StatusIcon session={session} />
+        <StatusIcon session={session} kidsWorking={activeKids} hasMessages={recorded} />
         <input
           className="chat-title"
           aria-label="Название чата"
-          data-tip={title}
+          data-tip={name.details}
           value={editing ? title : displayTitle}
           onFocus={() => setEditing(true)}
           onChange={(e) => setTitle(e.target.value)}
@@ -724,7 +755,7 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
         />
       </div>
       <div className="chat-context" role="group" aria-label="Состояние чата">
-        <span className="chat-head-state ellipsis" title={statusText(session)}>{!session.waitingFor && session.nativeWorkflow ? workflowStage(session.nativeWorkflow) : statusText(session)}</span>
+        <span className="chat-head-state ellipsis" title={visibleState}>{visibleState}</span>
         {kids > 0 && <button type="button" className="btn btn-ghost btn-sm chat-kids" onClick={() => showPanel('overview')}
           aria-label={`Исполнители: ${kids}, в работе: ${activeKids}`} data-tip={`Исполнители: ${kids}, в работе: ${activeKids}`}><Bot aria-hidden />{kids}</button>}
         <McpChip sessionId={session.id} />
@@ -744,8 +775,8 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
             align="right"
             items={[
               ...(!showStop && (session.status === 'running' || session.executionQueued || session.waitingFor)
-                ? [{ label: 'Остановить без отправки', icon: <Square />, hint: 'Черновик сохранится', actionKey: `stop:${session.id}`, onSelect: () => void stopSession(session) }]
-                : []),
+                ? [activeKids ? { label: 'Управление остановкой', icon: <Square />, children: [stopAction, chooseWorker] } : stopAction]
+                : activeKids ? [chooseWorker] : []),
               ...(dirsOn && !session.virtual ? [{ label: 'Подключить папку к чату…', icon: <FolderPlus />,
                 hint: session.includeDirs?.length ? `Подключено: ${session.includeDirs.length}` : undefined, onSelect: () => setDirsOpen(true) }] : []),
               ...(session.allowedTools !== undefined ? [{ label: 'Разрешения этого чата…', icon: <ShieldCheck />, onSelect: () => openDialog({ kind: 'session-perms', id: session.id }) }] : []),
@@ -754,11 +785,24 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
               ...(parent ? [{ label: 'К родительскому чату', icon: <MessageSquare />, hint: parent.title, onSelect: () => openSession(parent.id) }] : []),
               ...(reworkOn && task && session.status !== 'running' && session.role !== 'reviewer' && !session.virtual
                 ? [{ label: 'Доработать', icon: <Wrench />, onSelect: () => setReworkOpen(true) }] : []),
+              { label: `Вид событий · ${CHAT_MODES[mode]}`, children: (Object.keys(CHAT_MODES) as ChatMode[]).map((value) => ({
+                label: CHAT_MODES[value], icon: mode === value ? <Check /> : undefined, onSelect: () => onMode(value),
+              })) },
               { label: 'Технические сведения', icon: <LayoutList />, onSelect: () => setTechOpen(true) },
               { label: 'Лог агента', icon: <ScrollText />, onSelect: onLog },
-              ...(onReconnect ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
+              ...(onReconnect && !cliLive ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
+              ...(!cliLive && session.externalSessionId && !session.parentId && !session.virtual && !session.archived && session.status !== 'running'
+                ? [{ label: 'Передать в CLI', icon: <Link2 />, onSelect: () => openDialog({
+                    kind: 'confirm', title: 'Передать сессию в CLI?', ok: 'Передать', wait: true,
+                    text: 'Harness закроет свой простаивающий процесс. Неотправленные сообщения сохранятся в очереди этого чата.',
+                    onConfirm: async () => {
+                      const result = await tryApi<{ nativeSessionId: string }>('POST', `/sessions/${session.id}/release-to-cli`)
+                      if (result) copyText(`--resume ${result.nativeSessionId}`, 'аргументы CLI')
+                      return !!result
+                    },
+                  }) }] : []),
               { label: 'Новая сессия CLI', icon: <RotateCcw />, actionKey: `restart:${session.id}`,
-                disabled: session.status === 'running', tip: session.status === 'running' ? 'Дождитесь конца хода' : NEW_CLI_SESSION_TIP, onSelect: onReset },
+                disabled: cliLive || session.status === 'running', tip: cliLive ? CLI_LIVE_TIP : session.status === 'running' ? 'Дождитесь конца хода' : NEW_CLI_SESSION_TIP, onSelect: onReset },
               { label: 'Удалить сессию', icon: <Trash2 />, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) },
             ]}
           />
@@ -783,48 +827,75 @@ function ChatHeader({ session, cliLive, showStop, onLog, onReset, onReconnect, o
  * «MCP 4/5»: the MCP servers the agent of this chat has (as its CLI reported them at the turn's start), the list on click.
  * A built-in sub-agent of GigaCode runs in its parent's process: its chat shows the parent's servers.
  */
+function VirtualChatContact({ session }: { session: Session }) {
+  const parent = useStore(st => st.sessions.find(s => s.id === session.parentId))
+  const writable = parent && !parent.virtual && !parent.archived && !parent.continuedTo && !parent.userInputRestriction
+  const contact = () => {
+    if (!parent) return
+    if (writable && !getState().drafts[parent.id]) setDraft(parent.id, 'Уточнение по работе субагента «' + session.title + '»: ')
+    openSession(parent.id)
+  }
+  return <div className="virtual-bar">
+    <span>Внутренний субагент CLI · только наблюдение.</span>
+    {parent && <button type="button" className="btn btn-sm" onClick={contact}>
+      {writable ? 'Уточнить через родительский чат' : 'Открыть родительский чат'}
+    </button>}
+  </div>
+}
+
 function McpChip({ sessionId }: { sessionId: string }) {
   const parentId = useStore((s) => { const x = s.sessions.find((y) => y.id === sessionId); return x?.virtual ? x.parentId ?? null : null })
   const ownId = parentId ?? sessionId
-  const status = useStore((s) => s.sessions.find((x) => x.id === ownId)?.mcpStatus)
-  const link = useStore((s) => s.sessions.find((x) => x.id === ownId)?.harnessLink)
+  const session = useStore((s) => s.sessions.find((x) => x.id === ownId))
   const line = useStore((s) => {
     const list = s.messages[ownId] ?? []
-    for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === 'system' && isMcpStatus(list[i].text)) return list[i].text
+    const turn = list.at(-1)?.turn
+    for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
+      if (list[i].kind === 'system' && isMcpStatus(list[i].text)) return list[i]
+    }
     return null
   })
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
-  // session.mcpStatus from newer servers; older ones only wrote the «MCP: …» line into the chat
-  // «configured» (ACP: the CLI reports no status): given to the agent, not seen in use yet — neither ✓ nor ✗
-  const servers: { name: string; ok: boolean | null; reason?: string | null }[] = status?.map((m) => ({ name: m.name, ok: m.status === 'configured' ? null : /^connected$/i.test(m.status), reason: m.status })) ?? (line ? mcpServers(line) : [])
+  const latestLine = line && (session?.turnCount === undefined || line.turn === session.turnCount) ? line : null
+  const current = session?.phase !== 'starting' && (session?.transport === 'acp'
+    ? session?.warm || session?.status === 'running' : session?.status === 'running' && !!latestLine)
+  const status = session?.mcpStatus
+  const link = session?.harnessLink
+  const servers = status?.filter(({ name }) => name !== 'harness').map(({ name, status }) => {
+    const excluded = /^(disabled|excluded|denied|restricted)$/i.test(status)
+    const reason = excluded ? 'Ограничен политикой'
+      : /^(failed|error|disconnected|unavailable)$/i.test(status) ? 'Недоступен'
+        : /^connected$/i.test(status) ? current ? 'Подключение подтверждено' : 'Подключался ранее'
+          : 'Подключение не подтверждено'
+    return { name, ok: current && /^connected$/i.test(status), bad: current && reason === 'Недоступен', reason }
+  }) ?? (latestLine ? mcpServers(latestLine.text).filter(({ name }) => name !== 'harness').map(({ name, ok, reason }) =>
+    ({ name, ok: current && ok === true, bad: current && ok === false, reason: reason ?? (ok ? 'Последнее сообщение CLI' : 'Подключение не подтверждено') })) : [])
   const ok = servers.filter((x) => x.ok).length
-  const bad = servers.some((x) => x.ok === false)
-  const unknown = servers.some((x) => x.ok === null)
-  if (!servers.length && !link) return null
-  const whose = parentId ? 'MCP-серверы процесса родительского чата: встроенный субагент работает в нём' : 'MCP-серверы этого агента'
-  return (
-    <>
-      <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
-        aria-label={unknown ? `MCP-серверы чата, настроено: ${servers.length}` : `MCP-серверы чата, подключено ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
-        data-tip={bad ? `Не все MCP-серверы запустились. ${whose}` : whose}>
-        MCP {unknown ? servers.length : `${ok}/${servers.length}`}
-      </button>
-      <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
-        <p className="field-hint">{parentId ? 'Как у родительского чата: встроенный субагент работает в его процессе.' : unknown ? 'Эти серверы переданы агенту. В режиме ACP GigaCode не сообщает, какие из них запустились, поэтому ✓ ставится, когда сервер ответил агенту; серая точка значит «ещё не пользовался», а не «не подключён».' : 'Как их сообщил CLI в начале последнего хода.'}</p>
-        {link && link.state !== 'connected' && <p className="field-hint" role="status">{link.state === 'unavailable' ? 'MCP харнесса недоступен.' : 'Связь с MCP харнесса не подтверждена.'} Запущенные исполнители сохраняются.</p>}
-        <ul className="mcp-pop-list" tabIndex={0}>
-          {servers.map((x) => (
-            <li key={x.name} data-bad={x.ok === false || undefined} data-unknown={x.ok === null || undefined}>
-              {x.ok ? <Check aria-hidden /> : x.ok === null ? <Circle aria-hidden /> : <X aria-hidden />}
-              <span className="mono">{x.name}</span>
-              {x.ok === false && <span className="muted">{x.reason ?? 'не запустился'}</span>}
-            </li>
-          ))}
-        </ul>
-      </Popover>
-    </>
-  )
+  const bad = servers.some((x) => x.bad)
+  const canInspect = useFeature('workflow-tools')
+  if (!servers.length && !link && !status?.some(({ name }) => name === 'harness') && !canInspect) return null
+  const bridge = current && link?.state === 'connected' ? 'Связь с Harness подтверждена'
+    : current && link?.state === 'unavailable' ? 'Связь с Harness недоступна' : 'Текущая связь с Harness не подтверждена'
+  return <>
+    <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
+      aria-label={`MCP · подтверждённых прямых подключений: ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
+      data-tip="Прямые MCP и связь через Harness">MCP{servers.length ? ` ${ok}/${servers.length}` : ''}</button>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
+      <strong>Прямые подключения</strong>
+      {session?.phase === 'starting' && <p className="field-hint">Запускается процесс агента. Ожидаем сведения о подключениях.</p>}
+      <p className="field-hint">{parentId ? 'Процесс родительского чата.' : 'Состояние по событиям CLI.'} {current ? 'Показано последнее наблюдение.' : 'Текущий процесс не подтвердил подключения.'}{latestLine && ' · ' + fullTime(latestLine.at)}</p>
+      <ul className="mcp-pop-list" tabIndex={0}>
+        {servers.map((x) => <li key={x.name} data-bad={x.bad || undefined} data-unknown={!x.ok && !x.bad || undefined}>
+          {x.ok ? <Check aria-hidden /> : x.bad ? <X aria-hidden /> : <Circle aria-hidden />}
+          <span className="mono">{x.name}</span><span className="muted">{x.reason}</span>
+        </li>)}
+      </ul>
+      {open && session && canInspect && <ChatMcpPolicy key={session.id} session={session} />}
+      <strong>Через Harness</strong>
+      <p className="field-hint" role="status">{bridge}. Доступность отдельных возможностей зависит от роли и рабочей области.</p>
+    </Popover>
+  </>
 }
 
 /** The CLI takes the new directory list on its next turn. */
@@ -905,6 +976,11 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     ['Запрошенная модель', session.model !== session.cliModel ? session.model : null],
     ['Транспорт чата', session.transport === 'acp' ? 'ACP' : session.transport === 'headless' ? 'Headless' : null],
     ['Режим последнего запуска', run?.cliMode ?? session.effectiveApprovalMode],
+    ['Запрошенная модель', session.modelSelection?.requested],
+    ['Основная модель уровня', session.modelSelection?.primary],
+    ['Модель для запуска', session.modelSelection?.chosen],
+    ['Подтверждена CLI', session.cliModel],
+    ['Причина выбора модели', session.modelSelection?.reason],
     ['Песочница запуска', run?.sandbox ?? (run?.sandbox === null ? 'Не запрошена Harness' : null)],
   ]
   return <>
@@ -916,34 +992,6 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
 }
 
 /** Under the composer: where this chat runs. */
-function WhereLine({ session }: { session: Session }) {
-  // The project is the one whose worktree the chat runs in (a folder workspace may contain other projects' worktrees).
-  const ws = useStore((s) => {
-    const byWt = Object.entries(s.worktrees).find(([, list]) => list.some((w) => normPath(w.path) === normPath(session.cwd)))?.[0]
-    return s.workspaces.find((w) => w.id === byWt) ?? s.workspaces.find((w) => w.id === session.workspaceId) ?? ownerWorkspace(s.workspaces, session.cwd)
-  })
-  const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
-  const tree = useStore(st => ws && st.worktrees[ws.id]?.find(w => normPath(w.path) === normPath(session.cwd)))
-  const observedBranch = useStore(st => st.git[wtKey(session.cwd)]?.status?.branch)
-  const branch = observedBranch !== undefined ? observedBranch : tree ? tree.branch : session.branch
-  const detached = !branch && !!tree?.detached
-  const parts: string[] = [agent?.label ?? session.agent]
-  if (ws?.kind === 'root') parts.push(basename(ws.path) || ws.path)
-  else if (ws) parts.push(ws.name)
-  const here = basename(session.cwd)
-  const showFolder = !branch && !detached && ws?.kind !== 'root' && !parts.includes(here) && (!ws || normPath(ws.path) !== normPath(session.cwd))
-  return (
-    <div className="chat-meta" data-tip={session.cwd}>
-      {parts.map((p) => <span key={p}>{p}</span>)}
-      {session.transport && <span aria-label="Транспорт этого чата">{session.transport === 'acp' ? 'ACP' : 'Headless'}</span>}
-      {showFolder && <span>{here}</span>}
-      {(branch || detached) && <BranchPicker cwd={session.cwd} branch={branch} label="Сменить текущую ветку"
-        className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>
-        <GitBranch aria-hidden />{branch ?? `HEAD ${tree?.head?.slice(0, 7) ?? ''}`.trim()}
-      </BranchPicker>}
-    </div>
-  )
-}
 
 /** Files the agent edited in its last turn, with line counts; click opens the diff. */
 /** GigaCode opened a browser login: the link, a copy button and a timer; the run continues by itself after login. */

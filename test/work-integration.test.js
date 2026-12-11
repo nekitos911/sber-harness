@@ -16,6 +16,10 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const repo = makeRepo(path.join(projects, 'repo'));
   const checkLog = path.join(temp, 'checks.ndjson');
   const check = path.join(temp, 'check.cjs');
+  const conflict = mode === 'shared-conflict';
+  const shared = conflict || mode === 'shared-fails';
+  const java = 'class Service {\n  int x = 0;\n\n  int total() {\n    return x;\n  }\n}\n';
+  if (shared) fs.writeFileSync(path.join(repo, 'Service.java'), java);
   fs.writeFileSync(path.join(repo, 'old.txt'), 'rename me');
   fs.writeFileSync(path.join(repo, 'remove.txt'), 'delete me');
   fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
@@ -30,6 +34,11 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
     if (combined && ${JSON.stringify(mode)} === 'check-fails') process.exit(3);
     if (combined) {
       const assert = require('node:assert/strict');
+      if (${conflict}) assert.ok(fs.readFileSync('Service.java', 'utf8').includes('return 1 + 2'));
+      if (${shared && !conflict}) {
+        const code = fs.readFileSync('Service.java', 'utf8');
+        assert.ok(!(code.includes('x = 1') && code.includes('return x + 1')));
+      }
       assert.equal(fs.readFileSync('new-name.txt', 'utf8'), 'rename me');
       assert.equal(fs.readFileSync('new-file.txt', 'utf8'), 'second output');
       for (const dropped of ['old.txt', 'remove.txt', 'ignored.txt', '.env.local', 'service.log']) assert.ok(!fs.existsSync(dropped));
@@ -38,6 +47,7 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const configOverrides = {
     workspaces: { root: projects, repos: [repo] },
     orchestration: { workerMayCommit: allowCommits, review: { promptTemplate: '#reviewer round={round} approve-at=1' } },
+    ...(mode === 'shared-fails' && { checks: { maxRounds: 1 } }),
   };
   const h = await startTestServer(configOverrides);
   t.after(async () => { await h.close(); rmrf(temp); });
@@ -52,9 +62,12 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const mk = (id, opts = {}) => ({ id, access: 'write', workspaceId: ws.id, goal: 'Apply the change\n#hang ' + (scoped ? '7000' : '2000') + '\n#done ready', acceptance: ['tested'], ...opts });
   const firstPaths = ['old.txt', 'new-name.txt', 'remove.txt'];
   const secondPaths = ['new-file.txt'];
+  if (shared) { firstPaths.push('Service.java'); secondPaths.push('Service.java'); }
   const nodes = [mk('first', scoped ? { writePaths: firstPaths } : {}), mk('second', scoped ? { writePaths: secondPaths } : {}), mk('integrated', { kind: 'integration', goal: 'Объедини и проверь', dependencies: ['first', 'second'] })];
+  if (shared) nodes[2].goal += '\n#hang 7000\n#done combined';
+  if (mode === 'overlap') nodes[2].goal += '\n#done unresolved';
   if (dependent) nodes.push(mk('dependent', { dependencies: ['integrated'], ...(legacyDependent ? {} : {
-    writePaths: ['child.txt'], checkpointPaths: rejectCheckpoint ? firstPaths : [...firstPaths, ...secondPaths],
+    writePaths: ['child.txt'], checkpointPaths: rejectCheckpoint ? firstPaths : [...new Set([...firstPaths, ...secondPaths])],
   }) }));
   const submit = () => h.api('POST', '/api/agent/submit_plan', { nodes }, agent);
   const plan = await submit();
@@ -89,6 +102,10 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   fs.writeFileSync(path.join(first, 'ignored.txt'), 'ignored');
   if (!scoped) fs.writeFileSync(path.join(first, '.env.local'), 'SYNTHETIC_SECRET=demo');
   const second = (await writer(1)).cwd;
+  if (shared) {
+    fs.writeFileSync(path.join(first, 'Service.java'), conflict ? java.replace('return x', 'return 1') : java.replace('x = 0', 'x = 1'));
+    fs.writeFileSync(path.join(second, 'Service.java'), conflict ? java.replace('return x', 'return 2') : java.replace('return x', 'return x + 1'));
+  }
   fs.writeFileSync(path.join(second, mode === 'overlap' ? 'old.txt' : 'new-file.txt'), 'second output');
   if (!scoped) fs.writeFileSync(path.join(second, 'service.log'), 'service');
   if (mode === 'stale') fs.writeFileSync(path.join(first, 'changed-after-approval.txt'), 'new edits');
@@ -99,6 +116,17 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
     index: fs.readFileSync(gitIn(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index').trim()).toString('base64'),
   });
   const before = [first, second].map(sourceState);
+  if (shared) {
+    const worker = await writer(2);
+    const integration = (await view()).nodes[2];
+    assert.equal(integration.integrationOutcome.kind, conflict ? 'text_conflict' : 'checks_failed');
+    assert.equal(integration.integrationOutcome.repairSessionId, worker.id);
+    assert.equal(integration.integrationOutcome.contributors.length, 2);
+    if (conflict) {
+      assert.match(fs.readFileSync(path.join(worker.cwd, 'Service.java'), 'utf8'), /<<<<<<< /);
+      fs.writeFileSync(path.join(worker.cwd, 'Service.java'), java.replace('return x', 'return 1 + 2'));
+    }
+  }
   let child;
   if (dependent && !rejectCheckpoint && !legacyDependent) {
     child = (await writer(3)).cwd;
@@ -111,7 +139,7 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const result = await waitFor(async () => {
     const p = await view();
     return p.settledAt && p;
-  }, { timeout: 26000, what: 'settled integration' });
+  }, { timeout: scoped ? 60000 : 26000, what: 'settled integration' });
   assert.deepEqual(result.nodes.slice(0, 2).map((n) => n.state), ['accepted', 'accepted']);
   assert.deepEqual([first, second].map(sourceState), before);
   assert.equal(gitIn(repo, 'rev-parse', 'HEAD').trim(), head);
@@ -157,17 +185,27 @@ test('scheduler collects two verified writers, checks the detached result and re
   } finally { await reopened.close(); }
 });
 
-for (const [mode, reason] of [['overlap', /Пересечение путей/], ['stale', /устарел/]]) {
-  test(`scheduler blocks ${mode} before creating an integration tree and preserves both writers`, async (t) => {
-    const { result, first, second, runs } = await setup(t, mode);
-    const integration = result.nodes[2];
-    assert.equal(integration.state, 'blocked');
-    assert.match(integration.reason, reason);
-    assert.ok(integration.reason.includes(first) && integration.reason.includes(second));
-    assert.equal(integration.integrationPath, undefined);
-    assert.equal(runs.some((entry) => entry.combined), false);
-  });
-}
+test('new unscoped plan reconciles an observed same-file conflict and blocks a repair report with unresolved markers', async (t) => {
+  const { result, runs } = await setup(t, 'overlap');
+  const node = result.nodes[2];
+  assert.equal(node.state, 'blocked', node.reason);
+  assert.equal(node.integrationOutcome.kind, 'text_conflict');
+  assert.deepEqual(node.integrationOutcome.conflicts, ['old.txt']);
+  assert.ok(node.integrationOutcome.repairSessionId);
+  assert.match(node.reason, /неразрешённые конфликты/);
+  assert.equal(runs.some((entry) => entry.combined), false);
+  assert.equal(fs.existsSync(path.join(node.integrationPath, '.env.local')), false);
+});
+
+test('scheduler blocks stale input before creating an integration tree and preserves both writers', async (t) => {
+  const { result, first, second, runs } = await setup(t, 'stale');
+  const integration = result.nodes[2];
+  assert.equal(integration.state, 'blocked');
+  assert.match(integration.reason, /устарел/);
+  assert.ok(integration.reason.includes(first) && integration.reason.includes(second));
+  assert.equal(integration.integrationPath, undefined);
+  assert.equal(runs.some((entry) => entry.combined), false);
+});
 
 test('integration checks must pass on the combined tree even when both writers passed', async (t) => {
   const { result, runs } = await setup(t, 'check-fails');
@@ -229,10 +267,10 @@ test('scoped independent writer processes overlap and a dependent writer uses a 
   } finally { await next.close(); }
 });
 
-test('overlapping portable write paths and dependent integration writers fail before dispatch', () => {
+test('isolated writers may declare overlapping paths for integration; dependent writers still need a checkpoint', () => {
   const write = (id, writePaths, dependencies = []) => ({ id, writePaths, dependencies, workspaceId: 'ws', access: 'write', goal: id, acceptance: ['tested'] });
   const merge = { id: 'merge', dependencies: ['a', 'b'], workspaceId: 'ws', kind: 'integration', access: 'write', goal: 'merge', acceptance: ['tested'] };
-  assert.throws(() => validatePlan([write('a', ['Foo']), write('b', ['foo/bar']), merge], () => true), { status: 409 });
+  assert.equal(validatePlan([write('a', ['Foo']), write('b', ['foo/bar']), merge], () => true).length, 3);
   assert.throws(() => validatePlan([write('a', ['x']), write('b', ['y'], ['a']), merge], () => true), { status: 409 });
   assert.throws(() => validatePlan([write('a', ['../outside']), write('b', ['y']), merge], () => true), { status: 400 });
 });
@@ -281,6 +319,34 @@ test('failed checkpoint authorization preserves sources and an explicit revision
   fs.writeFileSync(path.join(child.cwd, 'child.txt'), 'dependent output');
   const settled = await waitFor(async () => { const p = await view(); return p.settledAt && p; }, { timeout: 50000 });
   assert.equal(settled.nodes[3].state, 'accepted', settled.nodes[3].reason);
+});
+
+test('shared Java conflict uses an isolated repair worker, checks its new HEAD and passes it to a dependent', async (t) => {
+  const { result, repo, head, child, runs, h, owner } = await setup(t, 'shared-conflict', { scoped: true, dependent: true });
+  const combined = result.nodes[2];
+  assert.equal(combined.state, 'accepted', combined.reason);
+  assert.equal(combined.integrationOutcome.kind, 'verified');
+  assert.notEqual(combined.integrationOutcome.head, head);
+  assert.equal(gitIn(combined.integrationPath, 'rev-parse', 'HEAD'), combined.integrationOutcome.head);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), head);
+  assert.equal(runs.filter((check) => check.combined).length, 1);
+  h.srv.flush();
+  const plan = Object.values(JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).orchestrationPlans).find((p) => p.owner === owner);
+  const proof = plan.nodes[2].evidence;
+  assert.equal(proof.review, 'APPROVED');
+  assert.equal(proof.checks[0].head, combined.integrationOutcome.head);
+  assert.equal(proof.checks[0].fingerprint, proof.candidates[0].fingerprint);
+  assert.match(fs.readFileSync(path.join(child, 'Service.java'), 'utf8'), /return 1 \+ 2/);
+});
+
+test('a failed combined contract on clean Git output starts one repair worker and exhausts the configured check budget', async (t) => {
+  const { result, runs } = await setup(t, 'shared-fails', { scoped: true });
+  const node = result.nodes[2];
+  assert.equal(node.state, 'failed', node.reason);
+  assert.equal(node.integrationOutcome.kind, 'checks_failed');
+  assert.equal(node.integrationOutcome.failedCheck.head, node.integrationOutcome.head);
+  assert.equal(node.integrationOutcome.failedCheck.code, 1);
+  assert.equal(runs.filter((check) => check.combined).length, 2);
 });
 
 test('restart fences a checkpoint whose dispatch did not settle', async () => {

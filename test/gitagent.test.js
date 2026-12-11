@@ -60,7 +60,7 @@ test('commit through the agent: a «Коммит · <branch>» chat runs git wit
 
   fs.writeFileSync(path.join(repo, 'b.txt'), 'два\n');
   const again = await viaAgent('/api/git/commit', { cwd: repo, message: 'Второй коммит' });
-  assert.equal(again.body.sessionId, body.sessionId, 'the same commit chat is reused');
+  assert.notEqual(again.body.sessionId, body.sessionId, 'each approval has an independent checkout and session');
   assert.equal((await again.end).result.hash, head());
 });
 
@@ -86,13 +86,13 @@ test('a failure ends the job with the error and notifies; via harness is unchang
   assert.equal((await h.api('POST', '/api/git/commit', { cwd: repo, message: 'x', via: 'кто-то' })).status, 400);
 });
 
-test("the task's worker in that folder gets the request (not a new chat)", async () => {
+test("a commit requested with a task worker uses a separate checkout", async () => {
   const t = (await h.api('POST', '/api/tasks', { title: 'задача агента' })).body;
   const w = (await h.api('POST', `/api/tasks/${t.id}/assign`, { agent: 'mock', cwd: repo })).body;
   await waitFor(async () => { const s = (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === w.id); return s.status !== 'running' && !s.pid; }, { what: 'worker idle' });
   fs.writeFileSync(path.join(repo, 'd.txt'), 'четыре\n');
   const { body, end } = await viaAgent('/api/git/commit', { cwd: repo, message: `${t.id} работа агента` });
-  assert.equal(body.sessionId, w.id);
+  assert.notEqual(body.sessionId, w.id);
   assert.equal((await end).result.hash, head());
 });
 
@@ -107,5 +107,6 @@ test('staged-only commit + push through the agent: one instruction, the job ends
   assert.equal(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD'), 'e.txt');
   assert.equal(gitIn(repo, 'rev-parse', '@{u}'), head());
   const asked = (await h.api('GET', `/api/sessions/${body.sessionId}/messages`)).body.filter((m) => m.kind === 'user').at(-1);
-  assert.match(asked.text, /закоммить только проиндексированные файлы \(git commit без git add\), затем git push -u origin HEAD/);
+  assert.match(asked.text, /закоммить только проиндексированные файлы \(git commit без git add\)/);
+  assert.doesNotMatch(asked.text, /git push/);
 });

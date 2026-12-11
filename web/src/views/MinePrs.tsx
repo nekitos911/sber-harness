@@ -67,6 +67,8 @@ export function MinePrs() {
   const scroll = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = prListScroll }, [!!list])
   const repoErrors = (list?.errors ?? []).filter((e): e is { repo: string; error: string } => !!e.repo)
+  const warnings = list?.errors.filter(e => !e.repo) ?? []
+  const incomplete = !!list?.refreshError || !!repoErrors.length || !!warnings.length
   const all = useMemo(() => [...(list?.items ?? [])].sort((a, b) => b.updatedAt - a.updatedAt), [list])
   const rows = useMemo(() => filterPrs(all, query, filters), [all, query, filters])
   const options = useMemo(() => prFilterOptions(all), [all])
@@ -105,10 +107,12 @@ export function MinePrs() {
         {list && <span className="count">{narrowed ? `${rows.length} из ${all.length}` : all.length}</span>}
         {(scope === 'mine' || scope === 'review') && list?.me && <span className="muted">как <span className="mono">{list.me}</span>{list.meSource === 'os' && <> (имя пользователя ОС, <button type="button" className="link" onClick={openPrSettings}>уточнить</button>)</>}</span>}
         <span className="grow" />
-        {list && <span className="muted num">обновлено {ago(list.at, now)}</span>}
+        {list && <span className="muted num" role="status">{refreshing ? 'Обновляем список…' : `Проверено ${ago(list.at, now)}`}</span>}
         {data !== 'off' && <RefreshButton busy={refreshing} onClick={refresh} tip="Обновить список пулл-реквестов" />}
       </header>
       {list?.refreshError && <p className="banner" role="status">Не удалось обновить PR. Показан предыдущий список. {list.refreshError}</p>}
+      {warnings.map((e, i) => <p className="banner" role="status" key={i}>{e.error}</p>)}
+      {repoErrors.length > 0 && all.length > 0 && <p className="banner" role="status">Часть репозиториев не ответила. Их данные могут быть устаревшими.</p>}
       {data !== 'off' && (
         <div className="prs-toolbar">
           {filtersOn && <Segmented size="sm" label="Статус PR" value={state} onChange={setPrState} options={STATES} />}
@@ -131,18 +135,19 @@ export function MinePrs() {
         <div className="empty">
           <TriangleAlert className="empty-icon" aria-hidden />
           <h2>Не удалось получить PR</h2>
+          <Button size="sm" busy={refreshing} onClick={refresh}>Повторить запрос</Button>
           <Disclosure summary="Технические подробности"><p className="mono">{data.error}</p></Disclosure>
         </div>
       ) : (
         <div ref={scroll} onScroll={(e) => { prListScroll = e.currentTarget.scrollTop }} className="prs-list">
-          {all.length === 0 && repoErrors.length > 0 && (
+          {all.length === 0 && incomplete && (
             <div className="empty">
               <TriangleAlert className="empty-icon" aria-hidden />
-              <h2>Репозитории не ответили</h2>
-              <p>Ни один репозиторий не отдал данные. Причина ниже.</p>
+              <h2>Список PR не подтверждён</h2>
+              <Button size="sm" busy={refreshing} onClick={refresh}>Повторить запрос</Button>
             </div>
           )}
-          {all.length === 0 && repoErrors.length === 0 && (
+          {all.length === 0 && !incomplete && (
             <div className="empty">
               <GitPullRequest className="empty-icon" aria-hidden />
               <h2>{NONE[state]}</h2>

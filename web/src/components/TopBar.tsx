@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, FolderOpen, History, GitCompare, List, MessageSquare, MessageSquarePlus, PanelLeft, PanelRight, Pencil, Pin, PinOff, Plus, Search, SquareTerminal, Undo2, X } from 'lucide-react'
 import { activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, openDialog, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
+import { workerName, workerPlan } from '../lib/workerName'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
@@ -11,6 +12,7 @@ import { StatusIcon } from './bits'
 import { isMenuKey, Menu, MenuButton, type MenuItem } from './ui/Menu'
 import { sessionActionKey, newChat, newTerminal, workspaceFor } from '../lib/actions'
 import { shortcut } from '../lib/keys'
+import { ErrorBoundary } from './ErrorBoundary'
 
 export function BrandMark() {
   return (
@@ -50,7 +52,7 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
           <ArrowRight />
         </button>
       </div>
-      {cwd ? <TabBar key={wtKey(cwd)} cwd={cwd} /> : <div className="grow" />}
+      {cwd ? <ErrorBoundary key={wtKey(cwd)} area="вкладки"><TabBar cwd={cwd} /></ErrorBoundary> : <div className="grow" />}
       <div className="topbar-right">
         {/* the ⌘ glyph means nothing on Windows: the real shortcut of this machine instead */}
         <button type="button" className="btn btn-ghost topbar-cmd" onClick={onCommand} aria-keyshortcuts={shortcut('K').replace('Ctrl', 'Control').replace('⌘', 'Meta+')}>
@@ -139,8 +141,9 @@ function TabBar({ cwd }: { cwd: string }) {
         else if (tab.right > viewport.right) bar.scrollLeft += Math.ceil(tab.right - viewport.right)
       }
     }
-    // Measure against the space including both arrows so they disappear once the tabs fit without them.
-    setOverflow(bar.scrollWidth > frame.clientWidth + 1)
+    // Both the frame and the trailing spacer share the strip. Arrow insertion only redistributes that space.
+    const spare = strip.current?.querySelector<HTMLElement>(':scope > .grow')?.clientWidth ?? 0
+    setOverflow(bar.scrollWidth > frame.clientWidth + spare + 1)
     setCanScrollLeft(bar.scrollLeft > 1)
     setCanScrollRight(bar.scrollLeft < bar.scrollWidth - bar.clientWidth - 1)
   }, [])
@@ -336,10 +339,11 @@ function describeTab(t: Tab, sessions: Session[], status: GitStatus | null) {
     case 'session': {
       const s = sessions.find((x) => x.id === t.id)
       if (!s) return { icon: <MessageSquare />, title: 'Сессия', hint: t.id }
+      const name = workerName(s, workerPlan(s, sessions))
       return {
         icon: s.kind === 'terminal' ? <SquareTerminal /> : <StatusIcon session={s} />,
-        title: s.title || s.id,
-        hint: `${s.title}\n${s.cwd}`,
+        title: name.primary || s.id,
+        hint: `${name.details}\n${s.cwd}`,
       }
     }
     case 'file': {

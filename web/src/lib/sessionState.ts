@@ -4,6 +4,8 @@ import type { Session } from '../types'
 export type VisualState =
   | 'waiting_answer' | 'waiting_permission' | 'stalled' | 'auth' | 'queued' | 'starting' | 'running' | 'interrupted' | 'error' | 'stopped' | 'done' | 'exited' | 'terminal' | 'idle'
 
+export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
+
 type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait'>>
 
 /** The contract's priority order; fields an older server does not send count as absent. */
@@ -53,7 +55,27 @@ export function workflowStage(workflow: Workflow) {
 
 export const PLAN_STATE: Record<NonNullable<Session['orchestrationPlan']>['nodes'][number]['state'], string> = {
   pending: 'ожидает запуска', dispatching: 'запускается', running: 'в работе', verifying: 'проверяется',
-  accepted: 'результат принят', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'остановлено',
+  accepted: 'результат принят', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'отменено', recovering: 'восстанавливается',
+}
+
+/** Process termination, worker reports and scheduler acceptance are independent facts. */
+export function teamProgress(workers: Pick<Session, 'status' | 'report'>[], plan?: Session['orchestrationPlan']) {
+  const stopped = workers.filter(w => w.status === 'stopped' || w.report?.status === 'stopped').length
+  const reported = workers.filter(w => w.report?.status === 'done').length
+  const failed = workers.filter(w => ['failed', 'error'].includes(w.status) || ['failed', 'timeout'].includes(w.report?.status ?? '')).length
+  const nodes = plan?.nodes ?? []
+  const accepted = nodes.filter(n => n.state === 'accepted' && !n.unknown && n.waitReason !== 'clarification').length
+  const verifying = nodes.filter(n => n.state === 'verifying').length
+  const blocked = nodes.filter(n => n.state === 'blocked').length
+  const failedNodes = nodes.filter(n => n.state === 'failed').length
+  const issue = [blocked && `Заблокировано узлов: ${blocked}`, failedNodes && `Ошибки узлов: ${failedNodes}`,
+    failed && `Исполнителей с ошибкой: ${failed}`].filter(Boolean).join(' · ')
+  const summary = [
+    plan && `Принято ${accepted} из ${nodes.length}`, stopped && `Остановлено ${stopped}`,
+    failed && `С ошибкой ${failed}`, verifying && `На проверке ${verifying}`,
+    blocked && `Заблокировано ${blocked}`, reported && `Сдали отчёт ${reported}`,
+  ].filter(Boolean).join(' · ')
+  return { accepted, stopped, failed, verifying, blocked, reported, summary, issue }
 }
 
 /** 40 с · 7 мин · 3 ч */
@@ -87,9 +109,5 @@ export function stateSummary(list: StateInput[]): { state: VisualState; text: st
   return out
 }
 
-/** How long after GigaCode last wrote a CLI chat in its own terminal the harness keeps hands off it (server: 3 min). */
-export const CLI_LIVE_MS = 180_000
-
-/** A chat taken from the CLI history that GigaCode is writing to right now in a terminal: read-only here until then. */
-export const cliLive = (s: Pick<Session, 'status'> & Partial<Pick<Session, 'origin' | 'cliLiveAt'>>, now: number) =>
-  s.origin === 'cli' && s.status !== 'running' && !!s.cliLiveAt && now - s.cliLiveAt < CLI_LIVE_MS
+export const cliLive = (s: Partial<Pick<Session, 'origin' | 'externalSessionId'>>) =>
+  s.origin === 'cli' && !!s.externalSessionId

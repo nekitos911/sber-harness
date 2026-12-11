@@ -18,7 +18,8 @@ import { PrChip } from '../PrChip'
 import { openPrSettings, usePr } from '../../lib/pr'
 import { AgentBadge, chipChat, type BoardCtx } from './TaskCard'
 import { agentChip, chipStates } from '../../lib/agentChip'
-import { dur, sessionVisualState } from '../../lib/sessionState'
+import { batchTargets } from '../../lib/taskBatch'
+import { PLAN_STATE, dur, sessionVisualState } from '../../lib/sessionState'
 import { runAction, useActionJob } from '../../lib/jobs'
 import { deliver } from '../../lib/outbox'
 import { copy } from '../WorktreeMenu'
@@ -87,8 +88,9 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const session = task.assigneeSessionId ? ctx.sessions.get(task.assigneeSessionId) : undefined
   const blocked = pendingDeps(task, ctx.byId)
   const attention = taskAttentionChat(task, ctx.sessions)
-  const chatTarget = attention ?? session
-  const chatAction = attention ? taskAttentionLabel(attention) : session?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
+  const owner = ctx.owners.get(task.id)
+  const chatTarget = attention ?? owner?.session ?? session
+  const chatAction = attention ? taskAttentionLabel(attention) : chatTarget?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
   const root = useStore((s) => s.workspaces.some((w) => w.kind === 'root'))
   const reworkOn = useFeature('rework')
   const reworkable = reworkOn && !!session && (session.status !== 'running' || task.status === 'review')
@@ -131,11 +133,11 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
           </>
         )}
         <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
-          { label: 'Назначить агенту…', icon: <UserPlus />, onSelect: () => setPanel('assign') },
+          { label: 'Назначить агенту…', icon: <UserPlus />, disabled: !!owner, onSelect: () => setPanel('assign') },
           ...(task.externalUrl ? [
             { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
           ] : []),
-          { label: 'Передать задачу в существующий чат…', icon: <Send />, onSelect: () => setPanel('send') },
+          { label: 'Передать задачу в существующий чат…', icon: <Send />, disabled: !!owner, onSelect: () => setPanel('send') },
           ...(!task.hidden ? [{ label: imported ? 'Скрыть с доски' : 'Удалить задачу', icon: imported ? <EyeOff /> : <Trash2 />, danger: !imported, divider: true, onSelect: () => setConfirmDelete(true) }] : []),
         ]} />
       </DetailBar>
@@ -161,6 +163,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             <span className="dp-sub-key mono">{key}</span>
             <span className="dp-status" data-s={task.status}><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status)}</span>
             {task.externalStatus && <span className="chip" data-tip="Статус в трекере">трекер: {task.externalStatus}</span>}
+            {owner && <span className="chip">Координатор · {PLAN_STATE[owner.state]}</span>}
             {task.hidden && <span className="chip">скрыта с доски</span>}
             <span className="muted" data-tip={`обновлено ${fullTime(task.updatedAt)}`}>
               {task.takenAt ? `в работе с ${relTime(task.takenAt, now)}` : `обновлено ${relTime(task.updatedAt, now)}`}
@@ -193,7 +196,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             </Button>
           </Meta>}
           <Meta label="Агент">
-            {session ? <TaskAgent task={task} session={session} ctx={ctx} /> : <span className="muted">Не назначен</span>}
+            {session ? <TaskAgent task={task} session={session} ctx={ctx} /> : <span className="muted">{owner ? 'Исполнитель ожидает назначения' : 'Не назначен'}</span>}
             {session && <span className="dp-agent-meta muted" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>}
           </Meta>
           <Meta label="Целевые ветки">
@@ -203,6 +206,18 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
         </div>
 
         <div className="dp-body">
+          {owner && <Disclosure className="batch-plan drawer-more dp-fold" summary={<h3>Задачи координатора</h3>}>
+            {batchTargets(owner.session).map(target => {
+              const card = ctx.byId.get(target.taskId)
+              const project = target.workspaceId && ctx.workspaces.get(target.workspaceId)
+              return <div key={target.taskId}>
+                <button type="button" className="link" disabled={!card || card.id === task.id} onClick={() => ctx.onOpen(target.taskId)}>
+                  {target.externalId || target.taskId} {card?.title}
+                </button>
+                <span className="muted">{project && project.name} · {PLAN_STATE[target.state]}</span>
+              </div>
+            })}
+          </Disclosure>}
           {task.hidden && (
             <div className="drawer-note">
               Задача скрыта с доски.
@@ -214,7 +229,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
               После взятия в работу задача изменилась в трекере (снимок от {fullTime(task.snapshot.at)}).
             </div>
           )}
-          {!session && <UnboundChat task={task} taskKey={key} />}
+          {!session && !owner && <UnboundChat task={task} taskKey={key} />}
           {confirmDelete && (
             <div className="drawer-note drawer-confirm">
               <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
@@ -222,8 +237,8 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDelete(false)}>Отмена</button>
             </div>
           )}
-          {panel === 'assign' && <AssignForm task={task} onDone={() => setPanel(null)} />}
-          {(panel === 'send' || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={() => setPanel(null)} />}
+          {!owner && panel === 'assign' && <AssignForm task={task} onDone={() => setPanel(null)} />}
+          {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={() => setPanel(null)} />}
           {trackerOn && task.externalId && <div id={`${titleId}-tracker`} hidden={!trackerOpen}>{trackerOpen && <TrackerStatus task={task} />}</div>}
 
           <section className="dp-card">
@@ -241,7 +256,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
 
           <Disclosure className="drawer-more dp-fold" summary={<h3>Настроить запуск</h3>}>
             <WorkSummary task={task} />
-            {!session && (
+            {!session && !owner && (
               <div className="row">
                 <button ref={startRef} type="button" className="btn btn-sm" disabled={blocked.length > 0} onClick={() => setPop('start')}><Play />Взять в работу в репозитории…</button>
                 <StartPopover task={task} anchor={startRef} open={pop === 'start'} onClose={() => setPop(null)} />

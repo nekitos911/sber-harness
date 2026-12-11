@@ -56,7 +56,9 @@ test('the task\'s main agent hands a repository to a developer: the task\'s work
   const devS = (await state()).sessions.find((s) => s.id === dev.body.sessionId);
   assert.equal(path.resolve(devS.cwd), path.resolve(projects, 'сервис-worktrees', 'PROJ-14904'), 'the task\'s worktree, named by its key');
   assert.match(devS.branch, /PROJ-14904/);
-  const rev = (await call({ subagent_type: 'java-reviewer', workspace: 'сервис', prompt: 'проверь #done ок' })).body;
+  const reviewed = await call({ subagent_type: 'java-reviewer', workspace: 'сервис', prompt: 'проверь #done ок' });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  const rev = reviewed.body;
   assert.equal(path.resolve((await state()).sessions.find((s) => s.id === rev.sessionId).cwd), path.resolve(devS.cwd), 'the reviewer reads the same worktree');
   const linked = (await state()).tasks.find((t) => t.id === task.id).worktrees;
   assert.deepEqual(linked.map((w) => path.resolve(w.path)), [path.resolve(devS.cwd)], 'the task knows its worktree once');

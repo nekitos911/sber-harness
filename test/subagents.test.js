@@ -9,7 +9,7 @@ import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { parseProfile, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
-import { startTestServer, tmpDir, rmrf, waitFor, makeRepo } from './helpers.js';
+import { startTestServer, tmpDir, rmrf, waitFor, makeRepo, gitIn } from './helpers.js';
 
 const root = tmpDir();
 const agentsDir = path.join(root, 'agents');
@@ -50,22 +50,66 @@ test('independent chats in one tree reserve files atomically until the turn stop
   try {
     const resumed = await waitFor(() => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map(JSON.parse)
       .find((run) => run.env.HARNESS_SESSION_ID === second.id && run.argv.includes('--resume')));
-    assert.ok(resumed.argv[resumed.argv.indexOf('-p') + 1].includes(first.id));
+    assert.ok(!resumed.argv[resumed.argv.indexOf('-p') + 1].includes(first.id));
     const ids = [first.id, second.id];
     const results = await Promise.all(ids.map((id) => claim(id, ['shared.txt'])));
     assert.deepEqual(results.map((r) => r.body.ok).sort(), [false, true]);
     const owner = ids[results.findIndex((r) => r.body.ok)];
     const other = ids.find((id) => id !== owner);
+    const lease = (await state()).sessions.find(s => s.id === owner).mcpLease.id;
     assert.equal((await claim(owner, ['./shared.txt'])).body.ok, true);
-    assert.deepEqual((await claim(other, ['free.txt', './shared.txt'])).body, { ok: false, owner, file: './shared.txt' });
+    assert.deepEqual((await claim(other, ['free.txt', './shared.txt'])).body, { ok: false, kind: 'physical_collision', file: 'shared.txt' });
     assert.equal((await claim(owner, ['free.txt'])).body.ok, true);
     const peers = (await call(other, 'worktree_peers')).body.peers;
-    assert.deepEqual(peers.find((s) => s.id === owner).files, ['shared.txt', 'free.txt']);
+    assert.ok(!peers.some((s) => s.id === owner));
     assert.equal((await claim(other, ['../outside'])).status, 400);
     await h.api('POST', '/api/sessions/' + owner + '/stop');
     await waitFor(async () => (await claim(other, ['shared.txt'])).body.ok);
+    const stale = await h.api('POST', '/api/agent/worktree_claim', { paths: ['shared.txt'] }, {
+      'x-harness-session': owner, 'x-harness-token': deriveMcpToken(h.srv.token, owner, lease),
+    });
+    assert.ok([401, 403, 409].includes(stale.status), JSON.stringify(stale.body));
+    const renewed = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).writeClaims;
+    assert.deepEqual(renewed[other].paths, ['shared.txt']);
+    assert.equal(renewed[owner], undefined);
   } finally {
     for (const id of [first.id, second.id]) await h.api('POST', '/api/sessions/' + id + '/stop');
+  }
+});
+
+test('claims use physical paths and repository identity across Windows aliases and linked Git checkouts', async () => {
+  const first = makeRepo(path.join(root, 'first', 'same-name'));
+  const unrelated = makeRepo(path.join(root, 'second', 'same-name'));
+  const linked = path.join(root, 'linked');
+  gitIn(first, 'worktree', 'add', '-qb', 'different-checkout-branch', linked);
+  fs.mkdirSync(path.join(first, 'src'));
+  fs.symlinkSync(path.join(first, 'src'), path.join(first, 'src-alias'), 'junction');
+  fs.symlinkSync(unrelated, path.join(first, 'outside'), 'junction');
+  const actors = [];
+  const claim = (s, ...paths) => h.api('POST', '/api/agent/worktree_claim', { paths }, { 'x-harness-session': s.id });
+  try {
+    for (const cwd of [first, first, linked, unrelated]) {
+      const { body } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#silent' });
+      actors.push(body);
+    }
+    const [a, b, c, d] = actors;
+    await waitFor(async () => actors.every(s => s.id) && (await state()).sessions.filter(s => actors.some(actor => actor.id === s.id) && s.status === 'running').length === 4);
+    assert.equal((await claim(a, 'src-alias')).body.ok, true);
+    assert.deepEqual((await claim(b, 'free', 'src\\child')).body, { ok: false, kind: 'physical_collision', file: 'src/child' });
+    assert.equal((await claim(a, 'free')).body.ok, true);
+    assert.equal((await claim(a, 'outside/new')).status, 400);
+    const result = await claim(c, 'src/child');
+    assert.deepEqual(result.body, { ok: true, warnings: [{ kind: 'path_overlap', relation: 'unknown', file: 'src/child' }] });
+    assert.deepEqual((await claim(d, 'src/child')).body, { ok: true });
+    const rows = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).writeClaims;
+    assert.equal(rows[a.id].repo, rows[c.id].repo);
+    assert.notEqual(rows[a.id].tree, rows[c.id].tree);
+    assert.notEqual(rows[a.id].repo, rows[d.id].repo);
+    assert.equal(rows[a.id].base, gitIn(first, 'rev-parse', 'HEAD'));
+    assert.deepEqual(rows[a.id].paths, ['src', 'free']);
+    assert.equal(rows[b.id], undefined);
+  } finally {
+    for (const s of actors) await h.api('POST', '/api/sessions/' + s.id + '/stop');
   }
 });
 

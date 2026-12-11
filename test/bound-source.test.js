@@ -249,6 +249,48 @@ test('document reads select an existing scoped read and keep reviewer exclusions
   assert.deepEqual(f.getCalls().map(entry => entry.tool), ['docs_fetch_exact', 'docs_fetch_exact']);
 });
 
+test('automatic exact read tries an authorized alternative after an optional MCP capability is absent', async (t) => {
+  const f = await setup(t);
+  const { config } = f.srv;
+  const requests = [];
+  const endpoint = http.createServer(async (req, res) => {
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw);
+    requests.push(request.method);
+    if (request.id == null) return res.writeHead(202).end();
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      jsonrpc: '2.0', id: request.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } },
+    }));
+  });
+  await new Promise((resolve) => endpoint.listen(0, '127.0.0.1', resolve));
+  t.after(() => { endpoint.close(); endpoint.closeAllConnections(); });
+  const url = 'http://127.0.0.1:' + endpoint.address().port + '/mcp';
+  config.mcpServers.optional = { transport: 'http', url };
+  config.integrations.documentReaders = [];
+  const reader = JSON.parse(fs.readFileSync(path.join(f.root, 'user-settings.json'), 'utf8')).mcpServers.reader;
+  const scope = { enabled: true, roles: ['worker'], profiles: ['fixture'], workspaces: ['w_fixture'], urlPrefix: 'https://docs.example.invalid/specs/' };
+  config.integrations.scopedOperations = [
+    { ...scope, id: 'resource-first', mode: 'resource', server: 'optional',
+      connection: { transport: 'http', url, credentialScope: 'optional', readOnlyPrincipal: true } },
+    { ...scope, id: 'safe-read', mode: 'read', server: 'reader', tool: 'docs_fetch_exact', urlArg: 'pageUrl',
+      connection: { transport: 'stdio', command: reader.command, args: reader.args, credentialScope: 'reader' } },
+  ];
+  const token = await f.auth();
+  const explicit = await f.call(f.analyst.id, 'workflow_read_source', { kind: 'operation', operation: 'resource-first', address: doc }, token);
+  assert.equal(explicit.body.status, 'unavailable');
+  assert.deepEqual(f.getCalls(), []);
+  const automatic = await f.read(f.analyst.id, 'document', doc, token);
+  assert.equal(automatic.body.status, 'read', JSON.stringify(automatic.body));
+  assert.equal(automatic.body.operation, 'safe-read');
+  assert.ok(requests.includes('initialize'));
+  assert.deepEqual(f.getCalls().map(({ tool, args }) => [tool, args]), [['docs_fetch_exact', { pageUrl: doc }]]);
+  config.orchestration.mcpRoleExclude.worker.push('reader');
+  assert.equal((await f.read(f.analyst.id, 'document', doc, token)).body.status, 'unavailable');
+  assert.equal(f.getCalls().length, 1);
+});
+
 test('scoped grants read and verify through the same broker with fixed arguments and observed results', async (t) => {
   const f = await setup(t);
   const config = f.srv.config;

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { History, Play } from 'lucide-react'
-import { api, errorText, tryApi } from '../api'
+import { History } from 'lucide-react'
+import { api, errorText, qs, tryApi } from '../api'
 import { closeTab, tabKey, type Tab } from '../store'
 import { adoptSession } from '../lib/actions'
-import { loadHistory } from '../lib/history'
+import { loadHistory, useHistory } from '../lib/history'
+import { basename, fullTime } from '../lib/format'
+import { historyTitle } from '../lib/historyTitle'
 import type { Message, Session } from '../types'
 import { Skeleton } from '../components/bits'
 import { Button } from '../components/ui'
@@ -12,26 +14,28 @@ import { buildItems, ToolRun, TurnFiles } from '../components/chat/Turn'
 
 type HistoryTab = Extract<Tab, { kind: 'history' }>
 
-/** A chat the CLI recorded outside the harness: read-only, rendered like a live one; «Продолжить в harness» resumes it. */
+/** A recording from the CLI that can be imported without taking ownership. */
 export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) {
   const [messages, setMessages] = useState<Message[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     let live = true
-    api<Message[]>('GET', `/history/${encodeURIComponent(tab.agent)}/${encodeURIComponent(tab.id)}/messages`)
+    api<Message[]>('GET', `/history/${encodeURIComponent(tab.agent)}/${encodeURIComponent(tab.id)}/messages${qs({ cwd: tab.cwd })}`)
       .then((m) => { if (live) setMessages(Array.isArray(m) ? m : []) }, (e) => { if (live) setError(errorText(e)) })
     return () => { live = false }
-  }, [tab.agent, tab.id])
+  }, [tab.agent, tab.id, tab.cwd])
+  const record = useHistory(tab.cwd)?.find(h => h.id === tab.id && h.agent === tab.agent)
+  const date = record?.updatedAt ?? record?.startedAt
   const items = useMemo(() => buildItems(messages ?? [], null, null), [messages])
 
-  const resume = async () => {
+  const importRecord = async () => {
     setBusy(true)
     const s = await tryApi<Session>('POST', `/history/${encodeURIComponent(tab.agent)}/${encodeURIComponent(tab.id)}/continue`, { cwd: tab.cwd })
     setBusy(false)
     if (!s) return
     loadHistory(tab.cwd, true)
-    adoptSession(s) // the linked live chat opens next to this tab
+    adoptSession(s)
     closeTab(owner, tabKey(tab))
   }
 
@@ -39,12 +43,16 @@ export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) 
     <div className="chat history-view">
       <header className="chat-head">
         <History aria-hidden className="st" />
-        <span className="chat-title ellipsis">История: {tab.title || tab.id}</span>
+        <span className="chat-title ellipsis">{historyTitle(record?.title || tab.title, tab.id, record?.file)}</span>
       </header>
       <div className="history-banner" role="note">
-        <span>Сессия из CLI, только для чтения.</span>
+        <div><strong>{basename(tab.cwd)}</strong>{record?.model && ` · ${record.model}`}{date != null && ` · ${fullTime(date)}`}
+          <div>Запись CLI · только чтение</div>
+          <details className="history-details"><summary>Технические сведения</summary><code>{tab.id}</code></details>
+        </div>
         <span className="grow" />
-        <Button variant="primary" size="sm" icon={<Play />} busy={busy} onClick={() => void resume()}>Продолжить в harness</Button>
+        {record?.raw ? <span>Формат доступен только для просмотра</span> :
+          <Button variant="primary" size="sm" busy={busy} disabled={!record} onClick={() => void importRecord()}>Импортировать историю</Button>}
       </div>
       <div className="chat-scroll">
         <div className="chat-col">

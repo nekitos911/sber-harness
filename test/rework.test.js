@@ -28,6 +28,12 @@ const state = async () => (await h.api('GET', '/api/state')).body;
 const session = async (id) => (await state()).sessions.find((s) => s.id === id);
 const runs = (sid) => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.env.HARNESS_SESSION_ID === sid);
 const promptOf = (run) => run.argv[run.argv.indexOf('-p') + 1];
+function assertReworkPrompt(run, expected) {
+  const [text, workspace, ...unexpected] = promptOf(run).split('\n\n');
+  assert.equal(text, expected);
+  assert.match(workspace, /^\[harness\] Текущая самостоятельность: independent\..+workspace_ops\.$/);
+  assert.deepEqual(unexpected, []);
+}
 const idle = (id) => waitFor(async () => (await session(id))?.status === 'idle', { what: `${id} idle` });
 
 test('rework into the idle worker: same session, --resume, the rendered prompt (special characters kept as typed)', async () => {
@@ -42,7 +48,7 @@ test('rework into the idle worker: same session, --resume, the rendered prompt (
   await waitFor(() => runs(w.id).length === 2, { what: 'rework turn' });
   const [, second] = runs(w.id);
   assert.ok(second.argv.includes('--resume'), 'continues the CLI session');
-  assert.equal(promptOf(second), `${task.id} Лимиты: нужны правки: ${notes}`);
+  assertReworkPrompt(second, `${task.id} Лимиты: нужны правки: ${notes}`);
   const t = (await state()).tasks.find((x) => x.id === task.id);
   assert.equal(t.status, 'in_progress');
   assert.ok(t.log.some((l) => l.text === `Доработка: ${notes}`), JSON.stringify(t.log.map((l) => l.text)));
@@ -52,7 +58,7 @@ test('rework into the idle worker: same session, --resume, the rendered prompt (
   await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: '/full-task {taskUrl} Задача готова, но нужны правки: {notes}' } } });
   await h.api('POST', `/api/tasks/${task.id}/rework`, { notes: 'ещё тест' });
   await waitFor(() => runs(w.id).length === 3, { what: 'second rework turn' });
-  assert.equal(promptOf(runs(w.id)[2]), `${task.id} Задача готова, но нужны правки: ещё тест`);
+  assertReworkPrompt(runs(w.id)[2], `${task.id} Задача готова, но нужны правки: ещё тест`);
   assert.equal((await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: 'без заметок' } } })).status, 400);
   await h.api('PUT', '/api/settings', { agents: { mock: { reworkPromptTemplate: null } } });
   await idle(w.id);

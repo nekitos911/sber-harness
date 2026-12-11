@@ -5,6 +5,11 @@ const norm = (list: (ModelEntry | string)[] | null | undefined): ModelEntry[] =>
   (Array.isArray(list) ? list : []).map((m) => (typeof m === 'string' ? { id: m } : m)).filter((m) => m && typeof m.id === 'string' && m.id)
 
 const windowSuffix = /-\d+[km]$/i
+export function compactModelName(id: string, catalog: readonly ModelEntry[]) {
+  const display = (wire: string) => wire.replace(windowSuffix, '').replace(/[-_]\d{4,8}$/, '').replace(/[-_]+/g, ' ').trim() || wire
+  const name = display(id)
+  return catalog.some(m => m.id !== id && (m.label || display(m.id)).toLowerCase() === name.toLowerCase()) ? id : name
+}
 export function catalogModel(id: string | null | undefined, catalog: readonly ModelEntry[]): ModelEntry | undefined {
   if (!id) return
   const key = id.toLowerCase()

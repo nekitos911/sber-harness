@@ -60,7 +60,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
               {projects.map((w) => (
                 <Checkbox key={w.id} checked={!p.hiddenProjects.includes(w.id)}
                   onChange={(v) => setSbPrefs({ hiddenProjects: v ? p.hiddenProjects.filter((x) => x !== w.id) : [...p.hiddenProjects, w.id] })}>
-                  {w.name}
+                  {p.projectNames[w.id] || w.name}
                 </Checkbox>
               ))}
             </div>
@@ -76,6 +76,9 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
           {FILTERS.map(([k, label]) => <SwitchRow key={k} label={label} checked={!!p[k]} onChange={toggle(k)} />)}
           <p className="sbp-hint">Чаты, которые ждут вас, видны всегда: в разделе «Ждут вас».</p>
           <div className="sbp-sec">Группировка и порядок</div>
+          <div className="sbp-seg"><Segmented size="sm" label="Представление чатов" value={p.teamView ? 'teams' : 'places'}
+            options={[{ value: 'places', label: 'Рабочие места' }, { value: 'teams', label: 'Команды' }]}
+            onChange={mode => setSbPrefs({ teamView: mode === 'teams' })} /></div>
           <div className="sbp-seg">
             <Segmented size="sm" label="Группировать по" value={p.group} onChange={(group) => setSbPrefs({ group })}
               options={[{ value: 'none', label: 'Нет' }, { value: 'status', label: 'Статус' }, { value: 'pr', label: 'PR' }, { value: 'project', label: 'Проект' }]} />
@@ -94,7 +97,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
             <RadioList label="Вид карточек" options={[["compact", "Компактно"], ["detailed", "Подробно"]]} value={p.cards} onChange={(cards) => setSbPrefs({ cards })} />
             <div className="sbp-div" />
             <SwitchRow label="Строка действия" checked={p.showAction} onChange={toggle('showAction')} />
-            <SwitchRow label="Модель" checked={p.showModel} onChange={toggle('showModel')} />
+            <SwitchRow label="Модель в подсказке" checked={p.showModel} onChange={toggle('showModel')} />
             <SwitchRow label="Время" checked={p.showTime} onChange={toggle('showTime')} />
           </Sub>
           {repos.length > 0 && <>
@@ -104,7 +107,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
                 const extra = worktrees[w.id]?.filter((x) => !x.main).length
                 return (
                   <button key={w.id} type="button" className="sbp-row" onClick={() => { close(); openDialog({ kind: 'wt-cleanup', workspaceId: w.id }) }}>
-                    <span className="grow">{w.name}</span>
+                    <span className="grow">{p.projectNames[w.id] || w.name}</span>
                     {extra !== undefined && <span className="muted">{extra}</span>}
                   </button>
                 )
@@ -113,7 +116,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
             </Sub>
           </>}
           <div className="sbp-foot">
-            <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder })}>Сбросить</Button>
+            <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames })}>Сбросить</Button>
           </div>
         </div>
       </Popover>}

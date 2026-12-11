@@ -70,6 +70,11 @@ test('доступность каталога совпадает с настро
   const shared = limited.body.extensions.mcp.find(row => row.name === 'shared' && row.catalogScope === 'agent');
   assert.equal(shared.available, false);
   assert.match(shared.reason, /режимом сессии/);
+  const seen = await h.api('POST', '/api/agent/inspect_context', { mcp_query: 'shared' }, { 'x-harness-session': plan.body.id });
+  assert.equal(seen.status, 200, JSON.stringify(seen.body));
+  assert.ok(seen.body.facilities.mcp.length > 0);
+  assert.ok(seen.body.facilities.mcp.every((row) => row.name === 'shared' && row.configured && !row.direct && !row.deferred && row.reported === null));
+  assert.doesNotMatch(JSON.stringify(seen.body.facilities), /127\.0\.0\.1|fixture-only/);
 });
 
 test('каталог читает настройки выбранного проекта без запуска CLI и отделяет одноимённые MCP', async (t) => {

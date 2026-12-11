@@ -101,6 +101,7 @@ async function prompt({ sessionId, prompt: parts }) {
     const result = rawInput.command ? { status: 'completed', rawOutput: { type: 'shell_result', version: 1,
       exitCode: outcome === 'failed' ? 1 : 0, output: outcome } } : { status: outcome, rawOutput: outcome };
     update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, ...result });
+    say(sessionId, 'Fixture model summary after the mutation result.');
     return { stopReason: 'end_turn' };
   }
   if (/#sandboxinfra(?:-frame)?\b/.test(text)) {
@@ -242,7 +243,7 @@ const handlers = {
     const delay = Number(process.env.MOCK_ACP_INIT_DELAY_MS);
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     clientFs = !!params?.clientCapabilities?.fs?.readTextFile;
-    return { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] };
+    return { protocolVersion: 1, agentCapabilities: { loadSession: process.env.MOCK_ACP_NO_LOAD !== '1' }, authMethods: [] };
   },
   'session/new': (params) => {
     const status = Number(process.env.MOCK_ACP_NEW_HTTP_STATUS);

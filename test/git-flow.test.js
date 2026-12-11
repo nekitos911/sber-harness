@@ -179,8 +179,10 @@ test('ports: clean cherry-pick and conflict that starts a resolver worker', asyn
   const startTask = async (title, file, content) => {
     const t = (await h.api('POST', '/api/tasks', { title, workspaceId: wsA.id, targets: ['develop', 'release-1'] })).body;
     const s = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
+    await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find(row => row.id === s.id)?.status !== 'running');
     fs.writeFileSync(path.join(s.cwd, file), content);
-    const saved = await h.api('POST', '/api/git/commit', { cwd: s.cwd, message: `${t.id}: ${title}` });
+    const { body: preview } = await h.api('POST', '/api/git/commit-preview', { cwd: s.cwd });
+    const saved = await h.api('POST', '/api/git/commit', { cwd: s.cwd, message: `${t.id}: ${title}`, paths: [file], snapshot: preview.snapshot });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
     return t;
   };

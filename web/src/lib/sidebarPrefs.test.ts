@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/sidebarPrefs.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_PREFS, compareChats, compareRows, filteredOut, hidesSomething, isDefault, keepOrder, loadPrefs, moveTo, orderProjects, prGroup, staleChat, statusGroup, turnStarts } from './sidebarPrefs.ts'
+import { DEFAULT_PREFS, compareChats, compareRows, filteredOut, hidesSomething, isDefault, keepOrder, loadPrefs, matchesProject, moveTo, orderProjects, prGroup, staleChat, statusGroup, turnStarts } from './sidebarPrefs.ts'
 
 const wt = { main: false, detached: false, sleeping: false, createdBy: 'user', empty: false }
 
@@ -29,7 +29,7 @@ test('status and PR groups', () => {
   assert.equal(statusGroup(['running', 'waiting_permission'], false, false), 'attention')
   assert.equal(statusGroup(['idle'], true, false), 'error')
   assert.equal(statusGroup(['running', 'idle'], false, false), 'busy')
-  assert.equal(statusGroup(['done', 'done'], false, false), 'done')
+  assert.equal(statusGroup(['done', 'done'], false, false), 'idle')
   assert.equal(statusGroup([], false, true), 'done')
   assert.equal(statusGroup([], false, false), 'idle')
   assert.equal(prGroup(null), 'none')
@@ -135,4 +135,10 @@ test('an empty project is discoverable by name or full path', async () => {
   assert.equal(matchesProject(project, ' search service '), true)
   assert.equal(matchesProject(project, 'workspace/service'), true)
   assert.equal(matchesProject(project, 'unrelated'), false)
+})
+
+
+test('local display name and technical repository name are both searchable', () => {
+  const repo = { name: 'payments-platform-service', path: 'D:/Dev/Платежи' }
+  for (const q of ['Лимиты', 'payments-platform', 'Платежи']) assert.ok(matchesProject(repo, q, 'Лимиты'))
 })

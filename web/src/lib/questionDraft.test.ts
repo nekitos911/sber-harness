@@ -26,3 +26,12 @@ test('batch draft restores its step, text and choices, filtering a changed choic
   assert.match(formatQuestionAnswers(parts, ['B', '']), /2\. «Second» — пропущен/)
   assert.equal(formatQuestionAnswers(parts.slice(0, 1), ['B']), 'B')
 })
+
+test('stored batch answers recover selections and preserve ambiguous raw text', async () => {
+  const { formatQuestionAnswers, readQuestionAnswers } = await import('./questionDraft.ts')
+  const parts = [{ text: 'Что?', options: [] }, { text: 'Как?', options: [] }]
+  const answer = formatQuestionAnswers(parts, ['Первый', 'Строка 1\nСтрока 2'])
+  assert.deepEqual(readQuestionAnswers(parts, answer), ['Первый', 'Строка 1\nСтрока 2'])
+  assert.equal(readQuestionAnswers(parts, answer + '\n2. «Как?» — Неоднозначно'), null)
+  assert.equal(readQuestionAnswers(parts, 'Ответы записаны в старом формате'), null)
+})

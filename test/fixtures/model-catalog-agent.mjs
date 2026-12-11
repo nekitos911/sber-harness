@@ -14,9 +14,10 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
     const { id, method, params } = JSON.parse(line);
     if (id == null) continue;
     const reply = (result) => send({ jsonrpc: '2.0', id, result });
-    const fail = (message) => send({ jsonrpc: '2.0', id, error: { code: 400, message } });
+    const fail = (message, code = 400, data) => send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } });
     const snapshot = state();
-    log({ method, pid: process.pid, model: params?.modelId, argvModel: option('--model'), snapshot: snapshot.models });
+    log({ method, pid: process.pid, model: params?.modelId ?? sessions.get(params?.sessionId), argvModel: option('--model'), snapshot: snapshot.models, at: Date.now(),
+      ...(method === 'session/prompt' ? { prompt: params.prompt.map(item => item.text).join('') } : {}) });
     if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
     else if (method === 'session/new' || method === 'session/load') {
       if (snapshot.newGate && method === 'session/new') {
@@ -38,6 +39,13 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
       const model = sessions.get(params.sessionId);
       if (!snapshot.models.includes(model)) {
         fail('Model is not present in the current backend catalogue');
+        continue;
+      }
+      const refusal = snapshot.refusals?.[model];
+      if (refusal) {
+        if (refusal.effect) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'fixture-mutation', title: 'Update the working tree', kind: 'edit', status: 'in_progress' } } });
+        fail(refusal.message, 429, { status: 429, headers: { 'Retry-After': refusal.retryAfter ?? '0' } });
         continue;
       }
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,

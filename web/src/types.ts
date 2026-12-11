@@ -127,29 +127,44 @@ export interface WorktreeMeta {
 }
 /** Newer servers enrich the list with git/task/session facts (for the context menu and cleanup). */
 export interface Worktree {
+  generatedLabel?: string
   path: string; branch: string | null; head: string; main: boolean
   dirty?: number; ahead?: number; taskId?: string | null; taskStatus?: TaskStatus | null
   pr?: { state: 'open' | 'merged' | 'declined'; url: string } | null
   sessions?: number; running?: number; lastActivityAt?: number | null; meta?: WorktreeMeta
   createdBy?: 'user' | 'agent' | 'external'; detached?: boolean
   orphan?: boolean // a folder left after a removal that failed part-way (git no longer lists it)
+  available?: boolean // false when the checkout cannot be inspected; it can still be registered in Git
 }
 
 export type SessionKind = 'chat' | 'terminal'
 export type SessionStatus = 'idle' | 'running' | 'stopped' | 'done' | 'failed' | 'exited' | 'error'
 export type SessionRole = 'solo' | 'coordinator' | 'worker' | 'reviewer' | 'subagent'
 
+export type PlanTarget = { taskId: string; workspaceId: string | null; externalId: string | null }
 export interface SessionPlan {
+  targets?: PlanTarget[]
   id: string
+  settledAt?: number | null
+  owner?: string
   revision: number
   nodes: {
     id: string
     goal: string
-    state: 'pending' | 'dispatching' | 'running' | 'verifying' | 'accepted' | 'blocked' | 'failed' | 'cancelled'
+    state: 'pending' | 'dispatching' | 'running' | 'verifying' | 'accepted' | 'blocked' | 'failed' | 'cancelled' | 'recovering'
     sessionId?: string
+    waitReason?: 'slot' | 'dependency' | 'writer' | 'clarification' | 'admission'
+    attemptRevision?: number
+    evidence?: { summary?: string }
+    unknown?: boolean
     reason?: string
     integrationPath?: string
+    integrationOutcome?: { kind: 'merged' | 'identical_edits' | 'text_conflict' | 'checks_failed' | 'verified' | 'unknown';
+      paths?: string[]; conflicts?: string[]; repairSessionId?: string }
     workspace?: string
+    workspaceId?: string
+    taskId?: string | null
+    dependencies?: string[]
   }[]
 }
 
@@ -164,9 +179,11 @@ export interface ResumeChoice {
 }
 
 export interface Session {
+  ownership?: { state: 'harness' | 'external_active' | 'external_idle' | 'unknown' | 'handoff'; provider: string;
+    externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
   routingId?: string | null
   transport?: 'headless' | 'acp'
-  workRoute?: { state: string; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
+  workRoute?: { workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
     profile: 'FAST' | 'STANDARD' | 'STRICT'
@@ -181,7 +198,9 @@ export interface Session {
     documentationAlternative?: { kind: 'markdown'; prompt: string; example: string }
     missingResource?: 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
   }
+  planTitleAuto?: boolean
   orchestrationPlan?: SessionPlan
+  plan?: { planId: string; nodeId: string; attemptId: string; revision: number; access: 'read' | 'write' }
   pendingPlanQuestions?: string[]
   delegateReadApprovals?: boolean
   delegatedPermissionId?: string | null
@@ -203,6 +222,7 @@ export interface Session {
   /** waits for a start slot of its agent: its place in that line (server/sessions.js spawnSlot) */
   startWait?: number
   executionQueued?: boolean
+  acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null }
   sandboxBlocked?: boolean
   sandboxFailure?: 'startup' | 'operation'
   /** while it starts: the last line the agent wrote to stderr since this start (what the start waits for) */
@@ -211,6 +231,7 @@ export interface Session {
   startFailStreak?: number
   revive?: { due?: number | null; count?: number; gaveUp?: boolean } | null
   continuedTo?: string
+  userInputRestriction?: string | null
   continuityRootId?: string
   acpRecovery?: {
     state: 'required' | 'running' | 'exhausted'
@@ -220,6 +241,10 @@ export interface Session {
     detail?: string | null
   } | null
   stopping?: boolean
+  startRetryReason?: 'settings_busy' | null
+  startRetryLimit?: number | null
+  startRetryCount?: number
+  startBlocked?: string | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
   lastEventAt?: number | null // last stdout event of the current turn (newer servers)
@@ -228,23 +253,30 @@ export interface Session {
   warm?: boolean // ACP sessions only: the process is loaded (false = unloaded after idling)
   origin?: 'cli' | null // adopted from the GigaCode CLI history: an ordinary chat, its first message continues that session
   // the context after the last turn; lastTurn = that turn's own usage (older drafts sent input/output/cached flat)
-  context?: { tokens: number; at?: number; lastTurn?: { input?: number; output?: number; cacheRead?: number } | null; input?: number; output?: number; cached?: number } | null
+  context?: { tokens: number; at?: number; model?: string | null; lastTurn?: { input?: number; output?: number; cacheRead?: number } | null; input?: number; output?: number; cached?: number } | null
   contextLimit?: number | null // the model's window
+  contextWindow?: (ContextWindow & { model: string }) | null
+  contextMatchesWindow?: boolean
+  contextGauge?: ContextGauge
   background?: boolean // a built-in sub-agent started with run_in_background: settled by its own output file, not by its parent's turn
   cliModel?: string | null // the model the CLI reported at the turn start (when the chat uses the default)
+  modelSelection?: { grade?: string | null; requested?: string | null; primary?: string | null; chosen?: string | null; reason?: string | null }
   cliImportedAt?: number | null // an adopted CLI chat the harness continued (null: untouched history)
   mcpRestart?: string | null
   harnessLink?: { state: 'connected' | 'unavailable' | 'unverifiable'; reason: string }
   workerLiveness?: { state: 'verified_running' | 'settled' | 'lost' | 'unverifiable'; reason: string; attemptId: string } | null
-  mcpStatus?: { name: string; status: string }[] // MCP servers as the CLI reported them at the turn's start
+  mcpStatus?: { name: string; status: string; observedAt?: number; listed?: string[]; used?: string[] }[]
   bgShells?: string[] // ids of its messages whose background shell command still runs (the harness watches them)
   effectiveApprovalMode?: string | null // what the CLI really runs with (e.g. auto → auto-edit)
+  autonomy?: 'consult' | 'independent' | 'no_questions'
+  readOnly?: boolean
   approvalPolicy?: { scope: 'session' | 'restricted' | 'delegated'; requested: string | null; mode: string | null; options: string[] }
   system?: boolean // harness-internal (login terminal, discovery…): shown only under «Служебное»
   persistent?: boolean // a child that is a full participant (e.g. an orchestrator in another worktree): never folded or auto-archived
   ephemeral?: boolean // a helper run by mcp__harness__agent / worker_run: its result goes back to the agent that called it
   report?: { status: string; summary?: string; at: number } | null // a helper's result: done | failed | no_report (its turn ended without worker_done) | stopped | timeout
   worktreePath?: string | null // the worktree root the session runs in (its cwd may be a subfolder)
+  worktreeKind?: 'main' | 'linked' | null
   allowedTools?: string[] // tool patterns allowed for this chat (e.g. run_shell_command(git))
   openQuestionCount?: number
   openQuestionRefs?: { sessionId: string; questionId: string; turn: number }[]
@@ -259,6 +291,7 @@ export interface Session {
   finishedAt?: number | null // its last turn ended (newer servers); later than dismissedAt = the answer not looked at yet
   virtual?: boolean // a built-in sub-agent of the parent's stream: read-only chat // newer servers: 'starting' = process up, no event yet (cold start)
   externalSessionId: string | null
+  turnStartedAt?: number
   turnCount?: number
   promptSuggestion?: { turn: number; promptId: string; text: string; model: string | null }
   settingsPath: string | null
@@ -327,6 +360,7 @@ export interface AgentMessage {
 }
 
 export interface Message {
+  planTasks?: { id: string; title: string }[]
   systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission'
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
@@ -350,8 +384,8 @@ export interface Message {
   runInfo?: { cliMode: string | null; sandbox?: string | null }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; source?: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; resolved?: string | null } | null
-  permission?: { id: string; tool: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; answered?: boolean; pattern?: string | null } | null
+  question?: { id: string; source?: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
+  permission?: { id: string; tool: string; name?: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; resolvedAt?: number; resolvedBy?: string; answered?: boolean; pattern?: string | null } | null
 }
 
 export type NotificationKind = 'question' | 'permission' | 'recovery' | 'done' | 'failed' | 'escalation' | 'info' | 'error'
@@ -375,7 +409,38 @@ export interface Notification {
 }
 
 /** A model in an agent's catalog (config may give a plain string; servers normalize it to {id}). */
-export interface ModelEntry { id: string; label?: string; context?: string; description?: string; available?: boolean | null }
+export interface ContextGauge {
+  used: number | null
+  limit: number | null
+  limitDisplay?: string | null
+  basis: 'auto' | 'effective' | null
+  remaining: number | null
+  percent: number | null
+  level: 'unknown' | 'safe' | 'warn' | 'auto' | 'hard'
+  estimated: boolean
+}
+
+export interface ContextWindow {
+  limit: number
+  nominal?: number | null
+  effective?: number | null
+  reserve?: number | null
+  thresholds?: { warn?: number | null; auto?: number | null; hard?: number | null } | null
+  tier?: string | null
+  policyScope?: 'active' | 'estimate' | 'unknown' | null
+  policyPrecision?: 'exact' | 'approximate' | null
+  policyAt?: number
+  policyStale?: boolean
+  displays?: Partial<Record<'nominal' | 'effective' | 'reserve' | 'warn' | 'auto' | 'hard', string>>
+  precision: 'exact' | 'approximate'
+  source: 'context-command' | 'catalogue' | 'catalogue-label' | 'configured' | 'global-fallback'
+  detail?: boolean
+  at?: number
+  stale?: boolean
+}
+export interface ModelEntry { id: string; label?: string; context?: string; contextWindow?: ContextWindow; description?: string; available?: boolean | null
+  load?: { level: 'low' | 'elevated' | 'high' | 'unknown'; source: string | null; at: number | null; expiresAt: number | null } | null
+}
 
 export interface ModelCatalogChange {
   id: string
@@ -467,7 +532,19 @@ export interface Integrations {
   tasksSyncing?: boolean
 }
 
+export interface ExecutionBudget {
+  usedSlots: number
+  waitReasons: Record<string, 'slot' | 'build' | 'memory' | 'paused' | 'provider'>
+  activeWorkers: number
+  activeOperations: number
+  activeBuilds: number
+  executionQueued: number
+  waitingForBuild: number
+  waitingForMemory: number
+}
+
 export interface AppState {
+  executionBudget?: ExecutionBudget
   defaultProjectsDir?: string
   cursor?: number
   tasks: Task[]
@@ -506,6 +583,7 @@ export interface SubAgent {
 export type Grade = 'default' | 'fast' | 'strong' | 'review' | 'explore'
 
 export interface AgentSettings {
+  contextFallbackTokens?: number | null
   sandboxBroken?: { at: number; error: string } | null
   approvalMode: string | null
   approvalModes: string[]
@@ -513,6 +591,7 @@ export interface AgentSettings {
   models?: (ModelEntry | string)[]
   model: string | null
   modelGrades: Partial<Record<Grade, string | null>>
+  modelGradeFallbacks?: Partial<Record<Grade, string[]>>
   allowedGrades: string[]
   taskPromptTemplate: string | null
   taskPromptPresets?: string[]
@@ -526,6 +605,8 @@ export interface AgentSettings {
   enabled?: boolean
   transport?: 'headless' | 'acp' // acp: one long-lived process with interactive permissions (feature acp)
   acpIdleMin?: number | null // ACP: unload an idle chat's process after N minutes (null = never)
+  acpMaxLoaded?: number
+  acpMaxWarm?: number
   mcpExclude?: string[] // MCP servers (from the CLI's own config) not started for harness sessions
   allowedTools?: string[] // tool patterns the CLI may run without asking, e.g. run_shell_command(git)
   autoSandbox?: 'workspace' | 'workspace-offline' | null // «Полный доступ» as real auto under the CLI sandbox (slower)
@@ -612,8 +693,8 @@ export interface Settings {
     via?: 'agent' | 'harness' // commit / push / PR through the agent (its hooks and skills run) or git from the harness
   }
   tasks: { refreshSec: number }
-  orchestration?: { strategy?: 'adaptive' | 'solo' | 'team'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
-    reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
+  orchestration?: { strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
+    reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings
   integrations?: {
     tasks?: { enabled?: boolean; space?: string | string[]; urlTemplate?: string; statusMap?: Record<string, string>; closedStatuses?: string[]; includeClosed?: boolean; onStartTransition?: string | null }
@@ -647,10 +728,12 @@ export interface FsEntry { name: string; path: string; dir: boolean; size: numbe
 export interface FsFile { path: string; content: string; size: number; binary: boolean; version?: string }
 
 export type ServerEvent =
+  | { t: 'setup.changed'; done: boolean; defaultAgent: string }
   | ({ t: 'agent.models'; agent: string } & ModelCatalogUpdate)
   | { t: 'tracker.sync'; status: Pick<Integrations, 'tasksCheckedAt' | 'tasksSyncing' | 'tasksProblem'> }
   | { t: 'task'; task: Task }
   | { t: 'task.del'; id: string }
+  | { t: 'execution.budget'; budget: ExecutionBudget }
   | { t: 'session'; session: Session }
   | { t: 'session.del'; id: string }
   | { t: 'msg'; sessionId: string; msg: Message }

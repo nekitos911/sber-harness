@@ -1,11 +1,11 @@
-import { memo, useState, type MouseEvent } from 'react'
-import { Bot, Check, Copy, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, PlugZap, TriangleAlert, X } from 'lucide-react'
-import { tryApi } from '../../api'
+import { memo, useRef, useState, type MouseEvent } from 'react'
+import { Bot, Check, Copy, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { openFile } from '../WorktreeMenu'
-import { basename, fullTime } from '../../lib/format'
+import { basename } from '../../lib/format'
 import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
-import { fileEdit, summarizeInput, type FileEdit } from '../../lib/toolcall'
+import { fileEdit, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
@@ -16,7 +16,7 @@ import { DiffLines } from '../DiffLines'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
-import { ThoughtBlock, Thumb, ToolStep } from './ToolSteps'
+import { BackgroundShellStep, ThoughtBlock, Thumb, ToolStep } from './ToolSteps'
 import { isImagePath, splitAttachments } from '../../lib/attachments'
 import { safeToolText, toolKind } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
@@ -26,6 +26,11 @@ import { hookDiagnostic } from '../../lib/hookDiagnostic'
 import { errorDiagnostic } from '../../lib/errorDiagnostic'
 import { ErrorDetails } from './ErrorDetails'
 import { HookFailure } from './HookFailure'
+import { CopyTextButton, MessageActions } from './MessageActions'
+import { TechnicalMessage } from './TechnicalMessage'
+import { coordinationNotice } from '../../lib/coordinationNotice'
+import { workerPlan } from '../../lib/workerName'
+import { deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
 
 /** `until`: for a thought, when it ended (null = still thinking); the thought shows how long it took. */
 export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count }: { m: Message; fresh?: boolean; until?: number | null; count?: number }) {
@@ -38,8 +43,11 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
         : <MessageBody m={m} launcher={launcher} />
   // Messages that arrive while the chat is open fade in; the loaded history does not replay.
   return (
-    <div className="msg-wrap" data-kind={m.kind} data-mid={m.id} data-enter={fresh || undefined}>
+    <div className="msg-wrap" data-kind={m.kind} data-bubble={m.kind === 'user' && (!m.from || m.from === 'user') || undefined}
+      data-service={m.from === 'harness' || undefined}
+      tabIndex={m.kind === 'user' || m.kind === 'assistant' ? -1 : undefined} data-mid={m.id} data-enter={fresh || undefined}>
       {body}
+      {m.kind === 'user' && !!m.options?.length && <MessageDelivery message={m} text={m.displayText ?? m.text} />}
     </div>
   )
 })
@@ -47,7 +55,8 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
 function MessageBody({ m, launcher }: { m: Message; launcher?: string | null }) {
   switch (m.kind) {
     case 'user': return <UserMessage m={m} />
-    case 'assistant': return <div className="msg msg-assistant"><Markdown text={m.text} contextCompactions /></div>
+    case 'assistant': return <><div className="msg msg-assistant"><Markdown text={m.text} contextCompactions /></div>
+      {m.text.trim() && <MessageActions at={m.at}><CopyTextButton text={m.text} /></MessageActions>}</>
     case 'thought': return <ThoughtBlock m={m} until={m.at} />
     case 'tool': return m.tool ? <ToolCard tool={m.tool} sessionId={m.sessionId} m={m} /> : null
     case 'error': {
@@ -89,10 +98,54 @@ function FileChip({ path, n }: { path: string; n: number }) {
   )
 }
 
+function MessageDelivery({ message: m, text, attachments = false }: { message: Message; text: string; attachments?: boolean }) {
+  const pending = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<{ state?: Message['deliveryState']; text?: string }>({})
+  const awaitingReceipt = m.deliveryState === 'dispatching' || m.deliveryState === 'queued' || m.deliveryState === 'unknown_delivery'
+  const state = awaitingReceipt ? result.state ?? m.deliveryState : m.deliveryState
+  const deliveryNote = awaitingReceipt ? result.text : undefined
+  const canCancel = !!m.clientMessageId && m.deliveryVia !== 'mcp' && (state === 'dispatching' || state === 'queued')
+  const canCheck = !!m.clientMessageId && (state === 'unknown_delivery' || !!deliveryNote && canCancel)
+  const act = async (cancel: boolean) => {
+    if (!m.clientMessageId || pending.current) return
+    pending.current = true
+    setBusy(true)
+    try {
+      const outcome = cancel ? await requestCancelDelivery(m.sessionId, m.clientMessageId)
+        : { response: await readDelivery(m.sessionId, m.clientMessageId), error: null }
+      const state = deliveryCancelled(outcome.response) ? 'cancelled' : outcome.response?.receipt?.state
+      setResult({ state, text: outcome.error ?? (state ? undefined : 'Квитанция пока недоступна.') })
+    } catch (e) { setResult({ text: errorText(e) }) }
+    finally { pending.current = false; setBusy(false) }
+  }
+  const labels = {
+    queued: 'Ожидает отправки',
+    dispatching: 'Ожидает подтверждения доставки',
+    cli_activity: 'Агент начал отвечать',
+    completed: m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
+    cancelled: 'Сообщение отменено до передачи',
+    unknown_delivery: 'Результат доставки неизвестен',
+  }
+  return <>
+    {(deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
+      {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
+    </div>}
+    <MessageActions at={m.at} status={state && labels[state]}>
+      {(text.trim() || attachments) && <CopyTextButton text={text.trim() ? text : m.displayText || m.text}
+        what={attachments ? text.trim() ? 'текст без вложений' : 'ссылки на вложения' : undefined}
+        label={attachments ? text.trim() ? 'Скопировать текст без вложений' : 'Скопировать ссылки на вложения' : undefined} />}
+      {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={busy} onClick={() => void act(true)} />}
+      {canCheck && <IconButton size="sm" label="Проверить квитанцию" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
+    </MessageActions>
+  </>
+}
+
 function UserMessage({ m }: { m: Message }) {
   const sender = useStore((s) => (m.from && m.from !== 'user' ? s.sessions.find((x) => x.id === m.from) : undefined))
   const fromOther = m.from && m.from !== 'user'
   const session = useStore((s) => s.sessions.find((x) => x.id === m.sessionId))
+  const plan = useStore(st => m.agentMessage?.subtype && session ? session.orchestrationPlan ?? workerPlan(session, st.sessions) : undefined)
   const cwd = session?.cwd ?? ''
   const pasted = showPastes(m.displayText ?? m.text)
   const { text: raw, paths } = splitAttachments(pasted.text)
@@ -100,32 +153,36 @@ function UserMessage({ m }: { m: Message }) {
   const fromHarness = m.from === 'harness'
   const clipOnly = pasted.refs.length === 1 && raw.trim() === '«Вставленный текст»'
   const text = clipOnly ? '' : fromHarness ? raw.replace(/^\s*\[harness\]\s*/, '').replace(/(\r?\n)\s*\[harness\]\s*/g, '$1') : raw
-  if (sender && !m.clientMessageId) {
-    const intent = m.teamIntent ?? (session?.parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
-    const label = { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
-    const preview = (text.match(/^## Задание\s*\n([^\n]+)/m)?.[1] || text.replace(/^\[harness\] Message from [^\n]*?:\s*/, '')).trim().split(/\r?\n/, 1)[0]
-    return <Disclosure className="team-message" label={`${label} от ${sender.title || sender.id}`}
-      summary={<><Bot aria-hidden /><strong>{label}</strong><span className="ellipsis">{preview}</span></>}
-      actions={<button type="button" className="team-sender" title="Открыть чат отправителя" onClick={() => openSession(sender.id)}>
-        {sender.title || sender.id}
-      </button>}>
+  if (fromOther && !fromHarness) {
+    const notice = coordinationNotice(m.agentMessage?.subtype, text)
+    const intent = m.teamIntent ?? (sender && session?.parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
+    const label = notice ? notice.label : m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :
+      { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
+    const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
+    const senderName = sender?.title || m.from
+    const preview = notice?.summary ?? (text.match(/^## Задание\s*\n([^\n]+)/m)?.[1] || text.replace(/^\[harness\] Message from [^\n]*?:\s*/, '')).trim().split(/\r?\n/, 1)[0]
+    return <><Disclosure className="team-message" label={`${label} от ${senderName}`}
+      summary={<><Bot aria-hidden /><strong>{m.agentMessage?.priority === 'important' ? 'Важно · ' : ''}{label}</strong><span className="ellipsis">{safeToolText(preview)}</span></>}
+      actions={sender ? <button type="button" className="team-sender" title={role + " · открыть чат отправителя"} onClick={() => openSession(sender.id)}>
+        {senderName}
+      </button> : <span className="muted">{senderName}</span>}>
       <div className="team-message-body">
-        <Markdown text={text} />
+        <p className="muted">{role} · {senderName}</p>
+        {notice ? <>
+          <p>{notice.summary}</p>{notice.detail && <p>{notice.detail}</p>}
+          {plan?.revision === notice.revision && plan.nodes.filter(n => n.sessionId && notice.nodeIds.includes(n.id)).map(n =>
+            <button type="button" className="link-btn" key={n.id} onClick={() => openSession(n.sessionId!)}>{n.goal}</button>)}
+          <details><summary>Технические подробности</summary><pre>{text}</pre></details>
+        </> : <Markdown text={text} />}
+        {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
         {paths.map((path, i) => <FileChip key={path} path={path} n={i + 1} />)}
         {m.command && <Disclosure summary={`Команда /${m.command.name}`}><Markdown text={m.command.text} /></Disclosure>}
       </div>
     </Disclosure>
+    <MessageDelivery message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
   }
   return (
-    <div className="msg msg-user" data-tip={fullTime(m.at)}>
-      {fromOther && (
-        <div className="msg-from">
-          {m.agentMessage?.priority === 'important' ? 'Важное сообщение от ' : 'от '}
-          {sender
-            ? <button type="button" className="chip" onClick={() => openSession(sender.id)}>{sender.title}</button>
-            : fromHarness ? <span className="chip">харнесса</span> : <span className="chip chip-mono">{m.from}</span>}
-        </div>
-      )}
+    <><div className={fromHarness ? 'msg msg-harness' : 'msg msg-user'}>
       {(paths.length > 0 || pasted.refs.length > 0) && (
         <div className="msg-atts" aria-label="Вложения">
           {pasted.refs.map((clip, i) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} number={pasted.refs.length > 1 ? i + 1 : undefined} />)}
@@ -134,22 +191,7 @@ function UserMessage({ m }: { m: Message }) {
             : <FileChip key={p} path={p} n={i + 1} />))}
         </div>
       )}
-      {text && (fromOther && text.split('\n').length > 12
-        ? <Disclosure className="msg-command" summary={<span className="muted">{text.split('\n').find((l) => l.trim())?.slice(0, 140)} · задание, {text.split('\n').length} строк</span>}>
-            <Markdown text={text} />
-          </Disclosure>
-        : <Markdown text={text} />)}
-      {m.deliveryState && (m.deliveryState !== 'completed' || m.deliveryVia === 'mcp') && <div className="msg-delivery muted" role="status">{{
-        queued: 'Ожидает отправки',
-        dispatching: m.deliveryVia === 'mcp' ? 'Ждём подтверждения доставки через инструмент Harness' : 'Передаём сообщение агенту',
-        cli_activity: 'Агент начал отвечать',
-        completed: m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
-        cancelled: 'Сообщение отменено до передачи',
-        unknown_delivery: 'Результат доставки неизвестен',
-      }[m.deliveryState]}</div>}
-      {m.deliveryState === 'dispatching' && m.clientMessageId && m.deliveryVia !== 'mcp' && (
-        <button type="button" className="link-btn" onClick={() => void tryApi('DELETE', `/sessions/${encodeURIComponent(m.sessionId)}/delivery/${encodeURIComponent(m.clientMessageId!)}`, undefined, { timeoutMs: 5000, allowDisconnected: true })}>Отменить до передачи</button>
-      )}
+      {text && (fromHarness ? <TechnicalMessage source="Harness" text={text} harness tasks={m.planTasks} /> : <Markdown text={text} />)}
       {m.command && (
         // what the agent got for «/name …»: the command's own text with the arguments in it, as the CLI sends it
         <Disclosure className="msg-command" summary={<span className="muted" data-tip={m.command.file}>Текст команды /{m.command.name} · {m.command.text.split('\n').length} строк</span>}>
@@ -157,12 +199,20 @@ function UserMessage({ m }: { m: Message }) {
         </Disclosure>
       )}
     </div>
+    <MessageDelivery key={m.clientMessageId ?? m.id} message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
   )
 }
 
 /** System lines: "⚠ …" is a warning (amber, not an error); "MCP: a ✓, b ✗" is a compact status line. */
 function SystemNote({ text, count, contextCompactions = false }: { text: string; count?: number; contextCompactions?: boolean }) {
   const t = text.trim()
+  if (t.startsWith('Разрешено автоматически: ')) {
+    const details = safeToolText(t.slice('Разрешено автоматически: '.length))
+    return <Disclosure className="perm-history" summary={<>
+      <ShieldCheck className="ask-history-icon" aria-hidden /><span>Разрешено автоматически</span>
+      <span className="ellipsis muted">{details.split(' ', 1)[0]}</span>
+    </>}><div className="attention-history-body"><pre tabIndex={0}>{details}</pre><CopyTextButton text={details} /></div></Disclosure>
+  }
   if (t.startsWith('⚠')) {
     return (
       <div className="msg msg-warn" role="note">
@@ -189,7 +239,7 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
       </div>
     )
   }
-  return <div className="msg msg-system"><Markdown text={text} contextCompactions={contextCompactions} /></div>
+  return <TechnicalMessage source="Системное событие" text={text} contextCompactions={contextCompactions && text.includes('IMPORTANT: This conversation')} />
 }
 
 const OUTPUT_LIMIT = 20_000
@@ -213,8 +263,8 @@ function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m
   if (isSubagentTool(tool)) return <SubagentCard tool={tool} sessionId={sessionId} at={m?.at} />
   // the agent writing to the person (send_message to: user): a message in the chat, not a tool step to unfold
   const sent = toPerson(tool)
-  if (sent) return <div className="msg agent-to-you"><div className="tool-label">Агент пишет вам</div><Markdown text={sent} /></div>
-  if (tool.bgShell) return <ShellCard tool={tool} shell={tool.bgShell} />
+  if (sent) return <TechnicalMessage source="Агент пишет вам" text={sent} />
+  if (tool.bgShell) return <BackgroundShellStep message={m} />
   const edit = fileEdit(tool.input)
   if (edit) return <EditBlock tool={tool} sessionId={sessionId} recordedId={tool.status !== 'error' ? m.id : undefined} file={edit.file} created={edit.created} added={edit.added} removed={edit.removed} lines={editLines(edit)} />
   const out = outputDiff(tool)
@@ -226,33 +276,6 @@ function ToolStatus({ status }: { status: ToolCall['status'] }) {
   if (status === 'running') return <LoaderCircle className="tool-st spinner" data-s="running" aria-label="выполняется" />
   if (status === 'error') return <X className="tool-st" data-s="error" aria-label="ошибка" />
   return <Check className="tool-st" data-s="ok" aria-label="готово" />
-}
-
-const SHELL_STATE: Record<string, string> = { running: 'работает в фоне', completed: 'закончилась', failed: 'ошибка', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась' }
-
-/** A command started in the background: works on after its call answered; its end wakes the agent (the harness tells it). */
-function ShellCard({ tool, shell }: { tool: ToolCall; shell: NonNullable<ToolCall['bgShell']> }) {
-  const running = shell.state === 'running'
-  const bad = !running && (shell.state !== 'completed' || (shell.exitCode != null && shell.exitCode !== 0))
-  return (
-    <Disclosure
-      className="msg tool"
-      chevron="end"
-      defaultOpen={running}
-      summary={<>
-        <ToolStatus status={running ? 'running' : bad ? 'error' : 'ok'} />
-        <span className="tool-name">Фоновая команда</span>
-        <span className="tool-sum ellipsis">{shell.command ?? summarizeInput(tool.input)}</span>
-        <span className="muted">{SHELL_STATE[shell.state] ?? shell.state}{shell.exitCode != null ? ` · код ${shell.exitCode}` : ''}</span>
-      </>}
-    >
-      <div className="tool-body" data-s={running ? 'running' : bad ? 'error' : 'ok'}>
-        {running && <p className="muted">Харнесс следит за ней: когда закончится, агент получит итог сообщением.</p>}
-        {shell.tail && <><div className="tool-label">Последние строки вывода</div><pre>{shell.tail}</pre></>}
-        {shell.outputFile && <p className="muted ellipsis" data-tip={shell.outputFile}>Весь вывод: {shell.outputFile}</p>}
-      </div>
-    </Disclosure>
-  )
 }
 
 interface EditProps { tool: ToolCall; sessionId: string; recordedId?: string; file: string; created: boolean; added: number; removed: number; lines: DiffLine[] }

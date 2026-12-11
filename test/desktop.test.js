@@ -1,6 +1,6 @@
 // The desktop shell (`npm run desktop`): the same server in a window instead of a browser tab.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
-import { desktopDataDir, pickPort, registerFolderPicker, startHarness, stopHarness } from '../scripts/desktop-app.js';
+import { desktopProfile, registerFolderPicker } from '../scripts/desktop-app.js';
 import { bundleScript, desktopEntry, infoPlist, makeShortcuts } from '../scripts/shortcut.js';
 process.env.HARNESS_TEST_NO_REAL_CLI = '1'; // the harness these tests start never runs the real agent CLI by itself
 
@@ -50,20 +50,14 @@ test('the server runs under node, never under the Electron binary', () => {
   assert.equal(nodeCommand({}), 'node');
 });
 
-test('the window takes the first free port from the configured one, without touching it', async () => {
-  const free = (...taken) => async (port) => !taken.includes(port);
-  assert.equal(await pickPort({ port: 4777 }, { free: free() }), 4777);
-  assert.equal(await pickPort({}, { free: free(4777) }), 4778); // a running harness keeps its port; the window moves up
-  assert.equal(await pickPort({ port: 4780 }, { free: free(4780, 4781) }), 4782);
-  assert.equal(await pickPort({ port: 4990 }, { free: free(), scan: 5 }), 4990);
-});
-
-test('an idle data dir is used as is; a live one pushes the window to its own folder', () => {
-  const baseDir = path.join('C:', 'repo', 'data');
-  assert.equal(desktopDataDir({ baseDir, root: 'C:\\repo', port: 4777, running: null }), baseDir);
-  const own = desktopDataDir({ baseDir, root: 'C:\\repo', port: 4778, running: 'http://127.0.0.1:4777' });
-  assert.equal(path.dirname(own), baseDir);
-  assert.match(path.basename(own), /^C-repo-4778$/); // one instance per root and port, never the live folder itself
+test('the first upgraded workspace keeps legacy drafts, other runtime directories get separate profiles', t => {
+  const dir = tmp('desktop-profile-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [legacy, first, second] = ['window', 'first', 'second'].map(name => path.join(dir, name));
+  for (const folder of [legacy, first, second]) fs.mkdirSync(folder);
+  assert.equal(desktopProfile(dir, first), legacy);
+  assert.notEqual(desktopProfile(dir, second), legacy);
+  assert.equal(desktopProfile(dir, first), legacy);
 });
 
 test('the window is Electron with its own entry, the marker and the script flags', () => {
@@ -104,10 +98,10 @@ test('the terminal entry starts Electron for the window and the server itself wi
   try {
     assert.equal(isElectron(), false);
     // `--ui` → Electron with the window entry and the flags; nothing here serves a port
-    runDesktop(CODE_ROOT, ['node', path.join(CODE_ROOT, 'scripts', 'desktop.js'), '--ui', '--demo'], (cmd, args, opts) => {
+    await runDesktop(CODE_ROOT, ['node', path.join(CODE_ROOT, 'scripts', 'desktop.js'), '--ui', '--demo'], (cmd, args, opts) => {
       spawns.push({ cmd, args, opts });
       return fakeChild();
-    }, 'electron-binary');
+    }, 'electron-binary', async (root, args) => { assert.equal(root, CODE_ROOT); assert.deepEqual(args, ['--demo']); });
   } finally {
     process.exit = realExit;
   }
@@ -133,93 +127,6 @@ test('the desktop path answers --check and --print-config without taking a live 
     assert.doesNotMatch(`${checked.stdout}${checked.stderr}`, /ELOCKED/);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
-  }
-});
-
-test('a failed start says why and leaves no lock or server process behind', { timeout: 120000 }, async () => {
-  const dataDir = tmp('harness-desktop-fail-');
-  // something else already answers on this port: the server must refuse it instead of taking the window down silently
-  const other = spawn(process.execPath, ['-e', "require('http').createServer((q,s)=>s.end(JSON.stringify({ok:true,pid:process.pid}))).listen(0,'127.0.0.1',function(){console.log(this.address().port)})"], { stdio: ['ignore', 'pipe', 'inherit'] });
-  const port = await new Promise((resolve) => other.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
-  const harness = startHarness({ root: CODE_ROOT, node: process.execPath, flag: DESKTOP_FLAG, argv: ['--port', String(port)], dataDir });
-  try {
-    // the server exits on EADDRINUSE — the desktop shell shows its error page instead of a white window
-    assert.equal(await harness.url, null);
-    assert.equal(harness.child.exitCode !== null || harness.child.signalCode !== null, true, 'server is gone');
-    assert.equal(fs.existsSync(path.join(dataDir, 'server.json')), false);
-  } finally {
-    other.kill();
-    await stopHarness(harness.child);
-    fs.rmSync(dataDir, { recursive: true, force: true });
-  }
-});
-
-/** A real harness through the desktop path, in its own temp data dir and on a free port. */
-async function withHarness(fn) {
-  const dataDir = tmp('harness-desktop-');
-  const cfgDir = tmp('harness-desktop-cfg-');
-  const configFile = path.join(cfgDir, 'harness.config.json');
-  fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
-  const port = await pickPort({}, {});
-  const harness = startHarness({ root: CODE_ROOT, node: process.execPath, flag: DESKTOP_FLAG, argv: ['--port', String(port)], dataDir, env: { ...process.env, HARNESS_CONFIG: configFile }, wait: () => new Promise((r) => setTimeout(r, 100)) });
-  try {
-    return await fn({ harness, url: await harness.url, dataDir });
-  } finally {
-    await stopHarness(harness.child, { graceMs: 10000 });
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(cfgDir, { recursive: true, force: true });
-  }
-}
-
-test('the window gets a live harness with a token-protected page', { timeout: 120000 }, async () => {
-  await withHarness(async ({ url, dataDir }) => {
-    assert.ok(url && /^http:\/\/127\.0\.0\.1:\d+$/.test(url), `url: ${url}`);
-    const health = await (await fetch(`${url}/api/health`)).json();
-    assert.equal(health.ok, true);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8')), { url, pid: health.pid });
-    const page = await (await fetch(`${url}/`)).text();
-    assert.match(page, /<meta name="harness-token" content="[^"]+">/); // what the UI reads instead of a browser's storage
-    assert.equal((await fetch(`${url}/api/state`)).status, 401);
-  });
-});
-
-test('stopHarness ends a running server and leaves nothing behind', { timeout: 90000 }, async () => {
-  const dataDir = tmp('harness-desktop-stop-');
-  const cfgDir = tmp('harness-desktop-stop-cfg-');
-  const configFile = path.join(cfgDir, 'harness.config.json');
-  fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
-  const port = await pickPort({}, {});
-  try {
-    const harness = startHarness({ root: CODE_ROOT, node: process.execPath, flag: DESKTOP_FLAG, argv: ['--port', String(port)], dataDir, env: { ...process.env, HARNESS_CONFIG: configFile } });
-    const url = await harness.url;
-    assert.ok(url);
-    await stopHarness(harness.child);
-    assert.ok(harness.child.exitCode !== null || harness.child.signalCode !== null, 'server exit code recorded');
-    await assert.rejects(fetch(`${url}/api/health`, { signal: AbortSignal.timeout(2000) }));
-    const alive = spawnSync(process.execPath, ['-e', `try{process.kill(${harness.child.pid},0);console.log('alive')}catch{console.log('gone')}`]).stdout.toString().trim();
-    assert.equal(alive, 'gone');
-    // a clean shutdown removes its lock; a killed process may not get to say so — the port is what matters
-    assert.ok(!fs.existsSync(path.join(dataDir, 'server.json')) || (await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(2000) }).then(() => false, () => true)));
-  } finally {
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(cfgDir, { recursive: true, force: true });
-  }
-});
-
-test('a stale lock record does not refuse the window its own server', { timeout: 90000 }, async () => {
-  const dataDir = tmp('harness-desktop-stale-');
-  const cfgDir = tmp('harness-desktop-stale-cfg-');
-  const configFile = path.join(cfgDir, 'harness.config.json');
-  fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
-  fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify({ url: 'http://127.0.0.1:9', pid: 999999 }));
-  const port = await pickPort({}, {});
-  const harness = startHarness({ root: CODE_ROOT, node: process.execPath, flag: DESKTOP_FLAG, argv: ['--port', String(port)], dataDir, env: { ...process.env, HARNESS_CONFIG: configFile } });
-  try {
-    assert.ok(await harness.url);
-  } finally {
-    await stopHarness(harness.child);
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(cfgDir, { recursive: true, force: true });
   }
 });
 

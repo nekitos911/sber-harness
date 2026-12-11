@@ -3,7 +3,7 @@ import { ChevronRight, File, Folder, FolderOpen, FolderTree, Search, X } from 'l
 import { ApiError, api, errorText, qs } from '../../api'
 import { openTab, setState, useFeature } from '../../store'
 import { gsLetter } from '../../lib/git'
-import type { FsEntry, GitStatus } from '../../types'
+import type { FsEntry, GitStatus, SddPlan } from '../../types'
 
 type Dir = FsEntry[] | 'loading' | { error: string }
 type SearchResult = { paths: string[] } | { error: string } | 'legacy'
@@ -11,7 +11,16 @@ type SearchResult = { paths: string[] } | { error: string } | 'legacy'
 const SEARCH_LIMIT = 100
 const slash = (p: string) => p.replace(/\\/g, '/')
 
-export function FilesTab({ cwd, status }: { cwd: string; status: GitStatus | null }) {
+export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: GitStatus | null; plans?: SddPlan[] }) {
+  const [group, setGroup] = useState<'all' | 'source' | 'artifacts' | 'temp' | 'service'>('all')
+  const artifacts = useMemo(() => new Set(plans.flatMap((p) => [
+    ...(p.progress.raw ? [slash(p.dir) + '/progress.md'] : []),
+    ...(p.requirements ? [slash(p.dir) + '/requirements.md'] : []),
+    ...p.verdicts.map((v) => slash(v.file)),
+  ])), [plans])
+  const excluded = useMemo(() => new Set(status?.files.filter((f) => f.service).map((f) => slash(f.path))), [status])
+  const category = (path: string) => artifacts.has(slash(cwd).replace(/\/$/, '') + '/' + slash(path)) ? 'artifacts'
+    : /^(?:\.gigacode\/tmp)(?:\/|$)/i.test(slash(path)) ? 'temp' : excluded.has(slash(path)) ? 'service' : 'source'
   const [dirs, setDirs] = useState<Record<string, Dir>>({})
   const [open, setOpen] = useState<Set<string>>(() => new Set())
   const [filter, setFilter] = useState('')
@@ -125,12 +134,13 @@ export function FilesTab({ cwd, status }: { cwd: string; status: GitStatus | nul
     ? Object.values(dirs).flatMap((d) => Array.isArray(d) ? d : [])
       .filter((e) => !e.dir && slash(e.path).toLowerCase().includes(slash(needle).toLowerCase())).map((e) => e.path)
     : result && 'paths' in result ? result.paths : []
+  const visible = matches.filter((p) => group === 'all' || category(p) === group)
   const searchStatus = legacy
     ? (matches.length ? 'Поиск по загруженным папкам' : 'В загруженных папках ничего не найдено')
     : !result ? 'Ищем файлы…'
       : 'error' in result ? `Не удалось найти файлы: ${result.error}`
         : matches.length === SEARCH_LIMIT ? `Первые ${SEARCH_LIMIT} результатов. Уточните запрос.`
-          : matches.length ? `Найдено: ${matches.length}` : 'Файлы не найдены'
+          : matches.length ? `Найдено: ${visible.length}` : 'Файлы не найдены'
 
   const openFile = (path: string) => {
     openTab({ kind: 'file', cwd, path })
@@ -167,7 +177,15 @@ export function FilesTab({ cwd, status }: { cwd: string; status: GitStatus | nul
     if (d === undefined || d === 'loading') return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>Загрузка…</div>
     if (!Array.isArray(d)) return <div className="tree-note" style={{ '--depth': depth, color: 'var(--lamp-fail)' } as CSSProperties}>{d.error}</div>
     if (!d.length) return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>Пусто</div>
-    return d.map((e) => (
+    const visibleEntries = d.filter((e) => {
+      if (group === 'all') return true
+      if (!e.dir || group === 'source') return category(e.path) === group
+      if (group === 'temp') return e.path === '.gigacode' || category(e.path) === 'temp'
+      if (group === 'service') return [...excluded].some((file) => file.startsWith(slash(e.path) + '/'))
+      return [...artifacts].some((file) => file.startsWith(slash(cwd) + '/' + slash(e.path) + '/'))
+    })
+    if (!visibleEntries.length) return <p className="tree-note">Нет файлов этой группы</p>
+    return visibleEntries.map((e) => (
       <div key={e.path}>
         {row(e, depth)}
         {e.dir && open.has(e.path) && tree(e.path, depth + 1)}
@@ -177,6 +195,10 @@ export function FilesTab({ cwd, status }: { cwd: string; status: GitStatus | nul
 
   return (
     <div className="files-tab">
+      <label className="files-group">Показать <select value={group} onChange={(e) => setGroup(e.target.value as typeof group)}>
+        <option value="all">Все файлы</option><option value="source">Файлы проекта</option>
+        <option value="artifacts">Артефакты планов</option><option value="temp">Временные файлы CLI</option><option value="service">Прочие исключённые Git</option>
+      </select></label>
       <div className="search files-search">
         <Search aria-hidden />
         <input ref={inputRef} className="input" type="search" placeholder="Найти файлы" aria-label="Найти файлы" value={filter}
@@ -189,7 +211,7 @@ export function FilesTab({ cwd, status }: { cwd: string; status: GitStatus | nul
         {needle ? (
           <>
             <div className="files-search-note" role="status">{searchStatus}</div>
-            {matches.map((path) => {
+            {visible.map((path) => {
               const cut = path.lastIndexOf('/')
               const name = path.slice(cut + 1)
               const dir = path.slice(0, cut + 1)

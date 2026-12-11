@@ -502,7 +502,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         return;
       }
       const previous = v(s);
-      const fresh = items.filter((item) => item.from === 'user' && !item.recorded && !previous?.user?.includes(item.id));
+      const fresh = items.filter((item) => item.from === 'user' && !item.planUserInput && !item.recorded && !previous?.user?.includes(item.id));
       const requirements = fresh.filter((item) => !statusIntent(item));
       const local = previous && items.length && items.every(statusIntent);
       const onlyStatus = local && items.every((item) => statusIntent(item) === 'status');
@@ -1241,6 +1241,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const trust = specificationValidation ? 'spec-validation-and-observed-tools' : verification.resource ? 'observed-verify' : verification.compatibility ? 'compatibility-check' : result ? 'local-check' : nativeLead(s) ? 'accepted-results' : 'observed-tools';
       publish(s, { ...record, phase: 'verified', reason: undefined, issues, repair: null, lastVerification: { ...scope, outcome: 'passed' },
         verification: { ...verification, passed: true, trust, evidenceVersion: 1, items: evidence,
+          ...(result && planNodeFor(s)?.integration?.outcome && { integrationCheck: {
+            ...verification.candidate, commandDigest: sha(check), ok: true, code: result.code, ms: result.ms, state: 'passed' } }),
           ...(verification.resource ? { openspecProof: 1 } : {}), ...(specificationValidation ? { specificationValidation } : {}) } });
       return { ...this.detail(s), outcome: 'passed', trust, ...(specificationValidation ? { specificationValidation } : {}), method: verification.resource ? 'installed' : contract ? 'compatibility' : 'checklist' };
     },
@@ -1323,6 +1325,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     mark(s, phase, reason) {
       const record = current(s);
       publish(s, { ...record, phase, reason });
+    },
+    invalidateForClarification(s, planId, revision) {
+      const record = current(s);
+      if (record.userClarification?.planId === planId && record.userClarification.revision >= revision) return;
+      publish(s, { ...record, revision: record.revision + 1, phase: 'blocked',
+        reason: 'Пользователь уточнил требования плана. Нужен пересмотр затронутых узлов.',
+        userClarification: { planId, revision }, previousVerification: previousVerification(record), verification: null, review: null });
     },
     committed(s, record) {
       if (v(s) !== record) fail(409, 'Приёмка оригинала изменилась');

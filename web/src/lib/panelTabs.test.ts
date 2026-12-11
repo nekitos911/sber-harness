@@ -10,7 +10,7 @@ test('a chat keeps Files through Git changes and the arrival of workers', () => 
 })
 
 test('Changes is the fallback until a temporarily unavailable tab comes back', () => {
-  assert.equal(resolvePanelTab('verdicts', ['overview', 'files', 'changes'], true), 'changes')
-  assert.equal(resolvePanelTab('verdicts', ['overview', 'files', 'changes', 'verdicts'], true), 'verdicts')
+  assert.equal(resolvePanelTab('verdicts', ['overview', 'files', 'changes'], true), 'overview')
+  assert.equal(resolvePanelTab('verdicts', ['files', 'changes'], false), 'changes')
   assert.equal(resolvePanelTab(undefined, ['files', 'changes'], false), 'changes')
 })

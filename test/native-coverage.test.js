@@ -141,7 +141,8 @@ test('native HTTP admission and revision fence removal of a prepared requirement
   fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
   const h = await startTestServer({ workspaces: { root: temp, repos: [repoA, repoB] }, defaultAgent: 'fixture',
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
-      cliEntry: path.resolve('scripts/mock-agent.js'), approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null } } });
+      cliEntry: path.resolve('scripts/mock-agent.js'), approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
+      settings: { agents: { allowedGrades: ['default', 'explore'], modelGrades: { default: 'Qwen-Demo-4', explore: 'Qwen-Demo-4' } } } } } });
   t.after(async () => { await h.close(); rmrf(temp); });
   const state = async () => (await h.api('GET', '/api/state')).body;
   const ids = (await state()).workspaces.filter((ws) => ws.isGit).map((ws) => ws.id);

@@ -37,6 +37,9 @@ test('a background shell command: its card works on, its end wakes the agent wit
   await waitFor(async () => (await shellCard(s.id))?.state === 'running', { timeout: 10000, what: 'the running card' });
   await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === s.id)?.status === 'idle', { timeout: 10000, what: 'the turn end' });
   await waitFor(async () => Number.isFinite((await shellCard(s.id))?.verifiedAt), { timeout: 10000, what: 'a recent live status' });
+  fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: refreshing\n');
+  await waitFor(async () => (await shellCard(s.id))?.verifiedAt === null, { timeout: 10000, what: 'unknown status clears the liveness observation' });
+  assert.equal((await shellCard(s.id)).state, 'running', 'the watcher retains an unconfirmed command');
   assert.equal((await shellWakes(s.id)).length, 0, 'nothing while it runs');
   fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: completed\nexit_code: 0\n');
   await waitFor(async () => (await shellWakes(s.id)).length === 1, { timeout: 15000, what: 'the wake' });
