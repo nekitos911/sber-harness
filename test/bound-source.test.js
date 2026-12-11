@@ -635,10 +635,13 @@ test('gateway discovers and describes authorized operations offline and calls ex
   const call = (name, args) => f.call(f.analyst.id, name, args, token);
   // The backend can perform the explicitly granted READ/VALIDATE without loading the CLI connection for this worker.
   config.orchestration.subagentMcpExclude = ['reader'];
-  const names = (await f.api('GET', '/api/agent/tools', undefined, f.analyst.id, token)).body.map(t => t.name);
-  for (const name of ['mcp_search','mcp_describe','mcp_call']) assert.ok(names.includes(name), name);
+  const tools = (await f.api('GET', '/api/agent/tools', undefined, f.analyst.id, token)).body;
+  for (const name of ['inspect_context','mcp_search','mcp_describe','mcp_call','workflow_read_source']) {
+    assert.equal(tools.find(t => t.name === name)?.annotations?.readOnlyHint, true, name);
+  }
 
   const first = await call('mcp_search', { query:'HELP', limit:1 });
+  assert.deepEqual((await call('mcp_search', { query: 'READER' })).body.operations.map(op => op.id), ['help-doc', 'help-gate']);
   assert.deepEqual(first.body, {operations:[{id:'help-doc',effect:'READ'}],nextOffset:1});
   assert.deepEqual((await call('mcp_search', {offset:first.body.nextOffset})).body, {operations:[{id:'help-gate',effect:'VALIDATE'}],nextOffset:null});
   const described = (await call('mcp_describe', {operation:'help-doc'})).body;

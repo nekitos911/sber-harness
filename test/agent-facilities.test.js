@@ -3,7 +3,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gigacodeFacilities } from '../server/launchers.js';
-import { makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+
+test('discovery finds a CLI-advertised tool without a server status row or plan assignment', async t => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'project'));
+  const init = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.stream-tool.ndjson', import.meta.url), 'utf8').split(/\r?\n/)[0]);
+  delete init.mcp_servers;
+  const entry = path.join(temp, 'init.cjs');
+  fs.writeFileSync(entry, 'console.log(' + JSON.stringify(JSON.stringify(init)) + ');');
+  const h = await startTestServer({ agents: { mock: { command: [process.execPath, entry] } },
+    workspaces: { repos: [repo] }, agentMcpServers: { onework: { url: 'http://localhost:1/test' } } });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, role: 'solo', prompt: 'List tools' })).body;
+  const inspect = async query => (await h.api('POST', '/api/agent/inspect_context', { mcp_query: query },
+    { 'x-harness-session': chat.id })).body.facilities;
+  const found = await waitFor(async () => {
+    const result = await inspect('findIssues');
+    return result?.mcp?.length && result;
+  });
+  assert.deepEqual(found.mcp[0].observedTools, ['mcp__onework__sbertrack_findIssues']);
+  assert.equal(found.mcp[0].connectionState, 'unknown');
+  assert.equal(found.blocked, false);
+  const miss = await inspect('no_such_tool');
+  assert.equal(miss.catalogMatch, false);
+  assert.equal(miss.blocked, false);
+  h.srv.config.mcpDisabled = ['onework'];
+  assert.equal((await inspect('findIssues')).catalogMatch, false);
+  assert.equal((await inspect('onework')).reason, 'globally_disabled');
+});
 
 test('optional hook declarations stay scoped, read-only and separate from session observations', t => {
   const cwd = tmpDir('facilities');

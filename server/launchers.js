@@ -497,7 +497,9 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile 
   const roles = new Set(roleMcpExclusions(config, session));
   const teamDeny = new Set(teamMcpDeny(config, session));
   const sessionDeny = new Set(session?.mcpDisabled ?? []);
-  const deferred = new Set(config.orchestration?.subagentMcpExclude ?? []);
+  // ACP learns loadSession only after process startup. A server deferred here could require
+  // abandoning the worker's session. Load eligible servers on its first launch instead.
+  const deferred = new Set((session?.transport ?? agentCfg?.transport) === 'acp' ? [] : config.orchestration?.subagentMcpExclude ?? []);
   const explicit = { ...config.agentMcpServers, ...agentCfg?.settings?.mcpServers };
   const injected = Object.create(null);
   for (const [name, def] of Object.entries(defs)) {
@@ -1070,10 +1072,11 @@ function gigacodeFollowup(method, params) {
 
 // full-task-auto.cjs returns before reading UserPromptSubmit when this is exactly "1".
 const FULL_TASK_HINT = 'GIGACODE_FULL_TASK_HINT';
+const GIGA_SETTINGS_ENV = 'GIGACODE_SYSTEM_SETTINGS_PATH';
 
 const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
-    acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: 'GIGACODE_SYSTEM_SETTINGS_PATH', firstEventTimeoutMs: 120000,
+    acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
     continueArgs: ['-c'], approvalModeMap: { auto: 'auto-edit' }, allowedToolsFlag: '--allowed-tools', allowedTools: DEFAULT_ALLOWED_TOOLS, autoSandbox: null,
     partialMessagesFlag: null /* opt-in: on the target 2 of 3 tool calls then came without arguments (VERIFY) */, stripModelSuffix: true,
     // The agent runs on the person's own ~/.gigacode: its protected storage holds the sign-in, and a data folder per run
@@ -1081,11 +1084,13 @@ const gigacodeLauncher = () => {
     // browser login. Collisions of parallel starts on that store («store is busy») are kept off by the start slots
     // (agents.<id>.maxStarting) and retried. agents.<id>.isolatedHome: true brings the folder per run back.
     env: (ctx) => ({
-      [ctx.agentCfg.settingsEnv || 'GIGACODE_SYSTEM_SETTINGS_PATH']: ctx.settingsPath,
+      ...(ctx.agentCfg.settingsEnv ? { [ctx.agentCfg.settingsEnv]: ctx.settingsPath } : {}),
+      // The launcher alias is available to wrappers. GigaCode itself always reads this key.
+      [GIGA_SETTINGS_ENV]: ctx.settingsPath,
       ...(ctx.agentCfg.isolatedHome === true ? { QWEN_HOME: path.join(path.dirname(ctx.settingsPath), 'home') } : {}),
       ...(ctx.nativeHookScope ? { [FULL_TASK_HINT]: '1' } : {}),
     }),
-    envKeys: (ctx) => ['GIGACODE_SYSTEM_SETTINGS_PATH', ...(ctx?.agentCfg?.isolatedHome === true ? ['QWEN_HOME'] : []),
+    envKeys: (ctx) => [GIGA_SETTINGS_ENV, ...(ctx?.agentCfg?.isolatedHome === true ? ['QWEN_HOME'] : []),
       ...(ctx?.nativeHookScope ? [FULL_TASK_HINT] : [])],
     // an outside env may carry the agent's store of the harness itself (a test run, an agent terminal): the launcher's
     // own choice has to win over that leftover

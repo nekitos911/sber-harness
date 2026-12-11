@@ -279,6 +279,9 @@ test('coordinator assigns a deferred MCP to its active writer at the next safe t
   const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === lead.id && s.pid && s.externalSessionId));
   const owner = (await state()).sessions.find(s => s.id === lead.id);
   const args = { server, session_id: worker.id, plan_revision: plan.body.revision };
+  const discovery = (await tool(worker.id, 'inspect_context', { mcp_query: server })).body.facilities;
+  assert.deepEqual(discovery.mcp.find(row => row.canEnable)?.enableRequest,
+    { action: 'enable', server, expected_revision: 0, plan_revision: plan.body.revision });
   const request = (a = args) => h.api('POST', '/api/agent/mcp_enable', a, { 'x-harness-session': owner.id,
     'x-harness-token': deriveMcpToken(h.srv.token, owner.id, owner.mcpLease.id) });
   assert.equal((await request({ ...args, plan_revision: 0 })).status, 409);
@@ -323,6 +326,9 @@ for (const loadSession of [true, false]) test('dynamic MCP preserves an active A
     goal: 'Apply the fixture operation\n#effecttool', acceptance: ['reviewed'] }]);
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === owner.id && s.externalSessionId && s.status === 'running'));
+  const firstSettings = JSON.parse(fs.readFileSync(worker.settingsPath, 'utf8'));
+  assert.ok(firstSettings.mcpServers[server]);
+  assert.ok(!firstSettings.mcp?.excluded?.includes(server));
   const request = await tool(owner.id, 'mcp_enable', { action: 'replace', servers: [server],
     expected_revision: 0, session_id: worker.id, plan_revision: plan.body.revision });
   assert.equal(request.body.state, 'pending', JSON.stringify(request.body));
@@ -345,6 +351,8 @@ test('shared contracts address admitted producers and consumers across Git workt
   const discover = args => h.api('POST', '/api/agent/inspect_context', { mcp_query:'catalogFixture', ...args }, { 'x-harness-session': owner.id });
   const ownPolicy = (await discover({})).body.facilities;
   assert.equal(ownPolicy.mcp[0].direct,false);
+  assert.equal(ownPolicy.blocked, false);
+  assert.ok([alpha.id, beta.id].includes(ownPolicy.workerRoute.workspaceId));
   const projected = (await discover({workspace_id:alpha.id,role:'worker',read_only:false})).body.facilities;
   assert.equal(projected.preview,true);assert.equal(projected.readOnly,false);
   assert.equal(projected.mcp[0].direct,true);

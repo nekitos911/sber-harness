@@ -6,7 +6,7 @@ import path from 'node:path';
 import { agentMcpServersFor, canReadThroughMcp, cliReadsMcpFile, launchers, managedMcpDeny, runMcpNames } from '../server/launchers.js';
 import { loadConfig } from '../server/config.js';
 import { mcpChildEnv, serverDefs } from '../server/mcp-client.js';
-import { gitIn, makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 function local(t) {
   const root = tmpDir('mcp-binding-');
@@ -18,6 +18,51 @@ const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
 const httpDef = (url, headers) => ({ transport: 'http', url, ...(headers ? { headers } : {}) });
 
 for (const transport of ['headless', 'acp']) {
+  test(transport + ': spawned GigaCode reads the run MCP restrictions with a custom settingsEnv', async (t) => {
+    const root = tmpDir('mcp-native-launch-');
+    let h;
+    t.after(async () => { await h?.close(); rmrf(root); });
+    const cwd = makeRepo(path.join(root, 'project'));
+    const userSettingsPath = path.join(root, 'user.json');
+    const command = path.join(root, 'gigacode.cmd');
+    const cliEntry = path.join(root, 'capture.mjs');
+    const receipt = path.join(root, 'receipt.json');
+    const native = httpDef('http://127.0.0.1:1/mcp');
+    write(userSettingsPath, { mcpServers: { userNative: native } });
+    fs.mkdirSync(path.join(cwd, '.gigacode'));
+    write(path.join(cwd, '.gigacode', 'settings.json'), { mcpServers: { projectNative: native } });
+    fs.writeFileSync(command, '@echo off\r\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\r\n');
+    const peer = transport === 'acp' ? 'mock-acp-agent.js' : 'mock-agent.js';
+    fs.writeFileSync(cliEntry, [
+      'import fs from "node:fs";',
+      'const { GIGACODE_SYSTEM_SETTINGS_PATH: file, FIXTURE_SETTINGS_PATH: alias } = process.env;',
+      'const settings = file ? JSON.parse(fs.readFileSync(file, "utf8")) : {};',
+      'fs.writeFileSync(' + JSON.stringify(receipt) + ', JSON.stringify({ file, alias, argv: process.argv.slice(2),',
+      '  names: Object.keys(settings.mcpServers ?? {}), excluded: settings.mcp?.excluded }));',
+      'await import(' + JSON.stringify(new URL('../scripts/' + peer, import.meta.url).href) + ');',
+    ].join('\n'));
+    h = await startTestServer({
+      agents: { fixture: { launcher: 'gigacode', transport, command, node: process.execPath, cliEntry, userSettingsPath,
+        modelsDiscovery: null, settingsEnv: 'FIXTURE_SETTINGS_PATH', approvalModes: ['default', 'plan'],
+        env: { GIGACODE_SYSTEM_SETTINGS_PATH: userSettingsPath },
+        settings: { mcpServers: { profileNative: native } } } },
+      mcpServersFrom: userSettingsPath,
+      workspaces: { repos: [cwd] },
+    });
+    const opened = await h.api('POST', '/api/sessions', {
+      kind: 'chat', agent: 'fixture', cwd, approvalMode: 'plan', prompt: 'Check the settings loaded at launch',
+    });
+    assert.equal(opened.status, 200, JSON.stringify(opened.body));
+    const { file, alias, argv, names, excluded } = JSON.parse(await waitFor(() => fs.existsSync(receipt) && fs.readFileSync(receipt, 'utf8')));
+    assert.ok(argv.includes(transport === 'acp' ? '--experimental-acp' : '-p'));
+    assert.equal(file, path.join(h.dataDir, 'runs', opened.body.id, 'settings.json'));
+    assert.equal(alias, file);
+    assert.deepEqual(names, ['harness']);
+    for (const name of ['profileNative', 'projectNative', 'userNative']) {
+      assert.ok(excluded.includes(name), name);
+    }
+  });
+
   test(transport + ': runtime inherits OneWork and project SourceControl with app features off', (t) => {
     const root = local(t);
     const userSettingsPath = path.join(root, 'user.json');

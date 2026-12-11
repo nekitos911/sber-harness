@@ -2448,7 +2448,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
       }
     }
-    const rows = catalog.mcp.filter(row => row.catalogScope !== 'overridden').filter(row => catalogMatch(row.name) || operations.some(op =>
+    const observed = new Map(current ? (caller.mcpStatus ?? []).map(row => [row.name, row]) : []);
+    function observedNames(row) {
+      if (row.catalogScope !== 'agent' || !row.available) return [];
+      const observation = observed.get(row.name);
+      return [...new Set([...(observation?.listed ?? []), ...(observation?.used ?? [])])]
+        .filter(tool => typeof tool === 'string' && /^[\w.-]{1,128}$/.test(tool))
+        .map(tool => `mcp__${row.name}__${tool}`);
+    }
+    const rows = catalog.mcp.filter(row => row.catalogScope !== 'overridden').filter(row => catalogMatch(row.name) ||
+      observedNames(row).some(catalogMatch) || operations.some(op =>
       op.connectionRef === row.connectionRef && catalogMatch(op.id))).slice(0, 40).map((row) => {
       const { name, enabled, source, catalogScope, reported, verified, reason } = row;
       const mediated = operations.filter((op) => op.connectionRef === row.connectionRef).map(({ id, mode }) => ({ id, mode }));
@@ -2457,12 +2466,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const direct = (access?.available ?? row.available) === true;
       const permissionReason = access?.permissionReason ?? row.permissionReason ?? null;
       const deferred = catalogScope === 'agent' && permissionReason === 'on_request' && canRequestMcp(config, actor, name);
+      const canEnable = deferred && current && toolAllowed('mcp_enable', caller);
       return { name, source, enabled: enabled ?? null, configured: source !== 'provider',
+        ...(current && mcp_query && { observedTools: observedNames(row).filter(tool => catalogMatch(name) || catalogMatch(tool)).slice(0, 12) }),
         permitted: direct || deferred || mediated.length > 0,
         reported: current ? reported ?? null : null, verified: current && verified ? { state: verified.state, checkedAt: verified.checkedAt } : null,
         connectionState: current ? row.connectionState ?? 'unknown' : 'unknown', connectionReason: current ? row.connectionReason ?? 'connection_unknown' : 'connection_unknown',
         connectionSource: current ? row.connectionSource ?? 'not_checked' : 'not_checked',
-        direct, deferred, canEnable: deferred && current && toolAllowed('mcp_enable', caller), mediated, delegated, reason: direct ? null : reason ?? null, permissionReason };
+        direct, deferred, canEnable, ...(canEnable && { enableRequest: {
+          action: 'enable', server: name, expected_revision: caller.mcpAssignmentRevision ?? 0,
+          ...(member && { plan_revision: member.plan.revision }),
+        } }), mediated, delegated, reason: direct ? null : reason ?? null, permissionReason };
     });
     const profiles = agentCfg.launcher === 'gigacode' ? catalog.profiles : installedProfiles({ agentCfg, cwd, projectDirs });
     const hooks = catalog.hooks?.map(({ source, event, identity, state }) => ({ source, event, identity, state }));
@@ -2476,31 +2490,52 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       peerReads: peerReads.slice(0, 24), scopedOperations: operations.filter((op) => catalogMatch(op.id) || catalogMatch(op.connectionRef))
         .slice(0, 24).map(({ id, mode, connectionRef }) => ({ id, mode, connectionRef })) };
     const failed = row => row.connectionState === 'failed' || row.connectionState === 'disconnected';
-    const blocked = !!mcp_query?.trim() && !result.peerReads.length && !result.scopedOperations.length &&
+    const catalogMiss = !!mcp_query?.trim() && !rows.length && !result.scopedOperations.length && !result.peerReads.length;
+    const unavailableHere = !!mcp_query?.trim() && !catalogMiss && !result.peerReads.length && !result.scopedOperations.length &&
       !rows.some(row => row.direct && !failed(row) || row.deferred || row.mediated.length || row.delegated.length);
+    if (unavailableHere && current && caller.role === 'coordinator' && !caller.parentId &&
+        rows.some(row => row.permissionReason === 'session_restricted') && toolAllowed('submit_plan', caller)) {
+      // Use the ordinary prospective-worker policy, including workspace-specific writer approval.
+      for (const target of workspace_id ? [workspace_id] : targets) {
+        const ws = findWs(target);
+        if (!ws?.isGit || ['folder', 'root'].includes(ws.kind) || routedCoordinator(caller) && !routing?.writerApproval(caller, target)) continue;
+        const preview = inspectFacilities(caller, { workspace_id: target, role: 'worker', mcp_query });
+        const servers = preview.mcp.filter(row => row.permitted).map(row => row.name);
+        if (servers.length) {
+          result.workerRoute = { workspaceId: target, role: 'worker', readOnly: preview.readOnly, servers };
+          break;
+        }
+      }
+    }
+    const blocked = unavailableHere && !result.workerRoute;
     const reason = !blocked ? null : rows.find(row => row.direct && failed(row)) ? 'connection_failed' :
       rows.find(row => !row.direct && row.permissionReason)?.permissionReason || 'no_matching_route';
-    const alternatives = blocked ? {
+    const alternatives = blocked || catalogMiss ? {
       operations: operations.slice(0, 8).map(({ id, mode, connectionRef }) => ({ id, mode, connectionRef })),
-      profiles: !current && !caller.parentId && toolAllowed('submit_plan', caller) && selectedRole === 'worker' &&
+      profiles: !catalogMiss && !current && !caller.parentId && toolAllowed('submit_plan', caller) && selectedRole === 'worker' &&
         (!member || member.plan.nodes.some(n => n.workspaceId === workspaceId && n.access === (readOnly ? 'read' : 'write')))
         ? profileChoices(caller, { workspaceId, access: readOnly ? 'read' : 'write', requiredMcp: [{ server: mcp_query.trim() }] },
           cwd, agentId, result.profiles) : [],
     } : undefined;
-    const next = blocked ? alternatives.operations.length ? 'Проверьте назначение разрешённой операции через workflow_read_source(kind="operations").'
+    const next = catalogMiss
+      ? 'Совпадений в доступных сведениях нет. Проверьте каталог без mcp_query, затем имя сервера и возможности исполнителя в целевой рабочей области.'
+      : result.workerRoute ? 'Назначьте этап исполнителю в рабочей области из workerRoute.'
+      : blocked ? alternatives.operations.length ? 'Проверьте назначение разрешённой операции через workflow_read_source(kind="operations").'
       : alternatives.profiles.length ? 'Сверьте профиль для нужного шага через inspect_context с workspace_id, profile, role и read_only.'
       : 'Сохраните причину блокировки. Повторите после изменения доступа, назначения исполнителя или наблюдения CLI.'
+      : rows.some(row => row.observedTools?.length) ? 'Для нативного вызова запросите схему через tool_search по точному имени из observedTools.'
       : result.peerReads.length ? 'Отправьте read_request точному участнику с текущей ревизией плана.'
       : result.scopedOperations.length ? 'Для операции используйте workflow_read_source(kind="operation", operation=ID).'
-      : rows.some(row => row.canEnable) ? 'Для отложенного подключения в этом чате доступен mcp_enable.' : undefined;
+      : rows.some(row => row.canEnable) ? 'Передайте enableRequest в mcp_enable. После применения на границе хода проверьте состояние подключения.' : undefined;
     // Opaque revision of the visible facts only. Never hash secrets, paths or an attempted global configuration dump.
     const factId = createHash('sha256').update(JSON.stringify([caller.id, caller.mcpLease?.id, member?.plan.revision, mcp_query?.trim().toLowerCase() ?? '', team_offset ?? 0, result, alternatives])).digest('hex');
     const repeated = remember && blocked && discoveryFacts.get(caller) === factId;
     if (remember) discoveryFacts.set(caller, factId);
     if (known_fact === factId || repeated) return { agent: agentId, workspaceId, preview: !current, role: result.role,
       profile: result.profile, readOnly: result.readOnly, factId, unchanged: true, blocked: !!blocked, reason,
+      ...(catalogMiss && { catalogMatch: false, next }), ...(result.workerRoute && { workerRoute: result.workerRoute, next }),
       ...(blocked && { next: 'Факт уже проверен; дождитесь изменения указанной причины.' }) };
-    return { ...result, factId, blocked, reason, alternatives, next };
+    return { ...result, factId, blocked, reason, ...(catalogMiss && { catalogMatch: false }), alternatives, next };
   }
 
   const delegatedApprovals = db.orchestrationApprovals ||= {};
@@ -2664,7 +2699,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // ---- sub-agents as real chats: worker_run / harness `agent` (Level 2) ----
 
   const runWaiters = new Map(); // sessionId -> [resolve]
-  const READ_ONLY_TOOLS = new Set(['mcp_search', 'mcp_describe', 'read_chat_history', 'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report']);
+  const READ_ONLY_TOOLS = new Set(['inspect_context', 'mcp_search', 'mcp_describe', 'mcp_call', 'workflow_read_source',
+    'read_chat_history', 'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report']);
   const questionTimers = new Map();
   const QUESTION_PICKUP_MS = 60000; // a waiting parent polls every ≤25 s (harness-mcp WAIT_SLICE_MS)
 
@@ -4176,9 +4212,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   function preamble(s) {
     const routed = routedCoordinator(s);
-    const off = s.parentId && toolAllowed('mcp_enable', s) ? (config.orchestration?.subagentMcpExclude || [])
-      .filter((name) => !s.mcpInclude?.includes(name) && canRequestMcp(config, s, name)) : [];
-    const mcpOff = off.length ? `Чтобы ты стартовал быстрее, для тебя отключены MCP-серверы: ${off.join(', ')}. Понадобился один из них — вызови mcp_enable({ server }) сервера harness и сразу заверши ход: харнесс перезапустит тебя с ним, контекст сохранится.` : null;
+    const deferred = s.parentId && toolAllowed('mcp_enable', s) ? config.orchestration?.subagentMcpExclude : null;
+    const access = deferred?.length && resolveMcpAccess(config, { session: s, cwd: s.cwd, agentCfg: config.agents[s.agent] });
+    const off = access ? deferred.filter(name => access.permission(name).permissionReason === 'on_request') : [];
+    const mcpOff = off.length ? `По запросу подключаются MCP: ${off.join(', ')}. Когда понадобится сервер, вызови inspect_context с mcp_query по его имени, затем передай enableRequest в mcp_enable. При отложенном перезапуске заверши ход.` : null;
     return buildAgentInstructions(s, {
       native: nativeWork(s), strategy: config.orchestration?.strategy === 'plan' || s.approvalMode === 'plan' ? 'plan'
         : s.workRoute?.executionMode === 'team' ? 'team' : config.orchestration?.strategy, documentation: documentationOnly(s) ? workflowContext(s.workflow) : null,
@@ -5090,7 +5127,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         role: str('future worker role; selecting a role previews that actor', { enum: ['worker','researcher','reviewer'] }),
         profile: str('exact installed profile name in the target workspace'), read_only: { type: 'boolean', description: 'preview a read-only or admitted writer node' },
         known_fact: str('previous facilities.factId; unchanged facts are returned compactly'),
-        mcp_query: str('filter MCP names or allowed operation IDs'),
+        mcp_query: str('Filter by server, CLI-advertised tool name or authorized operation ID. A search miss does not establish that a server is unavailable.'),
         skill_query: str('Search installed skill names and descriptions without loading or running them.', { maxLength: 160 }) }),
       run: async (a, c) => {
         if (a.assignment_node !== undefined) {
@@ -5247,7 +5284,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'mcp_search',
       description: 'List authorized operator-declared READ and VALIDATE operations for this session. No external tool is invoked.',
-      inputSchema: { ...obj({ query: str('Operation ID substring or effect', { maxLength: 96 }), offset: { type: 'number', minimum: 0 },
+      inputSchema: { ...obj({ query: str('Operation ID, server name substring or effect', { maxLength: 96 }), offset: { type: 'number', minimum: 0 },
         limit: { type: 'number', minimum: 1, maximum: 40 } }), additionalProperties: false },
       run: (args, caller, scoped) => workflowReadSource(args, caller, 'search', scoped),
     },

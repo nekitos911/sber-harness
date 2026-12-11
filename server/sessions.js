@@ -1249,11 +1249,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (Array.isArray(ev.agents)) {
           s.providerProfiles = [...new Set(ev.agents)].filter(name => typeof name === 'string' && /^[\w.:-]{1,96}$/.test(name)).slice(0, 128);
         }
-        if (ev.mcpServers) s.mcpStatus = mcpServers.map((m) => {
-          const prefix = 'mcp__' + m.name + '__';
-          const listed = ev.directTools?.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
-          return { name: m.name, status: m.status, observedAt: Date.now(), ...(listed?.length && { listed }) };
-        });
+        if (ev.mcpServers || ev.directTools?.length) {
+          const observedAt = Date.now();
+          const rows = new Map(mcpServers.map(m => [m.name, { name: m.name, status: m.status, observedAt }]));
+          for (const qualified of ev.directTools ?? []) {
+            const match = /^mcp__([\w.-]{1,96}?)__([\w.-]{1,128})$/.exec(qualified);
+            if (!match) continue;
+            const reported = mcpServers.filter(m => qualified.startsWith('mcp__' + m.name + '__'));
+            if (reported.length > 1 || !reported.length && match[2].includes('__')) continue;
+            const name = reported[0]?.name ?? match[1];
+            const tool = qualified.slice(('mcp__' + name + '__').length);
+            if (!/^[\w.-]{1,128}$/.test(tool)) continue;
+            const row = rows.get(name) ?? { name, status: 'unknown', observedAt };
+            (row.listed ??= []).push(tool);
+            rows.set(name, row);
+          }
+          s.mcpStatus = [...rows.values()];
+        }
         const modelChanged = ev.model && ev.model !== s.cliModel;
         if (ev.model) {
           s.cliModel = ev.model; // what the CLI really runs (for the context limit)

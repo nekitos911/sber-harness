@@ -161,7 +161,8 @@ export function scopedGateway(config, mcp, actor, task, action, args) {
     if (typeof query !== 'string' || query.length > 96 || !Number.isSafeInteger(offset) || offset < 0 ||
         !Number.isSafeInteger(limit) || limit < 1 || limit > 40) fail(400, 'Неверные параметры поиска операций');
     const q = query.trim().toLowerCase();
-    const rows = grants.filter(op => (!q || op.id.toLowerCase().includes(q) || brief(op).effect.toLowerCase() === q) && usable(op));
+    const rows = grants.filter(op => (!q || op.id.toLowerCase().includes(q) || op.server.toLowerCase().includes(q) ||
+      brief(op).effect.toLowerCase() === q) && usable(op));
     const page = rows.slice(offset, offset + limit).map(brief);
     return { operations: page, nextOffset: offset + page.length < rows.length ? offset + page.length : null };
   }
