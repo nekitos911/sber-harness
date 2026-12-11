@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
-import { createExecutionAdmission } from '../server/execution-admission.js';
+import { createExecutionAdmission, createMemoryPressure } from '../server/execution-admission.js';
 import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
 
 const goals = count => Array.from({ length: count }, (_, i) => ({
@@ -121,4 +121,24 @@ test('a managed operation without a task scope still needs a global execution sl
   gate.wake();
   await check;
   assert.equal(started, true);
+});
+
+test('2 GiB zero-reserve emergency gate defers a build until recovery without another wake event', async () => {
+  const MiB = 1024 ** 2;
+  let free = 120;
+  const memoryPressure = createMemoryPressure(() => 0, () => free * MiB, () => 2048 * MiB);
+  const gate = createExecutionAdmission({ config: { orchestration: {} }, running: () => [], taskKey: s => s.id, memoryPressure });
+  let launches = 0;
+  const check = gate.runCheck('scope', 'build', () => true, () => { launches++; }, true, 'owner');
+  await turn();
+  assert.equal(gate.stats().waitingForMemory, 1);
+  assert.equal(gate.stats().waitReasons.owner, 'memory');
+  assert.equal(gate.stats().usedSlots, 0);
+  free = 230;
+  assert.equal(memoryPressure(), true);
+  free = 310;
+  const timeout = setTimeout(() => gate.cancel('build'), 5000);
+  try { await check; } finally { clearTimeout(timeout); }
+  assert.equal(launches, 1);
+  assert.equal(gate.stats().waitingForMemory, 0);
 });

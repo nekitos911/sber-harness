@@ -1,5 +1,5 @@
 import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
-import { createExecutionAdmission } from './execution-admission.js';
+import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { pendingWorktreeCreation } from './worktree-creation.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
 // terminal sessions (PTY), statuses, transcripts. Orchestration plugs in through hooks (preamble, turnEnded).
@@ -15,7 +15,7 @@ import { authorizesInvestigationEdit, documentationOnly, investigationRequest, i
 import { turnWorkBrief } from './work-brief.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { CODE_ROOT, effectiveTransport } from './config.js';
+import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
 import { agentMcpServersFor, agentProfileText, canRequestMcp, documentProcedurePrompt, gigaShellExitCode, managedMcpDeny, roleMcpExclusions, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
@@ -255,9 +255,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const contextReportMaxAge = 5 * 60000;
   store.keepLoaded = (sid) => !!rt.get(sid)?.running; // a streaming turn keeps its transcript in memory
   // agents.<id>.transport "acp": long-lived agent processes; session.warm = its process is loaded
+  const memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB);
   const acp = createAcp({
     settings: agent => config.agents[agent] ?? {},
-    memoryFloorMiB: () => config.orchestration?.minFreeMemoryMiB ?? 0,
+    memoryPressure,
     onCapacity: () => admission.wake(),
     hasWaiters: () => [...rt].some(([sid, r]) => r.waitingForConnection && admission.waiting(sid)),
     heldBySession(sid, externalId, agent) {
@@ -405,8 +406,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (sessionTransport(s) !== 'acp') return true;
     const allowed = acp.canStart(s.id, s.agent);
     runtime(s.id).waitingForConnection = !allowed;
+    if (!allowed && acp.waitingReason(s.id) === 'memory') return 'memory';
     return allowed;
-  }, config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
+  }, memoryPressure, config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
     const r = rt.get(s.id);
     if (!r?.running || r.closedEarly || r.executionSuspended) return [];
     const scope = executionTask(s);
@@ -625,13 +627,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const ownership = { state: rt.get(s.id)?.cliHandoff ? 'handoff' : s.origin === 'cli' ? 'unknown' : 'harness',
       provider: s.launcherId ?? s.agent, externalSessionId: s.externalSessionId ?? null,
       workspaceId: s.workspaceId ?? null, cwd: s.cwd, lastSyncAt: s.cliSyncedAt ?? null };
+    const wait = admission.waitReason(s.id);
     return { ...s, ownership, contextWindow: window && { ...window, nominal: window.limit, ...policy }, contextLimit: compatibleContextLimit(window),
       ...(s.context ? { context: usage } : {}), contextMatchesWindow: matchingContextUsage(s),
       contextGauge: sessionContextGauge(s, policy, snapshot),
       openQuestionRefs, autonomy: autonomy(s), approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
       ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
-        ...acp.state(s.id), waiting: !!rt.get(s.id)?.waitingForConnection && admission.waiting(s.id),
-        waitReason: rt.get(s.id)?.waitingForConnection && admission.waiting(s.id) ? acp.waitingReason() : null,
+        ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
+        waitReason: wait === 'memory' ? 'memory' : wait === 'provider' ? 'capacity' : null,
         lastEviction: s.acpEvicted?.reason ?? null,
       } } : {}),
       userInputRestriction: userInputRestriction(s),
@@ -4465,6 +4468,29 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
     children: (sid) => db.sessions.filter((s) => s.parentId === sid),
     view: sessionView,
+    resourceState() {
+      const loaded = acp.processes();
+      const roots = [...loaded];
+      for (const [sid, r] of rt) {
+        const h = r.handle;
+        if (!h?.pid || r.unadopted || (!h.resourceHandle && !h.reattached)) continue;
+        roots.push({ sid, pid: h.pid, handle: h.resourceHandle, startedAt: h.startedAt });
+      }
+      const workspaces = new Map(db.workspaces.map(w => [w.id, w]));
+      const sessions = new Map(db.sessions.map(s => [s.id, s]));
+      const processes = roots.map(({ sid, pid, handle, startedAt }) => {
+        const session = sessions.get(sid);
+        const ws = workspaces.get(session?.workspaceId);
+        return { pid, handle, startedAt, project: ws?.name ?? null, worktree: session?.worktreePath ?? (ws && (!ws.isGit || session.worktreeKind === 'main' || samePath(ws.path, session.cwd)) ? ws.path : null) };
+      });
+      const budget = admission.stats();
+      const limits = executionLimits(config.orchestration);
+      const providers = new Set([...Object.keys(config.agents).filter(id => effectiveTransport(config.agents[id]) === 'acp'), ...loaded.map(c => c.provider)]);
+      return { processes, workers: { used: budget.activeWorkers, limit: limits.global },
+        acp: [...providers].map(provider => ({ provider, loaded: loaded.filter(c => c.provider === provider).length,
+          limit: config.agents[provider]?.acpMaxLoaded ?? ACP_POOL_DEFAULTS.acpMaxLoaded, warm: loaded.filter(c => c.provider === provider && c.warm).length })),
+        checks: { used: budget.activeBuilds, limit: limits.checks }, executionQueued: budget.executionQueued };
+    },
     executionStats: admission.stats,
     wakeExecution: admission.wake,
     refreshAcpPool: acp.changed,
@@ -4476,7 +4502,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     pauseExecution(value) { admission.setPaused(value); hooks.executionPolicyChanged?.(); },
     cancelQueuedOperations: admission.cancelQueuedOperations,
     activeChecks: admission.activeChecks,
-    activeRuntimeSessions: () => [...rt].filter(([, r]) => r.running || r.bgHosts?.size || r.selfTurn || r.pty).map(([id]) => id),
+    activeRuntimeSessions({ includeObservers = true } = {}) {
+      const active = new Set();
+      for (const [id, r] of rt) {
+        if (r.running || r.bgHosts?.size || r.selfTurn || r.pty) active.add(id);
+      }
+      if (includeObservers) for (const s of db.sessions) {
+        if (s.bgShells?.length || s.shellWakes?.length) active.add(s.id);
+        if (s.virtual && s.background && s.status === 'running' && !s.archived && s.parentId) active.add(s.parentId);
+      }
+      return [...active];
+    },
     executionQueued: admission.waiting,
     executionSuspended: (id) => !!rt.get(id)?.executionSuspended,
     async withWorkerWait(sid, wait) {

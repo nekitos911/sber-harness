@@ -38,10 +38,10 @@ export function OrchestrationPreferences({ form, update }: Props) {
         <Select label="Параллельные проверки" value={String(value.maxConcurrentChecks ?? 1)} options={choices(value.maxConcurrentChecks ?? 1)}
           onChange={n => set({ maxConcurrentChecks: Number(n) })} />
       </Row>
-      <Row label="Резерв свободной памяти" hint="При нехватке памяти новые запуски ждут. Для возобновления требуется ещё 128 МиБ сверх резерва.">
-        <Select label="Резерв свободной памяти" value={String(value.minFreeMemoryMiB ?? 0)}
+      <Row label="Дополнительный резерв памяти" hint="Системный минимум действует всегда. После нехватки памяти новые запуски ждут запас 128 МиБ сверх порога.">
+        <Select label="Дополнительный резерв памяти" value={String(value.minFreeMemoryMiB ?? 0)}
           options={[...new Set([0, 512, 1024, 2048, 4096, value.minFreeMemoryMiB ?? 0])].sort((a, b) => a - b)
-            .map(n => ({ value: String(n), label: n ? `${n} МиБ` : 'Выключен' }))}
+            .map(n => ({ value: String(n), label: n ? `${n} МиБ` : 'Только системный минимум' }))}
           onChange={n => set({ minFreeMemoryMiB: Number(n) })} />
       </Row>
       <Row label="Исполнителей на одну задачу" hint={solo ? 'В режиме одного агента выполняется один рабочий ход задачи за раз.' : 'Общий предел также применяется.'}>

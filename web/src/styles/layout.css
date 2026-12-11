@@ -51,6 +51,19 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 }
 .statusbar > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .statusbar .end { margin-inline-start: auto; }
+.resource-trigger svg { width: 13px; height: 13px; }
+.resource-pop { gap: 7px; font-variant-numeric: tabular-nums; }
+.resource-memory, .resource-pop dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; }
+.resource-pop dl { margin: 0; border-top: 1px solid var(--rule-soft); padding-top: 8px; }
+.resource-acp { display: contents; }
+.resource-pop dd { text-align: end; margin: 0; }
+.resource-pop meter { width: 100%; height: 9px; }
+.resource-pop table { border-collapse: collapse; width: 100%; }
+.resource-pop :is(td,th) { padding: 3px 0 3px 8px; text-align: right; white-space: nowrap; }
+.resource-pop th:first-child { padding-left: 0; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.resource-pop tbody th { font-weight: normal; }
+.resource-pop thead { color: var(--ink-3); font-size: var(--fs-sm); }
+@media (max-width: 760px) { .resource-trigger span { display: none; } }
 .sb-service-warning { width: 14px; height: 14px; flex: none; }
 .statusbar :is(.conn, .sb-version) { flex-shrink: 0; }
 .statusbar .conn::after { flex: none; }

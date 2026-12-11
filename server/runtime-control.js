@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { createResourceMonitor } from './resource-monitor.js';
 import { pendingMutations } from './integrations/mutations.js';
 
 export function localOrigin(value) {
@@ -20,6 +21,9 @@ const local = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socke
 export function createRuntimeControl({ store, config, sessions, getUrl, shutdown }) {
   const { db } = store;
   const instanceId = randomUUID();
+  const currentPlans = () => Object.values(db.orchestrationPlans ?? {}).filter(plan => !plan.settledAt);
+  const pendingNodes = plans => plans.reduce((total, plan) => total + plan.nodes.filter(node => node.state === 'pending').length, 0);
+  const resources = createResourceMonitor(() => ({ ...sessions.resourceState(), waiting: pendingNodes(currentPlans()) }));
   let mode = db.runtimePaused ? 'paused' : 'running';
   let timer;
   let requests = 0;
@@ -29,15 +33,16 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
 
   function status(withNotifications = false) {
     const receipts = pendingMutations(config);
-    const activeSessions = new Set(sessions.activeRuntimeSessions());
+    // A confirmed shutdown can detach durable observers. Ordinary shutdown and drain must keep them alive.
+    const activeSessions = new Set(sessions.activeRuntimeSessions({ includeObservers: mode !== 'shutting_down' }));
     const execution = sessions.executionStats();
     const active = requests + activeSessions.size + execution.activeOperations + receipts.filter(r => r.active).length;
     const chats = db.sessions.filter(s => !s.archived);
     const queued = chats.reduce((total, s) => total + (s.queue?.length ?? 0), 0);
-    const activeAgents = chats.filter(s => s.kind === 'chat' && !s.virtual && activeSessions.has(s.id)).length;
-    const admittedPlans = Object.values(db.orchestrationPlans ?? {}).filter(plan => !plan.settledAt);
+    const activeAgents = chats.filter(s => s.kind === 'chat' && !s.virtual && s.status === 'running' && activeSessions.has(s.id)).length;
+    const admittedPlans = currentPlans();
     const acceptedGoals = admittedPlans.reduce((total, plan) => total + plan.nodes.length, 0);
-    const waitingTasks = admittedPlans.reduce((total, plan) => total + plan.nodes.filter(node => node.state === 'pending').length, 0);
+    const waitingTasks = pendingNodes(admittedPlans);
     const waitingForUser = chats.filter(s => s.waitingFor === 'answer' || s.waitingFor === 'permission' || s.openQuestionCount > 0).length;
     const unknown = receipts.filter(r => !r.active).length + chats.filter(s => s.interrupted?.reason === 'unknown_result' ||
       s.acpRecovery?.reason === 'unknown_delivery' || s.startBlocked === 'reconciliation' ||
@@ -106,7 +111,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
         setPause(true);
         mode = 'shutting_down';
         sessions.cancelQueuedOperations();
-        try { for (const id of sessions.activeRuntimeSessions()) sessions.stop(id, { shutdown: true }); }
+        try { for (const id of sessions.activeRuntimeSessions({ includeObservers: false })) sessions.stop(id, { shutdown: true }); }
         catch (error) { mode = 'paused'; throw error; }
         monitor();
       } else finish();
@@ -130,6 +135,10 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     identity,
     close: () => clearInterval(timer),
     register(route) {
+      route('GET', '/api/runtime/resources', ({ req }) => {
+        if (!local(req)) fail(403, 'Ресурсы доступны только локальному владельцу');
+        return resources();
+      });
       route('GET', '/api/runtime/status', ({ req, query }) => {
         if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');
         return status(query.notifications === '1');

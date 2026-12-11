@@ -1,4 +1,4 @@
-import { freemem } from 'node:os';
+import { freemem, totalmem } from 'node:os';
 
 const positiveLimit = (value, fallback) => Number.isInteger(value) && value >= 1 && value <= 50 ? value : fallback;
 export const executionLimits = (policy = {}) => ({
@@ -8,14 +8,30 @@ export const executionLimits = (policy = {}) => ({
 });
 const scopeOf = (scope) => typeof scope === 'function' ? scope() : scope;
 
+const MiB = 1024 ** 2;
+
+// The same pressure latch governs cold starts, managed commands and reclaimable ACP connections.
+export function createMemoryPressure(configuredFloor = () => 0,
+  freeBytes = () => process.availableMemory?.() ?? freemem(),
+  totalBytes = () => Math.min(totalmem(), process.constrainedMemory?.() || Infinity)) {
+  let low = false;
+  return () => {
+    const floor = configuredFloor();
+    const emergency = Math.min(512 * MiB, totalBytes() * 0.08);
+    const reserve = Number.isSafeInteger(floor) && floor > 0 ? floor * MiB : 0;
+    low = freeBytes() < Math.max(emergency, reserve) + (low ? 128 * MiB : 0);
+    return low;
+  };
+}
+
 // Provider turns and managed operations share execution slots; heavy operations also need a check slot.
-export function createExecutionAdmission({ config, running, taskKey, canStart = () => true, freeBytes = freemem, onChange }) {
+export function createExecutionAdmission({ config, running, taskKey, canStart = () => true, freeBytes,
+  memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB, freeBytes), onChange }) {
   const pending = new Map();
   const checks = new Map();
   let paused = false;
   let scheduled = false;
   let memoryTimer;
-  let lowMemory = false;
   let lastView;
 
   function heavyCount() {
@@ -38,13 +54,12 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       const active = [...running(), ...[...checks.values()].map(check => scopeOf(check.scope))];
       if (active.length >= limits.global || scope && active.filter(key => key === scope).length >= limits.task) return 'slot';
     }
-    const configuredFloor = config.orchestration?.minFreeMemoryMiB;
-    const floor = Number.isSafeInteger(configuredFloor) && configuredFloor > 0 ? configuredFloor : 0;
-    if (floor && !request.resuming) {
-      lowMemory = freeBytes() < (floor + (lowMemory ? 128 : 0)) * 1024 ** 2;
-      if (lowMemory) return 'memory';
-    } else if (!floor) lowMemory = false;
-    if (request.session && !canStart(request.session)) return 'provider';
+    if (!request.resuming && memoryPressure()) return 'memory';
+    if (request.session) {
+      const allowed = canStart(request.session);
+      if (allowed === 'memory') return 'memory';
+      if (!allowed) return 'provider';
+    }
     return null;
   }
   function wake() {
@@ -93,6 +108,7 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
     setPaused(value) { paused = value; wake(); },
     activeChecks: () => checks.size,
     waiting: id => pending.has(id),
+    waitReason: id => pending.get(id)?.reason,
     cancel(id) {
       const request = pending.get(id);
       if (!request) return false;
@@ -112,7 +128,10 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
     start(session, start, valid, granted) {
       if (granted) return true;
       const request = { session, ownerId: session.id, scope: () => taskKey(session), start, valid };
-      if (!pending.size && !reason(request)) return true;
+      if (!pending.size) {
+        request.reason = reason(request);
+        if (!request.reason) return true;
+      }
       defer(session.id, request);
       return false;
     },

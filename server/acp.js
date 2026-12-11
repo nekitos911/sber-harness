@@ -7,7 +7,7 @@ import { connectionKey } from './agent-connection.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { freemem, totalmem } from 'node:os';
+import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { delegationSource } from './delegation.js';
@@ -334,8 +334,7 @@ export function autoApprove({ toolCall, options, recoveryOnly = false } = {}) {
 export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () => {}, idleFullAccess = () => false, blocksNative = null,
   settings = () => ({}), heldBySession = () => null, beforeEvict = () => {}, onCapacity = () => {}, hasWaiters = () => false,
   memoryFloorMiB = () => 0,
-  memoryPressure = () => (process.availableMemory?.() ?? freemem()) < Math.max(Math.min(512 * 1024 ** 2, totalmem() * 0.08),
-    (memoryFloorMiB() > 0 ? memoryFloorMiB() + 128 : 0) * 1024 ** 2) } = {}) {
+  memoryPressure = createMemoryPressure(memoryFloorMiB) } = {}) {
   const conns = new Map();
   const retiring = new Map();
   const reservations = new Map(); // includes preparation and the cold-start semaphore, before spawn
@@ -373,6 +372,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       if (!waitingForMemory) { waitingForMemory = true; changed(); }
       return false;
     }
+    waitingForMemory = false;
     const max = settings(agent).acpMaxLoaded ?? ACP_POOL_DEFAULTS.acpMaxLoaded;
     if (usage(agent) < max) return true;
     if (![...retiring.values()].some(c => c.agent === agent)) {
@@ -969,7 +969,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
   }
 
   return {
-    turn, canStart, changed, waitingReason: () => waitingForMemory ? 'memory' : 'capacity',
+    turn, canStart, changed, waitingReason: sid => !retiring.has(sid) && waitingForMemory ? 'memory' : 'capacity',
     reserve(sid, agent) {
       const lease = { agent };
       reservations.set(sid, lease);
@@ -978,6 +978,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         reservations.delete(sid);
         changed();
       };
+    },
+    processes() {
+      return [...conns.values(), ...retiring.values()].filter(c => c.child.pid && c.child.exitCode === null && c.child.signalCode === null && !c.dead)
+        .map(c => ({ pid: c.child.pid, handle: c.child, sid: c.sid, provider: c.agent,
+          warm: !!c.idleSince && !c.turn && !reservations.has(c.sid) && !retiring.has(c.sid) }));
     },
     saturated(agent) {
       return (usage(agent) >= (settings(agent).acpMaxLoaded ?? ACP_POOL_DEFAULTS.acpMaxLoaded) || memoryPressure())

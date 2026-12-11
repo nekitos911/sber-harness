@@ -112,13 +112,8 @@ export function createAdopter({ config, store, sessions, history }) {
     return !!fresh.length;
   }
 
-  /** Records touched since `since` (the adoptDays window); `since` null reads every record ever written. */
-  async function recent(since) {
-    const all = await history.recent(0);
-    return since == null ? all : all.filter(({ rec }) => (rec.updatedAt || 0) >= since);
-  }
-
-  async function pass({ since = Date.now() - Number(config.history?.adoptDays ?? 14) * 86400000 } = {}) {
+  async function pass(days = config.history?.adoptDays ?? 14) {
+    const since = Number(days) === 0 ? 0 : Date.now() - Number(days) * 86400000;
     if (config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
     const ignored = new Set(db.cliIgnored || []);
     const owned = new Map(db.sessions.filter((s) => s.externalSessionId).map((s) => [JSON.stringify([s.agent, s.externalSessionId]), s]));
@@ -128,7 +123,7 @@ export function createAdopter({ config, store, sessions, history }) {
     let refreshed = 0;
     // the chats a record belongs to: what a later pass must not adopt again while the record is still there
     const touched = new Map(); // chat id -> the record's id
-    for (const { agent, rec } of await recent(since)) {
+    for await (const { agent, rec } of history.recentRecords(since)) {
       if (rec.raw || /\.runtime\.json$/i.test(rec.file) || ignored.has(rec.id)) continue;
       const msgs = historyMessages(rec, agent);
       const own = owned.get(JSON.stringify([agent, rec.id]));
@@ -169,7 +164,7 @@ export function createAdopter({ config, store, sessions, history }) {
     /** One pass over the records touched within `adoptDays` (or over all of them) → { adopted, refreshed }. */
     adopt(days) {
       const key = days ?? null;
-      const run = running.get(key) || pass(days == null ? {} : { since: Date.now() - days * 86400000 });
+      const run = running.get(key) || pass(days ?? undefined);
       running.set(key, run);
       run.finally(() => { if (running.get(key) === run) running.delete(key); }).catch(() => {});
       return run;

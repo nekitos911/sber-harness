@@ -118,6 +118,25 @@ try {
     openSamples.push(performance.now()-t);
   }
   console.log('navigationMs', { first:openSamples[0], reloadP95:p95(openSamples.slice(1)) });
+  // Switching away releases a long page, while its first visible message stays the reading position on return.
+  const readingPosition = () => {
+    const scroller = document.querySelector('.tabpanel:not([hidden]) .chat-scroll');
+    const top = scroller.getBoundingClientRect().top;
+    const row = [...scroller.querySelectorAll('[data-mid]')].find(el => el.getBoundingClientRect().bottom > top);
+    return row && { id: row.dataset.mid, offset: Math.round(row.getBoundingClientRect().top - top) };
+  };
+  const position = () => evaluate('(' + readingPosition + ')()');
+  await evaluate('document.querySelector(".tabpanel:not([hidden]) .chat-scroll").scrollTop = 1600');
+  await pause(250);
+  const anchor = await position();
+  assert.ok(anchor?.id);
+  await evaluate('document.querySelectorAll(".tab-select")[1].click()');
+  await waitFor(() => evaluate('document.querySelectorAll(".tabpanel[hidden] .msg-wrap").length === 0'), { what:'hidden long transcript released' });
+  await evaluate('document.querySelectorAll(".tab-select")[0].click()');
+  await waitFor(async () => {
+    const current = await position();
+    return current?.id === anchor.id && Math.abs(current.offset - anchor.offset) <= 2;
+  }, { what:'same transcript row and offset after returning' });
   // Visit every tab, then return to the editable coordinator chat.
   const switches = [];
   for (let i=0;i<=31;i++) switches.push(await evaluate('(async()=>{const t=performance.now();document.querySelectorAll(".tab-select")['+(i%30)+'].click();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return performance.now()-t})()'));

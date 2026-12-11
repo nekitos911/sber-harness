@@ -176,28 +176,124 @@ export function historyFolder(rec) {
   return line && path.isAbsolute(line) ? line : null;
 }
 
-/** Per-agent history readers (async) with a file-mtime cache and a per-folder index of explicit cwds. */
-export function createHistory(config) {
-  const cache = new Map(); // file -> { mtimeMs, rec }
-  const dirIndex = new Map(); // <hash>/chats folder -> { mtimeMs, cwds } — the explicit cwds its records name
+const IO_LIMIT = 12;
 
-  async function readRec(file) {
-    let st;
-    try { st = await fs.promises.stat(file); } catch { return null; }
-    let hit = cache.get(file);
-    if (!hit || hit.mtimeMs !== st.mtimeMs) {
-      let rec;
-      try { rec = parseHistoryFile(file, await fs.promises.readFile(file, 'utf8')); } catch { return null; }
-      hit = { mtimeMs: st.mtimeMs, rec: { ...rec, file, updatedAt: rec.updatedAt || st.mtimeMs } };
-      cache.set(file, hit);
-    }
-    return hit.rec;
+// Both cardinality and payload matter: one CLI file may contain an entire long-running chat.
+function historyCache(limit, byteLimit = Infinity) {
+  const entries = new Map();
+  let total = 0;
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return;
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.value;
+    },
+    set(key, value, bytes) {
+      const previous = entries.get(key);
+      if (previous) { total -= previous.bytes; entries.delete(key); }
+      if (bytes > byteLimit) return;
+      entries.set(key, { value, bytes });
+      total += bytes;
+      while (entries.size > limit || total > byteLimit) {
+        const oldest = entries.keys().next().value;
+        total -= entries.get(oldest).bytes;
+        entries.delete(oldest);
+      }
+    },
+  };
+}
+
+/** Directory listings retain summaries. Full transcripts are cached only for readers that requested their contents. */
+export function createHistory(config) {
+  const summaries = historyCache(8192, 4 * 1024 * 1024);
+  const bodies = historyCache(16, 8 * 1024 * 1024);
+  const dirIndex = historyCache(512, 1024 * 1024);
+  const loading = new Map();
+  const waiting = [];
+  let active = 0;
+
+  async function limited(fn) {
+    if (active < IO_LIMIT) active++;
+    else await new Promise(resolve => waiting.push(resolve));
+    try { return await fn(); }
+    finally { if (waiting.length) waiting.shift()(); else active--; }
   }
 
-  async function dirRecords(dir) {
-    let files = [];
-    try { files = (await fs.promises.readdir(dir)).filter((f) => /\.(jsonl?|ndjson)$/i.test(f)); } catch {}
-    return (await Promise.all(files.map((name) => readRec(path.join(dir, name))))).filter(Boolean);
+  function missing(error) {
+    if (error.code === 'EMFILE' || error.code === 'ENFILE') {
+      throw Object.assign(new Error('Недостаточно файловых дескрипторов для чтения истории CLI. Повторите запрос.'), { status: 503, cause: error });
+    }
+    return null; // a removed or inaccessible recording
+  }
+
+  async function load(file, stamp, mtimeMs) {
+    let text;
+    try { text = await fs.promises.readFile(file, 'utf8'); } catch (e) { return missing(e); }
+    let rec;
+    try { rec = parseHistoryFile(file, text); } catch { return null; }
+    rec.file = file;
+    rec.updatedAt ||= mtimeMs;
+    const user = rec.messages.find(m => String(m.type || m.role).toLowerCase() === 'user');
+    const summary = { id: rec.id, projectHash: rec.projectHash, cwd: rec.cwd, file, model: rec.model,
+      title: redactHistory(user ? textOf(user.content) : path.basename(file)).replace(/\s+/g, ' ').trim().slice(0, 80),
+      startedAt: rec.startedAt ?? null, updatedAt: rec.updatedAt, messages: rec.messages.length, ...(rec.raw && { raw: true }) };
+    // A sliced title or parsed field can keep the entire source string alive in V8.
+    const encoded = JSON.stringify(summary);
+    const detached = JSON.parse(encoded);
+    summaries.set(file, { stamp, summary: detached }, Buffer.byteLength(encoded));
+    return { summary: detached, rec, bytes: Buffer.byteLength(text) };
+  }
+
+  async function read(file, needsBody) {
+    let st;
+    try { st = await fs.promises.stat(file); } catch (e) { return missing(e); }
+    const stamp = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+    const meta = summaries.get(file);
+    if (meta?.stamp === stamp) {
+      const summary = meta.summary;
+      if (!needsBody?.(summary)) return { summary };
+      const body = bodies.get(file);
+      if (body?.stamp === stamp) return { summary, rec: body.rec };
+    }
+    const key = file + '\0' + stamp;
+    let pending = loading.get(key);
+    if (!pending) {
+      pending = load(file, stamp, st.mtimeMs).finally(() => loading.delete(key));
+      loading.set(key, pending);
+    }
+    const loaded = await pending;
+    if (!loaded || !needsBody?.(loaded.summary)) return loaded && { summary: loaded.summary };
+    bodies.set(file, { stamp, rec: loaded.rec }, loaded.bytes);
+    return { summary: loaded.summary, rec: loaded.rec };
+  }
+
+  async function folderStat(dir) {
+    try { return await limited(() => fs.promises.stat(dir)); } catch (e) { return missing(e); }
+  }
+
+  async function* batches(dir, needsBody, folder) {
+    let files;
+    try { files = await limited(() => fs.promises.readdir(dir)); }
+    catch (e) { missing(e); dirIndex.set(dir, { cwds: null }, 0); return; }
+    files = files.filter(f => /\.(jsonl?|ndjson)$/i.test(f));
+    const cwds = new Set();
+    let complete = true, cwdBytes = 0;
+    for (let i = 0; i < files.length; i += IO_LIMIT) {
+      const batch = await Promise.all(files.slice(i, i + IO_LIMIT).map(name => limited(() => read(path.join(dir, name), needsBody))));
+      if (folder) for (const row of batch) {
+        if (!row) { complete = false; continue; }
+        const cwd = row.summary.cwd;
+        if (typeof cwd === 'string' && !cwds.has(cwd) && cwdBytes < 32768) {
+          cwds.add(cwd);
+          cwdBytes += Buffer.byteLength(cwd);
+        }
+      }
+      yield batch;
+    }
+    // A partial scan or an oversized set cannot prove that a project is absent.
+    if (folder) dirIndex.set(dir, { mtimeMs: folder.mtimeMs, cwds: complete && cwdBytes < 32768 ? [...cwds] : null }, Math.min(cwdBytes, 32768));
   }
 
   /** The record's own idea of its folder: its fields, else the last line of the first user message. */
@@ -223,25 +319,6 @@ export function createHistory(config) {
 
   const agentDirs = (agent) => (config.agents[agent]?.history?.dirs || []).flatMap(globDirs);
 
-  /** Records of `agent`; with `wanted(hash, cwds)` only the folders it accepts are read (the others: a stat). */
-  async function* recordGroups(agent, wanted = null) {
-    for (const dir of agentDirs(agent)) {
-      let group;
-      if (wanted) {
-        let st;
-        try { st = await fs.promises.stat(dir); } catch { continue; }
-        let idx = dirIndex.get(dir);
-        if (!idx || idx.mtimeMs !== st.mtimeMs) {
-          group = await dirRecords(dir);
-          idx = { mtimeMs: st.mtimeMs, cwds: [...new Set(group.map((r) => r.cwd).filter(Boolean))] };
-          dirIndex.set(dir, idx);
-        }
-        if (!wanted(path.basename(path.dirname(dir)), idx.cwds)) continue;
-      }
-      yield group ?? await dirRecords(dir);
-    }
-  }
-
   /** sha256 of the cwd and its main-worktree root (Windows: both drive-letter cases, as CLIs differ). */
   function hashesFor(paths) {
     const set = new Set();
@@ -259,6 +336,18 @@ export function createHistory(config) {
   const same = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
   const agentsWithHistory = () => Object.keys(config.agents).filter((id) => config.agents[id]?.history?.dirs?.length && config.agents[id].enabled !== false);
 
+  async function* recentRecords(sinceMs) {
+    for (const agent of agentsWithHistory()) {
+      for (const dir of agentDirs(agent)) {
+        const st = await folderStat(dir);
+        if (!st) continue;
+        for await (const batch of batches(dir, r => r.updatedAt >= sinceMs, st)) {
+          for (const row of batch) if (row?.rec) yield { agent, rec: await resolveFolder(row.rec) };
+        }
+      }
+    }
+  }
+
   return {
     matches(rec, cwd) {
       const recorded = rec.cwd || historyFolder(rec);
@@ -272,48 +361,59 @@ export function createHistory(config) {
       const ours = (cwd) => paths.some((p) => p && same(p, cwd));
       const out = [];
       for (const agent of agentsWithHistory()) {
-        // only this project's <hash>/chats folders, plus folders whose records name this cwd explicitly
-        for await (const group of recordGroups(agent, (hash, cwds) => hashes.has(hash) || cwds.some(ours))) {
-          for (const rec of group) {
-            const mine = rec.cwd ? paths.some((p) => p && same(p, rec.cwd)) : hashes.has(rec.projectHash);
-            if (!mine) continue;
-            const firstUser = rec.messages.find((m) => String(m.type || m.role).toLowerCase() === 'user');
-            out.push({
-              id: rec.id, agent, cwd: rec.cwd || paths[0], file: rec.file, model: rec.model,
-              title: redactHistory(firstUser ? textOf(firstUser.content) : path.basename(rec.file)).replace(/\s+/g, ' ').trim().slice(0, 80),
-              startedAt: rec.startedAt ?? null, updatedAt: rec.updatedAt ?? null, messages: rec.messages.length,
-              linkedSessionId: linkedFor(agent, rec.id), ...(rec.raw ? { raw: true } : {}),
-            });
+        for (const dir of agentDirs(agent)) {
+          const st = await folderStat(dir);
+          if (!st) continue;
+          const hashMatches = hashes.has(path.basename(path.dirname(dir)));
+          const previous = dirIndex.get(dir);
+          if (!hashMatches && previous?.mtimeMs === st.mtimeMs && previous.cwds && !previous.cwds.some(ours)) continue;
+          const matches = [];
+          let explicit = false;
+          for await (const batch of batches(dir, null, st)) {
+            for (const row of batch) {
+              if (!row) continue;
+              const { projectHash, ...summary } = row.summary;
+              if (summary.cwd ? !ours(summary.cwd) : !hashes.has(projectHash)) continue;
+              if (summary.cwd) explicit = true;
+              matches.push({ ...summary, agent, cwd: summary.cwd || paths[0], linkedSessionId: linkedFor(agent, summary.id) });
+            }
           }
+          if (hashMatches || explicit) for (const match of matches) out.push(match);
         }
       }
       return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     },
-    /** Every record of every agent with history updated since `sinceMs` → [{ agent, rec }] (CLI chat adoption). */
-    async recent(sinceMs) {
-      const out = [];
-      for (const agent of agentsWithHistory()) {
-        for await (const group of recordGroups(agent)) {
-          for (const rec of group) if ((rec.updatedAt || 0) >= sinceMs) out.push({ agent, rec: await resolveFolder(rec) });
-        }
-      }
-      return out;
-    },
+    recentRecords,
+    async recent(sinceMs) { return Array.fromAsync(recentRecords(sinceMs)); },
     async get(agent, id, cwd = null) {
       if (!config.agents[agent]) fail(404, `агент ${agent} не найден`);
-      // The list and the import button know the project. Its hash or the explicit-cwd index usually gives one directory.
-      // A stale/missing index or an alias falls through to the ordered legacy search.
+      const dirs = agentDirs(agent);
+      const searched = new Set();
+      let fallback;
+      let fallbackDir;
+      const find = async (dir, inFolder) => {
+        for await (const batch of batches(dir, r => r.id === id)) {
+          for (const row of batch) {
+            if (!row?.rec) continue;
+            if (!inFolder || inFolder(row.summary)) return resolveFolder(row.rec);
+            if (!fallback) { fallback = row.rec; fallbackDir = dir; }
+          }
+        }
+      };
       if (typeof cwd === 'string' && path.isAbsolute(cwd)) {
         const hashes = hashesFor([cwd]);
-        for (const dir of agentDirs(agent)) {
-          if (!hashes.has(path.basename(path.dirname(dir))) && !dirIndex.get(dir)?.cwds.some(p => same(p, cwd))) continue;
-          const rec = (await dirRecords(dir)).find(r => r.id === id && (r.cwd ? same(r.cwd, cwd) : hashes.has(r.projectHash)));
-          if (rec) return resolveFolder(rec);
+        for (const dir of dirs) {
+          if (!hashes.has(path.basename(path.dirname(dir))) && !dirIndex.get(dir)?.cwds?.some(p => same(p, cwd))) continue;
+          searched.add(dir);
+          const rec = await find(dir, r => r.cwd ? same(r.cwd, cwd) : hashes.has(r.projectHash));
+          if (rec) return rec;
         }
       }
-      for await (const group of recordGroups(agent)) {
-        const rec = group.find((r) => r.id === id);
-        if (rec) return resolveFolder(rec);
+      for (const dir of dirs) {
+        if (dir === fallbackDir) return resolveFolder(fallback);
+        if (searched.has(dir)) continue;
+        const rec = await find(dir);
+        if (rec) return rec;
       }
       fail(404, `сессия истории ${id} не найдена`);
     },

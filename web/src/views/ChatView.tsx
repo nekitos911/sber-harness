@@ -119,7 +119,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const [wasActive, setWasActive] = useState(active)
   if (active !== wasActive) { // re-shown: a fresh mark, set during render so the first frame already has it
     setWasActive(active)
-    if (active) { setMark({ since: loadDraft<number>(seenKey), at: Date.now() }); restored.current = false }
+    if (active) {
+      setMark({ since: loadDraft<number>(seenKey), at: Date.now() })
+      initialScroll.current ??= viewportAnchor.current
+      restored.current = false
+    }
   }
   // Folding a tool or resizing the viewport can reveal the last message without firing a scroll event.
   useEffect(() => {
@@ -177,6 +181,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && !questionSettled(m.question)), [meta?.refs, tail])
   const before = history ? history.before : meta?.before ?? null
   const after = history && (history.after ?? (history.items.at(-1)?.id !== tail.at(-1)?.id ? history.items.at(-1)?.id : null))
+  // Keep the composer mounted, but release rendered pages of long transcripts while their tabs are hidden.
+  const renderTranscript = active || (!before && !after)
   const idSet = useMemo(() => new Set(list.map((m) => m.id)), [list])
   const detachedRefs = (meta?.refs ?? []).filter((m) => !idSet.has(m.id) &&
     (pendingMessage(m) || (session?.waitingFor === 'answer' && isHistoryAsk(m))))
@@ -326,7 +332,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (active) return
     operation.current++
     if (history) {
-      initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
+      initialScroll.current = viewportAnchor.current ?? loadDraft<ScrollAnchor>(`scroll:${id}`)
       setHistory(null)
     }
     setPaging(false)
@@ -350,7 +356,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   useEffect(() => {
     const pagehide = () => { if (active && scroller.current) persistRef.current(scroller.current) }
     window.addEventListener('pagehide', pagehide)
-    return () => { window.clearTimeout(scrollTimer.current); window.removeEventListener('pagehide', pagehide) }
+    return () => {
+      if (scrollTimer.current) {
+        window.clearTimeout(scrollTimer.current)
+        scrollTimer.current = 0
+        if (active && !initialScroll.current) saveDraft(`scroll:${id}`, viewportAnchor.current)
+      }
+      window.removeEventListener('pagehide', pagehide)
+    }
   }, [active])
 
   // Follow new output unless the user scrolled up to read.
@@ -479,10 +492,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       {/* right click in the chat (as in Orca): an inner card with its own menu (a file) has handled it already */}
       <div className="chat-scroll" ref={scroller} tabIndex={-1} onScroll={(e) => {
         const el = e.currentTarget
+        if (!active || !el.clientHeight) return
         syncBottom(el)
-        viewportAnchor.current = stick.current ? null : readAnchor(el)
+        viewportAnchor.current = stick.current && !after ? null : readAnchor(el)
         window.clearTimeout(scrollTimer.current)
-        scrollTimer.current = window.setTimeout(() => { if (el.isConnected) persistRef.current(el) }, 180)
+        scrollTimer.current = window.setTimeout(() => {
+          scrollTimer.current = 0
+          if (el.isConnected) persistRef.current(el)
+        }, 180)
       }}
         onContextMenu={(e) => { if (e.defaultPrevented || (e.target as HTMLElement).closest('a, input, textarea')) return; e.preventDefault(); setMenuAt({ x: e.clientX, y: e.clientY }) }}>
         <div className="chat-col" ref={transcript} role="log" aria-live="polite" aria-relevant="additions">
@@ -510,7 +527,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               {paging ? 'Загрузка…' : 'Показать ранее'}
             </button>
           )}
-          {items.map((it) => {
+          {renderTranscript && items.map((it) => {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />

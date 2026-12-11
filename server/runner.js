@@ -507,6 +507,10 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
   return {
     pid,
     startedAt,
+    get resourceHandle() {
+      return child && child.exitCode === null && child.signalCode === null ? child : null;
+    },
+    reattached: !!reattach,
     turn,
     stop() {
       if (!reattach) return kill('stop');

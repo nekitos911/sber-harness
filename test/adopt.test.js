@@ -130,6 +130,17 @@ test('reset and forced deletion cannot take ownership of an imported CLI session
   assert.deepEqual((await sessions()).filter((x) => x.externalSessionId === 'cli-chat-1').map(({ id }) => id), [s.id]);
 });
 
+test('the ordinary adoption window skips an old recording and zero explicitly includes it', async () => {
+  const id = 'old-archive-session';
+  record('old-archive.json', id, [gigacode('Работа из архива'), answer('Готово')], { lastUpdated: '2020-01-01T10:00:00Z' });
+  assert.equal((await h.api('POST', '/api/history/adopt', { adoptDays: 14 })).status, 200);
+  assert.ok(!(await sessions()).some(s => s.externalSessionId === id));
+  assert.equal((await h.api('POST', '/api/history/adopt', { adoptDays: 0 })).status, 200);
+  const old = (await sessions()).find(s => s.externalSessionId === id);
+  assert.ok(old);
+  assert.deepEqual((await messages(old.id)).map(m => m.kind), ['user', 'assistant']);
+});
+
 test('a live fixture CLI stays untouched even when its recording timestamp is old', async t => {
   const nativeId = 'cli-live-1';
   const file = path.join(chats, 'session-live.json');

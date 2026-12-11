@@ -532,6 +532,22 @@ export interface Integrations {
   tasksSyncing?: boolean
 }
 
+export interface ResourceUsage { cpu: number | null; bytes: number | null }
+export interface ResourceProcess { pid: number; startedAt: number }
+export interface RuntimeResources {
+  totalBytes: number
+  freeBytes: number
+  harness: ResourceUsage
+  agents: ResourceUsage
+  groups: (ResourceUsage & { project: string | null; worktree: string | null })[]
+  accounted: ResourceProcess[]
+  workers: { used: number; limit: number }
+  acp: { provider: string; loaded: number; limit: number; warm: number }[]
+  checks: { used: number; limit: number }
+  waiting: number
+  executionQueued: number
+}
+
 export interface ExecutionBudget {
   usedSlots: number
   waitReasons: Record<string, 'slot' | 'build' | 'memory' | 'paused' | 'provider'>

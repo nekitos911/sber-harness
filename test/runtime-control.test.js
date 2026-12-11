@@ -161,6 +161,28 @@ test('a stale record naming a live unrelated listener never receives the owner t
   assert.equal(headers[0]['x-harness-token'], undefined);
 });
 
+test('ordinary shutdown and drain preserve a background shell observer after the model turn exits', async t => {
+  const f = await fixture(t);
+  const chat = (await f.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: f.root, prompt: '#bgshell' })).data;
+  const statusFile = path.join(f.root, 'shell-mock.status');
+  try {
+    await waitFor(async () => (await f.api('GET', '/api/state')).data.sessions.some(s =>
+      s.id === chat.id && s.status === 'idle' && !s.pid && s.bgShells?.length));
+    const observed = await f.status();
+    assert.ok(observed.active > 0);
+    assert.equal(observed.activeAgents, 0);
+    assert.equal((await f.command('shutdown')).status, 409);
+    assert.match((await f.command('drain')).data.blockedReason, /фоновой команды/);
+    await sleep(900);
+    assert.equal((await f.status()).mode, 'draining');
+  } finally {
+    fs.writeFileSync(statusFile, 'status: completed\nexit_code: 0\n');
+  }
+  await assertExited(f.pid, 30000);
+  const log = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'transcripts', chat.id + '.json')));
+  assert.ok(log.some(m => m.tool?.bgShell?.state === 'completed'));
+});
+
 test('a live terminal keeps drain open; confirmed shutdown closes its owned process', async t => {
   const f = await fixture(t);
   const term = (await f.api('POST', '/api/sessions', { kind: 'terminal', cwd: f.root })).data;

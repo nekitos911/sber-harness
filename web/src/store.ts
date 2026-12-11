@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
-import type { ExecutionBudget, AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
+import type { ResourceUsage, ResourceProcess, ExecutionBudget, AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
 import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
 import type { PrState } from './lib/pr'
@@ -134,6 +134,7 @@ export interface DesktopBridge {
   close: () => void
   preferences?: (patch?: { close?: string; notifications?: boolean }) => Promise<{ close: string; notifications: boolean }>
   runtimeMode?: () => Promise<string>
+  resourceMetrics?: (accounted: ResourceProcess[]) => Promise<ResourceUsage>
   cancelDrain?: () => Promise<void>
   onDestination?: (callback: (target: { sessionId?: string; taskId?: string; screen?: 'agents' | 'inbox' }) => void) => () => void
   pickFolder?: (initial?: string) => Promise<string | null>

@@ -84,7 +84,8 @@ async function run() {
 async function compareHistory(revision) {
   const root = tmpDir('harness-history-pair-');
   const source = execFileSync('git', ['show', revision + ':server/history.js'], { encoding: 'utf8' });
-  const absolute = source.replace("'./config.js'", JSON.stringify(new URL('../server/config.js', import.meta.url).href));
+  const historyUrl = new URL('../server/history.js', import.meta.url);
+  const absolute = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_, quote, spec) => 'from ' + JSON.stringify(new URL(spec, historyUrl).href));
   const baseline = await import('data:text/javascript;base64,' + Buffer.from(absolute).toString('base64'));
   try {
     const repos = Array.from({ length: 20 }, (_, i) => {

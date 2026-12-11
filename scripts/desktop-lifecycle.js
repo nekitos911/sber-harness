@@ -28,9 +28,40 @@ export function runtimeClient(runtime) {
   };
 }
 
+// Electron already normalizes percentCPUUsage over all logical CPUs; workingSetSize is KiB.
+export function desktopResourceMetrics(read, now = () => performance.now()) {
+  let sampledAt = -Infinity;
+  let previousIds = new Set();
+  let metrics = [];
+  return accounted => {
+    if (!Array.isArray(accounted)) throw new TypeError('Нужны идентификаторы учтённых процессов.');
+    const counted = new Map(accounted.filter(p => Number.isInteger(p?.pid) && Number.isFinite(p.startedAt)).map(p => [p.pid, p.startedAt]));
+    const elapsed = now() - sampledAt;
+    if (elapsed >= 4000) {
+      sampledAt = now();
+      previousIds = new Set(elapsed <= 12000 ? metrics.map(p => p.pid + ':' + p.creationTime) : []);
+      try { metrics = read(); } catch { metrics = []; }
+    }
+    let bytes = 0, cpu = 0;
+    for (const p of metrics) {
+      const birth = counted.get(p.pid);
+      if (birth !== undefined && Math.abs(p.creationTime - birth) < 1) continue;
+      // Linux boot-clock conversion can differ by a fraction of a second. Avoid a double count when identity is ambiguous.
+      if (birth !== undefined && (!p.creationTime || Math.abs(p.creationTime - birth) < 1000)) return { bytes: null, cpu: null };
+      const rss = p.memory?.workingSetSize;
+      bytes = bytes !== null && rss > 0 && Number.isFinite(rss) ? bytes + rss * 1024 : null;
+      const percent = p.cpu?.percentCPUUsage;
+      cpu = cpu !== null && previousIds.has(p.pid + ':' + p.creationTime) && Number.isFinite(percent) && percent >= 0
+        && Number.isFinite(p.cpu?.cumulativeCPUUsage) ? cpu + percent : null;
+    }
+    return metrics.length ? { bytes, cpu } : { bytes: null, cpu: null };
+  };
+}
+
 export function desktopLifecycle({ api, runtime, icon, show }) {
   const { app, BrowserWindow, dialog, Menu, Tray, Notification } = api;
   const request = runtimeClient(runtime);
+  const resourceMetrics = desktopResourceMetrics(() => app.getAppMetrics());
   const file = path.join(runtime.dataDir, 'desktop-preferences.json');
   const stored = readJsonFile(file);
   let prefs = { close: closeModes.includes(stored.close) ? stored.close : 'ask', notifications: stored.notifications === true };
@@ -142,6 +173,7 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     });
     handle('destination', () => { const target = links.get(win); links.delete(win); return target; });
     handle('runtime-mode', async () => (await request()).mode);
+    handle('resource-metrics', resourceMetrics);
     handle('cancel-drain', () => command('cancel-drain'));
     let outcome;
     win.on('close', event => {

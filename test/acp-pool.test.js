@@ -225,3 +225,57 @@ test('a cold start blocked by transient memory pressure wakes without any other 
     await waitFor(() => started, { timeout: 8000, what: 'pool memory monitor' });
   } finally { acp.close(); }
 });
+
+test('2 GiB profile with zero extra reserve: preserve held PID, reclaim warm PID and resume the original queued inputs', async t => {
+  const MiB = 1024 ** 2;
+  let free = 900;
+  t.mock.method(process, 'constrainedMemory', () => 2048 * MiB);
+  t.mock.method(process, 'availableMemory', () => free * MiB);
+  const x = await setup(t, { acpMaxLoaded: 4, acpMaxWarm: 4, acpIdleMin: 0 });
+  assert.equal(x.h.srv.config.orchestration.minFreeMemoryMiB, 0);
+  const warm = await x.create('first turn');
+  const first = await x.idle(warm);
+  const protectedId = await x.create('#perm');
+  const pinned = await waitFor(async () => { const s = await x.session(protectedId); return s.acpConnection.held === 'permission' && s; });
+
+  free = 120;
+  const cold = await x.create('queued ACP');
+  const headless = (await x.api('POST', 'sessions', { kind: 'chat', agent: 'mock', cwd: x.cwd, prompt: 'queued headless' })).id;
+  await waitFor(async () => (await x.api('GET', 'runtime/status')).waitingForMemory === 2);
+  assert.equal((await x.session(cold)).acpConnection.waitReason, 'memory');
+  await waitFor(async () => (await x.session(warm)).acpConnection.state === 'cold');
+  assert.equal((await x.session(warm)).acpConnection.lastEviction, 'memory');
+  assert.throws(() => process.kill(first.acpConnection.pid, 0), { code: 'ESRCH' });
+  assert.equal((await x.session(protectedId)).acpConnection.pid, pinned.acpConnection.pid);
+  assert.equal((await x.session(protectedId)).acpConnection.held, 'permission');
+  assert.equal((await x.session(headless)).turnCount, 0);
+  const saved = JSON.parse(fs.readFileSync(path.join(x.h.dataDir, 'db.json')));
+  for (const id of [cold, headless]) assert.equal(saved.sessions.find(s => s.id === id).queue.length, 1);
+
+  free = 230; // above the 8% entry threshold, below the recovery threshold
+  await sleep(1150);
+  assert.equal((await x.api('GET', 'runtime/status')).waitingForMemory, 2);
+  free = 310;
+  for (const id of [cold, headless]) {
+    const s = await x.idle(id);
+    assert.equal(s.turnCount, 1);
+    assert.equal(s.queue.length, 0);
+    assert.equal((await x.api('GET', 'sessions/' + id + '/messages')).filter(m => m.kind === 'user').length, 1);
+  }
+  await x.api('POST', 'sessions/' + warm + '/messages', { text: 'continue original' });
+  assert.equal((await x.idle(warm)).externalSessionId, first.externalSessionId);
+  assert.equal((await x.session(protectedId)).acpConnection.pid, pinned.acpConnection.pid);
+});
+
+test('a full pool reports capacity as soon as the cold request observes recovered memory', () => {
+  let low = true;
+  const pool = createAcp({ settings: () => ({ acpMaxLoaded: 1 }), memoryPressure: () => low });
+  const release = pool.reserve('busy', 'profile');
+  try {
+    assert.equal(pool.canStart('queued', 'profile'), false);
+    assert.equal(pool.waitingReason('queued'), 'memory');
+    low = false;
+    assert.equal(pool.canStart('queued', 'profile'), false);
+    assert.equal(pool.waitingReason('queued'), 'capacity');
+  } finally { release(); pool.close(); }
+});

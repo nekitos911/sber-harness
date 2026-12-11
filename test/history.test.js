@@ -183,3 +183,69 @@ test('CLI history masks credentials in the preview, title and persisted copy whi
   assert.match(unrecognized.body[0].text, /скрыто/);
   assert.ok(!unrecognized.body[0].text.includes(marker));
 });
+
+test('concurrent archive scans bound I/O, evict transcript bodies, and preserve complete fresh history', async t => {
+  const dir = path.join(root, 'bounded');
+  fs.mkdirSync(dir);
+  const recent = Date.now();
+  const write = (name, content, at) => fs.writeFileSync(path.join(dir, name + '.json'), JSON.stringify({
+    sessionId: name, cwd: repo, lastUpdated: new Date(at).toISOString(), messages: [{ type: 'user', content }],
+  }));
+  const names = Array.from({ length: 60 }, (_, i) => String(i).padStart(3, '0'));
+  for (const name of names) write(name, 'title ' + name, 100000);
+  const reader = createHistory({ agents: { mock: { history: { dirs: [dir] } } } });
+  let active = 0, peak = 0, reads = 0, stats = 0;
+  for (const method of ['stat', 'readFile']) {
+    const original = fs.promises[method];
+    t.mock.method(fs.promises, method, async (file, ...args) => {
+      active++;
+      peak = Math.max(peak, active);
+      if (method === 'readFile') reads++; else stats++;
+      try { return await original(file, ...args); } finally { active--; }
+    });
+  }
+  const list = () => reader.list([repo], () => null);
+  const results = await Promise.all([list(), list(), list()]);
+  assert.ok(peak <= 12, 'aggregate peak I/O = ' + peak);
+  for (const rows of results) assert.deepEqual(rows.map(r => r.id).sort(), names);
+  reads = 0;
+  assert.equal((await list()).length, names.length);
+  assert.equal(reads, 0, 'warm summaries do not reread message bodies');
+  for await (const { rec } of reader.recentRecords(0)) assert.equal(rec.messages[0].content, 'title ' + rec.id);
+  reads = stats = 0;
+  assert.equal((await reader.get('mock', names[0])).id, names[0]);
+  assert.equal(reads, 1, 'earliest body was evicted and remains retrievable');
+  assert.ok(stats <= 12, 'first match needs only the first batch');
+  assert.equal((await reader.get('mock', names[0])).messages.length, 1);
+  assert.equal(reads, 1, 'a repeated open reuses the bounded body cache');
+
+  write(names[0], 'new title', recent);
+  assert.equal((await list())[0].title, 'new title');
+  assert.deepEqual((await reader.recent(recent)).map(r => r.rec.messages[0].content), ['new title']);
+  fs.unlinkSync(path.join(dir, names[0] + '.json'));
+  await assert.rejects(reader.get('mock', names[0]), { status: 404 });
+  assert.equal((await list()).length, names.length - 1);
+  stats = 0;
+  await assert.rejects(reader.get('mock', 'not-present', repo), { status: 404 });
+  assert.equal(stats, names.length - 1, 'a hinted miss does not repeat the same directory scan');
+});
+
+test('a transcript larger than the body budget is returned in full and not retained', async t => {
+  const dir = path.join(root, 'large');
+  fs.mkdirSync(dir);
+  const n = 8 * 1024 * 1024 + 1;
+  fs.writeFileSync(path.join(dir, 'big.json'), JSON.stringify({ sessionId:'big', cwd:repo,
+    messages:[{ type:'user', content:'short' }, { type:'assistant', content:'a'.repeat(n) }] }));
+  const reader = createHistory({ agents:{ mock:{ history:{ dirs:[dir] } } } });
+  const spy = t.mock.method(fs.promises, 'readFile', fs.promises.readFile);
+  for (let i = 0; i < 2; i++) assert.equal((await reader.get('mock', 'big')).messages[1].content.length, n);
+  assert.equal(spy.mock.callCount(), 2);
+});
+
+test('file descriptor exhaustion cannot certify an empty listing', async t => {
+  const reader = createHistory({ agents:{ mock:{ history:{ dirs:[FIX] } } } });
+  const spy = t.mock.method(fs.promises, 'readFile', async () => { throw Object.assign(Error('fixture'), { code:'EMFILE' }); });
+  await assert.rejects(reader.list([repo], () => null), { status:503 });
+  spy.mock.restore();
+  assert.ok((await reader.get('mock', ID)).messages.length);
+});

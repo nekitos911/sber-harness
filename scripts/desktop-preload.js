@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   close: () => ipcRenderer.send('desktop:close'),
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
   runtimeMode: () => ipcRenderer.invoke('desktop:runtime-mode'),
+  resourceMetrics: accounted => ipcRenderer.invoke('desktop:resource-metrics', accounted),
   cancelDrain: () => ipcRenderer.invoke('desktop:cancel-drain'),
   onDestination: (callback) => {
     const read = () => ipcRenderer.invoke('desktop:destination').then(target => { if (target) callback(target); }).catch(() => {});
