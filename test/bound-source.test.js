@@ -28,7 +28,7 @@ const sourceSnapshot = {
     .concat({ url: ignored, status: 'not-applicable' }),
 };
 
-async function setup(t) {
+async function setup(t, { coordinatorReadOnly = false } = {}) {
   const root = tmpDir();
   const data = path.join(root, 'data');
   const configFile = path.join(root, 'config.json');
@@ -66,7 +66,7 @@ async function setup(t) {
   });
   const row = { kind: 'chat', agent: 'fixture', launcherId: 'mock', cwd: root, workspaceId: 'w_fixture', status: 'idle', taskId: 't_fixture', queue: [],
     createdAt: Date.now(), lastActivityAt: Date.now() };
-  const coordinator = { ...row, id: 's_coordinator', role: 'coordinator', workflow: { harness: true, intent: 'implement-description' } };
+  const coordinator = { ...row, id: 's_coordinator', role: 'coordinator', readOnly: coordinatorReadOnly, workflow: { harness: true, intent: 'implement-description' } };
   const analyst = { ...row, id: 's_analyst', role: 'worker', readOnly: true, taskId: null, parentId: coordinator.id };
   const legacyDocument = { url: doc, status: 'not-applicable', reason: 'Ссылка не обозначена как обязательная СА или SDD' };
   const draft = { ...row, id: 's_draft', role: 'solo', readOnly: true, taskId: null,
@@ -588,4 +588,32 @@ test('one approved MCP connection reads exact declared resources without per-too
   assert.equal(fs.existsSync(mutation), false);
   assert.ok(calls.every(({ method, endpoint, hasExpectedPrincipal }) =>
     ['initialize', 'resources/list', 'resources/read'].includes(method) && endpoint === '/resources' && hasExpectedPrincipal));
+});
+
+test('a read-only coordinator discovers and executes only pinned READ and VALIDATE operations, independently of direct MCP', async t => {
+  const f = await setup(t, { coordinatorReadOnly: true });
+  const config = f.srv.config;
+  config.orchestration.mcpRoleExclude.coordinator = [];
+  const endpoint = JSON.parse(fs.readFileSync(path.join(f.root, 'user-settings.json'), 'utf8')).mcpServers.reader;
+  const pin = { enabled: true, server: 'reader', profiles: ['fixture'], roles:['coordinator'], workspaces:['w_fixture'],
+    connection:{ transport:'stdio', command:endpoint.command, args:endpoint.args, credentialScope:'reader' } };
+  config.integrations.scopedOperations = [
+    { ...pin, id:'contract-read', mode:'read', tool:'docs_fetch_exact', urlPrefix:'https://docs.example.invalid/specs/', urlArg:'pageUrl' },
+    { ...pin, id:'contract-validate', mode:'verify', tool:'verify_gate', args:{gate:'required'}, resultPath:'outcome.passed' },
+    { ...pin, id:'hidden-from-lead', roles:['worker'], mode:'verify', tool:'http_success_only', resultPath:'ok' },
+  ];
+  const call=(tool,args)=>f.call(f.coordinator.id,tool,args);
+  const projection=(await call('inspect_context',{ mcp_query:'reader' })).body.facilities;
+  assert.equal(projection.mcp.find(row=>row.name==='reader').direct,false);
+  assert.deepEqual(projection.scopedOperations.map(op=>op.id),['contract-read','contract-validate']);
+  assert.doesNotMatch(JSON.stringify(projection),/hidden-from-lead|docs_fetch_exact|verify_gate|synthetic-reader-secret/);
+  assert.equal(f.getCalls().length,0);
+  const failedQuery=(await call('inspect_context',{ mcp_query:'not-configured' })).body.facilities;
+  assert.deepEqual(failedQuery.alternatives.operations.map(op=>op.id),['contract-read','contract-validate']);
+  assert.equal((await call('workflow_read_source',{kind:'operation',operation:'contract-read',address:doc})).body.status,'read');
+  const verdict=(await call('workflow_read_source',{kind:'operation',operation:'contract-validate'})).body;
+  assert.equal(verdict.status,'verified');assert.equal(verdict.passed,false);
+  assert.equal((await call('workflow_read_source',{kind:'operation',operation:'hidden-from-lead'})).body.status,'unavailable');
+  assert.equal((await call('workflow_read_source',{kind:'operation',operation:'contract-validate',args:{gate:'skip'}})).status,400);
+  assert.deepEqual(f.getCalls().map(entry=>entry.tool),['docs_fetch_exact','verify_gate']);
 });

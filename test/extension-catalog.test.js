@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { runMcpNames } from '../server/launchers.js';
+import { canReadThroughMcp, canRequestMcp, resolveMcpAccess, runMcpNames, sessionSettings } from '../server/launchers.js';
+import { extensionCatalog } from '../server/extension-catalog.js';
+import { executionPolicy } from '../server/orchestration-policy.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const put = (root, relative, body) => {
@@ -238,7 +240,8 @@ test('scoped MCP policy can restore exclusions without rebinding a different con
   assert.deepEqual(policy(row('profileOff')), [false, false, true, false]);
   assert.deepEqual(policy(row('teamOff')), [true, false, true, true]);
   assert.deepEqual(policy(row('workerRoleOff')), [true, false, true, false]);
-  for (const name of ['projectOff', 'roleOff', 'legacyProjectOff']) assert.deepEqual(policy(row(name)), [false, false, false, false]);
+  assert.deepEqual(policy(row('roleOff')), [false, true, false, true], 'solo exclusions apply to the caller; a worker has its own role');
+  for (const name of ['projectOff', 'legacyProjectOff']) assert.deepEqual(policy(row(name)), [false, false, false, false]);
   assert.deepEqual(policy(row('denied', 'user')), [false, false, false, false]);
   assert.deepEqual(policy(row('appPrivate', 'harness-config')), [false, false, false, false]);
   assert.deepEqual(policy(row('own', 'harness-config')), [true, true, true, true]);
@@ -254,4 +257,69 @@ test('scoped MCP policy can restore exclusions without rebinding a different con
   const restored = (await catalog()).find((entry) => entry.name === 'same' && entry.source === 'project');
   assert.deepEqual(policy(restored), [true, true, true, true]);
   assert.equal(restored.connectionRef, undefined);
+});
+
+test('future worker preview matches its admitted run settings while its routed parent stays restricted', t => {
+  const temp = tmpDir();
+  t.after(() => rmrf(temp));
+  const repo = makeRepo(path.join(temp, 'project'));
+  const server = name => ({ url: 'http://127.0.0.1:1/' + name });
+  const userSettingsPath = put(temp, 'user.json', JSON.stringify({ mcpServers: {
+    native: server('native'), shadow: server('native-shadow'), legacyOff: { ...server('disabled'), enabled: false },
+  }, mcp: { excluded: ['userOff'] } }));
+  put(repo, '.gigacode/settings.json', JSON.stringify({ mcpServers: { native: server('native-project') },
+    mcp: { excluded: ['projectOff'] } }));
+  const agentCfg = { launcher: 'gigacode', userSettingsPath, approvalMode: 'default', approvalModes: ['default', 'plan'],
+    mcpExclude: ['profileOff'] };
+  const config = { root: temp, agents: { fixture: agentCfg }, mcpServersFrom: userSettingsPath,
+    mcpDisabled: ['globalOff'], agentMcpServers: Object.fromEntries(['projectOff', 'profileOff', 'userOff', 'workerOff', 'teamOff', 'sessionOff', 'globalOff', 'deferred', 'direct']
+      .map(name => [name, server(name)])),
+    mcpServers: { teamOff: server('teamOff'), anonymous: server('public-path'), shadow: { ...server('backend-shadow'), headers: { Authorization: 'synthetic-only' } },
+      host: { command: 'host-only', args: ['internal-argument'] } },
+    mcpCredentialFields: { anonymous: { Authorization: 'backend-only-credential' } },
+    integrations: { tasks: { server: 'shadow' }, pr: { server: 'anonymous' } },
+    orchestration: { mcpRoleExclude: { worker: ['workerOff'], team: ['teamOff'] }, subagentMcpExclude: ['deferred'] } };
+  const caller = { id: 'parent', kind: 'chat', agent: 'fixture', role: 'coordinator', routingId: 'run', readOnly: true,
+    approvalMode: 'default', cwd: repo, workspaceId: 'ws' };
+  const mode = executionPolicy(config, { caller, agent: 'fixture', delegatedMode: 'default' });
+  assert.equal(mode.readOnly, false);
+  const writer = { kind: 'chat', agent: 'fixture', parentId: 'parent', role: 'worker', cwd: repo, workspaceId: 'ws',
+    readOnly: mode.readOnly, approvalMode: mode.mode, plan: { access: 'write' }, mcpDisabled: ['sessionOff'], mcpInclude: ['deferred', 'workerOff', 'teamOff', 'legacyOff', 'globalOff', 'host', 'projectOff', 'profileOff', 'sessionOff'] };
+  const catalog = (workerSession, parent = caller) => extensionCatalog({ config, mcp: { health: () => ({ state: 'unavailable', checkedAt: 123 }) },
+    agentId: 'fixture', agentCfg, session: parent, workerSession, cwd: repo, projectDirs: [repo], workspaceId: 'ws', tools: {} }).mcp;
+  const rows = catalog(writer);
+  const row = name => rows.find(r => r.name === name && r.catalogScope === 'agent');
+  for (const [name, reason] of [['globalOff','globally_disabled'], ['profileOff','profile_excluded'], ['projectOff','project_excluded'],
+    ['userOff','user_excluded'], ['workerOff','role_excluded'], ['teamOff','team_excluded'], ['sessionOff','session_disabled'], ['legacyOff','globally_disabled']]) {
+    assert.deepEqual(row(name).scopes.worker, { available: false, permissionReason: reason }, name);
+  }
+  assert.equal(row('native').scopes.chat.permissionReason, 'session_restricted');
+  assert.equal(row('native').scopes.worker.available, true);
+  assert.equal(row('deferred').scopes.team.permissionReason, 'on_request');
+  assert.equal(row('deferred').scopes.worker.available, true);
+  const shadow = rows.find(r => r.name === 'shadow' && r.source === 'harness-config');
+  assert.deepEqual([shadow.scopes.backend.available, shadow.scopes.worker.available, shadow.connectionState, shadow.connectionReason, shadow.connectionSource],
+    [true, false, 'failed', 'connection_failed', 'backend_probe']);
+  assert.deepEqual([row('shadow').connectionState, row('shadow').connectionReason], ['unknown', 'connection_unknown']);
+  assert.equal(rows.find(r => r.name === 'host').scopes.worker.available, false);
+  assert.equal(row('anonymous').connectionRef, undefined);
+  assert.deepEqual([row('anonymous').scopes.worker.available, row('anonymous').connectionState], [true, 'unknown']);
+  assert.equal(rows.find(r => r.connectionRef === 'anonymous').connectionState, 'failed');
+  const access = resolveMcpAccess(config, { agentCfg, cwd: repo, session: writer });
+  for (const name of ['teamOff', 'projectOff', 'profileOff', 'globalOff', 'workerOff', 'sessionOff']) assert.equal(canRequestMcp(config, writer, name), false, name);
+  assert.equal(canReadThroughMcp(config, writer, 'teamOff'), false);
+  assert.equal(canRequestMcp(config, { ...writer, mcpInclude: [] }, 'deferred'), true);
+  assert.equal(access.permission('unlisted').permissionReason, 'not_agent_connection');
+  assert.equal(resolveMcpAccess(config, { agentCfg, cwd: repo, session: caller }).permission('unlisted').permissionReason, 'session_restricted');
+  const noUnknown = { ...config, orchestration: { mcpRoleExclude: { worker: ['unlisted'] } } };
+  assert.equal(resolveMcpAccess(noUnknown, { agentCfg, cwd: repo, session: writer }).permission('unlisted').permissionReason, 'role_excluded');
+  const settings = sessionSettings({ session: writer, agentCfg, agentMcpServers: access.runServers, managedMcpDeny: access.excludedNames, harnessMcp: { command: 'node' } });
+  const settingsPath = put(temp, 'settings-run.json', JSON.stringify(settings));
+  assert.deepEqual(runMcpNames({ settingsPath, cwd: repo, userSettingsPath }).filter(n => n !== 'harness').sort(),
+    rows.filter(r => r.scopes.worker.available).map(r => r.name).sort());
+  assert.doesNotMatch(JSON.stringify(settings), /backend-shadow|host-only|synthetic-only/);
+  assert.ok(catalog().every(r => !r.scopes.worker.available), 'read-only parent without a verified delegated mode');
+  assert.ok(catalog(writer, { ...caller, routingId: null }).every(r => !r.scopes.worker.available), 'an ordinary read-only parent cannot delegate raw access');
+  assert.ok(catalog({ ...writer, plan: { access: 'read' } }).every(r => !r.scopes.worker.available));
+  assert.ok(catalog({ ...writer, approvalMode: 'plan' }).every(r => !r.scopes.worker.available));
 });

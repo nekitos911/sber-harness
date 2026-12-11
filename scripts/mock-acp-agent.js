@@ -124,6 +124,13 @@ async function prompt({ sessionId, prompt: parts }) {
   // the message itself, not the harness's record of the chat before it (that one repeats old directives)
   if (/#die\b/.test(text.split('\n\n').at(-1)) || st.dieAlways) process.exit(3);
   if (st.retryableModelError) throw Object.assign(new Error('Fixture model temporarily unavailable'), { code: -32000 });
+  if (/#mcp-(?:positive|negative|missing)\b/.test(text)) {
+    const value = text.includes('#mcp-negative') ? { valid: false } : text.includes('#mcp-missing') ? { other: true } : { valid: true };
+    const meta = { toolName: 'mcp__fixture__validate', serverId: 'fixture', provenance: 'mcp' };
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'check_1', title: 'Validate', status: 'pending', _meta: meta });
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'check_1', status: 'completed', rawOutput: {
+      isError: false, status: 200, content: [{ type: 'text', text: JSON.stringify(value) }] } });
+  }
   if (/#holdtool\b/.test(text)) {
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'hold1', title: 'Run task', kind: 'execute', status: 'in_progress' });
     await sleep(1800);

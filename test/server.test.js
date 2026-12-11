@@ -160,6 +160,11 @@ test('harness-mcp stdio server proxies tools/list and tools/call', async () => {
     await waitFor(() => replies.size >= 4, { what: 'mcp replies' });
     assert.equal(replies.get(1).result.protocolVersion, '2025-06-18');
     const names = replies.get(2).result.tools.map((t) => t.name);
+    for (const name of ['submit_plan', 'revise_plan', 'worker_start']) {
+      const schema = replies.get(2).result.tools.find((tool) => tool.name === name).inputSchema.properties;
+      const declarations = name === 'worker_start' ? schema : schema.nodes.items.properties;
+      for (const field of ['requiredMcp', 'optionalMcp']) assert.deepEqual(declarations[field].items.required, ['server']);
+    }
     for (const n of ['task_list', 'worker_start', 'worker_done', 'workspace_list', 'task_port']) assert.ok(names.includes(n), n);
     assert.equal(replies.get(3).result.isError, false);
     assert.ok(Array.isArray(JSON.parse(replies.get(3).result.content[0].text)));

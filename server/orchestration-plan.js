@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { planMcp } from './required-mcp.js';
 import { overlaps, portableKey } from './write-scope.js';
 
 const ACTIVE = new Set(['dispatching', 'running', 'verifying']);
@@ -52,11 +53,16 @@ export function validatePlan(nodes, workspaceExists) {
       (ref.digest == null || /^[a-f0-9]{64}$/.test(ref.digest))))) fail(400, 'Неверные sourceRefs');
     if (node.hypotheses != null && (!Array.isArray(node.hypotheses) || node.hypotheses.length > 8 ||
       !node.hypotheses.every((item) => typeof item === 'string' && item.trim() && item.length <= 500))) fail(400, 'Неверные hypotheses');
+    const requiredMcp = planMcp(node.requiredMcp);
+    const optionalMcp = planMcp(node.optionalMcp, 'optionalMcp');
+    if (node.kind && (requiredMcp.length || optionalMcp.length)) fail(400, 'Назначьте MCP узлу исполнителя, который вызывает инструмент');
     const writePaths = planPaths(node.writePaths, 'writePaths', node);
     const checkpointPaths = planPaths(node.checkpointPaths, 'checkpointPaths', node);
     ids.add(node.id);
     return {
       id: node.id, goal: node.goal.trim(),
+      ...(optionalMcp.length ? { optionalMcp } : {}),
+      ...(requiredMcp.length ? { requiredMcp } : {}),
       ...(requirementIds.length ? { requirementIds: [...requirementIds].sort() } : {}),
       ...(writePaths ? { writePaths } : {}), ...(checkpointPaths ? { checkpointPaths } : {}),
       ...(node.sourceRefs?.length ? { sourceRefs: node.sourceRefs.map(({ messageId, fromLine, toLine, digest }) => ({ messageId, fromLine, toLine, ...(digest ? { digest } : {}) })) } : {}),
@@ -182,7 +188,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             }
             if (!plan.nodes.includes(node) || node.state !== 'pending' ||
               !node.dependencies.every((id) => dependency(plan, id)?.state === 'accepted')) continue;
-            if (!permitted) { waiting(node, 'admission'); continue; }
+            if (!permitted) { waiting(node, node.mcpRequirements?.some((row) => row.state === 'denied') ? 'required_mcp' : 'admission'); continue; }
             delete node.waitReason;
             node.attemptId = randomUUID();
             node.attemptRevision = plan.revision;
@@ -232,7 +238,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       const nodes = validatePlan(input, allowedWorkspace);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
-      if (existing?.signature === signature) return existing;
+      if (existing?.signature === signature) { tick(); return existing; }
       if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии');
       const plan = { id: randomUUID(), owner, revision: 1, signature, ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
       records[plan.id] = plan;
@@ -246,15 +252,22 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       tick();
       return plan;
     },
-    revise(owner, expectedRevision, input, baselines) {
+    revise(owner, expectedRevision, input, baselines, retryMcp) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
       const nodes = validatePlan(input, allowedWorkspace);
       const signature = JSON.stringify(nodes);
-      if (signature === plan.signature) return plan;
+      if (retryMcp !== undefined) {
+        const node = dependency(plan, retryMcp);
+        if (!node?.requiredMcp || node.unknown || !['blocked', 'failed'].includes(node.state) || !node.mcpEvidenceMissing) {
+          fail(409, 'Повтор требует завершённой попытки узла с неподтверждённым requiredMcp');
+        }
+      }
+      if (!retryMcp && signature === plan.signature) { tick(); return plan; }
       const previous = new Map(JSON.parse(plan.signature).map((node) => [node.id, JSON.stringify(node)]));
       const next = new Map(nodes.map((node) => [node.id, node]));
       const affected = new Set(plan.nodes.filter((node) => previous.get(node.id) !== JSON.stringify(next.get(node.id))).map((node) => node.id));
+      if (retryMcp) affected.add(retryMcp);
       for (const node of nodes) if (!previous.has(node.id)) affected.add(node.id);
       let changed;
       do {

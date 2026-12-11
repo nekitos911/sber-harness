@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gigacodeFacilities } from '../server/launchers.js';
-import { rmrf, tmpDir } from './helpers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
 
 test('optional hook declarations stay scoped, read-only and separate from session observations', t => {
   const cwd = tmpDir('facilities');
@@ -32,4 +32,61 @@ test('optional hook declarations stay scoped, read-only and separate from sessio
   assert.equal(unavailable.commands, null);
   assert.deepEqual(unavailable.hooks, []);
   assert.deepEqual(unavailable.mcp, []);
+});
+
+test('current chat and future role use separate scopes; blocked discovery is conditional on visible facts', async t => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'contracts'));
+  const other = makeRepo(path.join(temp, 'other'));
+  const profiles = path.join(repo, '.gigacode', 'agents');
+  fs.mkdirSync(profiles, { recursive: true });
+  fs.writeFileSync(path.join(profiles, 'review.md'), '---\napprovalMode: plan\ntools: [private_tool]\n---\nprivate profile body');
+  const h = await startTestServer({ agents:{mock:{agentsDir:profiles}}, workspaces: { repos: [repo, other] }, mcpServers: {
+    enterprise: { url: 'http://127.0.0.1:1/private', agentEnabled:true },
+  } });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const state = (await h.api('GET', '/api/state')).body;
+  const own = state.workspaces.find(w => w.path === repo);
+  const foreign = state.workspaces.find(w => w.path === other);
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', role: 'coordinator', cwd: repo, workspaceId: own.id })).body;
+  const call = (args, id = owner.id) => h.api('POST', '/api/agent/inspect_context', args, { 'x-harness-session': id });
+  const strangerTask = (await h.api('POST', '/api/tasks', {title:'private unrelated task',workspaceId:foreign.id})).body;
+  assert.equal((await call({task_id:strangerTask.id})).status,403);
+  const query = { workspace_id: own.id, role: 'worker', read_only: false, mcp_query: 'enterprise' };
+  const initial = (await call(query)).body.facilities;
+  assert.equal(initial.preview, true);
+  assert.equal(initial.mcp.find(r => r.name === 'enterprise').direct, true, JSON.stringify(initial));
+  assert.equal(initial.mcp[0].connectionState, 'unknown');
+  assert.equal((await call({ ...query, known_fact: initial.factId })).body.facilities.unchanged, true);
+  h.srv.config.orchestration.mcpRoleExclude = { worker: ['enterprise'] };
+  const denied = (await call(query)).body.facilities;
+  assert.equal(denied.blocked, true);
+  assert.equal(denied.reason, 'role_excluded');
+  assert.equal(denied.mcp[0].direct, false);
+  assert.notEqual(denied.factId, initial.factId);
+  assert.equal((await call(query)).body.facilities.unchanged, true);
+  h.srv.config.orchestration.mcpRoleExclude = {};
+  assert.equal((await call({ ...query, known_fact: denied.factId })).body.facilities.blocked, false);
+  const reviewResponse = await call({ ...query, role: 'reviewer', profile: 'review', read_only: true });
+  assert.equal(reviewResponse.status,200,JSON.stringify(reviewResponse.body));
+  const reviewer = reviewResponse.body.facilities;
+  assert.equal(reviewer.role, 'reviewer'); assert.equal(reviewer.readOnly, true);
+  assert.equal(reviewer.mcp[0].direct, false);
+  assert.doesNotMatch(JSON.stringify(reviewer), /private-test-secret|127\.0\.0\.1|private_tool|private profile body/);
+  assert.equal((await call({ ...query, profile:'review' })).status,409);
+  assert.equal((await call({ ...query, profile:'not-installed' })).status,409);
+  assert.equal((await call({ ...query, workspace_id:foreign.id })).status,403);
+  h.srv.config.orchestration.subagentMcpExclude = ['enterprise'];
+  const deferred = (await call(query)).body.facilities;
+  assert.equal(deferred.mcp[0].permissionReason, 'on_request');
+  assert.equal(deferred.mcp[0].deferred, true);
+  h.srv.config.orchestration.mcpRoleExclude = { team:['enterprise'] };
+  const hardDeny = (await call(query)).body.facilities;
+  assert.equal(hardDeny.mcp[0].permissionReason,'team_excluded');
+  assert.equal(hardDeny.mcp[0].deferred,false);
+  assert.notEqual(hardDeny.factId,deferred.factId);
+  const current = (await h.api('GET', '/api/sessions/'+owner.id+'/mcp-discovery')).body;
+  assert.equal(current.preview,false); assert.equal(current.role,'coordinator');
+  assert.equal((await h.api('GET','/api/sessions/'+owner.id+'/mcp-discovery?nodeId=another-team')).status,403);
+  assert.equal((await h.api('GET','/api/state')).body.sessions.length,state.sessions.length+1);
 });

@@ -1,5 +1,9 @@
 import type { Message } from '../types'
-import { obj, safeToolInput, safeToolText } from './toolRun'
+import { obj, safeToolInput, safeToolText } from './toolRun.ts'
+
+// Strip OSC links and CSI styling before redacting or classifying text.
+const plain = (s: string) => s.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '')
+const startupNotice = (s: string) => /^(?:⚠\s*)?Warning:\s*--experimental-acp is deprecated\b|^(?:\[perf\]\s*)?(?:acp agent\s+)?event loop stall\b/i.test(s.trim())
 
 const LIMIT = 20_000
 const sources: Record<string, string> = { gigacode: 'GigaCode', qwen: 'Qwen', claude: 'Claude', codex: 'Codex' }
@@ -8,12 +12,12 @@ const redactHeaders = (raw: string) => raw.replace(/(^|\r?\n)([\t ]*(?:proxy-aut
 const bounded = (clean: string) => clean.length <= LIMIT ? clean : clean.slice(0, LIMIT) + '\n… вывод сокращён'
 
 export function diagnosticText(raw: string): string {
-  return bounded(safeToolText(redactHeaders(raw)))
+  return bounded(safeToolText(redactHeaders(plain(raw))))
 }
 
 function safeJson(value: Record<string, unknown>) {
   const clean: unknown = JSON.parse(safeToolInput(value))
-  return JSON.stringify(clean, (_key, field) => typeof field === 'string' ? redactHeaders(field) : field, 2)
+  return JSON.stringify(clean, (_key, field) => typeof field === 'string' ? safeToolText(redactHeaders(plain(field))) : field, 2)
 }
 
 function jsonObject(raw: string) {
@@ -25,14 +29,15 @@ function jsonObject(raw: string) {
 }
 
 export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherId?: string | null) {
-  const [head, ...stderrParts] = message.text.split(/\r?\n\r?\nstderr:\r?\n/u)
+  const [head, ...stderrParts] = plain(message.text).split(/\r?\n\r?\nstderr:\r?\n/u)
   const stderr = stderrParts.join('\n\nstderr:\n').trim()
   const parsed = jsonObject(head)
   const parsedStderr = jsonObject(stderr)
   const [first, ...rest] = head.trim().split(/\r?\n/u)
+  const firstFailure = startupNotice(first) ? [...rest, ...stderr.split(/\r?\n/u)].find(line => line.trim() && !startupNotice(line)) : first
   const reported = obj(parsed?.error).message ?? parsed?.message
-  const summary = diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : first || 'Агент сообщил об ошибке')
-  const details = parsed || stderr || rest.some((line) => line.trim())
+  const summary = diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : firstFailure || 'Причина сбоя не указана в логе')
+  const details = parsed || stderr || startupNotice(first) || rest.some((line) => line.trim())
     ? bounded([
       parsed ? safeJson(parsed) : diagnosticText(head.trim()),
       stderr && ('stderr:\n' + (parsedStderr ? safeJson(parsedStderr) : diagnosticText(stderr))),

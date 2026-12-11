@@ -26,6 +26,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const hideRawDiagnostics = !!hook
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
+  const [reviewed, setReviewed] = useState<string>()
   const submitting = useRef(false)
   const retryAt = session.startRetryAt ?? session.revive?.due
   const retryIn = useCountdown(retryAt)
@@ -37,20 +38,28 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const interrupted = session.interrupted
   const unknown = interrupted?.reason === 'unknown_result'
   const reconciliation = session.startBlocked === 'reconciliation'
+  const checking = session.status === 'running' || session.turnClosing || session.executionQueued
+  const inspectionQueued = session.queue?.some(q => q.recoveryReadOnly)
   const working = recovery?.state === 'running'
   const exhausted = recovery?.state === 'exhausted'
   const queued = session.queued ?? 0
   const sandbox = session.sandboxBlocked && !recovery && !transferred
   const detail = recovery?.detail && !log?.includes(recovery.detail) ? recovery.detail : null
 
-  const run = async (action: 'revive' | 'cancel-retry' | 'stop' | 'resume' | 'dismiss') => {
+  const run = async (action: 'revive' | 'cancel-retry' | 'stop' | 'resume' | 'dismiss' | 'confirm') => {
     if (submitting.current) return
     submitting.current = true
     setBusy(true)
     setFeedback('')
     try {
       const expected = action === 'revive' && recovery?.attemptId ? { expectedAttemptId: recovery.attemptId } : undefined
-      if (action === 'resume' || action === 'dismiss') {
+      if (action === 'confirm') {
+        if (!reviewed || reviewed !== session.reconciliationRevision) return
+        const current = await api<Session>('POST', '/recovery/confirm', { sessionId: session.id, revision: reviewed, confirmed: true })
+        setState(s => ({ sessions: upsertSession(s.sessions, current) }))
+        setReviewed(undefined)
+        toast(queued ? 'Сверка подтверждена. Очередь передана на запуск.' : 'Сверка подтверждена. Можно отправить новое сообщение.', 'ok')
+      } else if (action === 'resume' || action === 'dismiss') {
         const response = await api<{ resumed?: string[]; dismissed?: string[] }>('POST', '/recovery/' + action, { sessionIds: [session.id] }, { timeoutMs: 12000 })
         const accepted = action === 'resume' ? response.resumed : response.dismissed
         if (!accepted?.length) throw new Error('Состояние изменилось или действие сейчас недоступно.')
@@ -103,17 +112,27 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
     : technical?.summary ?? diagnosticText(summary)
   if (interrupted && !retryAt) {
     title = unknown ? 'Результат операции требует сверки' : 'Ход был прерван'
-    description = queued ? `Сохранено сообщений в очереди: ${queued}.` : 'История сохранена.'
+    description = unknown ? 'Агент проверит рабочую папку в режиме чтения. Сверьте результат внешних действий в сервисе, где они выполнялись.'
+      : queued ? `Сохранено сообщений в очереди: ${queued}.` : 'История сохранена.'
   }
   if (reconciliation && !recovery) {
-    title = session.status === 'running' ? 'Сверяем результат операции' : 'Сверка ещё не подтверждена'
-    description = 'Очередь сохранена и ждёт подтверждения.'
+    if (checking) {
+      title = 'Запрошена проверка без записи'
+      description = 'Отчёт появится в этом чате. Новые сообщения останутся в очереди.'
+    } else if (inspectionQueued) {
+      title = 'Проверка осталась в очереди'
+      description = 'Запустите сохранённую проверку. Остальные сообщения дождутся вашего подтверждения.'
+    } else {
+      title = session.status === 'error' ? 'Проверка агента не завершилась' : 'Подтвердите результат проверки'
+      const next = queued ? `После подтверждения будут отправлены сообщения из очереди: ${queued}.` : 'После подтверждения можно отправить новое сообщение.'
+      description = `Проверьте изменения файлов и результат операции во внешнем сервисе. ${next}`
+    }
   }
   if (recovery) {
     title = working ? 'Сверяем состояние работы' : exhausted ? 'Сверка прервалась' : 'Работа прервалась'
     const history = queued > 0 ? `История сохранена. Сообщений в очереди: ${queued}.` : 'История чата сохранена.'
     description = working ? 'Агент проверяет рабочую папку в новой сессии.'
-      : exhausted ? `${history} Перед продолжением проверьте изменения.`
+      : exhausted ? `${history} Проверьте файлы в Git и результат внешней операции. Затем повторите сверку.`
         : `${history} Агент сверит рабочую папку в новой сессии.`
   }
   if (transferred) {
@@ -147,13 +166,20 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
           : exhausted ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить сверку</Button>
             : recovery ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Проверить и продолжить</Button>
               : retryAt ? <Button busy={busy} onClick={() => void run('cancel-retry')}>Отменить повтор</Button>
-                : interrupted ? <>
+                : interrupted && (!reconciliation || unknown) ? <>
                   <Button variant="primary" busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
-                    onClick={() => void run('resume')}>{unknown ? 'Сверить результат' : 'Продолжить работу'}</Button>
+                    onClick={() => void run('resume')}>{unknown ? 'Запросить проверку без записи' : 'Продолжить работу'}</Button>
                   {!unknown && <Button disabled={busy} onClick={() => void run('dismiss')}>Скрыть уведомление</Button>}
-                </> : reconciliation ? session.status === 'running'
-                  ? <Button busy={busy} onClick={() => void run('stop')}>Остановить сверку</Button>
-                  : <Button onClick={() => showPanel('changes')}>Посмотреть изменения</Button>
+                </> : reconciliation ? <>
+                  <Button onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
+                  {checking ? session.status === 'running' && <Button busy={busy} onClick={() => void run('stop')}>Остановить сверку</Button>
+                    : inspectionQueued ? <Button busy={busy} onClick={() => void run('resume')}>Запустить сохранённую проверку</Button> : <>
+                      <label><input type="checkbox" checked={!!reviewed && reviewed === session.reconciliationRevision}
+                        onChange={e => setReviewed(e.target.checked ? session.reconciliationRevision : undefined)} /> Я проверил результат операции</label>
+                      <Button variant="primary" busy={busy} disabled={!reviewed || reviewed !== session.reconciliationRevision}
+                        onClick={() => void run('confirm')}>{queued ? 'Продолжить с очередью' : 'Завершить сверку'}</Button>
+                    </>}
+                </>
                   : reviveOn ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить запуск</Button>
                     : <Button onClick={() => void continueInNewChat(session)}>Продолжить работу</Button>}
     </div>
@@ -164,7 +190,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
       <div className="chat-failure-actions">
         {!hideRawDiagnostics && <Button size="sm" busy={loadingLog} onClick={() => void loadLog()}>{log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}</Button>}
         {!transferred && !interrupted && !reconciliation && exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
-        {!transferred && recovery?.state === 'required' && <Button size="sm" onClick={() => showPanel('changes')}>Посмотреть изменения</Button>}
+        {!transferred && recovery?.state === 'required' && <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !!retryAt && reviveOn && <Button size="sm" busy={busy} onClick={() => void run('revive')}>Повторить сейчас</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !retryAt && reconnect && <Button size="sm" onClick={reconnect}>Переподключить MCP</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !retryAt && <Button size="sm" onClick={reset}>Новая сессия CLI</Button>}

@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
+import { providerMcpName } from './launchers.js';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
@@ -276,7 +277,8 @@ export function acpEvents(update) {
       const { name, input } = acpToolCall(update);
       // a wrapper that has not named its tool yet: the card is «инструмент», not a call of ToolCall that hangs
       const known = name && name !== 'tool';
-      return [{ type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
+      const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
+      return [{ ...(mcpCall && { mcpCall }), type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
         input: known ? input : isEmptyInput(update.rawInput) ? null : update.rawInput,
         ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
     }
@@ -295,7 +297,8 @@ export function acpEvents(update) {
       const input = !isEmptyInput(update.rawInput) ? update.rawInput :
         name ? update._meta?.toolName ? call.input : titleObject(String(update.title ?? '')) : null;
       const native = delegationSource(name, update._meta?.provenance) === 'native';
-      const out = input != null || name ? [{ type: 'tool_input', id: update.toolCallId, input, name, ...(native ? { provenance: 'builtin' } : {}) }] : [];
+      const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
+      const out = input != null || name || mcpCall ? [{ ...(mcpCall && { mcpCall }), type: 'tool_input', id: update.toolCallId, input, name, ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (settled) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
@@ -994,6 +997,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       if (retiring.has(sid)) return { state: 'retiring' };
       if (reservations.has(sid)) return { state: 'reserved' };
       return { state: 'cold' };
+    },
+    retireForMcp(sid) {
+      const c = conns.get(sid);
+      return !!c && !hold(c) && evict(c, 'mcp_assignment');
     },
     /** The user's answer to a held session/request_permission; false when nothing waits for it any more. */
     answer(sid, permissionId, optionId) {

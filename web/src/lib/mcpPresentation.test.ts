@@ -45,3 +45,13 @@ test('configured MCP is not evidence of a connection', () => {
   assert.equal(mcpObservation({ verified: { state: 'ready', checkedAt: 42 } }), 'Проверен приложением')
   assert.equal(mcpObservation({ enabled: false, reported: 'connected' }), 'Отключён')
 })
+
+test('a restricted current session does not disable a configurable future worker', () => {
+  const p = { available: false, workerAvailable: true, chatConfigurable: true, teamConfigurable: true,
+    reason: 'Режим текущей сессии', scopes: { team: { available: true, permissionReason: 'available' } } }
+  const view = mcpAccessDisplay(p, true, false, false, true, true)
+  assert.equal(view.checked, true)
+  assert.equal(view.disabled, false)
+  assert.ok(!view.reason.includes(p.reason))
+  assert.equal(mcpAccessDisplay(p, true, false, true, true, true).state, 'По запросу')
+})

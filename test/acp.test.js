@@ -892,6 +892,29 @@ test('autoResume preserves unknown mock mutations, finished mutations, receipts 
   assert.equal(fs.readFileSync(effects, 'utf8'), applied);
   await h.srv.close();
   h = await harness(false);
+  const revision = (await session(pending.id)).reconciliationRevision;
+  assert.ok(revision);
+  const added = { text: 'Прочитай итоговый отчёт', clientMessageId: 'after-inspection-01' };
+  const entry = await h.api('POST', '/api/sessions/' + pending.id + '/messages', added);
+  assert.equal(entry.body.wait, 'review');
+  const confirm = (rev, extra = {}) => h.api('POST', '/api/recovery/confirm',
+    { sessionId: pending.id, revision: rev, confirmed: true, ...extra });
+  assert.equal((await confirm(revision)).status, 409);
+  const current = (await session(pending.id)).reconciliationRevision;
+  assert.notEqual(current, revision);
+  assert.equal((await confirm(current, { confirmed: false })).status, 400);
+  const input = { sessionId: pending.id, revision: current, confirmed: true };
+  assert.equal((await h.api('POST', '/api/recovery/confirm', input, { 'x-harness-session': pending.id })).status, 403);
+  const agentToken = JSON.parse(fs.readFileSync((await session(pending.id)).settingsPath)).mcpServers.harness.env.HARNESS_TOKEN;
+  assert.equal((await h.api('POST', '/api/recovery/confirm', input, { 'x-harness-token': agentToken, 'x-harness-session': pending.id })).status, 401);
+  assert.equal(fs.readFileSync(effects, 'utf8'), applied);
+  assert.deepEqual((await Promise.all([confirm(current), confirm(current)])).map(r => r.status).sort(), [200, 409]);
+  await waitFor(async () => (await messages(pending.id)).some(m => m.clientMessageId === added.clientMessageId && m.deliveryState === 'completed'));
+  assert.equal((await session(pending.id)).queue.length, 0);
+  assert.equal((await messages(pending.id)).filter(m => m.clientMessageId === pending.clientMessageId).length, 1);
+  assert.equal((await messages(pending.id)).find(m => m.clientMessageId === pending.clientMessageId).deliveryState, 'unknown_delivery');
+  assert.equal(fs.readFileSync(effects, 'utf8'), applied + 'commit\n', 'only the separate intentionally queued command ran');
+
 });
 
 test('the observed short 400 terminated frame requires recovery without replaying the prompt', async () => {

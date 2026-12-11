@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   runtimeMode: () => ipcRenderer.invoke('desktop:runtime-mode'),
   resourceMetrics: accounted => ipcRenderer.invoke('desktop:resource-metrics', accounted),
   cancelDrain: () => ipcRenderer.invoke('desktop:cancel-drain'),
+  onClosePrompt: callback => {
+    const listener = (_event, prompt) => callback(prompt);
+    ipcRenderer.on('desktop:close-prompt', listener);
+    return () => ipcRenderer.removeListener('desktop:close-prompt', listener);
+  },
+  closeResponse: (id, action) => ipcRenderer.invoke('desktop:close-response', { id, action }),
   onDestination: (callback) => {
     const read = () => ipcRenderer.invoke('desktop:destination').then(target => { if (target) callback(target); }).catch(() => {});
     ipcRenderer.on('desktop:navigate', read);

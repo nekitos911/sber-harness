@@ -29,6 +29,7 @@ export function RecoveryDialog() {
   const reasons = useMemo(() => [...new Set(items.map((s) => REASON[s.reason] ?? s.reason))].join(' · '), [items])
   const left = items.filter((s) => !resumed.has(s.id))
   const chosen = left.filter((s) => picked.has(s.id))
+  const checksOnly = chosen.length > 0 && chosen.every(s => s.reason === 'unknown_result')
 
   const edit = (v: string) => { setMessage(v); saveDraft('recovery:message', v === recovery?.message ? null : v) }
   const toggle = (id: string, on: boolean) => setPicked((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n })
@@ -79,7 +80,7 @@ export function RecoveryDialog() {
   return (
     <Modal
       title="Вернуться к работе"
-      submitLabel={left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
+      submitLabel={checksOnly ? 'Запросить проверку без записи' : left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
       cancelLabel="Позже"
       focusSubmit
       busy={busy}

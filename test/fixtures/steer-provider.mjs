@@ -49,6 +49,7 @@ async function tool(id, name, args) {
       content: response.content.map(content => ({ type: 'content', content })) });
   }
   await gate(id + '.publish');
+  if (fs.existsSync(path.join(cwd, id + '.drop'))) response.content = response.content.slice(0, 1);
   if (mode === 'acp') update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: response.isError ? 'failed' : 'completed',
     content: response.content.map(content => ({ type: 'content', content })) });
   else emit({ type: 'tool_result', tool_id: id, status: response.isError ? 'error' : 'success', output: response.content.map(c => c.text).join('') });
@@ -58,6 +59,21 @@ async function tool(id, name, args) {
 async function prompt(text) {
   if (env.HARNESS_PARENT_SESSION_ID && text.includes('#linger-child')) return gate('child.finish');
   append('prompts.jsonl', text);
+  if (text.endsWith('#guard-flow')) {
+    for (let n = 0; n < 3; n++) {
+      const id = 'failed-' + n;
+      if (mode === 'acp') {
+        update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'read_file', status: 'in_progress', rawInput: { path: '' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed', rawOutput: 'Invalid argument: path' });
+      } else {
+        emit({ type: 'tool_use', tool_name: 'read_file', tool_id: id, parameters: { path: '' } });
+        emit({ type: 'tool_result', tool_id: id, status: 'error', output: 'Invalid argument: path' });
+      }
+    }
+    await tool('advice', 'whoami', {});
+    if (fs.existsSync(path.join(cwd, 'advice.drop'))) await tool('retry', 'whoami', {});
+    return;
+  }
   if (text.endsWith('#steer-shell')) {
     const rawInput = { command: 'append shell effect' };
     update({ sessionUpdate: 'tool_call', toolCallId: 'shell', title: 'Shell', status: 'in_progress', rawInput,

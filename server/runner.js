@@ -511,6 +511,7 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
       return child && child.exitCode === null && child.signalCode === null ? child : null;
     },
     reattached: !!reattach,
+    readPendingOutput: tail.read,
     turn,
     stop() {
       if (!reattach) return kill('stop');

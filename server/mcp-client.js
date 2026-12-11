@@ -395,6 +395,17 @@ function resolveRefs(value, secrets, env) {
 
 // ---- server definitions ----
 
+/** A declaration or grant is not a successful connection. Only reuse checks attached to the same endpoint. */
+export function mcpConnectionState(reported, verified) {
+  if (['connected', 'disconnected', 'failed'].includes(reported)) return { connectionState: reported,
+    connectionReason: reported === 'connected' ? 'available' : 'connection_failed', connectionSource: 'provider_report' };
+  if (verified?.checkedAt && ['ready', 'unavailable'].includes(verified.state)) {
+    return { connectionState: verified.state === 'ready' ? 'connected' : 'failed', connectionReason: verified.state === 'ready' ? 'available' : 'connection_failed', connectionSource: 'backend_probe' };
+  }
+  if (reported === 'configured') return { connectionState: 'configured', connectionReason: 'connection_unknown', connectionSource: 'provider_report' };
+  return { connectionState: 'unknown', connectionReason: 'connection_unknown', connectionSource: 'not_checked' };
+}
+
 export function mcpIntegrationRoles(config, name) {
   return ['tasks', 'pr'].filter((kind) => config.integrations?.[kind]?.server === name);
 }

@@ -3,9 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
-import { agentMcpServersFor, cliReadsMcpFile, gigacodeFacilities, managedMcpDeny, mcpSessionRole, profileMcpExclusions, restrictedMcp, roleMcpExclusions } from './launchers.js';
-import { credentialScope, loadSecrets, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
+import { cliReadsMcpFile, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { credentialScope, loadSecrets, mcpConnectionState, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
+import { executionPolicy } from './orchestration-policy.js';
+import { samePath } from './workspace-paths.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
 import { locate } from './runner.js';
 import { taskSkillCatalog } from './sdd-workflows.js';
@@ -45,7 +47,7 @@ export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
   return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(profileMetadata);
 }
 
-export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd, projectDirs, workspaceId, tools }) {
+export function extensionCatalog({ config, mcp, agentId, agentCfg, session, workerSession, cwd, projectDirs, workspaceId, tools }) {
   const facilities = agentCfg.launcher === 'gigacode'
     ? gigacodeFacilities({ agentCfg, session, cwd, projectDirs, extensions: true }) : null;
   const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs }).map(({ resource, metadata }) => ({
@@ -67,46 +69,57 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
   const from = sharedUserFile ? (imported && !Array.isArray(imported) ? imported : {}) : undefined;
   const secrets = loadSecrets(config);
   const defs = serverDefs(config, from, secrets);
-  const deny = new Set(managedMcpDeny(config, defs));
   const declarations = facilities?.mcpDefinitions ?? [];
-  const projected = agentMcpServersFor(config, {
-    agentCfg: { ...agentCfg, mcpExclude: [], settings: { mcpServers: agentCfg.settings?.mcpServers } }, cwd, definitions: defs,
-    // Classify the connection before applying the selected workspace's exclusions in scopePolicy.
-    inheritedSettings: nativeSettings.map(settings => ({ mcpServers: settings.mcpServers ?? settings.mcp?.servers })),
-  });
   const actor = session ?? { kind: 'chat', agent: agentId, role: 'solo', cwd, workspaceId };
-  const chatDenied = new Set(roleMcpExclusions(config, actor));
-  const teamDenied = new Set(roleMcpExclusions(config, { role: 'worker' }));
-  const profileDenied = new Set(profileMcpExclusions(agentCfg));
-  const teamOff = new Set(config.orchestration?.subagentMcpExclude ?? []);
-  const sourceDenied = new Set(nativeSettings.flatMap((settings) =>
-    [settings.mcp?.excluded, settings.excludeMCPServers].flatMap((list) => Array.isArray(list) ? list : [])));
-  const restricted = restrictedMcp(actor, agentCfg);
-  const deniedReason = (name) => {
-    if (chatDenied.has(name)) return 'Исключён для роли: ' + mcpSessionRole(actor);
-    if (restricted) return 'Прямой доступ ограничен режимом сессии';
-    if (sourceDenied.has(name) || profileDenied.has(name)) return 'Исключён настройками профиля, пользователя или проекта';
-    if (session?.parentId && teamOff.has(name) && !session.mcpInclude?.includes(name)) return 'Исключён настройками команды';
-    return 'Закрыт действующей политикой агента';
+  // An admitted routed writer is supplied by the orchestration layer after checking its exact workspace.
+  // An ordinary hypothetical child goes through the same approval-mode inheritance as worker_start.
+  const inheritsReadOnly = config.orchestration?.strategy === 'plan' || actor.approvalMode === 'plan' ||
+    actor.plan?.access === 'read' || actor.investigationOnly || actor.workflowVerifier || actor.sddParticipant ||
+    actor.role === 'reviewer' || actor.workflow?.intent === 'draft-sdd' || (actor.readOnly && !routedCoordinator(actor));
+  let worker = workerSession;
+  if (worker) {
+    if (worker.agent !== agentId || !cwd || !worker.cwd || !samePath(worker.cwd, cwd) || worker.workspaceId !== workspaceId) {
+      throw Object.assign(new Error('Проекция MCP не совпадает с областью исполнителя'), { status: 409 });
+    }
+  } else {
+    const policy = executionPolicy(config, { caller: session, agent: agentId, readOnly: !!inheritsReadOnly });
+    worker = { kind: 'chat', agent: agentId, role: 'worker', cwd, workspaceId, approvalMode: policy.mode, readOnly: policy.readOnly };
+  }
+  const child = { ...worker, readOnly: !!(worker.readOnly || inheritsReadOnly), parentId: worker.parentId || actor.id || 'preview' };
+  const inputs = { agentCfg, cwd, definitions: defs, ...(facilities && { inheritedSettings: nativeSettings }) };
+  const chatAccess = resolveMcpAccess(config, { ...inputs, session: actor });
+  const teamAccess = resolveMcpAccess(config, { ...inputs, session: { ...child, mcpInclude: [] } });
+  const workerAccess = resolveMcpAccess(config, { ...inputs, session: child });
+  const denied = permissionReason => ({ available: false, permissionReason });
+  const scopePolicy = (name, reason) => {
+    const decide = access => {
+      const policy = access.permission(name);
+      return reason && (policy.available || policy.permissionReason === 'not_agent_connection') ? denied(reason) : policy;
+    };
+    const chat = decide(chatAccess);
+    const team = decide(teamAccess);
+    const worker = decide(workerAccess);
+    return { available: chat.available, workerAvailable: worker.available,
+      chatConfigurable: chat.available || !reason && chat.permissionReason === 'profile_excluded',
+      teamConfigurable: team.available || !reason && team.permissionReason === 'on_request',
+      permissionReason: chat.permissionReason, scopes: { chat, team, worker } };
   };
-  const scopePolicy = (name, effective) => {
-    const allowed = effective && !restricted && !deny.has(name) && !sourceDenied.has(name);
-    const chatConfigurable = allowed && !chatDenied.has(name);
-    const available = chatConfigurable && !profileDenied.has(name);
-    const teamConfigurable = available && !teamDenied.has(name);
-    return { available: available && !(session?.parentId && teamOff.has(name) && !session.mcpInclude?.includes(name)),
-      workerAvailable: teamConfigurable && !teamOff.has(name), chatConfigurable, teamConfigurable };
+  const explanation = {
+    globally_disabled: 'Выключен для агентов', source_disabled: 'Выключен в этом источнике', overridden: 'Действует другая запись',
+    role_excluded: 'Исключён для роли', session_restricted: 'Прямой доступ ограничен режимом сессии',
+    profile_excluded: 'Исключён настройками профиля', user_excluded: 'Исключён настройками пользователя', project_excluded: 'Исключён настройками проекта',
+    team_excluded: 'Запрещён для команды', on_request: 'Подключается по запросу исполнителя', session_disabled: 'Отключён в этой сессии', not_agent_connection: 'Отдельное подключение приложения',
+    observed_only: 'CLI не указал подтверждённое подключение',
   };
 
   const inherited = declarations.filter((entry) => entry.source !== 'agent');
   const effective = new Map(inherited.map((entry) => [entry.name, entry]));
   const explicit = { ...config.agentMcpServers, ...agentCfg.settings?.mcpServers };
   const rows = inherited.map(({ definition: _definition, ...entry }, index) => {
-    const wins = effective.get(entry.name) === inherited[index] && !Object.hasOwn(explicit, entry.name);
-    const policy = scopePolicy(entry.name, entry.enabled && wins);
+    const wins = effective.get(entry.name) === inherited[index];
+    const policy = scopePolicy(entry.name, !wins ? 'overridden' : null);
     return { ...entry, id: 'cli:' + index + ':' + entry.name, catalogScope: wins ? 'agent' : 'overridden', ...policy,
-      reason: !entry.enabled ? 'Выключен в этом источнике' : !wins ? 'Действует другая запись' :
-        !policy.available ? deniedReason(entry.name) : null };
+      reason: explanation[policy.permissionReason] ?? null };
   });
   const storedNames = [...secrets.values()].map(({ name }) => name.toLowerCase());
   const identityMatches = (def, declared) => {
@@ -130,27 +143,41 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, cwd,
       Object.assign(same, backend(def));
       continue;
     }
-    const active = !Object.hasOwn(explicit, name) && def.name === name && !!projected[name];
-    const policy = scopePolicy(name, active);
-    rows.push({ id: 'harness:' + def.name, name, catalogScope: active ? 'agent' : 'application', source: def.origin === 'user' ? 'harness-imported' : 'harness-config',
-      transport: def.transport, enabled: def.enabled, ...policy, ...backend(def),
-      reason: deny.has(name) ? 'Выключен для агентов' : !active ? 'Отдельное подключение приложения' : !policy.available ? deniedReason(name) : null });
+    const projected = !Object.hasOwn(explicit, name) && def.name === name && chatAccess.projectionOf(name);
+    const shared = projected && identityMatches(def, projected);
+    if (projected && !shared) {
+      // Public transport can be offered without the backend's credentials. Its probe then says nothing about this run.
+      const policy = scopePolicy(name);
+      rows.push({ id: 'public-agent:' + name, name, catalogScope: 'agent', source: 'managed-agent',
+        transport: def.transport, enabled: def.managedEnabled, ...policy, reason: explanation[policy.permissionReason] ?? null });
+    }
+    const policy = scopePolicy(name, shared ? null : 'not_agent_connection');
+    rows.push({ id: 'harness:' + def.name, name, catalogScope: shared ? 'agent' : 'application', source: def.origin === 'user' ? 'harness-imported' : 'harness-config',
+      transport: def.transport, enabled: shared ? def.managedEnabled : def.enabled, ...policy, ...backend(def),
+      reason: explanation[policy.permissionReason] ?? null });
   }
   for (const [name, def] of Object.entries(explicit)) {
     if (name === 'harness' || !keyword(name) || !def || typeof def !== 'object') continue;
-    const policy = scopePolicy(name, !!projected[name]);
+    const overridden = effective.has(name);
+    const policy = scopePolicy(name, overridden ? 'overridden' : null);
     const matched = Object.values(defs).find((candidate) => candidate.agentName === name && identityMatches(candidate, def));
-    rows.push({ id: 'managed-agent:' + name, name, catalogScope: 'agent', source: 'managed-agent', enabled: def.enabled !== false,
+    rows.push({ id: 'managed-agent:' + name, name, catalogScope: overridden ? 'overridden' : 'agent', source: 'managed-agent', enabled: def.enabled !== false,
       transport: def.url || def.httpUrl || /^(?:http|streamable-http|sse)$/i.test(def.transport ?? def.type) ? 'http' : def.command ? 'stdio' : null,
-      ...policy, reason: def.enabled === false ? 'Выключен в этом источнике' : !policy.available ? deniedReason(name) : null,
-      ...(matched && policy.chatConfigurable ? backend(matched) : {}) });
+      ...policy, reason: explanation[policy.permissionReason] ?? null,
+      ...(matched ? backend(matched) : {}) });
   }
   for (const { name, status } of facilities?.mcp ?? []) {
     if (name === 'harness') continue;
     const matches = rows.filter((row) => row.name === name && row.catalogScope === 'agent');
     if (matches.length === 1) matches[0].reported = status;
     else rows.push({ id: 'provider:' + name, name, source: 'provider', catalogScope: matches.length ? 'overridden' : 'agent', reported: status,
-      available: false, workerAvailable: false, chatConfigurable: false, teamConfigurable: false, reason: matches.length ? 'CLI не указал источник' : null });
+      ...scopePolicy(name, 'observed_only'), reason: explanation.observed_only });
+  }
+  for (const row of rows) {
+    const def = row.connectionRef && defs[row.connectionRef];
+    row.scopes.backend = def?.enabled ? { available: true, permissionReason: 'available' }
+      : denied(def ? 'backend_disabled' : 'not_backend_connection');
+    Object.assign(row, mcpConnectionState(row.reported, row.verified));
   }
   return {
     commands, skills, profiles: (facilities?.profiles ?? []).map(profileMetadata), hooks: facilities?.hooks ?? [],

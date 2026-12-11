@@ -81,6 +81,14 @@ export function unwrapToolCall(name, input) {
   return { name: /^tool_?search$/i.test(inner) ? 'tool_search' : inner, input: isEmptyInput(args) ? null : args };
 }
 
+// Only a provider's tool identity can certify an MCP call. Wrapper input and display titles are user-controlled.
+export function providerMcpName(name, meta) {
+  if (typeof name !== 'string' || (meta?.provenance && meta.provenance !== 'mcp')) return null;
+  if (meta?.provenance === 'mcp' && typeof meta.serverId === 'string' && !name.startsWith('mcp__')) name = 'mcp__' + meta.serverId + '__' + name;
+  const match = /^mcp__([\w.-]{1,96}?)__([\w.-]{1,128})$/.exec(name);
+  return match && match[1] !== 'harness' && (!meta?.serverId || meta.serverId === match[1]) ? name : null;
+}
+
 function contentText(c) {
   if (Array.isArray(c)) return c.map((p) => (typeof p === 'string' ? p : p?.text ?? '')).join('');
   return asText(c);
@@ -146,7 +154,8 @@ export function normalize(o, state = {}) {
         else if (b?.type === 'thinking' && b.thinking && !state.streamedText) body.push({ type: 'thought', text: b.thinking, delta: false });
         else if (b?.type === 'tool_use') {
           const call = unwrapToolCall(b.name, b.input);
-          body.push({ type: 'tool_call', id: String(b.id ?? ''), name: call.name, input: call.input ?? {}, ...(b._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
+          const mcpCall = providerMcpName(b.name, b._meta);
+          body.push({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(b.id ?? ''), name: call.name, input: call.input ?? {}, ...(b._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
         }
       }
       // the main agent's context after this step (a built-in sub-agent's steps are its own context)
@@ -187,7 +196,8 @@ export function normalize(o, state = {}) {
     }
     case 'tool_use': {
       const call = unwrapToolCall(o.tool_name ?? o.name, o.parameters ?? o.input);
-      body.push({ type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name, input: call.input ?? {}, ...(o._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
+      const mcpCall = providerMcpName(o.tool_name ?? o.name, o._meta);
+      body.push({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name, input: call.input ?? {}, ...(o._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
       break;
     }
     case 'tool_result':
@@ -195,7 +205,8 @@ export function normalize(o, state = {}) {
         type: 'tool_result',
         id: String(o.tool_id ?? o.tool_use_id ?? ''),
         output: contentText(o.output ?? o.content ?? o.error?.message ?? ''),
-        isError: o.status === 'error' || o.is_error === true,
+        isError: o.status === 'error' || o.status === 'failed' || o.is_error === true || !!o.error,
+        ...(!['success', 'completed', 'error', 'failed'].includes(o.status) && o.is_error === undefined && { unconfirmed: true }),
       });
       break;
     case 'error':
@@ -331,7 +342,7 @@ export function runMcpNames({ settingsPath, cwd, userSettingsPath } = {}) {
 }
 
 /** The person's own mcp.excluded (and the legacy top-level excludeMCPServers the CLI migrates into it). */
-const mcpSettingExclusions = (settings) => [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')];
+const mcpSettingExclusions = (settings = {}) => [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')];
 
 function userMcpExcluded(file = userSettingsFile()) {
   try {
@@ -404,6 +415,12 @@ export function roleMcpExclusions(config, session) {
   return Array.isArray(list) ? list.filter((name) => typeof name === 'string' && name !== 'harness') : [];
 }
 
+/** A hard team policy is separate from the legacy list of connections deferred until mcp_enable. */
+function teamMcpDeny(config, session) {
+  const list = config.orchestration?.mcpRoleExclude?.team;
+  return session?.parentId && Array.isArray(list) ? list.filter(name => typeof name === 'string' && name !== 'harness') : [];
+}
+
 export function routedCoordinator(session) {
   return !!(session?.routingId && session.role === 'coordinator' && session.readOnly);
 }
@@ -416,19 +433,13 @@ export function restrictedMcp(session, agentCfg) {
 }
 
 export function canRequestMcp(config, session, name) {
-  const agent = config.agents[session.agent];
-  if (name !== 'harness' && restrictedMcp(session, agent)) return false;
-  const workspaces = projectSettingRoots(session.cwd).map(workspaceSettings);
-  const native = [...workspaces, readSettings(agent?.userSettingsPath || userSettingsFile())]
-    .find(settings => settingsMcpNames(settings).includes(name));
-  const known = native
-    ? (native.mcpServers ?? native.mcp?.servers)?.[name]?.enabled !== false
-    : Object.hasOwn(agentMcpServersFor(config, { agentCfg: agent, cwd: session.cwd, session }), name);
-  return known && !managedMcpDeny(config).includes(name) && !excludedForActor(config, session, name, agent, workspaces);
+  if (name === 'harness') return false;
+  const agentCfg = config.agents[session.agent];
+  return resolveMcpAccess(config, { session, agentCfg, cwd: session.cwd }).permission(name, { request: true }).available;
 }
 
 function excludedForActor(config, session, name, agent, workspaces) {
-  return roleMcpExclusions(config, session).includes(name) ||
+  return session?.mcpDisabled?.includes(name) || teamMcpDeny(config, session).includes(name) || roleMcpExclusions(config, session).includes(name) ||
     profileMcpExclusions(agent).includes(name) || userMcpExcluded(agent?.userSettingsPath).includes(name) ||
     workspaces.some(settings => mcpSettingExclusions(settings).includes(name));
 }
@@ -444,7 +455,7 @@ export function canReadThroughMcp(config, session, name, { definitions = serverD
 }
 
 function inheritedMcpSettings({ agentCfg, cwd } = {}) {
-  return [readSettings(agentCfg?.userSettingsPath || userSettingsFile()), ...projectSettingRoots(cwd).map(workspaceSettings)];
+  return [readSettings(agentCfg?.userSettingsPath || userSettingsFile()), ...projectSettingRoots(cwd).reverse().map(workspaceSettings)];
 }
 
 export function inheritedMcpNames(scope) {
@@ -465,30 +476,68 @@ export function publicAgentMcp(def) {
   return { name: def.agentName, command: def.command, ...(def.args?.length ? { args: def.args } : {}) };
 }
 
-export function agentMcpServersFor(config, { cliReadsFile = false, agentCfg, cwd, session, definitions, inheritedSettings } = {}) {
-  if (restrictedMcp(session, agentCfg)) return {};
+/** Resolve one actor, using only eligible provider declarations and public/explicit agent definitions.
+ * Keep inherited CLI connections in their own settings layer; only injected definitions enter runServers. */
+export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile = false, definitions, inheritedSettings } = {}) {
   const defs = definitions ?? serverDefs(config);
-  const skip = new Set(managedMcpDeny(config, defs));
-  const nativeSettings = inheritedSettings ?? (agentCfg ? inheritedMcpSettings({ agentCfg, cwd }) : []);
-  const inherited = new Set(nativeSettings.flatMap(settingsMcpNames));
-  const excluded = new Set([...profileMcpExclusions(agentCfg), ...nativeSettings.flatMap(mcpSettingExclusions)]);
-  if (cliReadsFile) for (const name of Object.keys(serversFromFile(config).servers)) inherited.add(name);
-  const out = Object.create(null);
-  const permitted = (name) => name !== 'harness' && !(name in Object.prototype) && !skip.has(name) &&
-    !inherited.has(name) && !excluded.has(name) &&
-    (!session || !roleMcpExclusions(config, session).includes(name));
+  const layers = inheritedSettings ?? (agentCfg ? inheritedMcpSettings({ agentCfg, cwd }) : []);
+  const native = new Map();
+  for (const settings of layers) {
+    for (const name of settingsMcpNames(settings)) {
+      const entry = (settings.mcpServers ?? settings.mcp?.servers)?.[name];
+      native.set(name, entry?.enabled !== false);
+    }
+  }
+  if (cliReadsFile && !agentCfg) for (const name of Object.keys(serversFromFile(config).servers)) native.set(name, true);
+  const hardDeny = new Set(managedMcpDeny(config, defs));
+  const userDeny = new Set(mcpSettingExclusions(layers[0]));
+  const projectDeny = new Set(layers.slice(1).flatMap(mcpSettingExclusions));
+  const profileDeny = new Set(profileMcpExclusions(agentCfg));
+  const roles = new Set(roleMcpExclusions(config, session));
+  const teamDeny = new Set(teamMcpDeny(config, session));
+  const sessionDeny = new Set(session?.mcpDisabled ?? []);
+  const deferred = new Set(config.orchestration?.subagentMcpExclude ?? []);
   const explicit = { ...config.agentMcpServers, ...agentCfg?.settings?.mcpServers };
+  const injected = Object.create(null);
   for (const [name, def] of Object.entries(defs)) {
-    if (Object.hasOwn(explicit, name) || name !== def.agentName || def.origin !== 'local' || !permitted(name)) continue;
+    if (def.origin !== 'local' || def.providerShadow || name !== def.agentName || native.has(name) || Object.hasOwn(explicit, name)) continue;
     const projected = publicAgentMcp(def);
-    if (projected) out[name] = projected;
+    if (projected) injected[name] = projected;
   }
   for (const [name, def] of Object.entries(explicit)) {
-    if (permitted(name) && def && !Array.isArray(def) && typeof def === 'object' && def.enabled !== false) out[name] = def;
+    if (!native.has(name) && def && !Array.isArray(def) && typeof def === 'object' && def.enabled !== false) injected[name] = def;
   }
-  return out;
+  const restricted = restrictedMcp(session, agentCfg);
+  function permission(name, { request = false } = {}) {
+    let permissionReason = null;
+    if (typeof name !== 'string' || name === 'harness' || name in Object.prototype || name.startsWith('user:')) permissionReason = 'system_or_alias';
+    else if (hardDeny.has(name)) permissionReason = 'globally_disabled';
+    else if (native.get(name) === false || explicit[name]?.enabled === false) permissionReason = 'source_disabled';
+    else if (projectDeny.has(name)) permissionReason = 'project_excluded';
+    else if (userDeny.has(name)) permissionReason = 'user_excluded';
+    else if (teamDeny.has(name)) permissionReason = 'team_excluded';
+    else if (roles.has(name)) permissionReason = 'role_excluded';
+    else if (restricted) permissionReason = 'session_restricted';
+    else if (profileDeny.has(name)) permissionReason = 'profile_excluded';
+    else if (sessionDeny.has(name)) permissionReason = 'session_disabled';
+    else if (!request && session?.parentId && deferred.has(name) && !session.mcpInclude?.includes(name)) permissionReason = 'on_request';
+    else if (!native.has(name) && !Object.hasOwn(injected, name)) permissionReason = 'not_agent_connection';
+    return { available: !permissionReason, permissionReason: permissionReason ?? 'available' };
+  }
+  const runServers = Object.create(null);
+  for (const [name, def] of Object.entries(injected)) if (permission(name).available) runServers[name] = def;
+  const excluded = new Set([...hardDeny, ...roles, ...profileDeny, ...userDeny, ...projectDeny, ...teamDeny, ...sessionDeny]);
+  if (session?.parentId) for (const name of deferred) if (!session.mcpInclude?.includes(name)) excluded.add(name);
+  for (const name of new Set([...native.keys(), ...Object.keys(explicit), ...Object.keys(injected)])) {
+    if (!permission(name).available) excluded.add(name);
+  }
+  excluded.delete('harness');
+  return { permission, runServers, projectionOf: name => Object.hasOwn(injected, name) ? injected[name] : null, excludedNames: [...excluded] };
 }
 
+export function agentMcpServersFor(config, scope) {
+  return resolveMcpAccess(config, scope).runServers;
+}
 /** chatRecording false: the harness's own helper runs (model discovery, commit messages) leave no CLI chat record.
  * `harnessTimeoutMs` (mcp.harnessTimeoutMs) is how long the CLI waits for the harness server: `worker_run` waits for a
  * whole sub-agent run. */

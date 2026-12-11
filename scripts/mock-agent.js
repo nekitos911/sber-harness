@@ -337,6 +337,10 @@ if (/^#native-fork$/m.test(prompt)) {
 await say(resume ? `resumed ${sessionId}, turn ${turn}. ` : `Hello from mock agent, turn ${turn}. `);
 emit({ type: 'tool_use', tool_name: 'read_file', tool_id: 'fake_1', parameters: { path: 'README.md' } });
 emit({ type: 'tool_result', tool_id: 'fake_1', status: 'success', output: '# fake file content' });
+if (has(/#mcp-proof\b/)) {
+  emit({ type: 'tool_use', tool_name: 'mcp__fixture__validate', tool_id: 'validation_1', parameters: {} });
+  emit({ type: 'tool_result', tool_id: 'validation_1', status: 'success', output: '{"valid":true}' });
+}
 if (lines.includes('#effecttool')) {
   const file = 'effect-tool.log';
   emit({ type: 'tool_use', tool_name: 'run_shell_command', tool_id: 'effect_1', parameters: { command: 'append effect-tool.log' } });

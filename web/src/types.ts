@@ -244,6 +244,7 @@ export interface Session {
   startRetryReason?: 'settings_busy' | null
   startRetryLimit?: number | null
   startRetryCount?: number
+  reconciliationRevision?: string
   startBlocked?: string | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
@@ -299,7 +300,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string

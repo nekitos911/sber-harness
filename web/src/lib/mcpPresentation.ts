@@ -3,6 +3,7 @@ export type CatalogPolicy = {
   workerAvailable?: boolean
   chatConfigurable?: boolean
   teamConfigurable?: boolean
+  scopes?: { team?: { available: boolean; permissionReason: string } }
   reason?: string | null
 }
 
@@ -21,10 +22,13 @@ export function mcpAccessDisplay(
 ) {
   const configurable = team ? policy.teamConfigurable : policy.chatConfigurable
   const effective = team ? policy.workerAvailable : policy.available
-  const inheritedOff = team && (chatOff || (policy.chatConfigurable === true && policy.available === false))
+  const teamScope = team ? policy.scopes?.team : undefined
+  const inheritedOff = team && (chatOff || (!teamScope && policy.chatConfigurable === true && policy.available === false))
   const off = team ? teamOff : chatOff
   const checked = editableScope && configurable === true && hasSettings ? !off && !inheritedOff : effective === true
   const state = inheritedOff ? 'Наследует запрет чатов'
+    : teamScope && configurable && teamOff ? 'По запросу'
+    : teamScope?.permissionReason === 'team_excluded' ? 'Запрещён для команды'
     : configurable === false && effective !== true
       ? team && policy.available === true ? 'Ограничение роли' : 'Доступ ограничен'
       : off ? 'Переопределено'
@@ -32,7 +36,7 @@ export function mcpAccessDisplay(
   return {
     checked, state,
     disabled: !editableScope || !hasSettings || configurable !== true || inheritedOff,
-    reason: [state, !editableScope && 'Настройки проекта доступны только для просмотра', policy.reason].filter(Boolean).join('. '),
+    reason: [state, !editableScope && 'Настройки проекта доступны только для просмотра', (!teamScope || !teamScope.available && teamScope.permissionReason !== 'on_request') && policy.reason].filter(Boolean).join('. '),
   }
 }
 

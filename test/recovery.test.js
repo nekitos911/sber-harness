@@ -217,3 +217,55 @@ test('after a restart nothing starts unasked: an old «прервана» is not
     await h2.srv.close();
   }
 });
+
+test('manual confirmation of legacy inspection with no queued input keeps its read-only mode and starts no turn', async () => {
+  const data = path.join(root, 'legacy-confirm');
+  let h = await harness(data);
+  const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+  await h.srv.close();
+  const file = path.join(data, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(db.sessions.find(s => s.id === id), { startBlocked: 'reconciliation', investigationOnly: true, turnCount: 2 });
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(data);
+  try {
+    const row = (await h.state()).sessions.find(s => s.id === id);
+    const input = { sessionId: id, revision: row.reconciliationRevision, confirmed: true };
+    const accepted = await h.api('POST', '/api/recovery/confirm', input);
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.body.investigationOnly, true);
+    assert.equal(accepted.body.startBlocked, null);
+    assert.equal(accepted.body.turnCount, 2);
+    assert.equal(accepted.body.queue.length, 0);
+    assert.equal((await h.api('POST', '/api/recovery/confirm', input)).status, 409);
+  } finally { await h.srv.close(); }
+});
+
+test('a failed inspection leaves the next message queued for manual verification, including after a restart', async () => {
+  const data = path.join(root, 'failed-inspection');
+  let h = await harness(data);
+  const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+  await h.srv.close();
+  const file = path.join(data, 'db.json'), db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  db.sessions.find(s => s.id === id).interrupted = { at: Date.now(), reason: 'unknown_result', lastActivity: 'git push' };
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(data, { agents: { mock: { modelsDiscovery: null, command: [process.execPath, path.join(root, 'missing-agent.cjs')] } } });
+  const session = () => h.state().then(state => state.sessions.find(s => s.id === id));
+  try {
+    assert.equal((await h.api('POST', '/api/recovery/resume', { sessionIds: [id] })).status, 200);
+    await waitFor(async () => { const s = await session(); return s.status === 'error' && !s.pid && !s.turnClosing; });
+    const text = 'Read the report';
+    const sent = await h.api('POST', '/api/sessions/' + id + '/messages', { text, clientMessageId: 'after-failed-check' });
+    assert.equal(sent.body.wait, 'review');
+    assert.deepEqual((await session()).queue.map(q => q.text), [text]);
+    await h.srv.close();
+    h = await harness(data, { recovery: { autoResume: true } });
+    const pending = await session();
+    assert.equal(pending.startBlocked, 'reconciliation');
+    assert.equal(pending.turnCount, 1);
+    assert.deepEqual(pending.queue.map(q => q.text), [text]);
+    assert.equal((await h.api('POST', '/api/recovery/confirm', { sessionId: id, revision: pending.reconciliationRevision, confirmed: true })).status, 200);
+    await waitFor(async () => { const s = await session(); return s.status === 'idle' && !s.turnClosing && s.turnCount === 2; });
+    assert.equal((await h.messages(id)).filter(m => m.clientMessageId === 'after-failed-check').length, 1);
+  } finally { await h.srv.close(); }
+});

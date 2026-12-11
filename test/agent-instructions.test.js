@@ -40,3 +40,9 @@ test('native execution includes the built-in method with custom skills absent', 
   assert.match(nativeStageInstructions('verifying'), /workflow_expect/);
   assert.doesNotMatch(nativeStageInstructions('verifying', { verifierSessionId: 'v' }), /workflow_verify_report|worker_done/);
 });
+
+
+test('discovery prompts separate projected worker permissions, trusted validation and a known denial', () => {
+  const text = buildAgentInstructions({ readOnly:true, role:'coordinator' }, { route:{ id:'r', strategy:'inspect' }, sourceAccess:true });
+  for (const word of ['workspace_id','profile','read_only','factId','workflow_read_source','passed','alternatives']) assert.ok(text.includes(word),word);
+});

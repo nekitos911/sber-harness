@@ -9,6 +9,7 @@ import { TopBar } from './components/TopBar'
 import { Sidebar } from './components/Sidebar'
 import { StatusBar } from './components/StatusBar'
 import { WorkspacePanel } from './components/WorkspacePanel'
+import { DesktopCloseDialog } from './components/DesktopCloseDialog'
 import { Dialogs } from './components/Dialogs'
 import { Toasts } from './components/Toasts'
 import { Loading } from './components/bits'
@@ -178,6 +179,7 @@ export function App() {
         <div className="overlay-scrim" aria-hidden onClick={() => setState({ sbOverlay: false, panelOverlay: false })} />
       )}
       <StatusBar />
+      <DesktopCloseDialog />
       <ErrorBoundary area="диалог"><Dialogs /></ErrorBoundary>
       {palette && <ErrorBoundary area="палитру команд"><CommandPalette onClose={() => setPalette(false)} /></ErrorBoundary>}
       <ErrorBoundary area="уведомления"><Toasts /></ErrorBoundary>

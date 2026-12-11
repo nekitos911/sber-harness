@@ -1112,7 +1112,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (secretNames) { next.secretNames = secretNames; local.secretNames = secretNames; }
     writeAtomic(config.localConfigFile, `${JSON.stringify(local, null, 2)}\n`);
     Object.assign(config, next);
-    if (patch.orchestration) { sessions.wakeExecution(); orch.wakePlans(); }
+    if (patch.orchestration) sessions.wakeExecution();
+    if (patch.orchestration || patch.agents || disabledMcp || mcpServers) orch.wakePlans();
     for (const id of Object.keys(patch.agents || {})) catalog.assess(id);
     if (patch.agents || patch.orchestration) sessions.refreshAcpPool();
     if (Object.keys(prefs).length) {
@@ -1474,7 +1475,15 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('GET', '/api/settings', () => settingsView());
   route('GET', '/api/recovery', () => sessions.recoveryList());
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
+  route('POST', '/api/recovery/confirm', ({ req, body }) => {
+    if (callerId(req) || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) fail(403, 'Подтвердить сверку может только локальный пользователь');
+    const { sessionId, revision, confirmed } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean' });
+    if (confirmed !== true) fail(400, 'Подтвердите проверку результата');
+    return sessions.confirmReconciliation(sessionId, revision);
+  });
   route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds, body.acknowledgeUnknown === true));
+  route('GET', '/api/sessions/:id/mcp-discovery', ({ params, query }) =>
+    orch.sessionFacilities(sessions.get(params.id), query.nodeId));
   route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
   route('POST', '/api/agents/:id/connection', ({ params, body }) => checkAgentConnection(params.id, body));
   route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {

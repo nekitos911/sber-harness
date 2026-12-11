@@ -48,6 +48,40 @@ async function fixture(t, transport, { atRoot = false } = {}) {
   return { h, chat, route, send, messages, receipt, records, gate, tool, restart };
 }
 
+test('lost advice echo stays unconfirmed and the next MCP reply does not repeat it', async t => {
+  const f = await fixture(t, 'headless');
+  f.gate('advice.drop');
+  await f.send('#guard-flow', 'guard-lost');
+  for (const id of ['advice', 'retry']) {
+    await f.tool(id);
+    f.gate(id + '.open');
+    f.gate(id + '.publish');
+  }
+  await waitFor(async () => (await f.messages()).some(m => m.tool?.id === 'retry' && m.tool.status === 'ok'));
+  const [first, retry] = f.records('mcp');
+  assert.match(first.content.at(-1).text, /adviceReceipt/);
+  assert.equal(retry.content.length, 1);
+  const notes = (await f.messages()).filter(m => m.systemInfo === 'behavior-guard');
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /Доставка не подтверждена/);
+  assert.equal(f.records('prompts').length, 1);
+});
+
+for (const transport of ['headless', 'acp']) test(transport + ' behavior advice is confirmed only by its tool echo without another turn', async t => {
+  const f = await fixture(t, transport);
+  await f.send('#guard-flow', 'original-guard');
+  await f.tool('advice');
+  const notes = async () => (await f.messages()).filter(m => m.systemInfo === 'behavior-guard');
+  assert.match((await notes())[0].text, /Доставка не подтверждена/);
+  f.gate('advice.open');
+  await waitFor(() => f.records('mcp').some(r => r.content.some(c => c.text.includes('adviceReceipt'))));
+  assert.match((await notes())[0].text, /Доставка не подтверждена/);
+  f.gate('advice.publish');
+  await waitFor(async () => (await notes()).some(m => m.text.includes('Доставка подтверждена')));
+  assert.equal((await notes()).length, 1);
+  assert.equal(f.records('prompts').length, 1);
+});
+
 for (const transport of ['acp', 'headless']) test(`${transport} delivers two corrections through existing MCP results between operations`, async t => {
   const f = await fixture(t, transport);
   await f.send('#steer-flow', 'original-001');

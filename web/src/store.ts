@@ -136,6 +136,8 @@ export interface DesktopBridge {
   runtimeMode?: () => Promise<string>
   resourceMetrics?: (accounted: ResourceProcess[]) => Promise<ResourceUsage>
   cancelDrain?: () => Promise<void>
+  onClosePrompt?: (callback: (prompt: { id: number; phase: 'ask' | 'stop' | 'dismiss' }) => void) => () => void
+  closeResponse?: (id: number, action: string) => Promise<void>
   onDestination?: (callback: (target: { sessionId?: string; taskId?: string; screen?: 'agents' | 'inbox' }) => void) => () => void
   pickFolder?: (initial?: string) => Promise<string | null>
   onMaximized: (fn: (value: boolean) => void) => (() => void) | void

@@ -175,13 +175,56 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     handle('runtime-mode', async () => (await request()).mode);
     handle('resource-metrics', resourceMetrics);
     handle('cancel-drain', () => command('cancel-drain'));
-    let outcome;
+    let outcome, approved, pending, timeout, sequence = 0;
+    const clearPrompt = () => { clearTimeout(timeout); pending = undefined; };
+    const closeWith = action => {
+      clearPrompt();
+      approved = action;
+      win.close();
+    };
+    // A renderer that never mounted its bridge cannot answer. Keep the safe native fallback.
+    const fallback = () => {
+      if (!pending || win.isDestroyed()) return;
+      const { phase, id } = pending;
+      clearPrompt();
+      if (!contents.isDestroyed() && !contents.isCrashed()) contents.send('desktop:close-prompt', { id, phase: 'dismiss' });
+      const action = phase === 'stop' ? 'stop' : closeModes[dialog.showMessageBoxSync(win, {
+        message: 'Что сделать при закрытии окна?', buttons: labels, defaultId: 4, cancelId: 4, noLink: true,
+      })];
+      if (action && action !== 'ask' && (action !== 'stop' || confirmStop())) closeWith(action);
+    };
+    function prompt(phase) {
+      clearPrompt();
+      pending = { id: ++sequence, phase };
+      if (contents.isDestroyed() || contents.isCrashed()) { fallback(); return; }
+      timeout = setTimeout(fallback, 2000);
+      contents.send('desktop:close-prompt', pending);
+    }
+    handle('close-response', reply => {
+      if (!pending || reply?.id !== pending.id) return;
+      if (reply.action === 'shown') { clearTimeout(timeout); return; }
+      if (reply.action === 'cancel') { clearPrompt(); return; }
+      if (pending.phase === 'stop') {
+        if (reply.action === 'options') prompt('ask');
+        else if (reply.action === 'confirm-stop') closeWith('stop');
+      } else if (reply.action === 'stop') prompt('stop');
+      else if (['background', 'tray', 'drain'].includes(reply.action)) closeWith(reply.action);
+    });
+    contents.on('render-process-gone', clearPrompt);
+    contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) clearPrompt(); });
+    win.on('unresponsive', fallback);
+    win.once('closed', clearPrompt);
     win.on('close', event => {
       outcome = undefined;
-      if (quitting || windows().length > 1) return;
-      const action = prefs.close === 'ask' ? closeModes[dialog.showMessageBoxSync(win, { type: 'question', message: 'Что сделать при закрытии окна?', buttons: labels, defaultId: 0, cancelId: 4, noLink: true })] : prefs.close;
-      if (action === 'ask' || (action === 'stop' && !confirmStop())) { event.preventDefault(); return; }
-      outcome = action;
+      const action = approved;
+      approved = undefined;
+      if (quitting || windows().length > 1) { clearPrompt(); return; }
+      if (action) { outcome = action; return; }
+      if (pending) { event.preventDefault(); return; }
+      if (prefs.close === 'ask' || prefs.close === 'stop') {
+        event.preventDefault();
+        prompt(prefs.close);
+      } else outcome = prefs.close;
     });
     win.on('closed', () => setImmediate(async () => {
       if (!outcome || windows().length || quitting) return;

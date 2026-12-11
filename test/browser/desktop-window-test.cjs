@@ -59,9 +59,12 @@ async function until(fn, what) {
     assert.equal((await last.webContents.executeJavaScript('window.harnessDesktop.preferences()')).close, 'ask');
     fs.writeFileSync(path.join(dir, 'ready'), '');
     await until(() => fs.existsSync(path.join(dir, 'close-now')), 'test work queued');
-    answers.push(0);
     console.log('Renderer working set before close (KiB):', before);
     last.close();
+    last.close();
+    const modal = 'dialog[open]';
+    await until(() => last.webContents.executeJavaScript(`document.querySelectorAll('${modal} input[type=radio]').length === 4`), 'single close chooser');
+    await last.webContents.executeJavaScript(`document.querySelector('${modal} button[type=submit]').click()`).catch(() => {});
   } else if (phase === 'reopen') {
     const prefs = mode => js('window.harnessDesktop.preferences({close:' + JSON.stringify(mode) + '})');
     await prefs('tray');
@@ -107,15 +110,41 @@ async function until(fn, what) {
     await js('window.harnessDesktop.preferences({close:"drain"})');
     win.close();
   } else if (phase === 'fallback') {
+    await js('window.harnessDesktop.preferences({close:"ask"})');
+    const original = win.webContents.getURL();
+    await win.loadURL('about:blank');
+    answers.push(4);
+    win.close();
+    await until(() => !answers.length, 'unavailable renderer defaults to staying');
+    await win.loadURL(original);
+    await ready();
     await js('window.harnessDesktop.preferences({close:"tray"})');
     answers.push(0);
     win.close();
   } else if (phase === 'stop') {
     await js('window.harnessDesktop.preferences({close:"stop"})');
-    answers.push(0, 1);
     win.close();
+    await until(() => js('document.querySelector("dialog[open] h2")?.textContent === "Остановить работу и выйти?"'), 'explicit stop confirmation');
+    const confirmation = 'Array.from(document.querySelectorAll("dialog[open]")).find(d => d.querySelector("h2")?.textContent === "Остановить работу и выйти?")';
+    const chooseOthers = () => js('Array.from((' + confirmation + ').querySelectorAll("button")).find(b => b.textContent === "Другие варианты").click()');
+    await chooseOthers();
+    const chooser = 'Array.from(document.querySelectorAll("dialog[open]")).find(d => d.querySelector("input[value=background]"))';
+    await until(() => js('(' + chooser + ')?.querySelectorAll("input[type=radio]").length === 4'), 'saved stop can return to all choices');
+    await js('(' + chooser + ').querySelector("input[value=stop]").click()');
+    await js('(' + chooser + ').querySelector("button[type=submit]").click()');
+    await until(() => js('!!(' + confirmation + ')'), 'stop chosen explicitly still needs confirmation');
+    await chooseOthers();
+    await until(() => js('!!(' + chooser + ')'), 'stop confirmation returns to choices');
+    win.webContents.debugger.attach();
+    for (const type of ['keyDown', 'keyUp']) {
+      await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    }
+    win.webContents.debugger.detach();
+    await until(() => js('!(' + chooser + ')'), 'Escape keeps the window');
     assert.ok(!win.isDestroyed());
     win.close();
+    await until(() => js('!!(' + confirmation + ')'), 'confirmation reopens');
+    await js('(' + confirmation + ').querySelector("button[type=submit]").click()').catch(() => {});
   } else {
     await js('window.harnessDesktop.preferences({close:"background"})');
     win.close();

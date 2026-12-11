@@ -94,6 +94,8 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   if (!caller) return true;
   if (caller.archived || caller.virtual || caller.continuityRootId || caller.kind !== 'chat') return false;
   if (documentationOnly(caller)) return ['whoami', 'read_chat_history', 'inspect_context', 'workspace_list', 'ask'].includes(name);
+  if (name === 'mcp_enable' && !caller.parentId && caller.orchestrationPlan?.owner === caller.id &&
+      caller.role === 'coordinator' && !caller.acpRecovery) return true;
   if (name === 'task_propose_targets' && (nativeLead(caller) || routedCoordinator(caller))) {
     return !!caller.routingId && caller.atRoot && !caller.taskId && caller.approvalMode !== 'plan';
   }

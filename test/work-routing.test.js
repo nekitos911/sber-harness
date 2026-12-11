@@ -177,10 +177,90 @@ test('team integration projection preserves the observed failure class and bound
   assert.equal(teamIntegrationEvidence(node).kind, 'unknown');
 });
 
+test('coordinator assigns a deferred MCP to its active writer at the next safe turn', async t => {
+  const { h, state, root, alpha, beta, tool, submit } = await setup(t);
+  const server = 'fixture-reader';
+  h.srv.config.agentMcpServers = { [server]: { command: process.execPath, args: ['scripts/mock-mcp.js'] } };
+  h.srv.config.orchestration.subagentMcpExclude = [server];
+  const lead = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
+    prompt: 'Implement two repository changes\n#hang 30000', workspaceIds: [alpha.id, beta.id] })).body;
+  const plan = await submit(lead.id, [{ id: 'writer', workspaceId: alpha.id, access: 'write',
+    goal: 'Inspect the existing fixture\n#hang 4000', acceptance: ['reviewed'] }]);
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === lead.id && s.pid && s.externalSessionId));
+  const owner = (await state()).sessions.find(s => s.id === lead.id);
+  const args = { server, session_id: worker.id, plan_revision: plan.body.revision };
+  const request = (a = args) => h.api('POST', '/api/agent/mcp_enable', a, { 'x-harness-session': owner.id,
+    'x-harness-token': deriveMcpToken(h.srv.token, owner.id, owner.mcpLease.id) });
+  assert.equal((await request({ ...args, plan_revision: 0 })).status, 409);
+  assert.equal((await request({ ...args, session_id: lead.id })).status, 403);
+  h.srv.config.orchestration.mcpRoleExclude = { team: [server] };
+  assert.equal((await request()).status, 403);
+  h.srv.config.orchestration.mcpRoleExclude.team = [];
+  h.srv.config.mcpDisabled = [server];
+  assert.equal((await request()).status, 403);
+  h.srv.config.mcpDisabled = [];
+  for (const autonomy of ['consult', 'no_questions']) {
+    assert.equal((await h.api('PATCH', '/api/sessions/' + lead.id, { autonomy })).status, 200);
+    const result = await request();
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.state, autonomy === 'consult' ? 'proposed' : 'pending');
+    if (autonomy === 'consult') assert.equal((await request()).body.noticeId, result.body.noticeId);
+    assert.ok(!(await state()).sessions.find(s => s.id === worker.id).mcpInclude?.includes(server));
+  }
+  assert.equal((await request()).body.state, 'pending');
+  const followup = await tool(lead.id, 'send_message', { to: worker.id, body: 'Inspect the next fixture', subtype: 'info' });
+  assert.ok(followup.body.receipt.id);
+  const next = await waitFor(async () => (await state()).sessions.find(s => s.id === worker.id && s.turnCount === 2 && s.workerMcpResult?.state === 'requested'));
+  assert.equal(next.cwd, worker.cwd);
+  assert.equal(next.externalSessionId, worker.externalSessionId);
+  assert.deepEqual(next.mcpInclude, [server]);
+  const settings = JSON.parse(fs.readFileSync(next.settingsPath, 'utf8'));
+  assert.ok(!settings.mcp?.excluded?.includes(server));
+  const history = (await h.api('GET', '/api/sessions/' + worker.id + '/messages')).body;
+  assert.equal(history.filter(m => m.kind === 'system' && m.text.includes('Координатор запросил MCP')).length, 1);
+});
+
+for (const loadSession of [true, false]) test('dynamic MCP preserves an active ACP write and original session, loadSession=' + loadSession, async t => {
+  const { h, state, root, alpha, beta, tool, submit } = await setup(t);
+  const server = 'fixture-reader';
+  Object.assign(h.srv.config.agents.mock, { transport: 'acp', command: [process.execPath, path.resolve('scripts/mock-acp-agent.js')],
+    env: { MOCK_ACP_NO_LOAD: loadSession ? '0' : '1' } });
+  h.srv.config.agentMcpServers = { [server]: { command: process.execPath, args: ['scripts/mock-mcp.js'] } };
+  h.srv.config.orchestration.subagentMcpExclude = [server];
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
+    prompt: 'Implement changes in both repositories', workspaceIds: [alpha.id, beta.id] })).body;
+  const plan = await submit(owner.id, [{ id: 'writer', workspaceId: alpha.id, access: 'write',
+    goal: 'Apply the fixture operation\n#effecttool', acceptance: ['reviewed'] }]);
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === owner.id && s.externalSessionId && s.status === 'running'));
+  const request = await tool(owner.id, 'mcp_enable', { server, session_id: worker.id, plan_revision: plan.body.revision });
+  assert.equal(request.body.state, 'pending', JSON.stringify(request.body));
+  assert.ok((await tool(owner.id, 'send_message', { to: worker.id, body: 'Inspect the receipt only', subtype: 'info' })).body.receipt.id);
+  const result = await waitFor(async () => (await state()).sessions.find(s => s.id === worker.id && s.workerMcpResult && s.turnCount === 2 && s.status === 'idle'),
+    { timeout: 20000, what: 'the original queued message starts after the side effect' });
+  assert.equal(result.workerMcpResult.state, loadSession ? 'requested' : 'limited', JSON.stringify(result.workerMcpResult));
+  assert.equal(result.externalSessionId, worker.externalSessionId);
+  assert.equal(!!result.mcpInclude?.includes(server), loadSession);
+  const transcript = (await h.api('GET', '/api/sessions/' + worker.id + '/messages')).body;
+  assert.ok(transcript.some(m => m.turn === 2 && m.kind === 'assistant' && m.text.includes(loadSession ? 'loaded, ACP mock, turn 2' : 'ACP mock, turn 2')));
+  assert.equal(fs.readFileSync(path.join(worker.cwd, 'effect-tool.log'), 'utf8'), 'once\n');
+});
+
 test('shared contracts address admitted producers and consumers across Git worktrees and repositories via MCP stdio', async t => {
   const { h, state, root, alpha, beta, submit } = await setup(t);
   const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
     prompt: 'Implement shared API contract across both services\n#hang 60000', workspaceIds: [alpha.id, beta.id] })).body;
+  h.srv.config.mcpServers.catalogFixture = { agentEnabled: true, url:'http://127.0.0.1:1/discovery-only' };
+  const discover = args => h.api('POST', '/api/agent/inspect_context', { mcp_query:'catalogFixture', ...args }, { 'x-harness-session': owner.id });
+  const ownPolicy = (await discover({})).body.facilities;
+  assert.equal(ownPolicy.mcp[0].direct,false);
+  const projected = (await discover({workspace_id:alpha.id,role:'worker',read_only:false})).body.facilities;
+  assert.equal(projected.preview,true);assert.equal(projected.readOnly,false);
+  assert.equal(projected.mcp[0].direct,true);
+  assert.equal(projected.mcp[0].connectionState,'unknown');
+  const projectedRead = (await discover({workspace_id:alpha.id,role:'worker',read_only:true})).body.facilities;
+  assert.equal(projectedRead.mcp[0].direct,false);
   const nodes = [['api', alpha, 'write'], ['local', alpha, 'read'], ['client', beta, 'read']].map(([id, ws, access]) => ({
     id, workspaceId: ws.id, access, goal: 'Inspect the shared API fixture\n#hang 60000',
     acceptance: ['contract checked'], ...(access === 'write' && { writePaths: ['response.json'] }),
@@ -216,6 +296,17 @@ test('shared contracts address admitted producers and consumers across Git workt
   const facilities = (await http(writer, 'inspect_context', { mcp_query: 'read-contract' })).body.facilities;
   assert.deepEqual(facilities.peerReads.map(p => [p.id, p.sessionId]), [['read-contract', client.id]]);
   assert.deepEqual(facilities.scopedOperations, []);
+  const teamPolicy = (nodeId, id = owner.id) => h.api('GET', '/api/sessions/' + id + '/mcp-discovery?nodeId=' + encodeURIComponent(nodeId));
+  const activePolicy = await teamPolicy(client.plan.nodeId);
+  assert.equal(activePolicy.status, 200);
+  assert.equal(activePolicy.body.preview, false);
+  assert.deepEqual(activePolicy.body.scopedOperations.map(op => op.id), ['read-contract']);
+  const pendingPolicy = await teamPolicy('later');
+  assert.equal(pendingPolicy.status, 200, JSON.stringify(pendingPolicy.body));
+  assert.equal(pendingPolicy.body.preview, true);
+  assert.equal((await teamPolicy('not-in-plan')).status, 404);
+  assert.equal((await teamPolicy(client.plan.nodeId, writer.id)).status, 403);
+  assert.equal((await http(writer, 'inspect_context', {role:'worker', read_only:false})).status, 403);
   const inspect = await http(writer, 'send_message', { to: client.id, subtype: 'read_request', plan_revision,
     body: 'Read the assigned PR using read-contract, then return the expected response field.' });
   assert.ok(inspect.body.receipt.id);
