@@ -13,6 +13,30 @@ test('plans reject unknown dependencies, cyclic graphs, and unknown workspaces',
   assert.deepEqual(validatePlan(specs, workspace).map((node) => node.id), ['a', 'b', 'c']);
 });
 
+test('retryMcp repeats an unchanged settled declaration and its consumers, preserving unrelated results', async () => {
+  const starts = [];
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(_, node) { starts.push(node.id); return node.id + starts.length; } });
+  const input = [{ ...specs[0], requiredMcp: [{ server: 'validator' }] }, specs[1], specs[2]];
+  const plan = scheduler.submit('owner', input);
+  await scheduler.drain();
+  const [a, b] = plan.nodes;
+  const settle = (n, outcome) => scheduler.settle({ planId: plan.id, nodeId: n.id,
+    attemptId: n.attemptId, sessionId: n.sessionId, outcome });
+  assert.throws(() => settle(a, 'accepted'), { status: 409 });
+  a.mcpEvidenceMissing = true;
+  settle(a, 'blocked');
+  settle(b, 'accepted');
+  await scheduler.drain();
+  assert.throws(() => scheduler.revise('owner', 1, input, undefined, 'b'), { status: 409 });
+  scheduler.revise('owner', 1, input, undefined, 'a');
+  await scheduler.drain();
+  assert.notEqual(plan.nodes[0].attemptId, a.attemptId);
+  assert.equal(plan.nodes[1], b);
+  assert.equal(plan.nodes[2].state, 'pending');
+  assert.deepEqual(starts, ['a', 'b', 'a']);
+});
+
 test('one dispatch per attempt; dependencies wait for both accepted results', async () => {
   const starts = [];
   const scheduler = createScheduler({

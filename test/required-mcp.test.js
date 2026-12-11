@@ -33,6 +33,11 @@ test('MCP JSON content and structuredContent retain negative and unknown domain 
   const proof = (body) => mcpResultReceipt(expected, name, { output: JSON.stringify({ status: 200, isError: false, ...body }) }, 'passed');
   assert.equal(proof({ structuredContent: { verdict: 'REJECTED' } }).state, 'failed');
   assert.equal(proof({ content: [{ type: 'text', text: '{"valid":false}' }] }).state, 'failed');
+  const blocks = [{ type: 'text', text: 'Operation finished.' }, { type: 'text', text: '{"passed":false}' }];
+  const headless = normalize({ type: 'tool_result', status: 'success', tool_id: 'a', content: blocks })[0];
+  const acp = acpEvents({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed',
+    content: blocks.map((content) => ({ type: 'content', content })) }).at(-1);
+  for (const event of [headless, acp]) assert.equal(mcpResultReceipt(requirement, name, event, 'passed').state, 'failed');
   const key = JSON.stringify(expected[0].expect);
   assert.equal(proof({ structuredContent: { valid: true } }).assertions[key], 'passed');
   assert.equal(proof({ content: [{ type: 'text', text: 'Validation succeeded.' }] }).assertions[key], 'unknown');
@@ -66,7 +71,7 @@ test('required validation only holds its branch, rechecks permission, rejects pl
   t.after(async () => { await h.close(); rmrf(root); });
   const state = (await h.api('GET', '/api/state')).body;
   const workspaceId = state.workspaces.find((ws) => ws.isGit).id;
-  await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [workspaceId]: 'node "' + check + '"' } } });
+  await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [workspaceId]: '"' + process.execPath + '" "' + check + '"' } } });
   const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const node = (id, options) => ({ id, workspaceId, goal: '#done ready', access: 'read', acceptance: ['tested'], ...options });
@@ -85,14 +90,23 @@ test('required validation only holds its branch, rechecks permission, rejects pl
   assert.equal(blocked.nodes[1].state, 'blocked', JSON.stringify(blocked.nodes));
   assert.equal(blocked.nodes[1].mcpRequirements[0].state, 'unknown');
   assert.ok(blocked.nodes[1].mcpCheckpoint?.head);
+  const weakened = await tool(owner, 'revise_plan', { revision: blocked.revision, nodes: nodes.map((n) =>
+    n.id === 'verify' ? { ...n, requiredMcp: [], optionalMcp: expected } : n) });
+  assert.equal(weakened.status, 409);
+  assert.match(weakened.body.error, /validator|fixture/);
   const retry = await tool(owner, 'revise_plan', { revision: blocked.revision, retryMcp: 'verify',
     nodes: nodes.map((n) => n.id === 'verify' ? { ...n, goal: '#mcp-proof\n#done ready' } : n) });
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
   const settled = await waitFor(async () => { const p = await plan(); return p.settledAt && p; }, { timeout: 45000 });
   if (settled.nodes[1].state !== 'accepted') {
     const history = (await h.api('GET', '/api/sessions/' + settled.nodes[1].sessionId + '/messages')).body;
-    assert.fail(JSON.stringify(history.filter((m) => m.kind === 'tool').map(({ turn, tool }) =>
-      ({ turn, name: tool.name, status: tool.status, call: tool.mcpCall, bound: !!tool.evidenceLease, output: tool.name === 'harness.worker_done' ? tool.output : undefined, receipt: tool.mcpReceipt }))));
+    const node = settled.nodes[1];
+    const task = (await h.api('GET', '/api/state')).body.tasks.find((t) => t.id === node.taskId);
+    assert.fail(JSON.stringify({ state: node.state, reason: node.reason, checks: task?.checks?.state,
+      review: task?.review?.state, reviewer: task?.review?.reviewerSessionId,
+      lastCheck: task?.log?.findLast((entry) => entry.type === 'checks'), tools: history.filter((m) => m.kind === 'tool').map(({ turn, tool }) =>
+        ({ turn, name: tool.name, status: tool.status, call: tool.mcpCall, bound: !!tool.evidenceLease,
+          output: tool.name === 'harness.worker_done' ? tool.output : undefined, receipt: tool.mcpReceipt })) }));
   }
   assert.deepEqual(settled.nodes.map((n) => n.state), ['accepted', 'accepted', 'accepted'], JSON.stringify(settled.nodes));
   assert.equal(settled.nodes[0].sessionId, first.nodes[0].sessionId);

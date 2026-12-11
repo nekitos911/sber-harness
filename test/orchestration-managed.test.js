@@ -83,6 +83,9 @@ test('HTTP plan: one writer is admitted after its check and review, then the dep
     const token = deriveMcpToken(h.srv.token, reader, liveReader.session.mcpLease.id);
     const credentials = { 'x-harness-session': reader, 'x-harness-token': token };
     assert.equal((await h.api('POST', '/api/agent/whoami', {}, credentials)).status, 200);
+    const denied = await h.api('POST', '/api/agent/task_update', { PRIVATE: 'untrusted' }, credentials);
+    assert.deepEqual([denied.status, denied.body.code, denied.body.execution], [403, 'ACCESS_DENIED', 'not_executed']);
+    assert.ok(!JSON.stringify(denied.body).includes('PRIVATE'));
     assert.equal((await h.api('POST', '/api/agent/task_update', { id: liveReader.current.nodes[0].taskId, status: 'done' }, credentials)).status, 403);
     assert.equal((await h.api('GET', '/api/state', undefined, credentials)).status, 401);
     assert.equal((await h.api('POST', '/api/agent/whoami', {}, { ...credentials, 'x-harness-session': c.id })).status, 401);

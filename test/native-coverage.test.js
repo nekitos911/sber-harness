@@ -126,6 +126,17 @@ test('actual compatibility check rejects individually accepted but incompatible 
   assert.notEqual(compatible.compatibility.treesDigest, incompatible.compatibility.treesDigest);
   assert.equal((await finish(compatible)).trust, 'compatibility-check');
   await h.flow.readyToFinish(h.s);
+  const record = h.flow.state(h.s);
+  const item = record.verification.items.pop();
+  await assert.rejects(h.flow.readyToFinish(h.s), /все условия/);
+  record.verification.items.push(item);
+  const title = record.requirements[0].text;
+  record.requirements[0].text = 'Other goal under the same ID';
+  await assert.rejects(h.flow.readyToFinish(h.s), /все условия/);
+  record.requirements[0].text = title;
+  record.conflict = { at: Date.now() };
+  await assert.rejects(h.flow.readyToFinish(h.s), /все условия/);
+  delete record.conflict;
   plan.revision++;
   await assert.rejects(h.flow.readyToFinish(h.s), { status: 409, message: /План изменился/ });
   plan.revision--;

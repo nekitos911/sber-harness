@@ -38,12 +38,19 @@ function connection() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const failure = (message, code, execution, retry, hint) => Object.assign(new Error(message), { details: { code, execution, retry, hint } });
+const unknownResult = () => failure('Не удалось подтвердить результат операции.', 'UNKNOWN_OUTCOME', 'unknown',
+  'after_reconciliation', 'Проверьте состояние и квитанцию операции перед повтором.');
 
 /**
  * One harness API call. Retried while the harness is down: always when the request never reached it (no server.json,
  * connection refused); with `idempotent`, also when the connection broke mid-request.
  */
 export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {}, signal } = {}) {
+  const replayable = idempotent && (method === 'GET' || method === 'POST' && route === '/api/agent/send_message' &&
+    typeof body?.client_op_id === 'string' && /^[\w.:-]{1,100}$/.test(body.client_op_id) &&
+    !['contract_proposal', 'contract_confirmation'].includes(body.subtype));
+  const payload = body === undefined ? undefined : JSON.stringify(body);
   for (let delay = 250; ; delay = Math.min(delay * 2, 4000)) {
     let res;
     try {
@@ -52,40 +59,55 @@ export async function api(method, route, body, { idempotent = false, until = Dat
       if (c.session) headers['x-harness-session'] = c.session;
       if (!scope.token && process.env.HARNESS_CREDENTIAL_EXCHANGE === '1') {
         let issued;
-        try { issued = await fetch(c.url + '/api/agent/credential', { method: 'POST', headers }); }
+        try { issued = await fetch(c.url + '/api/agent/credential', { method: 'POST', headers, redirect: 'error', signal }); }
         catch (error) { throw Object.assign(error, { beforeCall: true }); }
         if (!issued.ok) throw Object.assign(new Error('Harness MCP attempt is inactive'), { rejected: true });
-        const lease = await issued.json();
+        const lease = await issued.json().catch(() => null);
         if (typeof lease?.token !== 'string') throw Object.assign(new Error('Invalid harness MCP credential response'), { rejected: true });
         scope.token = lease.token;
       }
       scope.token ||= c.token;
       headers['x-harness-token'] = scope.token;
-      res = await fetch(`${c.url}${route}`, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
+      res = await fetch(`${c.url}${route}`, { method, headers, signal, redirect: 'error', body: payload });
     } catch (e) {
-      if (e.rejected) throw e;
+      if (e.rejected) throw failure('Учётные данные попытки не подтверждены.', 'ACCESS_DENIED', 'not_executed', 'no', 'Проверьте действующую попытку MCP.');
       const unsent = e.down || e.beforeCall || e.cause?.code === 'ECONNREFUSED';
-      if ((unsent || idempotent) && Date.now() + delay < until) {
+      if (!signal?.aborted && (unsent || replayable) && Date.now() + delay < until) {
         await sleep(delay);
         continue;
       }
-      throw e.down ? e : new Error(`harness is not reachable: ${e.cause?.code || e.message}`);
+      if (!unsent && method !== 'GET') throw unknownResult();
+      throw failure('Нет соединения с Harness.', unsent ? 'MCP_UNAVAILABLE' : 'TRANSPORT_ERROR', unsent ? 'not_executed' : 'unknown',
+        'after_connection', 'Проверьте соединение с локальным Runtime.');
     }
     let data;
     try { data = await res.json(); }
     catch (error) {
-      if (idempotent && res.ok && Date.now() + delay < until) {
+      if (!signal?.aborted && replayable && res.ok && Date.now() + delay < until) {
         await sleep(delay);
         continue;
       }
-      if (res.ok) throw new Error(`Harness returned an unreadable response: ${error.message}`);
+      if (res.ok && method !== 'GET') throw unknownResult();
+      if (res.ok) throw failure('Ответ Harness не удалось прочитать.', 'TRANSPORT_ERROR', 'unknown', 'after_connection', 'Проверьте соединение.');
       data = { error: `HTTP ${res.status}` };
     }
-    if (res.status === 503 && data.retryable === true && Date.now() + delay < until) {
+    if (!signal?.aborted && res.status === 503 && data?.retryable === true && (replayable || data.execution === 'not_executed') && Date.now() + delay < until) {
       await sleep(delay);
       continue;
     }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      if (['INVALID_ARGUMENTS', 'UNKNOWN_TOOL', 'ACCESS_DENIED', 'ADMISSION_REJECTED'].includes(data?.code) && data.execution === 'not_executed') {
+        const { code, tool, execution, missing, invalid, retry, hint } = data;
+        throw Object.assign(new Error(data.error), { details: { code, tool, execution, missing, invalid, retry, hint } });
+      }
+      if (res.status === 401 || res.status === 403) throw failure('Недостаточно полномочий для вызова.', 'ACCESS_DENIED', 'unconfirmed', 'no',
+        'Проверьте доступ текущей роли и попытки.');
+      if (res.status >= 500 && method !== 'GET' && data?.execution !== 'not_executed') throw unknownResult();
+      const code = res.status === 429 ? 'RATE_LIMITED' : res.status >= 500 ? 'TEMPORARY_FAILURE' :
+        res.status === 409 ? 'STATE_CONFLICT' : 'TOOL_ERROR';
+      throw failure(res.status < 500 && typeof data?.error === 'string' ? data.error : `HTTP ${res.status}`, code,
+        data?.execution === 'not_executed' ? 'not_executed' : 'unconfirmed', 'after_reconciliation', 'Сверьте состояние перед следующим действием.');
+    }
     return data;
   }
 }
@@ -97,7 +119,7 @@ function callTool(name, args, scope, requestId) {
   if (name !== 'send_message' || !args || typeof args !== 'object' || Array.isArray(args)) {
     return api('POST', route, args, { scope });
   }
-  const client_op_id = args.client_op_id ?? (requestId == null ? randomUUID()
+  const client_op_id = Object.hasOwn(args, 'client_op_id') ? args.client_op_id : (requestId == null ? randomUUID()
     : createHash('sha256').update(JSON.stringify([bridgeInstance, requestId])).digest('base64url'));
   return api('POST', route, { ...args, client_op_id }, { scope, idempotent: true });
 }
@@ -112,7 +134,9 @@ const SYNC_WAIT_MS = (Number(process.env.HARNESS_SYNC_WAIT_MIN) || 5) * 60000;
  * built-in agent tool would.
  */
 export async function runAndWait(name, args, progressToken, notify = () => {}, scope = {}) {
-  const { sessionId } = await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
+  const started = await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
+  const sessionId = started?.sessionId;
+  if (typeof sessionId !== 'string' || !sessionId.trim()) throw unknownResult();
   // in the background: nothing to wait for here — the harness brings the result to the caller as a message
   if (args.run_in_background === true || args.background === true) {
     return { status: 'started', sessionId, note: 'The sub-agent works in the background in its own chat; its result will come to you as a message. Go on with your work or end your turn.' };
@@ -140,11 +164,13 @@ export async function runAndWait(name, args, progressToken, notify = () => {}, s
  */
 export async function askAndWait(args, progressToken, notify = () => {}, scope = {}) {
   const sent = await api('POST', '/api/agent/ask', args, { scope });
+  if (!sent || typeof sent !== 'object' || Array.isArray(sent)) throw unknownResult();
   if (args.blocking === false) return sent;
   if (!sent.waitMs) return sent;
+  if (typeof sent.questionId !== 'string' || !sent.questionId.trim()) throw unknownResult();
   const deadline = sent.deadlineAt ?? Date.now() + sent.waitMs;
   for (let tick = 1; Date.now() < deadline; tick++) {
-    const r = await api('GET', `/api/agent/ask_wait?questionId=${encodeURIComponent(sent.questionId ?? '')}&timeoutMs=${Math.min(WAIT_SLICE_MS, deadline - Date.now())}`, undefined, { idempotent: true, until: deadline, scope }).catch(() => null);
+    const r = await api('GET', `/api/agent/ask_wait?questionId=${encodeURIComponent(sent.questionId)}&timeoutMs=${Math.min(WAIT_SLICE_MS, deadline - Date.now())}`, undefined, { idempotent: true, until: deadline, scope }).catch(() => null);
     if (!r) return { delivered: sent.delivered, questionId: sent.questionId, note: 'Could not verify an answer. Wait for an addressed reply before using one.' };
     if (r.answer != null) return { answer: r.answer, ...(r.agentMessage ? { agentMessage: { ...r.agentMessage, role: 'agent' } } : {}), note: 'This is the answer to your question. Continue the task with it.' };
     if (r.resolution) return { delivered: sent.delivered, questionId: sent.questionId, resolution: r.resolution, note: 'Question closed without an answer. Do not treat this as approval.' };
@@ -166,20 +192,32 @@ async function handle(msg, notify = () => {}) {
     case 'tools/call': {
       try {
         const params = msg.params;
-        if (!params || typeof params !== 'object' || Array.isArray(params) ||
-            typeof params.name !== 'string' || !params.name.trim()) {
-          throw new Error('В tools/call.params требуется имя инструмента в name');
+        const envelopeError = message => failure(message, 'INVALID_ENVELOPE', 'not_executed', 'after_correction',
+          'Передайте name и объект arguments внутри tools/call.params.');
+        if (Object.keys(msg).some(key => !['jsonrpc', 'id', 'method', 'params'].includes(key))) {
+          throw envelopeError('Лишнее поле в запросе JSON-RPC');
         }
+        if (!params || typeof params !== 'object' || Array.isArray(params) ||
+            typeof params.name !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(params.name)) throw envelopeError('Требуется имя инструмента в tools/call.params.name');
         const extra = Object.keys(params).find((key) => !['name', 'arguments', '_meta'].includes(key));
         if (extra !== undefined) {
-          const field = /^[\w.-]{1,60}$/.test(extra) ? ` «${extra}»` : '';
-          throw new Error(`Лишнее поле${field} в tools/call.params. Аргументы инструмента передаются внутри params.arguments`);
+          const field = ['to', 'body', 'id', 'task_id', 'session_id'].includes(extra) ? ` «${extra}»` : '';
+          throw envelopeError(`Лишнее поле${field} в tools/call.params. Аргументы инструмента передаются внутри params.arguments`);
         }
-        if (Object.hasOwn(params, 'arguments') && (!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
-          throw new Error('tools/call.params.arguments должен быть JSON-объектом');
+        if (Object.hasOwn(params, '_meta') && (!params._meta || typeof params._meta !== 'object' || Array.isArray(params._meta) ||
+            Object.hasOwn(params._meta, 'progressToken') && !['string', 'number'].includes(typeof params._meta.progressToken))) {
+          throw envelopeError('Некорректный объект tools/call.params._meta');
         }
         const name = params.name;
-        const args = params.arguments ?? {};
+        let args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
+        if (typeof args === 'string') {
+          const source = args;
+          try { args = JSON.parse(source); } catch { throw envelopeError('Некорректный JSON в arguments'); }
+          // A lossless round trip excludes duplicate keys and numbers rounded by JSON.parse.
+          const compact = source.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
+          if (JSON.stringify(args) !== compact) throw envelopeError('Передайте arguments как объект без неоднозначного преобразования');
+        }
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw envelopeError('tools/call.params.arguments должен быть JSON-объектом');
         const scope = {};
         const result = SYNC_RUN_TOOLS.has(name)
           ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)
@@ -195,7 +233,7 @@ async function handle(msg, notify = () => {}) {
         }
         return { content, isError: false };
       } catch (e) {
-        return { content: [{ type: 'text', text: JSON.stringify({ error: e.message }) }], isError: true };
+        return { content: [{ type: 'text', text: JSON.stringify({ error: e.message, ...e.details }) }], isError: true };
       }
     }
     default:
@@ -237,7 +275,7 @@ if (!isMain) {
     const result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args, undefined, () => {}) : tool === 'ask' ? await askAndWait(args) : await callTool(tool, args);
     console.log(JSON.stringify(result, null, 2));
   } catch (e) {
-    console.error(`error: ${e.message}`);
+    console.error(JSON.stringify({ error: e instanceof SyntaxError ? 'Некорректный JSON аргументов' : e.message, ...e.details }));
     process.exit(1);
   }
 } else if (cmd === 'tools') {

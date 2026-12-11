@@ -73,6 +73,7 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
 - A finished legacy helper can receive a direct follow-up from its own coordinator. Group messages and automatic reports
   do not reopen finished workers.
 - For a task, its PR or a document, call `workflow_read_source` with the exact URL (empty arguments read the assigned task). Harness selects a permitted reader for your role and workspace. For other tools, request a deferred server through `mcp_enable` only if offered. Report the reason if the required source has no authorized reader.
+- Чтобы изменить набор MCP, возьмите `mcpAssignmentRevision` из `whoami` или записи исполнителя в `inspect_context.team`. Передайте `mcp_enable(action, servers, expected_revision)`, для узла также `plan_revision`, для прямого исполнителя — `session_id`. При `replace` перечислите все нужные серверы, включая обязательные. После потери ответа повторите тот же запрос. При `limited` сохраните причину, при `pending` дождитесь границы хода. Если доступ закрыт до запуска, координатор может получить допустимые варианты через `inspect_context(assignment_node, plan_revision)` и выбрать профиль в следующей ревизии без повторения принятой работы.
 - Groups: `send_message(to: "@all" | "@idle" | "@worktree:<path>", body)` reaches your live workers; use only for
   deliberate fan-out.
 - Need their state without waiting: `worker_inspect(session_id)` (status, activity, branch, diff stat, last text,
@@ -151,3 +152,6 @@ For a bounded technical question, the asking worker calls `ask` with `answer_aut
 and `source_nodes` from independent read nodes in its plan. Each source reports one literal `key: value` line in its
 accepted `worker_done` summary. Inspect these results through `worker_inspect`. Only consistent evidence can authorize
 a coordinator answer. Use `question_list` to reuse a confirmed answer in the same workspace and plan revision.
+### Разрешённые операции MCP
+
+Найди разрешённую сессии операцию через `mcp_search`, прочитай схему через `mcp_describe` и передай точный ID в `mcp_call`. Поиск и просмотр схемы работают без запуска внешнего сервера. После отказа сверь рабочую область, роль и ревизию плана. Если в плане обязательна квитанция нативного MCP-вызова, результат посреднической операции учитывается отдельно.

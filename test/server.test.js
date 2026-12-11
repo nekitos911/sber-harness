@@ -134,6 +134,25 @@ test('worker without parent: escalation and question go to notifications', async
   assert.equal((await h.api('POST', `/api/notifications/${n.id}/read`)).body.read, true);
 });
 
+test('REST rejects malformed assignments and missing IDs before writing a task or creating a worker', async () => {
+  const before = await state();
+  const malformed = await h.api('POST', '/api/agent/task_create', ['PRIVATE']);
+  assert.deepEqual([malformed.status, malformed.body.code, malformed.body.execution], [400, 'INVALID_ARGUMENTS', 'not_executed']);
+  assert.ok(!JSON.stringify(malformed.body).includes('PRIVATE'));
+  for (const [tool, args, expected] of [
+    ['worker_start', { spec: 'test', task: true, requiredMcp: [{ server: 'bad name' }] }, 'requiredMcp[0].server'],
+    ['worker_start', { spec: 'test', task: true, requiredMcp: [{ server: 'docs', expect: { path: [], op: 'equals', value: true } }] }, 'requiredMcp[0].expect.path'],
+    ['task_update', { title: 'no guessed target' }, 'id'],
+  ]) {
+    const res = await h.api('POST', '/api/agent/' + tool, args);
+    assert.deepEqual([res.status, res.body.code, res.body.execution], [400, 'INVALID_ARGUMENTS', 'not_executed']);
+    assert.ok([...res.body.missing, ...res.body.invalid.map(e => e.field)].includes(expected));
+  }
+  const after = await state();
+  assert.deepEqual(after.tasks.map(t => t.id), before.tasks.map(t => t.id));
+  assert.deepEqual(after.sessions.map(s => s.id), before.sessions.map(s => s.id));
+});
+
 test('harness-mcp stdio server proxies tools/list and tools/call', async () => {
   const child = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'mcp', 'harness-mcp.js')], {
     env: { ...process.env, HARNESS_URL: h.srv.url, HARNESS_TOKEN: h.srv.token, HARNESS_SESSION_ID: '' },
@@ -156,8 +175,13 @@ test('harness-mcp stdio server proxies tools/list and tools/call', async () => {
   send({ id: 2, method: 'tools/list' });
   send({ id: 3, method: 'tools/call', params: { name: 'task_list', arguments: {} } });
   send({ id: 4, method: 'tools/call', params: { name: 'task_get', arguments: { id: 'T-999' } } });
+  send({ id: 5, method: 'tools/call', params: { name: 'task_list', arguments: ' { "status": "todo" } ' } });
+  send({ id: 6, method: 'tools/call', params: { name: 'send_message', arguments: '{"body":"PRIVATE INPUT"}' } });
+  send({ id: 7, method: 'tools/call', params: { name: 'task_create', arguments: '{"title":"first","title":"second"}' } });
+  send({ id: 8, method: 'tools/call', params: { name: 'task_create', arguments: { title: 'unexpected', extra: 'sensitive' } } });
+  send({ id: 9, method: 'tools/call', result: {}, params: { name: 'task_create', arguments: { title: 'mixed envelope' } } });
   try {
-    await waitFor(() => replies.size >= 4, { what: 'mcp replies' });
+    await waitFor(() => replies.size >= 9, { what: 'mcp replies' });
     assert.equal(replies.get(1).result.protocolVersion, '2025-06-18');
     const names = replies.get(2).result.tools.map((t) => t.name);
     for (const name of ['submit_plan', 'revise_plan', 'worker_start']) {
@@ -169,6 +193,15 @@ test('harness-mcp stdio server proxies tools/list and tools/call', async () => {
     assert.equal(replies.get(3).result.isError, false);
     assert.ok(Array.isArray(JSON.parse(replies.get(3).result.content[0].text)));
     assert.equal(replies.get(4).result.isError, true);
+    assert.equal(replies.get(5).result.isError, false);
+    const text = replies.get(6).result.content[0].text;
+    const error = JSON.parse(text);
+    assert.deepEqual([error.code, error.tool, error.execution, error.missing], ['INVALID_ARGUMENTS', 'send_message', 'not_executed', ['to']]);
+    assert.ok(!text.includes('PRIVATE INPUT'));
+    assert.equal(JSON.parse(replies.get(7).result.content[0].text).code, 'INVALID_ENVELOPE');
+    assert.equal(JSON.parse(replies.get(8).result.content[0].text).code, 'INVALID_ARGUMENTS');
+    assert.equal(JSON.parse(replies.get(9).result.content[0].text).code, 'INVALID_ENVELOPE');
+    assert.equal((await state()).tasks.some(t => ['first', 'second', 'unexpected', 'mixed envelope'].includes(t.title)), false);
   } finally {
     child.kill();
   }

@@ -46,6 +46,7 @@ export function validatePlan(nodes, workspaceExists) {
     const deps = node.dependencies ?? [];
     if (!Array.isArray(deps) || !deps.every((id) => typeof id === 'string') || new Set(deps).size !== deps.length) fail(400, `Неверные зависимости ${node.id}`);
     if (node.profile != null && (typeof node.profile !== 'string' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(node.profile))) fail(400, `Неверный профиль ${node.id}`);
+    if (node.agent != null && (node.kind || typeof node.agent !== 'string' || !/^[\w.-]{1,80}$/.test(node.agent) || !node.requiredMcp?.length)) fail(400, 'Выбор альтернативного агента требует узла с requiredMcp');
     if (node.taskId != null && (typeof node.taskId !== 'string' || !node.taskId.trim())) fail(400, `Неверная карточка узла ${node.id}`);
     if (node.sourceRefs != null && (!Array.isArray(node.sourceRefs) || node.sourceRefs.length > 12 || !node.sourceRefs.every((ref) =>
       ref && typeof ref.messageId === 'string' && /^m_[a-z0-9]{1,48}$/i.test(ref.messageId) &&
@@ -63,6 +64,7 @@ export function validatePlan(nodes, workspaceExists) {
       id: node.id, goal: node.goal.trim(),
       ...(optionalMcp.length ? { optionalMcp } : {}),
       ...(requiredMcp.length ? { requiredMcp } : {}),
+      ...(node.agent && { agent: node.agent }),
       ...(requirementIds.length ? { requirementIds: [...requirementIds].sort() } : {}),
       ...(writePaths ? { writePaths } : {}), ...(checkpointPaths ? { checkpointPaths } : {}),
       ...(node.sourceRefs?.length ? { sourceRefs: node.sourceRefs.map(({ messageId, fromLine, toLine, digest }) => ({ messageId, fromLine, toLine, ...(digest ? { digest } : {}) })) } : {}),
@@ -131,7 +133,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   const pendingNode = (owner, node) => {
     const profileIssue = checkProfile(owner, node);
     return profileIssue ? { ...node, state: 'blocked', reason: profileIssue.reason, profileIssue } : {
-      ...node, ...(node.kind === 'integration' && { integrationVersion: 2 }), state: 'pending' };
+      ...node, goalAdmittedAt: Date.now(), ...(node.kind === 'integration' && { integrationVersion: 2 }), state: 'pending' };
   };
 
   function tick() {
@@ -234,13 +236,13 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   }
 
   return {
-    submit(owner, input, baselines, targets) {
+    submit(owner, input, baselines, targets, goalConditions = []) {
       const nodes = validatePlan(input, allowedWorkspace);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
       if (existing?.signature === signature) { tick(); return existing; }
       if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии');
-      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
+      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(goalConditions.length && { goalConditions }), ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
       records[plan.id] = plan;
       try {
         checkpoint();
@@ -252,7 +254,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       tick();
       return plan;
     },
-    revise(owner, expectedRevision, input, baselines, retryMcp) {
+    revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
       const nodes = validatePlan(input, allowedWorkspace);
@@ -285,11 +287,13 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         const old = dependency(plan, node.id);
         if (!affected.has(node.id)) return old;
         const sameCard = old?.taskId && old.workspaceId === node.workspaceId && node.access === 'write' && !node.kind;
-        return pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node);
+        const pending = pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node);
+        if (outstanding?.has(node.id)) pending.priorFailureCriteria = [...outstanding.get(node.id)];
+        return pending;
       });
-      const prior = { revision: plan.revision, nodes: plan.nodes, signature: plan.signature, history: plan.history,
+      const prior = { revision: plan.revision, nodes: plan.nodes, signature: plan.signature, history: plan.history, goalConditions: plan.goalConditions,
         baselines: plan.baselines, settledAt: plan.settledAt };
-      Object.assign(plan, { revision: plan.revision + 1, nodes: fresh, signature, history, ...(baselines ? { baselines } : {}), settledAt: null });
+      Object.assign(plan, { revision: plan.revision + 1, nodes: fresh, signature, history, ...(goalConditions && { goalConditions }), ...(baselines ? { baselines } : {}), settledAt: null });
       try { checkpoint(); }
       catch (error) { Object.assign(plan, prior); throw error; }
       save(plan);
@@ -309,7 +313,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       const rows = plan.nodes.filter((candidate) => affected.has(candidate.id));
       const snapshots = rows.map((candidate) => ({ state: candidate.state, evidence: candidate.evidence, reason: candidate.reason,
         clarification: candidate.clarification, invalidatedEvidence: candidate.invalidatedEvidence }));
-      const event = { ...input, revision: plan.revision + 1, affected: [...affected] };
+      const event = { ...input, at: Date.now(), revision: plan.revision + 1, affected: [...affected] };
       for (const candidate of rows) {
         candidate.clarification = event.id;
         if (candidate.evidence) candidate.invalidatedEvidence = candidate.evidence;
@@ -351,6 +355,10 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       }
     },
     finishIntegration(plan, node, evidence) {
+      if (node.unknown || !node.dependencies.every((id) => {
+        const dep = dependency(plan, id);
+        return dep?.state === 'accepted' && !dep.unknown && !dep.clarification;
+      })) fail(409, 'Не подтверждены обязательные зависимости');
       if (node.kind !== 'integration' || node.state !== 'dispatching' || node.clarification ||
           records[plan.id] !== plan || !plan.nodes.includes(node)) {
         fail(409, 'Попытка интеграции уже неактуальна');
@@ -370,6 +378,13 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       if (node.clarification && ['accepted', 'verifying'].includes(meta.outcome)) fail(409, 'Нужен пересмотр требований координатором');
       if (terminal.has(node.state)) return node;
       if (!['verifying', ...terminal].includes(meta.outcome)) fail(400, 'Неизвестный результат попытки');
+      if (['accepted', 'verifying'].includes(meta.outcome) && (node.unknown || !node.dependencies.every((id) => {
+        const dep = dependency(plan, id);
+        return dep?.state === 'accepted' && !dep.unknown && !dep.clarification;
+      }))) fail(409, 'Не подтверждены обязательные зависимости узла');
+      if (meta.outcome === 'accepted' && node.requiredMcp && !node.requiredMcp.every((req) => meta.evidence?.requiredMcp?.some((fact) =>
+        fact.state === 'passed' && fact.observation && fact.attemptId === node.attemptId && fact.server === req.server &&
+        fact.tool === req.tool && JSON.stringify(fact.expect) === JSON.stringify(req.expect)))) fail(409, 'Нет подтверждения requiredMcp этой попытки');
       if (meta.outcome === 'cancelled' && node.recovery?.kind === 'unknown') node.unknown = true;
       Object.assign(node, { state: meta.outcome, evidence: meta.evidence ?? null, reason: meta.reason ?? null });
       delete node.recovery;

@@ -527,10 +527,14 @@ function redactMcpValues(text, values) {
   return text;
 }
 
-function safeMcpError(config, cfg, message) {
+function safeMcpText(config, cfg, message) {
   const values = [...Object.values(cfg?.headers || {}), ...Object.values(cfg?.env || {}),
     ...[...loadSecrets(config).values()].map((item) => item.value)];
-  return redactMcpValues(String(message ?? ''), values).slice(0, 500);
+  return redactMcpValues(String(message ?? ''), values);
+}
+
+function safeMcpError(config, cfg, message) {
+  return safeMcpText(config, cfg, message).slice(0, 500);
 }
 
 function rpcError(name, err) {
@@ -870,20 +874,42 @@ export function createMcpManager(config) {
     catch (error) { error.mutationOutcome = 'rejected'; throw error; }
     return talk(name, cfg, (request, ready) => invoke(request, name, tool, args, ready));
   };
-  const callReadTool = (name, tool, args = {}, { authorize } = {}) => withRead(name, (request, entry) => {
-    authorize?.();
-    return invoke(request, name, tool, args, entry.cfg);
-  });
+  function matchesPin(cfg, pin, resource = false) {
+    if (!pin || cfg.transport !== pin.transport || credentialScope(cfg) !== pin.credentialScope) return false;
+    if (pin.authorizationSha256 !== undefined && (typeof pin.authorizationSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(pin.authorizationSha256))) return false;
+    if (cfg.transport !== 'http') return !resource && pin.authorizationSha256 === undefined &&
+      cfg.command === pin.command && (cfg.cwd ?? null) === (pin.cwd ?? null) && JSON.stringify(cfg.args ?? []) === JSON.stringify(pin.args);
+    if (cfg.url !== pin.url || resource && (cfg.rejectUnauthorized === false || pin.readOnlyPrincipal !== true)) return false;
+    if (!resource && pin.authorizationSha256 === undefined) return true;
+    const headers = Object.entries(cfg.headers);
+    const auth = headers.length === 1 && headers[0][0].toLowerCase() === 'authorization' && headers[0][1];
+    return pin.authorizationSha256 ? typeof auth === 'string' && createHash('sha256').update(auth).digest('hex') === pin.authorizationSha256 : !headers.length;
+  }
+
+  const callReadTool = (name, tool, args = {}, { authorize, connection, redact } = {}) => {
+    const check = (cfg) => {
+      authorize?.();
+      if (connection && !matchesPin(cfg, connection)) fail(403, 'Не подтверждена идентичность подключения');
+    };
+    return withRead(name, async (request, entry) => {
+      const current = () => {
+        if (entry.retired) fail(409, 'Политика изменилась во время выполнения');
+        const live = prepared(name);
+        check(live);
+        if (entry.revision !== createHash('sha256').update(JSON.stringify(live)).digest('hex')) fail(409, 'Изменилось подключение операции');
+      };
+      current();
+      const result = await invoke(request, name, tool, args, entry.cfg);
+      current();
+      redact?.(text => safeMcpText(config, entry.cfg, text));
+      return result;
+    }, check);
+  };
 
   function readDeclaredResource(name, uri, { connection, authorize }) {
     function checkConnection(cfg) {
       authorize();
-      const headers = Object.entries(cfg.headers);
-      const auth = headers.length === 1 && headers[0][0].toLowerCase() === 'authorization' && headers[0][1];
-      const pin = connection.authorizationSha256;
-      const principal = pin ? typeof auth === 'string' && createHash('sha256').update(auth).digest('hex') === pin : !headers.length;
-      if (cfg.transport !== 'http' || cfg.url !== connection.url || credentialScope(cfg) !== connection.credentialScope ||
-          cfg.rejectUnauthorized === false || !principal) fail(403, 'MCP resource identity changed');
+      if (!matchesPin(cfg, connection, true)) fail(403, 'MCP resource identity changed');
     }
     return withRead(name, async (request, entry, resources) => {
       if (!resources) fail(424, 'Сервер не объявил поддержку ресурсов MCP');
@@ -910,7 +936,7 @@ export function createMcpManager(config) {
           if (!Array.isArray(content) || content.length !== 1 || content[0]?.uri !== uri ||
               typeof content[0].text !== 'string' || Object.hasOwn(content[0], 'blob')) fail(502, 'Сервер не подтвердил точный текстовый ресурс');
           const { mimeType, text } = content[0];
-          return { uri, mimeType, text: redactMcpValues(text, Object.values(entry.cfg.headers)) };
+          return { uri, mimeType, text: safeMcpText(config, entry.cfg, text) };
         }
         cursor = page.nextCursor;
         if (cursor && (typeof cursor !== 'string' || cursor.length > 2000 || cursors.has(cursor) || cursors.size >= 7)) {
@@ -927,6 +953,9 @@ export function createMcpManager(config) {
     callTool,
     callReadTool,
     readDeclaredResource,
+    scopedConnectionAvailable(name, pin, resource) {
+      try { return matchesPin(prepared(name), pin, resource); } catch { return false; }
+    },
     toolsSeen: (name) => seen.get(name) ?? null,
     health: (name) => health.get(name) ?? { state: 'unknown', checkedAt: null },
     recordHealth(name, ok) {

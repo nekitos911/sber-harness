@@ -351,7 +351,11 @@ test('a user lowering the routed grant survives restart, and worker arguments ca
   assert.equal((await h.session(owner)).approvalPolicy.requested, 'auto-edit');
   assert.equal((await h.api('PATCH', `/api/sessions/${owner}`, { approvalMode: 'default' })).status, 200);
   await h.restart();
-  const workerId = await h.launch(owner, { approvalMode: 'auto', cwd: h.consumer.path, delegatedMode: 'auto' });
+  const invalid = await h.tool(owner, 'worker_start', { workspace: h.ws.id, worktree: 'new-top-level',
+    spec: 'Keep TTL', approvalMode: 'auto', cwd: h.consumer.path, delegatedMode: 'auto' });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.execution, 'not_executed');
+  const workerId = await h.launch(owner, { approvalMode: 'auto' });
   const worker = await h.settle(workerId);
   assert.equal(worker.approvalMode, 'default');
   assert.equal(worker.workspaceId, h.ws.id);

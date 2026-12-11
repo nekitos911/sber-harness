@@ -179,6 +179,12 @@ export function workerBrief(messages, node) {
   ].filter(Boolean).join('\n\n');
 }
 
+function replacement(source) {
+  if (source.kind !== 'user') return null;
+  const match = /^(?:замени(?:те|ть)?\s+требование\s+[«"]([^»"\n]+)[»"]\s+на\s+[«"]([^»"\n]+)[»"]|replace\s+requirement\s+"([^"\n]+)"\s+with\s+"([^"\n]+)")[.!]?$/iu.exec(source.text.trim());
+  return match && { before: match[1] ?? match[3], after: match[2] ?? match[4] };
+}
+
 function retirementTarget(source) {
   const text = source.text.trim();
   if (source.kind === 'question') {
@@ -188,6 +194,141 @@ function retirementTarget(source) {
   if (/[\r\n?]/.test(text)) return null;
   return /^(?:отмени(?:те|ть)?|убери(?:те)?|сними(?:те)?)\s+требование\s+(.+)$/iu.exec(text)?.[1] ??
     /^требование\s+(.+)\s+больше не нужно[.!]?$/iu.exec(text)?.[1] ?? null;
+}
+
+const conditionKey = (text) => text.trim().replace(/^[«"]|[»"]$/gu, '').replace(/[.!]+$/u, '').trim().toLowerCase();
+
+// Only standalone, explicitly marked conditions in the person's own brief. Examples inside code/quotes stay examples.
+export function explicitGoalConditions(messages, taskText = '', acceptedCriteria = [], previous = [], plan) {
+  const conditions = new Map(previous.map((condition) => [conditionKey(condition.criterion), condition]));
+  const accepted = new Map(acceptedCriteria.map((text) => [conditionKey(text), text]));
+  function add(text, messageId) {
+    let fence;
+    for (const [i, line] of text.split('\n').entries()) {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (marker) { if (!fence) fence = marker; else if (marker.startsWith(fence)) fence = null; continue; }
+      if (fence || /^(?: {4}|\t| {0,3}>)/.test(line)) continue;
+      const marked = /^ {0,3}(?:[-*] )?(?:обязательно|обязательное условие|критерий при[её]мки|required|must):\s*(\S[^\n]*)$/iu.exec(line)?.[1]?.trim();
+      const plain = line.replace(/^ {0,3}(?:[-*] )?/, '');
+      const criterion = marked ?? (!/^\s*(?:>|\x60)/.test(plain) && accepted.get(conditionKey(plain)));
+      if (criterion && criterion.length <= 500 && !criterion.endsWith('?') && !keyBlock.test(criterion) && !token.test(criterion) &&
+        redactHistory(criterion) === criterion) conditions.set(conditionKey(criterion), { criterion, messageId, line: i + 1 });
+    }
+  }
+  if (taskText) add(taskText, null);
+  const clarified = Object.values(plan?.clarifications ?? {}).filter((event) => event.forwarded && event.at && event.text).map((event) =>
+    ({ kind: 'user', from: 'user', id: event.id, text: event.text, at: event.at }));
+  const sources = [...own(messages), ...clarified].sort((a, b) =>
+    (a.question?.answeredAt ?? a.at ?? 0) - (b.question?.answeredAt ?? b.at ?? 0));
+  for (const source of sources) {
+    if (source.kind === 'question' ? source.question.answeredBy !== 'user' : source.from !== 'user') continue;
+    const change = replacement(source);
+    if (change && change.after.length <= 500 && redactHistory(change.after) === change.after && !keyBlock.test(change.after) && !token.test(change.after) &&
+      conditions.delete(conditionKey(change.before))) {
+      conditions.set(conditionKey(change.after), { criterion: change.after, messageId: source.id, line: 1 });
+      continue;
+    }
+    const target = retirementTarget(source);
+    if (target) conditions.delete(conditionKey(target));
+    else if (source.kind === 'user') add(source.text, source.id);
+  }
+  return [...conditions.values()];
+}
+
+export const goalCriteria = (node) => [(node.goal ?? '').split('\n')[0], ...(node.acceptance ?? [])];
+const representsGoal = (node, label) => goalCriteria(node).some((item) => conditionKey(item) === conditionKey(label));
+
+function verifiedGoalResult(node) {
+  const evidence = node.evidence;
+  if (!evidence) return false;
+  const snapshots = evidence.candidates ?? [];
+  if (evidence.review === 'APPROVED' && evidence.checks?.some((check) =>
+    snapshots.some((tree) => tree.fingerprint === check.fingerprint && tree.head === check.head && tree.cwd === check.cwd))) return true;
+  if (node.kind === 'integration' && evidence.checks?.some((check) => check.ok && check.state === 'passed' &&
+    snapshots.some((tree) => tree.fingerprint === check.fingerprint && tree.head === check.head))) return true;
+  return !!(evidence.trust && evidence.checks?.length || evidence.requiredMcp?.some((fact) =>
+    fact.state === 'passed' && fact.attemptId === node.attemptId && fact.observation));
+}
+
+export function assertGoalResults(plan, conditions, coverage, finalReport = false) {
+  if (!plan) return;
+  for (const { criterion, messageId, line } of conditions) {
+    const bound = (coverage?.requirements ?? []).filter((item) => item.sourceRefs.some((ref) =>
+      ref.messageId === messageId && ref.fromLine <= line && line <= ref.toLine));
+    if (!plan.nodes.some((node) => node.state === 'accepted' && !node.unknown && !node.clarification && (!finalReport || verifiedGoalResult(node)) &&
+      (representsGoal(node, criterion) ||
+        bound.some((item) => node.requirementIds?.includes(item.id) && node.acceptance.includes(item.criterion))))) {
+      fail(409, 'Отсутствует подтверждённый результат по исходному условию: ' + criterion);
+    }
+  }
+}
+
+// A revision may move a declared prerequisite. Its surviving consumers must still depend on an equivalent check.
+export function guardGoalRevision(plan, nodes, messages, negative = () => false, created = () => undefined) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const outstanding = new Map();
+  const ancestors = (id) => {
+    const seen = new Set();
+    function visit(key) {
+      if (seen.has(key) || !byId.has(key)) return;
+      seen.add(key);
+      byId.get(key).dependencies.forEach(visit);
+    }
+    visit(id);
+    return [...seen].map((key) => byId.get(key));
+  };
+  const oldSpecs = JSON.parse(plan.signature);
+  const oldById = new Map(oldSpecs.map((s) => [s.id, s]));
+  const decisions = own(messages).filter((m) => !m.imported && (!m.sessionId || m.sessionId === plan.owner) &&
+    (m.kind === 'question' ? m.question.answeredBy === 'user' : m.from === 'user')).map((m) => ({ at: m.kind === 'question' ? m.question.answeredAt : m.at, target: retirementTarget(m), change: replacement(m) })).filter((d) => d.target || d.change);
+  const mcpLabel = (req) => req.server + '/' + (req.tool ?? '*') + (req.expect ? ' ' + req.expect.path.join('.') + '=' + JSON.stringify(req.expect.value) : '');
+  const labels = new Map();
+  for (const spec of oldSpecs) for (const label of new Set([...goalCriteria(spec), ...(spec.requiredMcp ?? []).map(mcpLabel)].map(conditionKey))) {
+    labels.set(label, 1 + (labels.get(label) ?? 0));
+  }
+  for (const prior of plan.nodes) {
+    const spec = oldById.get(prior.id);
+    const obligations = [];
+    for (const req of spec.requiredMcp ?? []) {
+      const label = mcpLabel(req);
+      obligations.push({ label, satisfied: (n) => n.requiredMcp?.some((r) =>
+        r.server === req.server && (!req.tool || r.tool === req.tool) && (!req.expect || JSON.stringify(r.expect) === JSON.stringify(req.expect))) });
+    }
+    for (const { criterion } of plan.goalConditions ?? []) {
+      if (representsGoal(spec, criterion)) obligations.push({ label: criterion, satisfied: (n) => representsGoal(n, criterion) });
+    }
+    const failures = new Set([...(negative(prior) ? spec.acceptance : []), ...(prior.state !== 'accepted' ? prior.priorFailureCriteria ?? [] : [])]);
+    if (failures.size) {
+      for (const criterion of failures) obligations.push({ failure: true, label: criterion, satisfied: (n) => (n.id === spec.id || spec.taskId && n.taskId === spec.taskId) && n.acceptance.includes(criterion) && n.access === spec.access });
+    }
+    if (!obligations.length) continue;
+    const floor = prior.goalAdmittedAt ?? created(prior) ?? Infinity;
+    const scoped = plan.clarifications?.[prior.clarification];
+    const retirement = scoped?.nodeId === prior.id && scoped.attemptId === prior.attemptId && retirementTarget({ kind: 'user', text: scoped.text });
+    const consumers = oldSpecs.filter((n) => n.dependencies.includes(prior.id) && byId.has(n.id));
+    const groups = consumers.map((n) => ancestors(n.id));
+    if (byId.has(prior.id)) groups.push(ancestors(prior.id));
+    if (!groups.length) groups.push(nodes);
+    for (const { label, satisfied, failure } of obligations) {
+      if (groups.every((group) => group.some((n) => n.workspaceId === spec.workspaceId && satisfied(n)))) {
+        if (failure) {
+          const owner = nodes.find((n) => n.workspaceId === spec.workspaceId && satisfied(n));
+          if (!outstanding.has(owner.id)) outstanding.set(owner.id, new Set());
+          outstanding.get(owner.id).add(label);
+        }
+        continue;
+      }
+      const matches = (target) => target && (conditionKey(target) === conditionKey(prior.id + ': ' + label) ||
+        labels.get(conditionKey(label)) === 1 && conditionKey(target) === conditionKey(label));
+      const scopedChange = scoped?.nodeId === prior.id && scoped.attemptId === prior.attemptId && replacement({ kind: 'user', text: scoped.text });
+      const supersedes = (change) => change && groups.every((group) => group.some((n) => n.workspaceId === spec.workspaceId && representsGoal(n, change.after)));
+      if (retirement && conditionKey(retirement) === conditionKey(label) ||
+        scopedChange && conditionKey(scopedChange.before) === conditionKey(label) && supersedes(scopedChange) ||
+        decisions.some((d) => d.at > floor && (matches(d.target) || matches(d.change?.before) && supersedes(d.change)))) continue;
+      fail(409, 'Ревизия теряет обязательное условие узла ' + prior.id + ': ' + label);
+    }
+  }
+  return outstanding;
 }
 
 function retirementDigest(source) {
@@ -227,7 +368,12 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
   for (const decision of list(input.retire)) {
     const source = sources.get(decision?.messageId);
     const item = requirements.get(decision?.id);
-    const target = source && retirementTarget(source);
+    const change = source && replacement(source);
+    if (change && !list(input.requirements).some((entry) => typeof entry?.criterion === 'string' &&
+      conditionKey(entry.criterion) === conditionKey(change.after) && entry.sourceRefs?.some((ref) => ref.messageId === source.id))) {
+      fail(409, 'Привяжите новое требование к подтверждённой замене пользователя');
+    }
+    const target = source && (change?.before ?? retirementTarget(source));
     const label = (text) => text.trim().replace(/[.!]+$/u, '').replace(/^[«"]|[»"]$/gu, '').trim().replace(/[.!]+$/u, '').toLowerCase();
     const matches = target ? [...requirements.values(), ...retired].filter((prior) =>
       [prior.criterion, ...prior.sourceRefs.map((ref) => readQuote(ref, sources))].some((text) => label(text) === label(target))) : [];
@@ -267,6 +413,12 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
   for (const source of requiredSources) {
     const missing = source.text.split('\n').findIndex((line, index) => line.trim() && !bound.get(source.id)?.has(index + 1));
     if (missing !== -1) fail(409, 'Не учтено сообщение ' + source.id + ', строка ' + (missing + 1));
+  }
+  for (const { criterion, messageId, line } of explicitGoalConditions([...sources.values()])) {
+    if (![...requirements.values()].some((item) => item.sourceRefs.some((ref) =>
+      ref.messageId === messageId && ref.fromLine <= line && line <= ref.toLine))) {
+      fail(409, 'Обязательное условие осталось только в контексте: ' + criterion);
+    }
   }
   const decision = input.compatibility ?? previous?.compatibility;
   if ((workspaces.length > 1 || decision) && (!decision || !['required', 'independent'].includes(decision.mode) || !safe(decision.reason) ||

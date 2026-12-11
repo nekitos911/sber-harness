@@ -177,6 +177,95 @@ test('team integration projection preserves the observed failure class and bound
   assert.equal(teamIntegrationEvidence(node).kind, 'unknown');
 });
 
+test('prelaunch preview selects an allowed configured agent only for the same MCP and task', async t => {
+  const { h, state, root, alpha, beta, tool, submit } = await setup(t);
+  const server = 'exact-proof';
+  const cfg = h.srv.config;
+  cfg.agentMcpServers = { [server]: { command: process.execPath, args: ['scripts/mock-mcp.js'] } };
+  cfg.agents.alternate = { ...cfg.agents.mock };
+  cfg.agents.unrelated = { ...cfg.agents.mock, settings: { mcpServers: { [server]: { command: 'wrong-provider' } } } };
+  cfg.agents.mock.mcpExclude = [server];
+  const lead = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
+    prompt: 'Implement changes across both repositories\n#hang 30000', workspaceIds: [alpha.id,beta.id] })).body;
+  const node = { id: 'check', workspaceId: alpha.id, access: 'write', goal: 'Inspect the fixture\n#hang 10000',
+    requiredMcp: [{server,tool:'verify'}], acceptance: ['verified'] };
+  const first = await submit(lead.id,[node]);
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  const preview = (revision = first.body.revision) => tool(lead.id,'inspect_context',{assignment_node: node.id,plan_revision:revision});
+  const view = (await preview()).body.assignmentPreview;
+  assert.ok(view.agents.includes('alternate'),JSON.stringify(view));
+  assert.ok(!view.agents.includes('unrelated'));
+  cfg.mcpDisabled = [server];
+  assert.deepEqual((await preview()).body.assignmentPreview.agents,[]);
+  cfg.mcpDisabled = [];
+  const settingsDir = path.join(alpha.path,'.gigacode');
+  fs.mkdirSync(settingsDir,{recursive:true});
+  const settingsPath = path.join(settingsDir,'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({mcp:{excluded:[server]}}));
+  assert.deepEqual((await preview()).body.assignmentPreview.agents,[]);
+  fs.unlinkSync(settingsPath);
+  const change = agent => tool(lead.id,'revise_plan',{revision:first.body.revision,nodes:[{...node,agent}]});
+  assert.equal((await tool(lead.id,'revise_plan',{revision:first.body.revision,nodes:[{...node,agent:'alternate',requiredMcp:[{server,tool:'other'}]}]})).status,409);
+  assert.equal((await change('unrelated')).status,403);
+  const revised = await change('alternate');
+  assert.equal(revised.status,200,JSON.stringify(revised.body));
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.plan?.planId === first.body.id && s.pid));
+  assert.equal(worker.agent,'alternate');
+  assert.deepEqual(worker.plan.requiredMcp,node.requiredMcp);
+  assert.equal((await preview()).status,409);
+  assert.equal((await preview(revised.body.revision)).body.assignmentPreview.phase,'next_revision');
+  assert.equal((await tool(lead.id,'revise_plan',{revision:revised.body.revision,nodes:[node]})).status,409);
+  assert.equal((await state()).sessions.find(s => s.id === worker.id).agent,'alternate');
+  assert.equal((await tool(worker.id,'inspect_context',{assignment_node:'check',plan_revision:revised.body.revision})).status,403);
+  assert.equal((await tool(worker.id,'mcp_enable',{action:'disable',server,expected_revision:0,plan_revision:revised.body.revision})).status,409);
+  const self = await h.api('POST','/api/agent/mcp_enable',{action:'enable',server,expected_revision:0,plan_revision:revised.body.revision},
+    {'x-harness-session':worker.id,'x-harness-token':deriveMcpToken(h.srv.token,worker.id,worker.mcpLease.id)});
+  assert.equal(self.body.state,'pending',JSON.stringify(self.body));
+  assert.equal((await tool(lead.id,'mcp_enable',{action:'replace',servers:[],session_id:worker.id,expected_revision:0,plan_revision:revised.body.revision})).status,409);
+});
+
+test('own MCP assignment is atomic, retryable and does not trigger a new chat turn', async t => {
+  const { h, state, alpha, tool } = await setup(t);
+  const [a,b] = ['fixture-a','fixture-b'];
+  h.srv.config.agentMcpServers = Object.fromEntries([a,b].map(n => [n, { command: process.execPath, args: ['scripts/mock-mcp.js'] }]));
+  const chat = (await h.api('POST','/api/sessions',{ kind: 'chat', agent: 'mock', cwd: alpha.path, prompt: 'hello' })).body;
+  const read = async () => (await state()).sessions.find(s => s.id === chat.id);
+  await waitFor(async () => { const s = await read(); return s.externalSessionId && s.status === 'idle' && !s.turnClosing; });
+  const send = (action, servers, expected_revision) => tool(chat.id, 'mcp_enable', { action, servers, expected_revision });
+  const lost = await fetch(h.srv.url + '/api/agent/mcp_enable', { method: 'POST',
+    headers: { 'x-harness-token': h.srv.token, 'x-harness-session': chat.id, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable', servers: [a,b], expected_revision: 0 }) });
+  assert.equal(lost.status, 200);
+  await lost.body.cancel();
+  const first = await send('disable',[a,b],0);
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  assert.equal(first.body.assignmentRevision,1);
+  assert.deepEqual(await send('disable',[b,a],0), first);
+  assert.deepEqual((await read()).mcpDisabled.filter(n => [a,b].includes(n)), [a,b]);
+  assert.equal((await send('enable',[a],0)).status,409);
+  assert.equal((await send('enable',[a],1)).body.assignmentRevision,2);
+  const changed = await send('replace',[b],2);
+  assert.equal(changed.body.assignmentRevision,3);
+  assert.deepEqual(await send('replace',[b],2),changed);
+  assert.equal((await send('disable',[b],3)).body.assignmentRevision,4);
+  assert.equal((await send('replace',[b],2)).status,409);
+  h.srv.config.mcpDisabled = [b];
+  assert.equal((await send('replace',[a,b],4)).status,403);
+  assert.equal((await read()).mcpAssignmentRevision,4);
+  assert.equal((await read()).turnCount,1);
+  h.srv.config.mcpDisabled = [];
+  assert.equal((await h.api('POST','/api/sessions/'+chat.id+'/messages',{text:'#hang 1800'})).status,200);
+  await waitFor(async () => (await read()).status === 'running');
+  const pending = await send('replace',[a,b],4);
+  assert.equal(pending.body.state,'pending');
+  assert.deepEqual(await send('replace',[b,a],4),pending);
+  h.srv.config.mcpDisabled = [b];
+  const blocked = await waitFor(async () => { const s = await read(); return s.workerMcpResult?.state === 'limited' && s; });
+  assert.equal(blocked.mcpAssignmentRevision,4);
+  assert.deepEqual(blocked.mcpInclude,[]);
+  assert.equal(blocked.turnCount,2);
+});
+
 test('coordinator assigns a deferred MCP to its active writer at the next safe turn', async t => {
   const { h, state, root, alpha, beta, tool, submit } = await setup(t);
   const server = 'fixture-reader';
@@ -234,7 +323,8 @@ for (const loadSession of [true, false]) test('dynamic MCP preserves an active A
     goal: 'Apply the fixture operation\n#effecttool', acceptance: ['reviewed'] }]);
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === owner.id && s.externalSessionId && s.status === 'running'));
-  const request = await tool(owner.id, 'mcp_enable', { server, session_id: worker.id, plan_revision: plan.body.revision });
+  const request = await tool(owner.id, 'mcp_enable', { action: 'replace', servers: [server],
+    expected_revision: 0, session_id: worker.id, plan_revision: plan.body.revision });
   assert.equal(request.body.state, 'pending', JSON.stringify(request.body));
   assert.ok((await tool(owner.id, 'send_message', { to: worker.id, body: 'Inspect the receipt only', subtype: 'info' })).body.receipt.id);
   const result = await waitFor(async () => (await state()).sessions.find(s => s.id === worker.id && s.workerMcpResult && s.turnCount === 2 && s.status === 'idle'),

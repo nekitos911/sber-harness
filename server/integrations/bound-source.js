@@ -43,7 +43,8 @@ const withinPrefix = (url, prefix) => prefix && !prefix.search && !prefix.hash &
 function scopedOperations(config) {
   const operations = config.integrations?.scopedOperations;
   if (!Array.isArray(operations)) return [];
-  return operations.filter((op) => op?.enabled === true && typeof op.id === 'string' && idPattern.test(op.id) &&
+  return operations.filter((op) => op?.enabled === true &&
+    (op.effect === undefined || op.effect === (op.mode === 'verify' ? 'VALIDATE' : 'READ')) && typeof op.id === 'string' && idPattern.test(op.id) &&
     typeof op.server === 'string' && /^(?:user:)?[\w.-]{1,96}$/.test(op.server) &&
     (op.mode === 'resource' ? !('tool' in op) && !('args' in op) && !('urlArg' in op)
       : typeof op.tool === 'string' && /^[\w.:-]{1,96}$/.test(op.tool)) &&
@@ -104,6 +105,38 @@ export function scopedOperationCatalog(config, actor, definitions, { unbound = f
   })).map((op) => ({ ...op, available: op.reason === null }));
 }
 
+const gatewayEvidence = Object.freeze({ source: 'scoped_operation', satisfiesNativeRequiredMcp: false, reason: 'native_call_required' });
+
+// Gateway metadata describes the public operation, never its credentials, server argv or fixed backend arguments.
+export function scopedGateway(config, mcp, actor, task, action, args) {
+  const operation = args.operation;
+  if (action !== 'search' && (typeof operation !== 'string' || !idPattern.test(operation))) fail(400, 'Укажите ID операции');
+  const grants = uniqueOperations(config);
+  const defs = serverDefs(config);
+  const allowed = scopedOperationCatalog(config, actor, defs, { unbound: !task }).filter(op => op.available);
+  const visible = new Set(allowed.map(op => op.id));
+  const usable = op => visible.has(op.id) && mcp.scopedConnectionAvailable(op.server, op.connection, op.mode === 'resource');
+  const brief = op => ({ id: op.id, effect: op.mode === 'verify' ? 'VALIDATE' : 'READ' });
+  if (action === 'search') {
+    const { query = '', offset = 0, limit = 20 } = args;
+    if (typeof query !== 'string' || query.length > 96 || !Number.isSafeInteger(offset) || offset < 0 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 40) fail(400, 'Неверные параметры поиска операций');
+    const q = query.trim().toLowerCase();
+    const rows = grants.filter(op => (!q || op.id.toLowerCase().includes(q) || brief(op).effect.toLowerCase() === q) && usable(op));
+    const page = rows.slice(offset, offset + limit).map(brief);
+    return { operations: page, nextOffset: offset + page.length < rows.length ? offset + page.length : null };
+  }
+  const op = grants.find(op => op.id === operation);
+  if (!op || !usable(op)) fail(403, 'Операция недоступна для этой сессии');
+  const properties = { operation: { type: 'string', const: op.id } };
+  const required = ['operation'];
+  if (op.mode !== 'verify') {
+    properties.address = { type: 'string', format: 'uri', maxLength: 2000, description: 'Exact task-bound URL or explicitly granted resource URI.' };
+    required.push('address');
+  }
+  return { ...brief(op), inputSchema: { type: 'object', additionalProperties: false, properties, required }, evidence: gatewayEvidence };
+}
+
 async function scopedOperation({ config, mcp, actor, task, operation, address, authorize, sourceKind = 'document', routeUnavailable }) {
   const result = (reason) => ({ address: null, operation, status: 'unavailable', reason, readAt: Date.now() });
   const locate = () => uniqueOperations(config).find((op) => op.id === operation);
@@ -132,13 +165,14 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
         fail(409, 'Политика изменилась во время выполнения');
       }
     };
+    let cleanText = redactHistory;
     let value;
     if (op.mode === 'resource') {
       const content = await mcp.readDeclaredResource(op.server, address, { connection: op.connection, authorize: checkScope });
       if (Buffer.byteLength(content.text) > MAX_SOURCE_BYTES) return result('Текст ресурса превышает допустимый размер');
       value = { address: content.uri, status: 'read', body: content.text, contentType: content.mimeType };
     } else {
-      value = toolResultValue(await mcp.callReadTool(op.server, op.tool, args, { authorize: checkScope }));
+      value = toolResultValue(await mcp.callReadTool(op.server, op.tool, args, { authorize: checkScope, connection: op.connection, redact: fn => { cleanText = text => redactHistory(fn(text)); } }));
     }
     checkScope();
     if (op.mode === 'verify') {
@@ -154,9 +188,10 @@ async function scopedOperation({ config, mcp, actor, task, operation, address, a
     if (observed.status !== 'read' || Buffer.byteLength(observed.body) > MAX_SOURCE_BYTES) {
       return result('Инструмент не подтвердил чтение точного адреса');
     }
-    return { address, operation, status: 'read', body: redactHistory(observed.body), readAt: observed.readAt, metadata: { source: sourceKind } };
+    return { address, operation, status: 'read', body: cleanText(observed.body), readAt: observed.readAt, metadata: { source: sourceKind } };
   } catch (error) {
     if (error.status === 409) return result('Политика изменилась во время выполнения');
+    if (error.kind === 'timeout' && !routeUnavailable) return { ...result('Операция не ответила за установленное время'), reasonCode: 'timeout' };
     if (op.mode === 'resource' && (error.status === 424 || ['transport', 'timeout', 'unsupported'].includes(error.kind)) &&
         error.status !== 401 && error.status !== 403) routeUnavailable?.();
     if (op.mode === 'resource') {

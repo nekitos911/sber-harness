@@ -17,7 +17,7 @@ import { turnWorkBrief } from './work-brief.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, canRequestMcp, documentProcedurePrompt, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
@@ -34,11 +34,12 @@ import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_
 import { parseContextUsage, contextBreakdown, contextGauge } from './context-usage.js';
 import { steerInput, steerNotice, steerReply } from './steer.js';
 import { autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
+import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
 
-import { confirmAdvice, observeBehavior, reserveAdvice } from './behavior-guard.js';
+import { behaviorRevision, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, verifyBuildAdvice } from './behavior-guard.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 // Windows caps a whole command line at 32767 UTF-16 units (Linux one argument at 128 KiB): a longer prompt goes in a file
@@ -837,6 +838,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
     if (s.kind === 'chat') {
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
+      if (s.mcpRestart) {
+        const server = s.mcpRestart;
+        s.mcpInclude = (s.mcpInclude ?? []).filter(name => name !== server);
+        delete s.mcpRestart;
+        s.workerMcpResult = { server, state: 'limited', reason: 'Не подтверждена попытка прежнего запроса после перезапуска.' };
+        addMessage(s, { kind: 'system', text: `MCP «${server}»: ${s.workerMcpResult.reason}` });
+      }
       if (!s.transport && (s.warm || s.externalSessionId || s.everStarted || s.turnCount > 0 ||
           s.status === 'running' || s.acpRecovery || db.acpInFlight?.[s.id])) {
         const observed = store.messages(s.id).findLast((m) => ['headless', 'acp'].includes(m.runInfo?.transport))?.runInfo.transport;
@@ -1397,6 +1405,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       }
       case 'tool_call': {
+        if (c.guard?.collecting) resetBehavior(c.guard);
         c.assistant = c.thought = null;
         const creation = pendingWorktreeCreation(s, ev, db.workspaces);
         if (creation) (c.worktreeCreations ??= new Map()).set(ev.id, creation);
@@ -1460,7 +1469,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ev = { ...ev, output: ev.output.slice(0, -confirmed.text.length) };
         }
         const reply = observeSteerReply(s, r, ev, m);
-        if (reply !== null) ev = { ...ev, output: reply };
+        if (reply !== null) {
+          resetBehavior(c.guard); // The agent received new input in this turn.
+          ev = { ...ev, output: reply };
+        }
         if (sandboxToolFailure(s, ev, m?.tool?.name, m?.tool?.input)) ev = { ...ev, isError: true };
         const mutationExit = mutationTool(m?.tool) && (ev.observation?.type === 'shell_result'
           ? ev.observation.exitCode : gigaShellExitCode(String(ev.output ?? ''), m.tool.input?.command ?? m.tool.input?.cmd));
@@ -1504,12 +1516,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           updateMessage(s, m);
           if (wasRunning && r.running && !r.handle?.reattached && !r.stopRequested && !s.waitingFor && !r.compressing && !r.recoveringAcp && (c.guard || m.tool.status === 'error' || m.tool.exitCode)) {
             const state = c.guard ??= {};
-            const suggestion = observeBehavior(state, m.tool, guardRevision(s));
-            if (suggestion) {
-              suggestion.note = addMessage(s, { kind: 'system', systemInfo: 'behavior-guard',
-                text: suggestion.text + '\nДоставка не подтверждена.' });
-            }
+            const revision = behaviorRevision(s, db);
+            void observeBehavior(state, m.tool, revision, { cwd: s.cwd, observation: ev.observation }).then(suggestion => {
+              if (suggestion && state.pending === suggestion && r.cur === c && r.running && !r.closedEarly && !r.stopRequested &&
+                  !s.waitingFor && find(s.id) === s && behaviorRevision(s, db) === revision) {
+                suggestion.note = addMessage(s, { kind: 'system', systemInfo: 'behavior-guard',
+                  text: suggestion.text + '\nДоставка не подтверждена.' });
+              }
+            }).catch(() => resetBehavior(state)); // An unavailable diagnostic cannot fail the agent turn.
           }
+          if (m.tool.mcpReceipt) hooks.requiredMcpObserved?.(s);
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev);
           if (sh) trackShell(s, m, sh);
@@ -2036,7 +2052,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     emit(s);
     flushWakes(s); // background sub-agents that finished during this turn
     armWaitNudge(s);
-    runTurnEnded(s, r, false);
+    // A legacy helper is waiting for its own MCP continuation. Decide whether to settle it after the process exits.
+    r.mcpSettlementPending = !!s.workerMcpRequest?.legacyResume;
+    if (!r.mcpSettlementPending) runTurnEnded(s, r, false);
     store.flush();
     armLinger(s);
   }
@@ -2331,12 +2349,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (state !== 'dispatching') store.commitTranscript(s.id);
   }
 
-  function guardRevision(s) {
-    return JSON.stringify([s.taskId, s.routingId, db.workRuns?.[s.routingId]?.revision,
-      s.plan?.attemptId, db.orchestrationPlans?.[s.plan?.planId]?.revision, s.orchestrationPlan?.revision]);
-  }
-
-  function reserveSteerReply(sid, tool) {
+  function reserveSteerReply(sid, tool, checked) {
     const s = find(sid);
     const r = rt.get(sid);
     const lease = api.mcpAttempt(sid)?.id;
@@ -2362,7 +2375,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (s.queue.length || r.stopRequested || r.cutTimer ||
           !['inspect_context', 'whoami', 'task_get', 'read_chat_history'].includes(tool)) return null;
       const call = calls[0].tool;
-      return reserveAdvice(r.cur.guard, { id: call.id, name: call.name, lease }, guardRevision(s));
+      const state = r.cur.guard;
+      if (!state.pending.note || state.collecting || state.revision !== behaviorRevision(s, db)) return null;
+      if (state.snapshot && !checked) {
+        const current = r.cur;
+        return verifyBuildAdvice(state, s.cwd).then(ok => ok && r.cur === current && lease === s.mcpLease?.id &&
+          current.tools.get(call.id)?.tool === call && call.status === 'running' ? reserveSteerReply(sid, tool, true) : null);
+      }
+      return reserveAdvice(state, { id: call.id, name: call.name, lease }, state.revision);
     }
     const flight = { token: newId('steer', 16), turn: r.turn, lease, toolId: calls[0].tool.id,
       toolName: calls[0].tool.name, items };
@@ -3879,7 +3899,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     delete s.approvalOnce;
     Object.assign(s, {
       acpRecovery: { ...previous, state, reason, at: Date.now(), turn: previous?.turn ?? r.turn, detail: recoveryDiagnostic(res), cancelled: !!(previous?.cancelled || r.stopRequested && !r.cutAt) },
-      externalSessionId: null, revive: null, startRetryAt: null, interrupted: null, context: null, mcpRestart: null,
+      externalSessionId: null, revive: null, startRetryAt: null, interrupted: null, context: null,
     });
     // Normal settlement releases orchestration waiters and keeps any already reported results.
     finishTurn(s, { ...res, error: 'Требуется восстановление ACP' });
@@ -4057,6 +4077,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.compressing && s.startBlocked !== 'reconciliation') planCheck(s, { res, status, stopped, reviving }); // queued: the start below takes it
     emit(s);
     hooks.turnClosed?.(s); // a call of this turn that is no longer polled stops being marked as waited for
+    if (s.workerMcpRequest?.legacyResume && !stopped && !reviving) applyWorkerMcp(s);
     if (!r.compressing || stopped) runTurnEnded(s, r, stopped, reviving);
     store.flush(); // a finished turn is never lost to a crash right after it
     const resumeAfterStop = r.resumeAfterStop;
@@ -4068,21 +4089,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     if (r.requeued) r.requeued = false; // no retry loop: the next message (or a model change) sends them
-    else if (s.mcpRestart && !stopped) {
-      // it asked for an MCP server (mcp_enable): a new process on the same CLI session, with the server, goes on
-      const server = s.mcpRestart;
-      s.mcpRestart = null;
-      if (!canRequestMcp(config, s, server)) {
-        s.mcpInclude = (s.mcpInclude || []).filter((name) => name !== server);
-        addMessage(s, { kind: 'system', text: `Переподключение «${server}» отменено: сервер отключён в настройках.` });
-        emit(s);
-        if (s.queue.length) startTurn(s);
-        return;
-      }
-      acp.drop(s.id);
-      s.queue.push({ id: newId('q'), from: 'harness', at: Date.now(), text: `[harness] Запрошено переподключение MCP-сервера «${server}». Проверь инструменты и продолжай задачу с того места, где остановился.` });
-      startTurn(s);
-    } else if (!stopped && !unknownResult && !s.waitingFor && !(r.compressing && (stopped || status === 'error')) && (!overflow || recover) && (r.retryItems || s.queue.length)) startTurn(s);
+    else if (!stopped && !unknownResult && !s.waitingFor && !(r.compressing && (stopped || status === 'error')) && (!overflow || recover) && (r.retryItems || s.queue.length)) startTurn(s);
   }
 
   /** The process of a turn already closed at `result` has exited (by itself or killed after exitGraceMs). */
@@ -4109,6 +4116,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     Object.assign(s, { pid: null, pidStartedAt: null, turnOffset: null, turnClosing: false, stopping: false });
     if (s.workerMcpRequest) applyWorkerMcp(s);
+    if (r.mcpSettlementPending) {
+      r.mcpSettlementPending = false;
+      runTurnEnded(s, r, s.status === 'stopped');
+    }
     emit(s);
     store.flush();
     const resumeAfterStop = r.resumeAfterStop;
@@ -4332,21 +4343,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function applyWorkerMcp(s) {
     const request = s.workerMcpRequest;
     const r = runtime(s.id);
-    const finish = (state, reason) => {
-      const previous = { workerMcpRequest: request, workerMcpResult: s.workerMcpResult, mcpInclude: s.mcpInclude };
-      if (state === 'requested') s.mcpInclude = [...new Set([...(s.mcpInclude ?? []), request.server])];
+    const finish = (state, reason, assignment) => {
+      const previous = { workerMcpRequest: request, workerMcpResult: s.workerMcpResult, mcpInclude: s.mcpInclude,
+        mcpDisabled: s.mcpDisabled, mcpAssignmentDisabled: s.mcpAssignmentDisabled, mcpAssignmentRevision: s.mcpAssignmentRevision };
+      if (assignment) Object.assign(s, assignment, { mcpAssignmentRevision: (s.mcpAssignmentRevision ?? 0) + 1 });
+      const resume = assignment && request.legacyResume && !s.queue.length;
+      if (resume) s.queue.push({ id: newId('q'), from: 'harness', at: Date.now(),
+        text: `[harness] Запрошено переподключение MCP-сервера «${request.server}». Проверь инструменты. Сохрани результаты завершённых действий.` });
       s.workerMcpRequest = null;
-      s.workerMcpResult = { ...request, state, reason };
+      s.workerMcpResult = { ...request, state, reason, assignmentRevision: s.mcpAssignmentRevision ?? 0 };
       try { store.commitDb(); }
       catch {
+        if (resume) s.queue.pop();
         Object.assign(s, previous);
         return { state: 'limited', reason: 'Настройка MCP не сохранена.' };
       }
-      addMessage(s, { kind: 'system', text: `MCP «${request.server}»: ${reason}` });
+      addMessage(s, { kind: 'system', text: `MCP ${request.action ?? 'enable'} [${(request.servers ?? [request.server]).join(', ')}]: ${reason}` });
       emit(s);
-      return { state, reason };
+      return { state, reason, assignmentRevision: s.mcpAssignmentRevision ?? 0 };
     };
-    if (s.interrupted || s.acpRecovery || s.startBlocked || s.stopping || s.mcpRestart || r.retryItems || r.requeued || db.steerInFlight?.[s.id]) {
+    if (s.interrupted || s.acpRecovery || s.startBlocked || s.stopping || r.retryItems || r.requeued || db.steerInFlight?.[s.id]) {
       return finish('limited', 'Состояние хода требует сверки.');
     }
     if (r.running || r.closedEarly || s.turnClosing || s.waitingFor || s.bgShells?.length || r.bgHosts?.size || liveBackgrounds(s.id).length) {
@@ -4355,6 +4371,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let current = false;
     try { current = hooks.workerMcpCurrent(s, request); } catch { /* Assignment or policy changed. */ }
     if (!current) return finish('limited', 'Назначение или политика изменились.');
+    let assignment;
+    try { assignment = nextMcpAssignment(config, s, request); }
+    catch (error) { return finish('limited', error.message); }
     if (s.status !== 'idle' || !s.externalSessionId || pendingMutations(config).length) return finish('limited', 'Безопасное продолжение текущей сессии CLI не подтверждено.');
     if (sessionTransport(s) === 'acp') {
       const state = acp.state(s.id).state;
@@ -4362,7 +4381,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         return finish('limited', 'Не подтверждена безопасная загрузка этой же ACP-сессии.');
       }
     }
-    return finish('requested', 'Запрошен для следующего хода. Подключение подтверждает CLI.');
+    return finish('requested', 'Настройка для следующего хода сохранена. Подключение подтверждает CLI.', assignment);
   }
 
   function acpMcpList(s, names) {
@@ -4512,17 +4531,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const api = {
     assignWorkerMcp(s, request) {
-      if (s.workerMcpRequest && JSON.stringify(s.workerMcpRequest) !== JSON.stringify(request)) return { state: 'limited', reason: 'Уже ожидает другое назначение MCP.' };
       const last = s.workerMcpResult;
-      if (last?.attempt === request.attempt && last.revision === request.revision && last.server === request.server && last.state === 'limited') return { state: last.state, reason: last.reason };
-      if (s.mcpInclude?.includes(request.server) || !config.orchestration?.subagentMcpExclude?.includes(request.server)) {
+      if (last && (last.assignmentRevision ?? 0) === (s.mcpAssignmentRevision ?? 0) &&
+          Object.keys(request).every(k => JSON.stringify(last[k]) === JSON.stringify(request[k]))) {
+        return { state: last.state, reason: last.reason, assignmentRevision: last.assignmentRevision };
+      }
+      if (request.expectedRevision != null && request.expectedRevision !== (s.mcpAssignmentRevision ?? 0)) fail(409, 'Ревизия назначения MCP изменилась');
+      if (s.workerMcpRequest && JSON.stringify(s.workerMcpRequest) !== JSON.stringify(request)) return { state: 'limited', reason: 'Уже ожидает другое назначение MCP.' };
+      if (!request.action && (s.mcpInclude?.includes(request.server) || !config.orchestration?.subagentMcpExclude?.includes(request.server))) {
         return { state: 'requested', reason: 'Сервер уже разрешён конфигурацией. Подключение подтверждает CLI.' };
       }
       if (!s.workerMcpRequest) {
         s.workerMcpRequest = request;
         try { store.commitDb(); }
         catch { delete s.workerMcpRequest; fail(503, 'Не удалось сохранить запрос MCP'); }
-        addMessage(s, { kind: 'system', text: `Координатор запросил MCP «${request.server}» для следующего хода.` });
+        const sender = request.owner === s.id ? 'Этот чат' : 'Координатор';
+        addMessage(s, { kind: 'system', text: `${sender} запросил MCP ${request.action ?? 'enable'} [${(request.servers ?? [request.server]).join(', ')}] для следующего хода.` });
       }
       return applyWorkerMcp(s);
     },
@@ -5350,9 +5374,11 @@ ${note.trim()}` : text });
         s.stopping = true;
         try { store.commitDb(); } catch { store.save(); }
       }
-      if (s.mcpRestart) {
-        s.mcpInclude = (s.mcpInclude || []).filter((name) => name !== s.mcpRestart);
-        s.mcpRestart = null;
+      if (s.workerMcpRequest) {
+        s.workerMcpResult = { ...s.workerMcpRequest, state: 'limited', reason: 'Исполнитель остановлен.',
+          assignmentRevision: s.mcpAssignmentRevision ?? 0 };
+        s.workerMcpRequest = null;
+        addMessage(s, { kind: 'system', text: 'Остановка исполнителя отменила ожидающее назначение MCP.' });
       }
       if (s.kind === 'terminal') {
         killPty(r.pty);

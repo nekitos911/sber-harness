@@ -3131,7 +3131,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   route('POST', '/api/agent/:tool', ({ params, body, req }) => {
     if (req.harnessActor) sessions.mcpSeen(callerId(req));
-    return orch.call(params.tool, body, callerId(req), !!req.harnessActor);
+    return orch.call(params.tool, body, callerId(req), !!req.harnessActor, req.harnessActor ? () => agentActor(req) === req.harnessActor : null);
   });
 
   // ---- http ----
@@ -3245,7 +3245,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         if (!tokenOk(req.headers['x-harness-token'])) {
           if (u.pathname.startsWith('/api/agent/')) req.harnessActor = agentActor(req);
           if (!req.harnessActor && u.pathname.startsWith('/api/agent/') && pendingReattach(req)) {
-            return sendJson(res, 503, { error: 'Сессия ещё переподключается', retryable: true });
+            return sendJson(res, 503, { error: 'Сессия ещё переподключается', retryable: true, execution: 'not_executed' });
           }
           if (!req.harnessActor) return sendJson(res, 401, { error: 'нет x-harness-token или он неверный' });
         }
@@ -3255,7 +3255,11 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         const hit = candidates.find((x) => x.r.method === req.method);
         if (!hit) return sendJson(res, 405, { error: 'метод не поддерживается' });
         const editorPut = req.method === 'PUT' && u.pathname === '/api/fs/file';
-        const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req, editorPut ? 6 * wfs.MAX_TEXT + MAX_BODY : MAX_BODY);
+        const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req, editorPut ? 6 * wfs.MAX_TEXT + MAX_BODY : MAX_BODY).catch(error => {
+          if (hit.m.groups?.tool && error.status === 400) error.details = { code: 'INVALID_ARGUMENTS', execution: 'not_executed',
+            missing: [], invalid: [{ field: '$', expected: 'object' }], retry: 'after_correction', hint: 'Передайте аргументы одним JSON-объектом.' };
+          throw error;
+        });
         const decode = (v) => { try { return decodeURIComponent(v); } catch { return fail(400, `неверная %-кодировка в адресе: ${v}`); } };
         const params = Object.fromEntries(Object.entries(hit.m.groups || {}).map(([k, v]) => [k, decode(v)]));
         if (params.id && /^\/api\/sessions\/[^/]+(?:\/|$)/.test(u.pathname) && req.method !== 'DELETE') {

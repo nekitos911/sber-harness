@@ -34,7 +34,7 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch { return undefined; }
 }
 
-const negative = (body) => body?.isError === true || body?.error != null || body?.ok === false || body?.valid === false ||
+const negative = (body) => body?.isError === true || !!body?.error || body?.ok === false || body?.valid === false ||
   body?.passed === false || body?.verdict === false || typeof body?.verdict === 'string' &&
     /^(?:fail(?:ed|ure)?|invalid|reject(?:ed)?|denied|changes_requested|not_passed|negative|false)$/i.test(body.verdict.trim());
 
@@ -60,8 +60,10 @@ export function mcpResultReceipt(requirements, call, event, transportState) {
     }
   }
   collect(event.observation);
-  collect(event.output);
-  const state = bodies.some(negative) ? 'failed' : incomplete && transportState === 'passed' ? 'unknown' : transportState;
+  collect(event.resultBlocks ?? event.output);
+  const indeterminate = incomplete || bodies.some((body) => typeof body.verdict === 'string' &&
+    /^(?:unknown|inconclusive|pending|not_checked|unavailable)$/i.test(body.verdict.trim()));
+  const state = bodies.some(negative) ? 'failed' : indeterminate && transportState === 'passed' ? 'unknown' : transportState;
   const assertions = {};
   for (const { expect } of relevant) {
     if (!expect) continue;

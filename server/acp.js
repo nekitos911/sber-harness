@@ -301,6 +301,7 @@ export function acpEvents(update) {
       const out = input != null || name || mcpCall ? [{ ...(mcpCall && { mcpCall }), type: 'tool_input', id: update.toolCallId, input, name, ...(native ? { provenance: 'builtin' } : {}) }] : [];
       if (settled) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
+          ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
       }
       return out;

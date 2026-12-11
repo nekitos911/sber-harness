@@ -164,7 +164,7 @@ export function normalize(o, state = {}) {
     }
     case 'user':
       for (const b of Array.isArray(o.message?.content) ? o.message.content : []) {
-        if (b?.type === 'tool_result') body.push({ type: 'tool_result', id: String(b.tool_use_id ?? ''), output: contentText(b.content), isError: b.is_error === true });
+        if (b?.type === 'tool_result') body.push({ type: 'tool_result', id: String(b.tool_use_id ?? ''), output: contentText(b.content), ...(Array.isArray(b.content) && b.content.length > 1 && { resultBlocks: b.content }), isError: b.is_error === true });
       }
       break;
     case 'stream_event': {
@@ -205,6 +205,7 @@ export function normalize(o, state = {}) {
         type: 'tool_result',
         id: String(o.tool_id ?? o.tool_use_id ?? ''),
         output: contentText(o.output ?? o.content ?? o.error?.message ?? ''),
+        ...(Array.isArray(o.output ?? o.content) && (o.output ?? o.content).length > 1 && { resultBlocks: o.output ?? o.content }),
         isError: o.status === 'error' || o.status === 'failed' || o.is_error === true || !!o.error,
         ...(!['success', 'completed', 'error', 'failed'].includes(o.status) && o.is_error === undefined && { unconfirmed: true }),
       });
@@ -485,7 +486,7 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile 
   for (const settings of layers) {
     for (const name of settingsMcpNames(settings)) {
       const entry = (settings.mcpServers ?? settings.mcp?.servers)?.[name];
-      native.set(name, entry?.enabled !== false);
+      native.set(name, entry?.enabled === false ? false : entry ?? true);
     }
   }
   if (cliReadsFile && !agentCfg) for (const name of Object.keys(serversFromFile(config).servers)) native.set(name, true);
@@ -532,7 +533,9 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile 
     if (!permission(name).available) excluded.add(name);
   }
   excluded.delete('harness');
-  return { permission, runServers, projectionOf: name => Object.hasOwn(injected, name) ? injected[name] : null, excludedNames: [...excluded] };
+  return { permission, runServers, declaredNames: [...new Set([...native.keys(), ...Object.keys(injected)])],
+    definitionOf: name => native.get(name) ?? injected[name],
+    projectionOf: name => Object.hasOwn(injected, name) ? injected[name] : null, excludedNames: [...excluded] };
 }
 
 export function agentMcpServersFor(config, scope) {

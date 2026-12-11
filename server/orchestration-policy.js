@@ -65,7 +65,11 @@ const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revi
 
 const PLANNING_TOOLS = new Set([...ACP_RECOVERY_TOOLS, 'plan_status', 'inspect_context', 'ask', 'workflow_read_source']);
 
+const scopedGateway = new Set(['mcp_search', 'mcp_describe', 'mcp_call']);
+export const isScopedGateway = name => scopedGateway.has(name);
+
 export function canCallTool(name, caller, { owner = false, planning = false } = {}) {
+  if (isScopedGateway(name)) name = 'workflow_read_source';
   if (planning && caller && !PLANNING_TOOLS.has(name)) return false;
   if (name === 'assess_work') return routedCoordinator(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.investigationOnly && !caller.acpRecovery;
   if (name === 'autonomy_propose') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
@@ -111,7 +115,7 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   if (caller.role === 'reviewer' || caller.plan?.access === 'read') return SAFE_TOOLS.has(name);
   if (caller.readOnly) return SAFE_TOOLS.has(name) || ['agent', 'worker_run'].includes(name) || (owner && name === 'mcp_enable');
   if (name === 'task_propose_targets' && caller.plan?.access === 'write') return !!caller.taskId;
-  if (caller.plan && !SAFE_TOOLS.has(name)) return name === 'worktree_claim';
+  if (caller.plan && !SAFE_TOOLS.has(name)) return name === 'worktree_claim' || name === 'mcp_enable' && caller.plan.access === 'write';
   return true;
 }
 

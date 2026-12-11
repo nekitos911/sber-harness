@@ -532,7 +532,7 @@ test('a sub-agent asks for an MCP server off for sub-agents: mcp_enable, then a 
     await waitFor(async () => (await state()).sessions.find((s) => s.id === wanted.sessionId)?.report, { timeout: 20000, what: 'helper with mcp done' });
     assert.ok(!settingsOf(wanted.sessionId).mcp?.excluded.includes('confluence'));
     // found out on the way: asks, ends its turn, comes back with the server on the same CLI session
-    const child = (await call(caller.id, 'agent', { subagent_type: 'general-purpose', prompt: '#silent 1500 смотрю', run_in_background: true })).body;
+    const child = (await call(caller.id, 'agent', { subagent_type: 'general-purpose', prompt: 'Проверяю\n#hang 1500', run_in_background: true })).body;
     const active = await waitFor(async () => (await state()).sessions.find((s) => s.id === child.sessionId &&
       s.status === 'running' && s.pid && s.mcpLease), { what: 'helper running' });
     assert.ok(settingsOf(child.sessionId).mcp?.excluded.includes('confluence'));

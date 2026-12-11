@@ -1,40 +1,109 @@
 import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { candidateEvidence } from './orchestration-evidence.js';
+import { samePath } from './workspace-paths.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const transient = /timed?\s*out|timeout|retry.after|temporar|rate.limit|\b429\b|ECONN|unknown.delivery|unknown.result|ожида|таймаут/i;
 const permanent = /invalid (?:argument|param|input)|validation error|required (?:field|argument)|missing required|permission denied|access denied|forbidden|лишнее поле|нет прав|доступ запрещён/i;
+const shell = /^(?:run_shell_command|bash|shell|exec_command|exec)$/i;
+const build = /^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:build|test|typecheck)|(?:(?:\.[/\\])?(?:mvnw?|gradlew?)(?:\.bat|\.cmd)?|cargo|dotnet|go|cmake|make)\s+(?:test|build|check|compile|--build))\b/i;
+let sampling = false;
 
-// One short suggestion per live turn. Any other completed operation breaks the sequence.
-export function observeBehavior(state, tool, revision) {
-  if (state.revision !== revision) { state.steps = []; state.pending = null; state.revision = revision; }
+// Only simple local commands have a useful Git snapshot. Explicitly redirected builds have unknown inputs.
+function localBuild(tool, cwd, directory) {
+  const cmd = tool.input?.command ?? tool.input?.cmd;
+  if (!cwd || typeof cmd !== 'string' || !build.test(cmd.trim()) || /[;&|\r\n<>$`]|--(?:prefix|project|workspace|manifest-path|build-directory)\b|(?:^|\s)-(?:C|f|p)\b/.test(cmd)) return false;
+  const framedDir = /^Command: [^\r\n]+\r?\nDirectory: ([^\r\n]+)/.exec(tool.output)?.[1];
+  return [directory, framedDir === '(root)' ? null : framedDir, tool.input.directory, tool.input.cwd, tool.input.workdir, tool.input.working_directory, tool.input.dir_path]
+    .every(value => value == null || typeof value === 'string' && samePath(path.resolve(cwd, value), cwd));
+}
+
+export function behaviorRevision(session, db) {
+  const task = session.taskId && db.tasks.find(item => item.id === session.taskId);
+  const plan = db.orchestrationPlans?.[session.plan?.planId] ?? session.orchestrationPlan;
+  const native = session.nativeWorkflow;
+  return JSON.stringify([session.taskId, task?.updatedAt, native?.revision, native?.methodRevision,
+    native?.phase, native?.verified, native?.openIssues, session.routingId, db.workRuns?.[session.routingId]?.revision,
+    session.plan?.attemptId, plan?.revision, plan?.nodes?.filter(node => node.state === 'accepted').length]);
+}
+
+export function resetBehavior(state) {
+  if (!state) return;
+  state.sequence = (state.sequence ?? 0) + 1;
+  state.steps = [];
+  state.pending = null;
+  state.snapshot = null;
+}
+
+// Historical facts only. Never retry a lost receipt or interrupt a tool. All state belongs to this turn.
+export async function observeBehavior(state, tool, revision, { cwd, observation, snapshot = candidateEvidence } = {}) {
   const output = tool.output;
-  const failed = Number.isInteger(tool.exitCode) && tool.exitCode !== 0 || tool.status === 'error';
-  if (!failed || typeof output !== 'string' || !output || output.length > 8192 || transient.test(output) ||
-      (!tool.exitCode && !permanent.test(output))) {
-    state.steps = [];
-    state.pending = null;
-    return;
-  }
+  if (state.collecting) { resetBehavior(state); return; }
+  if (state.revision !== revision) { resetBehavior(state); state.revision = revision; }
+  const failedExit = Number.isInteger(tool.exitCode) && tool.exitCode !== 0;
+  if (!(failedExit || tool.status === 'error') || typeof output !== 'string' || !output || output.length > 8192 ||
+      transient.test(output) || (!failedExit && !permanent.test(output))) { resetBehavior(state); return; }
+  if (state.ids?.includes(tool.id)) return;
+  (state.ids ??= []).push(tool.id);
+  if (state.ids.length > 16) state.ids.shift();
   if (state.issued && !state.pending) return;
   const args = JSON.stringify(tool.input ?? {});
-  if (args.length > 8192) { state.steps = []; state.pending = null; return; }
+  if (args.length > 8192) { resetBehavior(state); return; }
   const op = digest(JSON.stringify([tool.name, args]));
-  const key = digest(JSON.stringify([op, tool.exitCode, output]));
+  let diagnostic = output;
+  const isShell = shell.test(tool.name);
+  if (isShell) {
+    if (!failedExit || !localBuild(tool, cwd, observation?.directory) || sampling ||
+        (state.samples ?? 0) >= 6 || observation?.truncated || observation?.signal ||
+        observation?.outcome && observation.outcome !== 'completed') { resetBehavior(state); return; }
+    // A single outstanding scan across sessions, up to six failed builds per turn. Successful commands cost no Git IO.
+    state.samples = (state.samples ?? 0) + 1;
+    const seq = state.sequence;
+    state.collecting = true;
+    let fingerprint;
+    sampling = true;
+    try { fingerprint = (await snapshot(cwd)).fingerprint; } catch { /* Missing evidence breaks the sequence. */ }
+    finally { sampling = false; state.collecting = false; }
+    if (seq !== state.sequence) return;
+    if (!fingerprint) { resetBehavior(state); return; }
+    if (state.snapshot && state.snapshot !== fingerprint) resetBehavior(state);
+    state.snapshot = fingerprint;
+    if (observation?.type === 'shell_result' && observation.exitCode === tool.exitCode &&
+        typeof observation.output === 'string' && observation.output.trim()) diagnostic = observation.output + '\n' + (observation.error ?? '');
+    else diagnostic = output.replace(/\r?\nProcess Group PGID: \d+\s*$/, '');
+    if (diagnostic.length > 8192 || transient.test(diagnostic)) { resetBehavior(state); return; }
+  }
+  const key = digest(JSON.stringify([op, tool.exitCode, diagnostic]));
   const steps = state.steps ??= [];
-  if (steps.some(step => step.id === tool.id)) return;
   if (state.issued) {
     if (!steps.some(step => step.key === key)) state.pending = null;
     return;
   }
-  steps.push({ id: tool.id, op, key });
+  steps.push({ op, key });
   if (steps.length > 4) steps.shift();
   const [a, b, c, d] = steps;
   const repeat = steps.length >= 3 && steps.slice(-3).every(step => step.key === key);
   const cycle = d && a.op !== b.op && a.key === c.key && b.key === d.key;
   if (!repeat && !cycle) return;
   state.issued = true;
-  const text = repeat ? 'Три одинаковых вызова вернули одну ошибку.' : 'Два неудачных вызова повторились в порядке A/B/A/B с прежними результатами.';
+  const text = cycle ? 'Два неудачных вызова повторились в порядке A/B/A/B с прежними результатами.'
+    : isShell ? 'Три сборки вернули одну ошибку. После каждой наблюдался тот же Git-снимок.'
+      : 'Три одинаковых вызова вернули одну ошибку.';
   return state.pending = { text: text + ' Проверь причину перед повтором.', expires: Date.now() + 60000 };
+}
+// Recheck only once at the safe delivery point. The caller revalidates the live turn, user queue and lease afterwards.
+export async function verifyBuildAdvice(state, cwd, snapshot = candidateEvidence) {
+  const pending = state.pending;
+  if (!pending || state.checking) return false;
+  if (sampling || Date.now() >= pending.expires) { state.pending = null; return false; }
+  sampling = state.checking = true;
+  try {
+    if ((await snapshot(cwd)).fingerprint === state.snapshot && state.pending === pending) return true;
+  } catch { /* An unavailable workspace cannot confirm the earlier snapshot. */ }
+  finally { sampling = state.checking = false; }
+  if (state.pending === pending) state.pending = null;
+  return false;
 }
 
 export function reserveAdvice(state, binding, revision) {

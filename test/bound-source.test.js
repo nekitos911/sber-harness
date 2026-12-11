@@ -617,3 +617,123 @@ test('a read-only coordinator discovers and executes only pinned READ and VALIDA
   assert.equal((await call('workflow_read_source',{kind:'operation',operation:'contract-validate',args:{gate:'skip'}})).status,400);
   assert.deepEqual(f.getCalls().map(entry=>entry.tool),['docs_fetch_exact','verify_gate']);
 });
+
+test('gateway discovers and describes authorized operations offline and calls exactly one declared method', async t => {
+  const f = await setup(t);
+  const { config } = f.srv;
+  const definition = JSON.parse(fs.readFileSync(path.join(f.root, 'user-settings.json'), 'utf8')).mcpServers.reader;
+  const common = { enabled: true, server: 'reader', roles: ['worker'], profiles: ['fixture'], workspaces: ['w_fixture'],
+    connection: { transport: 'stdio', command: definition.command, args: definition.args, credentialScope: 'reader' } };
+  const secret = 'fixture-unlabelled-credential';
+  fs.writeFileSync(secretsFile(config), JSON.stringify({ 'reader/MyHeader': secret }));
+  fs.writeFileSync(path.join(f.root, 'reader.docs_fetch_exact.json'), JSON.stringify({ address: doc, status: 'read', body: 'Document\n' + secret }));
+  const read = { ...common, id: 'help-doc', mode: 'read', tool: 'docs_fetch_exact', urlPrefix: 'https://docs.example.invalid/specs/', urlArg: 'pageUrl' };
+  const verify = { ...common, id: 'help-gate', mode: 'verify', tool: 'verify_gate', args: { gate: 'required' }, resultPath: 'outcome.passed' };
+  config.integrations.scopedOperations = [read, verify, { ...verify, id: 'private-grant', roles: ['reviewer'] },
+    { ...verify, id: 'misleading-read-name', mode: 'publish' }, { ...verify, id:'conflicting-effect', effect:'ADMIN' }];
+  const token = await f.auth();
+  const call = (name, args) => f.call(f.analyst.id, name, args, token);
+  const names = (await f.api('GET', '/api/agent/tools', undefined, f.analyst.id, token)).body.map(t => t.name);
+  for (const name of ['mcp_search','mcp_describe','mcp_call']) assert.ok(names.includes(name), name);
+
+  const first = await call('mcp_search', { query:'HELP', limit:1 });
+  assert.deepEqual(first.body, {operations:[{id:'help-doc',effect:'READ'}],nextOffset:1});
+  assert.deepEqual((await call('mcp_search', {offset:first.body.nextOffset})).body, {operations:[{id:'help-gate',effect:'VALIDATE'}],nextOffset:null});
+  const described = (await call('mcp_describe', {operation:'help-doc'})).body;
+  assert.equal(described.inputSchema.additionalProperties, false);
+  assert.deepEqual(described.inputSchema.required, ['operation','address']);
+  assert.deepEqual((await call('mcp_describe', { operation:'help-gate' })).body.inputSchema.required, ['operation']);
+  assert.equal((await call('mcp_search', {limit:0})).status,400);
+  assert.equal((await call('mcp_search', {offset:-1})).status,400);
+  assert.equal((await call('mcp_describe', {operation:'private-grant'})).status,403);
+  assert.deepEqual((await call('mcp_describe', {operation:'private-grant'})).body,(await call('mcp_describe',{operation:'unknown'})).body);
+  assert.equal((await call('mcp_call', {operation:'misleading-read-name'})).status,403);
+  assert.equal((await call('mcp_call', {operation:'conflicting-effect'})).status,403);
+  assert.equal((await call('mcp_call', {operation:'help-doc'})).status,400);
+  assert.equal((await call('mcp_call', {operation:'help-doc',address:doc,server:'reader',tool:'write_document'})).status,400);
+  assert.equal((await call('mcp_call', {operation:'help-gate',args:{gate:'bypass'}})).status,400);
+  assert.equal((await call('mcp_call', {operation:'help-gate',address:doc})).status,400);
+  assert.equal((await call('mcp_call', {operation:'help-doc',address:'https://docs.example.invalid/specs/not-bound'})).status,403);
+  assert.doesNotMatch(JSON.stringify([first,described]),/fixture-unlabelled|docs_fetch_exact|private-grant|pageUrl|credentialScope/);
+  assert.equal(f.getCalls().length,0);
+  const result = await call('mcp_call', {operation:'help-doc',address:doc});
+  assert.equal(result.body.status,'read',JSON.stringify(result.body));
+  assert.equal(result.body.body,'Document\n[redacted]');
+  assert.equal(result.body.evidence.satisfiesNativeRequiredMcp,false);
+  const stored = (await f.api('GET','/api/sessions/'+f.analyst.id+'/messages')).body.find(m=>m.id===result.body.observation);
+  assert.equal(stored.tool.output,result.body.body);
+  assert.equal(stored.tool.mcpReceipt,undefined);
+  const gate = await call('mcp_call', {operation:'help-gate'});
+  assert.equal(gate.body.status,'verified');
+  assert.equal(gate.body.passed,false);
+  assert.equal(gate.body.evidence.reason,'native_call_required');
+  config.orchestration.mcpRoleExclude.worker.push('reader');
+  assert.equal((await call('mcp_call',{operation:'help-doc',address:doc})).status,403);
+  assert.equal((await call('mcp_describe',{operation:'help-doc'})).status,403);
+  assert.deepEqual(f.getCalls().map(r=>[r.tool,r.args]),[['docs_fetch_exact',{pageUrl:doc}],['verify_gate',{gate:'required'}]]);
+});
+
+test('gateway checks the live HTTP credential, discards a rotated response, and never retries a timeout by itself', async t => {
+  const f = await setup(t);
+  const { config } = f.srv;
+  const serverName = 'scoped-gate';
+  const credential = 'Bearer synthetic-gateway-principal';
+  const calls = [], methods = [];
+  let release, respond = 'hold';
+  const endpoint = http.createServer(async (req,res) => {
+    if(req.method === 'DELETE') return res.writeHead(204).end();
+    let raw = ''; for await(const chunk of req) raw += chunk;
+    const {id,method,params} = JSON.parse(raw);
+    methods.push(method);
+    if(id == null) return res.writeHead(202).end();
+    let result = {protocolVersion:'2025-06-18',capabilities:{tools:{}}};
+    if(method === 'tools/call') {
+      calls.push({name:params.name, args:params.arguments});
+      if(respond === 'hold') await new Promise(resolve => { release = resolve; });
+      else if(respond === 'timeout') return;
+      result = {structuredContent:{passed:true}};
+    }
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({jsonrpc:'2.0',id,result}));
+  });
+  await new Promise(resolve=>endpoint.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{release?.(); endpoint.close(); endpoint.closeAllConnections();});
+  const url = 'http://127.0.0.1:'+endpoint.address().port+'/mcp';
+  config.mcpServers[serverName] = {url,headers:{Authorization:credential},timeoutMs:1000};
+  const grant = {enabled:true,id:'validate-exact',mode:'verify',tool:'validate',args:{subject:'current'},resultPath:'passed',
+    server:serverName,profiles:['fixture'],roles:['reviewer'],workspaces:['w_fixture'],
+    connection:{transport:'http',url,credentialScope:serverName,authorizationSha256:createHash('sha256').update(credential).digest('hex')}};
+  config.integrations.scopedOperations=[grant];
+  const use=(tool,args)=>f.call(f.verifier.id,tool,args);
+  const execute=()=>use('mcp_call',{operation:grant.id});
+  assert.equal((await use('mcp_describe',{operation:grant.id})).status,200);
+  assert.deepEqual(methods,[], 'describe does not initialize, probe or list native tools');
+  const pending=execute();
+  await waitFor(()=>release);
+  config.mcpServers[serverName].headers.Authorization='Bearer rotated-synthetic';
+  release();
+  assert.equal((await pending).body.status,'unavailable');
+  assert.equal((await use('mcp_describe',{operation:grant.id})).status,403);
+  assert.equal((await execute()).status,403);
+  assert.equal(calls.length,1);
+  config.mcpServers[serverName].headers.Authorization=credential;
+  respond='timeout';
+  const timedOut=await execute();
+  assert.equal(timedOut.body.reasonCode,'timeout',JSON.stringify(timedOut.body));
+  assert.equal(calls.length,2);
+  respond='success';
+  const next=await execute();
+  assert.deepEqual([next.body.status,next.body.passed],['verified',true]);
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(c=>c.name==='validate' && JSON.stringify(c.args) === '{"subject":"current"}'));
+
+  const token = await f.auth(f.verifier);
+  respond = 'hold';
+  release = null;
+  const late = f.call(f.verifier.id, 'mcp_call', {operation:grant.id}, token);
+  await waitFor(()=>release);
+  assert.equal((await f.api('POST','/api/sessions/'+f.verifier.id+'/stop',{})).status,200);
+  release();
+  assert.equal((await late).status,409);
+  assert.equal((await f.call(f.verifier.id,'mcp_call',{operation:grant.id},token)).status,401);
+  assert.equal(calls.length,4);
+});
