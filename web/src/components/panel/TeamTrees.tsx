@@ -5,7 +5,7 @@ import { Changes } from './OverviewTab'
 import { useGit, useGitWatch, useRelatedWorktrees } from '../../lib/git'
 import { PR_STATE, usePr } from '../../lib/pr'
 import type { Session, Task, Workspace, Worktree } from '../../types'
-import { FilesTab } from './FilesTab'
+import { filePosition, FilesTab } from './FilesTab'
 import { workerName, workerPlan } from '../../lib/workerName'
 import { worktreeCaption } from '../../lib/workContext'
 
@@ -25,7 +25,7 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
   const projects = useStore((s) => s.workspaces)
   const inventories = useStore((s) => s.worktrees)
   const tasks = useStore((s) => s.tasks)
-  const [full, setFull] = useState(false)
+  const [full, setFull] = useState(() => section === 'files' && !!filePosition(cwd))
   const [others, setOthers] = useState(false)
   const owner = observed.here.find((s) => s.id === id)
   const team = id ? observed.here : []

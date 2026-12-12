@@ -1,0 +1,16 @@
+/* Keep the tab names legible even with both counters and history enabled. */
+@container (max-width: 420px) {
+  .wpanel .wpanel-head { gap: 2px; padding-inline: 5px; }
+  .wpanel .wpanel-tab { flex: 1 1 auto; gap: 3px; padding-inline: 4px; min-width: 0; }
+  .wpanel .wpanel-tab > .wtab-text { display: block; }
+  .wpanel .wpanel-tab .count { max-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
+}
+@container (max-width: 359px) {
+  .wpanel .wpanel-tab > svg { display: none; }
+  .wpanel .wpanel-tab { font-size: 12px; }
+}
+.wpanel .file-row[aria-current="true"] { background: var(--active); color: var(--ink); }
+.wpanel .ov-snapshot { display: grid; gap: 8px; min-width: 0; }
+.wpanel .ov-snapshot > div { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
+.wpanel .ov-snapshot strong { color: var(--ink-3); font-size: 12px; font-weight: 500; }
+.wpanel .ov-snapshot .link-file { text-align: left; white-space: normal; overflow-wrap: anywhere; }

@@ -246,7 +246,7 @@ export function BoardView() {
 
   const announcements: Announcements = {
     onDragStart: ({ active }) => `Задача ${active.id} поднята.`,
-    onDragOver: ({ active, over }) => (over ? `Задача ${active.id} в колонке «${statusLabel(colOf(shown, String(over.id)) ?? 'todo')}».` : `Задача ${active.id} вне колонок.`),
+    onDragOver: ({ active, over }) => (over ? `Задача ${active.id} в колонке «${statusLabel(colOf(shown, String(over.id)) ?? 'todo', board)}».` : `Задача ${active.id} вне колонок.`),
     onDragEnd: ({ active, over }) => (over ? `Задача ${active.id} перемещена.` : `Задача ${active.id} отпущена на месте.`),
     onDragCancel: ({ active }) => `Перемещение задачи ${active.id} отменено.`,
   }

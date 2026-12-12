@@ -56,13 +56,19 @@ test('the task\'s main agent hands a repository to a developer: the task\'s work
   const devS = (await state()).sessions.find((s) => s.id === dev.body.sessionId);
   assert.equal(path.resolve(devS.cwd), path.resolve(projects, 'сервис-worktrees', 'PROJ-14904'), 'the task\'s worktree, named by its key');
   assert.match(devS.branch, /PROJ-14904/);
+  // The HTTP dispatch acknowledgement precedes the report. Wait like the MCP bridge and
+  // allow the writer to release the checkout before giving it to the next agent.
+  const report = await h.api('GET', `/api/agent/worker_wait?sessionId=${devS.id}&timeoutMs=25000&release=1`,
+    undefined, { 'x-harness-session': session.id });
+  assert.equal(report.body.status, 'done', JSON.stringify(report.body));
+  await settle(devS.id);
   const reviewed = await call({ subagent_type: 'java-reviewer', workspace: 'сервис', prompt: 'проверь #done ок' });
   assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
   const rev = reviewed.body;
   assert.equal(path.resolve((await state()).sessions.find((s) => s.id === rev.sessionId).cwd), path.resolve(devS.cwd), 'the reviewer reads the same worktree');
   const linked = (await state()).tasks.find((t) => t.id === task.id).worktrees;
   assert.deepEqual(linked.map((w) => path.resolve(w.path)), [path.resolve(devS.cwd)], 'the task knows its worktree once');
-  for (const id of [dev.body.sessionId, rev.sessionId, session.id]) await settle(id);
+  for (const id of [rev.sessionId, session.id]) await settle(id);
 });
 
 test('the tracker does not give the task: still a task (by its key) and its worker — never a chat titled with the link', async () => {

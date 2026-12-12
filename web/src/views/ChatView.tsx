@@ -203,7 +203,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     return history.items.map((m) => live.get(m.id) ?? m)
   }, [tail, history, meta?.refs])
   const questions = useMemo(() => [...new Map([...(meta?.refs ?? []), ...tail]
-    .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && !questionSettled(m.question)), [meta?.refs, tail])
+    .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && m.question.authority?.kind !== 'coordination' && !questionSettled(m.question)), [meta?.refs, tail])
   const before = history ? history.before : meta?.before ?? null
   const after = history && (history.after ?? (history.items.at(-1)?.id !== tail.at(-1)?.id ? history.items.at(-1)?.id : null))
   // Keep the composer mounted, but release rendered pages of long transcripts while their tabs are hidden.

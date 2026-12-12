@@ -138,10 +138,10 @@
 
 /* Turn: header clock, folded tool runs, changed files, the «НОВОЕ» mark. */
 .turn-head { font-size: 11.5px; color: var(--ink-3); margin: -4px 0 -2px; }
-.tool.tool-run > .disclosure-head { height: auto; min-height: 28px; }
-.tool-run > .disclosure-head .disclosure-toggle { display: flex; align-items: center; gap: 6px; min-height: 26px; height: auto; min-width: 0; }
+.tool.tool-run > .disclosure-head { height: auto; min-height: 29px; padding-inline: 0 4px; }
+.tool-run > .disclosure-head .disclosure-toggle { display: flex; align-items: center; gap: 7px; min-height: 26px; height: auto; min-width: 0; }
 .tool-run-overview { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 1px 9px; min-width: 0; padding-block: 4px; }
-.tool-run-text { color: var(--ink-3); font-weight: 400; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-run-text { color: var(--ink-2); font-weight: 400; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .tool-run-breakdown { display: block; margin-inline-start: 21px; padding-block-start: 3px; }
 .tool-run > .disclosure-head .tool-run-overview { flex: 1 1 auto; }
 .tool-run-fail { color: var(--lamp-fail); font-size: 11.5px; white-space: nowrap; }

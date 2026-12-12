@@ -109,9 +109,17 @@ export function parseHistoryFile(file, text) {
 }
 
 /** Recorded messages -> transcript Message shapes (user / thought / assistant / tool), read-only. */
-export function historyMessages(rec, agent) {
-  if (rec.raw) return [{ id: 'h_raw', kind: 'system', text: redactHistory(`Нераспознанный формат истории (${rec.id}):\n${rec.text}`), at: null, imported: true }];
+export function historyMessages(rec, agent, page = null) {
   const out = [];
+  let total = 0;
+  const add = row => {
+    if (!page || total >= page.offset && out.length < page.limit) out.push(row);
+    total++;
+  };
+  if (rec.raw) {
+    add({ id: 'h_raw', kind: 'system', text: redactHistory(`Нераспознанный формат истории (${rec.id}):\n${rec.text}`), at: null, imported: true });
+    return page ? { items: out, total } : out;
+  }
   const results = new Map(); // call id -> { text, error, at }: the tool_result lines of GigaCode records
   for (const m of rec.messages) {
     if (String(m.type || '').toLowerCase() !== 'tool_result') continue;
@@ -125,23 +133,23 @@ export function historyMessages(rec, agent) {
     if (type === 'user' && m.provenance !== 'tool_result') {
       const text = withoutFolderLine(textOf(parts ? parts.map((p) => p?.text ?? '').join('') : m.content));
       if (!text.trim()) return; // the harness's own tool results and reminders are not what the person wrote
-      out.push({ id: id('u'), kind: 'user', text, from: 'user', at, imported: true });
+      add({ id: id('u'), kind: 'user', text, from: 'user', at, imported: true });
       return;
     }
     if (!['gemini', 'assistant', 'model', 'system'].includes(type)) return; // info/error events of the CLI are skipped
     if (type === 'system' && !parts?.some((p) => p?.text?.trim())) return; // attribution snapshots and the like
     for (const t of m.thoughts || []) {
       const text = typeof t === 'string' ? t : [t.subject, t.description].filter(Boolean).join(': ');
-      if (text) out.push({ id: id(`t${out.length}`), kind: 'thought', text, at, imported: true });
+      if (text) add({ id: id(`t${total}`), kind: 'thought', text, at, imported: true });
     }
     const said = textOf(parts ? parts.filter((p) => p?.text && !p.thought).map((p) => p.text).join('') : m.content);
-    if (said.trim()) out.push({ id: id('a'), kind: 'assistant', text: said, at, imported: true });
+    if (said.trim()) add({ id: id('a'), kind: 'assistant', text: said, at, imported: true });
     if (parts) {
       // newer records: the call is a part, its result is a separate tool_result line
       for (const c of parts.filter((p) => p?.functionCall).map((p) => p.functionCall)) {
         const done = results.get(c.id);
-        out.push({
-          id: id(`c${out.length}`), kind: 'tool', text: c.name, at, imported: true,
+        add({
+          id: id(`c${total}`), kind: 'tool', text: c.name, at, imported: true,
           tool: { id: c.id || id('c'), name: c.name, input: c.args ?? null, output: done?.text ?? null, status: done ? (done.error ? 'error' : 'ok') : 'running' },
         });
       }
@@ -149,13 +157,13 @@ export function historyMessages(rec, agent) {
     }
     for (const c of m.toolCalls || []) {
       const output = c.resultDisplay ?? c.result ?? null;
-      out.push({
-        id: id(`c${out.length}`), kind: 'tool', text: c.name, at, imported: true,
+      add({
+        id: id(`c${total}`), kind: 'tool', text: c.name, at, imported: true,
         tool: { id: c.id || id('c'), name: c.displayName || c.name, input: c.args ?? null, output, status: /error|fail|cancel/i.test(c.status || '') ? 'error' : 'ok' },
       });
     }
   });
-  return out.map((m) => {
+  const rows = out.map((m) => {
     const row = { ...m, text: redactHistory(m.text), agent };
     if (m.tool) {
       row.tool = redactHistoryValue(m.tool);
@@ -163,6 +171,7 @@ export function historyMessages(rec, agent) {
     }
     return row;
   });
+  return page ? { items: rows, total } : rows;
 }
 
 /** Where the record itself says the CLI ran: its field, else the first line of the first user message (older writes). */

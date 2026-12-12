@@ -1,4 +1,4 @@
-import type { NotificationKind, SessionRole, TaskStatus } from '../types'
+import type { BoardSettings, NotificationKind, SessionRole, TaskStatus } from '../types'
 
 export const COLUMNS: { id: TaskStatus; label: string }[] = [
   { id: 'backlog', label: 'Бэклог' },
@@ -7,7 +7,7 @@ export const COLUMNS: { id: TaskStatus; label: string }[] = [
   { id: 'review', label: 'Ревью' },
   { id: 'done', label: 'Готово' },
 ]
-export const statusLabel = (s: TaskStatus) => COLUMNS.find((c) => c.id === s)?.label ?? s
+export const statusLabel = (s: TaskStatus, board?: BoardSettings) => board?.columns?.find(c => c.status === s)?.label ?? COLUMNS.find((c) => c.id === s)?.label ?? s
 
 export const ROLE: Record<SessionRole, string> = { solo: 'Один агент', coordinator: 'координатор', worker: 'исполнитель', reviewer: 'ревью', subagent: 'субагент' }
 

@@ -1,13 +1,20 @@
 // Run: node --test web/src/lib/agentsBoard.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { agentRows, agentTaskKey, agentWorkTitle, archivable, countCats, groupRows, inFilter, rowMatches } from './agentsBoard.ts'
+import { agentRows, agentStep, agentTaskKey, agentWorkTitle, archivable, countCats, groupRows, inFilter, resultLabel, reviewSources, rowMatches, searchRank } from './agentsBoard.ts'
 import { sessionVisualState } from './sessionState.ts'
-import type { Session } from '../types'
+import type { Message, Notification, Session, Task } from '../types'
 
 const s = (id: string, extra: Partial<Session> = {}) =>
   ({ id, parentId: null, kind: 'chat', title: id, cwd: 'C:\\p', branch: null, model: null, createdAt: 1, lastActivityAt: 1, status: 'idle', queued: 0, ...extra }) as Session
 const rows = (all: Session[], archive = false) => agentRows(all, sessionVisualState, archive)
+
+test('a path cannot supply a missing word of a title, but remains searchable', () => {
+  const list = rows([48, 49, 50].map(n => s('филиал ' + n, { cwd: '/temp/arch49' })))
+  const fields = (item: Session) => [item.title]
+  assert.deepEqual(list.filter(r => searchRank(r, 'филиал 49', fields)).map(r => r.s.id), ['филиал 49'])
+  assert.equal(searchRank(list[0], 'arch49', fields)?.path, '/temp/arch49')
+})
 
 test('one row per top-level chat; helpers fold in, virtual / system / untouched CLI history stay out', () => {
   const all = [
@@ -59,7 +66,7 @@ test('groups: urgent first; search spans the helpers', () => {
   assert.deepEqual(groupRows(r, 'none', proj)[0].rows.map((x) => x.s.id), ['ask', 'bad', 'ok'])
   assert.deepEqual(groupRows(r, 'project', proj).map((g) => [g.label, g.rows.map((x) => x.s.id)]), [['x', ['ask', 'ok']], ['y', ['bad']]])
   assert.deepEqual(groupRows(r, 'status', proj).map((g) => g.label), ['Ждут вас', 'Ошибки', 'Без активности'])
-  assert.deepEqual(countCats(r), { you: 1, fail: 1, run: 0, done: 1 })
+  assert.deepEqual(countCats(r), { you: 1, fail: 1, run: 0, review: 0, done: 1 })
   const fields = (x: Session) => [x.title, x.branch]
   assert.deepEqual(r.filter((x) => rowMatches(x, 'sowa-7', fields)).map((x) => x.s.id), ['ok'])
   assert.equal(r.filter((x) => rowMatches(x, '  ', fields)).length, 3)
@@ -113,7 +120,60 @@ test('only an actual owner wait takes priority, and review is filterable', () =>
   assert.equal(active.cat, 'run')
   assert.equal(inFilter(active, 'review'), false)
   assert.equal(inFilter(ready, 'review'), true)
+  assert.equal(inFilter(ready, 'done'), false)
   assert.equal(archivable(ready, sessionVisualState), false)
+})
+
+test('submitted and accepted tasks have separate groups regardless of unread reports', () => {
+  const submitted = { id: 'a', status: 'in_progress', agentState: 'done' } as Task
+  const accepted = { ...submitted, id: 'b', status: 'done' as const }
+  const chats = [s('b', { taskId: 'b', status: 'done' }), s('a', { taskId: 'a', status: 'done' })]
+  for (const read of [true, false]) {
+    const notices = chats.map(c => ({ kind: 'done', sessionId: c.id, taskId: c.taskId, read } as Notification))
+    const list = agentRows(chats, sessionVisualState, false, reviewSources([submitted, accepted], notices))
+    assert.deepEqual(groupRows(list, 'status', () => '').map(g => [g.label, g.rows.map(r => r.s.id)]),
+      [['На проверку', ['a']], ['Без активности', ['b']]])
+    assert.deepEqual(countCats(list), { you: 0, fail: 0, run: 0, review: 1, done: 1 })
+    assert.deepEqual(list.filter(r => inFilter(r, 'done')).map(r => r.s.id), ['b'])
+    assert.deepEqual(list.filter(r => archivable(r, sessionVisualState)).map(r => r.s.id), ['b'])
+  }
+  assert.equal(resultLabel(submitted, 'done'), 'сдано на проверку')
+  assert.equal(resultLabel(accepted, 'done'), 'задача принята')
+  assert.equal(resultLabel(undefined, 'done'), 'агент завершил работу')
+})
+
+test('a chat without a task can still have an unread result; active workers take priority', () => {
+  const sources = reviewSources([], [{ kind: 'done', sessionId: 'a', read: false } as Notification])
+  const chat = s('a', { status: 'done' })
+  assert.equal(agentRows([chat], sessionVisualState, false, sources)[0].cat, 'review')
+  const worker = s('w', { parentId: 'a', waitingFor: 'answer', waitingForCoordinator: true })
+  const [work] = agentRows([chat, worker], sessionVisualState, false, sources)
+  assert.equal(work.cat, 'run')
+  assert.deepEqual([work.busy, work.attention], [1, 0])
+  assert.equal(agentStep(work.who, sessionVisualState(worker)), 'Ждёт координатора')
+  const [human] = rows([chat, { ...worker, waitingForCoordinator: false }])
+  assert.deepEqual([human.cat, human.busy, human.attention], ['you', 0, 1])
+})
+
+test('a stale chat notice without taskId cannot put an accepted task back in review', () => {
+  const chat = s('a', { taskId: 't', status: 'done' })
+  const sources = reviewSources([{ id: 't', status: 'done', agentState: 'done' } as Task],
+    [{ kind: 'done', sessionId: 'a', taskId: null, read: false } as Notification])
+  assert.equal(agentRows([chat], sessionVisualState, false, sources)[0].cat, 'done')
+})
+
+test('agent context explains admission and current work without a transcript', () => {
+  assert.equal(agentStep(s('q', { executionQueued: true }), 'queued', 'memory'), 'Ждёт свободной памяти')
+  assert.match(agentStep(s('q', { startWait: 3 }), 'queued'), /3/)
+  assert.equal(agentStep(s('r', { lastEventKind: 'text_delta' }), 'running'), 'Пишет ответ')
+  assert.equal(agentStep(s('r', { lastEventKind: 'text_delta' }), 'idle'), '')
+})
+
+test('only show a cached running tool for its own turn', () => {
+  const session = s('r', { status: 'running', turnCount: 2, lastEventKind: 'tool_running' })
+  const last = { turn: 2, tool: { status: 'running', name: 'Read' } } as Message
+  assert.equal(agentStep(session, 'running', undefined, last), 'Выполняет · Read')
+  assert.doesNotMatch(agentStep(session, 'running', undefined, { ...last, turn: 1 }), /Read/)
 })
 
 test('a command title uses task context without repeating a tracker URL', () => {

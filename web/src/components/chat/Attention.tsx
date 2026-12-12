@@ -161,6 +161,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
         <div className="ask-text" id={fieldId + '-question'} ref={prompt} tabIndex={0} role="group" aria-label="Текст вопроса"
           style={narrow && batch ? { gridColumn: '1 / -1', gridRow: 2 } : undefined}>
           {q.deferredUser && <strong className="question-pending">Нужно уточнение</strong>}
+          {q.escalation && <p className="muted">{q.escalation}</p>}
           <Markdown text={part.text} />
         </div>
         <div className="ask-dock-nav" style={narrow && batch ? { gridColumn: 3 } : undefined}>
@@ -296,47 +297,68 @@ export function QuestionDock({ sessionId, questions, ref }: { sessionId: string;
 
 export function MessageQuestion({ m }: { m: Message }) {
   const q = m.question
+  const [expanded, setExpanded] = useState(false)
   const author = useStore((s) => q?.answeredBy && s.sessions.find((session) => session.id === q.answeredBy)?.title)
   const origin = useStore((s) => q?.originSessionId && s.sessions.find((session) => session.id === q.originSessionId)?.id)
   if (!q) return <div className="msg">{m.text}</div>
   const parts: QuestionPart[] = q.parts?.length ? q.parts : [q]
-  const label = parts.length > 1 ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : q.text.split('\n')[0]
+  const batch = parts.length > 1
+  const label = batch ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : parts[0].text.split('\n')[0]
+  const short = !batch && label.length <= 72 && label === parts[0].text && !/[*_`[\]<>]/.test(label)
   const result = q.resolved === 'skipped' ? 'Пропущено'
     : q.resolved === 'cancelled' ? 'Отменено'
       : q.resolved === 'expired' ? 'Срок истёк'
-        : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : 'Ждёт ответа'
+        : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : q.authority?.kind === 'coordination' ? 'Ждёт координатора' : 'Ждёт ответа'
   const savedAnswer = !['skipped', 'cancelled', 'expired'].includes(q.resolved ?? '') ? q.answer : null
   const answers = savedAnswer ? readQuestionAnswers(parts, savedAnswer) : null
   const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author || q.answeredBy
+  const separate = batch && (parts.length > 3 || parts.some((part, i) =>
+    part.text.length + (answers?.[i]?.length ?? 0) + part.options.reduce((n, o) => n + o.label.length + (o.description?.length ?? 0), 0) > 400))
   const openOrigin = () => {
     if (!origin) return
     openSession(origin)
     if (q.originQuestionId) requestAnimationFrame(() => gotoMessage(origin, q.originQuestionId!))
   }
-  return <Disclosure className="ask-history" chevron="end" summary={<>
-    <CircleHelp className="ask-history-icon" aria-hidden /><span className="ellipsis" data-tip={label} data-tip-trunc>{label}</span><span className="step-meta">{result}</span>
+  return <Disclosure className="ask-history" chevron="end" open={expanded} onToggle={setExpanded} summary={<>
+    <CircleHelp className="ask-history-icon" aria-hidden />
+    <span className={expanded && short ? 'ask-answer-text' : 'ellipsis'} data-tip={label} data-tip-trunc>{expanded && !batch && !short ? 'Вопрос агента' : label}</span>
+    <span className="step-meta" data-tip={q.answeredAt ? fullTime(q.answeredAt) : undefined}>{result}</span>
   </>}>
     <div className="attention-history-body">
       {parts.map((part, i) => {
         const answer = answers?.[i]
         const selected = answer ? selectedAnswers(part, answer) : null
-        return <section key={i}>
-          {parts.length > 1 && <strong>Вопрос {i + 1} из {parts.length}</strong>}
-          <Markdown text={safeToolText(part.text)} />
-          {!!part.options.length && <ul>
-            {part.options.map((option, index) => <li key={index} data-selected={selected?.has(index) || undefined}>
-              {safeToolText(option.label)}{selected?.has(index) && ' · выбрано'}
-              {option.description && <div className="muted">{safeToolText(option.description)}</div>}
-            </li>)}
-          </ul>}
-          {answer && !selected && <div className="ask-answer-text"><strong>Ответ</strong><div>{safeToolText(answer)}</div></div>}
+        const options = part.options.map((option, index) => <li key={index} data-selected={selected?.has(index) || undefined}>
+          {safeToolText(option.label)}{selected?.has(index) && ' · выбрано'}
+          {option.description && <div className="muted">{safeToolText(option.description)}</div>}
+        </li>)
+        const compact = !!answer && (part.options.length > 4 || separate)
+        const content = <section key={i}>
+          {batch && !separate && <strong>Вопрос {i + 1} из {parts.length}</strong>}
+          {!short && <Markdown text={safeToolText(part.text)} />}
+          {answer && !selected && <div className="ask-answer-text"><strong>{q.answeredBy === 'user' ? 'Ваш ответ' : 'Ответ'}</strong>{answer.length > 80 || answer.includes('\n') ? '\n' : ' · '}{safeToolText(answer)}</div>}
+          {options.length > 0 && (!compact || selected) && <ul>{compact ? options.filter((_, i) => selected?.has(i)) : options}</ul>}
+          {compact && options.length > (selected?.size ?? 0) && <details>
+            <summary>{selected ? 'Другие варианты' : 'Варианты ответа'}</summary>
+            <ul>{options.filter((_, i) => !selected?.has(i))}</ul>
+          </details>}
         </section>
+        if (!separate) return content
+        return <HistoryPair key={i} index={i} title={part.header || part.text.split('\n')[0]}>{content}</HistoryPair>
       })}
       {savedAnswer && !answers && <div><strong>Ответ</strong><div className="ask-answer-text">{safeToolText(savedAnswer)}</div></div>}
-      {(answeredBy || q.answeredAt) && <div className="muted">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
+      {(!short || q.answeredBy !== 'user') && (answeredBy || q.answeredAt) && <div className="muted">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
       {origin && <Button size="sm" variant="ghost" onClick={openOrigin}>Открыть исходный вопрос</Button>}
     </div>
   </Disclosure>
+}
+
+function HistoryPair({ index, title, children }: { index: number; title: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return <Disclosure open={open} onToggle={setOpen} summary={<>
+    {open ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+    <span className="ellipsis">{open ? 'Вопрос ' + (index + 1) : `${index + 1}. ${safeToolText(title)}`}</span>
+  </>}>{children}</Disclosure>
 }
 
 // ---------- permissions ----------

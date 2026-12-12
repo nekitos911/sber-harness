@@ -1,0 +1,50 @@
+.pr-detail .dp-branches {
+  max-width: 100%;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.pr-detail .dp-branches > .chip {
+  height: 24px;
+  line-height: 24px;
+  padding-block: 0;
+  font-size: var(--fs-sm);
+}
+.pr-detail .dp-branches > svg { flex: none; width: 14px; height: 14px; }
+
+.pr-detail .dp-file[aria-current="location"] {
+  color: var(--ink);
+  background: var(--deck-3);
+}
+.pr-detail .pr-comment-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+}
+.pr-comment-location {
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--signal);
+  font-size: var(--fs-sm);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.pr-comment-location:hover { color: var(--ink); }
+.pr-detail .diff-table .dr[tabindex="-1"]:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.pr-detail .dp-side-actions .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: var(--h-ctl);
+  padding-block: 6px;
+}

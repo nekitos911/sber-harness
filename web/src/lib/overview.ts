@@ -1,7 +1,8 @@
 // «Обзор» of a chat: its original task, the tree of its helpers, where they worked, its key events. Pure: types only
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
-import type { VisualState } from './sessionState'
+import { sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
+import { toolRunSummary } from './toolRun.ts'
 import { wtKey } from './workContext.ts'
 
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
@@ -34,6 +35,32 @@ export const plainInline = (line: string) => line
 
 /** The message that started the chat. */
 export const firstTask = (list: Message[]): Message | null => list.find((m) => m.kind === 'user') ?? null
+
+/** Only this turn's activity and response belong in the top of the work panel. */
+export function workSnapshot(s: Session, messages: Message[], workers: Session[]) {
+  const state = sessionVisualState(s)
+  const turn = s.turnCount ?? messages.at(-1)?.turn
+  const current = messages.filter(m => m.sessionId === s.id && m.turn === turn)
+  const tools = current.filter(m => m.kind === 'tool' && m.tool?.status === 'running')
+  const plan = s.orchestrationPlan
+  const node = plan?.nodes.find(n => n.state === 'running' || n.state === 'verifying')
+  const delegated = s.waitingForCoordinator || s.pendingPlanQuestions?.length || s.delegatedPermissionId
+  const error = state === 'error' || state === 'interrupted'
+  const active = state === 'running' || state === 'idle'
+  const step = delegated ? 'Ждёт координатора'
+    : state === 'running' && tools.length ? toolRunSummary(tools, true, s.cwd)
+    : active && node ? firstLine(node.goal)
+    : active && s.planOpen?.length ? firstLine(s.planOpen[0])
+    : state === 'idle' ? '' : STATE_LABEL[state]
+  const answer = error ? current.findLast(m => m.kind === 'error')
+    : state === 'idle' || state === 'done' ? current.findLast(m => m.kind === 'assistant' && m.text.trim()) : undefined
+  const report = s.status !== 'running' && s.report?.summary?.trim() ? s.report : null
+  const result = error ? answer?.text || report?.summary : report?.summary ?? answer?.text
+  const label = error || report?.status === 'failed' || report?.status === 'timeout' ? 'Ошибка'
+    : report?.status === 'no_report' ? 'Без отчёта' : report ? 'Отчёт' : 'Ответ'
+  return { step, label, result: result ? plainInline(firstLine(result)).slice(0, 320) : '',
+    messageId: report && !error ? undefined : answer?.id, totals: teamProgress(workers, plan).summary }
+}
 
 /** One line of the task: «/full-task KEY · title» for a command with a bound task, else the first line. */
 export function taskHead(text: string, task?: { key: string; title: string } | null): string {

@@ -483,9 +483,9 @@ POST   /api/git/checkout        {cwd, branch, create?: boolean, from?: string} -
                                  (create: `git switch -c <branch> <from|HEAD>`; remote-only: `git switch --track origin/<b>`;
                                   409 when a chat session in this cwd is running or the branch is checked out in another
                                   worktree; 400 with git's message on dirty-tree conflicts; refreshes session.branch)
-GET    /api/git/suggest?cwd=    -> { taskId, key, branch, base,
+GET    /api/git/suggest?cwd=…[&base=…] -> { taskId, key, branch, base,
                                      commit: { title, body },        (prefill for the commit box, user edits before commit)
-                                     pr: { title, body, base } }     (prefill for the PR dialog, user edits before create)
+                                     pr: { title, body, base } }     (base обновляет шаблон и список коммитов для выбранной цели)
 POST   /api/git/commit-preview  {cwd} -> {snapshot, repository, worktreeLabel, branch, requiresSelection,
                                  files:[{path, x, y, staged, worktree, source, blocked, group, ownerIds, indexStat, worktreeStat}]}
                                  repository и worktreeLabel — короткие имена репозитория и физической копии; branch — имя ветки или null при detached HEAD.
@@ -506,7 +506,8 @@ POST   /api/git/commit          {cwd, message, snapshot?, paths?, staged?, push?
                                  409 при устаревшем снимке, занятом пути или неоднозначном составе. Файлы вне выбора остаются на месте.
 POST   /api/git/push            {cwd}                    -> { summary, output }  (summary: «Отправлено в origin/<b>» |
                                                              «Новая ветка <b> в origin» | «Уже в origin/<b> — нечего отправлять»; output = raw git)
-POST   /api/git/pr              {cwd, title, body, base?} -> { url, existing }   (integrations.pr; 501 if disabled;
+POST   /api/git/pr              {cwd, title, body, base?} -> { url, existing }   (400 для PR из ветки в себя в одном репозитории,
+                                      integrations.pr; 501 if disabled;
                                  existing: an OPEN PR with the same head+base already existed and is returned instead —
                                  with via "agent" too: the harness looks first and the agent gets no turn; a second call
                                  for the same repo+head+base while the first is in flight gets the first one's answer;
@@ -1631,6 +1632,8 @@ timestamp, type: 'user'|'gemini'|'assistant'|…, content, toolCalls?, thoughts?
   `<hash>/chats` этого проекта плюс папок, чьи записи явно называют этот cwd (индекс явных cwd для каждой папки,
   перестраивается при изменении mtime папки); `GET /api/history/:agent/:id/messages?cwd=…` (необязательная подсказка для поиска сначала в папках проекта) → Messages (те же
   формы, что у транскриптов; user/assistant/thought/tool, только чтение).
+  С параметрами `offset` (с нуля) или `limit` (1–200, по умолчанию 80) ответ содержит `{ items, total }`.
+  Нумерация и идентификаторы соответствуют полному транскрипту. Импорт берёт всю запись.
 - `POST /api/history/:agent/:id/continue { cwd }` → создаёт (или возвращает уже связанную) чат-сессию harness с
   `externalSessionId = id`, этим cwd и агентом, транскрипт предзаполнен из истории (помечен как импортированный), поэтому следующее
   сообщение запускает `--resume <id>`; выставляется `linkedSessionId`. Флаг возможности `cli-history`.
@@ -2170,3 +2173,13 @@ Harness проверяет upstream/ahead для push и открытый PR в 
 - `orchestration.defaultAutonomy` задаёт для новых чатов режим `consult`, `independent` (по умолчанию) или `no_questions`. Исполнители берут текущий режим ведущего чата. Это поле не меняет режим доступа. В последнем режиме `ask(blocking:true)` сохраняет адресуемый вопрос с `deferredUser` и возвращает управление сразу. `deferredQuestionCount` отражает число таких вопросов. До ответа `worker_done(done)` не принимается.
 - `inspect_context(include_targets:true, workspace_id, target_query?)` возвращает `delivery.proposalBase` для `task_propose_targets`, текущие цели, исключения, локальные и отслеживаемые ветки, известные статусы PR. Фильтр ограничивает выдачу по подстроке имени, максимум 40 веток. Это наблюдение не подтверждает свежесть удалённых данных и не даёт разрешения публиковать. Начальная ревизия, сообщение пользователя и HEAD сверяются повторно при применении.
 - Для ошибки запуска `AGENT_EXECUTABLE_NOT_FOUND` в сообщении могут присутствовать `errorCode` и `attemptId`. Перед повторным запуском нужно восстановить путь к исполняемому файлу.
+
+### Вопросы исполнителя и восстановление
+
+- `waitingForCoordinator` показывает, что на все блокирующие вопросы исполнителя сейчас отвечает координатор. До передачи пользователю такие вопросы не требуют действий во «Входящих».
+- Для принятого `send_message` в чате отправителя отображается вызов инструмента. Если вызов с теми же данными не виден, Harness сохраняет системное сообщение с `outgoingMessage: {to, targets, subtype}`. Это запись в истории без повторной доставки.
+- До приёмки задачи журнал `task.log` хранит события `agent_done` и `agent_failed` с полями `data.sessionId`, `data.turn` и `data.summary`. Событие `rework` отделяет предыдущую итерацию. Сводка в журнале ограничена 4000 байт UTF-8.
+
+- Для распределения работы в пределах утверждённого плана у `ask` есть `answer_authority: "coordination"`. Координатор получает адресное сообщение. Только его текущий чат с точной ревизией плана может прислать ответ через `answer_question`. Вместо ответа координатор может передать `escalate_reason`. Через 120 секунд без решения вопрос тоже переходит пользователю. Технические факты сохраняют отдельный механизм проверки, полномочия исполнителя не расширяются.
+- Вопросы со статусом `awaitingLateAnswer` сохраняют свой идентификатор после завершения ожидания. Их можно открыть и ответить позже. Автоматическое восстановление истёкшего вопроса при старом `unknown_result` разрешено только для подтверждённой локальной операции чтения и вопроса без записей, фоновых команд и удерживаемых файлов.
+- `POST /api/handoff` принимает `requestId` для нового свободного поручения с Главной. При повторе запроса после потери ответа клиент сохраняет этот ID. Намеренная новая отправка того же текста использует новый ID.

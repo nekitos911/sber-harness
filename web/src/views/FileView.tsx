@@ -9,7 +9,7 @@ import { api, ApiError, errorText, qs } from '../api'
 import { dirtyKey, openDialog, setDirty, tabKey, toast, useFeature } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
-import { AgentComment } from '../components/AgentComment'
+import { FileComment } from '../components/panel/FileComment'
 import { shortcut } from '../lib/keys'
 import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
 import { Markdown } from '../components/Markdown'
@@ -76,6 +76,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const lineBreak = useRef('\n')
   const savePending = useRef(false)
   const saveRef = useRef<() => void>(() => undefined)
+  const [readRetry, setReadRetry] = useState(0)
   const readId = useRef(0)
   const checkRef = useRef<() => void>(() => undefined)
   const compareRef = useRef(false)
@@ -84,7 +85,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
 
   useEffect(() => {
     let live = true
-    api<FsFile>('GET', endpoint).then(
+    const controller = new AbortController()
+    api<FsFile>('GET', endpoint, undefined, { signal: controller.signal }).then(
       (f) => {
         if (!live) return
         if (isMarkdown && !f.binary && !f.content) {
@@ -95,8 +97,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       },
       (e) => { if (live) setLoad({ state: 'error', error: errorText(e) }) },
     )
-    return () => { live = false }
-  }, [endpoint, isMarkdown])
+    return () => { live = false; controller.abort() }
+  }, [endpoint, isMarkdown, readRetry])
 
   const mark = (v: boolean) => { setLocalDirty(v); setDirty(key, v) }
 
@@ -246,7 +248,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   }, [active, reading, load])
 
   if (load.state === 'loading') return <Loading label="Открываем файл…" />
-  if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p></div>
+  if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p>
+    <button className="btn btn-sm" type="button" onClick={() => { setLoad({ state: 'loading' }); setReadRetry(n => n + 1) }}>Повторить</button></div>
   if (load.state === 'binary') {
     return (
       <div className="empty">
@@ -347,7 +350,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
           <div><strong>Ваш черновик</strong><pre tabIndex={0} aria-label="Ваш черновик">{comparisonDraft}</pre></div>
         </div>}
       </section>}
-      {ask && <AgentComment cwd={cwd} path={path} from={ask.from} to={ask.to} snippet={ask.snippet} onDone={() => setAsk(null)} />}
+      {ask && <FileComment key={key} cwd={cwd} path={path} {...ask} onDone={() => setAsk(null)} />}
       {isMarkdown && !reading && <MarkdownToolbar editor={view} />}
       <div className="file-editor" ref={host} hidden={reading} />
       {reading && <div className="file-reading" role="region" aria-label="Чтение Markdown" tabIndex={0}>

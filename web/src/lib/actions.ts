@@ -32,7 +32,7 @@ function startChat(where: Where, fn: (activate: () => boolean, jobId: string) =>
   return request
 }
 
-type ChatChoice = { agent: string; model?: string }
+type ChatChoice = { agent: string; model?: string; onCreated?: () => void }
 
 /** Quick choices apply only to this session. */
 export function newChat(where: Where = {}, prompt?: string, choice?: ChatChoice) {
@@ -51,14 +51,17 @@ async function createChat(where: Where, activate: () => boolean, jobId: string, 
   const s = await api<Session>('POST', '/sessions', {
     kind: 'chat', agent, model: choice?.model, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined, prompt,
   }, { jobId })
-  if (s) adoptSession(s, activate())
+  if (s) {
+    adoptSession(s, activate())
+    choice?.onCreated?.()
+  }
 }
 
 /** «Новый терминал» without a form: the default shell in the given folder. */
-export function newTerminal(where: Where, shellProfile?: string) {
+export function newTerminal(where: Where, shellProfile?: string, agent = 'shell') {
   return runAction(sessionActionKey('terminal', where), 'Открываем терминал', async () => {
     const s = await api<Session>('POST', '/sessions', {
-      kind: 'terminal', agent: 'shell', shellProfile, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined,
+      kind: 'terminal', agent, shellProfile, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined,
     })
     if (s) adoptSession(s)
   }, { confirmOutcome: true })

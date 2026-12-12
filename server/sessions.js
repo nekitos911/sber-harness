@@ -1,5 +1,6 @@
 import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
+import { redactAgentText } from './orchestration-common.js';
 import { pendingWorktreeCreation } from './worktree-creation.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
 // terminal sessions (PTY), statuses, transcripts. Orchestration plugs in through hooks (preamble, turnEnded).
@@ -429,17 +430,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const list = store.messages(s.id);
     const open = list.filter((m) => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer);
     const deferred = open.filter(m => m.question.deferredUser && !m.question.optional).length;
-    const blocking = open.filter((m) => !m.question.originSessionId && !m.question.optional && !m.question.deferredUser);
+    const blocking = open.filter(m => !m.question.originSessionId && !m.question.optional && (!m.question.deferredUser || m.question.awaitingLateAnswer));
     if (s.plan) s.pendingPlanQuestions = blocking.map((m) => m.id);
     const waiting = s.waitingFor === 'auth' ? 'auth'
       : list.some((m) => m.kind === 'permission' && m.permission && !m.permission.resolved) ? 'permission'
         : blocking.length ? 'answer' : null;
     const refs = questionRefs(open);
+    const waitingForCoordinator = blocking.length > 0 && blocking.every(m => m.question.authority?.kind === 'coordination');
     const previous = s.openQuestionRefs ?? [];
-    if ((s.deferredQuestionCount || 0) === deferred && s.waitingFor === waiting && (s.openQuestionCount || 0) === refs.length &&
+    if (!!s.waitingForCoordinator === waitingForCoordinator && (s.deferredQuestionCount || 0) === deferred && s.waitingFor === waiting && (s.openQuestionCount || 0) === refs.length &&
         previous.length === refs.length && previous.every((ref, i) => ref.sessionId === refs[i].sessionId &&
           ref.questionId === refs[i].questionId && ref.turn === refs[i].turn)) return;
     s.waitingFor = waiting;
+    s.waitingForCoordinator = waitingForCoordinator;
     s.openQuestionCount = open.length;
     s.deferredQuestionCount = deferred;
     s.openQuestionRefs = refs;
@@ -798,6 +801,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !s.bgShells?.length && !db.writeClaims?.[s.id] && !s.acpRecovery && !s.plan;
   }
 
+  // A local, read-only question may outlive the MCP wait. Preserve its ID, draft and options.
+  // Never reopen a cancelled request, a routing confirmation, or a stale worker assignment.
+  function keepQuestion(s, msg) {
+    if (!msg || msg.turn !== s.turnCount || s.archived || s.status === 'stopped' || s.report ||
+        s.parentId || s.virtual || s.continuedTo || s.plan || s.pendingQuestion || s.startBlocked ||
+        msg.question?.source !== 'harness' || msg.question.originSessionId || msg.question.optional ||
+        msg.question.answer || msg.question.resolved && msg.question.resolved !== 'expired') return false;
+    msg.question = { ...msg.question, answered: false, deferredUser: true, awaitingLateAnswer: true };
+    delete msg.question.resolved;
+    delete msg.questionDeadlineAt;
+    s.interrupted = null;
+    if (s.status === 'error') s.status = 'idle';
+    updateMessage(s, msg);
+    refreshWaiting(s);
+    store.flush();
+    return true;
+  }
+
   function markInterrupted(s, reason) {
     const msgs = store.messages(s.id);
     const tool = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'tool' && m.tool);
@@ -831,7 +852,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const tools = turn.flatMap(m => m.tool ? [m.tool] : []);
         if (turn.some(m => m.kind === 'question') && turn.some(m => m.kind === 'user' && (!m.from || m.from === 'user')) &&
             tools.every(t => t.status !== 'running') && questionOnlyTurn(s, tools)) {
-          s.interrupted = { ...s.interrupted, reason: 'harness_restart' };
+          const expired = turn.findLast(m => m.kind === 'question' && m.question?.resolved === 'expired');
+          if (!keepQuestion(s, expired)) s.interrupted = { ...s.interrupted, reason: 'harness_restart' };
         }
       }
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
@@ -4596,6 +4618,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     note(sid, text, systemInfo) {
       return addMessage(get(sid), { kind: 'system', text, ...(systemInfo ? { systemInfo } : {}) });
     },
+    // A sender-side transcript entry, never a new input to the agent.
+    recordOutgoing(sid, id, body, outgoingMessage) {
+      const s = get(sid);
+      const messages = store.messages(sid);
+      const previous = messages[store.messageIndex(sid, id)];
+      if (previous) {
+        const targets = [...new Set([...previous.outgoingMessage.targets, ...outgoingMessage.targets])];
+        if (targets.length !== previous.outgoingMessage.targets.length) {
+          previous.outgoingMessage = { ...previous.outgoingMessage, targets };
+          updateMessage(s, previous);
+        }
+        return;
+      }
+      for (let i = messages.length - 1; i >= 0 && messages[i].turn === s.turnCount; i--) {
+        const tool = messages[i].tool;
+        if (tool?.status === 'running' && /^(?:mcp__harness__|harness\.)?send_message$/.test(tool.name) &&
+            tool.input?.to === outgoingMessage.to && tool.input?.body === body) return;
+      }
+      addMessage(s, { id, kind: 'system', text: redactAgentText(body), outgoingMessage });
+    },
     recordBoundSource(sid, { address, body, readAt, status, reason, metadata }) {
       const message = addMessage(get(sid), { kind: 'tool', text: 'Чтение связанного источника',
         tool: { name: 'workflow_read_source', input: { url: address }, status: status === 'read' ? 'ok' : 'error',
@@ -4876,6 +4918,13 @@ ${note.trim()}` : text });
       if (!s) return;
       const msg = store.messages(sid).find((m) => m.id === questionId && m.question && !m.question.answered && !m.question.originSessionId);
       if (!msg) return;
+      if (resolved === 'expired' && !s.interrupted && !s.acpRecovery && !s.stopping &&
+          questionOnlyTurn(s, store.messages(sid).filter(m => m.turn === msg.turn && m.tool).map(m => m.tool)) &&
+          keepQuestion(s, msg)) {
+        hooks.cancelWaits?.(s, questionId);
+        endHeldQuestion(s, questionId);
+        return;
+      }
       msg.question = { ...msg.question, answered: true, resolved };
       updateMessage(s, msg);
       if (s.pendingQuestion?.id === questionId) s.pendingQuestion = null;
@@ -4891,6 +4940,22 @@ ${note.trim()}` : text });
       hooks.questionAnswered?.(s, questionId, resolved, msg.question.optional);
       endHeldQuestion(s, questionId);
       if (resolved === 'expired' && !s.archived && s.status !== 'stopped' && !s.report) startTurn(s);
+    },
+
+    deferDecision(sid, questionId, reason) {
+      const session = get(sid);
+      const msg = store.messages(sid).find(m => m.id === questionId && m.question);
+      if (!msg || msg.question.answered || msg.question.authority?.kind !== 'coordination') return false;
+      if (session.archived || session.report || session.parentId !== msg.question.authority.owner ||
+          session.plan?.attemptId !== msg.question.attemptId || session.plan?.revision !== msg.question.revision) return false;
+      msg.question = { ...msg.question, authority: { kind: 'user' }, deferredUser: true, awaitingLateAnswer: true,
+        escalation: redactHistory(reason).slice(0, 400) };
+      delete msg.questionDeadlineAt;
+      updateMessage(session, msg);
+      refreshWaiting(session);
+      if (session.parentId) api.clearQuestionWake(session.parentId, questionId);
+      store.flush();
+      return true;
     },
 
     mirrorQuestion(parentId, msg) {
@@ -4922,7 +4987,7 @@ ${note.trim()}` : text });
       const decision = hooks.authorizeQuestionAnswer?.(s, msg, from, answer);
       if (!msg.question.optional && !msg.question.deferredUser && questionDeadline(msg) <= Date.now()) {
         api.expireQuestion(sid, questionId);
-        fail(409, 'Срок ответа на вопрос истёк');
+        if (!msg.question.awaitingLateAnswer) fail(409, 'Срок ответа на вопрос истёк');
       }
       if (s.acpRecovery && !optional && !hooks.planRecoveryOwner?.(s)) fail(409, 'Ход прервался, проверьте состояние восстановления');
       const r = runtime(sid);

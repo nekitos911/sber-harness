@@ -1,0 +1,18 @@
+.task-report {
+  display: grid;
+  min-width: 0;
+  gap: var(--sp-2);
+  padding-block: var(--sp-3);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.task-report h3, .task-report p { margin: 0; }
+.task-report h3 { font-size: var(--fs-md); }
+.report-actions, .report-meta, .report-check { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.report-meta, .report-check { font-size: var(--fs-sm); color: var(--ink-2); }
+.report-summary { max-height: min(36vh, 360px); min-width: 0; overflow: auto; }
+.report-summary > :first-child { margin-block-start: 0; }
+.report-summary > :last-child { margin-block-end: 0; }
+.task-report summary { cursor: pointer; color: var(--ink-2); }
+.report-previous { padding: var(--sp-2) 0 0 var(--sp-3); }
+.report-previous .report-summary { margin-block: var(--sp-2); }

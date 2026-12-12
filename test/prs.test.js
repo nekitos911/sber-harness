@@ -102,6 +102,11 @@ test('another clone of a repository (its origin in another case) and a PR throug
 
   // the agent's own MCP call would open a second PR next to the open one: the harness answers with that one, no agent turn
   gitIn(clone, 'switch', '-q', '-c', 'feature/клон');
+  for (const via of ['agent', 'harness']) {
+    const refused = await h.api('POST', '/api/git/pr', { cwd: clone, title: 'PR', base: 'feature/клон', via });
+    assert.equal(refused.status, 400);
+    assert.match(JSON.stringify(refused.body), /ветки совпадают/);
+  }
   const made = await h.api('POST', '/api/git/pr', { cwd: clone, title: 'PR', base: 'develop', via: 'agent' });
   assert.equal(made.status, 200, JSON.stringify(made.body));
   assert.deepEqual(made.body, { url: 'https://code.example/sc/PROJ/demo-service/pulls/610', existing: true });

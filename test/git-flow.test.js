@@ -89,6 +89,10 @@ test('fs guard, git status/diff/commit/log', async () => {
   const { diff } = (await h.api('GET', `/api/git/diff?${q(plain)}`)).body;
   assert.match(diff, /src\/new\.txt[\s\S]*\+hi/);
   const sugg = (await h.api('GET', `/api/git/suggest?${q(plain)}`)).body;
+  const changedBase = await h.api('GET', `/api/git/suggest?${q(plain)}&base=release%2F1.0`);
+  assert.equal(changedBase.body.pr.base, 'release/1.0');
+  assert.match(changedBase.body.pr.body, /Target: release\/1\.0/);
+  assert.equal((await h.api('GET', `/api/git/suggest?${q(plain)}&base=--all`)).status, 400);
   assert.equal(sugg.taskId, null);
   assert.deepEqual([sugg.commit.title, sugg.commit.body], ['', ''], 'no task key: empty (the agent writes the message)');
   const { hash } = (await h.api('POST', '/api/git/commit', { cwd: plain, message: 'add new\n\nbody' })).body;

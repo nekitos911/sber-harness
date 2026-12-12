@@ -31,9 +31,10 @@ export type Item =
   | { kind: 'compacted'; key: string }
 
 const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool) && !toPerson(m.tool)
+  && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
-const routineNote = (m: Message) => isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
+const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
   m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
 
 /**
@@ -58,7 +59,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     if (compact?.repeats.has(m.id)) continue
     if (m.kind === 'system' && compact && compactionModelNote(m)) continue
     if (m.kind === 'user' && m.answerTo) continue
-    if (m.kind === 'system' && m.text.trim().startsWith('⚠')) {
+    if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) {
       const seen = warnings.get(`${m.turn}|${m.text.trim()}`)
       if (seen) { seen.count = (seen.count ?? 1) + 1; continue }
     }
@@ -86,7 +87,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
         until: list[i + 1]?.at ?? (m.turn === runningTurn ? null : list[i].at) })
     } else {
       const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m }
-      if (m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
+      if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)
       if (compact?.request === m && !compact.hasOutcome && m.turn !== runningTurn
         && (m.deliveryState === 'completed' || (compression?.turn === m.turn && compression.state === 'completed'))) {
@@ -363,7 +364,7 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
     : session.executionQueued ? admissionLabel(reason, session.acpConnection?.waitReason)
       : queued ? 'Ждёт запуска'
       : session.waitingFor === 'auth' || session.phase === 'auth' ? 'Ждёт входа в CLI'
-        : waiting ? session.waitingFor === 'answer' ? 'Ждёт ответа' : 'Ждёт разрешения'
+        : waiting ? session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждёт координатора' : 'Ждёт ответа' : 'Ждёт разрешения'
           : isContextCompacting(session) ? 'Сжимает контекст'
             : unverified ? 'Состояние процесса не подтверждено'
               : starting ? 'Запуск агента'

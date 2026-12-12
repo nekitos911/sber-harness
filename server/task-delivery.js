@@ -4,7 +4,7 @@ import { gitIdentity } from './work-routing.js';
 import { samePath } from './workspace-paths.js';
 import { candidateEvidence, makeEvidenceProbe, outcomeOfProbes } from './orchestration-evidence.js';
 import { runCheck } from './checks.js';
-import { createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
+import { assertPrBranches, createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
 import { mutationReceipt, reconcileMutation, runMutation } from './integrations/mutations.js';
 import { managedDelivery } from './tasks.js';
 const fail = (message) => { throw Object.assign(new Error(message), { status: 409 }); };
@@ -531,6 +531,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       if (!source || !active(task, run) || !run.targets.includes(target)) fail('Нет принятой ревизии для этой цели');
       if (!updateOnly && !required(run, target)) fail('Подтвердите создание PR для целевой ветки в плане задачи');
       const row = rowFor(task, source, target);
+      if (!observe) assertPrBranches(row.branch, target);
       if (!observe && expectedHead !== row.head) fail('Откройте создание PR для текущего проверенного HEAD');
       const key = task.id + ':' + row.repoId + ':' + row.target;
       if (publishing.has(key)) fail('PR для цели уже сверяется');

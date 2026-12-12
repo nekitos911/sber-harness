@@ -39,7 +39,7 @@ import { ACP_RECOVERY_TOOLS, canCallTool, isScopedGateway, executionPolicy, nati
 import { codeHints, hintsLine, localCopyOf } from './hints.js';
 import { readBoundSource, scopedGateway, scopedOperationCatalog, validationArguments, validationOperation } from './integrations/bound-source.js';
 import { installedProfiles } from './extension-catalog.js';
-import { fail, truncateBytes, render, obj, str, strArr, treeOf } from './orchestration-common.js';
+import { fail, truncateBytes, redactAgentText, render, obj, str, strArr, treeOf } from './orchestration-common.js';
 import { createTaskTemplates } from './orchestration-templates.js';
 import { createWorkerProfiles } from './orchestration-profiles.js';
 import { createDelegatedApprovals } from './orchestration-approvals.js';
@@ -2088,6 +2088,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   /** Verdict of a reviewer summary: an explicit VERDICT line, else CHANGES_REQUESTED when CRITICAL/HIGH findings are named. */
   /** A worker's task is over (its checks passed, if any): the harness review, else its parent and the person hear about it. */
+  // Keep the worker's report before acceptance. A retry of the same turn (e.g. while
+  // targets are pending and session.report is empty) is not another iteration.
+  function logTaskReport(task, worker, { status, summary }, turn = worker.turnCount) {
+    const type = status === 'done' ? 'agent_done' : 'agent_failed';
+    const last = task.log.findLast(entry => ['started', 'rework', 'agent_done', 'agent_failed'].includes(entry.type));
+    if (turn != null && last?.type === type && last.data?.sessionId === worker.id && last.data.turn === turn) return;
+    tasks.addLog(task.id, worker.id, status === 'done' ? 'Агент закончил' : 'Агент не справился', type,
+      { sessionId: worker.id, turn, summary: truncateBytes(redactAgentText(summary), 4000) });
+  }
+
   function afterDone(c, task, { status, summary, report, port = false, ready = [] }) {
     if (task && !port && status === 'done' && c.role === 'worker' && (c.plan?.access === 'write' || config.orchestration?.reviewMode === 'harness')) {
       // the parent hears about it after the review verdict
@@ -3226,7 +3236,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
   }
 
-  sessions.hooks.cancelWaits = (s) => dropAsk(s.id);
+  sessions.hooks.cancelWaits = (s, questionId) => {
+    if (questionId) clearQuestionTimers(questionId);
+    dropAsk(s.id, questionId);
+  };
 
   function askWait(sid, timeoutMs = 25000, questionId, stillAuthorized = null) {
     if (stillAuthorized && !stillAuthorized()) fail(401, 'Попытка MCP уже завершилась');
@@ -3293,11 +3306,52 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       { question: true, questionWake: msg.id });
   }
 
+  function escalateDecision(worker, msg, reason) {
+    if (!sessions.deferDecision(worker.id, msg.id, reason)) return false;
+    clearQuestionTimers(msg.id);
+    dropAsk(worker.id, msg.id);
+    const parent = worker.parentId && sessions.find(worker.parentId);
+    if (!mailClosed(parent) && !parent.report) sessions.mirrorQuestion(parent.id, msg);
+    if (sessions.autonomy(worker) !== 'no_questions') notifyQuestionOwner(worker, msg);
+    return true;
+  }
+
   function forwardQuestion(s, msg, restoring = false) {
     if (msg.question.source === 'routing' || msg.question.deferredUser) return false;
     const parent = s.parentId && sessions.find(s.parentId);
     const activeParent = !mailClosed(parent) && !parent.report && !blindRoundOpen(s) && !parent.blindReview;
     const authority = msg.question.authority ?? (s.plan && { kind: 'user' });
+    if (authority?.kind === 'coordination') {
+      if (questionTimers.has(msg.id)) return true;
+      if (!activeParent || parent.id !== authority.owner) {
+        escalateDecision(s, msg, 'Координатор недоступен.');
+        return false;
+      }
+      const remaining = Math.min(msg.at + 120000, sessions.questionDeadline(msg)) - Date.now();
+      if (remaining <= 0) {
+        escalateDecision(s, msg, 'Координатор не успел принять решение.');
+        return false;
+      }
+      releaseAwaited(s);
+      let delivered;
+      try {
+        delivered = deliverQuestion(parent, s, msg, { planRevision: authority.revision });
+      } catch {
+        delivered = parent.questionWakes?.[msg.id];
+      }
+      if (!delivered) {
+        escalateDecision(s, msg, 'Координатор не принял вопрос.');
+        return false;
+      }
+      const expiry = setTimeout(() => {
+        clearQuestionTimers(msg.id);
+        if (sessions.find(s.id) === s && !msg.question.answered && !s.archived && !s.report) {
+          escalateDecision(s, msg, 'Координатор не успел принять решение.');
+        }
+      }, remaining).unref();
+      questionTimers.set(msg.id, { expiry });
+      return true;
+    }
     if (msg.question.optional) {
       if (activeParent) sessions.mirrorQuestion(parent.id, msg);
       if (!activeParent || authority?.kind === 'user') notifyQuestionOwner(s, msg);
@@ -4271,7 +4325,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'answer_question',
       description: 'Answer one identified question from a worker you supervise, or skip it if optional.',
-      inputSchema: obj({ session_id: str('worker session id'), question_id: str('question id'), answer: str('answer'), skip: { type: 'boolean', description: 'skip an optional question' }, expected_turn: { type: 'number' },
+      inputSchema: obj({ session_id: str('worker session id'), question_id: str('question id'), answer: str('answer'), escalate_reason: str('Instead of answering a coordination question, explain what only the user can decide.', { maxLength: 400 }), skip: { type: 'boolean', description: 'skip an optional question' }, expected_turn: { type: 'number' },
         plan_revision: { type: 'number', description: 'required for an evidence-based technical answer' } }, ['question_id']),
       run: async (a, c, _scoped, stillAuthorized) => {
         const worker = a.session_id ? (c ? ownDescendant(c, a.session_id) : sessions.get(a.session_id))
@@ -4281,6 +4335,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (!msg) fail(404, 'Вопрос не найден');
         if (c && blindRoundOpen(worker)) fail(403, 'На вопрос независимого ревьюера отвечает пользователь');
         const duplicate = !!msg.question.answered;
+        const authority = msg.question.authority;
+        if (authority?.kind === 'coordination' && c) {
+          if (c.id !== authority.owner || msg.turn !== a.expected_turn || c.archived || c.report) fail(409, 'Вопрос уже не относится к этому координатору');
+          if (worker.plan) {
+            const { plan } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
+            if (plan.owner !== c.id || plan.revision !== authority.revision || a.plan_revision !== plan.revision) fail(409, 'План изменился');
+          }
+        }
+        if (a.escalate_reason != null) {
+          if (!c || duplicate || authority?.kind !== 'coordination' || !a.escalate_reason.trim() || a.answer || a.skip) fail(409, 'Нужен открытый вопрос координатору и причина передачи');
+          if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+          if (!escalateDecision(worker, msg, a.escalate_reason.trim())) fail(409, 'Вопрос уже закрыт');
+          return { state: 'needs_user', id: msg.id };
+        }
         if (c && (msg.question.authority?.kind === 'user' || (!msg.question.authority && worker.plan))) fail(403, 'Решение должен подтвердить пользователь');
         if (a.expected_turn == null && (c || !worker.plan)) fail(400, 'Нужен expected_turn');
         if (c && msg.question.authority?.kind === 'technical') {
@@ -4309,7 +4377,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       inputSchema: obj({ question: str('the question'), options: strArr('suggested answers'), blocking: { type: 'boolean', description: 'false sends an optional question and returns immediately' },
         subtype: str('requirements conflict, requires the owner decision', { enum: ['requirements_conflict'] }),
         expected_revision: { type: 'number', description: 'current native work revision of the coordinator or this chat' },
-        answer_authority: str('user confirmation or evidence-based technical answer', { enum: ['user', 'technical'] }),
+        answer_authority: str('coordination: work allocation or order within the approved scope, technical: verified evidence, user: approvals or requirements', { enum: ['user', 'technical', 'coordination'] }),
         fact_key: str('literal report key; each source reports one line key: value'), source_nodes: strArr('DAG IDs of independent evidence sources') }, ['question']),
       run: (a, c) => {
         if (typeof a.question !== 'string' || !a.question.trim() || Buffer.byteLength(a.question) > 16000) fail(400, 'Нужен вопрос до 16000 байт');
@@ -4338,6 +4406,21 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             expectedTurn: msg.turn, waitMs: 0, note: 'Решение владельца сохранено в истории как открытый блокер. Продолжай независимую работу.' };
           return { accepted: true, target: 'user', delivered: 'user', originSessionId: owner.id, questionId: msg.id,
             expectedTurn: msg.turn, waitMs: 0, note: 'Дождись адресного решения пользователя. Управляемые записи и приёмка приостановлены.' };
+        }
+        if (a.answer_authority === 'coordination') {
+          if (!c?.parentId || optional || c.blindReview || c.role === 'reviewer' || c.workflowVerifier || c.report || mailClosed(c)) {
+            fail(403, 'Организационный вопрос может задать исполнитель действующей команды');
+          }
+          const member = teamMembership(c);
+          if (c.plan && (!member?.node || !teamMayMessage(c, member))) fail(409, 'Назначение исполнителя изменилось');
+          const authority = { kind: 'coordination', owner: c.parentId, ...(member && { revision: member.plan.revision }) };
+          const prior = sessions.messages(c.id).find(m => m.turn === c.turnCount && m.question?.authority?.kind === 'coordination' &&
+            !m.question.answered && m.question.text === a.question.trim());
+          if (!prior) countMail(c.id);
+          const msg = prior ?? sessions.openQuestion(c.id, a.question.trim(), a.options, { authority });
+          const sent = forwardQuestion(c, msg);
+          return { state: sent ? 'coordinator' : 'needs_user', questionId: msg.id, expectedTurn: msg.turn, waitMs: 0,
+            note: 'Дождись адресованного решения. Полномочия и область работ остаются прежними. Продолжай только независимые шаги.' };
         }
         if (c && !optional && a.answer_authority !== 'technical' && sessions.autonomy(c) === 'no_questions') {
           // A real decision stays addressable without holding a worker slot or opening a modal.
@@ -4407,6 +4490,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           fail(409, 'Попытка исполнителя закрыта или требует сверки');
         }
         if (a.status === 'done') {
+          if (c.openQuestionCount && sessions.messages(c.id).some(m => !m.question?.answered && m.question?.authority?.kind === 'coordination')) fail(409, 'Дождитесь решения координатора');
           if (c.deferredQuestionCount) fail(409, 'Нужно уточнение. Завершите независимые шаги и дождитесь решения.');
           assertWorkUnblocked(c);
           if (c.requiredMcp && !c.plan) a = await reviewedMcpReport(c, c, a);
@@ -4536,13 +4620,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           }
           savePort(task, settled);
           const outcome = settled.status === 'clean' ? 'конфликты разобраны' : settled.status === 'conflict' ? 'следующий конфликт' : 'не удалось';
-          tasks.addLog(task.id, c.id, `Перенос в ${portRec.target}: ${outcome}`, 'port', { target: portRec.target, status: settled.status, summary: a.summary });
+          tasks.addLog(task.id, c.id, `Перенос в ${portRec.target}: ${outcome}`, 'port',
+            { target: portRec.target, status: settled.status, summary: truncateBytes(redactAgentText(a.summary), 4000) });
           if (managedDelivery(task) && settled.status === 'clean') delivery.portSettled(task);
           if (managedDelivery(task) && status === 'done') return { ok: true, state: settled.status === 'clean' ? 'targets_pending' : settled.status };
         } else if (task) {
           // board.onWorkerDone "stay" (default): the card keeps its column, the agent badge shows the outcome
           if (config.board?.onWorkerDone === 'review') tasks.update(task.id, { status: status === 'done' ? 'review' : 'todo' }, c.id);
-          tasks.addLog(task.id, c.id, status === 'done' ? 'Агент закончил' : 'Агент не справился', status === 'done' ? 'agent_done' : 'agent_failed', { summary: a.summary, sessionId: c.id });
+          logTaskReport(task, c, a);
         }
         const ready = tasks.list({ ready: true }).filter((t) => !activeWorker(t) && !t.hidden);
         const what = portRec ? ` the port of ${tasks.key(task)} to ${portRec.target}` : task ? ` task ${tasks.key(task)} "${task.title}" (${task.id})` : '';
@@ -4687,6 +4772,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   async function finishNative(args, worker) {
     const record = native.state(worker);
+    const turn = worker.turnCount;
     if (record.phase === 'done') return { ok: true, duplicate: true, state: 'done' };
     assertVerificationScope(worker);
     if (worker.plan && args.attemptId !== worker.plan.attemptId) fail(409, 'Отчёт другой попытки плана');
@@ -4698,6 +4784,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       sessions.flag(worker.id, 'reported');
       sessions.setStatus(worker.id, 'failed');
       settlePlan(worker, 'failed', null, args.summary);
+      if (task) logTaskReport(task, worker, args, turn);
       return afterDone(worker, task, { status: 'failed', summary: args.summary, report: args.summary });
     }
     args = await reviewedMcpReport(worker, node, args);
@@ -4716,9 +4803,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         return { ok: true, state: 'implementation_committed', nextAction: 'Повтори workflow_begin_verify и проверку на зафиксированном HEAD, затем worker_done.' };
       }
       await delivery.start(task, worker, committed, { nativeId: proof.id, args });
+      logTaskReport(task, worker, args, turn);
       return { ok: true, state: 'targets_pending', verification: proof.trust };
     }
-    return commitNativeFinish(args, worker, task, confirmed);
+    const result = commitNativeFinish(args, worker, task, confirmed);
+    if (task) logTaskReport(task, worker, args, turn);
+    return result;
   }
 
   function commitNativeFinish(args, worker, task, confirmed) {
@@ -4992,12 +5082,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const worker = prev && prev.kind === 'chat' && prev.role === 'worker' && !prev.archived && !prev.ephemeral ? prev : null;
       if (!worker && !task.branch) fail(409, `${tasks.key(task)} ещё не брали в работу — сначала возьмите её в работу`);
       if (worker?.plan) fail(409, 'доработка узла требует новой ревизии плана');
+      const logNotes = truncateBytes(redactAgentText(notes.trim()), 4000);
       if (worker) {
         const assignmentTargetTip = await assignmentTarget(task);
         if (task.assigneeSessionId !== worker.id) fail(409, 'Исполнитель изменился во время подготовки доработки');
         sessions.update(worker.id, { ...freshMcpAttempt(worker), assignmentScope: assignmentScope(task), assignmentTarget: assignmentTargetTip, assignmentInput: assignmentInput({ notes }), acceptedAssignment: null });
         if (task.status !== 'in_progress') tasks.move(task.id, 'in_progress', null);
-        tasks.addLog(task.id, 'user', `Доработка: ${notes.trim()}`, 'rework', { notes: notes.trim() });
+        tasks.addLog(task.id, 'user', `Доработка: ${logNotes}`, 'rework', { notes: logNotes });
         jobStep('Отправка агенту');
         sessions.deliver(worker.id, { from: 'user', text: reworkPrompt(task, worker, notes) });
         return sessions.get(worker.id);
@@ -5010,7 +5101,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (existing?.main) fail(409, 'ветка доработки открыта в основной копии; выбери её явно');
         const session = await launchWorker(task, { agent: agent || config.defaultAgent, workspaceId: ws.id,
           ...(existing ? { cwd: existing.path, worktree: 'current' } : { worktree: ws.isGit ? 'new' : 'current' }), reworkNotes: notes, nativeStart: config.agents[agent || config.defaultAgent]?.launcher === 'gigacode' }, null);
-        tasks.addLog(task.id, 'user', `Доработка: ${notes.trim()}`, 'rework', { notes: notes.trim() });
+        tasks.addLog(task.id, 'user', `Доработка: ${logNotes}`, 'rework', { notes: logNotes });
         return session;
       }, false, null, true);
     },

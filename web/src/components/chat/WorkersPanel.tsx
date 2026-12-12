@@ -197,7 +197,7 @@ function workerState(s: Session, tool: string, connected: boolean): string {
   if (live === 'lost') return 'Попытка прервана'
   if (live === 'unverifiable') return 'Процесс не подтверждён'
   if (live === 'settled') return 'Попытка завершена'
-  if (s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'Ждёт координатора'
+  if (s.waitingForCoordinator || s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'Ждёт координатора'
   if (state === 'running') return tool ? `Последнее действие: ${toolLabel(tool)}`
     : connected && workerActivityState(s) === 'active' ? STATE_LABEL[state] : 'Процесс не подтверждён'
   return STATE_LABEL[state]

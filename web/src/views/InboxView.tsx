@@ -1,11 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CheckCheck, ChevronDown, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
 import { tryApi } from '../api'
-import { openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useFeature, useStore } from '../store'
-import { doneForReview, inboxRequests, notificationQuestionKey, openEscalation, questionIdentity, settledAsk, unreadCount, type InboxRequest } from '../lib/pending'
+import { openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useStore } from '../store'
+import { doneForReview, inboxRequests, notificationQuestionKey, missingReport, openEscalations, questionIdentity, settledAsk, unreadCount, type InboxRequest } from '../lib/pending'
 import { questionAddress } from '../lib/questionDraft'
 import { ReworkPopover } from '../components/board/Rework'
+import { TaskReport } from '../components/board/TaskReport'
+import { reportGitRoot } from '../components/board/taskReportData'
 import { fullTime, NOTIFY_KIND, relTime } from '../lib/format'
+import { saveDraft } from '../lib/draft'
 import { useNow } from '../lib/useNow'
 import type { Notification, NotificationKind } from '../types'
 import { LinkButton } from '../components/chat/MessageItem'
@@ -68,20 +71,33 @@ function InboxRow({ icon: Icon, title, source, action, expanded = false, childre
 /**
  * An agent stopped without a report (or with an error): open the chat, send the task back, or look at its changes
  * (its worktree with «Изменения» open, the commit prefilled: review → commit → PR; the card is moved by the person).
- * Any of them settles the entry (read).
+ * Inspecting a missing report does not settle it.
  */
 function EscalationItem({ n }: { n: Notification }) {
   const session = useStore((s) => (n.sessionId ? s.sessions.find((x) => x.id === n.sessionId) : undefined))
   const task = useStore((s) => (n.taskId ? s.tasks.find((t) => t.id === n.taskId) : undefined))
   const [reworking, setReworking] = useState(false)
   const reworkRef = useRef<HTMLButtonElement>(null)
-  const settle = () => { markRead([n.id]); void tryApi('POST', `/notifications/${encodeURIComponent(n.id)}/read`) }
+  const missing = missingReport(n)
+  const read = () => {
+    if (n.read) return
+    markRead([n.id])
+    void tryApi('POST', `/notifications/${encodeURIComponent(n.id)}/read`)
+  }
+  const settle = () => {
+    read()
+    if (missing) setState(s => {
+      const closedEscalations = { ...s.closedEscalations, [n.id]: n.at }
+      saveDraft('closed-escalations', closedEscalations)
+      return { closedEscalations }
+    })
+  }
   // older escalations carry no actions: the same ones, from what they point at
   const actions = n.actions ?? (task ? ['open', 'rework', 'accept'] : ['open'])
-  const cwd = session ? session.worktreePath ?? session.cwd : task?.worktrees?.[0]?.path
+  const cwd = useStore(s => task ? reportGitRoot(task, session, s.workspaces) : session?.worktreePath)
   const review = () => {
     if (!cwd) return
-    settle()
+    read()
     openWorktree(cwd)
     showPanel('changes')
   }
@@ -90,7 +106,7 @@ function EscalationItem({ n }: { n: Notification }) {
       {(n.count ?? 1) > 1 && <span>Повторений: {n.count}</span>}</>} action="Разобрать">
       <span className="inbox-actions">
         {actions.includes('retry') && session && <button type="button" className="btn btn-sm btn-primary" onClick={() => { settle(); void tryApi('POST', `/sessions/${session.id}/revive`) }}><RotateCcw />Повторить</button>}
-        {actions.includes('open') && session && <button type="button" className="btn btn-sm" onClick={() => { settle(); openSession(session.id) }}>Открыть чат</button>}
+        {actions.includes('open') && session && <button type="button" className="btn btn-sm" onClick={() => { read(); openSession(session.id) }}>Открыть чат</button>}
         {actions.includes('rework') && task && (
           <>
             <button ref={reworkRef} type="button" className="btn btn-sm" aria-expanded={reworking} onClick={() => setReworking(true)}><Wrench />Доработать</button>
@@ -98,7 +114,7 @@ function EscalationItem({ n }: { n: Notification }) {
           </>
         )}
         {actions.includes('accept') && cwd && <button type="button" className="btn btn-sm" onClick={review} data-tip="Рабочее дерево задачи с изменениями и готовым коммитом"><GitCompare />Проверить изменения</button>}
-        <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>Отметить прочитанным</button>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>{missing ? 'Закрыть решение' : 'Отметить прочитанным'}</button>
       </span>
     </InboxRow>
   )
@@ -106,20 +122,17 @@ function EscalationItem({ n }: { n: Notification }) {
 
 /** A task its agent finished: what to do with the result, inline. */
 function DoneItem({ t, s }: { t: Task; s?: Session }) {
-  const cwd = s ? s.worktreePath ?? s.cwd : t.worktrees?.[0]?.path
-  const reworkOn = useFeature('rework')
-  const [reworking, setReworking] = useState(false)
-  const reworkRef = useRef<HTMLButtonElement>(null)
+  const cwd = useStore(st => reportGitRoot(t, s, st.workspaces))
+  const pr = useStore(st => st.integrations.pr)
   return (
     <InboxRow icon={CircleCheck} title={t.title} action="Проверить" source={
-      <button type="button" onClick={() => (s ? openSession(s.id) : openTask(t.id))}>{t.externalId ?? t.id}{s?.title ? ' · ' + s.title : ''}</button>
+      <button type="button" onClick={() => openTask(t.id)}>{t.externalId ?? t.id} · Открыть задачу</button>
     }>
+      <TaskReport task={t} session={s} />
       <span className="inbox-actions">
         {cwd && <button type="button" className="btn btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null })}><GitCompare />Дифф</button>}
         {cwd && <button type="button" className="btn btn-sm" onClick={() => { openWorktree(cwd); showPanel('changes') }}><GitCommitHorizontal />Коммит</button>}
-        {cwd && <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'pr', cwd })}><GitPullRequest />PR</button>}
-        {reworkOn && <button ref={reworkRef} type="button" className="btn btn-sm" aria-expanded={reworking} onClick={() => setReworking(true)}><Wrench />Доработать</button>}
-        {reworking && <ReworkPopover task={t} anchor={reworkRef} open onClose={() => setReworking(false)} />}
+        {cwd && pr && <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'pr', cwd })}><GitPullRequest />PR</button>}
       </span>
     </InboxRow>
   )
@@ -181,21 +194,23 @@ export function InboxView() {
   const [reading, setReading] = useState(false)
   const requests = useMemo(() => inboxRequests(sessions), [sessions])
   const done = useMemo(() => tasks.filter(doneForReview), [tasks])
-  const escalations = useMemo(() => notifications.filter(openEscalation), [notifications])
+  const closed = useStore(s => s.closedEscalations)
+  const escalations = useMemo(() => openEscalations(notifications, sessions, tasks, closed), [notifications, sessions, tasks, closed])
   // What «Ждёт меня» shows is not repeated in the feed: open escalations, requests of chats still waiting, finished tasks.
   const shownAbove = useMemo(() => {
     const waiting = new Map(requests.waiting.map(row => [row.session.id, row]))
+    const open = new Set(escalations)
     const doneIds = new Set(done.map(t => t.id))
     return (n: Notification) => {
       const key = notificationQuestionKey(n)
       const row = n.sessionId ? waiting.get(n.sessionId) : undefined
-      return openEscalation(n)
+      return open.has(n)
         || !!key && requests.questionKeys.has(key)
         || n.kind === 'question' && !!row && (!key || !row.questionKeys) && !settledAsk(n, sessions)
         || n.kind === 'permission' && !!row?.other && !settledAsk(n, sessions)
         || n.kind === 'done' && !!n.taskId && doneIds.has(n.taskId)
     }
-  }, [sessions, requests, done])
+  }, [sessions, requests, done, escalations])
   // Unread questions and permission requests first: someone is waiting.
   const urgent = (n: Notification) => !n.read && (n.kind === 'question' || n.kind === 'permission')
   const list = useMemo(() => notifications.filter((n) => !shownAbove(n) && (

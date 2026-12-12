@@ -516,6 +516,8 @@ export function createAgentMail({
       producer_ids: strArr('affected producer node IDs'), consumer_ids: strArr('affected consumer node IDs'),
       proposal_id: str('proposal ID for coordinator confirmation to affected') }, ['to', 'body']),
     run: (a, c, scoped) => {
+      // The stdio request may get here before the file watcher sees the CLI's tool call.
+      if (c) sessions.readPendingOutput(c.id);
       const member = teamMembership(c);
       if (c?.plan && (!member || !teamMayMessage(c, member))) fail(409, 'Попытка отправителя в плане больше не действует');
       if (a.plan_revision != null && a.plan_revision !== member?.plan.revision) fail(409, 'План уже изменился. Обновите состав команды');
@@ -523,7 +525,20 @@ export function createAgentMail({
       if (a.client_op_id != null && !/^[\w.:-]{1,100}$/.test(a.client_op_id)) fail(400, 'Некорректный client_op_id');
       if (c && (mailClosed(c) || c.interrupted?.reason === 'unknown_result')) fail(409, 'Попытка отправителя закрыта или требует сверки');
       const subtype = a.subtype ?? 'info';
-      if (['contract_proposal', 'contract_confirmation'].includes(subtype)) return contractMail(a, c, member);
+      const record = (result, key) => {
+        if (c && result.accepted) {
+          const targets = result.targets ? result.targets.filter(t => t.accepted || t.receipt).map(t => t.target) : [result.target];
+          if (targets.length) {
+            const id = mailId('outgoing', c.id, key).replace(/^agent-/, 'm_');
+            sessions.recordOutgoing(c.id, id, a.body, { to: a.to, targets, subtype });
+          }
+        }
+        return result;
+      };
+      if (['contract_proposal', 'contract_confirmation'].includes(subtype)) {
+        const result = contractMail(a, c, member);
+        return record(result, [subtype, result.proposalId]);
+      }
       if (a.proposal_id || a.evidence || a.issue_kind || a.producer_ids || a.consumer_ids) fail(400, 'Для контракта укажите служебный тип предложения или подтверждения');
       if (subtype === 'read_request' && (!member || a.plan_revision !== member.plan.revision || !relatedMail(c, sessions.find(a.to)))) {
         fail(403, 'Запрос чтения требует точного адресата и ревизии общего плана');
@@ -553,7 +568,7 @@ export function createAgentMail({
             taskId: c?.taskId ?? null, text: a.body, agentMessage: metadata, durable: true });
         }
         if (c) sessions.flag(c.id, 'communicated');
-        return { accepted: true, target: 'user', receipt: { id: entry.id, state: 'published', at: entry.at } };
+        return record({ accepted: true, target: 'user', receipt: { id: entry.id, state: 'published', at: entry.at } }, id);
       }
       const send = (target, group = false) => {
         if (target.id === c?.id) fail(400, 'нельзя написать самому себе');
@@ -615,11 +630,11 @@ export function createAgentMail({
         });
         const accepted = targets.some(target => target.accepted);
         if (accepted && c) sessions.flag(c.id, 'communicated');
-        return { accepted, target: a.to, targets };
+        return record({ accepted, target: a.to, targets }, id);
       }
       const result = send(parent || sessions.find(a.to) || fail(404, `сессия ${a.to} не найдена`));
       if (c) sessions.flag(c.id, 'communicated');
-      return result;
+      return record(result, idFor(result.target));
     }
   };
 

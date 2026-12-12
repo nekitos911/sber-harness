@@ -1,4 +1,5 @@
 import { StopCommand } from './StopActivity'
+import { ChatMail } from './ChatMail'
 import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Bot, Brain, Check, CircleHelp, CircleX, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs } from '../../api'
@@ -184,6 +185,12 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
   const unknown = missingToolResult(t, live)
   const elapsed = useElapsed(m.at, running)
   const sub = subChat(t)
+  const input = obj(t.input)
+  if (/^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name) && typeof input.body === 'string' && typeof input.to === 'string' && mode !== 'diagnostic') {
+    return <ChatMail text={input.body} targets={[input.to]} source={m.sessionId}
+      label={unknown ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
+      receipt={detail.output} />
+  }
   const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)
     : null

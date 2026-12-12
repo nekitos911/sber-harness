@@ -187,7 +187,7 @@ export function SettingsView() {
               </div>
               <div className="settings-links">
               {q ? (found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
-                : <p className="settings-nav-empty">Ничего не найдено</p>)
+                : CATEGORIES.map(categoryLink))
                 : <>
                   <div className="settings-group">Приложение</div>
                   {CATEGORIES.slice(0, 1).map(categoryLink)}
@@ -352,6 +352,7 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
     for (const sec of el.querySelectorAll('.settings-section')) {
       if (sec.parentElement?.closest('.settings-section')) continue // another agent's section: rows of the outer one
       const head = has(sec.querySelector(':scope > h2, :scope > .connection-row h2, :scope > .connection-copy h2'))
+        || Array.from(sec.querySelectorAll(':scope > h3')).some(has)
         || has(sec.querySelector('.agent-connection')) || matchesSettingSearch(sec.getAttribute('data-search') ?? '', q)
       const rows = [...sec.querySelectorAll('.set-row')]
       // the whole row: its label, hint and the choices on it («На каждое сообщение» is an option of «Запуск»)
@@ -1382,7 +1383,7 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
       <h2>Папки и чаты</h2>
       <div className="set-rows">
         {foldersOn && form.workspaces !== undefined && (
-          <Row wide label="Папка с проектами" hint="Здесь агент начинает работу в общих чатах.">
+          <Row wide label="Общая папка" hint="Папка с проектами, в которой начинаются общие чаты.">
             <ProjectsFolder value={form.workspaces?.root ?? null} onChange={(root) => update({ ...form, workspaces: { ...form.workspaces, root } })} />
           </Row>
         )}

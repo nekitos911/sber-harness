@@ -1,6 +1,6 @@
 {
   "name": "sber-harness",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "private": true,
   "description": "Local UI harness for coding agents (GigaCode and others): chats, orchestration, task board, terminals, git.",
   "type": "module",

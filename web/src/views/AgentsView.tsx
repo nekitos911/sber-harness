@@ -13,18 +13,18 @@ import { WaitingItem } from './InboxView'
 import { ago, basename, fullTime, plural, ROLE } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { doneForReview, waitsForMe } from '../lib/pending'
+import { missingReport, openEscalations, waitsForMe } from '../lib/pending'
 import { sessionVisualState, teamProgress } from '../lib/sessionState'
 import { useStateLine } from '../lib/live'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
 import { sidebarModel } from '../lib/sidebarAgents'
 import { isSettledSubagent, showFinishedSubagents } from '../lib/finishedSubagents'
-import { agentRows, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, rowMatches, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
+import { agentRows, agentStep, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, reviewSources, searchRank, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
 import type { Session, Task, Worktree, Workspace } from '../types'
 
 const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Проект', none: 'Нет' }
 const FILTERS: Filter[] = ['all', 'run', 'you', 'review', 'blocked', 'fail', 'done', 'archive']
-const FILTER_LABEL: Record<Filter, string> = { ...CAT_LABEL, all: 'Все', archive: 'Архив', review: 'На проверку', blocked: 'Заблокированы' }
+const FILTER_LABEL: Record<Filter, string> = { ...CAT_LABEL, all: 'Все', archive: 'Архив', blocked: 'Заблокированы' }
 const EMPTY: Record<Filter, string> = {
   all: 'Агенты ещё не запущены', you: 'Нет вопросов и запросов доступа', run: 'Нет активных запусков', fail: 'Ошибок нет',
   done: 'Нет неактивных чатов', review: 'Нет результатов для проверки', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
@@ -103,35 +103,47 @@ export function AgentsView() {
   const project = useMemo(() => locationOf(workspaces, trees, projectNames), [workspaces, trees, projectNames])
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
   const taskOf = useMemo(() => taskLookup(tasks), [tasks])
-  const doneNotices = useMemo(() => new Set(notices.filter((n) => n.kind === 'done' && !n.read && n.sessionId).map((n) => n.sessionId!)), [notices])
+  const reviews = useMemo(() => reviewSources(tasks, notices), [tasks, notices])
+  const closed = useStore(s => s.closedEscalations)
+  const missingReports = useMemo(() => new Set(openEscalations(notices, sessions, tasks, closed)
+    .filter(missingReport).map(n => n.sessionId!)), [notices, sessions, tasks, closed])
   const options = useMemo(() => ({
+    missingReports,
     taskOf,
     preferred: new Map(tasks.filter((t) => t.assigneeSessionId).map((t) => [t.id, t.assigneeSessionId!])),
-    reviews: doneNotices,
-    reviewTasks: new Set(tasks.filter((t) => t.status === 'review' || doneForReview(t)).map((t) => t.id)),
-  }), [doneNotices, taskOf, tasks])
+    ...reviews,
+  }), [reviews, taskOf, tasks, missingReports])
   const active = useMemo(() => agentRows(sessions, sessionVisualState, false, options), [sessions, options])
   const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
-    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []), project(s).name, s.cwd, s.worktreePath, s.branch,
+    const name = project(s).name
+    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []),
+      name === basename(s.worktreePath || s.cwd) ? null : name, s.branch,
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
   const showFinished = useStore(st => showFinishedSubagents(st.settings))
-  const matches = (r: Row) => rowMatches(r, query, fields)
+  const hits = new Map<Row, NonNullable<ReturnType<typeof searchRank>>>()
+  const matches = (r: Row) => {
+    if (!query.trim()) return true
+    const match = searchRank(r, query, fields)
+    if (match) hits.set(r, match)
+    return !!match
+  }
   const matching = active.filter(matches)
   const matchingArchive = archived.filter(matches)
-  const all = matching.filter(r => query.trim() || showFinished || r.review || !isSettledSubagent(r.s))
+  const all = matching.filter(r => query.trim() || showFinished || r.cat === 'review' || !isSettledSubagent(r.s))
   const counts = countCats(matching)
-  const awaitingReview = matching.filter(r => r.review).length
   const blocked = matching.filter(r => r.blocked).length
-  const totals = { ...counts, all: all.length, archive: matchingArchive.length, review: awaitingReview, blocked }
+  const totals = { ...counts, all: all.length, archive: matchingArchive.length, blocked }
   const visible = archive ? matchingArchive : filter === 'all' ? all : matching.filter(r => inFilter(r, filter))
-  const groups = groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
+  const groups = query.trim() ? ['В названии', 'Другие совпадения', 'В пути'].map((label, rank) => ({
+    key: String(rank), label, rows: visible.filter(r => hits.get(r)?.rank === rank),
+  })) : groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
   const showImportant = filter === 'all' && !query.trim()
   let remaining = PAGE + more
   const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: g.rows.filter((r) => {
-    if (showImportant && (r.cat !== 'done' || r.review)) return true
+    if (showImportant && r.cat !== 'done') return true
     if (remaining <= 0) return false
     remaining--
     return true
@@ -149,9 +161,8 @@ export function AgentsView() {
       ok: 'В архив', onConfirm: () => {
         if (bulkBusy) return
         const state = getState()
-        const fresh = new Set(state.notifications.filter((n) => n.kind === 'done' && !n.read && n.sessionId).map((n) => n.sessionId!))
         const safe = agentRows(state.sessions, sessionVisualState, false, {
-          ...options, reviews: fresh, reviewTasks: new Set(state.tasks.filter((t) => t.status === 'review' || doneForReview(t)).map((t) => t.id)),
+          ...options, ...reviewSources(state.tasks, state.notifications),
         }).filter((r) => ids.includes(r.s.id) && archivable(r, sessionVisualState))
         const sessions = new Map(safe.flatMap((r) => [r.s, ...r.kids, ...r.related])
           .filter((s) => !s.archived && !s.virtual).map((s) => [s.id, s]))
@@ -235,7 +246,7 @@ export function AgentsView() {
               {g.label && <h2 className="ag-group">{g.label} <span className="num muted">{g.total}</span></h2>}
               <ul className="ag-items">
                 {g.rows.map((r) => (
-                  <AgentRow key={r.s.id} r={r} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
+                  <AgentRow key={r.s.id} r={r} pathHit={hits.get(r)?.path} missing={missingReports.has(r.who.id)} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
                     detail={detail?.root === r.s.id ? detail : null} onDetail={setDetail}
                     selecting={selecting} picked={picked.has(r.s.id)} onPick={() => setPicked((p) => toggle(p, r.s.id))} />
                 ))}
@@ -249,6 +260,13 @@ export function AgentsView() {
   )
 }
 
+function useAgentStep(session: Session) {
+  const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id], !!session.executionQueued)
+  const toolActive = session.status === 'running' && session.lastEventKind === 'tool_running'
+  const last = useStore(st => toolActive ? st.messages[session.id]?.at(-1) : undefined, toolActive)
+  return agentStep(session, sessionVisualState(session), reason, last)
+}
+
 function Model({ session }: { session: Session }) {
   const configured = useStore((s) => s.agents.find((agent) => agent.id === session.agent)?.defaultModel)
   const { id, source } = sidebarModel(session, configured)
@@ -257,7 +275,8 @@ function Model({ session }: { session: Session }) {
   </span>
 }
 
-function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick }: {
+function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, missing }: {
+  pathHit?: string; missing: boolean
   r: Row; task?: Task; project: LocationOf; detail: Detail | null; onDetail: (d: Detail | null) => void
   selecting: boolean; picked: boolean; onPick: () => void
 }) {
@@ -285,24 +304,28 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
     requestAnimationFrame(() => document.getElementById(detailId)?.focus())
   }
   const showReply = () => replyTo(who.id)
-  const checkWork = r.cat === 'done' && state !== 'stopped' && (r.review || s.status === 'done' || !!s.report?.summary || !!s.preview?.trim())
+  const checkWork = r.cat === 'review' || (r.cat === 'done' && state !== 'stopped' && (s.status === 'done' || !!s.report?.summary || !!s.preview?.trim()))
   let primary = 'Открыть чат'
   let run = () => openSession(who.id)
   if (s.archived) { primary = 'Открыть чат'; run = () => openSession(s.id) }
   else if (waiting) { primary = state === 'waiting_permission' ? 'Решить запрос' : 'Ответить'; run = showReply }
   else if (state === 'auth') primary = 'Открыть вход'
   else if (state === 'interrupted') primary = 'Открыть чат'
+  else if (missing) primary = 'Разобрать'
   else if (r.cat === 'fail') primary = 'Открыть ошибку'
   else if (s.orchestrationPlan?.nodes.some(n => n.state !== 'accepted')) { primary = 'Открыть план'; run = () => openPanel(s.id, 'overview') }
-  else if (checkWork) { primary = r.review ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }
+  else if (checkWork) { primary = r.cat === 'review' ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }
 
-  const stateLabel = s.archived ? 'В архиве' : state === 'interrupted' ? 'Прервано'
+  const step = useAgentStep(who)
+  const stateLabel = s.archived ? 'В архиве' : missing ? 'Нет отчёта' : state === 'interrupted' ? 'Прервано'
     : state === 'error' ? who.errorKind === 'not_started' ? 'Сбой запуска' : 'Ошибка шага'
-    : r.review ? 'На проверку' : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
-    : r.cat === 'run' && catOf(state) === 'you' ? 'Ждёт решения команды' : statusText(who)
-  const busy = r.kids.filter((x) => !x.archived && (catOf(sessionVisualState(x)) === 'run' || x.bgShells?.length)).length
+    : r.cat === 'review' ? CAT_LABEL.review : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
+    : r.cat === 'run' && catOf(state) === 'you' ? step || 'Ждёт решения команды'
+    : r.cat === 'done' && task?.status === 'done' && state !== 'stopped' ? 'Задача принята' : statusText(who)
+  const context = (!s.archived && step !== stateLabel && step) || (checkWork && s.report?.summary?.trim()) || (s.role && ROLE[s.role])
+  const branch = who.branch || (who === s && task?.assigneeSessionId === s.id ? task.branch : null)
+  const { busy, attention } = r
   const progress = teamProgress(r.kids, s.orchestrationPlan)
-  const attention = r.kids.filter((x) => !x.archived && ['you', 'fail'].includes(catOf(sessionVisualState(x)))).length
   const teamLabel = [progress.summary, busy > 0 && `В работе ${busy}`, attention > 0 && `Требуют внимания ${attention}`].filter(Boolean).join(' · ')
   const resume = (interrupted: boolean) => {
     const id = encodeURIComponent(who.id)
@@ -367,6 +390,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
               : !title.endsWith(key) && <span className="ag-key mono">{key}</span>)}
           </div>
           <div className="ag-meta">
+            {pathHit && <span className="ellipsis" data-tip={pathHit}>{pathHit}</span>}
             <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>
             <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
             {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
@@ -374,7 +398,10 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
           </div>
         </div>
         <div className="ag-context">
-          <span className="ag-identity">{s.role && <span>{ROLE[s.role]}</span>}<Model session={s} /></span>
+          <span className="ag-identity">
+            {context && <span className="ellipsis" data-tip={context}>{context}</span>}
+            {branch && <span className="ellipsis mono muted" data-tip={branch}>{branch}</span>}
+          </span>
           {(r.kids.length > 0 || s.orchestrationPlan) && <button type="button" className="ag-team-count" onClick={toggleOpen}
             aria-expanded={open} aria-label={`Команда: ${r.kids.length}. ${teamLabel}`}>
             <UsersRound aria-hidden /><span>{teamLabel || `Исполнители: ${r.kids.length}`}</span>
@@ -390,6 +417,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
       {detail && <div id={detailId} className="ag-detail" tabIndex={-1}>
         {detail.reply && [s, ...r.kids, ...r.related].map((x) => x.id === detail.reply && waitsForMe(x) ? <WaitingItem key={x.id} s={x} /> : null)}
         <div className="ag-detail-foot">
+          <Model session={s} />
           <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => openPanel(s.id, 'changes')}><FolderGit2 aria-hidden />Файлы и изменения</button>
           {r.related.length > 0 && <details className="ag-related"><summary>Связанные чаты ({r.related.length})</summary>
@@ -444,5 +472,6 @@ function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: L
 
 function MemberStatus({ session }: { session: Session }) {
   const line = useStateLine(session)
-  return <span>{line || statusText(session)}</span>
+  const step = useAgentStep(session)
+  return <span>{step || line || statusText(session)}</span>
 }

@@ -15,6 +15,7 @@ import { approvalOption } from '../components/AgentModes'
 import { FULL_ACCESS, modeShort, useSettings } from '../lib/agents'
 import { useNow } from '../lib/useNow'
 import { listedChat } from '../lib/pending'
+import { resultLabel } from '../lib/agentsBoard'
 import type { Session, Settings, Task } from '../types'
 import { StatusIcon } from '../components/bits'
 import { CliGlyph } from '../components/Sidebar'
@@ -329,8 +330,7 @@ function NowRow({ s, task }: { s: Session; task?: Task }) {
   const sec = useElapsed(start || s.lastActivityAt, RUN.has(v)) // the 30 s clock showed a fresh turn as «0 с» for half a minute
   const activity = v === 'running' ? (tool ? `Выполняет: ${tool}` : 'думает') : v === 'starting' ? STATE_LABEL[v]
     : v === 'waiting_permission' || v === 'waiting_answer' || v === 'stalled' ? `${STATE_LABEL[v]} ${dur(now - since)}`
-      : WAIT.has(v) ? STATE_LABEL[v]
-        : task?.status === 'done' || task?.agentState === 'done' || v === 'done' ? 'задача выполнена' : 'ответил'
+      : WAIT.has(v) || v === 'queued' ? STATE_LABEL[v] : resultLabel(task, v)
   const elapsed = RUN.has(v) ? dur(sec * 1000) : ago(s.lastActivityAt, now)
   const key = task?.externalId ?? task?.id
   return (

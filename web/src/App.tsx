@@ -17,9 +17,6 @@ import { CommandPalette } from './components/CommandPalette'
 import { TooltipLayer } from './components/ui'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { FindBar } from './components/chat/FindBar'
-import { AgentsView } from './views/AgentsView'
-import { InboxView } from './views/InboxView'
-import { PrsView } from './views/PrsView'
 import { SetupView } from './views/SetupView'
 import { TabVisible } from './lib/live'
 import { ChatView } from './views/ChatView'
@@ -33,7 +30,10 @@ import { modKey } from './lib/keys'
 /** Buttons that change something on the server (blocked while there is no connection). */
 const MUTATING = '.btn-primary, .composer-send, [data-mutates]'
 
-// Heavy editors load on first use.
+// Load secondary screens only when opened. Shared modules stay in the application shell.
+const AgentsView = lazy(() => import('./views/AgentsView').then(m => ({ default: m.AgentsView })))
+const InboxView = lazy(() => import('./views/InboxView').then(m => ({ default: m.InboxView })))
+const PrsView = lazy(() => import('./views/PrsView').then(m => ({ default: m.PrsView })))
 const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })))
 const TerminalView = lazy(() => import('./views/TerminalView'))
 const BoardView = lazy(() => import('./views/BoardView').then((m) => ({ default: m.BoardView })))
@@ -195,9 +195,9 @@ function ScreenContent({ screen }: { screen: Screen }) {
   switch (screen) {
     case 'home': return <HomeView />
     case 'board': return <Suspense fallback={<Loading />}><BoardView /></Suspense>
-    case 'agents': return <AgentsView />
-    case 'prs': return <PrsView />
-    case 'inbox': return <InboxView />
+    case 'agents': return <Suspense fallback={<Loading />}><AgentsView /></Suspense>
+    case 'prs': return <Suspense fallback={<Loading />}><PrsView /></Suspense>
+    case 'inbox': return <Suspense fallback={<Loading />}><InboxView /></Suspense>
     case 'settings': return <Suspense fallback={<Loading label="Настройки…" />}><SettingsView /></Suspense>
     case 'setup': return <div className="home-view"><div className="home-col"><SetupView /></div></div>
   }

@@ -74,7 +74,7 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
 
   // ---- commit / PR prefill ----
 
-  async function gitSuggest(cwd) {
+  async function gitSuggest(cwd, requestedBase) {
     if (typeof cwd !== 'string' || !cwd) fail(400, 'нужен cwd');
     const dir = path.resolve(cwd);
     const st = await git.status(dir, config.git.excludeFromCommit);
@@ -103,7 +103,11 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
       task = cands.find((t) => inRepo(t) && t.branch === st.branch) ?? cands.find(inRepo) ?? cands.find((t) => t.branch === st.branch) ?? cands[0] ?? null;
     }
     const workspace = mainPath && db.workspaces.find((item) => item.isGit && samePath(item.path, mainPath));
-    const base = portRec?.target ?? task?.targets[0] ?? projectSettings?.baseFor(workspace?.id) ?? g.defaultBase;
+    if (requestedBase != null && (!requestedBase || requestedBase.startsWith('-') || requestedBase.length > 240 ||
+        (await git.git(dir, ['check-ref-format', 'refs/heads/' + requestedBase], { ok: [0, 1, 128] })).code)) {
+      fail(400, 'Недопустимое имя целевой ветки');
+    }
+    const base = requestedBase ?? portRec?.target ?? task?.targets[0] ?? projectSettings?.baseFor(workspace?.id) ?? g.defaultBase;
     const key = task ? tasks.key(task) : null;
     const fallback = st.branch && st.branch !== base ? st.branch : work[0] ? `Update ${work[0].path}` : 'Update';
     const title = (tpl) => (task ? render(tpl, { key, id: task.id, title: task.title, branch: st.branch || '', target: base }) : fallback);

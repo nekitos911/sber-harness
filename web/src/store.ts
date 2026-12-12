@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
+import { loadDraft } from './lib/draft.ts'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
@@ -88,6 +89,7 @@ export interface State extends Prefs {
   sessions: Session[]
   workspaces: Workspace[]
   notifications: Notification[]
+  closedEscalations: Record<string, number>
   agents: AgentInfo[]
   defaultAgent: string | null
   shell: string
@@ -266,6 +268,7 @@ let state: State = {
   agentsMode: 'all',
   conn: 'connecting', loaded: false, authExpired: false, scheme: resolveScheme(prefs.theme),
   tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '', shellProfiles: [],
+  closedEscalations: loadDraft<Record<string, number>>('closed-escalations') ?? {},
   integrations: { tasks: false, pr: false },
   messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, historyErrors: {}, recovery: null, demo: false, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
   desktop: (window as unknown as { harnessDesktop?: DesktopBridge }).harnessDesktop ?? null, // the shell's preload, if this page runs in its window

@@ -22,7 +22,12 @@ export function registerHistoryRoutes({ route, config, store, sessions, wss }) {
   const linkedFor = (agent, id) => db.sessions.find((s) => s.kind === 'chat' && !s.virtual && s.agent === agent && s.externalSessionId === id)?.id ?? null;
   const historyPaths = async (cwd) => [path.resolve(cwd), (await git.worktrees(cwd).catch(() => []))[0]?.path ?? null];
   route('GET', '/api/history', async ({ query }) => history.list(await historyPaths(cwdOf(query)), linkedFor));
-  route('GET', '/api/history/:agent/:id/messages', async ({ params, query }) => historyMessages(await history.get(params.agent, params.id, query.cwd), params.agent));
+  route('GET', '/api/history/:agent/:id/messages', async ({ params, query }) => {
+    const page = query.limit == null && query.offset == null ? null : { limit: Number(query.limit ?? 80), offset: Number(query.offset ?? 0) };
+    if (page && (!Number.isSafeInteger(page.offset) || page.offset < 0 ||
+        !Number.isInteger(page.limit) || page.limit < 1 || page.limit > 200)) fail(400, 'Укажите начало списка и размер страницы от 1 до 200 сообщений');
+    return historyMessages(await history.get(params.agent, params.id, query.cwd), params.agent, page);
+  });
   route('POST', '/api/history/:agent/:id/continue', async ({ params, body }) => {
     const { cwd } = check(body, { cwd: 'string' });
     const rec = await history.get(params.agent, params.id, cwd);

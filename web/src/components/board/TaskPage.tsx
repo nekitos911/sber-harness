@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, Copy, Ellipsis, GitBranch, ExternalLink, EyeOff, GitMerge, History, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
-import { closeDetail, getState, openDialog, openSession, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
+import { closeDetail, getState, openDialog, openPr, openSession, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
 import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
@@ -14,7 +14,10 @@ import { Button, Checkbox, Disclosure, IconButton, MenuButton, Segmented, Select
 import { useSettings } from '../../lib/agents'
 import { HandoffPopover, ReworkPopover, StartPopover } from './Rework'
 import { TargetsLine } from '../ReleaseTargets'
-import { PrChip } from '../PrChip'
+import { PrChip, PrGlyph } from '../PrChip'
+import { TaskReport } from './TaskReport'
+import { reportGitRoot, taskReports } from './taskReportData'
+import { branchPrIdentity, prIdentity } from '../../lib/prStateModel'
 import { openPrSettings, usePr } from '../../lib/pr'
 import { AgentBadge, chipChat, type BoardCtx } from './TaskCard'
 import { agentChip, chipStates } from '../../lib/agentChip'
@@ -77,6 +80,7 @@ export function TaskPage({ task, ctx }: { task: Task | undefined; ctx: BoardCtx 
 function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const titleId = useId()
   const now = useNow()
+  const board = useStore(s => s.settings?.board)
   const trackerOn = useStore((s) => s.integrations.tasks)
   const connected = useStore((s) => s.conn === 'open')
   const [panel, setPanel] = useState<'assign' | 'send' | 'link' | 'remove' | null>(null)
@@ -102,7 +106,9 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const chatAction = attention ? taskAttentionLabel(attention) : chatTarget?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
   const root = useStore((s) => s.workspaces.find(w => w.kind === 'root')?.path)
   const reworkOn = useFeature('rework')
-  const reworkable = reworkOn && !!session && (session.status !== 'running' || task.status === 'review')
+  const gitRoot = useStore(s => reportGitRoot(task, session, s.workspaces))
+  const hasReport = !!taskReports(task, session).current
+  const reworkable = reworkOn && !!session && (!hasReport || task.status === 'done') && (session.status !== 'running' || task.status === 'review')
   const [pop, setPop] = useState<'start' | 'rework' | 'handoff' | null>(null)
   const startRef = useRef<HTMLButtonElement>(null)
   const primaryRef = useRef<HTMLButtonElement>(null)
@@ -171,7 +177,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
           </div>
           <div className="dp-sub">
             <span className="dp-sub-key mono">{key}</span>
-            <span className="dp-status" data-s={task.status}><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status)}</span>
+            <span className="dp-status" data-s={task.status}><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status, board)}</span>
             {task.externalStatus && <span className="chip" data-tip="Статус в трекере">трекер: {task.externalStatus}</span>}
             {owner && <span className="chip">Координатор · {PLAN_STATE[owner.state]}</span>}
             {task.hidden && <span className="chip">скрыта с доски</span>}
@@ -198,7 +204,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
         )}
         <div className="dp-meta">
           <Meta label="Колонка на доске">
-            <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob} value={task.status} display={statusJob ? "Меняем…" : undefined} onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map((c) => ({ value: c.id, label: c.label }))} />
+            <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob} value={task.status} display={statusJob ? "Меняем…" : undefined} onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
           </Meta>
           {trackerOn && task.externalId && <Meta label="Статус в трекере">
             <Button size="sm" variant="ghost" onClick={() => setTrackerOpen((open) => !open)} aria-expanded={trackerOpen} aria-controls={`${titleId}-tracker`}>
@@ -216,6 +222,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
         </div>
 
         <div className="dp-body">
+          <TaskReport task={task} session={session} rework={!attention} />
           {owner && <Disclosure className="batch-plan drawer-more dp-fold" summary={<h3>Задачи координатора</h3>}>
             {batchTargets(owner.session).map(target => {
               const card = ctx.byId.get(target.taskId)
@@ -268,7 +275,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
               </ul>
             )}
           </section>
-          <TaskPrs task={task} />
+          {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
           {(task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
           {hasKids && <Subtasks task={task} ctx={ctx} />}
 
@@ -457,6 +464,7 @@ function TaskWorktrees({ task }: { task: Task }) {
 }
 
 function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChange: (d: string[]) => void }) {
+  const board = useStore(s => s.settings?.board)
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const box = useRef<HTMLDivElement>(null)
@@ -479,7 +487,7 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
           const dep = ctx.byId.get(d)
           const waiting = dep && dep.status !== 'done'
           return (
-            <span key={d} className={waiting ? 'chip chip-fail' : 'chip chip-done'} data-tip={dep ? `${dep.title} (${COLUMNS.find((c) => c.id === dep.status)?.label})` : 'задача удалена'}>
+            <span key={d} className={waiting ? 'chip chip-fail' : 'chip chip-done'} data-tip={dep ? `${dep.title} (${statusLabel(dep.status, board)})` : 'задача удалена'}>
               {waiting && <Lock aria-hidden />}
               <button type="button" className="chip-link mono" onClick={() => dep && ctx.onOpen(d)}>{d}</button>
               <button type="button" className="chip-x" aria-label={`Убрать зависимость ${d}`} onClick={() => toggle(d)}><X /></button>
@@ -735,6 +743,7 @@ function Ports({ task }: { task: Task }) {
 }
 
 function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+  const board = useStore(s => s.settings?.board)
   const workspaces = useStore((s) => s.workspaces)
   const kids = ctx.kids.get(task.id) ?? []
   const done = kids.filter((k) => k.status === 'done').length
@@ -774,7 +783,7 @@ function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
           <div>
             {kids.map((k) => (
               <button key={k.id} type="button" className="subtask" onClick={() => ctx.onOpen(k.id)}>
-                <span className="col-mark" data-s={k.status} aria-label={COLUMNS.find((c) => c.id === k.status)?.label} />
+                <span className="col-mark" data-s={k.status} aria-label={statusLabel(k.status, board)} />
                 <span className="mono muted">{k.id}</span>
                 <span className="ellipsis grow">{k.title}</span>
                 {k.workspaceId && <span className="chip">{ctx.workspaces.get(k.workspaceId)?.name ?? k.workspaceId}</span>}
@@ -910,28 +919,26 @@ function SendForm({ task, linkOnly, onDone }: { task: Task; linkOnly: boolean; o
 }
 
 /** «Пулл-реквесты»: one row per target branch (the task branch into targets[0], each port into its target). */
-function TaskPrs({ task }: { task: Task }) {
+function TaskPrs({ task, mainCwd }: { task: Task; mainCwd: string | null }) {
   const enabled = useStore((s) => s.integrations.pr)
-  const sessions = useStore((s) => s.sessions)
-  const worktrees = useStore((s) => s.worktrees)
-  if (!task.targets.length || (!task.branch && !task.pr && !task.assigneeSessionId && !task.ports.length)) return null
-  // Where task.branch is checked out: the assignee's folder, else a worktree on that branch.
-  const assignee = sessions.find((x) => x.id === task.assigneeSessionId)
-  const mainCwd = assignee?.cwd ?? Object.values(worktrees).flat().find((w) => task.branch && w.branch === task.branch)?.path ?? null
+  if ((!task.targets.length && !task.pr) || (!task.branch && !task.pr && !task.assigneeSessionId && !task.ports.length)) return null
   return (
     <section className="dp-card">
       <h3 className="dp-card-head">Пулл-реквесты</h3>
-      {!enabled ? (
+      {!enabled && !task.pr && !task.ports.some(p => p.pull?.index) ? (
         <div className="pr-off"><span className="muted">PR-сервис не подключён.</span><button type="button" className="btn btn-sm" onClick={openPrSettings}>Настроить</button></div>
       ) : (
         <div className="ports">
-          {task.targets.length > 1 || task.publishTargets?.length
+          {task.targets.length > 1 || (task.targets.length > 0 && task.publishTargets?.length)
             ? task.targets.flatMap((target) => {
                 const rows = currentPorts(task, target)
+                if (!rows.length && task.pr && target === task.targets[0]) {
+                  return [<PrRow key={target} task={task} target={target} cwd={null} branch={task.branch} known={task.pr} />]
+                }
                 return (rows.length ? rows : [null]).map((row) =>
                   <TargetPrRow key={`${target}:${row?.repoId ?? ''}`} task={task} target={target} row={row} />)
               })
-            : <PrRow target={task.targets[0]} cwd={mainCwd} branch={task.branch} known={task.pr ?? null} />}
+            : <PrRow task={task} target={task.targets[0]} cwd={enabled ? mainCwd : null} branch={task.branch} known={task.pr ?? null} />}
         </div>
       )}
     </section>
@@ -954,7 +961,8 @@ function TargetPrRow({ task, target, row }: { task: Task; target: string; row: T
       <GitMerge aria-hidden />
       <span className="mono ellipsis" title={row?.branch ?? target}>{target}</span>
       <span className="grow" />
-      {found && <PrChip pr={{ index: pull.index!, url: pull.url!, state: pull.state as 'open' | 'merged' | 'declined', updatedAt: 0 }} />}
+      {found && <TaskPrLink pr={{ index: pull.index!, url: pull.url!, state: pull.state as 'open' | 'merged' | 'declined', updatedAt: 0 }}
+        task={task} workspaceId={row?.workspaceId ?? task.workspaceId} head={row?.branch} base={target} />}
       {!requested ? <span className="muted">PR не запрошен</span> :
         row?.check?.state !== 'passed' ? <span className="muted">ожидает проверки</span> :
           (unknown || found) && row.cwd ? (
@@ -964,16 +972,39 @@ function TargetPrRow({ task, target, row }: { task: Task; target: string; row: T
   )
 }
 
-function PrRow({ target, cwd, branch, known }: { target: string; cwd: string | null; branch: string | null; known: Task['pr'] }) {
-  const pr = usePr(cwd)
+function TaskPrLink({ task, pr, workspaceId, head, base }: {
+  task: Task; pr: NonNullable<Task['pr']>; workspaceId: string | null; head?: string | null; base?: string
+}) {
+  const detail = useFeature('pr-detail')
+  const mine = useFeature('prs-mine')
+  const identity = branchPrIdentity(pr)
+  const item = useStore(s => {
+    for (const list of Object.values(s.prsMine)) {
+      if (!list || typeof list !== 'object' || !('items' in list)) continue
+      const match = list.items.find(p => p.index === pr.index && (p.url === pr.url || identity === prIdentity(p)))
+      if (match) return match
+    }
+  })
+  const target = item ?? (workspaceId && identity && head && base ? {
+    ...pr, workspaceId, repo: identity.split('#')[0], head, base, title: task.title,
+    taskId: task.id, taskKey: task.externalId ?? task.id, mergeable: null, reviewers: [],
+  } : null)
+  if (!mine || !detail || !target) return <PrChip pr={pr} />
+  return <button type="button" className="btn btn-sm" onClick={() => openPr(target)}>
+    <PrGlyph pr={pr} />Открыть PR #{pr.index}
+  </button>
+}
+
+function PrRow({ task, target, cwd, branch, known }: { task: Task; target: string; cwd: string | null; branch: string | null; known: Task['pr'] }) {
+  const pr = usePr(known ? null : cwd)
   const live = pr && typeof pr === 'object' && !('error' in pr) ? pr : null
-  const shown = live ?? known
+  const shown = known ?? live
   return (
     <div className="port-row">
       <GitMerge aria-hidden />
       <span className="mono ellipsis" data-tip={`${branch ?? 'ветки нет'} → ${target}`}>{target}</span>
       <span className="grow" />
-      {shown ? <PrChip pr={shown} /> : !cwd || !branch ? (
+      {shown ? <TaskPrLink pr={shown} task={task} workspaceId={task.workspaceId} head={branch} base={target} /> : !cwd || !branch ? (
         <span className="muted">ветки ещё нет</span>
       ) : pr === undefined ? (
         <span className="muted">проверяем…</span>

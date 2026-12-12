@@ -184,3 +184,9 @@ a coordinator answer. Use `question_list` to reuse a confirmed answer in the sam
 ### Разрешённые операции MCP
 
 Найди разрешённую сессии операцию через `mcp_search`, прочитай схему через `mcp_describe` и передай точный ID в `mcp_call`. Поиск и просмотр схемы работают без запуска внешнего сервера. После отказа сверь рабочую область, роль и ревизию плана. Для проверки файла задай `requiredMcp` с `server`, `tool` и `artifactPath`. Эквивалентная проверка VALIDATE через посредника засчитывается для той же версии файла и аргументов. Для доступа к уже разрешённой операции отдельное назначение MCP не требуется.
+
+## Routing a decision
+
+Use `ask(answer_authority:"coordination")` when you need the coordinator to assign or sequence work **within** the agreed scope. It does not delegate a user's approvals. The coordinator checks the current plan and worker state, then uses `answer_question` with the original session, question, turn and plan revision. If the owner needs a user decision, send `escalate_reason` instead of an answer. Don't guess and don't start a second worker for the same change.
+
+Use verified technical evidence for questions of fact. Use the user channel for permissions, publication, business choices and conflicting requirements. In no_questions mode preserve a required missing decision with `ask(blocking:true)`. Finish independent steps and end the turn with the blocked step still open.

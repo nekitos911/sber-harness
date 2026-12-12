@@ -45,7 +45,7 @@ const activate = (fn: () => void, menu?: () => void) => (e: KeyboardEvent) => {
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces)
   const sessions = useThrottledStore((s) => s.sessions, 500) // twice a second is enough for a list; not every streamed event
-  const pending = useStore((s) => pendingCount(s.sessions, s.tasks, s.notifications)) // «Ждёт меня»
+  const pending = useStore((s) => pendingCount(s.sessions, s.tasks, s.notifications, s.closedEscalations)) // «Ждёт меня»
   const unread = useStore((s) => unreadCount(s.notifications, s.sessions))
   const now = useNow()
   const scheme = useStore((s) => s.scheme)
@@ -854,13 +854,13 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const chatLabel = isRoot ? 'Новый чат в общей папке' : `Новый чат в проекте «${name}»`
   const linked = visible.filter(r => !r.wt.main)
   const [linkedLimit, setLinkedLimit] = useState(10)
-  const shownLinked = linked.filter((r, i) => filtering || i < linkedLimit || r.active || r.wt.meta?.lastError || r.here.some(c => c.waitingFor))
+  const shownLinked = linked.filter((r, i) => filtering || i < linkedLimit || r.active || r.wt.meta?.lastError || r.here.some(c => c.waitingFor || c.openQuestionCount))
   const hiddenLinked = linked.length - shownLinked.length
   const worktreeNode = (r: WtRow) => <WorktreeNode key={r.wt.path} ws={ws} wt={r.wt} sessions={r.here} terminals={r.terms}
     dup={r.dup} kids={tree.kids} active={r.active} states={r.states} />
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
   const preview = plain && expanded && mine.length > limit
-    ? mine.filter((chat, i) => i < limit || (activeTab && withKids([chat], tree.kids).some((s) => activeTab === `s:${s.id}`)))
+    ? mine.filter((chat, i) => i < limit || withKids([chat], tree.kids).some(s => s.waitingFor || s.openQuestionCount || activeTab === `s:${s.id}`))
     : mine
   const hiddenChats = mine.length - preview.length
 
@@ -955,10 +955,13 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
                     {shownLinked.map(worktreeNode)}
                     {hiddenLinked > 0 && <button type="button" className="tree-row tree-more" style={depth(2)}
                       onClick={() => setLinkedLimit(n => n + 10)}><Ellipsis />Показать ещё {Math.min(10, hiddenLinked)} из {hiddenLinked}</button>}
+                    {!filtering && linkedLimit > 10 && <button type="button" className="tree-row tree-more" style={depth(2)}
+                      onClick={() => setLinkedLimit(10)}>Свернуть список деревьев</button>}
                   </SidebarDisclosure>}
                   {(!filtering || projectMatch) && <HiddenTreesToggle rows={allRows} prefs={prefs} open={moreChoice} toggle={() => setMore(!moreChoice)} />}
                 </>
               )}
+          {plain && !filtering && chatLimit > CHAT_PREVIEW && <button type="button" className="tree-row tree-more" style={depth(2)} onClick={() => setChatLimit(CHAT_PREVIEW)}>Свернуть список чатов</button>}
           {hiddenChats > 0 && (
             <button type="button" className="tree-row tree-more" style={depth(plain ? 2 : 1)} onClick={() => setChatLimit(limit + CHAT_PAGE)}>
               <Ellipsis aria-hidden />
@@ -1140,17 +1143,16 @@ function WorkerList({ rows, kids, base, level, links }: { rows: Session[]; kids:
   const [limit, setLimit] = useState(CHAT_PREVIEW)
   const query = useContext(SidebarSearch)
   const tab = useStore(activeTabOfView)
-  const index = tab ? rows.findIndex(s => withKids([s], kids).some(child => tab === `s:${child.id}`)) : -1
-  const pageLimit = index < CHAT_PREVIEW ? CHAT_PREVIEW : CHAT_PREVIEW + CHAT_PAGE * Math.ceil((index + 1 - CHAT_PREVIEW) / CHAT_PAGE)
-  const visibleLimit = Math.max(limit, pageLimit)
-  const visible = query ? rows : rows.slice(0, visibleLimit)
+  const visible = query ? rows : rows.filter((s, index) => index < limit || withKids([s], kids)
+    .some(child => child.waitingFor || child.openQuestionCount || tab === 's:' + child.id))
   const more = Math.min(CHAT_PAGE, rows.length - visible.length)
   return <>{visible.map(s => links?.includes(s)
     ? <SessionRow key={s.id} s={s} nested level={base + level} />
     : <SessionNode key={s.id} s={s} kids={kids} base={base} level={level} />)}
-    {more > 0 && <button type="button" className="tree-row tree-more" style={depth(base + level)} onClick={() => setLimit(visibleLimit + CHAT_PAGE)}>
+    {more > 0 && <button type="button" className="tree-row tree-more" style={depth(base + level)} onClick={() => setLimit(limit + CHAT_PAGE)}>
       Показать ещё {more} {plural(more, 'исполнителя', 'исполнителей', 'исполнителей')}
     </button>}
+    {!query && limit > CHAT_PREVIEW && <button type="button" className="tree-row tree-more" style={depth(base + level)} onClick={() => setLimit(CHAT_PREVIEW)}>Свернуть список исполнителей</button>}
   </>
 }
 

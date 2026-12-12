@@ -153,6 +153,13 @@ export async function findOpenPr({ config, mcp, branch, base, ...vars }) {
   return (same && getPath(same, cfg.urlPath ?? 'url')) || null;
 }
 
+// The creation contract specifies a single repository for both refs. Do not apply to reviews of forks.
+export function assertPrBranches(branch, base) {
+  if (branch && branch === base?.trim().replace(/^refs\/heads\//, '')) {
+    throw Object.assign(new Error('Выберите другую целевую ветку. Исходная и целевая ветки совпадают.'), { status: 400 });
+  }
+}
+
 const creating = new Map(); // repo|branch|base -> the call in flight: a second click before the first PR exists gets that one
 export function createPullRequest(o) {
   const key = [o.config.dataDir, String(o.repo ?? '').toLowerCase(), o.branch, o.base || o.config.git?.defaultBase || 'main'].join('|');
@@ -173,6 +180,7 @@ async function createPr({ config, mcp, cwd, branch, base, title, body = '', repo
     ), { status: 400 });
   }
   const vars = { repo, project, repository, branch, head: branch, base: base || config.git?.defaultBase || 'main', title, body, cwd };
+  assertPrBranches(branch, vars.base);
 
   const open = await findOpenPr({ config, mcp, ...vars });
   const receipt = ['create-pr', cfg.server, String(repo || [project, repository].join('/')).toLowerCase(), vars.head, vars.base];

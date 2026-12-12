@@ -1,0 +1,11 @@
+.chat-mail { min-width: 0; max-width: 100%; padding-block: 4px; overflow-wrap: anywhere; }
+.chat-mail header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--ink-2); }
+.chat-mail header svg { width: 14px; height: 14px; flex: none; }
+.chat-mail header .ellipsis { min-width: 0; max-width: 100%; }
+.chat-mail-text { margin-top: 5px; background: var(--deck-2); padding: 8px 12px; border-radius: var(--r-2); }
+.chat-mail-text > span, .chat-mail pre { white-space: pre-wrap; }
+.chat-mail-text > :first-child { margin-top: 0; }
+.chat-mail-text > :last-child { margin-bottom: 0; }
+.chat-mail > button, .chat-mail details { margin-top: 5px; font-size: var(--fs-sm); }
+.chat-mail details { color: var(--ink-2); }
+.chat-mail pre { max-height: 180px; overflow: auto; }

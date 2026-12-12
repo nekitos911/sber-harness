@@ -134,23 +134,25 @@ try {
       for (let iteration = 0; iteration < (bench ? 4 : 2); iteration++) {
         await evaluate(async (folder) => (await import('/src/store.ts')).openWorktreeOverview(folder), cwd);
         const useHomeButton = iteration === 0;
-        if (useHomeButton) {
-          await until('worktree home button', () => evaluate(() => [...document.querySelectorAll('button')].some((el) => el.textContent.trim() === 'Начать работу')));
-        } else {
+        if (!useHomeButton) {
           await evaluate(() => document.querySelector('[aria-label="Новая вкладка в этом дереве"]').click());
-          await until('new chat menu', () => evaluate(() => [...document.querySelectorAll('[role=menuitem]')].some((el) => el.textContent.trim() === 'Новый чат')));
         }
+        // The first row is the configured default agent. Match the old menu too for baseline runs.
+        const selector = useHomeButton ? '.wt-home-head button' : '.quick-tab-agent button[aria-label^="Начать чат · "], [role=menuitem]';
+        const actionIndex = await until('empty chat action', () => evaluate((selector) => {
+          const index = [...document.querySelectorAll(selector)].findIndex(el => el.getClientRects().length && !el.disabled &&
+            (el.getAttribute('aria-label')?.startsWith('Начать чат · ') || ['Новый чат', 'Начать работу'].includes(el.textContent.trim())));
+          return index >= 0 && { index };
+        }, selector));
         const previousTrace = await read(trace);
         const mcpBefore = mcpCalls;
         process.env.GIT_TRACE2_EVENT = trace;
         let result;
         try {
-          result = await evaluate(async (home) => {
+          result = await evaluate(async (selector, index) => {
             const store = await import('/src/store.ts');
             const prior = new Set(store.getState().sessions.map((s) => s.id));
-            const label = home ? 'Начать работу' : 'Новый чат';
-            const selector = home ? 'button' : '[role=menuitem]';
-            const action = [...document.querySelectorAll(selector)].find((el) => el.textContent.trim() === label);
+            const action = document.querySelectorAll(selector)[index];
             const start = performance.now();
             action.click();
             while (performance.now() - start < 10000) {
@@ -164,7 +166,7 @@ try {
               if (created && input?.getClientRects().length) return { ms: performance.now() - start, session: created };
             }
             throw new Error('Composer was not ready');
-          }, useHomeButton);
+          }, selector, actionIndex.index);
         } finally { delete process.env.GIT_TRACE2_EVENT; }
         const git = records((await read(trace)).slice(previousTrace.length)).filter((e) => e.event === 'start').map((e) => e.argv.slice(1));
         const prepared = result.session.settingsPath && await fs.stat(result.session.settingsPath).then(() => true, () => false);
@@ -199,7 +201,11 @@ try {
       await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       await until('first turn', async () => (await app.api('GET', '/api/state')).body.sessions.find((s) => s.id === lastId)?.finishedAt);
-      assert.equal(records(await read(argv)).filter((event) => event.env.HARNESS_SESSION_ID === lastId).length, 1);
+      const firstLaunches = records(await read(argv));
+      assert.equal(firstLaunches.filter((event) => event.env.HARNESS_SESSION_ID === lastId).length, 1);
+      assert.equal(firstLaunches.filter(event => !event.env.HARNESS_SESSION_ID && event.argv.includes(discovery.prompt)).length, 1,
+        'the first actual turn discovers the model catalogue exactly once');
+      assert.equal(firstLaunches.length, 2);
 
       const rootWorkspace = workspaces.find((entry) => entry.path === projects);
       const folderInLinked = path.join(linked, 'nested');
@@ -219,7 +225,7 @@ try {
       await assert.rejects(fs.stat(acp.body.settingsPath), { code: 'ENOENT' });
       await assert.rejects(fs.stat(missing.body.settingsPath), { code: 'ENOENT' });
       assert.equal((await read(trace)).slice(traceBefore.length), '', 'idle create API launches no Git executable even with a wrong workspace hint');
-      assert.equal(records(await read(argv)).length, 1, 'opening pending ACP does not start a child');
+      assert.deepEqual(records(await read(argv)), firstLaunches, 'opening pending ACP does not start a child');
       assert.equal((await app.api('POST', '/api/sessions/' + acp.body.id + '/messages', { text: 'ACP first real message' })).status, 200);
       await until('first ACP turn', async () => (await app.api('GET', '/api/state')).body.sessions.find((s) => s.id === acp.body.id)?.finishedAt);
       const acpStarts = records(await read(argv)).filter((event) => event.env.HARNESS_SESSION_ID === acp.body.id);
@@ -229,7 +235,7 @@ try {
       assert.equal((await app.api('POST', '/api/sessions/' + missing.body.id + '/messages', { text: 'try unavailable agent' })).status, 200);
       const failure = await until('missing CLI notice', async () => (await app.api('GET', '/api/sessions/' + missing.body.id + '/messages')).body.find((m) => m.kind === 'error'));
       assert.match(failure.text, /missing-agent[.]exe|не найден|ENOENT/u);
-      assert.equal(records(await read(argv)).length, 2, 'missing binary did not trigger a fallback');
+      assert.equal(records(await read(argv)).length, firstLaunches.length + 1, 'missing binary did not trigger a fallback');
 
       const deferred = await evaluate(async (root, first, second) => {
         const store = await import('/src/store.ts');
@@ -272,7 +278,7 @@ try {
       assert.equal(mcpCalls, afterProbe, 'passive service status reuses the health check');
       assert.equal((await app.api('GET', '/api/agents/second/info?discover=1')).status, 200);
       await until('model discovery on demand', async () => (await app.api('GET', '/api/agents/second/info')).body.models.some((m) => m.available === true));
-      assert.equal(records(await read(argv)).length, 3, 'only an explicitly requested discovery adds an extra CLI run');
+      assert.equal(records(await read(argv)).length, firstLaunches.length + 2, 'requesting the second catalogue adds one CLI run');
     }
     await app.close();
     app = null;

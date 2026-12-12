@@ -38,7 +38,7 @@ export function OrchestrationPreferences({ form, update }: Props) {
     </div>
     <h3>Нагрузка на компьютер</h3>
     <div className="set-rows">
-      <Row label="Активных исполнителей одновременно" hint="Общий лимит для всех задач, включая проверки.">
+      <Row label="Агентов одновременно" hint="Общий лимит активных исполнителей для всех задач, включая проверки.">
         <Select label="Активных исполнителей одновременно" value={String(value.maxActiveWorkers ?? 4)} options={choices(value.maxActiveWorkers ?? 4)}
           onChange={(n) => set({ maxActiveWorkers: Number(n) })} />
       </Row>

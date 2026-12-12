@@ -365,7 +365,7 @@ export function Composer({ session, active, force = false, reply, onReply }: { r
         data-followup={!!followup || undefined}
         aria-describedby={followup ? descriptionId : undefined}
         aria-keyshortcuts={followup ? 'Tab ArrowRight Escape' : undefined}
-        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : REQUEST_PLACEHOLDER)}
+        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждём решения координатора' : 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : REQUEST_PLACEHOLDER)}
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}

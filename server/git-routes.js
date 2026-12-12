@@ -6,7 +6,7 @@ import { createAgentCandidate } from './commit-scope.js';
 import * as wfs from './fs.js';
 import { generateMessage } from './generate.js';
 import { jobStep, holdJob } from './jobs.js';
-import { fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
+import { assertPrBranches, fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
 export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl }) {
@@ -96,7 +96,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
   });
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
-  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query)));
+  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query), query.base));
   route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
   route('POST', '/api/git/checkout', async ({ body }) => {
     check(body, { cwd: 'string', branch: 'string', create: 'boolean?', from: 'string?' });
@@ -160,7 +160,8 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const managed = await orch.delivery.managedWorktree(body.cwd);
     if (managed) return orch.delivery.pull(managed, body);
     const branch = (await git.currentBranch(body.cwd)) || fail(400, 'в cwd не выбрана ветка');
-    const base = body.base || config.git.defaultBase;
+    const base = body.base?.trim() || config.git.defaultBase;
+    assertPrBranches(branch, base);
     const remote = await git.remoteInfo(body.cwd);
     // the agent's own MCP call does not look for an open PR first: the harness does, as for a direct one
     const via = viaOf(body);

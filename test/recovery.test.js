@@ -314,7 +314,7 @@ test('legacy restart on a local question resumes directly, but a write in the sa
   const data = path.join(root, 'ask-only-legacy');
   let h = await harness(data);
   const create = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd })).body.id;
-  const ids = [await create(), await create()];
+  const ids = [await create(), await create(), await create()];
   await h.srv.close();
   const store = createStore(data);
   try {
@@ -326,7 +326,7 @@ test('legacy restart on a local question resumes directly, but a write in the sa
       const add = (kind, fields) => store.putMessage(id, { id: id + '-' + store.messages(id).length, kind,
         sessionId: id, turn: 1, at: Date.now() - 16000, text: '', ...fields });
       add('user', { from: 'user', text: 'Уточни название сервиса', deliveryState: 'unknown_delivery' });
-      add('question', { text: 'Какой сервис?', question: { answered: true } });
+      add('question', { text: 'Какой сервис?', question: { text: 'Какой сервис?', source: 'harness', options: [], answered: true, ...(id === ids[2] && { resolved: 'expired' }) } });
       if (id === ids[1]) add('tool', { tool: { name: 'write_file', status: 'ok' } });
       add('tool', { tool: { name: 'harness.ask', status: 'error' } });
       store.commitTranscript(id);
@@ -338,6 +338,15 @@ test('legacy restart on a local question resumes directly, but a write in the sa
     const list = (await h.api('GET', '/api/recovery')).body.sessions;
     assert.equal(list.find(x => x.id === ids[0]).reason, 'harness_restart');
     assert.equal(list.find(x => x.id === ids[1]).reason, 'unknown_result');
+    assert.ok(!list.some(x => x.id === ids[2]));
+    const recovered = (await h.state()).sessions.find(x => x.id === ids[2]);
+    assert.equal(recovered.waitingFor, 'answer');
+    assert.equal(recovered.status, 'idle');
+    const question = (await h.messages(ids[2])).find(m => m.kind === 'question');
+    const body = { answer: 'ledger', expectedTurn: 1, questionId: question.id };
+    assert.equal((await h.api('POST', '/api/sessions/' + ids[2] + '/answer', body)).status, 200);
+    await waitFor(async () => (await h.state()).sessions.some(x => x.id === ids[2] && x.turnCount === 2 && x.status === 'idle'));
+    assert.equal((await h.messages(ids[2])).filter(m => m.answerTo === question.id).length, 1);
     assert.deepEqual((await h.api('POST', '/api/recovery/resume', { sessionIds: [ids[0]] })).body.resumed, [ids[0]]);
     await waitFor(async () => (await h.state()).sessions.some(x => x.id === ids[0] && x.turnCount === 2 && x.status === 'idle'));
     assert.equal((await h.state()).sessions.find(x => x.id === ids[0]).startBlocked ?? null, null);

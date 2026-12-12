@@ -339,3 +339,48 @@ test('no_questions preserves one addressed decision, independent steps can proce
   assert.equal(agent.deferredQuestionCount, 0);
   assert.equal(agent.queue.filter(q => q.answerTo === entry.questionId).length, 1);
 });
+
+test('coordination questions go to the owner first, then to the user on explicit escalation', async t => {
+  const h = fixture(t);
+  const asker = h.member('writer');
+  h.member('stranger');
+  const ask = question => h.call(asker.id, 'ask', { question, answer_authority: 'coordination' });
+  const first = await ask('Как распределить чтение?');
+  const answer = { session_id: asker.id, expected_turn: first.expectedTurn, question_id: first.questionId, plan_revision: 1 };
+  assert.equal(first.state, 'coordinator');
+  assert.equal(asker.waitingForCoordinator, true);
+  assert.equal((await ask('Как распределить чтение?')).questionId, first.questionId);
+  assert.equal(h.owner.queue.filter(item => item.questionWake === first.questionId).length, 1);
+  assert.ok(!h.store.db.notifications.some(n => n.questionId === first.questionId));
+  await assert.rejects(h.call('stranger', 'answer_question', { ...answer, answer: 'Сам' }), { status: 403 });
+  await assert.rejects(h.call('lead', 'answer_question', { ...answer, plan_revision: 0, answer: 'Сам' }), { status: 409 });
+  await h.call('lead', 'answer_question', { ...answer, answer: 'Выполни первый шаг' });
+  assert.equal(asker.queue.filter(q => q.answerTo === first.questionId).length, 1);
+  const second = await ask('Что должно быть первым?');
+  const next = { ...answer, question_id: second.questionId, expected_turn: second.expectedTurn };
+  const result = await h.call('lead', 'answer_question', { ...next, escalate_reason: 'Не определён приоритет' });
+  assert.equal(result.state, 'needs_user');
+  assert.equal(h.store.db.notifications.filter(n => n.questionId === second.questionId).length, 1);
+  assert.equal(asker.waitingFor, 'answer');
+  assert.equal(asker.waitingForCoordinator, false);
+  await assert.rejects(h.call('lead', 'answer_question', { ...next, answer: 'Первое' }), { status: 403 });
+  h.sessions.answerQuestion(asker.id, { questionId: second.questionId, expectedTurn: second.expectedTurn, answer: 'Второе' });
+  assert.equal(asker.queue.filter(q => q.answerTo === second.questionId).length, 1);
+});
+
+test('a late coordination question is escalated once across restarts without losing the reply address', async t => {
+  const h = fixture(t);
+  const worker = h.add('worker', 'lead');
+  const q = await h.call(worker.id, 'ask', { question: 'Какой порядок работ?', answer_authority: 'coordination' });
+  const message = h.sessions.messages(worker.id).find(m => m.id === q.questionId);
+  message.at -= 121000;
+  h.store.putMessage(worker.id, message);
+  h.store.commitTranscript(worker.id);
+  await h.restart();
+  await h.restart();
+  assert.equal(h.get(worker.id).waitingForCoordinator, false);
+  assert.equal(h.get(worker.id).waitingFor, 'answer');
+  assert.equal(h.store.db.notifications.filter(n => n.questionId === q.questionId).length, 1);
+  h.sessions.answerQuestion(worker.id, { questionId: q.questionId, expectedTurn: q.expectedTurn, answer: 'Сначала тесты' });
+  assert.equal(h.get(worker.id).queue.filter(m => m.answerTo === q.questionId).length, 1);
+});

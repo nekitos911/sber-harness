@@ -205,6 +205,7 @@ export interface Session {
   planTitleAuto?: boolean
   orchestrationPlan?: SessionPlan
   plan?: { planId: string; nodeId: string; attemptId: string; revision: number; access: 'read' | 'write' }
+  waitingForCoordinator?: boolean
   pendingPlanQuestions?: string[]
   delegateReadApprovals?: boolean
   delegatedPermissionId?: string | null
@@ -369,6 +370,7 @@ export interface AgentMessage {
 export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: number; text: string }
 
 export interface Message {
+  outgoingMessage?: { to: string; targets: string[]; subtype: string }
   errorCode?: string
   attemptId?: string
   reply?: MessageReply
@@ -396,7 +398,7 @@ export interface Message {
   runInfo?: { cliMode: string | null; sandbox?: string | null }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; source?: string; optional?: boolean; deferredUser?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
+  question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
   permission?: { id: string; tool: string; name?: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; resolvedAt?: number; resolvedBy?: string; answered?: boolean; pattern?: string | null } | null
 }
 

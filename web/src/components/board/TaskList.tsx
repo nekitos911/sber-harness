@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Lock, MessageSquare, Play } from 'lucide-react'
-import { openSession } from '../../store'
+import { useStore, openSession } from '../../store'
 import { PRIORITY, statusLabel } from '../../lib/format'
 import { pendingDeps, taskKey, trackerDiffers } from '../../lib/tasks'
 import { dur } from '../../lib/sessionState'
@@ -37,6 +37,7 @@ export function TaskList({ ids, byId, sessions, owners, onOpen }: { owners: Boar
 }
 
 function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Session; t: Task; byId: Map<string, Task>; sessions: Map<string, Session>; session?: Session; onOpen: (id: string) => void }) {
+  const board = useStore(s => s.settings?.board)
   const [handing, setHanding] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const attention = taskAttentionChat(t, sessions)
@@ -55,7 +56,7 @@ function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Sessio
       </span>
       <span role="cell" className="task-row-status">
         <span className="col-mark" data-s={t.status} aria-hidden />
-        <span className="ellipsis">{statusLabel(t.status)}</span>
+        <span className="ellipsis">{statusLabel(t.status, board)}</span>
         {trackerDiffers(t) && <span className="task-row-ext ellipsis" data-tip="Статус в трекере">{t.externalStatus}</span>}
       </span>
       <span role="cell" className="task-row-agent">

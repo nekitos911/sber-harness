@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Check, ChevronRight, File, Folder, FolderOpen, FolderTree, ListFilter, Search, X } from 'lucide-react'
 import { MenuButton } from '../ui'
 import { PanelRows } from './PanelRows'
 import { PROJECT_FILE } from '../../lib/mention'
 import { ApiError, api, errorText, qs } from '../../api'
-import { openTab, setState, useFeature } from '../../store'
+import { activeTabOfView, batch, desktopPanel, getState, openTab, selectPanelTab, setState, togglePanel, useFeature, useStore, wtKey } from '../../store'
+import { useCompact } from '../../lib/useMedia'
+import './RightDock.css'
 import { gsLetter } from '../../lib/git'
 import type { FsEntry, GitStatus, SddPlan } from '../../types'
 
@@ -17,6 +19,16 @@ const groups = [
   ['temp', 'Временные файлы CLI'], ['service', 'Прочие исключённые Git'],
 ] as const
 const slash = (p: string) => p.replace(/\\/g, '/')
+
+// The shared folder and compact overlay remount the tree when a file takes focus.
+// Retain paths and the clicked row's viewport offset, never directory contents.
+type FilePosition = { path: string; open: string[]; filter: string; group: typeof groups[number][0]; offset: number }
+const positions = new Map<string, FilePosition>()
+
+export function filePosition(cwd: string) {
+  const saved = positions.get(wtKey(cwd))
+  return saved && activeTabOfView(getState()) === 'f:' + saved.path ? saved : undefined
+}
 
 function parentFolders(files: Set<string>) {
   const folders = new Set<string>()
@@ -31,7 +43,12 @@ function parentFolders(files: Set<string>) {
 }
 
 export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: GitStatus | null; plans?: SddPlan[] }) {
-  const [group, setGroup] = useState<typeof groups[number][0]>('all')
+  const compact = useCompact()
+  const active = useStore(activeTabOfView)
+  const [saved] = useState(() => filePosition(cwd))
+  const restoring = useRef(saved)
+  const root = useRef<HTMLDivElement>(null)
+  const [group, setGroup] = useState<typeof groups[number][0]>(saved?.group ?? 'all')
   const groupName = groups.find(([value]) => value === group)![1]
   const artifacts = useMemo(() => new Set(plans.flatMap((p) => [
     ...(p.progress.raw ? [slash(p.dir) + '/progress.md'] : []),
@@ -44,10 +61,10 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   const category = (path: string) => artifacts.has(slash(cwd).replace(/\/$/, '') + '/' + slash(path)) ? 'artifacts'
     : /^(?:\.gigacode\/tmp)(?:\/|$)/i.test(slash(path)) ? 'temp' : excluded.has(slash(path)) ? 'service' : 'source'
   const [dirs, setDirs] = useState<Record<string, Dir>>({})
-  const [open, setOpen] = useState<Set<string>>(() => new Set())
-  const [filter, setFilter] = useState('')
+  const [open, setOpen] = useState<Set<string>>(() => new Set(saved?.open))
+  const [filter, setFilter] = useState(saved?.filter ?? '')
   const [search, setSearch] = useState<{ query: string; result: SearchResult } | null>(null)
-  const [revealed, setRevealed] = useState('')
+  const [revealed, setRevealed] = useState(saved && !saved.filter.trim() ? saved.path : '')
   const [revealError, setRevealError] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
   const revealedRow = useRef<HTMLButtonElement>(null)
@@ -64,7 +81,20 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   }
 
   // The component is keyed by cwd, so this runs once per folder.
-  useEffect(() => { load('') }, [])
+  useEffect(() => {
+    load('')
+    saved?.open.forEach(load)
+  }, [saved])
+
+  useLayoutEffect(() => {
+    const position = restoring.current
+    if (!position || Object.values(dirs).includes('loading')) return
+    const row = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
+    const panel = row?.closest<HTMLElement>('.wpanel-body')
+    if (!row || !panel) return
+    panel.scrollTop += row.getBoundingClientRect().top - panel.getBoundingClientRect().top - position.offset
+    restoring.current = undefined
+  }, [dirs, search, active])
 
   useEffect(() => {
     if (!needle || !searchOn) return
@@ -108,6 +138,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   }
 
   const changeFilter = (value: string) => {
+    restoring.current = undefined
     if (value.trim() !== needle) setSearch(null)
     pendingReveal.current = ''
     setRevealed('')
@@ -175,9 +206,19 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
       event.dataTransfer.setData(PROJECT_FILE, JSON.stringify({ cwd, path }))
     },
   })
-  const openFile = (path: string) => {
-    openTab({ kind: 'file', cwd, path })
-    setState({ panelOverlay: false })
+  const openFile = (path: string, button: HTMLButtonElement) => {
+    const panel = button.closest('.wpanel-body')
+    const offset = button.getBoundingClientRect().top - (panel?.getBoundingClientRect().top ?? 0)
+    positions.delete(wtKey(cwd))
+    positions.set(wtKey(cwd), { path, open: [...open], filter, group, offset })
+    if (positions.size > 20) positions.delete(positions.keys().next().value!)
+    batch(() => {
+      openTab({ kind: 'file', cwd, path })
+      // Files and chats have different panel preferences. Keep the tree visible.
+      selectPanelTab('files')
+      if (!compact && !desktopPanel(getState())) togglePanel(false, true)
+      setState({ panelOverlay: false })
+    })
   }
 
   const row = (e: FsEntry, depth: number) => {
@@ -196,7 +237,8 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
     }
     return (
       <button type="button" ref={revealed === e.path ? revealedRow : undefined} data-revealed={revealed === e.path || undefined}
-        className="file-row" style={style} data-git={st} data-tip={e.path} {...draggableFile(e.path)} onClick={() => openFile(e.path)}>
+        className="file-row" style={style} data-git={st} data-tip={e.path} aria-current={active === 'f:' + e.path || undefined}
+        {...draggableFile(e.path)} onClick={event => openFile(e.path, event.currentTarget)}>
         <span className="chev" aria-hidden />
         <File aria-hidden />
         <span className="ellipsis grow">{e.name}</span>
@@ -233,7 +275,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   }
 
   return (
-    <div className="files-tab">
+    <div className="files-tab" ref={root}>
       <div className="files-tools">
         <div className="search files-search">
           <Search aria-hidden />
@@ -253,14 +295,16 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
         {needle ? (
           <>
             <div className="files-search-note" role="status">{searchStatus}</div>
-            <PanelRows key={needle + ':' + group} items={visible}>{(path) => {
+            <PanelRows key={needle + ':' + group} items={visible}
+              revealIndex={saved?.filter === filter ? visible.indexOf(saved.path) : -1}>{(path) => {
               const cut = path.lastIndexOf('/')
               const name = path.slice(cut + 1)
               const dir = path.slice(0, cut + 1)
               const st = changes.get(path)
               return (
                 <div className="file-hit" key={path}>
-                  <button type="button" className="file-row file-hit-open" data-tip={path} data-git={st} {...draggableFile(path)} onClick={() => openFile(path)}>
+                  <button type="button" className="file-row file-hit-open" data-tip={path} data-git={st} aria-current={active === 'f:' + path || undefined}
+                    {...draggableFile(path)} onClick={event => openFile(path, event.currentTarget)}>
                     <File aria-hidden />
                     <span className="file-hit-text grow">
                       <span className="ellipsis">{name}</span>

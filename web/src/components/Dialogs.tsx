@@ -649,6 +649,16 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
   const gen = useGenerate(cwd, 'pr', base || null)
   const typed = useRef(!!saved)
   const generated = useRef(false)
+  const [target, setTarget] = useState({ base: saved?.base || initBase || undefined })
+  const [loadingTarget, setLoadingTarget] = useState(true)
+  const [targetError, setTargetError] = useState('')
+  const selectTarget = (value: string) => {
+    if (value === base && !targetError) return
+    if (gen.running) gen.cancel()
+    setTarget({ base: value })
+    setBase(value)
+    saveDraft(draftKey, { title, body: body === suggest?.pr.body ? '' : body, base: value })
+  }
   const generate = async () => {
     const r = await gen.run()
     if (!r || typed.current) return
@@ -658,18 +668,25 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
   }
 
   useEffect(() => {
-    api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`).then((s) => {
+    const request = new AbortController()
+    setLoadingTarget(true)
+    setTargetError('')
+    api<GitSuggest>('GET', `/git/suggest${qs({ cwd, base: target.base })}`, undefined, { signal: request.signal }).then((s) => {
+      if (request.signal.aborted) return
       setSuggest(s)
       // Prefill only what the user hasn't typed yet (and not over what the agent wrote).
       if (!generated.current) {
-        setTitle((v) => v || s.pr.title)
-        setBody((v) => v || s.pr.body)
+        setTitle((v) => !v || v === suggest?.pr.title ? s.pr.title : v)
+        setBody((v) => !v || v === suggest?.pr.body ? s.pr.body : v)
       }
       setBase((v) => v || s.pr.base)
-    }, (e) => toast(`Не удалось подготовить PR: ${errorText(e)}`, 'error'))
-  }, [cwd])
+    }, (e) => { if (!request.signal.aborted) setTargetError(errorText(e)) })
+      .finally(() => { if (!request.signal.aborted) setLoadingTarget(false) })
+    return () => request.abort()
+  }, [cwd, target])
 
   const targets = tasks.find((t) => t.id === suggest?.taskId)?.targets ?? []
+  const sameBranch = !!suggest?.branch && suggest.branch === base.trim().replace(/^refs\/heads\//, '')
   const over = bytes(title.trim()) > PR_TITLE_BYTES || bytes(body) > PR_BODY_BYTES
 
   return (
@@ -679,7 +696,7 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
       busy={busy}
       progress={operation?.step || step || "Создаём PR…"}
       lockWhileBusy
-      disabled={!!operation || !title.trim() || !base.trim() || over}
+      disabled={!!operation || !title.trim() || !base.trim() || sameBranch || over || loadingTarget || !!targetError || gen.running}
       wide
       onClose={closeDialog}
       onSubmit={() => run(async () => {
@@ -696,9 +713,19 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
     >
       <fieldset className="dialog-fields" disabled={busy}>
       {(operation?.error || error) && <p className="field-error" role="alert">{operation?.error || error}</p>}
-      <p className="muted" style={{ marginTop: -6 }}>
-        {suggest?.branch ? <>Из <span className="mono">{suggest.branch}</span> · {basename(cwd)}</> : basename(cwd)}
-      </p>
+      <div className="pr-branches">
+        <div className="field">
+          <span>Из ветки · {basename(cwd)}</span>
+          <span className="mono ellipsis" data-tip={suggest?.branch || cwd}>{suggest?.branch || '—'}</span>
+        </div>
+        <div className="field">
+          <span>В ветку</span>
+          <BranchRefPicker cwd={cwd} label="Целевая ветка PR" value={base} onChange={selectTarget} suggested={[initBase, ...targets].filter((t): t is string => !!t && t !== suggest?.branch)} />
+        </div>
+      </div>
+      {sameBranch && <p className="field-error" role="status">Ветки совпадают. Выберите другую целевую ветку.</p>}
+      {targetError && <div className="row"><span className="field-error" role="alert">{targetError}</span>
+        <button type="button" className="btn btn-sm" onClick={() => setTarget({ ...target })}>Повторить</button></div>}
       <label className="field">
         <span className="row" style={{ justifyContent: 'space-between' }}>
           <span className="row">Заголовок <GenerateButton g={gen} onClick={() => { typed.current = false; void generate() }} /></span>
@@ -716,12 +743,6 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
           ? <div className="md-preview">{body.trim() ? <Markdown text={body} /> : <p className="muted">Пусто</p>}</div>
           : <textarea className="textarea" rows={10} aria-labelledby="pr-body-label" aria-invalid={bytes(body) > PR_BODY_BYTES} value={body} disabled={gen.running} data-generating={gen.running || undefined} onChange={(e) => edit({ body: e.target.value })} />}
       </div>
-      <Disclosure className="dialog-more" summary={<span>Ещё: в ветку <span className="mono">{base || '…'}</span></span>}>
-        <label className="field">
-          <span>В ветку</span>
-          <BranchRefPicker cwd={cwd} label="Целевая ветка PR" value={base} onChange={(v) => edit({ base: v })} suggested={[suggest?.pr.base, ...targets].filter((t): t is string => !!t)} />
-        </label>
-      </Disclosure>
       </fieldset>
     </Modal>
   )

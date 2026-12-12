@@ -10,7 +10,7 @@ import { dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
-import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, type ChatEvent, type TreeNode } from '../../lib/overview'
+import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
 import type { GitStatus, Message, Session, SubAgent, Task } from '../../types'
 import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Disclosure } from '../ui'
@@ -50,6 +50,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const plan = session.orchestrationPlan
   const first = original ?? (list && firstTask(list))
   const t = first ? chatTask(first, task) : null
+  const snapshot = workSnapshot(session, tail ?? list ?? [], nodes.map(n => n.s))
 
   return (
     <div className="ov">
@@ -58,6 +59,15 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         {!list ? <Skeleton rows={2} label="Загрузка чата…" />
           : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
             : <p className="muted">{nodes.length ? session.title : 'У чата пока нет задачи.'}</p>}
+        {(snapshot.step || snapshot.result || snapshot.totals) && <div className="ov-snapshot">
+          {snapshot.step && <div><strong>Текущий шаг</strong><span>{snapshot.step}</span></div>}
+          {snapshot.totals && <div><strong>Итоги команды</strong><span>{snapshot.totals}</span></div>}
+          {snapshot.result && <div><strong>{snapshot.label}</strong>
+            {snapshot.messageId ? <button type="button" className="link-file" onClick={() => gotoMessage(sessionId, snapshot.messageId!)}>
+              {snapshot.result}
+            </button> : <span>{snapshot.result}</span>}
+          </div>}
+        </div>}
         {task && (
           <div className="ov-task">
             <button type="button" className="link-file mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
@@ -234,12 +244,13 @@ function ReviewFindings({ review }: { review: NonNullable<Task['review']> }) {
 function Attention({ session, nodes, messages }: { session: Session; nodes: TreeNode[]; messages?: Message[] }) {
   const state = sessionVisualState(session)
   const awaiting = state === 'waiting_answer' || state === 'waiting_permission' || state === 'auth'
-  const waiting = nodes.find(({ s }) => (s.waitingFor || s.phase === 'auth') && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId)
+  const waiting = nodes.find(({ s }) => (s.waitingFor || s.phase === 'auth') && !s.waitingForCoordinator && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId)
   const failed = nodes.find(({ s }) => workerGroup(s, sessionVisualState(s)) === 'fail')
   const ownError = state === 'error' || state === 'interrupted'
   const helper = awaiting ? undefined : (waiting ?? (ownError ? undefined : failed))?.s
   const target = helper || session
   const current = sessionVisualState(target)
+  if (target.waitingForCoordinator || target.pendingPlanQuestions?.length || target.delegatedPermissionId) return null
   const action = current === 'waiting_answer' ? ['question', 'Ответить на вопрос']
     : current === 'waiting_permission' ? ['permission', 'Решить запрос доступа']
       : current === 'auth' ? ['auth', 'Войти в GigaCode']

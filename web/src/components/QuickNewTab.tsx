@@ -1,16 +1,18 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { QuickTabTools } from './QuickTabTools'
-import { Bot, ChevronRight, FileText, MessageSquare, MessageSquarePlus, Plus, Search, Settings2 } from 'lucide-react'
+import { ArrowLeft, Bot, Check, ChevronRight, SquareTerminal, FileText, MessageSquare, MessageSquarePlus, Plus, Search, Settings2 } from 'lucide-react'
 import gigacode from '../icons/giga-desktop.svg'
 import { api, qs, ApiError, errorText } from '../api'
 import { activateTab, openDialog, openScreen, openSession, openTab, setState, tabKey, toast, useFeature, useStore, wtKey, type Tab } from '../store'
-import { newChat, sessionActionKey, workspaceFor } from '../lib/actions'
+import { newChat, newTerminal, sessionActionKey, workspaceFor } from '../lib/actions'
 import { useSettings } from '../lib/agents'
 import { basename } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
-import { pickerModels } from '../lib/models'
+import { catalogModel, pickerModels } from '../lib/models'
 import { listedChat } from '../lib/pending'
-import { Button, MenuButton, Popover } from './ui'
+import type { AgentInfo, ModelEntry } from '../types'
+import { REQUEST_PLACEHOLDER, useComposerSuggest } from './chat/Suggest'
+import { Button, Popover } from './ui'
 import { useActiveRow, useListNav } from './ui/listNav'
 import './quick-new-tab.css'
 
@@ -112,15 +114,8 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
 
       {enabled.map(agent => {
         const catalog = pickerModels(agent.models, settings?.agents[agent.id]?.models)
-        const start = (model?: string) => run(() => void newChat(where, undefined, { agent: agent.id, model }))
-        return <div key={agent.id} className="quick-tab-agent">
-          <button type="button" disabled={!!chatJob} aria-label={`Начать чат · ${agent.label}`}
-            onClick={() => start()}>
-            {agent.launcher === 'gigacode' ? <img alt="" width={16} height={16} src={gigacode} /> : <Bot aria-hidden />}<span className="ellipsis">{agent.label}</span>
-          </button>
-          {!!catalog.length && <MenuButton label={`Начать чат с моделью · ${agent.label}`} icon={<ChevronRight />}
-            items={catalog.map(m => ({ label: m.label || m.id, disabled: !!chatJob || m.available === false, onSelect: () => start(m.id) }))} />}
-        </div>
+        return <AgentRow key={agent.id} agent={agent} catalog={catalog} where={where} close={close}
+          chatBusy={!!chatJob} terminalBusy={!!termJob} />
       })}
       {!enabled.length && <p>Нет включённых агентов. Проверьте настройки агентов.</p>}
       {chatJob && <p role="status">{chatJob.error || 'Создаём чат…'}</p>}
@@ -141,6 +136,113 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
       </div>)}
     </div>
     {query && <p role="status">{pending ? 'Поиск по файлам…' : result?.error ? 'Поиск по файлам недоступен' : !rows.length ? 'Совпадений нет' : null}</p>}
+  </>
+}
+
+interface AgentRowProps {
+  agent: AgentInfo
+  catalog: ModelEntry[]
+  where: { cwd: string; workspaceId?: string }
+  chatBusy: boolean
+  terminalBusy: boolean
+  close: () => void
+}
+
+function AgentRow(props: AgentRowProps) {
+  const { agent, where, close, chatBusy } = props
+  const anchor = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
+  const back = () => {
+    setOpen(false)
+    anchor.current?.focus({ preventScroll: true })
+  }
+  return <div className="quick-tab-agent">
+    <button ref={anchor} type="button" aria-expanded={open} aria-haspopup="dialog"
+      onClick={() => setOpen(!open)} onKeyDown={e => { if (e.key === 'ArrowRight') setOpen(true) }}>
+      {agent.launcher === 'gigacode' ? <img alt="" width={16} height={16} src={gigacode} /> : <Bot aria-hidden />}
+      <span className="ellipsis grow">{agent.label}</span><ChevronRight aria-hidden />
+    </button>
+    <button type="button" className="icon-btn" disabled={chatBusy} aria-label={`Начать чат · ${agent.label}`}
+      data-tip="Начать чат с настройками по умолчанию" onClick={() => {
+        close()
+        void newChat(where, undefined, { agent: agent.id })
+      }}><Plus aria-hidden /></button>
+    <Popover anchor={anchor} placement="beside-parent" open={open} onClose={() => setOpen(false)}
+      label={`Новый чат · ${agent.label}`} className="quick-agent-panel">
+      {open && <AgentLaunch {...props} back={back} />}
+    </Popover>
+  </div>
+}
+
+function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, back }: AgentRowProps & { back: () => void }) {
+  const [filter, setFilter] = useState('')
+  const [choice, setChoice] = useState('')
+  const [text, setText] = useState('')
+  const [caret, setCaret] = useState(0)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => { (search.current ?? input.current)?.focus({ preventScroll: true }) }, [])
+  const id = useId()
+  const standard = catalogModel(agent.defaultModel, catalog)
+  const chosen = choice ? catalog.find(m => m.id === choice) : standard
+  const invalid = !!choice && (!chosen || chosen.available === false)
+  const match = filter.trim().toLowerCase()
+  const options = standard && standard.available !== false ? [standard, ...catalog.filter(m => m !== standard)]
+    : [{ id: '', label: 'Настройки агента' }, ...catalog]
+  const models = options.filter(m => !match || (m.id + ' ' + (m.label || '')).toLowerCase().includes(match))
+  const pick = (m: ModelEntry) => setChoice(m === standard ? '' : m.id)
+  const nav = useListNav(models.map(m => m.label || m.id), i => models[i].available === false, i => pick(models[i]))
+  useActiveRow(id, nav.active)
+  const suggest = useComposerSuggest({ input, text, caret, cwd: where.cwd, agentId: agent.id, onInsert: (start, end, value) => {
+    const position = start + value.length
+    setText(text.slice(0, start) + value + text.slice(end))
+    setCaret(position)
+    requestAnimationFrame(() => input.current?.setSelectionRange(position, position))
+  } })
+  const start = () => {
+    if (!chatBusy && !invalid) void newChat(where, text.trim() || undefined, { agent: agent.id, model: choice || undefined, onCreated: close })
+  }
+  return <>
+    <div className="row">
+      <button type="button" className="icon-btn" aria-label="К агентам" onClick={back}><ArrowLeft aria-hidden /></button>
+      <strong className="ellipsis grow">{agent.label}</strong>
+      <span className="ellipsis muted" data-tip={where.cwd}>{basename(where.cwd)}</span>
+    </div>
+    {!!catalog.length && <>
+      <div className="search">
+        <Search aria-hidden />
+        <input ref={search} type="search" className="input" placeholder="Поиск модели" aria-label="Поиск модели" role="combobox"
+          aria-controls={id} aria-expanded="true" aria-activedescendant={nav.active >= 0 ? id + '-' + nav.active : undefined}
+          value={filter} onChange={e => { setFilter(e.target.value); nav.setActive(0) }}
+          onKeyDown={e => nav.onKeyDown(e, { typeahead: false })} />
+      </div>
+      <div role="listbox" aria-label="Модели" id={id} className="quick-agent-models">
+        {models.map((m, i) => <button key={m.id} role="option" type="button" disabled={m.available === false}
+          aria-selected={m.id === (chosen?.id ?? '')} data-active={nav.active === i || undefined} id={id + '-' + i}
+          data-tip={m.available === false ? 'Модель недоступна' : m.description || m.id}
+          onClick={() => pick(m)} onPointerMove={() => nav.setActive(i)}>
+          <span className="ellipsis grow">{m.label || m.id}</span>
+          {options[0] === m && <small className="muted">По умолчанию</small>}
+          {m.id === (chosen?.id ?? '') && <Check aria-hidden />}
+        </button>)}
+        {!models.length && <p>Нет подходящих моделей</p>}
+      </div>
+    </>}
+    <textarea ref={input} className="textarea" rows={3} value={text} placeholder={REQUEST_PLACEHOLDER}
+      aria-label="Первое сообщение" onChange={e => { setText(e.target.value); setCaret(e.target.selectionStart) }}
+      onSelect={e => setCaret(e.currentTarget.selectionStart)} onKeyDown={e => {
+        if (suggest.onKeyDown(e) || e.nativeEvent.isComposing) return
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); start() }
+      }} />
+    {suggest.popover}
+    {invalid && <span role="alert">Выберите доступную модель</span>}
+    <div className="row">
+      {agent.launcher !== 'mock' && <Button size="sm" variant="ghost" icon={<SquareTerminal />}
+        disabled={terminalBusy || !!text.trim() || !!choice}
+        tip="Интерактивный CLI использует свои настройки. Откройте его до выбора модели и ввода запроса."
+        onClick={() => { close(); void newTerminal(where, undefined, agent.id) }}>Открыть CLI</Button>}
+      <Button size="sm" variant="primary" disabled={chatBusy || invalid} onClick={start}>Начать чат</Button>
+    </div>
   </>
 }
 

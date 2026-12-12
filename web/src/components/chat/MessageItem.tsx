@@ -9,6 +9,7 @@ import { fileEdit, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
 import type { Message, MessageReply, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
+import { ChatMail } from './ChatMail'
 import { showPastes } from '../../lib/pastedText'
 import { PastedTextChip } from './PastedTextChip'
 import { toPerson } from '../../lib/toolcall'
@@ -37,7 +38,8 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
-  const body = hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
+  const body = m.outgoingMessage ? <ChatMail text={m.text} targets={m.outgoingMessage.targets} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Передано в очередь'} />
+    : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
       : m.kind === 'system' ? <><SystemNote text={m.text} count={count} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
         : <MessageBody m={m} launcher={launcher} reply={reply} />
@@ -174,6 +176,10 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
       { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
     const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
     const senderName = sender?.title || m.from
+    if (!notice && !paths.length && !pasted.refs.length && !m.command && text.trim()) return <>
+      <ChatMail incoming text={text} targets={[m.from!]} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label} />
+      <MessageDelivery message={m} text={text} attachments={false} />
+    </>
     const preview = notice?.summary ?? (text.match(/^## Задание\s*\n([^\n]+)/m)?.[1] || text.replace(/^\[harness\] Message from [^\n]*?:\s*/, '')).trim().split(/\r?\n/, 1)[0]
     return <><Disclosure className="team-message" label={`${label} от ${senderName}`}
       summary={<><Bot aria-hidden /><strong>{m.agentMessage?.priority === 'important' ? 'Важно · ' : ''}{label}</strong><span className="ellipsis">{safeToolText(preview)}</span></>}

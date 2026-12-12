@@ -1,3 +1,10 @@
+import { redactHistory } from './acp-recovery.js';
+
+// Reports and sender-side notes also contain shell assignments such as SC_TOKEN=...
+export function redactAgentText(text) {
+  return redactHistory(text).replace(/\b(\w+_(?:token|secret|password|api_key)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)/gi, '$1[скрыто]');
+}
+
 export const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
 /** Longest prefix of `text` within `max` UTF-8 bytes, cut on a code point boundary (an ellipsis marks the cut). */

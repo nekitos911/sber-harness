@@ -4,7 +4,7 @@ import type { Notification, Session, Task } from '../types'
 export const listedChat = (s: Session) => s.kind === 'chat' && !s.archived && !s.system && !s.virtual
 
 /** A chat that waits for the person (question, permission, login); a sub-agent's request shows in its parent. */
-export const waitsForMe = (s: Session) => !s.archived && !s.virtual && ((s.waitingFor === 'answer' && !s.pendingPlanQuestions?.length) || (s.waitingFor === 'permission' && !s.delegatedPermissionId) || s.waitingFor === 'auth')
+export const waitsForMe = (s: Session) => !s.archived && !s.virtual && ((s.waitingFor === 'answer' && !s.waitingForCoordinator && !s.pendingPlanQuestions?.length) || (s.waitingFor === 'permission' && !s.delegatedPermissionId) || s.waitingFor === 'auth')
 
 /** The exact chat to open when a task's assigned agent or reviewer needs the person. */
 export function taskAttentionChat(task: Task, sessions: Map<string, Session>): Session | undefined {
@@ -25,7 +25,30 @@ export const questionsForMe = (s: Session) => listedChat(s) && !s.parentId && !!
 export const doneForReview = (t: Task) => t.agentState === 'done' && t.status !== 'done' && !t.pr
 
 /** An escalation the person has not handled yet (an agent stopped without a report or with an error). */
-export const openEscalation = (n: Notification) => n.kind === 'escalation' && !n.read
+export const missingReport = (n: Notification) => n.kind === 'escalation' && !!n.taskId && !!n.sessionId && /без отч[её]та/i.test(n.text)
+
+export function openEscalations(notifications: Notification[], sessions: Session[], tasks: Task[], closed: Record<string, number> = {}) {
+  const latest = new Map<string, Notification>()
+  const open: Notification[] = []
+  for (const n of notifications) {
+    if (n.kind !== 'escalation') continue
+    if (!missingReport(n)) {
+      if (!n.read) open.push(n)
+      continue
+    }
+    const previous = latest.get(n.sessionId!)
+    if (!previous || previous.at < n.at) latest.set(n.sessionId!, n)
+  }
+  for (const [id, n] of latest) {
+    if (closed[n.id] === n.at) continue
+    const t = tasks.find(t => t.id === n.taskId)
+    const s = sessions.find(s => s.id === id)
+    if (t?.assigneeSessionId !== id || t.status !== 'in_progress' || t.agentState !== 'waiting' ||
+        !s || s.archived || s.continuedTo || s.status === 'running' || s.queued || (s.finishedAt ?? 0) > n.at) continue
+    open.push(n)
+  }
+  return open.sort((a, b) => b.at - a.at)
+}
 
 export const questionIdentity = ({ sessionId, questionId, turn }: NonNullable<Session['openQuestionRefs']>[number]) =>
   JSON.stringify([sessionId, questionId, turn])
@@ -82,5 +105,5 @@ export function inboxRequests(sessions: Session[]) {
 }
 
 /** «Ждёт меня»: what needs the person now — for the inbox, the tab title and the sidebar count. */
-export const pendingCount = (sessions: Session[], tasks: Task[], notifications: Notification[] = []) =>
-  inboxRequests(sessions).count + tasks.filter(doneForReview).length + notifications.filter(openEscalation).length
+export const pendingCount = (sessions: Session[], tasks: Task[], notifications: Notification[] = [], closed?: Record<string, number>) =>
+  inboxRequests(sessions).count + tasks.filter(doneForReview).length + openEscalations(notifications, sessions, tasks, closed).length

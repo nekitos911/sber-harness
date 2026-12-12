@@ -47,7 +47,7 @@ export function useUnreadTitle() {
     })
   }, [loaded])
   const unread = useStore((s) => unreadCount(s.notifications, s.sessions))
-  const pending = useStore((s) => pendingCount(s.sessions, s.tasks, s.notifications))
+  const pending = useStore((s) => pendingCount(s.sessions, s.tasks, s.notifications, s.closedEscalations))
   const n = pending || unread
   useEffect(() => { document.title = n ? `(${n}) Harness` : 'Harness' }, [n])
 }

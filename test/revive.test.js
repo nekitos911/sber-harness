@@ -292,7 +292,7 @@ test('a chat that keeps failing to start stops retrying after 4 failed starts in
   }
 });
 
-test('a question left unanswered when the turn ends does not leave «ждёт ответа» behind', async () => {
+test('a read-only question outlives the provider wait and a late answer starts exactly one new turn', async () => {
   const h4 = await startTestServer({ orchestration: { askWaitMin: 0.02 } }); // ~1.2 s: the call returns, the turn ends
   try {
     const st = async (id) => (await h4.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
@@ -301,9 +301,19 @@ test('a question left unanswered when the turn ends does not leave «ждёт о
     await h4.api('POST', `/api/sessions/${s.id}/messages`, { text: 'спроси #ask что дальше? | да | нет' });
     const asked = await waitFor(async () => { const x = await st(s.id); return x.waitingFor === 'answer' && x; }, { timeout: 15000, what: 'it asks' });
     assert.equal(asked.waitingFor, 'answer');
-    // nobody answers: the call gives up and the turn ends — the badge must not outlive it
-    const after = await waitFor(async () => { const x = await st(s.id); return x.status !== 'running' && !x.waitingFor && x; }, { timeout: 20000, what: 'the wait cleared with the turn' });
-    assert.equal(after.waitingFor, null);
+    const messages = async () => (await h4.api('GET', `/api/sessions/${s.id}/messages`)).body;
+    const after = await waitFor(async () => { const x = await st(s.id); return x.status === 'idle' && x.deferredQuestionCount === 1 && x; }, { timeout: 20000, what: 'provider released, question retained' });
+    assert.equal(after.waitingFor, 'answer');
+    assert.ok(!after.interrupted);
+    const question = (await messages()).find(m => m.kind === 'question');
+    assert.ok(question.question.awaitingLateAnswer);
+    assert.deepEqual(question.question.options.map(o => o.label), ['да', 'нет']);
+    const body = { answer: 'да', expectedTurn: question.turn, questionId: question.id };
+    for (let i = 0; i < 2; i++) assert.equal((await h4.api('POST', `/api/sessions/${s.id}/answer`, body)).status, 200);
+    const resumed = await waitFor(async () => { const x = await st(s.id); return x.status === 'idle' && x.turnCount === asked.turnCount + 1 && x; }, { what: 'resumed' });
+    assert.equal(resumed.waitingFor, null);
+    assert.equal(resumed.queued, 0);
+    assert.equal((await messages()).filter(m => m.answerTo === question.id).length, 1);
   } finally {
     await h4.close();
   }

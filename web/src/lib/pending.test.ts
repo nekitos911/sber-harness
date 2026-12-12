@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { Notification, Session } from '../types.ts'
+import type { Notification, Session, Task } from '../types.ts'
 import { inboxRequests, pendingCount, questionIdentity, settledAsk, unreadCount } from './pending.ts'
 
 const ref = (sessionId: string, turn = 3) => ({ sessionId, questionId: 'limit', turn })
+
+test('reading both missing reports keeps decisions until closed, continued or accepted', () => {
+  const sessions = ['a', 'b'].map(id => chat(id, [], { status: 'idle', finishedAt: 10 }))
+  const tasks = sessions.map(s => ({ id: s.id, assigneeSessionId: s.id, status: 'in_progress', agentState: 'waiting' } as Task))
+  const notes = sessions.map(s => ({ id: s.id, sessionId: s.id, taskId: s.id, at: 10, read: true, kind: 'escalation', text: 'закончил ход без отчёта' } as Notification))
+  assert.equal(unreadCount(notes, sessions), 0)
+  assert.equal(pendingCount(sessions, tasks, notes), 2)
+  assert.equal(pendingCount(sessions, tasks, notes, { a: 10 }), 1)
+  assert.equal(pendingCount(sessions, tasks, [...notes, { ...notes[0], at: 11 }], { a: 10 }), 2)
+  sessions[0].finishedAt = 12
+  assert.equal(pendingCount(sessions, tasks, notes), 1)
+  tasks[1].status = 'review'
+  assert.equal(pendingCount(sessions, tasks, notes), 0)
+})
 const chat = (id: string, refs: NonNullable<Session['openQuestionRefs']>, extra: Partial<Session> = {}) => ({
   id, kind: 'chat', openQuestionRefs: refs, openQuestionCount: refs.length, ...extra,
 } as Session)
@@ -43,4 +57,10 @@ test('a coordinator mirror remains actionable when the source has no waiting row
   const { waiting } = inboxRequests([technical, parent])
   assert.deepEqual(waiting.map(row => row.session.id), ['parent'])
   assert.equal(waiting[0].questionKeys?.has(questionIdentity(open)), true)
+})
+
+test('a worker asking its coordinator only enters the user inbox after escalation', () => {
+  const worker = chat('worker', [ref('worker')], { parentId: 'owner', waitingFor: 'answer', waitingForCoordinator: true })
+  assert.equal(pendingCount([worker], []), 0)
+  assert.equal(pendingCount([{ ...worker, waitingForCoordinator: false }], []), 1)
 })

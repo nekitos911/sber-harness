@@ -58,6 +58,14 @@ test('GET /api/history lists this folder\'s CLI sessions (projectHash = sha256 o
 test('messages map to transcript shapes: user, thought, assistant, tool (CLI info events skipped)', async () => {
   const msgs = (await h.api('GET', `/api/history/mock/${ID}/messages`)).body;
   assert.deepEqual(msgs.map((m) => m.kind), ['user', 'thought', 'assistant', 'tool']);
+  const route = `/api/history/mock/${ID}/messages`;
+  for (const offset of [0, 2, 4]) {
+    const paged = await h.api('GET', route + '?limit=2&offset=' + offset);
+    assert.deepEqual(paged.body, { total: msgs.length, items: msgs.slice(offset, offset + 2) });
+  }
+  for (const invalid of ['limit=201', 'limit=0', 'offset=-1', 'offset=NaN']) {
+    assert.equal((await h.api('GET', route + '?' + invalid)).status, 400);
+  }
   assert.equal(msgs[1].text, 'Где цикл: calculate() вызывает dictionary.get() для каждой строки');
   assert.deepEqual([msgs[3].tool.name, msgs[3].tool.input, msgs[3].tool.output, msgs[3].tool.status], ['ReadFile', { absolute_path: 'src/main/java/demo/limits/LimitService.java' }, 'class LimitService { ... }', 'ok']);
   const raw = (await h.api('GET', '/api/history/mock/session-broken/messages')).body;

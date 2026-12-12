@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { History } from 'lucide-react'
+import { ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, History } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
 import { closeTab, tabKey, type Tab } from '../store'
 import { adoptSession } from '../lib/actions'
@@ -8,11 +8,13 @@ import { basename, fullTime } from '../lib/format'
 import { historyTitle } from '../lib/historyTitle'
 import type { Message, Session } from '../types'
 import { HistoryLoading } from '../components/HistoryList'
-import { Button } from '../components/ui'
+import { Button, IconButton } from '../components/ui'
 import { MessageItem } from '../components/chat/MessageItem'
 import { buildItems, ToolRun, TurnFiles } from '../components/chat/Turn'
 
 type HistoryTab = Extract<Tab, { kind: 'history' }>
+type HistoryPage = { items: Message[]; total: number }
+const PAGE_SIZE = 80
 
 /** A recording from the CLI that can be imported without taking ownership. */
 export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) {
@@ -20,19 +22,30 @@ export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) 
 }
 
 function HistoryRecord({ tab, owner }: { tab: HistoryTab; owner: string }) {
-  const [messages, setMessages] = useState<Message[] | null>(null)
+  const [page, setPage] = useState<(HistoryPage & { offset: number }) | null>(null)
+  const [offset, setOffset] = useState(0)
+  const messages = page?.items
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   useEffect(() => {
-    let live = true
-    api<Message[]>('GET', `/history/${encodeURIComponent(tab.agent)}/${encodeURIComponent(tab.id)}/messages${qs({ cwd: tab.cwd })}`)
-      .then((m) => { if (live) setMessages(Array.isArray(m) ? m : []) }, (e) => { if (live) setError(errorText(e)) })
-    return () => { live = false }
-  }, [tab.agent, tab.id, tab.cwd])
+    const request = new AbortController()
+    setError(null)
+    const query = qs({ cwd: tab.cwd, limit: PAGE_SIZE, offset })
+    api<HistoryPage | Message[]>('GET', `/history/${encodeURIComponent(tab.agent)}/${encodeURIComponent(tab.id)}/messages${query}`, undefined, { signal: request.signal })
+      .then((result) => {
+        if (request.signal.aborted) return
+        // A running older server returns an array. Keep only the displayed page in the view.
+        const data = Array.isArray(result) ? { items: result.slice(offset, offset + PAGE_SIZE), total: result.length } : result
+        if (offset > 0 && offset >= data.total) { setOffset(0); return }
+        setPage({ ...data, offset })
+      }, (e) => { if (!request.signal.aborted) setError(errorText(e)) })
+    return () => request.abort()
+  }, [tab.agent, tab.id, tab.cwd, offset])
   const record = useHistory(tab.cwd)?.find(h => h.id === tab.id && h.agent === tab.agent)
   const date = record?.updatedAt ?? record?.startedAt
   const title = historyTitle(record?.title || tab.title, tab.id, record?.file)
   const items = useMemo(() => buildItems(messages ?? [], null, null), [messages])
+  const last = page ? Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE : 0
 
   const importRecord = async () => {
     setBusy(true)
@@ -59,14 +72,21 @@ function HistoryRecord({ tab, owner }: { tab: HistoryTab; owner: string }) {
             <code>{tab.id}</code>{record?.model && <span>{record.model}</span>}
           </details>
         </div>
+        {page && last > 0 && <nav className="row" aria-label="Страницы истории" aria-busy={offset !== page.offset && !error}>
+          <IconButton size="sm" label="В начало истории" disabled={!page.offset} icon={<ChevronFirst />} onClick={() => setOffset(0)} />
+          <IconButton size="sm" label="Предыдущие сообщения" disabled={!page.offset} icon={<ChevronLeft />} onClick={() => setOffset(page.offset - PAGE_SIZE)} />
+          <span className="num" aria-live="polite">{page.offset + 1}–{page.offset + page.items.length} из {page.total}</span>
+          <IconButton size="sm" label="Следующие сообщения" disabled={page.offset >= last} icon={<ChevronRight />} onClick={() => setOffset(page.offset + PAGE_SIZE)} />
+          <IconButton size="sm" label="В конец истории" disabled={page.offset >= last} icon={<ChevronLast />} onClick={() => setOffset(last)} />
+        </nav>}
         {!record?.raw &&
           <Button variant="primary" size="sm" busy={busy} disabled={!record} onClick={() => void importRecord()}>Импортировать историю</Button>}
       </div>
-      <div className="chat-scroll">
+      <div className="chat-scroll" key={page?.offset ?? 0}>
         <div className="chat-col">
           {!messages && !error && <HistoryLoading rows={6} label="Загрузка сессии…" />}
           {messages?.length === 0 && <p className="muted">В этой записи нет сообщений.</p>}
-          {error && <p className="field-error">Не удалось прочитать сессию: {error}</p>}
+          {error && <p className="field-error" role="alert">Не удалось прочитать сессию. {error}</p>}
           {items.map((it) => {
             switch (it.kind) {
               case 'msg': return <MessageItem key={it.key} m={it.m} until={it.until} />

@@ -168,8 +168,7 @@ export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', coun
     }
     return `${running ? WORDS[k].now : WORDS[k].past} ${n} ${plural(n, WORDS[k].noun)}`
   })
-  if (countsOnly) return parts.join(' · ')
-  const text = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} и ${parts[parts.length - 1]}` : parts[0] ?? ''
+  const text = countsOnly ? parts.join(' · ') : parts.length > 1 ? `${parts.slice(0, -1).join(', ')} и ${parts[parts.length - 1]}` : parts[0] ?? ''
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 

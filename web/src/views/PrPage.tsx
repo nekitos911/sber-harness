@@ -1,10 +1,10 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, Bot, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
 import { api, errorText, qs } from '../api'
 import { parseDiff, type DiffFile } from '../lib/diff'
 import { FileDiff } from './DiffView'
 import { Markdown } from '../components/Markdown'
-import { openDialog, openSession, openTask, openWorktree, useFeature, useStore } from '../store'
+import { openDialog, openSession, openTask, openWorktree, useFeature, useStore, type Detail } from '../store'
 import { changePrState, loadPrExact, prActionBlock, reloadPrsMine, type PrItem } from '../lib/prsMine'
 import { latestPr, mergePrDetail, prIdentity, type PrDetail } from '../lib/prStateModel'
 import { useVisibleRefresh } from '../lib/useVisibleRefresh'
@@ -17,6 +17,21 @@ import { DetailBar } from '../components/DetailPage'
 import { Button, Disclosure, IconButton, MenuButton } from '../components/ui'
 import { RefreshButton } from '../components/ui/RefreshButton'
 import { newChat } from '../lib/actions'
+import './pr-navigation.css'
+
+// История навигации сохраняет тот же объект detail. Новое открытие PR создаёт другой.
+const discussionPositions = new WeakMap<Detail, number>()
+
+function commentFile(files: Map<string, DiffFile>, path: string) {
+  const clean = path.replaceAll('\\', '/').replace(/^\.\//, '')
+  return files.get(clean) ?? (/^[ab]\//.test(clean) ? files.get(clean.slice(2)) : undefined)
+}
+
+function commentRow(file: DiffFile, line: number) {
+  // Сервис не передаёт сторону диффа. Сначала ищем строку новой версии.
+  const index = file.lines.findIndex(row => row.new === line)
+  return index < 0 ? file.lines.findIndex(row => row.old === line) : index
+}
 
 export const REVIEW_ICON = { approved: Check, changes: X, pending: Clock }
 export const REVIEW_TIP = { approved: 'одобрил', changes: 'просит изменения', pending: 'ещё не ответил' }
@@ -75,7 +90,12 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const d = snapshot?.identity === identity ? snapshot.detail : null
   const [attempt, setAttempt] = useState(0)
   const tabsId = useId()
-  const [tab, setTab] = useState<'talk' | 'files'>('files')
+  const entry = useStore(s => s.view.kind === 'screen' ? s.view.detail : undefined)
+  const scroll = useRef<HTMLDivElement>(null)
+  const restore = useRef(entry && discussionPositions.get(entry))
+  const [tab, setTab] = useState<'talk' | 'files'>(() => entry && discussionPositions.has(entry) ? 'talk' : 'files')
+  const [target, setTarget] = useState<{ file: DiffFile; row: number } | null>(null)
+  const destination = useRef<HTMLDivElement>(null)
   const cwd = useStore((s) => s.workspaces.find((w) => w.id === it.workspaceId)?.path ?? '')
   const headCwd = useStore((s) => it.workspaceId && it.head
     ? s.worktrees[it.workspaceId]?.find((w) => w.branch === it.head)?.path : undefined)
@@ -107,10 +127,45 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const forYou = pendingYourReview(it, viewer)
   const ok = d
   const files: DiffFile[] = useMemo(() => d?.diff.text ? parseDiff(d.diff.text) : [], [d?.diff.text])
+  const paths = useMemo(() => {
+    const index = new Map(files.map(file => [file.path, file]))
+    for (const file of files) if (file.oldPath && !index.has(file.oldPath)) index.set(file.oldPath, file)
+    return index
+  }, [files])
   const comments = d?.comments.items ?? []
+  useLayoutEffect(() => {
+    if (!d || restore.current === undefined) return
+    if (tab === 'talk' && scroll.current) scroll.current.scrollTop = restore.current
+    restore.current = undefined
+  }, [d, tab])
+
+  const selectTab = (next: 'files' | 'talk') => {
+    if (next !== tab) setTarget(null)
+    setTab(next)
+  }
+  const goToFile = (file: DiffFile, line?: number | null) => {
+    setTarget({ file, row: line ? commentRow(file, line) : -1 })
+    setTab('files')
+  }
+  useLayoutEffect(() => {
+    const root = destination.current
+    if (!target || !root || tab !== 'files') return
+    // FileDiff использует defaultOpen. Повторный выбор раскрывает и вручную свёрнутый файл,
+    // не пересоздавая его и не теряя черновик комментария к коду.
+    const toggle = root.querySelector<HTMLButtonElement>('.diff-file > .disclosure-head > .disclosure-toggle')
+    if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click()
+    // Из обсуждения открывается новый несвёрнутый unified diff: одна строка на DiffLine.
+    const row = target.row < 0 ? null : root.querySelectorAll<HTMLElement>('.diff-table .dr')[target.row]
+    if (row) row.tabIndex = -1
+    const focus = row ?? toggle
+    const anchor = row ?? root
+    focus?.focus({ preventScroll: true })
+    anchor.scrollIntoView({ block: row ? 'center' : 'start', inline: 'nearest' })
+  }, [tab, target])
   const problem = tab === 'files' ? d?.diff.error : d?.comments.error
   const hasContent = tab === 'files' ? d?.diff.text !== undefined : d?.comments.items !== undefined
   const browse = () => window.open(it.url, '_blank', 'noopener,noreferrer')
+  const mergeTip = blocked ?? (it.mergeable === false ? 'Сервис кода сообщает, что вливание недоступно' : undefined)
   const askReview = () => openDialog({
     kind: 'confirm', title: `Попросить агента проверить PR #${it.index}?`,
     text: `Откроется чат для ревью ${it.repo}, ${it.head} → ${it.base}.`, ok: 'Начать ревью',
@@ -129,10 +184,11 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
         <IconButton label="Копировать ссылку" icon={<Copy />} onClick={() => copy(it.url, 'ссылка на PR')} />
         <IconButton label="Открыть в браузере" icon={<ExternalLink />} onClick={browse} />
         {actionsOn && <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
+          ...(forYou ? [{ label: `Влить в ${it.base}…`, icon: <GitMerge />, disabled: !!mergeTip, tip: mergeTip, onSelect: () => prAction(it, 'merge') }] : []),
           { label: 'Закрыть PR без вливания…', icon: <XCircle />, danger: true, disabled: !!blocked, tip: blocked ?? undefined, onSelect: () => prAction(it, 'decline') },
         ]} />}
       </DetailBar>
-      <div className="dp-scroll">
+      <div className="dp-scroll" ref={scroll}>
         <header className="dp-head">
           <h1 className="dp-title dp-title-text">{it.title} <span className="dp-key">#{it.index}</span></h1>
           <div className="dp-sub">
@@ -152,13 +208,13 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
           if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
           event.preventDefault()
           const next = event.key === 'Home' ? 'files' : event.key === 'End' ? 'talk' : tab === 'files' ? 'talk' : 'files'
-          setTab(next)
+          selectTab(next)
           document.getElementById(`${tabsId}-${next}`)?.focus()
         }}>
-          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-files`} aria-controls={tabsId} aria-selected={tab === 'files'} tabIndex={tab === 'files' ? 0 : -1} onClick={() => setTab('files')}>
+          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-files`} aria-controls={tabsId} aria-selected={tab === 'files'} tabIndex={tab === 'files' ? 0 : -1} onClick={() => selectTab('files')}>
             <FileDiffIcon aria-hidden />Изменения{files.length > 1 && <span className="count">{files.length}</span>}
           </button>
-          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-talk`} aria-controls={tabsId} aria-selected={tab === 'talk'} tabIndex={tab === 'talk' ? 0 : -1} onClick={() => setTab('talk')}>
+          <button type="button" role="tab" className="dp-tab" id={`${tabsId}-talk`} aria-controls={tabsId} aria-selected={tab === 'talk'} tabIndex={tab === 'talk' ? 0 : -1} onClick={() => selectTab('talk')}>
             <MessageSquare aria-hidden />Обсуждение{comments.length > 0 && <span className="count">{comments.length}</span>}
           </button>
         </div>
@@ -180,7 +236,9 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                       <ul>
                         {files.map((f, i) => (
                           <li key={`${f.path}:${i}`}>
-                            <button type="button" className="dp-file" data-tip={f.path} data-tip-trunc onClick={() => document.getElementById(`prf-${i}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>
+                            <button type="button" className="dp-file" data-tip={f.path} data-tip-trunc
+                              aria-current={target?.file === f ? 'location' : undefined}
+                              onClick={() => goToFile(f)}>
                               <span className="ellipsis mono">{f.path}</span>
                             </button>
                           </li>
@@ -188,7 +246,13 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                       </ul>
                     </nav>
                   )}
-                  {files.map((f, i) => <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff"><FileDiff cwd={headCwd ?? cwd} openSource={!!headCwd} f={f} open={i < 10} hideZeroCounts /></div>)}
+                  {files.map((f, i) => {
+                    const selected = target?.file === f
+                    return <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff" ref={selected ? destination : null}>
+                      <FileDiff cwd={headCwd ?? cwd} openSource={!!headCwd} f={f} open={i < 10 || selected}
+                        limit={selected && target.row >= 1500 ? target.row + 20 : undefined} hideZeroCounts />
+                    </div>
+                  })}
                   {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Источник: локальные ветки' : 'Источник: сервис кода'}</p>}
                   {files.length === 0 && <p className="muted pr-drawer-note">Изменений нет.</p>}
                 </>
@@ -196,12 +260,20 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                 <>
                   {comments.length === 0 && <p className="dp-card muted">Комментариев пока нет.</p>}
                   <ul className="pr-comments">
-                    {comments.map((c, i) => (
-                      <li key={i}>
-                        <div className="pr-comment-head"><strong>{c.author ?? 'кто-то'}</strong>{c.at && <span className="muted"> · {ago(c.at, now)}</span>}{c.path && <span className="mono muted"> · {c.path}{c.line ? `:${c.line}` : ''}</span>}</div>
+                    {comments.map((c, i) => {
+                      const file = c.path && commentFile(paths, c.path)
+                      const location = c.path && `${c.path}${c.line ? `:${c.line}` : ''}`
+                      return <li key={i}>
+                        <div className="pr-comment-head">
+                          <strong>{c.author ?? 'кто-то'}</strong>
+                          {c.at && <span className="muted">{ago(c.at, now)}</span>}
+                          {file ? <button type="button" className="pr-comment-location mono" onClick={() => goToFile(file, c.line)}
+                            aria-label={`Перейти к изменению ${location}`}>{location}</button>
+                            : location && <span className="mono muted">{location}</span>}
+                        </div>
                         <div className="md-preview"><Markdown text={c.text} /></div>
                       </li>
-                    ))}
+                    })}
                   </ul>
                 </>
               ))}
@@ -219,9 +291,9 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                   {it.mergeable !== false && st.k === 'changes' && <p className="muted">Ревьюеры запросили изменения.</p>}
                   {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Возможность вливания проверит сервис кода.</p>}
                   <div className="dp-side-actions">
-                    <Button icon={<GitMerge />} disabled={!!blocked || it.mergeable === false}
-                      tip={blocked ?? (it.mergeable === false ? 'Сервис кода сообщает, что вливание недоступно' : undefined)}
-                      onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>
+                    {forYou ? <Button icon={<ExternalLink />} onClick={browse}>Открыть PR для ревью в браузере</Button>
+                      : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}
+                          onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>}
                   </div>
                 </>
               ) : (
@@ -247,7 +319,11 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
             <section className="dp-side-block">
               <h3 className="dp-label">Связанная задача</h3>
               {it.taskId ? (
-                <button type="button" className="dp-task" onClick={() => openTask(it.taskId!)} data-tip="Открыть задачу">
+                <button type="button" className="dp-task" onClick={() => {
+                  if (entry && tab === 'talk') discussionPositions.set(entry, scroll.current?.scrollTop ?? 0)
+                  else if (entry) discussionPositions.delete(entry)
+                  openTask(it.taskId!)
+                }} data-tip="Открыть задачу">
                   <span className="chip chip-mono">{it.taskKey ?? it.taskId}</span>
                   {task && <span className="ellipsis">{task.title}</span>}
                 </button>

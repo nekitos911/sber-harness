@@ -150,3 +150,8 @@ test('command totals use nominative, while an active statement takes an object',
     if (n === 1) assert.equal(toolRunSummary(tools, true), 'Выполняет 1 команду')
   }
 })
+
+test('a folded group starts with a capital letter and preserves the MCP acronym', () => {
+  const calls = [msg('read_file', { path: 'README.md' }), msg('mcp__test__search', {})]
+  assert.equal(toolRunSummary(calls, false, '', true), 'Чтение 1 файла · 1 вызов MCP')
+})

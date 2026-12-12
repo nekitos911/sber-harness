@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ErrorBoundary } from '../ErrorBoundary'
 
-export type Placement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | 'top-center' | 'right-start'
+export type Placement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | 'top-center' | 'right-start' | 'beside-parent'
 
 interface Props {
   anchor: RefObject<HTMLElement | null>
@@ -47,7 +47,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       const vw = window.innerWidth
       const vh = window.innerHeight
       if (matchWidth) el.style.minWidth = `${Math.min(r.width, vw - 2 * MARGIN)}px`
-      const beside = placement === 'right-start'
+      const beside = placement === 'right-start' || placement === 'beside-parent'
       const above = r.top - GAP - MARGIN
       const below = vh - r.bottom - GAP - MARGIN
       const wantTop = placement.startsWith('top')
@@ -63,7 +63,13 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       const h = el.offsetHeight
       let x = placement === 'top-center' ? r.left + (r.width - w) / 2 : placement.endsWith('end') ? r.right - w : r.left
       let y = top ? r.top - GAP - h : r.bottom + GAP
-      if (beside) {
+      if (placement === 'beside-parent') {
+        const parent = a.closest('.popover')?.getBoundingClientRect() ?? r
+        if (parent.right + GAP + w <= vw - MARGIN) x = parent.right + GAP
+        else if (parent.left - GAP - w >= MARGIN) x = parent.left - GAP - w
+        else x = Math.max(parent.right - w, Math.min(parent.left, vw - w - MARGIN))
+        y = parent.top
+      } else if (beside) {
         x = r.right + w - 2 <= vw - MARGIN ? r.right - 2 : r.left - w + 2
         y = r.top - 4
       }
