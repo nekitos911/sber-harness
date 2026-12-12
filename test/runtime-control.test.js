@@ -49,6 +49,18 @@ async function fixture(t, seed = {}) {
     get pid() { return runtime.pid; }, restart: async () => { runtime = await ensureRuntime(options); } };
 }
 
+test('архивное уведомление завершённой команды не мешает штатной остановке', async t => {
+  const wake = { text: 'Completed shell', during: false, at: Date.now() - 60000 };
+  const f = await fixture(t, { sessions: [{ id: 's_old', kind: 'chat', agent: 'mock', role: 'solo', archived: true,
+    archivedAt: Date.now(), status: 'idle', turnCount: 1, queue: [], shellWakes: [wake] }] });
+  assert.equal((await f.status()).active, 0);
+  assert.equal((await f.command('shutdown')).status, 200);
+  await assertExited(f.pid);
+  const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'db.json'), 'utf8')).sessions.find(s => s.id === 's_old');
+  assert.equal(saved.archived, true);
+  assert.deepEqual(saved.shellWakes, [wake]);
+});
+
 test('pause is durable, drain finishes its existing queue and rejects new work', async t => {
   const f = await fixture(t);
   assert.equal((await f.command('pause', { instanceId: 'stale' })).status, 409);

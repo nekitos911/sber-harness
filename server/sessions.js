@@ -4706,7 +4706,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (r.running || r.bgHosts?.size || r.selfTurn || r.pty) active.add(id);
       }
       if (includeObservers) for (const s of db.sessions) {
-        if (s.bgShells?.length || s.shellWakes?.length) active.add(s.id);
+        // Startup skips wake delivery for archived chats without a write claim.
+        if (s.bgShells?.length || (s.shellWakes?.length && (!s.archived || db.writeClaims?.[s.id]))) active.add(s.id);
         if (s.virtual && s.background && s.status === 'running' && !s.archived && s.parentId) active.add(s.parentId);
       }
       return [...active];
