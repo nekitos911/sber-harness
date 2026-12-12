@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Plus } from 'lucide-react'
+import { Plus, GitPullRequest, ListChecks, RefreshCw } from 'lucide-react'
+import { SettingHelp } from './settings/Row'
 import { McpAccessTable, type McpEntry } from './settings/McpAccessTable'
 import { api, errorText } from '../api'
 import { loadSettings } from '../lib/agents'
@@ -111,7 +112,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
   })
 
   const appAccess = (server: Connection, key: string) => <div className="connection-scope">
-    <span>{pending.has(key) ? 'Сохраняется…' : 'Подключение'}</span>
+    {pending.has(key) && <span>Сохраняется…</span>}
     <Switch label={server.name + ': подключение к приложению'} checked={server.enabled} disabled={pending.has(key) || server.backendEditable === false}
       onChange={(v) => write(key, server, { backendEnabled: v })} />
   </div>
@@ -141,32 +142,33 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
       : server?.enabled === false ? 'Подключение выключено'
         : result?.checked ? (result.ok ? 'Проверено · ' + new Date(result.checkedAt ?? 0).toLocaleTimeString() : result.error ? 'Не отвечает' : 'Нет нужных инструментов')
           : !enabled ? (role === 'tasks' ? 'Импорт выключен' : 'Пулл-реквесты выключены')
-            : server ? 'Настроено · без проверки' : 'Подключение не выбрано'
+            : server ? 'Не проверено' : 'Подключение не выбрано'
     const verify = !!server && server.enabled
+    const Icon = role === 'tasks' ? ListChecks : GitPullRequest
     return <article className="connection-integration" id={id}>
       <div className="connection-row">
         <div className="connection-copy">
-          <h3>{ROLE_LABEL[role]}</h3><p>{desc}</p>
+          <h3><Icon aria-hidden />{ROLE_LABEL[role]}</h3><p>{desc}</p>
           <span className="connection-state" data-ready={result?.checked && result.ok || undefined} role="status">{state}</span>
         </div>
         {server ? <div className="connection-scopes">
+          {verify && <Button size="sm" icon={<RefreshCw />} busy={checking === role} disabled={checking !== null} aria-label={'Проверить ' + ROLE_LABEL[role]} onClick={() => void recheck(role)}>Проверить</Button>}
           {appAccess(server, role)}
         </div> : <Button size="sm" onClick={() => reveal(role, !open[role])}>Настроить</Button>}
       </div>
       {errors[role] && <p className="field-error" role="alert">{errors[role]}</p>}
-      <Disclosure className="connection-details" summary="Параметры подключения" open={searching || !!open[role]} onToggle={(value) => reveal(role, value)}>
+      <Disclosure className="connection-details" summary={role === 'tasks' ? 'Сервер и импорт задач' : 'Сервер и создание PR'} open={searching || !!open[role]} onToggle={(value) => reveal(role, value)}>
         <div className="connection-options">
           {server?.health?.checkedAt && !result?.checked && <p className="set-note">Последняя проверка транспорта: {new Date(server.health.checkedAt).toLocaleString()}.</p>}
           {(result?.error || !!result?.missing.length) && <p className="field-error">{result.error || 'Сервер не предоставляет: ' + result.missing.join(', ')}</p>}
           {servers && <div className="connection-setting set-row">
-            <span><strong>Сервер для {ROLE_LABEL[role]}</strong><small>Используется приложением для {role === 'tasks' ? 'задач' : 'пулл-реквестов'}.</small></span>
+            <span><strong>Сервер MCP</strong></span>
             <Select size="sm" label={'Сервер для ' + ROLE_LABEL[role]} placeholder="Выбрать сервер" value={result?.server ?? server?.name ?? ''}
               disabled={pending.has(role)} onChange={(name) => changeServer(role, name)}
               options={servers.map((entry) => ({ value: entry.name, label: (entry.agentName ?? entry.name) +
                 (entry.name.startsWith('user:') ? ' · GigaCode' : entry.conflict ? ' · Harness' : '') + (entry.enabled ? '' : ' · выключен') }))} />
           </div>}
           {settings}
-          {verify && <div className="connection-buttons"><Button size="sm" busy={checking === role} disabled={checking !== null} onClick={() => void recheck(role)}>Проверить интеграцию</Button></div>}
         </div>
       </Disclosure>
     </article>
@@ -174,7 +176,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
 
   return <>
     {scope !== 'agents' && <section className="settings-section connection-service" id="set-connections-services" data-search="OneWork SourceControl трекер задачи пулл-реквесты">
-      <h2 className={scope === 'services' ? 'sr-only' : undefined}>Задачи и PR</h2>
+      <h2>Подключения приложения</h2>
       <div className="settings-service-list">
         {service('tasks', 'Импорт задач и синхронизация статусов.', tasksEnabled, tasks)}
         {service('pr', 'Диффы, ревью и слияние пулл-реквестов.', prEnabled, pr)}
@@ -183,12 +185,16 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     {scope !== 'services' && <section className="settings-section connection-service" data-search="инструменты разработчика GigaCode подключения" id="set-mcp">
       <h2 className="sr-only">MCP агента {agentLabel}</h2>
       {onOpenGlobalMcp ? <div className="mcp-scope-note">
-        <p>Доступ в выбранном проекте показан для справки. Переопределения для проекта здесь недоступны.</p>
+        <p>Настройки проекта читаются из .gigacode/settings.json.</p>
         <Button size="sm" variant="ghost" onClick={onOpenGlobalMcp}>К глобальным настройкам MCP</Button>
-      </div> : <p className="set-note">«Чаты» — доступ выбранного профиля во всех проектах. «Команда» — доступ исполнителей.</p>}
+      </div> : null}
       {errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
         <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>}
-      <McpAccessTable entries={entries ?? []} access={access} refreshing={!!refreshing || pending.has('list')}
+      <McpAccessTable help={<SettingHelp label="Доступ к MCP">
+        <p>«Чаты» разрешает подключение профилю. «Исполнители» управляет доступом его команды.</p>
+        <p data-testid="mcp-servers-from">{from?.path ? <>Файл GigaCode <code>{from.path}</code>. Перезапустите Harness после изменения файла.</>
+          : 'Список собран из настроек Harness и GigaCode.'}</p>
+      </SettingHelp>} entries={entries ?? []} access={access} refreshing={!!refreshing || pending.has('list')}
         refresh={() => { refreshCatalog?.(); void run('list', reload) }}
         add={supported && !onOpenGlobalMcp ? () => setEditor({ kind: 'add' }) : undefined}
         details={entry => {
@@ -208,13 +214,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
             {server && !onOpenGlobalMcp && options(server)}
           </div>
         }} />
-      {(from || supported) && <Disclosure className="connection-source" summary="Источник списка" open={searching || undefined}>
-        <p className="set-note" data-testid="mcp-servers-from">{from?.path
-          ? <>Настройки GigaCode: <span className="mono">{from.path}</span>. Изменения в файле вступят в силу после перезапуска Harness.</>
-          : 'Список формируется из локальной конфигурации Harness и серверов, обнаруженных при запуске GigaCode.'}
-          {from?.error && <> <span className="field-error">Файл не читается: {from.error}</span></>}
-        </p>
-      </Disclosure>}
+      {from?.error && <span className="field-error" role="alert">Файл не читается. {from.error}</span>}
     </section>}
     {editor && createPortal(<ConnectionEditor editor={editor} credentialsWritable={credentialsWritable} onClose={() => setEditor(null)} onSaved={refresh} />, document.body)}
   </>

@@ -88,12 +88,18 @@ async function prompt(text) {
     while (!cancelled && !fs.existsSync(path.join(cwd, 'shell.end'))) await pause(25);
     return;
   }
-  if (!text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
+  const permission = text.endsWith('#steer-permission');
+  if (!permission && !text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
+  if (permission) emit({ jsonrpc: '2.0', id: 'grant', method: 'session/request_permission', params: {
+    sessionId, toolCall: { toolCallId: 'write', title: 'write_file', kind: 'edit', rawInput: { path: 'example.txt' } },
+    options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+  } });
   append('operations.jsonl', 'A');
   const first = text.endsWith('#steer-wait')
     ? await tool('first', 'agent', { subagent_type: 'Explore', prompt: '#linger-child', description: 'Read the fixture' })
     : await tool('first', 'whoami', {});
   for (const message of first) append('operations.jsonl', message.text);
+  if (permission) await gate('permission.done');
   append('operations.jsonl', 'B');
   if (text.endsWith('#steer-wait')) return;
   const second = await tool('second', 'whoami', {});
@@ -107,6 +113,7 @@ if (mode === 'headless') {
   emit({ type: 'result', subtype: 'success', result: 'done' });
 } else createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
+  if (id === 'grant') return fs.writeFileSync(path.join(cwd, 'permission.done'), '');
   const reply = result => emit({ jsonrpc: '2.0', id, result });
   if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
   if (method === 'session/new' || method === 'session/load') {

@@ -279,7 +279,7 @@ test('choosing a fully accepted plan opens its result without a new turn', async
   ] }, headers);
   assert.equal(submit.status, 200, JSON.stringify(submit.body));
   await waitFor(async () => (await s.h.api('POST', '/api/agent/plan_status', {}, headers)).body?.settledAt);
-  await waitFor(async () => (await s.state()).sessions.some((chat) => chat.id === a.id && chat.turnCount >= 2 && !chat.queued && !chat.pid));
+  await waitFor(async () => (await s.state()).sessions.some((chat) => chat.id === a.id && chat.turnCount >= 2 && chat.status === 'idle' && !chat.turnClosing && !chat.queued && !chat.pid));
   const before = (await s.state()).sessions.find((chat) => chat.id === a.id).turnCount;
   old.mock.restore();
   const proposal = await s.h.api('POST', '/api/handoff', { input: continuation });

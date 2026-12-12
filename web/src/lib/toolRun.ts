@@ -162,6 +162,8 @@ export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', coun
     const n = count.get(k)!.size
     if (countsOnly) {
       if (k === 'read' || k === 'edit') return `${k === 'read' ? 'чтение' : 'правка'} ${n} ${plural(n, ['файла', 'файлов', 'файлов'])}`
+      if (k === 'shell') return `${n} ${plural(n, ['команда', 'команды', 'команд'])}`
+      if (k === 'agent') return `${n} ${plural(n, ['субагент', 'субагента', 'субагентов'])}`
       return `${n} ${plural(n, WORDS[k].noun)}`
     }
     return `${running ? WORDS[k].now : WORDS[k].past} ${n} ${plural(n, WORDS[k].noun)}`

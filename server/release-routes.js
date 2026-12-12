@@ -117,6 +117,43 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
     return { task, source, text: releaseUserText(source) };
   }
 
+  // On demand only. Branch names and cached PR observations are evidence, never authority.
+  async function inspectTargets(actor, args) {
+    const workspace_id = args.workspace_id ?? actor.workspaceId;
+    const source = latestReleaseUser(actor);
+    const input = {
+      workspace_id, source_message_id: source?.id,
+      ...(actor.taskId && { task_id: actor.taskId }),
+      ...(actor.routingId && { work_run_id: actor.routingId }),
+    };
+    const { task } = releaseProposalSource({ ...input, operation: 'implement' }, actor);
+    const repo = getWs(workspace_id);
+    const revision = releaseProposalRevision(task, actor);
+    const [heads, head] = await Promise.all([
+      targetBranchHeads(repo.path), git.resolveCommit(actor.atRoot ? repo.path : actor.cwd, 'HEAD'),
+    ]);
+    if (!head || revision !== releaseProposalRevision(releaseProposalSource({ ...input, operation: 'implement' }, actor).task, actor)) {
+      fail(409, 'Исходная ветка или задача изменились. Обновите список целей.');
+    }
+    const primary = releaseBase(task, workspace_id);
+    const query = args.target_query?.toLowerCase().trim() || '';
+    const branches = new Set();
+    for (const ref of heads.keys()) {
+      const prefix = ref.startsWith('refs/heads/') ? 'refs/heads/' : 'refs/remotes/origin/';
+      const name = ref.slice(prefix.length);
+      if (name.toLowerCase().includes(query)) branches.add(name);
+    }
+    return {
+      proposalBase: { ...input, expected_head: head, expected_revision: revision, primary },
+      targets: task?.targets ?? [], publicationRequested: task?.publishTargets ?? [],
+      excluded: task?.publishExclusions ?? [],
+      branches: [...branches].slice(0, 40), matchingCount: branches.size,
+      previous: (task?.ports ?? []).filter(p => !p.workspaceId || p.workspaceId === workspace_id)
+        .slice(0, 16).map(p => ({ target: p.target, state: p.status, pr: p.pr?.state ?? null })),
+      primaryPr: task?.pr?.state ?? null,
+    };
+  }
+
   async function releaseProposalHeads(task, actor, args, targets) {
     const ws = getWs(args.workspace_id);
     const cwd = actor.atRoot ? ws.path : actor.cwd;
@@ -324,6 +361,6 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
 
   return {
     planReleases, targetsOf, gitRepos, releasePatch, targetNotes, askRelease, startReleaseTask,
-    releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets,
+    releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets, inspectTargets,
   };
 }

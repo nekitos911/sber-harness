@@ -49,6 +49,27 @@ test('first-event timeout kills a silent agent', async () => {
   assert.ok(Date.now() - t0 < 8000);
 });
 
+test('a failed stderr open releases the stdout descriptor before returning', async t => {
+  const paths = files();
+  let fd, released = false;
+  const open = fs.openSync;
+  const close = fs.closeSync;
+  t.mock.method(fs, 'closeSync', descriptor => {
+    close(descriptor);
+    if (descriptor === fd) released = true;
+  });
+  t.mock.method(fs, 'openSync', (...args) => {
+    const result = open(...args);
+    if (args[0] === paths.outFile) fd = result;
+    return result;
+  });
+  const handle = runTurn({ launcher, ctx: { prompt: 'x', session: {}, agentCfg: {} }, command: launcher.defaults.command,
+    cwd: dir, ...paths, errFile: path.join(dir, 'missing', 'stderr') });
+  assert.ok(Number.isInteger(fd));
+  assert.equal(released, true);
+  assert.match((await handle.done).error, /ENOENT/);
+});
+
 test('crash reports exit code and stderr', async () => {
   const { res } = await turn('#crash').done;
   assert.equal(res.code, 1);

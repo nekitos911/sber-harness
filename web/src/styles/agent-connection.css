@@ -1,0 +1,36 @@
+.settings-body .agent-connection {
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.agent-connection .status-head, .agent-path-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+}
+.agent-connection .status-head strong { font-weight: 600; overflow-wrap: anywhere; }
+.agent-help, .agent-problem {
+  color: var(--ink-2); font-size: var(--fs-md); line-height: 1.5; overflow-wrap: anywhere;
+}
+.agent-path { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.agent-path .field { grid-template-columns: minmax(0, 1fr); }
+.agent-path .input { min-height: 32px; }
+.agent-connection :is(.disclosure-toggle, summary) {
+  font-size: var(--fs-md); color: var(--ink-2); min-height: 26px; cursor: pointer;
+}
+.agent-connection :is(.disclosure-toggle, summary):hover { color: var(--ink); }
+.agent-connection .collapse[data-open="true"] > div { padding: 6px 4px; }
+.agent-connection .status-grid { overflow-wrap: anywhere; margin: 6px 0; }
+.agent-problem > span { color: var(--lamp-fail); }
+.agent-catalog-error { min-width: 0; max-width: 100%; }
+.agent-catalog-error summary { cursor: pointer; color: var(--ink-2); }
+.agent-diagnostic {
+  padding: 10px 12px; margin: 4px 0 8px; border-radius: var(--r-2);
+  background: var(--well); color: var(--ink-2); white-space: pre-wrap;
+  overflow-wrap: anywhere; max-height: 14em; overflow-y: auto; user-select: text;
+}
+@container (max-width: 470px) {
+  .agent-connection .status-head .grow { display: none; }
+  .agent-connection .status-head strong { flex: 1 1 calc(100% - 32px); }
+  .agent-connection .status-grid { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .agent-connection .status-grid dd + dt { margin-top: 6px; }
+  .agent-path-actions .btn { flex: 1 1 auto; height: auto; min-height: 30px; white-space: normal; }
+}

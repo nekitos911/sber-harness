@@ -236,7 +236,7 @@ export function normalize(o, state = {}) {
 
 // yargs/commander would read a prompt starting with "-" as a flag.
 const argPrompt = (p) => (p.startsWith('-') ? ` ${p}` : p);
-const fail = (message) => { throw Object.assign(new Error(message), { status: 400 }); };
+const fail = (message, errorCode) => { throw Object.assign(new Error(message), { status: 400, errorCode }); };
 const exists = (p) => !!p && fs.existsSync(p);
 // HARNESS_USER_SETTINGS: another file (tests: never the machine's own ~/.gigacode, whose mcp.excluded would leak in)
 const userSettingsFile = () => process.env.HARNESS_USER_SETTINGS || path.join(os.homedir(), '.gigacode', 'settings.json');
@@ -426,6 +426,15 @@ export function routedCoordinator(session) {
 }
 
 export function restrictedMcp(session, agentCfg) {
+  // A routed lead cannot edit a non-repository root. That filesystem boundary
+  // is independent of its own GigaCode profile's permitted MCP connections.
+  // Never borrow a worker's project settings, or relax plan/recovery scopes.
+  if (agentCfg?.launcher === 'gigacode' && routedCoordinator(session) && session.atRoot && !session.parentId &&
+      session.workRoute?.state === 'ready' && session.workRoute.executionMode !== 'plan' &&
+      ['default', 'auto-edit', 'auto', 'auto-full'].includes(session.delegatedApprovalMode) &&
+      session.approvalMode !== 'plan' && !session.investigationOnly && !session.acpRecovery &&
+      !session.reconciliation && !session.workflowVerifier && !session.sddParticipant &&
+      !session.plan && session.workflow?.intent !== 'draft-sdd') return false;
   return !!(session?.readOnly || session?.role === 'reviewer' || session?.plan?.access === 'read' ||
     session?.investigationOnly || session?.workflowVerifier || session?.sddParticipant || session?.workflow?.intent === 'draft-sdd' ||
     (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator')) ||
@@ -704,7 +713,7 @@ export function parseShim(shimPath, text) {
 export function resolveGigacode(agentCfg) {
   const { command } = gigacodeCommand(agentCfg);
   const shim = typeof command === 'string' ? locate(command) : null;
-  if (!shim) fail(`Лаунчер GigaCode не найден: ${JSON.stringify(command)}. Укажите agents.gigacode.command — путь к gigacode.cmd (Windows) или к исполняемому gigacode.`);
+  if (!shim) fail(`Лаунчер GigaCode не найден: ${JSON.stringify(command)}. Укажите agents.gigacode.command — путь к gigacode.cmd (Windows) или к исполняемому gigacode.`, 'AGENT_EXECUTABLE_NOT_FOUND');
   const explicit = !!(agentCfg.node || agentCfg.cliEntry);
   if (process.platform !== 'win32' && !explicit && !/\.(cmd|bat)$/i.test(shim)) {
     // POSIX: the launcher sets its own identity env and exit codes are honest: run it as is, same argv

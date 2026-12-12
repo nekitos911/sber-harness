@@ -27,10 +27,14 @@ test('managed #spawn starts two real workers and a confirmed native fork is stop
     await waitFor(async () => (await state()).find((s) => s.id === parent.id)?.harnessLink?.state === 'unavailable');
     await waitFor(async () => (await state()).find((s) => s.id === parent.id)?.delegationBlocked?.reason === 'builtin_tool');
     await waitFor(async () => (await state()).find((s) => s.id === parent.id)?.status === 'stopped');
-    assert.deepEqual((await state()).filter((s) => s.parentId === parent.id).map((s) => s.id), children.map((s) => s.id));
+    const fork = (await state()).find(s => s.id === parent.id + '~mock_native_fork');
+    assert.ok(fork?.virtual && fork.parentId === parent.id && fork.status === 'failed');
+    assert.deepEqual((await state()).filter((s) => s.parentId === parent.id && !s.virtual).map((s) => s.id), children.map((s) => s.id));
     await h.api('POST', '/api/sessions/' + parent.id + '/messages', { text: '#subagent' });
     await waitFor(async () => (await state()).find((s) => s.id === parent.id)?.delegationBlocked?.reason === 'builtin_child_stream');
-    assert.equal((await state()).filter((s) => s.parentId === parent.id).length, 2);
+    const rows = (await state()).filter(s => s.parentId === parent.id);
+    assert.equal(rows.filter(s => !s.virtual).length, 2);
+    assert.ok(rows.some(s => s.virtual && s.id === parent.id + '~call_agent_1'));
   } finally { await h.close(); }
 });
 

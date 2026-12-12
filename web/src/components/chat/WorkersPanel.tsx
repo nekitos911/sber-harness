@@ -1,5 +1,6 @@
+import { StopCommand, StopWorker } from './StopActivity'
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { ArrowLeft, ChevronUp, Clipboard, FolderGit2, SquareTerminal, Users, X } from 'lucide-react'
+import { ArrowLeft, ChevronUp, Clipboard, Folder, MessageSquare, FolderGit2, SquareTerminal, Users, X } from 'lucide-react'
 import { openSession, openWorktree, showPanel, useStore } from '../../store'
 import { PlanProgress } from '../PlanProgress'
 import { workerName, workerPlan } from '../../lib/workerName'
@@ -29,9 +30,10 @@ const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
 
 /** The right inspector keeps the history. These controls show current activity even when it is open. */
 export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionId: string }) {
-  const teamKey = useStore((state) => {
-    const { live, done } = dockRows(state.sessions, sessionId)
-    const own = state.sessions.find((s) => s.id === sessionId)
+  const sessions = useStore(s => s.sessions)
+  const { workers: allWorkers, family, sources, summary } = useMemo<Team>(() => {
+    const { live, done } = dockRows(sessions, sessionId)
+    const own = sessions.find((s) => s.id === sessionId)
     const workers = [...live, ...done.filter((s) => s.executionQueued || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
       .filter(({ s }) => !s.archived)
       .map(({ s, indent }) => ({ id: s.id, indent, state: workerActivityState(s), starting: s.phase === 'starting', queued: !!(s.executionQueued || s.startWait) }))
@@ -40,9 +42,8 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     const sources = [...(own && !own.archived ? [own] : []), ...family]
       .filter((s) => hasCurrentTurn(s) || s.bgShells?.length)
       .map((s) => s.id)
-    return JSON.stringify({ summary: teamProgress([...live.map(row => row.s), ...done], own?.orchestrationPlan).summary, workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources })
-  })
-  const { workers: allWorkers, family, sources, summary } = useMemo(() => JSON.parse(teamKey) as Team, [teamKey])
+    return { summary: teamProgress([...live.map(row => row.s), ...done], own?.orchestrationPlan).summary, workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources }
+  }, [sessions, sessionId])
   const connected = useStore((s) => s.conn === 'open')
   const owner = useStore(s => s.sessions.find(session => session.id === sessionId))
   const plan = owner?.orchestrationPlan
@@ -54,6 +55,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const sub = useStore((s) => s.subagents[sessionId]?.items ?? EMPTY_ITEMS)
   const internal = useMemo(() => standaloneRegistryAgents(sub, family).filter((a) => CURRENT_SUBAGENT.has(a.state)), [sub, family])
   const commandKey = useStore((s) => {
+    if (!sources.length) return '[]'
     const byId = new Map(s.sessions.map((session) => [session.id, session]))
     return JSON.stringify(sources.flatMap((id) => {
       const owner = byId.get(id)
@@ -78,7 +80,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const close = () => { setPanel(null); setSelected(null) }
   const toggle = (next: Panel) => { setPanel(panel === next ? null : next); setSelected(null); returnTo.current = null }
   const workerCount = workers.length + internal.length
-  const commandCount = commands.length || (selected ? 1 : 0)
+  const commandCount = commands.length
   const runningWorkers = connected ? workers.filter((w) => w.state === 'active').length + internal.filter(a => a.state === 'working').length : 0
   const waitingWorkers = workers.filter((w) => w.state === 'waiting').length + internal.filter((a) => ['waiting', 'blocked'].includes(a.state)).length
   const lostWorkers = workers.filter((w) => w.state === 'lost').length
@@ -97,7 +99,8 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
 
   useEffect(() => {
     if ((panel === 'workers' && !workerCount) || (panel === 'commands' && !commandCount)) setPanel(null)
-  }, [panel, workerCount, commandCount])
+    if (selected && !commands.some(c => c.owner === selected.owner && c.id === selected.id)) setSelected(null)
+  }, [panel, workerCount, commandCount, commands, selected])
 
   useLayoutEffect(() => {
     if (selected) {
@@ -111,10 +114,11 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   }, [selected])
 
   const onlyHelper = !plan && !internal.length && family.length === 1 ? family[0] : undefined
-  if (!plan && !commandCount && !workerCount && !summary && !onlyHelper) return null
+  const hasPlan = !!(plan?.nodes.length || owner?.planOpen?.some(step => step.trim()))
+  if (!hasPlan && !commandCount && !workerCount && !summary && !onlyHelper) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата">
-      {plan && <PlanProgress plan={plan} live title={owner?.title} />}
+      {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
       {onlyHelper && <SingleHelper id={onlyHelper.id} />}
       {!onlyHelper && workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
@@ -139,14 +143,14 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
         </Button>
       )}
       <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
-        placement="top-start" label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
+        placement="top-center" preferAbove label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
         <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}>
           {workers.map(({ id, indent }) => <AgentRow key={id} id={id} indent={indent} connected={connected} />)}
           {internal.map((agent) => <InternalRow key={agent.id} agent={agent} />)}
         </ul>
       </Popover>
       <Popover anchor={commandsButton} open={panel === 'commands' && commandCount > 0} onClose={close}
-        placement="top-start" label={selected ? 'Команда' : 'Фоновые команды'} className="chat-activity-pop">
+        placement="top-center" preferAbove label={selected ? 'Команда' : 'Фоновые команды'} className="chat-activity-pop">
         <div id={`${baseId}-commands`}>
           {selected ? <CommandView command={selected} backButton={backButton}
             running={connected && commands.some((c) => rowId(c) === rowId(selected) && backgroundActivityRunning(c, activityNow))}
@@ -166,10 +170,10 @@ function SingleHelper({ id }: { id: string }) {
   const plan = useStore(st => workerPlan(session, st.sessions))
   if (!session) return null
   const name = workerName(session, plan)
-  return <Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<StatusIcon session={session} />}
+  return <><Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<StatusIcon session={session} />}
     aria-label={`Открыть чат «${name.primary}»`} onClick={() => openSession(id)} tip={session.worktreePath || session.cwd}>
     <span>{name.primary}</span><span className="muted">{session.virtual ? 'Наблюдение' : ROLE[session.role]} · {statusText(session)}</span>
-  </Button>
+  </Button><StopWorker session={session} /></>
 }
 
 function useCommandClock(commands: Owner[]) {
@@ -225,14 +229,14 @@ function AgentRowView({ session: s, indent, connected }: { session: Session; ind
         {icon}
         <span className="chat-activity-text">
           <strong className="ellipsis" data-tip={title} data-tip-trunc>{title}</strong>
-          <span className="chat-activity-meta">
-            {s.role && <span>{ROLE[s.role]}</span>}
-            <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
+          <span className="chat-activity-meta worker-meta">
             <span className="ellipsis" data-tip={status} data-tip-trunc>{status}</span>
+            <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
             {tree && <span className="ellipsis" data-tip={tree}>{basename(tree)}</span>}
           </span>
         </span>
       </button>
+      <StopWorker session={s} />
       {tree && <IconButton size="sm" label={`Открыть рабочее дерево «${title}»`} data-tip={tree} icon={<FolderGit2 />} onClick={() => openWorktree(tree)} />}
     </li>
   )
@@ -278,6 +282,7 @@ function CommandRow({ id, command, running, select }: { id: string; command: Own
           <span className="chat-activity-meta"><span className="ellipsis" data-tip={source} data-tip-trunc>{source}</span><span>{status}</span></span>
         </span>
       </button>
+      <StopCommand owner={command.owner} id={command.id} compact />
     </li>
   )
 }
@@ -299,27 +304,30 @@ function CommandView({ command, backButton, running, back, close }: {
   return (
     <section className="chat-command">
       <header className="chat-command-head">
-        <button type="button" ref={backButton} className="btn btn-ghost btn-sm" aria-label="К списку команд" onClick={back}><ArrowLeft aria-hidden />К списку</button>
-        <h3>Команда</h3>
+        <button type="button" ref={backButton} className="icon-btn icon-btn-sm" aria-label="К списку команд" data-tip="К списку команд" onClick={back}><ArrowLeft aria-hidden /></button>
+        <h3>Фоновая команда</h3>
         <IconButton size="sm" label="Закрыть" icon={<X />} onClick={close} />
       </header>
-      {owner ? <button type="button" className="link-file chat-command-source" onClick={() => {
+      <div className="chat-command-links">
+      {owner ? <button type="button" className="link-file chat-command-source" title="Открыть исходный чат" onClick={() => {
         openSession(owner.id)
         requestAnimationFrame(() => gotoMessage(owner.id, command.id))
         close()
-      }}>{source}</button> : <p className="muted chat-command-source">{source}</p>}
-      {owner?.cwd && <p className="muted chat-command-source">Папка чата · <code>{owner.cwd}</code></p>}
+      }}><MessageSquare aria-hidden /><span className="ellipsis">{source}</span></button> : <p className="muted chat-command-source">{source}</p>}
+      {owner?.cwd && <button type="button" className="chat-command-source" data-tip={owner.cwd + '\nКопировать путь'} onClick={() => copy(owner.cwd, 'путь')}>
+        <Folder aria-hidden /><span className="ellipsis">{basename(owner.cwd)}</span></button>}
+      </div>
       {details?.invocation ? (
         <div className="chat-command-argv">
           {details.kind === 'argv' && <span className="muted">Аргументы запуска</span>}
           <pre tabIndex={0} aria-label="Запуск команды">{safeToolText(details.invocation)}</pre>
-          <Button size="sm" variant="ghost" icon={<Clipboard aria-hidden />} onClick={() => copy(safeToolText(details.invocation), 'команда')}>Копировать</Button>
+          <IconButton size="sm" label="Копировать команду" icon={<Clipboard />} onClick={() => copy(safeToolText(details.invocation), 'команда')} />
         </div>
       ) : <p className="muted">Точный запуск неизвестен.</p>}
       <div className="chat-command-info muted">
-        <span>{status === 'completed' ? (exitCode == null || exitCode === 0 ? 'Завершена' : 'Завершена с ошибкой') : status === 'failed' ? 'Ошибка' : status === 'cancelled' ? 'Отменена'
+        <span>{status === 'completed' ? (exitCode == null || exitCode === 0 ? 'Завершена' : 'Завершена с ошибкой') : status === 'failed' ? 'Ошибка' : status === 'cancelled' ? 'Остановлена'
           : status === 'lost' ? 'Процесс потерян' : running ? 'Выполняется' : 'Состояние не подтверждено'}</span>
-        {started != null && Number.isFinite(started) && <span>Запуск: {fullTime(started)}</span>}
+        {started != null && Number.isFinite(started) && <span title={fullTime(started)}>Запуск в {new Date(started).toLocaleTimeString('ru-RU')}</span>}
         {started != null && ended != null && Number.isFinite(ended - started) && ended >= started && <span>Длительность: {clock(ended - started)}</span>}
         {exitCode != null && Number.isFinite(exitCode) && <span>Код выхода: {exitCode}</span>}
       </div>
@@ -327,6 +335,7 @@ function CommandView({ command, backButton, running, back, close }: {
         <strong>Последние строки вывода</strong>
         <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{safeToolText(details.output)}</pre>
       </div> : <p className="muted">Вывода пока нет.</p>}
+      <StopCommand owner={command.owner} id={command.id} />
     </section>
   )
 }

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
+import { createStore } from '../server/store.js';
 import { CODE_ROOT } from '../server/config.js';
 import { interruptReason } from '../server/sessions.js';
 import { killTree, isAlive } from '../server/runner.js';
@@ -267,5 +268,78 @@ test('a failed inspection leaves the next message queued for manual verification
     assert.equal((await h.api('POST', '/api/recovery/confirm', { sessionId: id, revision: pending.reconciliationRevision, confirmed: true })).status, 200);
     await waitFor(async () => { const s = await session(); return s.status === 'idle' && !s.turnClosing && s.turnCount === 2; });
     assert.equal((await h.messages(id)).filter(m => m.clientMessageId === 'after-failed-check').length, 1);
+  } finally { await h.srv.close(); }
+});
+
+test('manual early retry consumes one scheduled attempt and cannot replay its timer', async () => {
+  const h = await harness(path.join(root, 'retry-now'));
+  try {
+    const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+    const status = async () => (await h.state()).sessions.find(s => s.id === id);
+    const clientMessageId = 'manual-retry-now';
+    await h.api('POST', '/api/sessions/' + id + '/messages', { text: '#busy immediate 2 работа', clientMessageId });
+    const due = await waitFor(async () => (await status()).startRetryAt);
+    const retry = expectedRetryAt => h.api('POST', '/api/sessions/' + id + '/revive', { expectedRetryAt });
+    assert.equal((await retry(due + 1)).status, 409);
+    assert.equal((await retry(due)).status, 200);
+    assert.equal((await retry(due)).status, 409);
+    const next = await waitFor(async () => { const s = await status(); return s.startRetryCount === 2 && s.startRetryAt; });
+    assert.equal((await retry(next)).status, 200);
+    await waitFor(async () => (await h.messages(id)).some(m => m.kind === 'assistant'));
+    assert.equal((await h.messages(id)).filter(m => m.clientMessageId === clientMessageId).length, 1);
+  } finally { await h.srv.close(); }
+});
+
+test('confirmation of an empty queue can resume exactly once without replaying the interrupted message', async () => {
+  const data = path.join(root, 'confirm-and-resume');
+  let h = await harness(data);
+  const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+  await h.srv.close();
+  const file = path.join(data, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(db.sessions.find(s => s.id === id), { startBlocked: 'reconciliation', investigationOnly: true,
+    reconciliation: { id: 'checked', investigationOnly: false }, status: 'idle' });
+  fs.writeFileSync(file, JSON.stringify(db));
+  h = await harness(data);
+  try {
+    const { reconciliationRevision: revision } = (await h.state()).sessions.find(s => s.id === id);
+    const confirm = () => h.api('POST', '/api/recovery/confirm', { sessionId: id, revision, confirmed: true, continueWork: true });
+    assert.deepEqual((await Promise.all([confirm(), confirm()])).map(r => r.status).sort(), [200, 409]);
+    await waitFor(async () => (await h.messages(id)).some(m => m.kind === 'assistant'));
+    assert.equal((await h.messages(id)).filter(m => m.kind === 'user' && m.text.includes('результат проверен пользователем')).length, 1);
+  } finally { await h.srv.close(); }
+});
+
+test('legacy restart on a local question resumes directly, but a write in the same turn stays fenced', async () => {
+  const data = path.join(root, 'ask-only-legacy');
+  let h = await harness(data);
+  const create = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd })).body.id;
+  const ids = [await create(), await create()];
+  await h.srv.close();
+  const store = createStore(data);
+  try {
+    for (const id of ids) {
+      const session = store.db.sessions.find(s => s.id === id);
+      Object.assign(session, { turnCount: 1, status: 'error', interrupted: {
+        at: Date.now() - 15000, reason: 'unknown_result', lastActivity: 'harness.ask {"question":"Какой сервис?"}',
+      } });
+      const add = (kind, fields) => store.putMessage(id, { id: id + '-' + store.messages(id).length, kind,
+        sessionId: id, turn: 1, at: Date.now() - 16000, text: '', ...fields });
+      add('user', { from: 'user', text: 'Уточни название сервиса', deliveryState: 'unknown_delivery' });
+      add('question', { text: 'Какой сервис?', question: { answered: true } });
+      if (id === ids[1]) add('tool', { tool: { name: 'write_file', status: 'ok' } });
+      add('tool', { tool: { name: 'harness.ask', status: 'error' } });
+      store.commitTranscript(id);
+    }
+    store.commitDb();
+  } finally { store.close(); }
+  h = await harness(data);
+  try {
+    const list = (await h.api('GET', '/api/recovery')).body.sessions;
+    assert.equal(list.find(x => x.id === ids[0]).reason, 'harness_restart');
+    assert.equal(list.find(x => x.id === ids[1]).reason, 'unknown_result');
+    assert.deepEqual((await h.api('POST', '/api/recovery/resume', { sessionIds: [ids[0]] })).body.resumed, [ids[0]]);
+    await waitFor(async () => (await h.state()).sessions.some(x => x.id === ids[0] && x.turnCount === 2 && x.status === 'idle'));
+    assert.equal((await h.state()).sessions.find(x => x.id === ids[0]).startBlocked ?? null, null);
   } finally { await h.srv.close(); }
 });

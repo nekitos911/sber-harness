@@ -1,6 +1,46 @@
 // Run: node --test web/src/lib/sidebarPrefs.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { byProject, chatHidden, containingKey, hiddenProjectIds } from './sidebarPrefs.ts'
+
+test('выбор проектов учитывает отдельные исключения и общий переключатель папок', () => {
+  const projects = [{ id: 'a', isGit: true }, { id: 'b', isGit: false }, { id: 'c', isGit: true, kind: 'folder' }]
+  const p = { ...DEFAULT_PREFS, hiddenProjects: ['a'], folders: false }
+  assert.deepEqual([...hiddenProjectIds(projects, p)], ['a', 'b', 'c'])
+  assert.deepEqual([...hiddenProjectIds(projects, { ...p, folders: true })], ['a'])
+  assert.equal(hiddenProjectIds(projects, DEFAULT_PREFS).size, 0)
+})
+
+test('фильтры не скрывают открытый чат, вопрос, разрешение или результат для проверки', () => {
+  const p = { ...DEFAULT_PREFS, showCli: false, runningOnly: true, chatsMaxAgeDays: 1 }
+  const chat = { origin: 'cli', status: 'idle', lastActivityAt: 1 }
+  const now = 3 * 86400000
+  assert.equal(chatHidden(p, chat, now, false, false, false), true)
+  assert.equal(chatHidden(p, chat, now, true, false, false), false)
+  assert.equal(chatHidden(p, { ...chat, openQuestionCount: 1 }, now, false, false, false), false)
+  assert.equal(chatHidden(p, { ...chat, waitingFor: 'permission' }, now, false, false, false), false)
+  assert.equal(chatHidden({ ...p, showCli: true }, chat, now, false, false, true), false)
+  assert.equal(chatHidden({ ...DEFAULT_PREFS, chatsMaxAgeDays: 1 }, chat, now, false, true, false), false)
+  assert.equal(hidesSomething({ ...DEFAULT_PREFS, runningOnly: true }), true)
+})
+
+test('вложенные проекты, фильтр и сортировка по активности на 1000 проектах', () => {
+  const projects = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), name: 'repo-' + i }))
+  const paths = new Map(projects.map(p => ['d:/repo/' + p.id, p.id]))
+  paths.set('d:/repo/7/nested', 'child')
+  assert.equal(containingKey('d:/repo/7/nested/src', paths), 'd:/repo/7/nested')
+  assert.equal(containingKey('d:/repo/70x', paths), null)
+  const chats = Array.from({ length: 10000 }, (_, i) => ({ cwd: 'd:/repo/' + i % 1000 + '/src', status: i < 5000 ? 'running' : 'idle', lastActivityAt: i }))
+  const prefs = { ...DEFAULT_PREFS, runningOnly: true, order: 'activity' as const }
+  const indexed = byProject(chats.filter(c => !chatHidden(prefs, c, 0, false, false, c.status === 'running')),
+    c => paths.get(containingKey(c.cwd, paths)!) ?? null)
+  assert.equal(indexed.size, 1000)
+  assert.equal(indexed.get('7')?.length, 5)
+  let calls = 0
+  const sorted = orderProjects(projects, prefs, p => { calls++; return indexed.get(p.id)!.at(-1)!.lastActivityAt })
+  assert.equal(calls, projects.length)
+  assert.equal(sorted[0].id, '999')
+})
 import { DEFAULT_PREFS, compareChats, compareRows, filteredOut, hidesSomething, isDefault, keepOrder, loadPrefs, matchesProject, moveTo, orderProjects, prGroup, staleChat, statusGroup, turnStarts } from './sidebarPrefs.ts'
 
 const wt = { main: false, detached: false, sleeping: false, createdBy: 'user', empty: false }

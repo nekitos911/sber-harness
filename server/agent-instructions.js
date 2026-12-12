@@ -5,7 +5,8 @@ export const TEMP_FILES = 'Временные логи, архивы и резу
 const COMMON = 'Сохрани исходную цель и ограничения пользователя. Сначала сверь факты, правила проекта и уже выполненную работу. Выбери минимальное достаточное изменение в существующей архитектуре. Береги чужие правки. Свяжи фактическое поведение с требованиями. При расхождении установи причину, исправь её и повтори затронутую проверку. При блокировке укажи причину и сохрани результат.';
 const SEARCH = 'Инструменты Harness ищи через tool_search «harness».';
 const DISCOVERY = SEARCH + ' Проверь inspect_context(include_facilities:true) для нужного workspace_id. Профиль выбирай по точному имени. Если tool_search пуст, передай в mcp_query имя сервера или инструмента. Для observedTools запроси схему по точному имени. Разрешённый маршрут и состояние подключения доступны в facilities без чтения личных конфигов. При известном отказе сохрани factId: повторная диагностика нужна только после изменения прав, назначения или состояния подключения. Для исправленной схемы вызова проверь arguments; неизвестный результат сначала сверь.';
-const PREVIEW = 'Перед назначением исполнителя проверь facilities в целевом workspace_id с role, profile при наличии и read_only. Отдельно сверь права текущего чата и допущенного исполнителя. Сверь аргументы со схемой. Для MCP и REST сверь ответ с требованиями, включая предупреждения и ошибки каждого элемента. Разбери их влияние в отчёте. Для обязательного результата укажи requiredMcp с точным инструментом и expect по схеме ответа. Для чтения или валидации используй mcp_search → mcp_describe → mcp_call. Для отложенного нативного подключения укажи requiredMcp в плане либо запроси mcp_enable. Обращайся за расширением прав только при подтверждённом запрете и отсутствии разрешённого маршрута.';
+const PREVIEW = 'Перед назначением исполнителя проверь facilities в целевом workspace_id с role, profile при наличии и read_only. Отдельно сверь права текущего чата и допущенного исполнителя. Сверь аргументы со схемой. Для MCP и REST сверь ответ с требованиями, включая предупреждения и ошибки каждого элемента. Разбери их влияние в отчёте. Для обязательного результата укажи requiredMcp с точным инструментом и expect по схеме ответа. Для прямого MCP найди инструмент через tool_search, для операции Harness используй mcp_search → mcp_describe → mcp_call. Если сервера нет в общей папке, проверь профиль исполнителя в целевом проекте. Для отложенного нативного подключения укажи requiredMcp в плане либо запроси mcp_enable. Обращайся за расширением прав только при подтверждённом запрете и отсутствии разрешённого маршрута.';
+const REUSE = 'При уточнении сначала найди владельца по plan_status или worker_list, сверь цель и дерево через worker_inspect. Передай ему только относящиеся к его работе детали через send_message, проверь квитанцию. Изменения критериев в плане оформляй через revise_plan. Не назначай ту же работу повторно.';
 const TEAM = 'В начале задания проверь inspect_context.team и адресованные contracts. Для точного снимка соседа вызови worktree_peers(scope="team", session_id). planned — назначенные пути, granted — выданная резервация, git — наблюдение дерева, accepted — принятый результат. Передай вопрос о совместимости через send_message(subtype="contract_proposal", to="parent") с ревизией, видом вопроса, свидетельством и ID производителей и потребителей. Подтверждает координатор через contract_confirmation. Для чтения у соседа используй read_request с его ID и plan_revision. На адресный вопрос отвечай через answer_question.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
@@ -42,7 +43,7 @@ const executionPreference = {
 const autonomyPreference = {
   consult: 'Сверяй существенные неделегированные решения с пользователем.',
   independent: 'Технические решения принимай в пределах задачи. Обращайся к пользователю при критическом блокере или отсутствии разрешения.',
-  no_questions: 'Разрешай технические вопросы по доказательствам команды. Существенное противоречие сохрани как блокер и продолжай независимую работу.',
+  no_questions: 'Разрешай технические вопросы по доказательствам команды. Не додумывай требования. Если только пользователь может решить, сохрани недостающее решение через ask(blocking:true) без ожидания. Выполни независимые шаги, укажи сделанное и что зависит от ответа, заверши ход без worker_done(done).',
 };
 const AUTONOMY_SOURCE = 'Если пользователь дал явную инструкцию о смене самостоятельности, проверь текущий режим. При необходимости передай autonomy_propose с ID исходного сообщения и точной инструкцией. Цитаты и обсуждение сами режим не меняют.';
 
@@ -65,7 +66,7 @@ export function buildAgentInstructions(s, ctx) {
     ctx.route.assessmentPending && 'Один раз оцени объём через assess_work: answer, local_edit или independent_parts. Затем используй обычный допуск плана.',
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
     'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Для реализации подтверди репозиторий через workspace_list и inspect_context. Один writer достаточен для одного локального изменения. Узлы запускает submit_plan, действующий план меняет revise_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
-    TEAM, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
+    TEAM, REUSE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
     preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
   const readonly = s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
@@ -78,7 +79,7 @@ export function buildAgentInstructions(s, ctx) {
   const autonomy = ctx.native || protocol && ctx.autonomy !== 'independent' ? autonomyPreference[ctx.autonomy] : null;
   return [protocol, preference, autonomy, autonomy && ctx.autonomyProposal && AUTONOMY_SOURCE,
     ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
-    ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
+    s.role === 'coordinator' && REUSE, ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
 }
 
 /** A resumed attempt has pinned identities and digests, without the original CLI text. */

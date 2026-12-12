@@ -96,6 +96,14 @@ test('a stale includeDirs entry of the caller never breaks worker_start (no orph
   const worker = (await h.api('GET', '/api/state')).body.sessions.find((s) => s.taskId === task.id);
   assert.deepEqual((await session(coord.id)).includeDirs, [worker.cwd], 'the stale entry dropped, the child worktree added');
   await waitFor(async () => (await session(worker.id)).status !== 'running', { what: 'worker turn' });
+  // A stale includeDirs entry must not defeat the separate active-task guard.
+  const protectedTree = await h.api('DELETE', '/api/workspaces/' + ws.id + '/worktrees', { path: worker.cwd, force: true });
+  assert.equal(protectedTree.status, 409);
+  assert.match(protectedTree.body.error, /активной задачей/);
+  const completed = await h.api('POST', '/api/tasks/' + task.id + '/move', { status: 'done' });
+  assert.equal(completed.status, 200, completed.body.error);
+  await waitFor(async () => (await Promise.all([session(worker.id), session(coord.id)])).every(s =>
+    s.status !== 'running' && !s.pid && !s.turnClosing && !s.queued), { what: 'coordinator consumed worker result' });
   // stale again at removal time: the caller's includeDirs are still cleaned up
   const extra2 = path.join(root, 'ещё папка');
   fs.mkdirSync(extra2);

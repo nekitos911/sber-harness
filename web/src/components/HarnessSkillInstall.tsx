@@ -26,7 +26,7 @@ export function HarnessSkillInstall({ id }: { id: string }) {
     <strong data-tip="harness-orchestration">Оркестрация Harness</strong>
     <span role="status">{state === 'installed' ? <><CircleCheck className="ok" aria-hidden /> Установлен</>
       : state === 'different' ? <><TriangleAlert aria-hidden /> Установлена другая версия</>
-      : state === 'missing' ? 'Не установлен' : meta === undefined ? 'Проверяем…' : 'Статус недоступен'}</span>
+      : state === 'missing' ? 'Не установлен. Агенту недоступна инструкция по координации исполнителей.' : meta === undefined ? 'Проверяем…' : 'Статус недоступен'}</span>
     {supported && state === 'missing' && <Button size="sm" busy={busy} onClick={() => void install()}>Установить harness-orchestration</Button>}
     {supported && state === 'different' && (!confirm
       ? <Button size="sm" onClick={() => setConfirm(true)}>Обновить навык</Button>

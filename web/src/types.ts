@@ -179,6 +179,9 @@ export interface ResumeChoice {
 }
 
 export interface Session {
+  shellProfile?: string
+  planOpen?: string[]
+  deferredQuestionCount?: number
   ownership?: { state: 'harness' | 'external_active' | 'external_idle' | 'unknown' | 'handoff'; provider: string;
     externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
   routingId?: string | null
@@ -247,6 +250,7 @@ export interface Session {
   startRetryCount?: number
   reconciliationRevision?: string
   startBlocked?: string | null
+  startRetryNotBefore?: number | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
   lastEventAt?: number | null // last stdout event of the current turn (newer servers)
@@ -301,7 +305,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   preview: string
@@ -342,6 +346,7 @@ export interface BackgroundShell {
   startedAt: number
   endedAt?: number
   goneAt?: number | null // the watcher has not confirmed how the process ended
+  canStop?: boolean
   verifiedAt?: number | null // watchdog saw a live PID and an explicit running status
   tail: string // the last lines of its output
 }
@@ -361,7 +366,12 @@ export interface AgentMessage {
   status?: string
 }
 
+export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: number; text: string }
+
 export interface Message {
+  errorCode?: string
+  attemptId?: string
+  reply?: MessageReply
   planTasks?: { id: string; title: string }[]
   systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission'
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
@@ -386,7 +396,7 @@ export interface Message {
   runInfo?: { cliMode: string | null; sandbox?: string | null }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; source?: string; optional?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
+  question?: { id: string; source?: string; optional?: boolean; deferredUser?: boolean; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
   permission?: { id: string; tool: string; name?: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; resolvedAt?: number; resolvedBy?: string; answered?: boolean; pattern?: string | null } | null
 }
 
@@ -541,7 +551,12 @@ export interface RuntimeResources {
   freeBytes: number
   harness: ResourceUsage
   agents: ResourceUsage
-  groups: (ResourceUsage & { project: string | null; worktree: string | null })[]
+  terminals: ResourceUsage
+  groups: (ResourceUsage & {
+    project: string | null
+    worktree: string | null
+    sessions: (ResourceUsage & { id: string; kind: 'chat' | 'terminal' })[]
+  })[]
   accounted: ResourceProcess[]
   workers: { used: number; limit: number }
   acp: { provider: string; loaded: number; limit: number; warm: number }[]
@@ -561,7 +576,10 @@ export interface ExecutionBudget {
   waitingForMemory: number
 }
 
+export type ShellProfile = { id: string; label: string }
+
 export interface AppState {
+  demo?: boolean
   executionBudget?: ExecutionBudget
   defaultProjectsDir?: string
   cursor?: number
@@ -571,7 +589,7 @@ export interface AppState {
   notifications: Notification[]
   agents: AgentInfo[]
   defaultAgent?: string
-  shell: { command: string }
+  shell: { command: string; profiles?: ShellProfile[] }
   integrations: Integrations
   features?: string[] // optional API groups this server implements (absent on old servers: none)
   recentFolders?: string[] // last folders chats ran in (feature folders)
@@ -711,7 +729,7 @@ export interface Settings {
     via?: 'agent' | 'harness' // commit / push / PR through the agent (its hooks and skills run) or git from the harness
   }
   tasks: { refreshSec: number }
-  orchestration?: { strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
+  orchestration?: { defaultAutonomy?: NonNullable<Session['autonomy']>; strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
     reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings
   integrations?: {

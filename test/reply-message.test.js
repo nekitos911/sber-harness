@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import fs from 'node:fs';
+import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
+import { steerInput } from '../server/steer.js';
+
+test('thread reply quotes the chosen message in the same chat and preserves the original user request', async t => {
+  const cwd = tmpDir('reply-');
+  const log = path.join(cwd, 'argv.jsonl');
+  const h = await startTestServer({ agents: { mock: { env: { MOCK_AGENT_ARGV_FILE: log } } } });
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  const create = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd })).body.id;
+  const id = await create();
+  const url = '/api/sessions/' + id + '/messages';
+  const post = data => h.api('POST', url, data);
+  const idle = async n => waitFor(async () => {
+    const s = (await h.api('GET', '/api/state')).body.sessions.find(x => x.id === id);
+    return s.turnCount === n && s.status === 'idle' && !s.turnClosing;
+  });
+  await post({ text: 'Прочитай проект' });
+  await idle(1);
+  const history = (await h.api('GET', url)).body;
+  const source = history.find(m => m.kind === 'assistant' && m.text);
+  const input = { text: 'Поясни этот вариант', clientMessageId: 'reply-0001', replyTo: source.id };
+  assert.equal((await h.api('POST', '/api/sessions/' + await create() + '/messages', input)).status, 409);
+  const own = history.find(m => m.kind === 'user');
+  assert.equal((await post({ ...input, text: '/compress' })).status, 400);
+  const sent = await post(input);
+  assert.equal(sent.status, 200);
+  await idle(2);
+  assert.equal((await post(input)).body.receipt.id, sent.body.receipt.id);
+  assert.equal((await post({ ...input, replyTo: undefined })).status, 409);
+  const replies = (await h.api('GET', url)).body.filter(m => m.reply);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].text, input.text);
+  assert.equal(replies[0].reply.id, source.id);
+  assert.deepEqual(steerInput(replies[0]).replyTo, replies[0].reply);
+  assert.equal(replies[0].reply.author, 'assistant');
+  assert.equal((await post({ ...input, replyTo: own.id, clientMessageId: 'reply-0002' })).status, 200);
+  await idle(3);
+  const ownReply = (await h.api('GET', url)).body.find(m => m.reply?.id === own.id);
+  assert.equal(ownReply.reply.author, 'user');
+  assert.equal(ownReply.reply.text, own.text);
+  const runs = fs.readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l).argv).map(argv => argv[argv.indexOf('-p') + 1]);
+  assert.equal(runs.filter(prompt => prompt.includes(input.text) && prompt.includes(source.id)).length, 1);
+});

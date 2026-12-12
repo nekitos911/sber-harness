@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { api, askAndWait, runAndWait } from '../mcp/harness-mcp.js';
 
 const argv = process.argv.slice(2);
@@ -334,9 +334,14 @@ if (/^#native-fork$/m.test(prompt)) {
   emit({ type: 'tool_use', tool_name: 'fork', tool_id: 'mock_native_fork', parameters: { prompt: 'native fallback' } });
   await sleep(500);
 }
-await say(resume ? `resumed ${sessionId}, turn ${turn}. ` : `Hello from mock agent, turn ${turn}. `);
+const demoUi = process.env.HARNESS_DEMO_UI === '1';
+const timedDemo = lines.map(line => /^#(longcmd|bgcmd)(?:\s+(\d{1,3}))?$/i.exec(line.trim())).find(Boolean)
+  || (demoUi && lines.some(line => line.trim() === '#bgshell') ? [null, 'bgcmd', '45'] : null);
+if (!demoUi) await say(resume ? `resumed ${sessionId}, turn ${turn}. ` : `Hello from mock agent, turn ${turn}. `);
+if (!demoUi || (!timedDemo && !prompt.includes('[harness] Фоновая команда'))) {
 emit({ type: 'tool_use', tool_name: 'read_file', tool_id: 'fake_1', parameters: { path: 'README.md' } });
 emit({ type: 'tool_result', tool_id: 'fake_1', status: 'success', output: '# fake file content' });
+}
 if (has(/#mcp-proof\b/)) {
   emit({ type: 'tool_use', tool_name: 'mcp__fixture__validate', tool_id: 'validation_1', parameters: {} });
   emit({ type: 'tool_result', tool_id: 'validation_1', status: 'success', output: '{"valid":true}' });
@@ -376,10 +381,40 @@ if (delivered) {
   await directives((prompt.match(/^\s*#(?:waitagent|cutagent|agentmcp|spawn|runwt|run)\s+\S+\s+.+$/gm) || []).map((l) => l.trim()));
 }
 {
+  // Timed demo commands never run the text supplied by the user. Each background
+  // job owns a status file so two concurrent chats cannot settle one another.
+  const demo = timedDemo;
+  if (demo) {
+    const background = demo[1].toLowerCase() === 'bgcmd';
+    const seconds = Math.max(1, Math.min(120, Number(demo[2] ?? 30)));
+    const id = 'mock_' + randomUUID().replaceAll('-', '');
+    const command = 'demo-test --seconds ' + seconds;
+    emit({ type: 'tool_use', tool_name: 'run_shell_command', tool_id: id, parameters: { command, run_in_background: background } });
+    if (background) {
+      const out = path.join(stateDir, id + '.output');
+      const status = path.join(stateDir, id + '.status');
+      fs.writeFileSync(out, 'Старт демо-проверки\n');
+      fs.writeFileSync(status, 'status: running\n');
+      const { fileURLToPath } = await import('node:url');
+      const child = spawn(process.execPath, [fileURLToPath(new URL('./mock-background.js', import.meta.url)), id, String(seconds)],
+        { stdio: 'ignore', detached: true, windowsHide: true, shell: false });
+      child.unref();
+      const output = fs.readFileSync(new URL('../test/fixtures/gigacode.background-shell.txt', import.meta.url), 'utf8')
+        .replace(/^id: .*/m, () => 'id: ' + id).replace(/^pid: .*/m, () => 'pid: ' + child.pid)
+        .replace(/^output file: .*/m, () => 'output file: ' + out).replace(/^status file: .*/m, () => 'status file: ' + status);
+      emit({ type: 'tool_result', tool_id: id, status: 'success', output });
+      // Allow the runtime to observe the live parent/child relationship before the CLI exits.
+      await sleep(process.platform === 'win32' ? 3500 : 800);
+    } else {
+      await sleep(seconds * 1000);
+      emit({ type: 'tool_result', tool_id: id, status: 'success', output: Array.from({ length: seconds }, (_, i) =>
+        'Проверка ' + (i + 1) + ' / ' + seconds).join('\n') + '\nГотово.' });
+    }
+  }
   // #bgshell [dead]: a shell command started in the background (the launch answer as GigaCode words it); its status
   // file says «running» and the test settles it. Its pid is the harness's (alive) — or one that is gone («dead»)
   const m = prompt.match(/#bgshell(?: (dead))?/);
-  if (m) {
+  if (m && !timedDemo) {
     const out = path.join(process.cwd(), 'shell-mock.output');
     const status = path.join(process.cwd(), 'shell-mock.status');
     fs.writeFileSync(out, '[INFO] Scanning for projects...\n[INFO] Tests run: 42, Failures: 0\n');
@@ -575,7 +610,9 @@ else if (done) {
 const hang = last(/#hang\s+(\d+)/g); // the caller's own work (a #hang inside a sub-agent's spec is the sub-agent's)
 if (hang && !ownWork) await sleep(Number(hang[1]));
 
-await say(' Done.');
+if (!demoUi) await say(' Done.');
+else if (timedDemo) await say(timedDemo[1].toLowerCase() === 'bgcmd' ? 'Проверка идёт в фоне. Можно продолжать чат.' : 'Проверка завершена.');
+else if (!prompt.includes('[harness] Фоновая команда') && !has(/#(?:slow|subagent|bigoutput|ask)\b/)) await say('Демоответ. Для работы с кодом выберите настроенного агента.');
 emit({ type: 'result', status: 'success', stats: { input_tokens: 10, output_tokens: 5, tool_calls: toolSeq + 1 } });
 // GigaCode lingers after result (MCP servers shutting down, chat recording, telemetry)
 if (has(/#linger\b/)) await sleep(20000);

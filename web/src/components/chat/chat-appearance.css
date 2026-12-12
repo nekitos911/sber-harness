@@ -1,0 +1,65 @@
+.chat[data-reading-width="comfortable"] { --chat-reading-width: 800px; }
+.chat[data-reading-width="wide"] { --chat-reading-width: 1120px; }
+.chat[data-reading-width="full"] { --chat-reading-width: none; }
+.chat > :is(.chat-scroll, .chat-bottom) > .chat-col { max-width: var(--chat-reading-width, 800px); }
+
+.chat .chat-scroll .chat-col {
+  --fs-md: var(--chat-text-size, 13px);
+  --fs-sm: max(11px, calc(var(--fs-md) - 1px));
+  font-size: var(--fs-md);
+}
+.chat .chat-scroll :is(.msg, .md, .technical-content) { font-size: var(--fs-md); }
+.chat .chat-scroll :is(.md-code pre, .thought-text, .tool-name, .tool-sum, .tool-run-text, .step-text) {
+  font-size: var(--fs-sm);
+}
+.chat .composer-field :is(.composer-input, .composer-ghost, .composer-mirror) {
+  font-size: var(--chat-text-size, 13px);
+}
+
+.popover.chat-appearance {
+  width: min(250px, calc(100vw - 16px));
+  padding: 5px;
+  font-size: var(--fs-md);
+}
+.chat-appearance-heading, .chat-appearance-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 31px;
+  padding: 5px 9px;
+}
+.chat-appearance-heading { color: var(--ink-3); font-size: var(--fs-sm); font-weight: 500; }
+.chat-appearance-heading output { margin-left: auto; color: var(--ink); }
+.chat-appearance-row {
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: start;
+}
+.chat-appearance-row svg { width: 15px; height: 15px; color: var(--ink-2); }
+.chat-appearance-row kbd {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font: inherit;
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
+}
+.chat-appearance-row[aria-disabled="true"] { color: var(--ink-3); cursor: default; }
+.chat-appearance-row:not([aria-disabled="true"]):hover { background: var(--deck-2); }
+.chat-appearance-row:active:not([aria-disabled="true"]) { background: var(--deck-3); }
+.chat-appearance-row:focus-visible, .chat-appearance-row:has(:focus-visible) {
+  outline: var(--control-focus-width) solid var(--focus);
+  outline-offset: -2px;
+}
+.chat-appearance fieldset { border: 0; min-width: 0; margin: 4px 0 0; padding: 0; }
+.chat-appearance legend { border-top: 1px solid var(--rule); padding-top: 9px; }
+.chat-appearance label { position: relative; }
+.chat-appearance-row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.chat-appearance-row input:not(:checked) + svg { visibility: hidden; }
+.chat-appearance-row input:checked + svg { color: var(--signal); }

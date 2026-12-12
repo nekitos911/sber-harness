@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { expandHome } from './config.js';
 import { killTree, spawnOptions } from './runner.js';
+import { limiter } from './execution-admission.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -172,14 +173,42 @@ export async function status(cwd, exclude = []) {
 const hasHead = async (cwd) => (await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], { ok: [0, 1, 128] })).code === 0;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const UNTRACKED_MAX = { files: 200, bytes: 1024 * 1024 };
+const diffSlot = limiter(4);
+const readSlot = limiter(8);
+
+// Probe HEAD only on failure. A real diff error must never become an empty change set.
+async function diffHead(cwd, args) {
+  try {
+    return (await git(cwd, ['diff', 'HEAD', ...args])).stdout;
+  } catch (error) {
+    if (error.status !== 400 || await hasHead(cwd)) throw error;
+    if (!await isRepo(cwd)) fail(400, 'В этой папке нет рабочего дерева Git.');
+    return null;
+  }
+}
+
+async function untrackedLines(abs) {
+  try {
+    if ((await fs.promises.stat(abs)).size > UNTRACKED_MAX.bytes) return null;
+    const bytes = await fs.promises.readFile(abs);
+    if (bytes.includes(0)) return null;
+    let lines = 0;
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++;
+    return lines + Number(bytes.length > 0 && bytes.at(-1) !== 10);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Lines added/removed per file of a status (worktree + index vs HEAD: one `git diff --numstat`; an untracked file
  * counts its lines as added — at most 200 files of ≤ 1 MB, binary = null) → files with added/removed + totals.
  */
 export async function lineStats(cwd, st) {
-  const base = (await hasHead(cwd)) ? 'HEAD' : EMPTY_TREE;
-  const { stdout } = await git(cwd, ['diff', base, '--numstat', '-z']);
+  const args = ['--numstat', '-z', '--'];
+  const stdout = st.files.some(f => f.x !== '?')
+    ? await diffHead(cwd, args) ?? (await git(cwd, ['diff', EMPTY_TREE, ...args])).stdout
+    : '';
   const counts = new Map();
   const parts = stdout.split('\0');
   for (let i = 0; i < parts.length; i++) {
@@ -190,20 +219,11 @@ export async function lineStats(cwd, st) {
     counts.set(file, m[1] === '-' ? { added: null, removed: null } : { added: Number(m[1]), removed: Number(m[2]) });
   }
   let budget = UNTRACKED_MAX.files;
-  const files = st.files.map((f) => {
+  const files = await Promise.all(st.files.map((f) => {
     if (f.x !== '?') return { ...f, ...(counts.get(f.path) ?? { added: 0, removed: 0 }) };
     if (budget-- <= 0) return { ...f, added: null, removed: 0 };
-    try {
-      const abs = path.join(cwd, f.path);
-      if (fs.statSync(abs).size > UNTRACKED_MAX.bytes) return { ...f, added: null, removed: 0 };
-      const buf = fs.readFileSync(abs);
-      if (buf.includes(0)) return { ...f, added: null, removed: 0 };
-      const text = buf.toString('utf8');
-      return { ...f, added: text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0, removed: 0 };
-    } catch {
-      return { ...f, added: null, removed: 0 };
-    }
-  });
+    return readSlot(async () => ({ ...f, added: await untrackedLines(path.join(cwd, f.path)), removed: 0 }));
+  }));
   const totals = { added: 0, removed: 0 };
   for (const f of files.filter((x) => !x.service)) {
     totals.added += f.added || 0;
@@ -289,18 +309,21 @@ export async function branchDiff(cwd, base, file) {
 }
 
 export async function diff(cwd, file) {
-  const spec = file ? ['--', `:(literal)${file}`] : [];
-  const head = await hasHead(cwd);
-  if (!head && (await git(cwd, ['rev-parse', '--is-inside-work-tree'], { ok: [0, 128] })).stdout.trim() !== 'true') {
-    fail(400, 'В этой папке нет рабочего дерева Git.');
+  const spec = file ? ['--', `:(literal)${file}`] : ['--'];
+  const [tracked, others] = await Promise.all([
+    diffHead(cwd, spec),
+    git(cwd, ['ls-files', '--others', '--exclude-standard', '-z', ...spec], { ok: [0, 128] }),
+  ]);
+  if (others.code) fail(400, (others.stderr || others.stdout).trim());
+  let text = tracked;
+  if (text === null) {
+    text = (await git(cwd, ['diff', '--cached', ...spec])).stdout + (await git(cwd, ['diff', ...spec])).stdout;
   }
-  let text = head
-    ? (await git(cwd, ['diff', 'HEAD', ...spec])).stdout
-    : (await git(cwd, ['diff', '--cached', ...spec])).stdout + (await git(cwd, ['diff', ...spec])).stdout;
-  const untracked = (await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z', ...spec])).stdout.split('\0').filter(Boolean);
-  // shortcut: only the first 200 untracked files are rendered as added; enough for a review panel.
-  for (const f of untracked.slice(0, 200)) text += (await git(cwd, ['diff', '--no-index', '--', '/dev/null', f], { ok: [0, 1] })).stdout;
-  return { diff: text };
+  // Keep Git's ordering and binary/attribute handling. Limit fan-out across repositories.
+  const untracked = others.stdout.split('\0', UNTRACKED_MAX.files).filter(Boolean);
+  const patches = await Promise.all(untracked.map(f => diffSlot(async () =>
+    (await git(cwd, ['diff', '--no-index', '--', '/dev/null', f], { ok: [0, 1] })).stdout)));
+  return { diff: text + patches.join('') };
 }
 
 export async function log(cwd, n = 50) {

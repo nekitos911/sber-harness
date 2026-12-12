@@ -1,7 +1,8 @@
+import { REQUEST_PLACEHOLDER, useComposerSuggest } from '../components/chat/Suggest'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useTextareaHeight } from '../lib/useTextareaHeight'
 import { RequestStarters } from '../components/RequestStarters'
-import { ArrowUp, FolderOpen, GitCompareArrows, Hand, ListChecks, LoaderCircle, MessageSquare, Pencil, ShieldCheck, SlidersHorizontal, Wrench } from 'lucide-react'
+import { ArrowUp, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, SlidersHorizontal, Wrench } from 'lucide-react'
 import { api, errorText } from '../api'
 import { openDialog, openScreen, openSession, openWorktree, showPanel, toast, useFeature, useStore } from '../store'
 import { adoptSession, sessionActionKey } from '../lib/actions'
@@ -10,7 +11,8 @@ import { loadDraft, saveDraft } from '../lib/draft'
 import { ago, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
-import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../lib/agents'
+import { approvalOption } from '../components/AgentModes'
+import { FULL_ACCESS, modeShort, useSettings } from '../lib/agents'
 import { useNow } from '../lib/useNow'
 import { listedChat } from '../lib/pending'
 import type { Session, Settings, Task } from '../types'
@@ -63,14 +65,10 @@ function usePromptPreview(input: string, notes: string, agentId: string, targets
 export function HomeView() {
   // a fresh install: the first-run setup stands in for «Главная» until it is done or skipped
   const setup = useSetupNeeded()
-  const interrupted = useStore((s) => s.recovery?.sessions.length ?? 0)
   if (setup) return <div className="home-view"><div className="home-col"><SetupView /></div></div>
   return (
     <div className="home-view">
       <div className="home-col">
-        {interrupted > 0 && <button className="inbox-recovery" type="button" onClick={() => openDialog({ kind: 'recovery' })}>
-          <MessageSquare aria-hidden />Вернуться к прерванной работе <span className="num">{interrupted}</span>
-        </button>}
         <Handoff />
         <Now />
       </div>
@@ -111,6 +109,7 @@ function Handoff() {
   const [input, setInput] = useState(() => loadDraft<string>(inputKey) ?? loadDraft<string>(legacyKey) ?? loadDraft<string>('home:chat') ?? '')
   const [notes, setNotes] = useState(() => loadDraft<string>('home:notes') ?? '')
   const [optionsOpen, setOptionsOpen] = useState(() => !!notes)
+  const request = useRef<{ key: string; id: string } | null>(null)
   const actionKey = `handoff:${inputKey}`
   const currentAction = useActionJob(actionKey)
   const scopedAction = useActionJob(task && handoffOn ? `home-handoff:${where?.id ?? ''}` : sessionActionKey('chat', { cwd }))
@@ -126,6 +125,16 @@ function Handoff() {
   const [previewOpen, setPreviewOpen] = useState(false)
 
   const edit = (v: string) => { setInput(v); saveDraft(inputKey, v); setError(null) }
+  const [caret, setCaret] = useState(0)
+  const suggest = useComposerSuggest({
+    input: box, text: input, caret, cwd: cwd ?? '', agentId,
+    onInsert: (start, end, value) => {
+      edit(input.slice(0, start) + value + input.slice(end))
+      const pos = start + value.length
+      setCaret(pos)
+      requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(pos, pos) })
+    },
+  })
   const editNotes = (v: string) => { setNotes(v); saveDraft('home:notes', v || null) }
   const effectiveMode = mode ?? agent?.approvalMode ?? null
 
@@ -136,10 +145,14 @@ function Handoff() {
     await runAction(actionKey, task ? 'Передаём задачу агенту' : 'Создаём чат', async (id) => {
       setError(null)
       const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined }
+      // Same click retried after a lost response keeps its key. A subsequent intentional send must get a fresh result.
+      const key = JSON.stringify([text, notes, opts, targets, workspaceId])
+      if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
       const r = task && handoffOn
         ? await api<{ session: Session; task: Task | null; jumped?: boolean; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
-          { input: text, notes: notes.trim() || undefined, ...opts, ...(targets.length ? { targets } : {}), workspaceId }, { jobId: id })
+          { input: text, requestId: request.current.id, notes: notes.trim() || undefined, ...opts, ...(targets.length ? { targets } : {}), workspaceId }, { jobId: id })
         : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd, workspaceId: where?.id, prompt: [text, task && notes.trim()].filter(Boolean).join('\n\n'), ...opts }, { jobId: id }) }
+      request.current = null
       if ('trackerError' in r && r.trackerError) toast(`Трекер не ответил (${r.trackerError}), агент запущен по тексту`, 'info')
       if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
       if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
@@ -164,8 +177,14 @@ function Handoff() {
       <div className="composer handoff-box" data-busy={!!job || undefined}>
         <div className="composer-field">
           <textarea ref={box} className="composer-input" rows={2} autoFocus value={input} disabled={!!job}
-            placeholder="Что нужно сделать? Можно вставить ссылки на задачи" aria-label="Запрос агенту"
-            onChange={(e) => edit(e.target.value)} onKeyDown={onKey} />
+            placeholder={REQUEST_PLACEHOLDER} aria-label="Запрос агенту"
+            onChange={e => { edit(e.target.value); setCaret(e.currentTarget.selectionStart) }}
+            onSelect={e => setCaret(e.currentTarget.selectionStart)}
+            onKeyDown={e => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (!suggest.onKeyDown(e)) onKey(e)
+            }} />
+          {suggest.popover}
         </div>
         <div className="composer-bar handoff-bar">
           <button type="button" className="icon-btn" aria-label="Параметры запуска" aria-expanded={optionsOpen} aria-controls="handoff-options"
@@ -173,13 +192,10 @@ function Handoff() {
           {agent && agent.approvalModes.length > 0 && <Select compactHints size="sm" label="Режим подтверждений"
             disabled={job} className={FULL_ACCESS.has(effectiveMode ?? '') ? 'mode-select mode-access' : 'mode-select'}
             value={effectiveMode ?? ''} display={modeShort(effectiveMode ?? '')} onChange={setMode}
-            options={agent.approvalModes.map(m => {
-              const Icon = FULL_ACCESS.has(m) ? ShieldCheck : m === 'plan' ? ListChecks : m === 'auto-edit' || m === 'acceptEdits' ? Pencil : Hand
-              return { value: m, label: modeShort(m), hint: modeHint(m, agent.approvalModeLabels), icon: <Icon aria-hidden /> }
-            })} />}
+            options={agent.approvalModes.map(m => approvalOption(m, agent.approvalModeLabels))} />}
           {(root || repos.length > 0) && (
             <Select size="sm" label="Проект" disabled={!!action} placeholder="Выберите проект" value={where?.id ?? ''} onChange={chooseProject}
-              options={[...(root ? [{ value: root.id, label: 'Все проекты' }] : []), ...repos.map((w) => ({ value: w.id, label: w.name }))]} />
+              options={[...(root ? [{ value: root.id, label: 'Общая папка', hint: root.path }] : []), ...repos.map((w) => ({ value: w.id, label: w.name, hint: w.path }))]} />
           )}
           <span className="grow" />
           {agentId && <ModelPicker agentId={agentId} label="Модель" disabled={job} value={model} onChange={setModel} placement="top-end" />}
@@ -226,13 +242,13 @@ function Handoff() {
       </p>}
       {needsProject && (repos.length ? (
         <p className="handoff-note">Выберите проект или укажите папку, где лежат все проекты: тогда агент выберет его сам.
-          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}><FolderOpen />Папка со всеми проектами…</button>
+          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}><FolderOpen />Общая папка…</button>
         </p>
       ) : (
         <p className="handoff-note handoff-warn">
           Где ваши проекты? Откройте проект, в котором работать, или папку, где лежат все проекты.
           <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'workspace' })}><FolderOpen />Открыть проект…</button>
-          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}>Папка со всеми проектами…</button>
+          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}>Общая папка…</button>
         </p>
       ))}
       {(error || action?.error) && <p className="handoff-error" role="alert">{action?.error || `Не удалось запустить: ${error}`}</p>}
@@ -247,6 +263,7 @@ const DAY = 24 * 3600 * 1000
 
 /** «Сейчас»: the handed-off work in three calm groups, one line each. */
 function Now() {
+  const interrupted = useStore(st => st.recovery?.sessions.length ?? 0)
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
   const now = useNow()
@@ -260,22 +277,26 @@ function Now() {
     }
   }, [sessions, now])
   const taskOf = (s: Session) => (s.taskId ? tasks.find((t) => t.id === s.taskId) : undefined)
-  if (!groups.wait.length && !groups.run.length && !groups.done.length) {
+  if (!interrupted && !groups.wait.length && !groups.run.length && !groups.done.length) {
     return null
   }
   const done = moreDone ? groups.done : groups.done.slice(0, 5)
   return (
     <div className="now" data-tip-quiet>
-      {groups.wait.length > 0 && (
+      {(groups.wait.length > 0 || interrupted > 0) && (
         <section className="now-group" data-g="wait" aria-label="Ждут вас">
-          <h2>Ждут вас <span className="num">{groups.wait.length}</span></h2>
-          {groups.wait.map((s) => <NowRow key={s.id} s={s} task={taskOf(s)} />)}
+          <h2>Ждут вас {groups.wait.length > 0 && <span className="num">{groups.wait.length}</span>}
+            {interrupted > 0 && <button type="button" className="now-recovery" onClick={() => openDialog({ kind: 'recovery' })}>
+              Прерванные чаты <span className="num">{interrupted}</span><ArrowUp aria-hidden />
+            </button>}
+          </h2>
+          <div className="now-scroll">{groups.wait.map((s) => <NowRow key={s.id} s={s} task={taskOf(s)} />)}</div>
         </section>
       )}
       {groups.run.length > 0 && (
         <section className="now-group" aria-label="Работают">
           <h2>Работают <span className="num">{groups.run.length}</span></h2>
-          {groups.run.map((s) => <NowRow key={s.id} s={s} task={taskOf(s)} />)}
+          <div className="now-scroll">{groups.run.map((s) => <NowRow key={s.id} s={s} task={taskOf(s)} />)}</div>
         </section>
       )}
       {groups.done.length > 0 && (

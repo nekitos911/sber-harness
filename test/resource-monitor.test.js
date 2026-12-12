@@ -52,6 +52,83 @@ test('replacement during OS scan cannot turn an agent or its subtree into runtim
   assert.deepEqual(missing.harness,{bytes:null,cpu:null});assert.deepEqual(missing.agents,{bytes:null,cpu:null});
 });
 
+test('one session can own several roots, but a nested terminal owns its own subtree', async () => {
+  const chat = { ...root(3, 'main'), sid: 'a', kind: 'chat' };
+  const host = { ...root(4, 'main'), sid: 'a', kind: 'chat' };
+  const terminal = { ...root(5, 'main'), sid: 't', kind: 'terminal' };
+  const other = { ...root(7, 'linked'), sid: 'b', kind: 'chat', handle: null, startedAt: 70 };
+  let time = 0;
+  const monitor = createResourceMonitor(() => state([chat, host, terminal, other, chat, { ...terminal }]), {
+    runtimePid: 2, cpuCount: () => 2, now: () => time, table: async () => [
+      row(6,5,60,6,time/4), row(5,3,50,5,time/4), row(4,2,40,4,time/8),
+      row(3,2,30,3,time/8), row(2,1,20,2,time/8), row(7,1,70,7,time/4),
+      row(8,3,80,8,time/4), row(9,1,90,9,time),
+    ],
+  });
+  const first = await monitor();
+  assert.ok(first.groups.flatMap(g => g.sessions).every(s => s.cpu === null));
+  time = 4000;
+  const r = await monitor();
+  assert.deepEqual(r.harness, { bytes: 2, cpu: 6.25 });
+  assert.deepEqual(r.agents, { bytes: 22, cpu: 37.5 });
+  assert.deepEqual(r.terminals, { bytes: 11, cpu: 25 });
+  assert.deepEqual(r.groups, [
+    { project: 'demo', worktree: 'main', bytes: 26, cpu: 50, sessions: [
+      { id: 'a', kind: 'chat', bytes: 15, cpu: 25 },
+      { id: 't', kind: 'terminal', bytes: 11, cpu: 25 },
+    ] },
+    { project: 'demo', worktree: 'linked', bytes: 7, cpu: 12.5, sessions: [
+      { id: 'b', kind: 'chat', bytes: 7, cpu: 12.5 },
+    ] },
+  ]);
+  assert.equal(r.accounted.length, 7);
+});
+
+test('missing or conflicting owners stay unknown without erasing measured siblings', async () => {
+  const chat = { ...root(3, 'main'), sid: 'a', kind: 'chat' };
+  const terminal = { ...root(4, 'main'), sid: 't', kind: 'terminal' };
+  const options = { runtimePid: 2, table: async () => [row(2,1,20), row(3,2,30), row(4,2,40), row(5,4,50)] };
+  const missing = await createResourceMonitor(() => state([chat, { ...terminal, pid: 99 }]), options)();
+  assert.deepEqual(missing.terminals, { bytes: null, cpu: null });
+  assert.equal(missing.agents.bytes, 10);
+  assert.equal(missing.groups[0].bytes, null);
+  assert.deepEqual(missing.groups[0].sessions, [
+    { id: 'a', kind: 'chat', bytes: 10, cpu: null },
+    { id: 't', kind: 'terminal', bytes: null, cpu: null },
+  ]);
+  const conflict = await createResourceMonitor(() => state([chat, terminal, { ...chat, pid: 4 }]), options)();
+  assert.deepEqual(conflict.accounted.map(p => p.pid), [2,3]);
+  assert.equal(conflict.terminals.bytes, null);
+  assert.equal(conflict.agents.bytes, null);
+  assert.ok(conflict.groups[0].sessions.every(s => s.bytes === null));
+  let current = terminal;
+  const replaced = await createResourceMonitor(() => state([current]), { ...options, table: async () => {
+    current = { ...terminal, sid: 'different' };
+    return options.table();
+  } })();
+  assert.deepEqual(replaced.groups[0].sessions, [{ id: 'different', kind: 'terminal', bytes: null, cpu: null }]);
+  assert.deepEqual(replaced.agents, { bytes: 0, cpu: 0 });
+  assert.deepEqual(replaced.accounted.map(p => p.pid), [2,3]);
+});
+
+test('a pending PTY and a reused PID never get invented usage or session identifiers', async () => {
+  const pending = { ...root(0, 'main'), sid: 'starting', kind: 'terminal' };
+  const stale = { ...root(4, 'main'), sid: 'old', kind: 'chat', handle: null, startedAt: 39 };
+  const unnamed = root(6, 'elsewhere');
+  const monitor = createResourceMonitor(() => state([pending, stale, unnamed]), {
+    runtimePid: 2, table: async () => [row(2,1,20), row(4,2,40), row(5,4,50), row(6,2,60)],
+  });
+  const r = await monitor();
+  assert.deepEqual(r.accounted.map(p => p.pid), [2,6]);
+  assert.deepEqual(r.groups[0].sessions, [
+    { id: 'starting', kind: 'terminal', bytes: null, cpu: null },
+    { id: 'old', kind: 'chat', bytes: null, cpu: null },
+  ]);
+  assert.deepEqual(r.groups[1].sessions, []);
+  assert.equal(r.groups[1].bytes, 10);
+  assert.equal(r.harness.bytes, 10);
+});
+
 test('Electron excludes runtime identities and converts KiB; CPU is already normalized by Electron',()=>{
   let t=0,calls=0;
   const m=desktopResourceMetrics(()=>{calls++;return [2,3].map(pid=>({pid,creationTime:1000+pid,memory:{workingSetSize:10},cpu:{cumulativeCPUUsage:2,percentCPUUsage:3.5}}))},()=>t);
@@ -74,8 +151,8 @@ test('monitor refuses remote or agent principals before collecting process data'
 });
 
 
-test('owner HTTP sample includes a warm ACP and a live headless in their main copy, with separate provider limits',
-  { skip: !['win32','linux'].includes(process.platform) }, async t => {
+test('owner HTTP sample separates warm ACP, live headless and terminal in their main copy',
+  { skip: !['win32','linux','darwin'].includes(process.platform) }, async t => {
   const temp=tmpDir(),repo=makeRepo(path.join(temp,'catalog')),cwd=path.join(repo,'src');
   await fs.mkdir(cwd);
   const profile={launcher:'mock',transport:'acp',command:[process.execPath,path.resolve('scripts/mock-acp-agent.js')],
@@ -88,17 +165,34 @@ test('owner HTTP sample includes a warm ACP and a live headless in their main co
   const acpPid=await waitFor(async()=>{const s=await session(alpha);return s.status==='idle'&&s.acpConnection?.pid});
   const head=await create('mock','#hang 20000');
   const pid=await waitFor(async()=>(await session(head)).pid);
+  // ConPTY may still report pid 0 when POST returns. Read the actual PID from the live shell.
+  const command=process.platform==='win32' ? 'Write-Output ("resource-shell-" + $PID)' : 'echo resource-shell-$$';
+  const term=(await h.api('POST','/api/sessions',{kind:'terminal',cwd,command})).body;
+  assert.equal(term.status,'idle');
+  const terminalPid=await waitFor(async()=>{
+    const log=(await h.api('GET','/api/sessions/'+term.id+'/log')).body.text;
+    return Number(log.match(/resource-shell-(\d+)/)?.[1]);
+  });
   const route='/api/runtime/resources';
   assert.equal((await fetch(h.srv.url+route)).status,401);
   const {status,body:r}=await h.api('GET',route);
   assert.equal(status,200);
   assert.ok(r.totalBytes>0 && r.freeBytes>=0 && r.harness.bytes>0);
-  assert.ok([acpPid,pid,process.pid].every(p=>r.accounted.some(a=>a.pid===p)));
+  assert.ok([acpPid,pid,terminalPid,process.pid].every(p=>r.accounted.some(a=>a.pid===p)));
   assert.equal(r.accounted.some(p=>p.pid===process.ppid),false);
   assert.equal(r.accounted.length,new Set(r.accounted.map(p=>p.pid)).size);
   assert.deepEqual(r.acp.filter(p=>['alpha','beta'].includes(p.provider)),[
     {provider:'alpha',loaded:1,limit:1,warm:1},{provider:'beta',loaded:0,limit:3,warm:0}]);
-  assert.ok(r.agents.bytes>0);
-  assert.equal(r.groups.find(g=>g.project==='catalog'&&g.worktree===repo)?.bytes,r.agents.bytes);
+  const group=r.groups.find(g=>g.project==='catalog'&&g.worktree===repo);
+  assert.equal(group.sessions.length,3);
+  const byId=new Map(group.sessions.map(s=>[s.id,s]));
+  for (const id of [alpha,head,term.id]) {
+    assert.equal(byId.get(id).kind,id===term.id?'terminal':'chat');
+    assert.ok(byId.get(id).bytes>0);
+    assert.equal(byId.get(id).cpu,null);
+  }
+  assert.equal(r.agents.bytes,byId.get(alpha).bytes+byId.get(head).bytes);
+  assert.equal(r.terminals.bytes,byId.get(term.id).bytes);
+  assert.equal(group.bytes,r.agents.bytes+r.terminals.bytes);
   assert.deepEqual((await h.api('GET',route)).body,r);
 });

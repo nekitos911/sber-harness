@@ -32,30 +32,33 @@ function startChat(where: Where, fn: (activate: () => boolean, jobId: string) =>
   return request
 }
 
-/** «Новый чат» without a form: default agent, given folder (or a repo-less chat when none). */
-export function newChat(where: Where = {}, prompt?: string) {
-  return startChat(where, (activate, jobId) => createChat(where, activate, jobId, prompt))
+type ChatChoice = { agent: string; model?: string }
+
+/** Quick choices apply only to this session. */
+export function newChat(where: Where = {}, prompt?: string, choice?: ChatChoice) {
+  return startChat(where, (activate, jobId) => createChat(where, activate, jobId, prompt, choice))
 }
 
-async function createChat(where: Where, activate: () => boolean, jobId: string, prompt?: string) {
+async function createChat(where: Where, activate: () => boolean, jobId: string, prompt?: string, choice?: ChatChoice) {
   const st = getState()
   const enabled = st.agents.filter((a) => a.enabled)
-  const agent = enabled.find((a) => a.id === st.defaultAgent)?.id ?? enabled[0]?.id
+  const agent = choice ? enabled.find(a => a.id === choice.agent)?.id
+    : enabled.find((a) => a.id === st.defaultAgent)?.id ?? enabled[0]?.id
   if (!agent) {
-    toast('Нет включённых агентов — проверьте настройки', 'error')
+    toast(choice ? 'Выбранный агент больше недоступен' : 'Нет включённых агентов — проверьте настройки', 'error')
     return
   }
   const s = await api<Session>('POST', '/sessions', {
-    kind: 'chat', agent, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined, prompt,
+    kind: 'chat', agent, model: choice?.model, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined, prompt,
   }, { jobId })
   if (s) adoptSession(s, activate())
 }
 
 /** «Новый терминал» without a form: the default shell in the given folder. */
-export function newTerminal(where: Where) {
+export function newTerminal(where: Where, shellProfile?: string) {
   return runAction(sessionActionKey('terminal', where), 'Открываем терминал', async () => {
     const s = await api<Session>('POST', '/sessions', {
-      kind: 'terminal', agent: 'shell', cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined,
+      kind: 'terminal', agent: 'shell', shellProfile, cwd: where.cwd ?? undefined, workspaceId: where.workspaceId ?? undefined,
     })
     if (s) adoptSession(s)
   }, { confirmOutcome: true })

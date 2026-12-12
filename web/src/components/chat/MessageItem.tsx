@@ -1,5 +1,5 @@
 import { memo, useRef, useState, type MouseEvent } from 'react'
-import { Bot, Check, Copy, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, Copy, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { openFile } from '../WorktreeMenu'
@@ -7,7 +7,7 @@ import { basename } from '../../lib/format'
 import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { fileEdit, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
-import type { Message, ToolCall } from '../../types'
+import type { Message, MessageReply, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
 import { showPastes } from '../../lib/pastedText'
 import { PastedTextChip } from './PastedTextChip'
@@ -26,21 +26,21 @@ import { hookDiagnostic } from '../../lib/hookDiagnostic'
 import { errorDiagnostic } from '../../lib/errorDiagnostic'
 import { ErrorDetails } from './ErrorDetails'
 import { HookFailure } from './HookFailure'
-import { CopyTextButton, MessageActions } from './MessageActions'
+import { CopyTextButton, MessageActions, ReplyPreview } from './MessageActions'
 import { TechnicalMessage } from './TechnicalMessage'
 import { coordinationNotice } from '../../lib/coordinationNotice'
 import { workerPlan } from '../../lib/workerName'
 import { deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
 
 /** `until`: for a thought, when it ended (null = still thinking); the thought shows how long it took. */
-export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count }: { m: Message; fresh?: boolean; until?: number | null; count?: number }) {
+export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count, reply }: { reply?: (value: MessageReply) => void; m: Message; fresh?: boolean; until?: number | null; count?: number }) {
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
   const body = hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
       : m.kind === 'system' ? <><SystemNote text={m.text} count={count} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
-        : <MessageBody m={m} launcher={launcher} />
+        : <MessageBody m={m} launcher={launcher} reply={reply} />
   // Messages that arrive while the chat is open fade in; the loaded history does not replay.
   return (
     <div className="msg-wrap" data-kind={m.kind} data-bubble={m.kind === 'user' && (!m.from || m.from === 'user') || undefined}
@@ -52,11 +52,20 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
   )
 })
 
-function MessageBody({ m, launcher }: { m: Message; launcher?: string | null }) {
+function ReplyButton({ m, reply }: { m: Message; reply?: (value: MessageReply) => void }) {
+  if (!reply || (m.kind !== 'assistant' && m.kind !== 'user') || (m.from && m.from !== 'user' && m.kind === 'user')) return null
+  const author = m.kind
+  return <IconButton size="sm" label="Ответить" icon={<CornerUpLeft />}
+    onClick={() => reply({ id: m.id, author, turn: m.turn, text: safeToolText(m.displayText || m.text).trim().replace(/\s+/gu, ' ').slice(0, 960) })} />
+}
+
+function MessageBody({ m, launcher, reply }: { reply?: (value: MessageReply) => void; m: Message; launcher?: string | null }) {
   switch (m.kind) {
-    case 'user': return <UserMessage m={m} />
+    case 'user': return <UserMessage m={m} reply={reply} />
     case 'assistant': return <><div className="msg msg-assistant"><Markdown text={m.text} contextCompactions /></div>
-      {m.text.trim() && <MessageActions at={m.at}><CopyTextButton text={m.text} /></MessageActions>}</>
+      {m.text.trim() && <MessageActions at={m.at}><CopyTextButton text={m.text} />
+        <ReplyButton m={m} reply={reply} />
+</MessageActions>}</>
     case 'thought': return <ThoughtBlock m={m} until={m.at} />
     case 'tool': return m.tool ? <ToolCard tool={m.tool} sessionId={m.sessionId} m={m} /> : null
     case 'error': {
@@ -98,7 +107,7 @@ function FileChip({ path, n }: { path: string; n: number }) {
   )
 }
 
-function MessageDelivery({ message: m, text, attachments = false }: { message: Message; text: string; attachments?: boolean }) {
+function MessageDelivery({ message: m, text, attachments = false, reply }: { reply?: (value: MessageReply) => void; message: Message; text: string; attachments?: boolean }) {
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ state?: Message['deliveryState']; text?: string }>({})
@@ -135,18 +144,23 @@ function MessageDelivery({ message: m, text, attachments = false }: { message: M
       {(text.trim() || attachments) && <CopyTextButton text={text.trim() ? text : m.displayText || m.text}
         what={attachments ? text.trim() ? 'текст без вложений' : 'ссылки на вложения' : undefined}
         label={attachments ? text.trim() ? 'Скопировать текст без вложений' : 'Скопировать ссылки на вложения' : undefined} />}
+      <ReplyButton m={m} reply={reply} />
       {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={busy} onClick={() => void act(true)} />}
       {canCheck && <IconButton size="sm" label="Проверить квитанцию" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
     </MessageActions>
   </>
 }
 
-function UserMessage({ m }: { m: Message }) {
+function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) => void }) {
   const sender = useStore((s) => (m.from && m.from !== 'user' ? s.sessions.find((x) => x.id === m.from) : undefined))
   const fromOther = m.from && m.from !== 'user'
-  const session = useStore((s) => s.sessions.find((x) => x.id === m.sessionId))
-  const plan = useStore(st => m.agentMessage?.subtype && session ? session.orchestrationPlan ?? workerPlan(session, st.sessions) : undefined)
-  const cwd = session?.cwd ?? ''
+  const cwd = useStore(s => s.sessions.find(x => x.id === m.sessionId)?.cwd ?? '')
+  const parentId = useStore(s => fromOther && m.turn === 1 ? s.sessions.find(x => x.id === m.sessionId)?.parentId : undefined)
+  const plan = useStore(st => {
+    if (!m.agentMessage?.subtype) return undefined
+    const session = st.sessions.find(x => x.id === m.sessionId)
+    return session?.orchestrationPlan ?? workerPlan(session, st.sessions)
+  })
   const pasted = showPastes(m.displayText ?? m.text)
   const { text: raw, paths } = splitAttachments(pasted.text)
   // the «[harness]» tag is for the agent (its rules look for it); the person sees «от харнесса» above instead
@@ -155,7 +169,7 @@ function UserMessage({ m }: { m: Message }) {
   const text = clipOnly ? '' : fromHarness ? raw.replace(/^\s*\[harness\]\s*/, '').replace(/(\r?\n)\s*\[harness\]\s*/g, '$1') : raw
   if (fromOther && !fromHarness) {
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
-    const intent = m.teamIntent ?? (sender && session?.parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
+    const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
     const label = notice ? notice.label : m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :
       { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
     const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
@@ -191,6 +205,7 @@ function UserMessage({ m }: { m: Message }) {
             : <FileChip key={p} path={p} n={i + 1} />))}
         </div>
       )}
+      {m.reply && <ReplyPreview sessionId={m.sessionId} reply={m.reply} />}
       {text && (fromHarness ? <TechnicalMessage source="Harness" text={text} harness tasks={m.planTasks} /> : <Markdown text={text} />)}
       {m.command && (
         // what the agent got for «/name …»: the command's own text with the arguments in it, as the CLI sends it
@@ -199,7 +214,7 @@ function UserMessage({ m }: { m: Message }) {
         </Disclosure>
       )}
     </div>
-    <MessageDelivery key={m.clientMessageId ?? m.id} message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
+    <MessageDelivery key={m.clientMessageId ?? m.id} reply={reply} message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
   )
 }
 
@@ -332,7 +347,7 @@ export function LinkButton({ href, label = 'Открыть ссылку' }: { hr
 
 /** The chosen model is not in the backend catalogue: pick another (opens the composer picker) or retry. */
 function PickModelError({ m }: { m: Message }) {
-  const lastUser = useStore((s) => [...(s.messages[m.sessionId] ?? [])].reverse().find((x) => x.kind === 'user' && (!x.from || x.from === 'user'))?.text)
+  const lastUser = useStore((s) => s.messages[m.sessionId]?.findLast(x => x.kind === 'user' && (!x.from || x.from === 'user'))?.text)
   const [busy, setBusy] = useState(false)
   const retry = async () => {
     if (!lastUser) return

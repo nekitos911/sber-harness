@@ -1,0 +1,341 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createOrchestration } from '../server/orchestration.js';
+import { createSessions } from '../server/sessions.js';
+import { createStore } from '../server/store.js';
+import { candidateEvidence } from '../server/orchestration-evidence.js';
+import { makeRepo, rmrf, tmpDir } from './helpers.js';
+
+// Real queue and durable receipts, with execution paused throughout. No provider process.
+function fixture(t) {
+  const root = tmpDir();
+  const cwd = makeRepo(path.join(root, 'repo'));
+  const config = { root, agents: { mock: { launcher: 'mock' } }, git: {}, orchestration: { askWaitMin: 0 } };
+  const bus = { send() {} };
+  let store, sessions, api;
+  const open = () => {
+    store = createStore(path.join(root, 'data'));
+    sessions = createSessions({ store, config, bus });
+    sessions.pauseExecution(true);
+    api = createOrchestration({ config, store, sessions, bus, tasks: { find() {} } });
+  };
+  const close = async () => { api.closeWaits(); await sessions.close(); store.close(); };
+  t.after(async () => { await close(); rmrf(root); });
+  open();
+  const add = (id, parentId, fields = {}) => {
+    const s = { id, parentId, cwd, kind: 'chat', agent: 'mock', title: id, workspaceId: 'ws',
+      role: parentId ? 'worker' : 'coordinator', status: 'idle', turnCount: 1, queue: [], ...fields };
+    store.db.sessions.push(s);
+    return s;
+  };
+  const owner = add('lead');
+  const plan = { id: 'plan', owner: owner.id, revision: 1, nodes: [] };
+  const member = (id, fields = {}) => {
+    store.db.orchestrationPlans.plan = plan;
+    owner.orchestrationPlan = { id: plan.id, owner: owner.id };
+    plan.nodes.push({ id, sessionId: id, goal: id, workspaceId: 'ws', dependencies: [], access: 'read',
+      state: 'running', attemptId: id, attemptRevision: 1 });
+    return add(id, owner.id, { plan: { planId: plan.id, nodeId: id, attemptId: id, revision: 1, access: 'read' }, ...fields });
+  };
+  return { add, member, plan, owner, cwd, get: id => sessions.get(id),
+    get sessions() { return sessions; }, get store() { return store; },
+    call: (id, tool, args = {}, authorized) => api.call(tool, args, id, true, authorized),
+    tools: id => api.toolsFor(id, true).map(tool => tool.name),
+    async restart() { store.commitDb(); await close(); open(); api.resumeWaits(); } };
+}
+
+test('scoped broadcast traverses nested workers once and excludes busy chats from @idle', async t => {
+  const h = fixture(t);
+  for (let i = 0; i < 50; i++) h.add('w' + i, i ? 'w' + (i - 1) : 'lead',
+    i % 2 ? {} : { waitingFor: 'permission' });
+  h.add('outside');
+  const result = await h.call('lead', 'send_message', { to: '@idle', body: 'status?' });
+  assert.deepEqual(result.targets.map(r => r.target), Array.from({ length: 25 }, (_, i) => 'w' + (2 * i + 1)));
+  assert.ok(result.targets.every(r => r.accepted));
+  assert.equal(h.get('outside').queue.length, 0);
+  h.owner.parentId = 'w49';
+  await assert.rejects(h.call('lead', 'send_message', { to: 'outside', body: 'no' }), { status: 403 });
+});
+
+test('only the direct owner receives a stop, once per turn, even for an idle child', async t => {
+  const h = fixture(t);
+  const parent = h.add('parent', 'lead', { waitingFor: 'permission' });
+  const worker = h.add('worker', parent.id, { ephemeral: true, askedParent: true, title: 'secret-title' });
+  const sibling = h.add('sibling', parent.id);
+  const outsider = h.add('outside');
+  h.sessions.stop(worker.id);
+  h.sessions.stop(worker.id);
+  assert.equal(parent.queue.length, 1);
+  const notice = parent.queue[0];
+  assert.equal(notice.agentMessage.subtype, 'worker_stopped');
+  assert.equal(notice.agentMessage.senderSessionId, worker.id);
+  assert.equal(notice.agentMessage.status, 'stopped');
+  assert.doesNotMatch(notice.text, /secret-title/);
+  for (const other of [h.owner, sibling, outsider]) assert.equal(other.queue.length, 0);
+  await h.restart();
+  h.sessions.stop(worker.id);
+  assert.equal(h.get(parent.id).queue.length, 1);
+  Object.assign(h.get(worker.id), { turnCount: 2, status: 'idle' });
+  h.sessions.stop(worker.id);
+  assert.equal(h.get(parent.id).queue.length, 2);
+});
+
+test('a stop request is not a completion, and the final hook cannot duplicate the stopped report', async t => {
+  const h = fixture(t);
+  h.owner.waitingFor = 'permission';
+  const worker = h.add('worker', 'lead', { status: 'running', ephemeral: true, askedParent: true });
+  h.store.putMessage(worker.id, { id: 'output', sessionId: worker.id, kind: 'assistant', text: 'partial-private-output', turn: 1 });
+  const hooks = h.sessions.hooks;
+  hooks.stopRequested(worker);
+  Object.assign(worker, { status: 'stopped', stopping: true });
+  hooks.sessionChanged(worker);
+  assert.equal(h.owner.queue.length, 0);
+  worker.stopping = false;
+  hooks.sessionChanged(worker);
+  hooks.turnEnded(worker, { turn: 1, queueEmpty: true, stopped: true });
+  assert.equal(worker.report.status, 'stopped');
+  assert.equal(worker.askedParent, false);
+  assert.doesNotMatch(JSON.stringify(h.owner.queue), /partial-private-output/);
+  await h.restart();
+  assert.equal(h.get('lead').queue.length, 1);
+});
+
+test('an archived owner records one passive stop without a new turn, shutdown is silent', async t => {
+  const h = fixture(t);
+  h.owner.archived = true;
+  const worker = h.add('worker', 'lead');
+  h.sessions.stop(worker.id);
+  h.sessions.stop(worker.id);
+  const other = h.add('shutdown', 'lead');
+  h.sessions.hooks.stopRequested(other, { shutdown: true });
+  other.status = 'stopped';
+  h.sessions.hooks.sessionChanged(other);
+  await h.restart();
+  const notices = h.store.messages('lead').filter(m => m.agentMessage?.subtype === 'worker_stopped');
+  assert.deepEqual(notices.map(m => m.from), [worker.id]);
+  assert.equal(h.get('lead').queue.length, 0);
+  assert.equal(h.get('lead').archived, true);
+});
+
+for (const committed of [false, true]) {
+  test('stop receipt survives restart after failure ' + (committed ? 'after' : 'before') + ' queue commit', async t => {
+    const h = fixture(t);
+    h.owner.waitingFor = 'permission';
+    const worker = h.add('worker', 'lead');
+    const deliver = h.sessions.deliver;
+    t.mock.method(h.sessions, 'deliver', (...args) => {
+      if (committed) deliver(...args);
+      throw new Error('delivery lost');
+    });
+    h.sessions.stop(worker.id);
+    assert.equal(h.owner.queue.length, committed ? 1 : 0);
+    await h.restart();
+    await h.restart();
+    assert.equal(h.get('lead').queue.length, 1);
+    assert.equal(h.get('lead').queue[0].agentMessage.subtype, 'worker_stopped');
+    assert.deepEqual(h.store.db.pendingWorkerStops, {});
+  });
+}
+
+test('stop replay cannot follow a reassignment or expose isolated roles', async t => {
+  const h = fixture(t);
+  const other = h.add('other');
+  for (const fields of [{ blindReview: true }, { role: 'reviewer' }, { workflowVerifier: {} }, { targetRepair: {} }]) {
+    const isolated = h.add('isolated' + h.store.db.sessions.length, 'lead', fields);
+    h.sessions.stop(isolated.id);
+  }
+  assert.equal(h.owner.queue.length, 0);
+  const worker = h.add('worker', 'lead');
+  t.mock.method(h.sessions, 'deliver', () => { throw new Error('unavailable'); });
+  h.sessions.stop(worker.id);
+  worker.parentId = other.id;
+  await h.restart();
+  for (const id of ['lead', 'other']) assert.equal(h.get(id).queue.length, 0);
+  assert.deepEqual(h.store.db.pendingWorkerStops, {});
+});
+
+test('physical and plan peers see safe background state on demand, even after worker stop', async t => {
+  const h = fixture(t);
+  h.owner.waitingFor = 'permission';
+  const worker = h.member('worker', { bgShells: ['active'], lastEventKind: 'tool' });
+  h.member('peer');
+  h.add('outside');
+  h.add('review', 'lead', { role: 'reviewer' });
+  for (const [id, state, endedAt] of [['ended', 'cancelled', 42], ['short', 'completed', 30], ['active', 'running']]) {
+    h.store.putMessage(worker.id, { id, sessionId: worker.id, kind: 'tool', turn: 1, at: 2,
+      tool: { input: { args: 'private-args' }, output: 'private-stdout', bgShell: {
+        state, pid: 12345678, command: 'private-command', tail: 'private-tail', outputFile: 'private-log',
+        endedAt,
+      } } });
+  }
+  const physical = async id => (await h.call(id, 'worktree_peers')).peers;
+  const before = (await physical('peer')).find(p => p.id === worker.id);
+  assert.equal(before.background.active, 1);
+  assert.equal(h.owner.queue.length, 0);
+  h.sessions.stop(worker.id);
+  const views = [
+    (await physical('peer')).find(p => p.id === worker.id),
+    (await h.call('peer', 'worktree_peers', { scope: 'team' })).members.find(m => m.sessionId === worker.id),
+    await h.call('lead', 'worker_inspect', { session_id: worker.id }),
+  ];
+  assert.equal(views[2].state, 'stopped');
+  for (const view of views) {
+    assert.equal(view.status, 'stopped');
+    assert.deepEqual(view.background, { active: 1, last: { state: 'stopped', endedAt: 42 }, lastStoppedAt: 42 });
+    assert.doesNotMatch(JSON.stringify(view), /private-|12345678/);
+  }
+  assert.deepEqual(await physical('outside'), []);
+  assert.deepEqual(await physical('review'), []);
+  await assert.rejects(h.call('outside', 'worker_inspect', { session_id: worker.id }), { status: 403 });
+  assert.equal(h.get('peer').queue.length, 0);
+  assert.equal(h.owner.queue.filter(item => item.agentMessage?.subtype === 'worker_stopped').length, 1);
+});
+
+test('a cancelled shell is visible to an idle sibling on request, without waking the team', async t => {
+  const h = fixture(t);
+  const worker = h.add('worker', 'lead', { title: 'private-title' });
+  const sibling = h.add('sibling', 'lead');
+  h.store.putMessage(worker.id, { id: 'shell', sessionId: worker.id, kind: 'tool', turn: 1, at: 2,
+    tool: { bgShell: { command: 'private-command', state: 'cancelled', endedAt: 123, tail: 'private-tail' } } });
+  h.sessions.hooks.claimBackgroundSettled(worker);
+  h.sessions.hooks.sessionChanged(worker);
+  const { peers } = await h.call(sibling.id, 'worktree_peers');
+  assert.equal(peers.length, 1);
+  assert.equal(peers[0].status, 'idle');
+  assert.equal(peers[0].background.lastStoppedAt, 123);
+  assert.equal(peers[0].background.active, 0);
+  assert.doesNotMatch(JSON.stringify(peers), /private-/);
+  assert.equal(sibling.queue.length + h.owner.queue.length, 0);
+});
+
+test('paged team shows real activity, queues peer mail and preserves its receipt on restart', async t => {
+  const h = fixture(t);
+  for (let i = 0; i < 28; i++) h.member('w' + i);
+  const busy = h.get('w26');
+  Object.assign(busy, { status: 'running', waitingFor: 'permission' });
+  const members = [];
+  let offset = 0;
+  do {
+    const page = await h.call('w0', 'worktree_peers', { scope: 'team', offset });
+    members.push(...page.members);
+    offset = page.nextOffset;
+  } while (offset != null);
+  assert.equal(new Set(members.map(m => m.sessionId)).size, 29);
+  const peer = members.find(m => m.sessionId === busy.id);
+  assert.equal(peer.waitingFor, 'permission');
+  assert.equal(peer.status, 'running');
+  assert.equal(peer.canMessage, true);
+  const tools = h.tools('w0');
+  for (const name of ['ask', 'worktree_peers', 'send_message']) assert.ok(tools.includes(name));
+  for (const name of ['mcp_enable', 'resolve_approval', 'worker_start', 'worktree_claim']) assert.ok(!tools.includes(name));
+  h.add('outside');
+  const message = { to: busy.id, body: 'Which revision?', subtype: 'read_request', plan_revision: 1, client_op_id: 'read' };
+  await assert.rejects(h.call('w0', 'mcp_enable', { server: 'private' }), { status: 403 });
+  await assert.rejects(h.call('w0', 'resolve_approval', { approval_id: 'private', decision: 'allow_once' }), { status: 403 });
+  await assert.rejects(h.call('w0', 'send_message', { ...message, plan_revision: 0 }), { status: 409 });
+  await assert.rejects(h.call('w0', 'send_message', { ...message, to: 'outside' }), { status: 403 });
+  const sent = await h.call('w0', 'send_message', message);
+  assert.equal(sent.queued, true);
+  await h.restart();
+  assert.equal((await h.call('w0', 'send_message', message)).receipt.id, sent.receipt.id);
+  assert.equal(h.get(busy.id).queue.length, 1);
+  assert.equal(h.get(busy.id).queue[0].agentMessage.senderSessionId, 'w0');
+  const reply = await h.call(busy.id, 'send_message', {
+    to: 'w0', body: 'Revision 42', subtype: 'dependency_result', plan_revision: 1,
+  });
+  assert.equal(reply.accepted, true);
+  assert.equal(h.get('w0').queue[0].agentMessage.senderSessionId, busy.id);
+});
+
+test('a busy lead gets one wake across restart and cannot answer a user-only question', async t => {
+  const h = fixture(t);
+  h.owner.waitingFor = 'permission';
+  h.add('child', 'lead');
+  const ask = args => h.call('child', 'ask', args);
+  const q = await ask({ question: 'Which branch?' });
+  const wake = () => h.get('lead').queue.filter(m => m.agentMessage?.questionId === q.questionId);
+  assert.equal(wake().length, 1);
+  await h.restart();
+  assert.equal(wake().length, 1);
+  const answer = (request, text) => h.call('lead', 'answer_question', {
+    session_id: 'child', question_id: request.questionId, expected_turn: request.expectedTurn, answer: text,
+  });
+  const consent = await ask({ question: 'Publish?', answer_authority: 'user' });
+  await assert.rejects(answer(consent, 'yes'), { status: 403 });
+  await answer(q, 'develop');
+  assert.equal(h.get('child').queue[0].answerTo, q.questionId);
+  assert.deepEqual((await h.call('lead', 'question_list')).map(row => row.id), [consent.questionId]);
+});
+
+test('technical answer needs a current snapshot from every source and belongs to the coordinator', async t => {
+  const h = fixture(t);
+  h.owner.waitingFor = 'permission';
+  for (const id of ['one', 'two', 'asker', 'peer']) h.member(id);
+  const snapshot = { cwd: h.cwd, ...await candidateEvidence(h.cwd) };
+  for (const node of h.plan.nodes.slice(0, 2)) {
+    node.state = 'accepted';
+    node.evidence = { summary: 'api: v2', candidates: node.id === 'one' ? [snapshot] : [] };
+  }
+  const q = await h.call('asker', 'ask', { question: 'API version?', answer_authority: 'technical',
+    fact_key: 'api', source_nodes: ['one', 'two'] });
+  const input = { session_id: 'asker', question_id: q.questionId, expected_turn: q.expectedTurn, plan_revision: 1, answer: 'v2' };
+  const answer = () => h.call('lead', 'answer_question', input);
+  await assert.rejects(h.call('peer', 'answer_question', input), { status: 403 });
+  await assert.rejects(answer(), { status: 409 });
+  h.plan.nodes[1].evidence.candidates.push(snapshot);
+  let checks = 0;
+  await assert.rejects(h.call('lead', 'answer_question', input, () => ++checks === 1), { status: 403 });
+  assert.equal(h.get('asker').queue.length, 0);
+  assert.equal((await answer()).state, 'queued');
+  assert.equal((await answer()).duplicate, true);
+  assert.equal(h.get('asker').queue.filter(m => m.answerTo === q.questionId).length, 1);
+  assert.equal((await h.call('peer', 'question_list'))[0].decision.answer, 'v2');
+  h.plan.nodes[2].attemptId = 'replacement';
+  assert.deepEqual(await h.call('peer', 'question_list'), []);
+});
+
+test('a follow-up suggests the live owner in this revision only and never broadcasts on a shared service name', async t => {
+  const h = fixture(t);
+  const add = (id, goal, fields) => {
+    const child = h.member(id, fields);
+    h.plan.nodes.at(-1).goal = goal;
+    return child;
+  };
+  const goal = 'ledger-service проверка валютного лимита переводов';
+  const right = add('correct', goal);
+  add('other', 'ledger-service структура таблицы платежей');
+  add('obsolete', goal, { archived: true });
+  add('old', goal).plan.revision = 42;
+  add('closed', goal, { report: { status: 'done' } });
+  h.add('outside', 'different', { title: goal });
+  const hint = text => h.sessions.hooks.assignmentHint(h.owner, [{ from: 'user', text }]);
+  assert.equal(hint('Проверь ledger-service'), '');
+  const match = hint('Уточнение для ledger-service проверка валютного лимита переводов');
+  assert.match(match, /correct.*plan_revision=1/);
+  assert.doesNotMatch(match, /obsolete|other|closed|outside|"old"/);
+  assert.equal(right.queue.length, 0);
+  const message = { to: right.id, body: 'Учитывай округление', plan_revision: 1, subtype: 'requirements_clarification', client_op_id: 'currency' };
+  const result = await h.call('lead', 'send_message', message);
+  assert.equal((await h.call('lead', 'send_message', message)).receipt.id, result.receipt.id);
+  assert.equal(right.queue.length, 1);
+  assert.equal(h.get('other').queue.length, 0);
+});
+
+test('no_questions preserves one addressed decision, independent steps can proceed but done cannot', async t => {
+  const h = fixture(t);
+  const agent = h.add('standalone', null, { autonomy: 'no_questions' });
+  const request = { question: 'Какой квартал нужен в отчёте?', blocking: true, options: ['Первый', 'Второй'] };
+  const entry = await h.call(agent.id, 'ask', request);
+  assert.equal(entry.state, 'blocked');
+  assert.equal(entry.waitMs, 0);
+  assert.ok(entry.questionId);
+  assert.equal((await h.call(agent.id, 'ask', request)).questionId, entry.questionId);
+  assert.equal(agent.deferredQuestionCount, 1);
+  assert.notEqual(agent.waitingFor, 'answer');
+  await assert.rejects(h.call(agent.id, 'worker_done', { status: 'done', summary: 'ready' }), { status: 409 });
+  assert.equal(h.sessions.messages(agent.id).filter(m => m.question).length, 1);
+  h.sessions.answerQuestion(agent.id, { questionId: entry.questionId, expectedTurn: entry.expectedTurn, answer: 'Второй' });
+  assert.equal(agent.deferredQuestionCount, 0);
+  assert.equal(agent.queue.filter(q => q.answerTo === entry.questionId).length, 1);
+});

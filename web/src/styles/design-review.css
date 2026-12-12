@@ -1,0 +1,377 @@
+/* Рабочие поверхности. Цвет состояния остаётся за индикаторами и диффами. */
+:root:not([data-theme="light"]) {
+  --ink-4: #898989;
+  --focus: #cbcbcb;
+  --shadow-pop: 0 0 0 1px var(--rule-strong), 0 8px 24px rgb(0 0 0 / 34%);
+}
+
+.statusbar .sb-mcp { min-height: 24px; }
+.statusbar > :is(.sb-mcp, .conn) { position: relative; }
+.statusbar > :is(.sb-mcp, .conn):not(:first-child)::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: -4px;
+  top: 50%;
+  height: 12px;
+  margin-top: -6px;
+  border-inline-start: 1px solid var(--rule-strong);
+  pointer-events: none;
+}
+.statusbar .sb-skills-detail { border: 0; padding-inline-start: 0; color: var(--ink-3); }
+@media (max-width: 640px) {
+  .statusbar > .sb-setup::before { content: none; }
+}
+@media (max-width: 520px) {
+  .statusbar > :is(.sb-mcp, .conn)::before { inset-inline-start: -3px; }
+}
+.statusbar .sb-mcp[aria-expanded="true"],
+.icon-btn.setting-info[aria-expanded="true"] {
+  color: var(--ink);
+  background: var(--active);
+}
+.icon-btn.setting-info {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  margin-inline-start: 2px;
+}
+.icon-btn.setting-info svg { width: 15px; height: 15px; }
+.settings-body .disclosure-toggle,
+.composer-queue .cq-toggle { min-height: 24px; }
+.inbox-filters button { min-width: 32px; padding-inline: 5px; }
+.inbox-filters button:hover { color: var(--ink); background: var(--deck-2); }
+
+/* Выравнивание подписей и действий, в том числе при длинном пути Windows. */
+.settings-body :is(#set-ui, #set-chats) .set-row { padding-block: 12px; }
+.settings-body .settings-section { margin-bottom: 24px; }
+.settings-body .settings-section h2 { font-size: 16px; }
+.settings-body .projects-path {
+  justify-content: flex-end;
+  gap: 4px 8px;
+  border-radius: var(--r-2);
+}
+@container (max-width: 900px) {
+  .settings-body .projects-path .auto-text { flex-basis: calc(100% - 28px); }
+}
+@container (min-width: 760px) and (max-width: 980px) {
+  .settings-body .set-row:not([data-wide]):has(> .set-control > .select-trigger:only-child) {
+    grid-template-columns: minmax(0, 1fr) minmax(196px, 38%);
+    column-gap: 16px;
+  }
+}
+
+/* В узком окне оставляем кнопки у правой границы даже на второй строке. */
+.dp-head .dp-primary { justify-content: flex-end; min-width: 0; }
+.dp-primary .btn {
+  max-width: 100%;
+  min-height: var(--h-ctl-lg);
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container detail (min-width: 680px) and (max-width: 880px) {
+  .dp-head:has(> .dp-primary) {
+    grid-template-columns: minmax(0, 1fr) fit-content(45%);
+    column-gap: 16px;
+  }
+}
+.rel-chip .rel-chip-x { width: 24px; height: 24px; flex: none; }
+
+/* Всплывающие панели и списки остаются читаемыми при коротком окне. */
+.popover:is(.sb-mcp-pop, .mcp-pop, .ctx-pop, .setting-help) {
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 8px;
+}
+.popover.sb-mcp-pop { padding: 12px 14px; font-size: var(--fs-md); }
+.sb-mcp-pop :is(.sb-status-actions, .sb-mcp-row) { padding-block: 9px; }
+.popover .option { min-height: 30px; border-radius: var(--r-1); }
+.popover .option[data-active] { outline: 1px solid var(--rule-strong); outline-offset: -1px; }
+.popover :focus-visible, .cq-items :focus-visible { outline-offset: -2px; }
+
+/* При ограничении высоты grid иначе сжимает двухстрочные сообщения до 32 px. */
+.cq-items { grid-auto-rows: max-content; scroll-padding-block: 4px; overscroll-behavior: contain; }
+.cq-item + .cq-item { border-top: 1px solid var(--rule); }
+.cq-item { padding-block: 4px; }
+.cq-index { font-variant-numeric: tabular-nums; }
+.cq-actions { flex: none; margin-inline-start: auto; }
+.chat-col .msg-user { overflow-wrap: anywhere; }
+.empty h2 { text-wrap: balance; overflow-wrap: anywhere; }
+
+/* Только пиктограмма. Фон при наведении остаётся общим для всех режимов. */
+.composer-bar .mode-access > svg:not(.select-chev),
+.composer-bar .composer-mode-icon > .lucide-message-circle-off {
+  color: var(--full-access);
+}
+/* В новом запросе остаётся видимым проект. Режим открывается так же, как в чате. */
+.handoff-bar .mode-select.select-trigger:has(> svg:not(.select-chev)) {
+  flex: none;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-1);
+}
+.handoff-bar .mode-select:has(> svg:not(.select-chev)) > .select-chev { display: none; }
+.handoff-bar .mode-select:has(> svg:not(.select-chev)) > .select-value {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.handoff-bar .mode-select.select-trigger:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  background: var(--deck-2);
+}
+.home-view:has(.handoff) { overflow-anchor: none; }
+.handoff .handoff-box { border-radius: var(--r-3); box-shadow: none; }
+.handoff-bar > .icon-btn[aria-expanded="true"] { color: var(--ink); background: var(--deck-3); }
+.handoff-options {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding-block: 10px 0;
+  border-color: var(--rule-strong);
+}
+.handoff-options .set-note { font-size: var(--fs-sm); line-height: 1.4; color: var(--ink-3); }
+.handoff-options .handoff-pickers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 208px), 1fr));
+}
+.handoff-pickers > .select-trigger {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  gap: 8px;
+  padding-inline: 9px;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+}
+.handoff-pickers > .select-trigger::before {
+  content: attr(aria-label);
+  flex: none;
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
+}
+.handoff-pickers > .select-trigger .select-value { text-align: end; }
+.handoff-pickers > .select-trigger:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  background: var(--deck-2);
+}
+.handoff-options .textarea { min-height: 44px; padding: 6px 9px; font-size: var(--fs-md); }
+.handoff-examples { container: starters / inline-size; gap: 6px; align-items: stretch; }
+.handoff-examples .handoff-example {
+  flex: 1 0 auto;
+  justify-content: center;
+  border-radius: var(--r-2);
+  min-width: 0;
+  padding: 6px;
+  gap: 4px;
+  font-size: var(--fs-sm);
+  text-wrap: balance;
+}
+.handoff-examples .handoff-example svg { width: 14px; height: 14px; }
+/* Семь шаблонов: один ряд, затем 3+4 или 2+2+3 в узком чате. */
+@container starters (max-width: 728px) {
+  .handoff-examples .handoff-example { flex-basis: 23%; }
+  .handoff-examples .handoff-example:nth-child(-n+3) { flex-basis: 31%; }
+}
+@container starters (max-width: 515px) {
+  .handoff-examples .handoff-example:nth-child(-n+4) { flex-basis: 47%; }
+  .handoff-examples .handoff-example:nth-child(n+5) { flex-basis: 29%; }
+}
+.listbox .option:is([data-tone="access"], [data-value="no_questions"],
+  [data-value="bypassPermissions"], [data-value="yolo"]):not([aria-disabled="true"]) .option-label,
+.listbox .option[data-value="auto"]:has(> .lucide-shield-check):not([aria-disabled="true"]) .option-label {
+  color: var(--full-access);
+  font-weight: 600;
+}
+.listbox .option:is([data-value="no_questions"], [data-value="auto"], [data-value="bypassPermissions"], [data-value="yolo"]):not([aria-disabled="true"]) > :is(.lucide-shield-check, .lucide-message-circle-off) {
+  color: var(--full-access);
+}
+.menu-list .option[data-danger]:not([aria-disabled="true"]) {
+  color: color-mix(in srgb, var(--lamp-fail) 76%, var(--ink));
+  font-weight: 600;
+}
+
+/* В истории сохраняем все попытки. Действия восстановления — в нижней панели. */
+.chat-col .msg-error {
+  background: var(--ground);
+  border: 1px solid color-mix(in srgb, var(--lamp-fail) 32%, var(--rule));
+  color: var(--ink);
+  font: var(--fs-md)/1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.chat-failure .recovery-controls { justify-content: flex-end; margin-left: 0; }
+.chat-failure .chat-failure-actions { justify-content: flex-end; }
+.chat-failure .chat-failure-status > .lucide-circle-alert { color: var(--lamp-fail); }
+@container chat (min-width: 640px) {
+  .chat-failure-main:has(> .recovery-controls:not(:empty)) {
+    grid-template-columns: minmax(0, 1fr) fit-content(36%);
+    align-items: start;
+  }
+  .chat-failure-main > :not(.chat-failure-status, .recovery-controls) { grid-column: 1 / -1; }
+}
+
+/* Длинный ID модели не должен перекрывать время и действия в соседних колонках. */
+.ag-row .ag-context { grid-template-columns: minmax(0, 1fr); }
+.ag-context .ag-identity { min-width: 0; max-width: 100%; }
+.ag-identity .ag-model { display: block; min-width: 0; max-width: 100%; }
+
+/* Не меняем габариты кнопок и не окрашиваем статус рядом с логотипом. */
+.session-tab-icon > img, .quick-tab-agent > button > img {
+  filter: grayscale(82%) contrast(88%);
+  opacity: .84;
+}
+.composer-bar > .icon-btn > svg,
+.handoff-bar .mode-select > svg:not(.select-chev),
+.composer-bar .composer-mode-icon > svg {
+  width: 18px;
+  height: 18px;
+  stroke-width: 2;
+  shape-rendering: geometricPrecision;
+}
+.chat-failure { scroll-padding-block: 10px; }
+.chat-failure-main { padding-bottom: 8px; }
+.chat-failure-main .recovery-controls { padding-bottom: 0; }
+.chat-failure .chat-failure-details > summary {
+  display: flex;
+  min-height: 30px;
+}
+.chat-failure-details[open] > summary { color: var(--ink); font-weight: 600; }
+.chat-failure .error-details > .btn { display: flex; margin-inline-start: auto; }
+.chat-failure :is(pre, summary, button):focus-visible { outline-offset: -2px; }
+.chat-failure pre { font-size: var(--fs-sm); tab-size: 4; }
+.chat-bottom:has(.chat-failure, .composer-queue) {
+  max-height: 80%;
+  overflow-y: auto;
+  scroll-padding-block: 8px;
+}
+
+/* Обзор всех проектов. При прокрутке сохраняем название группы и место действия. */
+.ag-list { scroll-padding-block: 40px 12px; scrollbar-gutter: stable; }
+.ag-list .ag-group {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: var(--fs-md);
+}
+/* Когда данные ещё не пришли, счётчики фильтров не должны выглядеть достоверными. */
+.agents-view:has(> .empty[role="status"]) :is(.ag-limits, .ag-chip-n) { visibility: hidden; }
+.ag-row .ag-main { grid-template-columns: minmax(0, 1fr); }
+.ag-row .ag-title, .ag-row .ag-actions, .ag-row .ag-team-count > span { min-width: 0; }
+.ag-row .ag-name { min-height: 24px; }
+.ag-row .ag-time { justify-self: end; }
+.ag-row .ag-team-count { max-width: 100%; overflow-wrap: anywhere; }
+.ag-row[data-cat="you"] .ag-state, .ag-row[data-cat="you"] .ag-who {
+  color: color-mix(in srgb, var(--lamp-ask) 78%, var(--ink));
+}
+.ag-row[data-cat="you"]:has(.st:is([data-s="auth"], [data-s="interrupted"])) .ag-state {
+  color: color-mix(in srgb, var(--lamp-run) 76%, var(--ink));
+}
+.ag-row[data-cat="fail"] .ag-state {
+  color: color-mix(in srgb, var(--lamp-fail) 78%, var(--ink));
+}
+.ag-row:has(.st[data-s="stalled"]) .ag-state,
+.ag-row:has(.st[data-s="queued"]) .ag-state {
+  color: color-mix(in srgb, var(--lamp-run) 76%, var(--ink));
+}
+.ag-row:has(.ag-fold[aria-expanded="true"]) { background: var(--deck-2); }
+.ag-row .ag-actions > .btn { max-width: 100%; min-height: 26px; }
+.ag-detail .ag-detail-foot { justify-content: flex-end; }
+.ag-detail .ag-member-main, .ag-detail .ag-workplace { max-width: 100%; }
+.ag-detail .ag-member-main .ag-model { min-width: 0; max-width: 100%; }
+.ag-detail .ag-member { padding-block: 8px; }
+.ag-detail .ag-member .ag-meta { row-gap: 4px; }
+@container agents (max-width: 820px) {
+  .ag-row .ag-identity { column-gap: 8px; }
+  .ag-item .ag-detail { padding-inline: 8px; }
+}
+@container agents (max-width: 540px) {
+  .ag-row .ag-time { justify-self: start; }
+  .ag-row .ag-actions { max-width: 142px; }
+  .ag-detail .ag-member > .btn { margin-inline-start: auto; }
+}
+
+/* Загрузка, недоступные данные и повторные попытки. Диагностика читается слева. */
+.empty[role="status"]:has(.spinner) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 16px;
+  font-size: var(--fs-md);
+}
+.empty[role="status"] .spinner.empty-icon { width: 18px; height: 18px; flex: none; color: var(--ink-2); }
+.empty[role="status"] p { margin: 0; }
+.skeleton[role="status"] { gap: 12px; padding-block: 10px; }
+.skeleton[role="status"] span { height: 9px; background: var(--deck-3); }
+@media (prefers-reduced-motion: reduce) {
+  .skeleton[role="status"] span, .empty[role="status"] .spinner { animation: none; }
+}
+.empty:has(> .mono), .chat-col > .empty:has(> .btn) {
+  grid-template-columns: minmax(0, 66ch);
+  align-content: safe center;
+  justify-items: start;
+  text-align: start;
+  overflow: auto;
+  padding: clamp(16px, 4vw, 40px);
+}
+.empty > p.mono, .chat-col > .empty:has(> .btn) > p,
+.crash-card .mono, .crash-region .mono {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-2);
+  background: var(--well);
+  color: var(--ink-2);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  text-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.chat-col > .empty:has(> .btn) > .btn,
+:is(.crash-card, .auth-card) > .btn { justify-self: end; }
+.banner, .field-error, .handoff-error, .term-status > span { overflow-wrap: anywhere; }
+.banner > .btn, .term-status > .btn { flex: none; margin-inline-start: auto; }
+.term-status { background: var(--ground); border-bottom: 1px solid var(--rule); font-size: var(--fs-md); }
+.term-status > span { flex: 1 1 180px; }
+.crash-full, .auth-scrim { overflow: auto; align-items: safe center; }
+.crash-card, .auth-card { grid-template-columns: minmax(0, 1fr); }
+
+/* Не отдаём всю ширину названия проекта четырём счётчикам. */
+.tree-project:has(> .sidebar-count ~ .sidebar-count ~ .sidebar-count) {
+  height: auto;
+  min-height: var(--tree-row-height);
+  flex-wrap: wrap;
+  row-gap: 0;
+  padding-block: 2px 4px;
+}
+.tree-project:has(> .sidebar-count ~ .sidebar-count ~ .sidebar-count) > .project-target {
+  flex-basis: calc(100% - 102px);
+  min-height: 24px;
+}
+.tree-project:has(> .sidebar-count ~ .sidebar-count ~ .sidebar-count) > .sidebar-count {
+  order: 1;
+  margin-inline-end: 4px;
+}
+.tree-project:has(> .sidebar-count ~ .sidebar-count ~ .sidebar-count) > .project-target + .sidebar-count {
+  margin-inline-start: 38px;
+}
+.recovery-list { scroll-padding-block: 8px; grid-auto-rows: max-content; }
+.recovery-list .recovery-row { padding-block: 7px; }
+.recovery-title .ellipsis {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.recovery-list .recovery-row + .recovery-row { border-top: 1px solid var(--rule); }
+.recovery-meta { overflow-wrap: anywhere; }
+.recovery-instruction summary { min-height: 24px; }

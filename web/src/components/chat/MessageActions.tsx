@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import { Copy } from 'lucide-react'
+import type { MessageReply } from '../../types'
+import { CornerUpLeft, ArrowUpRight, Copy, X } from 'lucide-react'
 import { copy } from '../WorktreeMenu'
 import { IconButton } from '../ui'
 import { safeToolText } from '../../lib/toolRun'
@@ -15,5 +16,16 @@ export function MessageActions({ children, at, status }: { children?: ReactNode;
   return <div className="msg-actions" role="group" aria-label="Действия с сообщением">
     {children}
     {date && <time dateTime={date.toISOString()} title={[date.toLocaleString('ru-RU'), status].filter(Boolean).join(' · ')}>{clockTime.format(date)}</time>}
+  </div>
+}
+
+export function ReplyPreview({ sessionId, reply, remove }: { sessionId: string; reply: MessageReply; remove?: () => void }) {
+  return <div className="reply-preview">
+    <button type="button" className="reply-source" aria-label="Перейти к исходному сообщению" title={reply.text}
+      onClick={() => window.dispatchEvent(new CustomEvent('harness:goto', { detail: { sessionId, messageId: reply.id } }))}>
+      <CornerUpLeft aria-hidden /><strong>{reply.author === 'user' ? 'Ваше сообщение' : 'Ответ агенту'}</strong>
+      <span className="ellipsis">{reply.text}</span><ArrowUpRight aria-hidden />
+    </button>
+    {remove && <IconButton size="sm" label="Отменить ответ" icon={<X />} onClick={remove} />}
   </div>
 }

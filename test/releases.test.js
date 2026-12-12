@@ -157,6 +157,16 @@ test('agent proposal asks once for unfamiliar wording in a new project chat, the
     workspace_id: ws.id, work_run_id: s.routingId, source_message_id: message.id, expected_head: gitIn(repo, 'rev-parse', 'HEAD'), expected_revision: message.turn,
     operation: 'implement', primary: 'release/1.5', add: ['develop'], publication: 'create', publish: ['release/1.5', 'develop'], ...patch,
   }, { 'x-harness-session': s.id });
+  const inspect = await h.api('POST', '/api/agent/inspect_context', {
+    include_targets: true, workspace_id: ws.id, target_query: 'release/1.54',
+  }, { 'x-harness-session': s.id });
+  assert.equal(inspect.status, 200, JSON.stringify(inspect.body));
+  const { proposalBase, branches } = inspect.body.delivery;
+  assert.equal(proposalBase.source_message_id, message.id);
+  assert.equal(proposalBase.expected_head, gitIn(repo, 'rev-parse', 'HEAD'));
+  assert.equal(proposalBase.expected_revision, message.turn);
+  assert.equal(proposalBase.workspace_id, ws.id);
+  assert.deepEqual(branches.sort(), ['release/1.54.0', 'release/1.54.1']);
   const wrong = await propose({ source_message_id: 'm_from_somewhere_else' });
   assert.equal(wrong.status, 409);
   const first = await propose();

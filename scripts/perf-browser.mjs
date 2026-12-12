@@ -103,6 +103,12 @@ try {
   await call('Page.enable');
   await call('Network.enable');
   await call('Performance.enable');
+  const slowdown = Number(process.env.HARNESS_TEST_CPU_RATE || 1);
+  if (Number.isFinite(slowdown) && slowdown > 1 && slowdown <= 20) {
+    await call('Emulation.setCPUThrottlingRate', { rate: slowdown });
+    await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    console.log('cpuSlowdown', slowdown);
+  }
   await call('Page.addScriptToEvaluateOnNewDocument', { source: '(' + setup + ')()' });
   console.log('chrome', (await call('Browser.getVersion')).product);
   const selector = '.tabpanel:not([hidden]) .composer-input';

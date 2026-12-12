@@ -194,7 +194,7 @@ export function useWhere(task: Task) {
       <span>Где</span>
       <Select label="Где работать" value={where} onChange={setWhere} placeholder="Выберите…"
         options={[
-          ...(rootWs ? [{ value: 'root', label: 'Все проекты: агент выберет репозиторий по SDD' }] : []),
+          ...(rootWs ? [{ value: 'root', label: 'Общая папка', hint: 'Агент выберет проект по SDD' }] : []),
           ...repos.map((w) => ({ value: w.id, label: `Репозиторий: ${w.name}`, hint: sug?.id === w.id && !sure ? 'возможно' : undefined })),
         ]} />
       {where === sure && sug?.reason && <span className="field-hint">{sug.reason}</span>}

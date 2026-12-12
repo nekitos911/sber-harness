@@ -164,10 +164,10 @@ function Stakes({ wt, refusal }: { wt: Worktree | undefined; refusal: Refusal | 
   const lines = [
     dirty > 0 && `${dirty} незакоммиченных файлов будут потеряны`,
     ahead > 0 && `${ahead} коммитов ещё не в базовой ветке`,
-    running > 0 && `${running} агентов работает прямо сейчас: их ход будет остановлен`,
+    running > 0 && `${running} агентов ещё работают. Дождитесь завершения или остановите их`,
     sessions > 0 && `${sessions} сессий уйдут в архив (история сохранится)`,
   ].filter(Boolean) as string[]
-  if (!lines.length) return <p className="muted">Незакоммиченных изменений и работающих агентов нет.</p>
+  if (!lines.length) return <p className="muted">Перед удалением проверим файлы, слияние ветки и активные процессы.</p>
   return <ul className="stakes">{lines.map((l) => <li key={l}>{l}</li>)}</ul>
 }
 
@@ -200,8 +200,10 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         const data = e.data && typeof e.data === 'object' ? (e.data as Refusal) : null
-        setRefusal(data ?? { dirty: wt?.dirty, ahead: wt?.ahead, running: wt?.running })
-        setError('Сервер отказал: в дереве есть несохранённая работа. Отметьте подтверждение, чтобы удалить всё равно.')
+        const canOverride = data && typeof data.dirty === 'number' && data.running === 0
+        setSure(false)
+        setRefusal(canOverride ? data : null)
+        setError(canOverride ? errorText(e) + '. Безопаснее оставить дерево или скрыть его.' : errorText(e))
       } else setError(errorText(e))
     } finally {
       setBusy(false)
@@ -273,14 +275,26 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   useEffect(() => {
     let current = true
     const sources = titles.current
-    void Promise.allSettled(sources.map((p) => api<Worktree[]>('GET', `/workspaces/${encodeURIComponent(p.id)}/worktrees`))).then((all) => {
+    const controller = new AbortController()
+    const results: Worktree[][] = []
+    const failed = new Set<number>()
+    let next = 0
+    const load = async () => {
+      while (current && next < sources.length) {
+        const i = next++
+        try {
+          results[i] = await api<Worktree[]>('GET', '/workspaces/' + encodeURIComponent(sources[i].id) + '/worktrees', undefined, { signal: controller.signal })
+        } catch { failed.add(i) }
+      }
+    }
+    void Promise.all(Array.from({ length: Math.min(3, sources.length) }, load)).then(() => {
       if (!current) return
-      setMissing(sources.filter((_, i) => all[i].status === 'rejected').map((p) => p.name))
-      setInventory(all.flatMap((r, i) => r.status === 'fulfilled' ? r.value.filter((w) => !w.main && !w.orphan).map((w) => ({
+      setMissing(sources.filter((_, i) => failed.has(i)).map((p) => p.name))
+      setInventory(results.flatMap((trees, i) => trees.filter((w) => !w.main && !w.orphan).map((w) => ({
         workspaceId: sources[i].id, project: sources[i].name, path: w.path, branch: w.branch, label: w.meta?.label, reasons: [],
-      })) : []))
+      }))))
     })
-    return () => { current = false }
+    return () => { current = false; controller.abort() }
   }, [])
 
   const visible = (inventory ?? []).filter((row) => [row.project, row.label, row.branch, row.path].some((v) => v?.toLowerCase().includes(query.trim().toLowerCase())))
@@ -323,9 +337,15 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
     finally { setBusy(null) }
   }
   const back = () => { setPreview(null); setResults(null); setError('') }
-  const groups = [...new Map(rows.map((r) => [r.workspaceId, r.project ?? r.workspaceId]))]
+  const groups = new Map<string, CleanupRow[]>()
+  for (const row of rows) {
+    const group = groups.get(row.workspaceId)
+    if (group) group.push(row)
+    else groups.set(row.workspaceId, [row])
+  }
+  const hiddenSelection = selection.size - visible.filter(row => selection.has(cleanupKey(row))).length
   const submitLabel = results ? (pending.length ? 'Проверить оставшиеся' : 'Готово') : preview
-    ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})` : 'Проверить выбранные'
+    ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})` : 'Проверить перед удалением'
 
   return (
     <Dialog title={workspaceId && projects[0] ? `Рабочие деревья · ${projects[0].name}` : 'Рабочие деревья всех проектов'}
@@ -333,7 +353,7 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
       danger={!results && preview?.operation === 'remove'} disabled={!results && (preview ? !runnable : !chosen.length)}
       onClose={closeDialog} onSubmit={() => results ? pending.length ? void checkRows(preview!.operation, pending) : closeDialog() : preview ? void run() : void checkRows('remove')}
       extraAction={results || preview ? <Button disabled={!!busy} onClick={back}>К выбору</Button>
-        : <Button disabled={!!busy || !chosen.length} onClick={() => void checkRows('sleep')}>Проверить скрытие</Button>}>
+        : <Button disabled={!!busy || !chosen.length} onClick={() => void checkRows('sleep')}>Скрыть без удаления…</Button>}>
       <div className="cleanup-body">
         {!preview && !results && <div className="cleanup-tools">
           <label className="field"><span>Найти дерево</span><Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Проект, ветка или путь" data-initial-focus /></label>
@@ -342,7 +362,9 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
             {selection.size > 0 && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setSelection(new Set())}>Снять выбор</Button>}
             <span className="muted" role="status">Выбрано {selection.size}{selection.size === 150 ? ' из 150 за раз' : ''}</span>
           </div>
-          <p>Перед удалением проверьте список. Ветки и история чатов сохраняются.</p>
+          {hiddenSelection > 0 && <p role="status">Из выбранных скрыто фильтром: {hiddenSelection}.
+            <button type="button" className="link-btn" onClick={() => setQuery('')}>Показать все</button></p>}
+          <p>Далее проверим изменения и запущенные процессы. Ветки и история чатов сохранятся.</p>
         </div>}
         {preview && <div className="cleanup-stage">
           <h3 ref={stage} tabIndex={-1}>{results ? 'Результаты операции' : preview.operation === 'remove' ? 'Проверка перед удалением' : 'Проверка перед скрытием'}</h3>
@@ -356,10 +378,12 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
         {error && <p className="field-error" role="alert">{error}</p>}
         {!inventory && <p role="status">Загружаем проекты…</p>}
         {!!inventory && !rows.length && <p>{query ? 'По этому запросу деревьев нет.' : 'Дополнительных рабочих деревьев нет.'}</p>}
-        {groups.map(([id, project]) => <section key={id} className="cleanup-project" aria-label={project}>
-          <h3>{project}</h3>
+        {[...groups].map(([id, group]) => <details key={id} className="cleanup-project" open={!!preview || !!query || groups.size <= 5}>
+          <summary>{group[0].project || id} <span className="muted num">{group.length}</span>
+            {!preview && group.some(row => selection.has(cleanupKey(row))) && <span className="muted"> · выбрано {group.filter(row => selection.has(cleanupKey(row))).length}</span>}
+          </summary>
           <ul className="cleanup-list">
-            {rows.filter((row) => row.workspaceId === id).map((row) => <li className="cleanup-entry" key={cleanupKey(row)}>
+            {group.map((row) => <li className="cleanup-entry" key={cleanupKey(row)}>
               <div className="cleanup-identity">
                 {preview ? <strong>{row.label || row.branch || basename(row.path)}</strong> : (
                   <Checkbox checked={selection.has(cleanupKey(row))} disabled={!!busy || (!selection.has(cleanupKey(row)) && selection.size >= 150)}
@@ -373,7 +397,7 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
               </div>}
             </li>)}
           </ul>
-        </section>)}
+        </details>)}
       </div>
     </Dialog>
   )

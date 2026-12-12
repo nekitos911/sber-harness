@@ -79,6 +79,23 @@ test('stdio rejects repeated invalid calls without HTTP, preserves empty reads a
   assert.deepEqual(routes, ['task_create', 'tools', 'task_list', 'task_create', 'task_create'].map(name => '/api/agent/' + name));
 });
 
+test('closing bridge stdin releases a stalled HTTP request', { timeout: 8000 }, async t => {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../mcp/harness-mcp.js', import.meta.url))], {
+    windowsHide: true, env: { ...process.env, HARNESS_TOKEN: 'test', HARNESS_SESSION_ID: '', HARNESS_SERVER_JSON: '',
+      HARNESS_CREDENTIAL_EXCHANGE: '0', HARNESS_URL: 'http://127.0.0.1:' + server.address().port },
+  });
+  t.after(() => { if (child.exitCode == null) child.kill(); server.closeAllConnections(); server.close(); });
+  const request = once(server, 'request');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 1 }) + '\n');
+  await request;
+  const exit = once(child, 'exit', { signal: AbortSignal.timeout(3000) });
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+});
+
 test('nested schema validates exact integers, array bounds and scalar alternatives without echoing input', () => {
   const schema = { type: 'object', additionalProperties: false, required: ['items'], properties: {
     items: { type: 'array', minItems: 1, maxItems: 2, items: { type: 'object', required: ['offset', 'value'], properties: {

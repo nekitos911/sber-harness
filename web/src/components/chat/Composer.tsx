@@ -1,17 +1,20 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowUp, Compass, FileText, Hand, ListChecks, MessageCircleOff, MessagesSquare, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { approvalOption, questionModes, questionOptions } from '../AgentModes'
+import { ArrowUp, FileText, Plus, ShieldCheck, Square, X } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { openFile } from '../WorktreeMenu'
 import { PastedTextChip } from './PastedTextChip'
 import { clearDraftPastes, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, saveDraftPaste, uploadPaste, type PasteRef } from '../../lib/pastedText'
-import type { Session } from '../../types'
+import { PROJECT_FILE, projectFileDrop } from '../../lib/mention'
+import { ReplyPreview } from './MessageActions'
+import type { Session, MessageReply } from '../../types'
 import { IconButton, Select } from '../ui'
 import { isContextCompacting } from './contextCompaction'
-import { MentionMirror, useComposerSuggest } from './Suggest'
+import { MentionMirror, REQUEST_PLACEHOLDER, useComposerSuggest } from './Suggest'
 import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
-import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../../lib/agents'
+import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
 import { attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
@@ -41,14 +44,10 @@ function AttFace({ a, n, cwd }: { a: Att; n: number; cwd: string }) {
 }
 
 const dismissedFollowups = new Map<string, string>()
-const AUTONOMY_HINT = {
-  consult: 'Агент согласует с вами важные решения, которые вы ему не поручили.',
-  independent: 'Агент сам решает технические вопросы. Обратится к вам, если работа заблокирована или нужно разрешение.',
-  no_questions: 'Агент сам разбирает технические вопросы. Если требования противоречат друг другу, отметит проблему и продолжит независимые задачи.',
-}
+
 const DELIVERY_PREF = 'harness.composer.delivery'
 const DELIVERY_MODES = [
-  { value: 'steer', label: 'Приоритетное уточнение', hint: 'С ответом инструмента Harness или следующим ходом перед обычной очередью.' },
+  { value: 'steer', label: 'Уточнить по ходу работы', hint: 'При первой безопасной возможности. Если агент занят, уточнение будет передано перед обычной очередью.' },
   { value: 'queue', label: 'В конец очереди', hint: 'После текущего хода и ранее поставленных сообщений.' },
   { value: 'interrupt', label: 'Прервать ход и передать', hint: 'Завершить текущий ход на безопасной границе. Следующий ход получит сообщение и контекст остановки.' },
 ]
@@ -59,7 +58,7 @@ function readDeliveryMode(): DeliveryMode {
 }
 
 /** `force`: the person took over a chat GigaCode writes in a terminal — its messages go even so. */
-export function Composer({ session, active, force = false }: { session: Session; active: boolean; force?: boolean }) {
+export function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const settings = useSettings()
   const agentSettings = settings?.agents[session.agent]
@@ -125,20 +124,20 @@ export function Composer({ session, active, force = false }: { session: Session;
   const nextMode = compacting || slash ? 'queue' : canInterruptTurn && interrupt ? 'interrupt' : deliveryMode
   useEffect(() => { if (!canInterruptTurn || !hasDraft) setInterrupt(false) }, [canInterruptTurn, hasDraft])
   const sendLabel = !running ? 'Отправить' : nextMode === 'interrupt' ? 'Прервать ход и передать' :
-    nextMode === 'steer' ? 'Поставить уточнение в приоритетную очередь' : 'Поставить в очередь'
+    nextMode === 'steer' ? 'Передать уточнение при первой возможности' : 'Поставить в очередь'
   const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}`
   const deliveryTip = slash ? 'Команда будет отправлена в очереди' : compacting ? 'Сообщение ждёт завершения сжатия' :
     `Способ доставки: ${DELIVERY_MODES.find(({ value }) => value === nextMode)?.label}`
   const stopPending = !!useActionJob(`stop:${session.id}`) || session.stopping
 
-  useTextareaHeight(ref, text, 320)
+  useTextareaHeight(ref, text, 320, active)
 
   useLayoutEffect(() => { if (active && !document.activeElement?.closest('.tabbar')) ref.current?.focus() }, [active])
   useLayoutEffect(() => { submitted.current = false }, [text, atts])
 
   const update = (v: string) => { setRetainedFollowup(null); setDraft(session.id, v) }
   const suggest = useComposerSuggest({
-    input: ref, text, caret, cwd: session.cwd, agentId: session.agent,
+    input: ref, text: active ? text : '', caret, cwd: session.cwd, agentId: session.agent,
     onInsert: (start, end, value) => {
       update(text.slice(0, start) + value + text.slice(end))
       const pos = start + value.length
@@ -211,6 +210,10 @@ export function Composer({ session, active, force = false }: { session: Session;
     const clips = draftPastes(session.id, draft)
     const leadingClip = clips[0] && draft.startsWith(pasteTag(clips[0].slot)) ? clips[0] : undefined
     const slashCommand = (leadingClip?.text.trimStart() ?? draft).startsWith('/')
+    if (reply && slashCommand) {
+      toast('Снимите цитату перед отправкой команды', 'info')
+      return
+    }
     if (clips.length) {
       const bySlot = new Map(clips.map((clip) => [clip.slot, new Blob([clip.text]).size]))
       const bytes = draftPasteSpans(draft).reduce((total, { slot }) => total + (bySlot.get(slot) ?? 0), 0)
@@ -247,13 +250,15 @@ export function Composer({ session, active, force = false }: { session: Session;
       !current.turnClosing && !current.stopping && !current.waitingFor && !current.acpRecovery && !isContextCompacting(current)
     const mode = slashCommand ? 'queue' : nextMode === 'interrupt' && !canInterrupt ? 'steer' : nextMode
     void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt',
-      session.plan && clarification ? 'clarification' : undefined)
+      session.plan && clarification ? 'clarification' : undefined, reply?.id)
+    if (reply) onReply?.(null)
     setInterrupt(false)
     update('')
     setAttachments([])
   }
 
-  const restoreQueued = (body: string) => {
+  const restoreQueued = (body: string, previousReply?: MessageReply) => {
+    if (previousReply) onReply?.(previousReply)
     const { text: draft, paths } = splitAttachments(body)
     const previous = getState().drafts[session.id]?.trimEnd()
     const offset = attachments.current.length
@@ -287,8 +292,9 @@ export function Composer({ session, active, force = false }: { session: Session;
   const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
   const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
     : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
-  const autonomy = session.autonomy && { consult: 'С консультациями', independent: 'Самостоятельно', no_questions: 'Без вопросов' }[session.autonomy]
-  const AutonomyIcon = session.autonomy === 'no_questions' ? MessageCircleOff : session.autonomy === 'consult' ? MessagesSquare : Compass
+  const questionMode = session.autonomy ? questionModes[session.autonomy] : null
+  const autonomy = questionMode?.label
+  const AutonomyIcon = questionMode?.Icon ?? ShieldCheck
   const modeDescription = [
     session.readOnly && 'Доступ к рабочей области: только чтение.',
     autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
@@ -303,8 +309,28 @@ export function Composer({ session, active, force = false }: { session: Session;
     <>
     <QueueList session={session} restore={restoreQueued} />
     <div className="composer"
-      onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
-      onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); void attach([...e.dataTransfer.files]) }}>
+      onDragOver={e => {
+        if (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes(PROJECT_FILE)) {
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'copy'
+          e.currentTarget.dataset.dropOver = 'true'
+        }
+      }}
+      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) delete e.currentTarget.dataset.dropOver }}
+      onDrop={e => {
+        delete e.currentTarget.dataset.dropOver
+        if (e.dataTransfer.types.includes(PROJECT_FILE)) {
+          e.preventDefault()
+          const value = projectFileDrop(e.dataTransfer, session.cwd)
+          if (!value) return toast('Файл из другой рабочей папки', 'info')
+          const pos = ref.current?.selectionStart ?? text.length
+          replaceSelection(pos, pos, (pos && !/\s/.test(text[pos - 1]) ? ' ' : '') + value)
+        } else if (e.dataTransfer.files.length) {
+          e.preventDefault()
+          void attach([...e.dataTransfer.files])
+        }
+      }}>
+      {reply && <ReplyPreview sessionId={session.id} reply={reply} remove={() => onReply?.(null)} />}
       {(atts.length > 0 || pastes.length > 0) && (
         <div className="composer-atts" role="list" aria-label="Вложения">
           {pastes.map((clip) => (
@@ -339,7 +365,7 @@ export function Composer({ session, active, force = false }: { session: Session;
         data-followup={!!followup || undefined}
         aria-describedby={followup ? descriptionId : undefined}
         aria-keyshortcuts={followup ? 'Tab ArrowRight Escape' : undefined}
-        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : 'Задайте вопрос. @ — файлы, / — команды')}
+        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : REQUEST_PLACEHOLDER)}
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}
@@ -426,23 +452,19 @@ export function Composer({ session, active, force = false }: { session: Session;
             onChange={(m) => void setMode(m)}
             display={session.readOnly ? 'Только чтение · ' + modeShort(mode) : modeShort(mode)}
             options={modes.map((m) => {
-              const Icon = FULL_ACCESS.has(m) ? ShieldCheck : m === 'plan' ? ListChecks : m === 'auto-edit' || m === 'acceptEdits' ? Pencil : Hand
+              const option = approvalOption(m, modeLabels)
               const disabled = !!policy && !policy.options.includes(m)
               const hint = disabled ? policy.scope === 'delegated' ? 'Профиль не поддерживает ограниченный режим координатора.' :
-                'Режим ограничен ролью или профилем этого агента.' : modeHint(m, modeLabels)
-              return { value: m, label: modeShort(m), hint, disabled, icon: <Icon aria-hidden /> }
+                'Режим ограничен ролью или профилем этого агента.' : option.hint
+              return { ...option, hint, disabled }
             })}
           />
         )}
         {autonomy && (session.parentId || session.virtual
-          ? <span className="composer-mode-icon inherited" role="img" tabIndex={0} aria-label={'Режим координатора · ' + autonomy} data-tip={'Режим координатора. ' + AUTONOMY_HINT[session.autonomy!]}><AutonomyIcon aria-hidden /></span>
-          : <Select size="sm" label="Самостоятельность" className="composer-mode-icon" placement="top-start"
-              compactHints description={'Когда агент задаёт вопросы. ' + AUTONOMY_HINT[session.autonomy!]} triggerIcon={<AutonomyIcon aria-hidden />}
-              value={session.autonomy!} options={[
-                { value: 'consult', label: 'Согласование', hint: AUTONOMY_HINT.consult },
-                { value: 'independent', label: 'Самостоятельно', hint: AUTONOMY_HINT.independent },
-                { value: 'no_questions', label: 'Без вопросов', hint: AUTONOMY_HINT.no_questions },
-              ]} onChange={async value => {
+          ? <span className={'composer-mode-icon inherited' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} role="img" tabIndex={0} aria-label={'Самостоятельность координатора · ' + autonomy} data-tip={'Самостоятельность координатора. ' + questionMode?.hint}><AutonomyIcon aria-hidden /></span>
+          : <Select size="sm" label="Самостоятельность" className={'composer-mode-icon' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} placement="top-start"
+              compactHints description={'Когда агент задаёт вопросы. ' + questionMode?.hint} triggerIcon={<AutonomyIcon aria-hidden />}
+              value={session.autonomy!} options={questionOptions} onChange={async value => {
                 const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
                 if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
               }} />)}

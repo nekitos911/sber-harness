@@ -142,8 +142,10 @@ test('gauge различает нативное авто, выключенный
     used: 20300, limit: 183500, basis: 'auto', remaining: 163200, percent: 11.1, level: 'safe', estimated: true, limitDisplay: '183.5k',
   });
   assert.deepEqual(contextGauge({ used: 85000, estimatedUsed: 20300, policy: estimate }), {
-    used: 85000, limit: null, basis: 'effective', remaining: null, percent: null, level: 'unknown', estimated: false,
+    used: 85000, limit: 183500, basis: 'auto', remaining: 98500, percent: 46.3, level: 'safe', estimated: false, limitDisplay: '183.5k',
   });
+  assert.equal(contextGauge({ used: 85000, policy: { ...estimate, nativeAuto: false } }).limit, null);
+  assert.equal(contextGauge({ used: 85000, policy: { ...estimate, policyStale: true } }).limit, null);
   const disabled = parseContextUsage('Context window: 262144 tokens\nEffective window: 242144 tokens\nAuto threshold: 183500 tokens\nАвтосжатие: выключено');
   assert.equal(disabled.nativeAuto, false);
   assert.equal(contextGauge({ used: 190000, policy: { ...disabled, policyScope: 'active' } }).limit, 242144);

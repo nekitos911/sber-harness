@@ -18,7 +18,7 @@ export interface SbPrefs {
   teamView: boolean
   projectNames: Record<string, string>
   hiddenProjects: string[] // «Показать → Проекты»: unchecked ones
-  folders: boolean // «Все проекты» and plain folders
+  folders: boolean // «Общая папка» and plain folders
   group: GroupBy
   sort: SortBy // worktrees inside a project / group
   order: ProjectOrder
@@ -28,6 +28,7 @@ export interface SbPrefs {
   showModel: boolean
   showTime: boolean
   hideSleeping: boolean
+  runningOnly: boolean
   hideMain: boolean
   hideAgentMade: boolean
   hideDetached: boolean
@@ -40,7 +41,7 @@ export const DEFAULT_PREFS: SbPrefs = {
   teamView: false, projectNames: {}, hiddenProjects: [], folders: true, group: 'project', sort: 'activity', order: 'manual', projectOrder: [],
   cards: 'compact', showAction: true, showModel: true, showTime: true,
   hideSleeping: false, hideMain: false, hideAgentMade: false, hideDetached: false, hideEmpty: false,
-  showCli: true, chatsMaxAgeDays: 0,
+  showCli: true, chatsMaxAgeDays: 0, runningOnly: false,
 }
 
 /** Saved prefs of any version: the old «Скрыть созданные вне harness (CLI)» is now the off position of «Из CLI». */
@@ -51,7 +52,42 @@ export function loadPrefs(saved: (Partial<SbPrefs> & { hideExternal?: boolean })
 
 /** Something is hidden by the choice: the dot on the sliders button. */
 export const hidesSomething = (p: SbPrefs) =>
-  p.hiddenProjects.length > 0 || !p.folders || !p.showCli || p.chatsMaxAgeDays > 0 || p.hideSleeping || p.hideMain || p.hideAgentMade || p.hideDetached || p.hideEmpty
+  p.runningOnly || p.hiddenProjects.length > 0 || !p.folders || !p.showCli || p.chatsMaxAgeDays > 0 || p.hideSleeping || p.hideMain || p.hideAgentMade || p.hideDetached || p.hideEmpty
+
+export function hiddenProjectIds(projects: { id: string; isGit?: boolean; kind?: string | null }[], p: SbPrefs) {
+  const hidden = new Set(p.hiddenProjects)
+  if (!p.folders) for (const w of projects) if (!w.isGit || w.kind === 'folder') hidden.add(w.id)
+  return hidden
+}
+
+export function chatHidden(p: SbPrefs, s: { status: string; lastActivityAt: number; waitingFor?: string | null; openQuestionCount?: number; origin?: string | null }, now: number, protectedChat: boolean, searching: boolean, busy: boolean) {
+  if (protectedChat || s.waitingFor || s.openQuestionCount) return false
+  return (p.runningOnly && !busy) || (!p.showCli && s.origin === 'cli') || (!searching && !busy && staleChat(p, s, now))
+}
+
+/** Keys already normalized by wtKey. Look up parents instead of scanning every project for each chat. */
+export function containingKey(path: string, paths: ReadonlyMap<string, string>): string | null {
+  while (path) {
+    if (paths.has(path)) return path
+    const slash = path.lastIndexOf('/')
+    if (slash < 0) break
+    if (slash === 0) return paths.has('/') ? '/' : null
+    path = path.slice(0, slash)
+  }
+  return null
+}
+
+export function byProject<T>(rows: T[], owner: (row: T) => string | null) {
+  const result = new Map<string, T[]>()
+  for (const row of rows) {
+    const id = owner(row)
+    if (!id) continue
+    const list = result.get(id)
+    if (list) list.push(row)
+    else result.set(id, [row])
+  }
+  return result
+}
 
 /** Every setting at its default (the manual order is the user's arrangement, not a setting). */
 export const isDefault = (p: SbPrefs) =>
@@ -70,10 +106,10 @@ export function filteredOut(p: SbPrefs, w: WtFacts): boolean {
 }
 
 export function worktreeFilterReason(p: SbPrefs, w: WtFacts) {
-  if (p.hideSleeping && w.sleeping) return 'фильтр спящих деревьев'
+  if (p.hideSleeping && w.sleeping) return 'скрыты деревья в режиме сна'
   if (p.hideMain && w.main) return 'фильтр основных копий'
   if (p.hideAgentMade && w.createdBy === 'agent') return 'фильтр деревьев агентов'
-  if (!p.showCli && !w.main && !w.chats && (!w.createdBy || w.createdBy === 'external')) return 'фильтр «Из CLI»'
+  if (!p.showCli && !w.main && !w.chats && (!w.createdBy || w.createdBy === 'external')) return 'скрыты внешние рабочие деревья'
   if (p.hideDetached && w.detached) return 'фильтр деревьев без ветки'
   if (p.hideEmpty && w.empty) return 'фильтр пустых деревьев'
   return ''
@@ -126,13 +162,18 @@ export function compareRows(sort: SortBy): (a: RowFacts, b: RowFacts) => number 
 /** Projects in the chosen order; manual = the dragged order, projects it does not know yet after, as the server lists them. */
 export function orderProjects<T extends { id: string; name: string }>(list: T[], p: SbPrefs, lastOf: (x: T) => number): T[] {
   if (p.order === 'alpha') return [...list].sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }))
-  if (p.order === 'activity') return [...list].sort((a, b) => lastOf(b) - lastOf(a))
+  if (p.order === 'activity') {
+    const last = new Map(list.map(w => [w.id, lastOf(w)]))
+    return [...list].sort((a, b) => last.get(b.id)! - last.get(a.id)!)
+  }
   return keepOrder(list, (x) => x.id, p.projectOrder)
 }
 
 /** `list` in the order of the keys `held` (items it does not know after, in their own order). */
 export function keepOrder<T>(list: T[], key: (x: T) => string, held: string[]): T[] {
-  const at = (x: T) => { const i = held.indexOf(key(x)); return i < 0 ? held.length + list.indexOf(x) : i }
+  if (!held.length) return [...list]
+  const positions = new Map(held.map((k, i) => [k, i]))
+  const at = (x: T) => positions.get(key(x)) ?? held.length
   return [...list].sort((a, b) => at(a) - at(b))
 }
 

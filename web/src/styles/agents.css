@@ -93,7 +93,6 @@
 .ag-actions { justify-content: flex-end; }
 .ag-actions .btn { font-weight: 500; }
 .ag-more { display: flex; margin: 10px auto 0; }
-.ag-pagination { display: flex; justify-content: center; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 
 .ag-detail {
   grid-template-columns: minmax(0, 1fr);

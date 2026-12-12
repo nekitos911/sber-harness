@@ -1,0 +1,41 @@
+.settings-body .git-scope {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.git-scope .set-control, .git-scope .set-rows { grid-template-columns: minmax(0, 1fr); }
+.git-scope .settings-adv > .disclosure-head .disclosure-toggle {
+  min-height: 30px; height: auto; color: var(--ink-2);
+}
+.git-scope .settings-adv > .disclosure-head .disclosure-toggle:hover { color: var(--ink); }
+.git-project-picker {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px;
+  padding-block: 2px 4px; min-width: 0;
+}
+.git-project-picker strong {
+  display: flex; align-items: center; gap: 7px; min-height: var(--h-ctl);
+  font-size: var(--fs-base); font-weight: 600;
+}
+.git-project-picker strong svg { flex: none; width: 15px; height: 15px; color: var(--ink-3); }
+.git-project-picker .select-trigger { width: min(100%, 440px); }
+.git-path {
+  display: block; min-width: 0; max-width: 100%; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; user-select: all;
+}
+.git-path:focus-visible { outline-offset: 0; border-radius: var(--r-1); }
+.git-project-menu .combo { width: min(408px, calc(100vw - 24px)); }
+.git-project-menu .option-main { gap: 3px; }
+.git-project-menu .option { padding-block: 7px; }
+.git-empty, .git-edit, .git-run { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.git-empty, .git-run { flex-wrap: wrap; }
+.git-empty, .git-folder-note { font-size: var(--fs-md); color: var(--ink-2); }
+.git-empty summary { cursor: pointer; }
+.git-folder-note { padding-block: 12px; }
+.git-edit { width: 100%; }
+.git-edit .input { flex: 1; min-width: 0; }
+.git-run .set-hint { margin: 0; }
+.git-example { display: block; margin-top: 4px; }
+.git-example code { color: var(--ink-2); }
+.git-pending { min-height: 150px; }
+.git-scope .check-result { width: 100%; min-width: 0; }
+.git-scope .check-result pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16em; overflow-y: auto; }

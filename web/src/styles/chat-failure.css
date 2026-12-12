@@ -1,27 +1,26 @@
-/* Recovery uses the same danger tone as the session status. */
 .chat-failure {
-  --failure-edge: color-mix(in srgb, var(--lamp-fail) 36%, var(--rule));
-  --failure-surface: color-mix(in srgb, var(--lamp-fail) 7%, var(--canvas));
-  display: grid;
-  gap: 8px;
+  --failure-edge: var(--rule);
   min-width: 0;
-  padding: 12px;
-  border: 1px solid var(--failure-edge);
+  max-height: min(46vh, 430px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px 9px;
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-2);
-  background: var(--failure-surface);
+  background: var(--deck);
+  color: var(--ink);
   font-size: var(--fs-md);
 }
-.chat-failure .chat-failure-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 10px 16px;
-}
-.chat-failure .chat-failure-status { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
-.chat-failure .chat-failure-status strong { color: color-mix(in srgb, var(--lamp-fail) 80%, var(--ink)); font-size: var(--fs-base); font-weight: 650; }
-.chat-failure .chat-failure-status p { margin: 3px 0 0; color: var(--ink-2); line-height: 1.45; }
-.chat-failure .btn { max-width: 100%; height: auto; min-height: 28px; padding-block: 4px; white-space: normal; text-align: left; }
-.chat-failure .chat-failure-main .btn { flex: none; min-height: 32px; }
+.chat-failure-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.chat-failure-status { display: flex; align-items: flex-start; min-width: 0; gap: 9px; overflow-wrap: anywhere; }
+.chat-failure-status > svg { width: 16px; height: 16px; flex: none; margin-top: 2px; color: var(--lamp-run); }
+.chat-failure-status strong { font-size: var(--fs-base); font-weight: 600; }
+.chat-failure-status p { margin: 4px 0 0; color: var(--ink-2); line-height: 1.5; max-width: 78ch; }
+.chat-failure .btn { max-width: 100%; height: auto; min-height: 29px; white-space: normal; text-align: left; }
+.recovery-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: 25px; padding-bottom: 12px; }
+.recovery-controls:empty { display: none; }
+.recovery-last { font-family: var(--font-mono); color: var(--ink-3); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.chat-failure .chat-failure-details { border-top: 1px solid var(--rule); padding-top: 6px; }
 :is(.chat-failure, .msg-error) .chat-failure-details { margin: 0; }
 :is(.chat-failure, .msg-error) .chat-failure-details summary {
   display: inline-flex;

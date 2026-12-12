@@ -98,3 +98,23 @@ test('refuses pinned trees, active work and unpushed or unintegrated commits, wh
   assert.equal((await state()).sessions.find((s) => s.id === asked.id)?.waitingFor, 'answer');
   await h.api('POST', `/api/sessions/${shell.body.id}/stop`);
 });
+
+test('unmerged commit is protected, then a confirmed merge clears the warning', async () => {
+  const row = await tree('alpha', 'local-work-protected');
+  const repo = projects.alpha.repo;
+  fs.writeFileSync(path.join(row.path, 'feature.txt'), 'new change');
+  gitIn(row.path, 'add', 'feature.txt');
+  gitIn(row.path, 'commit', '-qm', 'Test worktree retention');
+  const pending = (await preview([row])).body;
+  assert.ok(pending.rows[0].reasons.some(r => r.includes('develop')));
+  assert.equal((await apply(pending.id)).body.rows[0].outcome, 'skipped');
+  const metadata = async () => (await h.api('GET', '/api/workspaces/' + row.workspaceId + '/worktrees')).body
+    .find(w => path.resolve(w.path) === path.resolve(row.path)).meta;
+  assert.equal((await metadata()).lastError.op, 'protected');
+  assert.ok(fs.existsSync(path.join(row.path, 'feature.txt')));
+  gitIn(repo, 'merge', '--ff-only', 'local-work-protected');
+  gitIn(repo, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
+  const ready = (await preview([row])).body;
+  assert.deepEqual(ready.rows[0].reasons, []);
+  assert.equal((await metadata()).lastError, undefined);
+});

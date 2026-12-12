@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { ChevronRight, File, Folder, FolderOpen, FolderTree, Search, X } from 'lucide-react'
+import { Check, ChevronRight, File, Folder, FolderOpen, FolderTree, ListFilter, Search, X } from 'lucide-react'
+import { MenuButton } from '../ui'
+import { PanelRows } from './PanelRows'
+import { PROJECT_FILE } from '../../lib/mention'
 import { ApiError, api, errorText, qs } from '../../api'
 import { openTab, setState, useFeature } from '../../store'
 import { gsLetter } from '../../lib/git'
@@ -9,16 +12,35 @@ type Dir = FsEntry[] | 'loading' | { error: string }
 type SearchResult = { paths: string[] } | { error: string } | 'legacy'
 
 const SEARCH_LIMIT = 100
+const groups = [
+  ['all', 'Все файлы'], ['source', 'Файлы проекта'], ['artifacts', 'Артефакты планов'],
+  ['temp', 'Временные файлы CLI'], ['service', 'Прочие исключённые Git'],
+] as const
 const slash = (p: string) => p.replace(/\\/g, '/')
 
+function parentFolders(files: Set<string>) {
+  const folders = new Set<string>()
+  for (const file of files) {
+    for (let i = file.lastIndexOf('/'); i > 0; i = file.lastIndexOf('/', i - 1)) {
+      const dir = file.slice(0, i)
+      if (folders.has(dir)) break
+      folders.add(dir)
+    }
+  }
+  return folders
+}
+
 export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: GitStatus | null; plans?: SddPlan[] }) {
-  const [group, setGroup] = useState<'all' | 'source' | 'artifacts' | 'temp' | 'service'>('all')
+  const [group, setGroup] = useState<typeof groups[number][0]>('all')
+  const groupName = groups.find(([value]) => value === group)![1]
   const artifacts = useMemo(() => new Set(plans.flatMap((p) => [
     ...(p.progress.raw ? [slash(p.dir) + '/progress.md'] : []),
     ...(p.requirements ? [slash(p.dir) + '/requirements.md'] : []),
     ...p.verdicts.map((v) => slash(v.file)),
   ])), [plans])
   const excluded = useMemo(() => new Set(status?.files.filter((f) => f.service).map((f) => slash(f.path))), [status])
+  const groupFolders = useMemo(() => group === 'service' ? parentFolders(excluded)
+    : group === 'artifacts' ? parentFolders(artifacts) : null, [group, excluded, artifacts])
   const category = (path: string) => artifacts.has(slash(cwd).replace(/\/$/, '') + '/' + slash(path)) ? 'artifacts'
     : /^(?:\.gigacode\/tmp)(?:\/|$)/i.test(slash(path)) ? 'temp' : excluded.has(slash(path)) ? 'service' : 'source'
   const [dirs, setDirs] = useState<Record<string, Dir>>({})
@@ -66,7 +88,11 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
     for (const f of status?.files ?? []) {
       const p = slash(f.path)
       map.set(p, f.status)
-      for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) if (!map.has(p.slice(0, i))) map.set(p.slice(0, i), 'dir')
+      for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) {
+        const dir = p.slice(0, i)
+        const previous = map.get(dir)
+        map.set(dir, previous && previous !== f.status ? 'M' : f.status)
+      }
     }
     return map
   }, [status])
@@ -135,13 +161,20 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
       .filter((e) => !e.dir && slash(e.path).toLowerCase().includes(slash(needle).toLowerCase())).map((e) => e.path)
     : result && 'paths' in result ? result.paths : []
   const visible = matches.filter((p) => group === 'all' || category(p) === group)
-  const searchStatus = legacy
+  const searchStatus = matches.length && !visible.length ? 'В этой группе совпадений нет' : legacy
     ? (matches.length ? 'Поиск по загруженным папкам' : 'В загруженных папках ничего не найдено')
     : !result ? 'Ищем файлы…'
       : 'error' in result ? `Не удалось найти файлы: ${result.error}`
         : matches.length === SEARCH_LIMIT ? `Первые ${SEARCH_LIMIT} результатов. Уточните запрос.`
           : matches.length ? `Найдено: ${visible.length}` : 'Файлы не найдены'
 
+  const draggableFile = (path: string) => ({
+    draggable: true,
+    onDragStart: (event: React.DragEvent) => {
+      event.dataTransfer.effectAllowed = 'copy'
+      event.dataTransfer.setData(PROJECT_FILE, JSON.stringify({ cwd, path }))
+    },
+  })
   const openFile = (path: string) => {
     openTab({ kind: 'file', cwd, path })
     setState({ panelOverlay: false })
@@ -153,7 +186,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
     if (e.dir) {
       const isOpen = open.has(e.path)
       return (
-        <button type="button" className="file-row" style={style} aria-expanded={isOpen} onClick={() => toggle(e)} data-git={st ? 'dir' : undefined}>
+        <button type="button" className="file-row" style={style} aria-expanded={isOpen} onClick={() => toggle(e)} data-git={st}>
           <ChevronRight className="chev" aria-hidden />
           {isOpen ? <FolderOpen aria-hidden /> : <Folder aria-hidden />}
           <span className="ellipsis grow">{e.name}</span>
@@ -163,7 +196,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
     }
     return (
       <button type="button" ref={revealed === e.path ? revealedRow : undefined} data-revealed={revealed === e.path || undefined}
-        className="file-row" style={style} data-git={st} data-tip={e.path} onClick={() => openFile(e.path)}>
+        className="file-row" style={style} data-git={st} data-tip={e.path} {...draggableFile(e.path)} onClick={() => openFile(e.path)}>
         <span className="chev" aria-hidden />
         <File aria-hidden />
         <span className="ellipsis grow">{e.name}</span>
@@ -175,50 +208,59 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   const tree = (path: string, depth: number): ReactNode => {
     const d = dirs[path]
     if (d === undefined || d === 'loading') return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>Загрузка…</div>
-    if (!Array.isArray(d)) return <div className="tree-note" style={{ '--depth': depth, color: 'var(--lamp-fail)' } as CSSProperties}>{d.error}</div>
-    if (!d.length) return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>Пусто</div>
-    const visibleEntries = d.filter((e) => {
-      if (group === 'all') return true
+    if (!Array.isArray(d)) return <div className="tree-note" role="status" style={{ '--depth': depth, color: 'var(--lamp-fail)' } as CSSProperties}>
+      {d.error}<button type="button" className="link-btn" onClick={() => load(path)}>Повторить</button>
+    </div>
+    if (!d.length) return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>В папке нет файлов</div>
+    const target = revealed && (!path || revealed.startsWith(path + '/'))
+      ? revealed.split('/').slice(0, depth + 1).join('/') : ''
+    const visibleEntries = group === 'all' ? d : d.filter((e) => {
+      if (e.path === target) return true
       if (!e.dir || group === 'source') return category(e.path) === group
       if (group === 'temp') return e.path === '.gigacode' || category(e.path) === 'temp'
-      if (group === 'service') return [...excluded].some((file) => file.startsWith(slash(e.path) + '/'))
-      return [...artifacts].some((file) => file.startsWith(slash(cwd) + '/' + slash(e.path) + '/'))
+      return groupFolders?.has(group === 'service' ? slash(e.path) : slash(cwd).replace(/\/$/, '') + '/' + slash(e.path))
     })
-    if (!visibleEntries.length) return <p className="tree-note">Нет файлов этой группы</p>
-    return visibleEntries.map((e) => (
+    if (!visibleEntries.length) return <div className="tree-note" style={{ '--depth': depth } as CSSProperties}>
+      Нет файлов этой группы<button type="button" className="link-btn" onClick={() => setGroup('all')}>Показать все</button>
+    </div>
+    const revealIndex = target ? visibleEntries.findIndex(e => e.path === target) : -1
+    return <PanelRows key={group} items={visibleEntries} revealIndex={revealIndex}>{(e) => (
       <div key={e.path}>
         {row(e, depth)}
         {e.dir && open.has(e.path) && tree(e.path, depth + 1)}
       </div>
-    ))
+    )}</PanelRows>
   }
 
   return (
     <div className="files-tab">
-      <label className="files-group">Показать <select value={group} onChange={(e) => setGroup(e.target.value as typeof group)}>
-        <option value="all">Все файлы</option><option value="source">Файлы проекта</option>
-        <option value="artifacts">Артефакты планов</option><option value="temp">Временные файлы CLI</option><option value="service">Прочие исключённые Git</option>
-      </select></label>
-      <div className="search files-search">
-        <Search aria-hidden />
-        <input ref={inputRef} className="input" type="search" placeholder="Найти файлы" aria-label="Найти файлы" value={filter}
-          onChange={(e) => changeFilter(e.target.value)} onKeyDown={(e) => {
-            if (e.key === 'Escape' && filter) { e.preventDefault(); e.stopPropagation(); clearFilter() }
-          }} />
-        {filter && <button type="button" className="icon-btn icon-btn-sm files-clear" aria-label="Очистить поиск" onClick={clearFilter}><X aria-hidden /></button>}
+      <div className="files-tools">
+        <div className="search files-search">
+          <Search aria-hidden />
+          <input ref={inputRef} className="input" type="search" placeholder="Найти файлы" aria-label="Найти файлы" value={filter}
+            onChange={(e) => changeFilter(e.target.value)} onKeyDown={(e) => {
+              if (e.key === 'Escape' && filter) { e.preventDefault(); e.stopPropagation(); clearFilter() }
+            }} />
+          {filter && <button type="button" className="icon-btn icon-btn-sm files-clear" aria-label="Очистить поиск" onClick={clearFilter}><X aria-hidden /></button>}
+        </div>
+        <MenuButton label={`Показать файлы: ${groupName}`} icon={<ListFilter />} placement="bottom-end"
+          className={group === 'all' ? '' : 'files-filter-active'} items={groups.map(([value, label]) => ({
+            label, icon: value === group ? <Check aria-label="Выбрано" /> : undefined,
+            onSelect: () => { changeFilter(filter); setGroup(value) },
+          }))} />
       </div>
       <div className="files-list">
         {needle ? (
           <>
             <div className="files-search-note" role="status">{searchStatus}</div>
-            {visible.map((path) => {
+            <PanelRows key={needle + ':' + group} items={visible}>{(path) => {
               const cut = path.lastIndexOf('/')
               const name = path.slice(cut + 1)
               const dir = path.slice(0, cut + 1)
               const st = changes.get(path)
               return (
                 <div className="file-hit" key={path}>
-                  <button type="button" className="file-row file-hit-open" data-tip={path} data-git={st} onClick={() => openFile(path)}>
+                  <button type="button" className="file-row file-hit-open" data-tip={path} data-git={st} {...draggableFile(path)} onClick={() => openFile(path)}>
                     <File aria-hidden />
                     <span className="file-hit-text grow">
                       <span className="ellipsis">{name}</span>
@@ -231,7 +273,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
                   </button>
                 </div>
               )
-            })}
+            }}</PanelRows>
           </>
         ) : <>{revealError && <div className="files-search-note" role="status">{revealError}</div>}{tree('', 0)}</>}
       </div>

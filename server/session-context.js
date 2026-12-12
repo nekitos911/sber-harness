@@ -33,21 +33,27 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   function contextReportScope(s, model, profile) {
     const actor = config.agents[s.agent];
     return {
+      turn: s.turnCount ?? 0,
       identity: JSON.stringify([model, profile]),
-      state: JSON.stringify([followupScope(s), s.turnCount, s.context?.at, s.status, s.compression?.turn, s.compression?.state,
+      environment: JSON.stringify([followupScope(s),
         s.mcpStatus, s.mcpInclude, s.providerTools, s.allowedTools, s.grantsOnce, s.includeDirs, s.readOnly,
         s.investigationOnly, s.workflow?.intent, s.role, s.acpRecovery?.state, s.interrupted?.reason,
         actor?.mcpExclude, actor?.settings?.tools, actor?.settings?.mcpServers, config.agentMcpServers,
         db.prefs?.allowedToolsByWorkspace?.[s.workspaceId], actor?.contextCommand]),
+      state: JSON.stringify([s.turnCount, s.context?.at, s.status, s.compression?.turn, s.compression?.state]),
     };
   }
 
-  function cachedContextReport(records, scope, detail) {
+  function cachedContextReport(records, scope, detail, running = false) {
     if (!records) return { cached: null, stale: false };
-    const candidates = detail === undefined ? [...records.values()] : [records.get(detail)];
+    const candidates = detail === undefined ? [...records.values()].sort((a, b) => b.at - a.at)
+      : detail ? [records.get(true), records.get(false)] : [records.get(false)];
     const sameModel = candidates.filter(item => item?.identity === scope.identity);
-    const cached = sameModel.filter(item => item.state === scope.state).sort((a, b) => b.at - a.at)[0] ?? null;
-    return { cached, stale: !!sameModel.length && (!cached || Date.now() - cached.at >= contextReportMaxAge) };
+    const matching = sameModel.filter(item => item.environment === scope.environment);
+    // Previous-turn rows are display-only. Never feed their usage back into the live gauge.
+    const cached = matching.find(item => item.state === scope.state)
+      ?? (running ? matching.find(item => item.turn === scope.turn - 1) : null);
+    return { cached, stale: !!sameModel.length && (!cached || cached.state !== scope.state || Date.now() - cached.at >= contextReportMaxAge) };
   }
 
   function nativePolicyKey(s, profile) {
@@ -73,7 +79,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
       reserve: reserve ?? (effectiveChanged ? null : previous?.reserve) ?? null,
       thresholds: {
         warn: thresholds.warn ?? (effectiveChanged ? null : previous?.thresholds?.warn) ?? null,
-        auto: thresholds.auto ?? (effectiveChanged || nativeAutoReported ? null : previous?.thresholds?.auto) ?? null,
+        auto: thresholds.auto ?? (effectiveChanged || nativeAutoReported && nativeAuto !== true ? null : previous?.thresholds?.auto) ?? null,
         hard: thresholds.hard ?? (effectiveChanged ? null : previous?.thresholds?.hard) ?? null,
       },
       nativeAuto: nativeAutoReported ? nativeAuto : previous?.nativeAuto ?? null,
@@ -115,7 +121,16 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     const live = matchingContextUsage(s, profile) ? s.context : null;
     const scope = records && contextReportScope(s, model, profile);
     const snapshot = cachedContextReport(records, scope);
-    const policy = contextPolicy(nativeContextPolicy(s, profile), snapshot);
+    const native = nativeContextPolicy(s, profile);
+    let policy = contextPolicy(native, snapshot);
+    if (live && !native && records && !policy.nativeAuto) {
+      // Reuse only the threshold for this session and tool configuration, never the helper's usage.
+      const detail = records.get(true);
+      if (detail?.identity === scope.identity && detail.environment === scope.environment && detail.report.nativeAuto && Date.now() >= detail.at &&
+          Date.now() - detail.at < contextReportMaxAge && policy.nativeAuto !== false) {
+        policy = contextPolicy(null, { cached: detail });
+      }
+    }
     const gauge = sessionContextGauge(live, policy, snapshot);
     return { model, window, live, policy, gauge, records, scope };
   }
@@ -133,22 +148,22 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
 
   function contextReport(s, detail) {
     const { model, window, live, policy, gauge, records, scope } = snapshotFor(s);
-    const { cached, stale } = cachedContextReport(records, scope, detail);
+    const { cached, stale } = cachedContextReport(records, scope, detail, s.status === 'running');
     const report = cached?.report;
     const active = cached?.source === 'cli-session' && !report.startup;
-    const breakdown = report ? { ...cached.breakdown, used: live?.tokens ?? (active ? report.used ?? null : null) }
+    const breakdown = report ? { ...cached.breakdown, used: (!stale ? live?.tokens : null) ?? (active ? report.used ?? null : null) }
       : { limit: window?.limit ?? null, used: live?.tokens ?? null, free: null, estimatedUsed: null, estimatedFree: null, items: [], partial: true, unaccounted: null };
     if (active) Object.assign(breakdown, { estimatedUsed: null, estimatedFree: null, free: report.effective != null ? report.free : null });
     return {
-      model, detail, source: cached?.source ?? (window ? 'catalogue' : null),
+      model, detail: cached ? cached.detail : detail, source: cached?.source ?? (window ? 'catalogue' : null),
       at: cached?.at ?? window?.at ?? null, stale: !!stale || !cached && !!window?.stale,
       scope: active ? 'active' : report ? 'estimate' : 'unknown', precision: report?.precision ?? window?.precision ?? null,
-      nominal: report ? report.nominal : window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
+      nominal: report?.nominal ?? window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
       nominalPrecision: report?.nominalPrecision ?? window?.precision ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
       reserve: report?.reserve ?? policy.reserve ?? null, thresholds: report?.thresholds ?? policy.thresholds ?? { warn: null, auto: null, hard: null },
       displays: report?.displays ?? policy.displays ?? {},
       gauge,
-      tier: report?.tier ?? null, usageAt: live?.at ?? (active && report.used != null ? cached.at : null),
+      tier: report?.tier ?? null, usageAt: (cached && stale ? null : live?.at) ?? (active && report.used != null ? cached.at : null),
       ...breakdown,
     };
   }
@@ -156,7 +171,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   function rememberContextReport(s, detail, scope, report, source) {
     const records = contextReports.get(s.id) ?? new Map();
     // Сумма по дереву элементов постоянна для отчёта, текущий расход берём при чтении.
-    records.set(detail, { ...scope, at: Date.now(), report, source, breakdown: contextBreakdown(report, null) });
+    records.set(detail, { ...scope, detail, at: Date.now(), report, source, breakdown: contextBreakdown(report, null) });
     contextReports.delete(s.id);
     contextReports.set(s.id, records);
     while (contextReports.size > 128) contextReports.delete(contextReports.keys().next().value);
@@ -195,7 +210,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     const unavailable = 'Headless-команда подтверждает выполнение, но не возвращает чисел. Разбивку можно получить командой /context detail в CLI.';
     if (db.contextProbeUnsupported?.[capability] > Date.now()) fail(502, unavailable);
     const scope = contextReportScope(s, model, profile);
-    const key = JSON.stringify([s.id, scope.identity, scope.state, detail]);
+    const key = JSON.stringify([s.id, scope.identity, scope.environment, scope.state, detail]);
 
     function accept(output) {
       const report = parseContextUsage(output);
@@ -209,7 +224,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
       const observed = ids?.size ? catalogueHit(ids, report.model) : report.model;
       if (observed?.toLowerCase() !== actual.toLowerCase()) fail(409, 'CLI сообщил окно другой модели');
       const latest = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent, true));
-      if (!db.sessions.includes(s) || latest.identity !== scope.identity || latest.state !== scope.state)
+      if (!db.sessions.includes(s) || latest.identity !== scope.identity || latest.environment !== scope.environment || latest.state !== scope.state)
         fail(409, 'Модель, инструменты или контекст чата изменились во время замера');
       if (report.nominal && !catalog?.rememberWindow(s.agent, actual, {
         limit: report.nominal, precision: report.nominalPrecision, detail,

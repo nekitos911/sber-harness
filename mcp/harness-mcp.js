@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Harness orchestration tools for agents.
 //   stdio MCP server (default):  node mcp/harness-mcp.js
-//   CLI:                          node mcp/harness-mcp.js call <tool> '<json-args>'
+//   CLI:                          node mcp/harness-mcp.js call <tool> [<json-args> | - | --stdin]
 // Connection: HARNESS_URL, HARNESS_TOKEN, HARNESS_SESSION_ID from env; falls back to <repo>/data/server.json + data/token.
 // HARNESS_SERVER_JSON (set by the harness): the current URL is read from there on every call, so calls survive a harness
 // restart - while it is down (no file, connection refused) calls are retried with backoff (HARNESS_RETRY_MS, default 2 min;
@@ -38,7 +38,15 @@ function connection() {
   return { url: url.replace(/\/$/, ''), token, session: process.env.HARNESS_SESSION_ID || '' };
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms, signal) => new Promise(resolve => {
+  const timer = setTimeout(finish, ms);
+  function finish() {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', finish);
+    resolve();
+  }
+  signal?.addEventListener('abort', finish, { once: true });
+});
 const failure = (message, code, execution, retry, hint) => Object.assign(new Error(message), { details: { code, execution, retry, hint } });
 const unknownResult = () => failure('Не удалось подтвердить результат операции.', 'UNKNOWN_OUTCOME', 'unknown',
   'after_reconciliation', 'Проверьте состояние и квитанцию операции перед повтором.');
@@ -47,12 +55,13 @@ const unknownResult = () => failure('Не удалось подтвердить 
  * One harness API call. Retried while the harness is down: always when the request never reached it (no server.json,
  * connection refused); with `idempotent`, also when the connection broke mid-request.
  */
-export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {}, signal } = {}) {
+export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {}, signal = scope.signal } = {}) {
   const replayable = idempotent && (method === 'GET' || method === 'POST' && route === '/api/agent/send_message' &&
     typeof body?.client_op_id === 'string' && /^[\w.:-]{1,100}$/.test(body.client_op_id) &&
     !['contract_proposal', 'contract_confirmation'].includes(body.subtype));
   const payload = body === undefined ? undefined : JSON.stringify(body);
   for (let delay = 250; ; delay = Math.min(delay * 2, 4000)) {
+    signal?.throwIfAborted();
     let res;
     try {
       const c = connection();
@@ -74,7 +83,7 @@ export async function api(method, route, body, { idempotent = false, until = Dat
       if (e.rejected) throw failure('Учётные данные попытки не подтверждены.', 'ACCESS_DENIED', 'not_executed', 'no', 'Проверьте действующую попытку MCP.');
       const unsent = e.down || e.beforeCall || e.cause?.code === 'ECONNREFUSED';
       if (!signal?.aborted && (unsent || replayable) && Date.now() + delay < until) {
-        await sleep(delay);
+        await sleep(delay, signal);
         continue;
       }
       if (!unsent && method !== 'GET') throw unknownResult();
@@ -85,7 +94,7 @@ export async function api(method, route, body, { idempotent = false, until = Dat
     try { data = await res.json(); }
     catch (error) {
       if (!signal?.aborted && replayable && res.ok && Date.now() + delay < until) {
-        await sleep(delay);
+        await sleep(delay, signal);
         continue;
       }
       if (res.ok && method !== 'GET') throw unknownResult();
@@ -94,7 +103,7 @@ export async function api(method, route, body, { idempotent = false, until = Dat
     }
     if (res.status === 503 && data?.retryable === true) {
       if (method === 'GET' && !signal?.aborted && Date.now() + delay < until) {
-        await sleep(delay);
+        await sleep(delay, signal);
         continue;
       }
       if (data.execution === 'not_executed') throw failure('Harness ещё не готов.', 'TEMPORARY_FAILURE',
@@ -126,7 +135,9 @@ function callTool(name, args, scope, requestId) {
   }
   const client_op_id = Object.hasOwn(args, 'client_op_id') ? args.client_op_id : (requestId == null ? randomUUID()
     : createHash('sha256').update(JSON.stringify([bridgeInstance, requestId])).digest('base64url'));
-  return api('POST', route, { ...args, client_op_id }, { scope, idempotent: true });
+  // Only a correlated stdio request can replay its receipt. A standalone CLI call never
+  // resends a write after losing its response.
+  return api('POST', route, { ...args, client_op_id }, { scope, idempotent: requestId != null });
 }
 const WAIT_SLICE_MS = 25000;
 // a CLI gives up on a tool call after its own timeout (GigaCode over ACP: «Request timed out», the configured one not
@@ -191,14 +202,14 @@ let lastInvalid;
 const fingerprint = args => createHash('sha256').update(JSON.stringify(args)).digest('base64url');
 const toolError = (error, details) => ({ content: [{ type: 'text', text: JSON.stringify({ error, ...details }) }], isError: true });
 
-async function handle(msg, notify = () => {}) {
+async function handle(msg, notify = () => {}, signal) {
   switch (msg.method) {
     case 'initialize':
       return { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'harness', version: '0.1.0' } };
     case 'ping':
       return {};
     case 'tools/list': {
-      const tools = await api('GET', '/api/agent/tools');
+      const tools = await api('GET', '/api/agent/tools', undefined, { signal });
       schemas = new Map(tools.filter(tool => tool.inputSchema).map(tool => [tool.name, tool.inputSchema]));
       lastInvalid = undefined;
       return { tools };
@@ -240,14 +251,14 @@ async function handle(msg, notify = () => {}) {
         }
         lastInvalid = undefined;
         if (schemas.has(name)) checkArgs(name, schemas.get(name), args);
-        const scope = {};
+        const scope = { signal };
         const result = SYNC_RUN_TOOLS.has(name)
           ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)
           : name === 'ask'
             ? await askAndWait(args, msg.params?._meta?.progressToken, notify, scope)
             : await callTool(name, args, scope, msg.id);
         const content = [{ type: 'text', text: JSON.stringify(result) }];
-        if (process.env.HARNESS_SESSION_ID && name !== 'ask') {
+        if (!signal?.aborted && process.env.HARNESS_SESSION_ID && name !== 'ask') {
           // A bounded probe can append a block to this final response without replacing the tool result.
           const steer = await api('POST', '/api/agent/steer_response', {
             tool: name, ...(Buffer.byteLength(JSON.stringify(args)) <= 8192 && { input: args }),
@@ -270,45 +281,85 @@ async function handle(msg, notify = () => {}) {
 }
 
 function serveStdio() {
-  const active = new Set();
+  const active = new Map();
   let closed = false;
-  const stop = () => { closed = true; process.stdin.destroy(); };
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    for (const controller of active.values()) controller.abort();
+    process.stdin.destroy();
+  };
   const write = (obj) => { if (!closed) rpcWrite(process.stdout, obj, (error) => { if (error) stop(); }); };
   const reject = (id, code, message) => write({ jsonrpc: '2.0', id, error: { code, message } });
   readRpcFrames(process.stdin, async (line) => {
+    if (closed) return;
     let msg;
     try { msg = JSON.parse(line); } catch { reject(null, -32700, 'Parse error'); return; }
     if (!validRpcMessage(msg) || typeof msg.method !== 'string') { reject(null, -32600, 'Invalid request'); return; }
     if (msg.id == null) return;
     if (active.has(msg.id)) return;
     if (active.size >= 64) { reject(msg.id, -32000, 'MCP request queue is full'); return; }
-    active.add(msg.id);
+    const controller = new AbortController();
+    active.set(msg.id, controller);
     try {
-      write({ jsonrpc: '2.0', id: msg.id, result: await handle(msg, (n) => write({ jsonrpc: '2.0', ...n })) });
+      write({ jsonrpc: '2.0', id: msg.id, result: await handle(msg, (n) => write({ jsonrpc: '2.0', ...n }), controller.signal) });
     } catch (e) {
       reject(msg.id, e.code || -32603, e.message);
     } finally { active.delete(msg.id); }
   }, stop);
+  // Allow a piped one-shot request to flush, but don't leave orphaned long polls or retries.
+  process.stdin.on('end', () => { if (active.size) setTimeout(stop, 1000).unref(); });
+  process.stdin.on('error', stop);
   process.stdout.on('error', stop);
 }
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 const isMain = !!process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url));
-const [cmd, tool, json] = process.argv.slice(2);
+async function cliArgs(json) {
+  if (json === undefined) return {};
+  if (json === '-' || json === '--stdin') {
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > 1024 * 1024) throw new Error('JSON stdin exceeds 1 MiB');
+      chunks.push(chunk);
+    }
+    try { json = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)); }
+    catch { throw new Error('stdin must contain UTF-8 JSON'); }
+  }
+  const args = JSON.parse(json.replace(/^\uFEFF/, ''));
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected a JSON object');
+  return args;
+}
+
+const [cmd, tool, json, ...extra] = process.argv.slice(2);
 if (!isMain) {
   // imported as a module (the mock agent uses api/runAndWait): no CLI, no stdio server
-} else if (cmd === 'call') {
+} else if (cmd === 'call' || cmd === 'tools') {
   try {
-    if (!tool) throw new Error("usage: harness-mcp.js call <tool> '<json-args>'");
-    const args = json === undefined ? {} : JSON.parse(json);
-    const result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args, undefined, () => {}) : tool === 'ask' ? await askAndWait(args) : await callTool(tool, args);
+    const actor = process.env.HARNESS_SESSION_ID;
+    const sessionEnv = process.env.HARNESS_CLI || process.env.HARNESS_CREDENTIAL_EXCHANGE === '1';
+    if ((sessionEnv && !actor) || (actor && !process.env.HARNESS_TOKEN)) {
+      throw failure('Нет авторизации текущей сессии', 'ACCESS_DENIED', 'not_executed', 'no');
+    }
+    let result;
+    if (cmd === 'tools') {
+      result = await api('GET', '/api/agent/tools');
+      if (actor) result = result.filter(entry => entry.name !== 'mcp_enable');
+    } else {
+      if (!tool || !/^[a-z][a-z0-9_]*$/.test(tool) || extra.length) throw new Error('usage: harness-mcp.js call <tool> [JSON | --stdin]');
+      const args = await cliArgs(json);
+      if (['credential', 'steer_response'].includes(tool) || actor && (tool === 'mcp_enable' || SYNC_RUN_TOOLS.has(tool) && args.mcp?.length)) {
+        throw failure('Операция недоступна через резервный CLI', 'ACCESS_DENIED', 'not_executed', 'no');
+      }
+      result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args) : tool === 'ask' ? await askAndWait(args) : await callTool(tool, args);
+    }
     console.log(JSON.stringify(result, null, 2));
   } catch (e) {
-    console.error(JSON.stringify({ error: e instanceof SyntaxError ? 'Некорректный JSON аргументов' : e.message, ...e.details }));
-    process.exit(1);
+    console.error(JSON.stringify({ error: e instanceof SyntaxError ? 'Некорректный JSON аргументов. Используйте --stdin (UTF-8).' : e.message, ...e.details }));
+    process.exitCode = 1;
   }
-} else if (cmd === 'tools') {
-  console.log(JSON.stringify(await api('GET', '/api/agent/tools'), null, 2));
 } else {
   serveStdio();
 }

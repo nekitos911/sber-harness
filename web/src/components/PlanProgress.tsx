@@ -1,15 +1,15 @@
-import { useMemo, useState } from 'react'
-import { FolderGit2, GitCompare, Info, ListTree } from 'lucide-react'
-import { StateIcon } from './bits'
-import type { SessionPlan } from '../types'
-import { groupPlanNodes, type nodeFacts, planCounts } from '../lib/planProgress'
+import { useMemo, useRef, useState } from 'react'
+import { ChevronUp, FolderGit2, GitCompare, Info, ListTree, X } from 'lucide-react'
+import { StateIcon, statusText } from './bits'
+import type { Session, SessionPlan } from '../types'
+import { groupPlanNodes, type nodeFacts } from '../lib/planProgress'
+import { openPlanItems, planSummary } from '../lib/planSummary'
 import { planCaption } from '../lib/planCaption'
 import { workerName } from '../lib/workerName'
 import { toolRunSummary } from '../lib/toolRun'
-import { loadDraft, saveDraft } from '../lib/draft'
 import { openSession, openWorktreeOverview, showPanel, useStore } from '../store'
-import { PagedList } from './PagedList'
-import { Disclosure } from './ui'
+import { ScrollList } from './ScrollList'
+import { Button, Disclosure, IconButton, Popover } from './ui'
 
 type PlanNode = SessionPlan['nodes'][number]
 const integrationLabel = {
@@ -68,49 +68,75 @@ function NodeRow({ node, plan, status }: { node: PlanNode; plan: SessionPlan; st
   </div>
 }
 
-export function PlanProgress({ plan, live = false, title }: { plan: SessionPlan; live?: boolean; title?: string }) {
-  const counts = planCounts(plan)
-  const key = `plan:${plan.id}:${counts.settled ? 'settled' : 'active'}`
-  return <PlanBlock key={key} plan={plan} live={live} title={title} counts={counts} storageKey={key} />
-}
-
-function PlanBlock({ plan, live, title, counts, storageKey }: { plan: SessionPlan; live: boolean; title?: string; counts: ReturnType<typeof planCounts>; storageKey: string }) {
-  const [open, setOpen] = useState(() => live ? loadDraft<boolean>(storageKey) ?? !counts.settled : false)
+export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan; owner?: Session; live?: boolean }) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
   const sessions = useStore(st => st.sessions)
   const waits = useStore(st => st.executionBudget?.waitReasons)
   const connected = useStore(st => st.conn === 'open')
-  const groups = useMemo(() => groupPlanNodes(plan, sessions, waits, connected), [plan, sessions, waits, connected])
-  const running = groups.find(group => group.key === 'running')?.rows.length ?? 0
-  const issues = groups.filter(group => ['attention', 'blocked', 'failed', 'unknown', 'interrupted'].includes(group.key))
-    .reduce((count, group) => count + group.rows.length, 0)
-  return <Disclosure className={`ov-plan plan-progress${live ? ' chat-plan' : ''}`} open={open} onToggle={next => {
-    setOpen(next)
-    if (live) saveDraft(storageKey, next)
-  }} summary={<>
-    <ListTree aria-hidden /><strong className="plan-label ellipsis" title={title}>Команда</strong>
-    {!connected && !counts.settled && <span className="muted">Связь потеряна</span>}
-    {running > 0 && <span className="muted">Работают {running}</span>}
-    <span className="num">Принято {counts.accepted} из {plan.nodes.length}</span>
-    {!open && issues > 0 && <span className="muted">Требуют внимания {issues}</span>}
-  </>}>
-    <div className="plan-node-list">
-    {plan.nodes.some(n => n.dependencies?.length) && <details className="plan-dependencies">
-      <summary>Связи шагов</summary>
-      <ul>{plan.nodes.filter(n => n.dependencies?.length).map(n => <li key={n.id}>
-        {n.dependencies!.map(id => plan.nodes.find(dep => dep.id === id)?.goal.split('\n')[0] ?? id).join(', ')} → {n.goal.split('\n')[0]}
-      </li>)}</ul>
-    </details>}
-    {groups.map(group => <PlanGroup key={group.key} group={group} plan={plan} />)}
-    </div>
-  </Disclosure>
+  const groups = useMemo(() => plan ? groupPlanNodes(plan, sessions, waits, connected) : [], [plan, sessions, waits, connected])
+  const items = useMemo(() => openPlanItems(owner?.planOpen), [owner?.planOpen])
+  if (!groups.length && !items.length) return null
+  const { progress, status, remaining, current } = planSummary(groups, items.length, connected, plan?.settledAt)
+  const label = groups.length ? 'План команды' : 'План GigaCode'
+  const chatStatus = owner && connected ? `Чат · ${statusText(owner)}` : ''
+  const preview = [status || (!groups.length && chatStatus), current].filter(Boolean).join(' · ')
+  const summary = <span className="plan-summary">
+    <span className="plan-count num">{progress}</span>
+    {preview && <span className="plan-preview ellipsis">{preview}</span>}
+  </span>
+  const content = <div className="plan-node-list">
+    {plan && groups.length > 0 && <>
+      <p className="plan-totals">{progress} · Осталось {remaining}{status && ` · ${status}`}</p>
+      {groups.map(group => <PlanGroup key={group.key} group={group} plan={plan} />)}
+      <PlanDependencies plan={plan} />
+    </>}
+    {items.length > 0 && <section className="plan-native">
+      <h4>Открытые пункты GigaCode · {items.length}</h4>
+      <p className="plan-totals">{chatStatus || 'Нет связи'}</p>
+      <ScrollList items={items} size={8} search={items.length > 12 ? { label: 'Поиск по пунктам', text: item => item.text } : undefined}
+        render={item => <div key={item.index} className="plan-native-row">{item.text}</div>} />
+    </section>}
+  </div>
+  if (!live) return <Disclosure className="ov-plan plan-progress" summary={<><strong>{label}</strong>{summary}</>}>{content}</Disclosure>
+  return <>
+    <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger"
+      aria-label={[label, progress, preview].filter(Boolean).join(' · ')}
+      aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}
+      tip={[label, progress, preview].filter(Boolean).join(' · ')}>
+      <ListTree aria-hidden /><span>План</span>{summary}<ChevronUp aria-hidden className="chat-activity-chevron" />
+    </Button>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-center" preferAbove
+      className="chat-activity-pop plan-pop" label={label}>
+      <div className="plan-pop-head">
+        <strong>{label}</strong>
+        <IconButton size="sm" label="Закрыть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
+      </div>
+      {content}
+    </Popover>
+  </>
+}
+
+function PlanDependencies({ plan }: { plan: SessionPlan }) {
+  const linked = plan.nodes.filter(n => n.dependencies?.length)
+  if (!linked.length) return null
+  const goals = new Map(plan.nodes.map(n => [n.id, n.goal.split('\n')[0]]))
+  return <details className="plan-dependencies">
+    <summary>Связи шагов</summary>
+    <ul>{linked.map(n => <li key={n.id}>
+      {n.dependencies!.map(id => goals.get(id) ?? id).join(', ')} → {goals.get(n.id)}
+    </li>)}</ul>
+  </details>
 }
 
 function PlanGroup({ group, plan }: { group: ReturnType<typeof groupPlanNodes>[number]; plan: SessionPlan }) {
-  const [open, setOpen] = useState(plan.nodes.length <= 5 && group.key === 'running')
+  const [open, setOpen] = useState(group.key === 'running' || group.key === 'attention')
   return <section className="plan-group" data-group={group.key} aria-label={group.label}>
     <button className="plan-group-toggle" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       <span aria-hidden>{open ? '▾' : '▸'}</span>{group.label} <span className="num">{group.rows.length}</span>
     </button>
-    {open && <PagedList size={8} items={group.rows} render={({ node, status }) => <NodeRow key={node.id} node={node} status={status} plan={plan} />} />}
+    {open && <ScrollList size={8} items={group.rows}
+      search={group.rows.length > 12 ? { label: 'Поиск по шагам', text: ({ node }) => [node.goal, node.workspace, node.reason].join(' ') } : undefined}
+      render={({ node, status }) => <NodeRow key={node.id} node={node} status={status} plan={plan} />} />}
   </section>
 }

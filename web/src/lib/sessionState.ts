@@ -6,7 +6,7 @@ export type VisualState =
 
 export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
 
-type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait'>>
+type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait'>>
 
 /** The contract's priority order; fields an older server does not send count as absent. */
 export function sessionVisualState(s: StateInput): VisualState {
@@ -20,6 +20,7 @@ export function sessionVisualState(s: StateInput): VisualState {
   if (s.interrupted) return 'interrupted' // a restart cut its turn: resumable from the recovery dialog
   if (s.status === 'error' || s.status === 'failed') return 'error'
   if (s.status === 'stopped') return 'stopped'
+  if (s.deferredQuestionCount) return 'waiting_answer'
   if (s.status === 'done') return 'done'
   if (s.status === 'exited') return 'exited'
   return s.kind === 'terminal' ? 'terminal' : 'idle'

@@ -78,6 +78,9 @@ export function turnWorkBrief(session, items, db, messages, turn) {
     add('Задача:', [task.externalId ?? task.id, task.title].filter(Boolean).join(' — '));
     if (task.review?.state === 'changes_requested') add('Состояние ревью:', 'Запрошены изменения по связанной задаче');
   }
+  if (intent === 'remaining' && !plan && Array.isArray(session.planOpen)) {
+    for (const step of session.planOpen.slice(0, 4)) add('Незакрытый шаг этого чата (сверь актуальность):', step, 160);
+  }
   for (const issue of issues.slice(0, 3)) {
     add('Открытое замечание проверки:', [issue.key, issue.requirementId].filter(Boolean).join(' — '));
   }

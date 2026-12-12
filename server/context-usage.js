@@ -206,10 +206,11 @@ export function contextGauge({ used = null, estimatedUsed = null, policy = null 
   const validLimit = value => validUsage(value) && value > 0;
   const live = validUsage(used);
   const current = live ? used : validUsage(estimatedUsed) ? estimatedUsed : null;
+  const knownAuto = policy?.nativeAuto === true && validLimit(policy.thresholds?.auto);
   const applicable = policy && !policy.policyStale &&
-    (policy.policyScope === 'active' || !live && policy.policyScope === 'estimate');
+    (policy.policyScope === 'active' || policy.policyScope === 'estimate' && (!live || knownAuto));
   const thresholds = applicable ? policy.thresholds ?? {} : {};
-  const auto = applicable && policy.nativeAuto === true && validLimit(thresholds.auto);
+  const auto = applicable && knownAuto;
   const basis = auto ? 'auto' : 'effective';
   const limit = auto ? thresholds.auto : applicable && validLimit(policy.effective) ? policy.effective : null;
   let level = 'unknown';

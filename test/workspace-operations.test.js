@@ -249,3 +249,28 @@ test('a configured writer check uses its existing admission and exact receipt', 
   assert.equal(checked.body.output.trim(), '42');
   assert.equal((await run({ action: 'check_start' })).body.id, started.body.id);
 });
+
+test('question defaults apply only to new chats, children follow the owner and access stays independent', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const open = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', approvalMode: 'default' })).body;
+  const settings = defaultAutonomy => h.api('PUT', '/api/settings', { orchestration: { defaultAutonomy } });
+  const first = await open();
+  assert.equal(first.autonomy, 'independent');
+  assert.equal((await settings('ask-all')).status, 400);
+  const updated = await settings('no_questions');
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.orchestration.defaultAutonomy, 'no_questions');
+  const second = await open();
+  assert.equal(second.autonomy, 'no_questions');
+  assert.equal(second.approvalMode, 'default');
+  const child = await h.api('POST', '/api/agent/worker_run', { spec: '#silent 3000', background: true }, { 'x-harness-session': second.id });
+  assert.equal(child.status, 200, JSON.stringify(child.body));
+  assert.equal((await settings('consult')).status, 200);
+  const state = (await h.api('GET', '/api/state')).body;
+  const get = id => state.sessions.find(s => s.id === id);
+  assert.equal(get(first.id).autonomy, 'independent');
+  assert.equal(get(second.id).autonomy, 'no_questions');
+  assert.equal(get(child.body.sessionId).autonomy, 'no_questions');
+  assert.equal((await open()).autonomy, 'consult');
+});

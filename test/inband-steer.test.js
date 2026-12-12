@@ -261,6 +261,41 @@ for (const transport of ['headless', 'acp']) test(`${transport} confirms importa
   f.gate('child.finish');
 });
 
+test('ACP carries queued corrections on the first MCP reply after a permission is resolved', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-permission', 'before-permission');
+  const permission = await waitFor(async () => (await f.messages()).find(m => m.kind === 'permission')?.permission);
+  const send = await mailSender(f);
+  const human = 'Учти ещё один сценарий.';
+  const critical = 'Ошибка при чтении настроек.';
+  const clarification = 'Сравни требования к разным версиям.';
+  await f.send(human, 'during-permission');
+  const urgent = await send(critical, 'critical_error', 'critical');
+  f.gate('first.open');
+  assert.equal((await waitFor(() => f.records('mcp')[0])).content.length, 1);
+  f.gate('first.publish');
+  assert.equal((await f.h.api('POST', f.route + '/permission', { permissionId: permission.id, optionId: 'reject' })).status, 200);
+  await f.tool('second');
+  const extra = await send(clarification, 'requirements_clarification', 'clarification');
+  f.gate('second.open');
+  const reply = await waitFor(() => f.records('mcp')[1]);
+  assert.equal(reply.content.length, 2);
+  const { messages } = JSON.parse(reply.content[1].text.trim().split('\n').at(-1));
+  assert.deepEqual(messages.map(m => [m.role, m.subtype, m.text]), [
+    ['user', undefined, human], ['agent', 'critical_error', critical], ['agent', 'requirements_clarification', clarification],
+  ]);
+  f.gate('second.publish');
+  await waitFor(() => f.records('operations').includes('C'));
+  for (const id of ['during-permission', urgent.receipt.clientMessageId, extra.receipt.clientMessageId]) {
+    await waitFor(async () => (await f.receipt(id)).state === 'completed');
+    assert.equal((await f.receipt(id)).via, 'mcp');
+    assert.equal((await f.messages()).filter(m => m.clientMessageId === id).length, 1);
+  }
+  assert.deepEqual(f.records('operations'), ['A', 'B', human, critical, clarification, 'C']);
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('child.finish');
+});
+
 test('important agent mail preserves an active ACP shell and waits for the next eligible turn', async t => {
   const f = await fixture(t, 'acp');
   await f.send('#steer-shell', 'active-shell-original');

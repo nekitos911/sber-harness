@@ -1,11 +1,12 @@
 import { ExecutionDetails } from '../components/chat/ExecutionDetails'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, Circle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
+import type { MessageReply } from '../types'
+import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, errorText, tryApi } from '../api'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
-import { ago, fullTime, normPath, plural } from '../lib/format'
+import { ago, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote } from '../lib/toolRun'
 import { useGit } from '../lib/git'
 import { useCliLive, useElapsed } from '../lib/live'
@@ -21,14 +22,15 @@ import { Button, Dialog, IconButton, Popover } from '../components/ui'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
 import { ChatLocation } from '../components/chat/ChatLocation'
+import { ChatAppearanceButton } from '../components/chat/ChatAppearanceButton'
 import { RequestStarters } from '../components/RequestStarters'
-import { ChatMcpPolicy } from '../components/chat/ChatMcpPolicy'
+import { McpChip } from '../components/chat/ChatMcpPolicy'
 import { ChatFailure } from '../components/chat/ChatFailure'
+import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { MessageItem } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
-import { isMcpStatus, mcpServers } from '../lib/toolRun'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -39,6 +41,7 @@ import { workerName, workerPlan } from '../lib/workerName'
 import { coordinatorPlanStatus } from '../lib/planProgress'
 import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
+import { MessageNavigator } from '../components/chat/MessageNavigator'
 import { Markdown } from '../components/Markdown'
 import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
 import { showPastes } from '../lib/pastedText'
@@ -46,20 +49,11 @@ import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
 import { useCompact } from '../lib/useMedia'
 import { chatDisplayTitle, descendants } from '../lib/overview'
-import { chatTask, TaskFold } from '../components/panel/OverviewTab'
 
 type ScrollAnchor = { id: string; offset: number }
 const PLACEHOLDER = { status: 'idle', phase: null, lastActivityAt: 0 } as Session // hooks run before the session is known
 const EMPTY: Message[] = []
 
-function DelayedHistory() {
-  const [delayed, setDelayed] = useState(false)
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDelayed(true), 500)
-    return () => window.clearTimeout(timer)
-  }, [])
-  return delayed ? <Skeleton rows={6} label="Загрузка истории…" /> : null
-}
 
 export function ChatView({ id, active }: { id: string; active: boolean }) {
   const rootId = useStore((s) => sessionContinuityId(s.sessions, id))
@@ -67,13 +61,24 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
 }
 
 function LogicalChatView({ id, active }: { id: string; active: boolean }) {
-  const session = useStore((s) => s.sessions.find((x) => x.id === id))
+  const outbox = useOutbox()
+  // Keep reconciling pending deliveries even when their tab is hidden.
+  const listen = active || outbox.some(o => outboxSessionId(o) === id)
+  const session = useStore((s) => s.sessions.find((x) => x.id === id), listen)
   const conn = useStore((s) => s.conn)
   const compressCommand = useStore((s) => s.agents.find((agent) => agent.id === session?.agent)?.compressCommand) ?? '/compress'
-  const messages = useStore((s) => s.messages[id])
+  const messages = useStore((s) => s.messages[id], listen)
   const hasDraft = useStore(s => !!s.drafts[id])
+  const repliesOn = useFeature('assistant-reply')
+  const [reply, setReply] = useState<MessageReply | null>(() => loadDraft('reply:' + id))
+  const changeReply = useCallback((value: MessageReply | null) => {
+    saveDraft('reply:' + id, value)
+    setReply(value)
+    requestAnimationFrame(() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
+  }, [id])
+  const hasTeam = useStore(s => s.sessions.some(child => child.parentId === id && !child.archived), active)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const meta = useStore((s) => s.transcripts[id])
+  const meta = useStore((s) => s.transcripts[id], listen)
   const [history, setHistory] = useState<MessagePage | null>(null)
   const [paging, setPaging] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
@@ -82,7 +87,6 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   if (initialScroll.current === undefined) initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
   const [jumpTarget, setJumpTarget] = useState<{ id: string } | null>(null)
   const [log, setLog] = useState<string | null>(null)
-  const outbox = useOutbox()
   const chatRoot = useRef<HTMLDivElement>(null)
   const focusAfterRecovery = useRef(false)
   const recoveryState = session?.acpRecovery?.state
@@ -125,6 +129,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const restored = useRef(false)
   const anchor = useRef<ScrollAnchor | null>(null)
   const viewportAnchor = useRef<ScrollAnchor | null>(null)
+  // Keep the summary under the pointer. At the foot reveal just the first lines of the result.
+  const expansion = useRef<{ button: HTMLElement; offset: number; until: number } | null>(null)
   const seenKey = `seen:${id}`
   // «НОВОЕ» marks what arrived while the chat was not on screen: last read time, taken when it is shown.
   const [mark, setMark] = useState(() => ({ since: loadDraft<number>(seenKey), at: Date.now() }))
@@ -142,6 +148,13 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const el = scroller.current
     if (!active || !el || !transcript.current) return
     const ro = new ResizeObserver(() => {
+      const fold = expansion.current
+      if (fold && fold.until > performance.now() && el.contains(fold.button)) {
+        const delta = fold.button.getBoundingClientRect().top - el.getBoundingClientRect().top - fold.offset
+        if (Math.abs(delta) > 1) el.scrollTop += delta
+        syncBottom(el)
+        return
+      }
       if (stick.current && !history && !initialScroll.current) el.scrollTop = el.scrollHeight
       else if (viewportAnchor.current) {
         const { id, offset } = viewportAnchor.current
@@ -155,7 +168,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     })
     ro.observe(el)
     ro.observe(transcript.current)
-    return () => ro.disconnect()
+    return () => { ro.disconnect(); expansion.current = null }
   }, [active, session?.id, history, syncBottom])
   // Sending always goes to the bottom, wherever the user had scrolled.
   useEffect(() => {
@@ -219,7 +232,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const saved = loadDraft<string>(`events:${id}`)
     return saved === 'detailed' || saved === 'diagnostic' ? saved : 'normal'
   })
-  const items = useMemo(() => buildItems(list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode), [list, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode])
+  const revealError = !!jumpTarget && list.some(m => m.id === jumpTarget.id && m.kind === 'error')
+  const displayList = useMemo(() => mode === 'normal' && !revealError ? groupLauncherErrors(list) : list, [list, mode, revealError])
+  const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode), [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode])
   const latestTurn = tail.at(-1)?.turn
   const dockedFiles = !after && atBottom && latestTurn !== undefined
     ? items.find(it => it.kind === 'files' && it.msgs[0]?.turn === latestTurn) : undefined
@@ -229,11 +244,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && !cliLive
   const dockedQuestions = useMemo(() => new Set(showQuestions ? questions.map((m) => m.id) : []), [questions, showQuestions])
   const retryPending = !!(session?.startRetryAt || session?.revive?.due)
-  const lastError = !history && session?.status === 'error' ? tail.findLast((m) => m.kind === 'error') : null
+  const lastError = !history && session?.status === 'error' ? displayList.findLast((m) => m.kind === 'error') : null
   const compactError = !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
     && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryPending
   const errorToDisplay = lastError && (quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError)
-  const dockedError = !compactError && (!session?.interrupted?.dismissedAt || session.interrupted.reason === 'unknown_result') && !jumpTarget && errorToDisplay && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
+  const dockedError = !compactError && (!session?.interrupted?.dismissedAt || session.interrupted.reason === 'unknown_result') && errorToDisplay && jumpTarget?.id !== errorToDisplay.id && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
   const reconnectOn = useFeature('agent-reconnect')
   const closeFind = useCallback(() => {
     setFind(0)
@@ -254,8 +269,20 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   // Keep the first visible message in place even if live output changes below it while a page is in flight.
   const readAnchor = (el: HTMLDivElement): ScrollAnchor | null => {
     const top = el.getBoundingClientRect().top
-    const node = [...el.querySelectorAll<HTMLElement>('[data-mid]')].find((item) => !item.closest('[inert]') && item.getBoundingClientRect().bottom > top)
-    return node?.dataset.mid ? { id: node.dataset.mid, offset: node.getBoundingClientRect().top - top } : null
+    // The column is in document order. Reading every nested step forces layout of skipped blocks.
+    const rows = transcript.current?.children
+    if (!rows) return null
+    let lo = 0, hi = rows.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (rows[mid].getBoundingClientRect().bottom <= top) lo = mid + 1
+      else hi = mid
+    }
+    for (let i = lo; i < rows.length; i++) {
+      const row = rows[i] as HTMLElement
+      if (row.dataset.mid) return { id: row.dataset.mid, offset: row.getBoundingClientRect().top - top }
+    }
+    return null
   }
   const pendingGoto = useRef<{ id: string; offset?: number } | null>(null)
   const showMsg = (mid: string, offset?: number) => {
@@ -274,7 +301,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const move = () => {
       if (token !== operation.current || !el.contains(t)) return
       if (t.closest('.tool-steps')) t.scrollIntoView({ block: 'nearest' })
-      el.scrollTop += t.getBoundingClientRect().top - el.getBoundingClientRect().top - (offset ?? 0)
+      el.scrollTop += t.getBoundingClientRect().top - el.getBoundingClientRect().top - (offset ?? (find ? 54 : 14))
       syncBottom(el)
     }
     move()
@@ -366,7 +393,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   persistRef.current = persistScroll
   const scrollTimer = useRef(0)
   useEffect(() => {
-    const pagehide = () => { if (active && scroller.current) persistRef.current(scroller.current) }
+    if (!active) return
+    const pagehide = () => { if (scroller.current) persistRef.current(scroller.current) }
     window.addEventListener('pagehide', pagehide)
     return () => {
       if (scrollTimer.current) {
@@ -480,12 +508,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
   }
 
-  const fresh = !loadError && !session.externalSessionId && !list.length && !session.turnCount && !session.queued && session.status === 'idle' &&
+  const fresh = !hasTeam && !loadError && !session.externalSessionId && !list.length && !session.turnCount && !session.queued && session.status === 'idle' &&
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   return (
     <ChatModeContext.Provider value={mode}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
-      <ChatHeader mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
+      <ChatHeader active={active} mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
         onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
       <SddStrip cwd={session.cwd} sessionId={session.id} />
       {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}
@@ -501,11 +529,26 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       )}
 
       {/* its own row above the find bar's anchor: the bar never covers the find bar or the messages */}
-      <TaskBar session={session} first={meta?.first ?? null} onTop={() => meta?.first && jumpToMessage(meta.first.id)} />
       {active && find > 0 && <FindBar root={transcript} focusKey={find} search={findInHistory} jump={jumpToMessage} onClose={closeFind} />}
       <PointMenu at={menuAt} onClose={() => setMenuAt(null)} items={menuAt ? chatMenu() : []} label="Чат" />
       {/* right click in the chat (as in Orca): an inner card with its own menu (a file) has handled it already */}
-      <div className="chat-scroll" ref={scroller} tabIndex={-1} onScroll={(e) => {
+      <div className="chat-scroll" ref={scroller} tabIndex={-1}
+        onWheelCapture={() => { expansion.current = null }}
+        onTouchMoveCapture={() => { expansion.current = null }}
+        onClickCapture={e => {
+          const el = e.currentTarget
+          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, summary')
+          if (!button || !el.contains(button)) return
+          const rect = button.getBoundingClientRect()
+          const box = el.getBoundingClientRect()
+          const opening = button.tagName === 'SUMMARY' ? !button.closest('details')?.open : button.ariaExpanded === 'false'
+          const reveal = opening && stick.current && !history
+            ? Math.max(0, Math.min(96, el.clientHeight * .25) - (box.bottom - rect.bottom)) : 0
+          expansion.current = { button, offset: rect.top - box.top - reveal, until: performance.now() + 320 }
+          stick.current = false
+          viewportAnchor.current = readAnchor(el)
+        }}
+        onScroll={(e) => {
         const el = e.currentTarget
         if (!active || !el.clientHeight) return
         syncBottom(el)
@@ -518,14 +561,18 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       }}
         onContextMenu={(e) => { if (e.defaultPrevented || (e.target as HTMLElement).closest('a, input, textarea')) return; e.preventDefault(); setMenuAt({ x: e.clientX, y: e.clientY }) }}>
         <div className="chat-col" ref={transcript} role="log" aria-live="polite" aria-relevant="additions">
-          {!messages && !loadError && !fresh && <DelayedHistory key={id} />}
+          {!messages && !loadError && !fresh && <Skeleton key={id} rows={6} label="Загрузка истории…" />}
           {loadError && (
             <div className="empty">
               <p>Не удалось загрузить историю: {loadError}</p>
               <button type="button" className="btn" onClick={() => { setLoadError(null); loadMessages(id).catch((e) => setLoadError(errorText(e))) }}>Повторить</button>
             </div>
           )}
-          {fresh && <ChatLocation session={session} />}
+
+          {messages && !list.length && hasTeam && !session.orchestrationPlan && <div className="chat-team-start">
+            <Bot aria-hidden /><span>Исполнители запущены без сообщения в этом чате.</span>
+            <button type="button" className="link-btn" onClick={() => showPanel('overview')}>Открыть команду</button>
+          </div>}
           {messages && !list.length && (session.virtual || session.archived || cliLive) &&
             <div className="empty chat-empty"><h2>Сообщений пока нет</h2></div>}
           {detachedRefs.filter((m) => !dockedQuestions.has(m.id)).map((m) => <MessageItem key={m.id} m={m} />)}
@@ -538,7 +585,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {renderTranscript && items.map((it) => {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
-                <MessageItem key={it.key} m={it.m} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
+                <MessageItem key={it.key} m={it.m}
+                  reply={repliesOn && !session.archived && !session.virtual && !session.continuedTo && !session.userInputRestriction ? changeReply : undefined} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
               case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
                 reveal={it.msgs.some((m) => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               case 'thoughts': return <div key={it.key} data-mid={it.key}>
@@ -553,16 +601,25 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             }
           })}
           {after && <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('after')}>Показать следующие</button>}
+          {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded).map(q => {
+            const body = splitAttachments(showPastes(q.displayText ?? q.text).text)
+            return <div key={q.id} className="msg-wrap" data-kind="user" data-bubble aria-label="Ожидает окончания сжатия">
+              <div className="msg msg-user"><p>{body.text || 'Вложения'}</p></div>
+            </div>
+          })}
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
+          {!after && compacting && !session.stopping && <div className="chat-compacting" role="status">
+            <Minimize2 aria-hidden /><span>Сжатие контекста…</span>
+          </div>}
           {running && session.phase === 'auth' && <AuthCard session={session} messages={tail} />}
         </div>
       </div>
 
+      {active && !find && messages && <MessageNavigator key={id} id={id} scroller={scroller} list={list} tail={tail} latest={!after} jump={jumpToMessage} />}
       <div className="chat-bottom">
         {(!atBottom || after) && (
-          <button type="button" className="btn to-bottom" onClick={toBottom}>
-            <ArrowDown />
-            к последнему
+          <button type="button" className="to-bottom" aria-label="К последнему сообщению" data-tip="К последнему сообщению" onClick={toBottom}>
+            <ArrowDown aria-hidden />
           </button>
         )}
         <div className="chat-col">
@@ -579,7 +636,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             (session.status === 'error' && !session.interrupted && !compactError)) ? (
             <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
-          ) : active && !(session.executionQueued && session.queue?.length) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
+          ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.length) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
             ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} waitingTeam={waitingTeam} /></div> : null}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
@@ -599,18 +656,19 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
             </div>}
             {session.plan && <p className="field-hint">Рабочий чат исполнителя плана. Уточнения требований передаются координатору.</p>}
-            <Composer session={session} active={active} />
+            {fresh && !hasDraft && <div className="chat-starters"><RequestStarters choose={text => {
+              if (getState().drafts[id]) return
+              setDraft(id, text)
+              requestAnimationFrame(() => {
+                const field = chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')
+                field?.focus()
+                field?.setSelectionRange(text.length, text.length)
+              })
+            }} /></div>}
+            <Composer session={session} active={active} reply={repliesOn ? reply : null} onReply={changeReply} />
           </>}
-          {fresh && <div className="chat-starters" data-hidden={hasDraft || undefined} inert={hasDraft}><RequestStarters choose={text => {
-            if (getState().drafts[id]) return
-            setDraft(id, text)
-            requestAnimationFrame(() => {
-              const field = chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')
-              field?.focus()
-              field?.setSelectionRange(text.length, text.length)
-            })
-          }} /></div>}
-          {!fresh && <ChatLocation session={session} />}
+
+          <ChatLocation session={session} />
         </div>
       </div>
     </div></ChatModeContext.Provider>
@@ -618,21 +676,19 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 }
 
 /** Above the transcript: the chat's original task in one line; unfolded (remembered per chat) its whole text. */
-function TaskBar({ session, first, onTop }: { session: Session; first: Message | null; onTop: () => void }) {
-  const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
-  const key = `taskbar:${session.id}`
-  const [open, setOpen] = useState(() => !!loadDraft<boolean>(key))
-  const t = useMemo(() => {
-    if (!first) return null
-    const text = first.displayText ? showPastes(first.displayText).text : first.text
-    return chatTask({ ...first, text }, task)
-  }, [first, task])
-  if (!t?.head || (!task && t.head.trim() === session.title?.trim() && t.full.trim() === t.head.trim())) return null
-  return (
-    <div className="task-bar">
-      <TaskFold head={t.head} full={t.full} onTop={onTop} open={open} onToggle={(o) => { saveDraft(key, o || null); setOpen(o) }} />
-    </div>
-  )
+function FirstMessage({ sessionId }: { sessionId: string }) {
+  const first = useStore(s => s.transcripts[sessionId]?.first)
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  if (!first) return null
+  return <>
+    <IconButton ref={button} size="sm" label="Первое сообщение" icon={<MessageSquareText />}
+      aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)} />
+    {open && <Popover anchor={button} open onClose={() => setOpen(false)} placement="bottom-start" role="dialog" label="Первое сообщение" className="chat-first">
+      <header><strong>Первое сообщение</strong><span className="grow" /><CopyTextButton text={first.displayText ?? first.text} /><IconButton size="sm" label="Закрыть" icon={<X />} onClick={() => setOpen(false)} /></header>
+      <div className="chat-first-text" tabIndex={0}><Markdown text={showPastes(first.displayText ?? first.text).text} /></div>
+    </Popover>}
+  </>
 }
 
 function ResumeChoices({ route }: { route: NonNullable<Session['workRoute']> }) {
@@ -717,7 +773,8 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
 
 const copyText = (text: string, what: string) => void navigator.clipboard.writeText(text).then(() => toast(`Скопировано: ${what}`, 'ok'), () => toast('Буфер обмена недоступен', 'error'))
 
-function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, onReconnect, onDelete }: {
+function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, onReset, onReconnect, onDelete }: {
+  active: boolean
   mode: ChatMode; onMode: (mode: ChatMode) => void; session: Session; cliLive: boolean; showStop: boolean; onLog: () => void; onReset: () => void; onReconnect?: () => void; onDelete: () => void
 }) {
   const changed = useGit(session.cwd)?.status?.files.filter((f) => !f.service).length ?? 0
@@ -733,9 +790,11 @@ function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, 
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
   // who started it: a sub-agent's chat says whose it is (a re-tasked reviewer once read as «исполнитель» from nowhere)
   const parent = useStore((s) => (session.parentId ? s.sessions.find((x) => x.id === session.parentId) : undefined))
-  const kids = useStore((s) => descendants(s.sessions, session.id).length)
-  const activeKids = useStore((s) => descendants(s.sessions, session.id).filter(({ s: child }) =>
-    child.status === 'running' || child.executionQueued).length)
+  const sessions = useStore(s => s.sessions, active)
+  const { kids, activeKids } = useMemo(() => {
+    const team = descendants(sessions, session.id)
+    return { kids: team.length, activeKids: team.filter(({ s }) => s.status === 'running' || s.executionQueued).length }
+  }, [sessions, session.id])
   const [title, setTitle] = useState(session.title)
   const [editing, setEditing] = useState(false)
   const cancelTitle = useRef(false)
@@ -774,6 +833,7 @@ function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, 
     <header className="chat-head chat-session-head">
       <div className="chat-identity">
         <StatusIcon session={session} kidsWorking={activeKids} hasMessages={recorded} />
+        <FirstMessage sessionId={session.id} />
         <input
           className="chat-title"
           aria-label="Название чата"
@@ -797,7 +857,7 @@ function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, 
         {kids > 0 && <button type="button" className="btn btn-ghost btn-sm chat-kids" onClick={() => showPanel('overview')}
           aria-label={`Исполнители: ${kids}, в работе: ${activeKids}`} data-tip={`Исполнители: ${kids}, в работе: ${activeKids}`}><Bot aria-hidden />{kids}</button>}
         <ExecutionDetails session={session} />
-        <McpChip sessionId={session.id} />
+        <McpChip sessionId={session.id} reconnect={!cliLive && !session.virtual ? onReconnect : undefined} />
       </div>
       <div className="chat-commands" role="group" aria-label="Действия с чатом">
         {showStop && !session.virtual && (session.status === 'running' || session.executionQueued) && (
@@ -807,6 +867,7 @@ function ChatHeader({ mode, onMode, session, cliLive, showStop, onLog, onReset, 
           aria-label="Открыть изменения" onClick={() => showPanel('changes')} tip="Открыть изменения в правой панели">
           <span>Изменения</span>{changed > 0 && <span className="count count-run">{changed}</span>}
         </Button>}
+        <ChatAppearanceButton />
         <div ref={moreAnchor}>
           <MenuButton
             label="Ещё действия"
@@ -880,61 +941,6 @@ function VirtualChatContact({ session }: { session: Session }) {
       {writable ? 'Уточнить через родительский чат' : 'Открыть родительский чат'}
     </button>}
   </div>
-}
-
-function McpChip({ sessionId }: { sessionId: string }) {
-  const parentId = useStore((s) => { const x = s.sessions.find((y) => y.id === sessionId); return x?.virtual ? x.parentId ?? null : null })
-  const ownId = parentId ?? sessionId
-  const session = useStore((s) => s.sessions.find((x) => x.id === ownId))
-  const line = useStore((s) => {
-    const list = s.messages[ownId] ?? []
-    const turn = list.at(-1)?.turn
-    for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
-      if (list[i].kind === 'system' && isMcpStatus(list[i].text)) return list[i]
-    }
-    return null
-  })
-  const [open, setOpen] = useState(false)
-  const anchor = useRef<HTMLButtonElement>(null)
-  const latestLine = line && (session?.turnCount === undefined || line.turn === session.turnCount) ? line : null
-  const current = session?.phase !== 'starting' && (session?.transport === 'acp'
-    ? session?.warm || session?.status === 'running' : session?.status === 'running' && !!latestLine)
-  const status = session?.mcpStatus
-  const link = session?.harnessLink
-  const servers = status?.filter(({ name }) => name !== 'harness').map(({ name, status }) => {
-    const excluded = /^(disabled|excluded|denied|restricted)$/i.test(status)
-    const reason = excluded ? 'Ограничен политикой'
-      : /^(failed|error|disconnected|unavailable)$/i.test(status) ? 'Недоступен'
-        : /^connected$/i.test(status) ? current ? 'Подключение подтверждено' : 'Подключался ранее'
-          : 'Подключение не подтверждено'
-    return { name, ok: current && /^connected$/i.test(status), bad: current && reason === 'Недоступен', reason }
-  }) ?? (latestLine ? mcpServers(latestLine.text).filter(({ name }) => name !== 'harness').map(({ name, ok, reason }) =>
-    ({ name, ok: current && ok === true, bad: current && ok === false, reason: reason ?? (ok ? 'Последнее сообщение CLI' : 'Подключение не подтверждено') })) : [])
-  const ok = servers.filter((x) => x.ok).length
-  const bad = servers.some((x) => x.bad)
-  const canInspect = useFeature('workflow-tools')
-  if (!servers.length && !link && !status?.some(({ name }) => name === 'harness') && !canInspect) return null
-  const bridge = current && link?.state === 'connected' ? 'Подключён'
-    : current && link?.state === 'unavailable' ? 'Нет связи' : 'Нет данных о подключении'
-  return <>
-    <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
-      aria-label={`MCP · подтверждённых прямых подключений: ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
-      data-tip="Прямые MCP и связь через Harness">MCP{servers.length ? ` ${ok}/${servers.length}` : ''}</button>
-    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
-      <strong>Прямые подключения</strong>
-      {session?.phase === 'starting' && <p className="field-hint">Агент подключается…</p>}
-      <p className="field-hint">{parentId && 'Родительский чат · '}{current ? 'Данные CLI' : 'CLI пока не подтвердил подключения'}{latestLine && ' · ' + fullTime(latestLine.at)}</p>
-      <ul className="mcp-pop-list" tabIndex={0}>
-        {servers.map((x) => <li key={x.name} data-bad={x.bad || undefined} data-unknown={!x.ok && !x.bad || undefined}>
-          {x.ok ? <Check aria-hidden /> : x.bad ? <X aria-hidden /> : <Circle aria-hidden />}
-          <span className="mono">{x.name}</span><span className="muted">{x.reason}</span>
-        </li>)}
-      </ul>
-      {open && session && canInspect && <ChatMcpPolicy key={session.id} session={session} />}
-      <strong>Через Harness</strong>
-      <p className="field-hint" role="status">{bridge}</p>
-    </Popover>
-  </>
 }
 
 /** The CLI takes the new directory list on its next turn. */

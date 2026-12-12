@@ -1,16 +1,17 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useCompact, useRail } from '../lib/useMedia'
-import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, FolderOpen, History, GitCompare, List, MessageSquare, MessageSquarePlus, PanelLeft, PanelRight, Pencil, Pin, PinOff, Plus, Search, SquareTerminal, Undo2, X } from 'lucide-react'
-import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, openDialog, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
+import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, History, GitCompare, List, MessageSquare, PanelLeft, PanelRight, Pencil, Pin, PinOff, Search, Undo2, X } from 'lucide-react'
+import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
 import { workerName, workerPlan } from '../lib/workerName'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
 import { useGit } from '../lib/git'
 import type { GitStatus, Session } from '../types'
-import { StatusIcon } from './bits'
+import { SessionTabIcon } from './ToolIcons'
 import { isMenuKey, Menu, MenuButton, type MenuItem } from './ui/Menu'
-import { sessionActionKey, newChat, newTerminal, workspaceFor } from '../lib/actions'
+import { QuickCommands } from './QuickCommands'
+import { QuickNewTab } from './QuickNewTab'
 import { shortcut } from '../lib/keys'
 import { ErrorBoundary } from './ErrorBoundary'
 
@@ -102,7 +103,7 @@ export function WindowControls() {
 const CLOSE_KEYS = `${shortcut('W')} · Alt+W`
 
 /** The tab strip of one worktree: its chats, terminals, files and diffs. */
-function TabBar({ cwd }: { cwd: string }) {
+const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   const k = wtKey(cwd)
   const entry = useStore((s) => s.wt[k])
   const sessions = useStore((s) => s.sessions)
@@ -223,8 +224,6 @@ function TabBar({ cwd }: { cwd: string }) {
     ]
   }
 
-  const where = () => ({ cwd, workspaceId: workspaceFor(cwd) })
-
   return (
     <div className="tabstrip" ref={strip}>
       <div className="tab-window" ref={tabWindow}>
@@ -319,20 +318,12 @@ function TabBar({ cwd }: { cwd: string }) {
         }),
         ...(recent ? [{ label: 'Восстановить закрытую вкладку', icon: <Undo2 />, divider: tabs.length > 0, onSelect: () => reopenClosedTab(cwd) }] : []),
       ]} />}
-      <MenuButton
-        label="Новая вкладка в этом дереве"
-        icon={<Plus />}
-        items={[
-          { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where()), onSelect: () => void newChat(where()) },
-          { label: 'Новый терминал', icon: <SquareTerminal />, actionKey: sessionActionKey('terminal', where()), onSelect: () => void newTerminal(where()) },
-          { label: 'Новый чат с настройками…', icon: <MessageSquare />, onSelect: () => openDialog({ kind: 'chat', cwd, workspaceId: workspaceFor(cwd) ?? undefined }) },
-          ...(hasFeature('folders') ? [{ label: 'Новый чат в папке…', icon: <FolderOpen />, onSelect: () => openDialog({ kind: 'folder-chat' }) }] : []),
-        ]}
-      />
+      <QuickNewTab cwd={cwd} tabs={tabs} describe={tab => describeTab(tab, sessions, git?.status ?? null)} />
+      <QuickCommands cwd={cwd} />
       <div className="grow" />
     </div>
   )
-}
+})
 
 function describeTab(t: Tab, sessions: Session[], status: GitStatus | null) {
   switch (t.kind) {
@@ -341,7 +332,7 @@ function describeTab(t: Tab, sessions: Session[], status: GitStatus | null) {
       if (!s) return { icon: <MessageSquare />, title: 'Сессия', hint: t.id }
       const name = workerName(s, workerPlan(s, sessions))
       return {
-        icon: s.kind === 'terminal' ? <SquareTerminal /> : <StatusIcon session={s} />,
+        icon: <SessionTabIcon session={s} />,
         title: name.primary || s.id,
         hint: `${name.details}\n${s.cwd}`,
       }

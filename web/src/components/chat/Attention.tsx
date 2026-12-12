@@ -4,8 +4,9 @@ import { ArrowRight, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleH
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, readQuestionAnswers, restoreQuestionDraft, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
+import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, readQuestionAnswers, restoreQuestionDraft, selectedAnswers, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
+import { useMedia } from '../../lib/useMedia'
 import { mcpParts, obj, safeToolInput, safeToolText, shellCommand, toolKind } from '../../lib/toolRun'
 import { gotoMessage } from '../../lib/overview'
 import type { Message, PermissionOption } from '../../types'
@@ -36,6 +37,8 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const sending = useRef(false)
   const composing = useRef(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const prompt = useRef<HTMLDivElement>(null)
+  const scroll = useRef<HTMLDivElement>(null)
   const focusOnStep = useRef(false)
   const fieldId = useId()
   const draft = restoreQuestionDraft(saved, parts)
@@ -43,6 +46,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const part = parts[step]
   const current = draft.answers[step]
   const batch = parts.length > 1
+  const narrow = useMedia('(max-width: 600px)')
   const routing = q.source === 'routing'
   const quick = !routing && !batch && !part.multiSelect && part.options.length === 2 &&
     part.options.every((option) => !option.description && option.label.length <= 18)
@@ -56,10 +60,37 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   const hasDetails = !routing && !quick && part.options.some((option) => option.description)
 
   useTextareaHeight(inputRef, current.text, 168, !sent && written)
+  // The composer and the question share a non-shrinking footer. Give the option list
+  // only the remaining height, including when a draft or the action row grows.
+  useLayoutEffect(() => {
+    const list = scroll.current
+    const bottom = list?.closest<HTMLElement>('.chat-bottom')
+    const chat = bottom?.closest<HTMLElement>('.chat')
+    const log = chat?.querySelector<HTMLElement>('.chat-scroll')
+    if (!list || !bottom || !chat || !log || sent) return
+    const fit = () => {
+      if (!chat.clientHeight) return
+      const room = chat.getBoundingClientRect().bottom - bottom.getBoundingClientRect().bottom
+      const budget = Math.max(84, Math.floor(list.offsetHeight + log.clientHeight + room - 48))
+      list.style.maxHeight = `min(320px, 42vh, ${budget}px)`
+    }
+    const observer = new ResizeObserver(fit)
+    observer.observe(chat)
+    observer.observe(bottom)
+    observer.observe(log)
+    fit()
+    return () => observer.disconnect()
+  }, [sent])
   useLayoutEffect(() => {
     if (!focusOnStep.current) return
     focusOnStep.current = false
-    inputRef.current?.focus()
+    const question = prompt.current
+    const list = scroll.current
+    if (!question || !list) return
+    question.scrollTop = list.scrollTop = 0
+    const choice = list.scrollHeight > list.clientHeight ? list.querySelector<HTMLElement>('.ask-choice input') : null
+    const target = question.scrollHeight > question.clientHeight ? question : choice ?? inputRef.current
+    target?.focus({ preventScroll: true })
   }, [step])
 
   const persist = (next: QuestionDraft) => {
@@ -68,6 +99,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   }
   const go = (next: number) => {
     focusOnStep.current = true
+    setDetails(false)
     persist({ ...draft, step: next })
   }
   const edit = (value: QuestionAnswer) => persist({
@@ -126,10 +158,12 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
       }}>
       <header className="ask-dock-head">
         <CircleHelp className="ask-dock-glyph" aria-hidden />
-        <div className="ask-text" id={fieldId + '-question'}>
+        <div className="ask-text" id={fieldId + '-question'} ref={prompt} tabIndex={0} role="group" aria-label="Текст вопроса"
+          style={narrow && batch ? { gridColumn: '1 / -1', gridRow: 2 } : undefined}>
+          {q.deferredUser && <strong className="question-pending">Нужно уточнение</strong>}
           <Markdown text={part.text} />
         </div>
-        <div className="ask-dock-nav">
+        <div className="ask-dock-nav" style={narrow && batch ? { gridColumn: 3 } : undefined}>
           {batch && <>
             <span className="ask-progress num" id={fieldId + '-progress'}>{step + 1} из {parts.length}</span>
             <button type="button" className="icon-btn icon-btn-sm" aria-label="Предыдущий вопрос" disabled={step === 0 || busy} onClick={() => go(step - 1)}><ChevronLeft aria-hidden /></button>
@@ -139,7 +173,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
         </div>
       </header>
       {batch && <span className="sr-only" aria-live="polite" aria-atomic="true">Вопрос {step + 1} из {parts.length}. {part.text}</span>}
-      <div className="ask-dock-scroll">
+      <div className="ask-dock-scroll" ref={scroll}>
         {(routing || quick) && <div className="ask-choices" role="group" aria-labelledby={fieldId + '-question'}>
           {part.options.map((option, i) => <button key={option.value ?? i} type="button"
             className={routing ? 'ask-row ask-route-choice' : 'ask-row ask-quick-choice'} disabled={busy}
@@ -165,6 +199,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
               return <label key={i} className="ask-row ask-choice" data-selected={selected || undefined}>
                 <input type={part.multiSelect ? 'checkbox' : 'radio'} className={part.multiSelect ? 'ask-checkbox' : 'sr-only'}
                   name={fieldId} checked={selected} aria-keyshortcuts={!part.multiSelect && i < 9 ? String(i + 1) : undefined}
+                  onFocus={event => event.currentTarget.closest('label')?.scrollIntoView({ block: 'nearest' })}
                   onChange={(event) => select(option.label, event.currentTarget.checked)} />
                 {!part.multiSelect && <span className="ask-option-key" aria-hidden>
                   {i < 9 && <kbd>{i + 1}</kbd>}
@@ -278,21 +313,19 @@ export function MessageQuestion({ m }: { m: Message }) {
     openSession(origin)
     if (q.originQuestionId) requestAnimationFrame(() => gotoMessage(origin, q.originQuestionId!))
   }
-  return <Disclosure className="ask-history" summary={<>
-    <CircleHelp className="ask-history-icon" aria-hidden /><span className="ellipsis">{label} · {result}</span>
+  return <Disclosure className="ask-history" chevron="end" summary={<>
+    <CircleHelp className="ask-history-icon" aria-hidden /><span className="ellipsis" data-tip={label} data-tip-trunc>{label}</span><span className="step-meta">{result}</span>
   </>}>
     <div className="attention-history-body">
       {parts.map((part, i) => {
         const answer = answers?.[i]
-        const choices = answer && part.multiSelect && part.options.every((option) => !option.label.includes(', '))
-          ? answer.split(', ') : answer ? [answer] : []
-        const isSelected = (option: QuestionPart['options'][number]) => choices.some((choice) => choice === option.label || choice === option.value)
-        const selected = choices.every((choice) => part.options.some((option) => option.label === choice || option.value === choice))
+        const selected = answer ? selectedAnswers(part, answer) : null
         return <section key={i}>
+          {parts.length > 1 && <strong>Вопрос {i + 1} из {parts.length}</strong>}
           <Markdown text={safeToolText(part.text)} />
           {!!part.options.length && <ul>
-            {part.options.map((option, index) => <li key={index} data-selected={selected && isSelected(option) || undefined}>
-              {safeToolText(option.label)}{selected && isSelected(option) && ' · выбрано'}
+            {part.options.map((option, index) => <li key={index} data-selected={selected?.has(index) || undefined}>
+              {safeToolText(option.label)}{selected?.has(index) && ' · выбрано'}
               {option.description && <div className="muted">{safeToolText(option.description)}</div>}
             </li>)}
           </ul>}
@@ -415,9 +448,9 @@ export function PermissionCard({ m }: { m: Message }) {
   if (choice) {
     const o = options.find((x) => x.id === choice)
     const rejected = !!o && isReject(o)
-    return <Disclosure className="perm-history" summary={<>
+    return <Disclosure className="perm-history" chevron="end" summary={<>
       <ShieldAlert className="ask-history-icon" aria-hidden />
-      <span className="ellipsis">{who}{resolvedText(o, choice)} · {text}</span>
+      <span className="ellipsis">{who}{text}</span><span className="step-meta">{resolvedText(o, choice)}</span>
       {rejected && <span className="sr-only">Действие отклонено</span>}
     </>}><PermissionDetails permission={p} cwd={here?.cwd} /></Disclosure>
   }

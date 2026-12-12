@@ -1,22 +1,24 @@
 import { useState } from 'react'
-import { CircleCheck, CircleX, LogIn, RefreshCw, TriangleAlert } from 'lucide-react'
-import { api, errorText } from '../api'
+import { CircleCheck, CircleX, FolderOpen, LogIn, RefreshCw, TriangleAlert } from 'lucide-react'
+import { api, errorText, qs } from '../api'
 import { adoptSession } from '../lib/actions'
 import { applyAgentCatalog, useAgentMeta } from '../lib/agents'
-import { ago } from '../lib/format'
+import { ago, folderCrumbs, isAbsolutePath } from '../lib/format'
 import { useNow } from '../lib/useNow'
-import { useStore } from '../store'
-import type { AgentMeta, AgentTransportObservation, AgentVersionProbe, Session } from '../types'
+import { useFeature, useStore } from '../store'
+import type { AgentMeta, AgentTransportObservation, AgentVersionProbe, FsEntry, Session } from '../types'
 import { Skeleton } from './bits'
-import { Button, Disclosure, Input } from './ui'
+import { Button, Disclosure, Input, Select } from './ui'
+import { FolderPicker } from './FolderPicker'
+import '../styles/agent-connection.css'
 
 type ConnectionCheck = { resolved: AgentMeta['resolved']; probe: AgentVersionProbe | null; saved: boolean; info?: AgentMeta }
 
 function observedTransport(result?: AgentTransportObservation) {
-  if (!result) return 'Нет наблюдений'
-  if (result.state === 'working') return 'Ход завершился'
-  if (result.state === 'observed') return 'CLI ответил при запуске'
-  if (result.reason === 'managed-credentials') return 'ACP запросил вход через GigaCode Desktop'
+  if (!result) return 'Пока не запускали'
+  if (result.state === 'working') return 'Агент ответил'
+  if (result.state === 'observed') return 'Программа запустилась'
+  if (result.reason === 'managed-credentials') return 'Нужно войти через GigaCode Desktop'
   if (result.reason === 'timeout') return 'Истекло время ожидания'
   return 'Последняя попытка завершилась ошибкой'
 }
@@ -26,7 +28,7 @@ function probeFailure(probe: AgentVersionProbe | null | undefined) {
     ? 'Проверка запуска не ответила за 8 секунд' : 'Проверка запуска завершилась ошибкой')
 }
 
-export function AgentStatus({ id }: { id: string }) {
+export function AgentStatus({ id, searching }: { id: string; searching?: boolean }) {
   const meta = useAgentMeta(id)
   const now = useNow()
   const [checking, setChecking] = useState(false)
@@ -48,8 +50,9 @@ export function AgentStatus({ id }: { id: string }) {
     } catch (error) { setCheckError(errorText(error)) }
     finally { setChecking(false) }
   }
-  if (meta === undefined) return <div className="status-card"><Skeleton rows={2} label="Ищем CLI…" /></div>
-  if (meta === null) return <p className="set-note">Состояние CLI недоступно.</p>
+  const name = agent?.label ?? 'GigaCode'
+  if (meta === undefined) return <div className="status-card"><Skeleton rows={2} label="Ищем программу…" /></div>
+  if (meta === null) return <p className="set-note">Не удалось получить сведения о программе.</p>
   const r = meta.resolved
   const found = r.found ?? r.ok
   const { probe, transports = {} } = meta.connection ?? {}
@@ -57,33 +60,46 @@ export function AgentStatus({ id }: { id: string }) {
   const auth = meta.connection ? observed?.auth : meta.auth
   const version = (probe?.state === 'ok' && probe.version) || observed?.version || transports.headless?.version
   const launched = probe?.state === 'ok' || Object.values(transports).some((state) => state.state !== 'error')
-  const launch = !r.ok ? 'Лаунчер недоступен' : probeFailure(probe) || (launched ? 'Подтверждён' : 'Ещё не проверен')
+  const launch = !r.ok ? 'Запуск недоступен' : probeFailure(probe) || (launched ? 'Подтверждён' : 'Ещё не проверен')
   const seen = meta.seen
+  const failed = !r.ok || probe?.state === 'failed'
+  const pathEditor = <CliPathFix key={r.command ?? id} id={id} error="" initial={r.command}
+    settings onChecked={() => setCheckError(null)} />
   return (
-    <div className="status-card" data-bad={!r.ok || probe?.state === 'failed' || undefined}>
+    <div className="status-card agent-connection">
       <div className="status-head status-auth">
-        {found ? <CircleCheck className="ok" aria-hidden /> : <CircleX className="bad" aria-hidden />}
-        <strong>{found ? 'CLI найден' : 'CLI не найден'}</strong>
+        {failed ? <CircleX className="bad" aria-hidden /> : <CircleCheck className="ok" aria-hidden />}
+        <strong role="status">{!found ? `Не удалось найти ${name}`
+          : failed ? `Не удалось запустить ${name}`
+          : auth === 'required' ? `Войдите в ${name}` : `${name} найден`}</strong>
         <span className="grow" />
         <Button size="sm" variant="ghost" icon={<RefreshCw />} onClick={() => void recheck()} busy={checking}>
-          {agent?.launcher === 'gigacode' ? 'Проверить подключение' : 'Обновить статус'}
+          Проверить подключение
         </Button>
         {r.ok && auth !== 'ok' && <Button size="sm" variant={auth === 'required' ? undefined : 'ghost'} icon={<LogIn />}
-          onClick={() => void login()}>Войти в CLI</Button>}
+          onClick={() => void login()}>Войти в терминале</Button>}
       </div>
-      {r.ok && <dl className="status-grid" aria-live="polite">
-        <dt>Запуск CLI</dt><dd>{launch}</dd>
-        <dt>Версия</dt><dd className={version ? 'mono' : undefined}>{version || 'Не обнаружена'}</dd>
-        <dt>Авторизация</dt><dd>{auth === 'ok' ? 'Подтверждена ответом модели' : auth === 'required' ? 'CLI запросил вход' : 'Ещё не подтверждена'}</dd>
-        <dt>Режим новых чатов</dt><dd>{mode === 'acp' ? 'ACP' : 'Headless'}</dd>
-        <dt>Headless</dt><dd>{observedTransport(transports.headless)}</dd>
-        <dt>ACP</dt><dd>{observedTransport(transports.acp)}
-          {transports.acp?.state === 'error' && <span> · Для нового чата можно выбрать Headless.</span>}</dd>
-      </dl>}
-      {checkError && <p className="field-error" role="status">{checkError}</p>}
-      <Disclosure summary={r.ok ? 'Подробнее' : 'Указать путь к CLI'} defaultOpen={!r.ok}>
-        <CliPathFix key={r.command ?? id} id={id} error={r.error ?? ''} initial={r.command} onChecked={() => setCheckError(null)} />
+      {failed ? <>
+        <p className="agent-help">{!found
+          ? `Укажите файл запуска ${name}. Если программа ещё не установлена, сначала установите её.`
+          : probeFailure(probe) || 'Файл найден, но программа не запускается. Проверьте путь и сведения об ошибке.'}</p>
+        {pathEditor}
+      </> : <p className="agent-help">
+        {version && `Версия ${version}. `}
+        {auth === 'ok' ? 'Вход подтверждён ответом модели.' : auth === 'required'
+          ? 'Завершите вход в открывшемся терминале, затем отправьте сообщение в чате.'
+          : 'Первый ответ модели подтвердит вход в аккаунт.'}
+      </p>}
+      {checkError && <ConnectionError label="Действие не выполнено" detail={checkError} />}
+      {!failed && <Disclosure summary="Изменить путь к программе" open={searching || undefined}>{pathEditor}</Disclosure>}
+      <Disclosure summary={failed ? 'Технические сведения об ошибке' : 'Технические сведения'}>
+        {r.error && <pre className="agent-diagnostic">{r.error}</pre>}
         <dl className="status-grid">
+          {r.command && <><dt>Команда запуска</dt><dd className="mono">{r.command}</dd></>}
+          <dt>Запуск</dt><dd>{launch}</dd>
+          <dt>Новые чаты</dt><dd>{mode === 'acp' ? 'ACP' : 'Headless'}</dd>
+          <dt>Headless</dt><dd>{observedTransport(transports.headless)}</dd>
+          <dt>ACP</dt><dd>{observedTransport(transports.acp)}</dd>
           {r.node && <><dt>Node</dt><dd className="mono">{r.node}</dd></>}
           {r.entry && <><dt>Точка входа</dt><dd className="mono">{r.entry}</dd></>}
           {seen && <><dt>Команды</dt><dd>{seen.slashCommands.length ? `${seen.slashCommands.length} slash-команд` : 'Не сообщались'}</dd></>}
@@ -105,12 +121,40 @@ export function AgentStatus({ id }: { id: string }) {
   )
 }
 
-export function CliPathFix({ id, error, onChecked, initial }: { id: string; error: string; onChecked: () => void; initial?: string }) {
+function ConnectionError({ label, detail }: { label: string; detail: string }) {
+  return <div className="agent-problem" role="status">
+    <span>{label}</span>
+    <details><summary>Подробности</summary><pre className="agent-diagnostic">{detail}</pre></details>
+  </div>
+}
+
+export function CliPathFix({ id, error, onChecked, initial, settings }: { settings?: boolean; id: string; error: string; onChecked: () => void; initial?: string }) {
   const [path, setPath] = useState(initial ?? '')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const folders = useFeature('folders')
+  const [picking, setPicking] = useState(false)
+  const [directory, setDirectory] = useState<{ path: string; files: string[] } | null>(null)
+  const [listing, setListing] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const browse = async (dir: string) => {
+    setPicking(false)
+    setDirectory(null)
+    setSaved(false)
+    setErr(null)
+    setListing(true)
+    try {
+      const entries = await api<FsEntry[]>('GET', `/fs/list${qs({ cwd: dir })}`)
+      const files = entries.filter(f => !f.dir).map(f => f.name)
+      files.sort((a, b) => Number(/gigacode/i.test(b)) - Number(/gigacode/i.test(a)))
+      setDirectory({ path: dir, files })
+    } catch (error) { setErr(errorText(error)) }
+    finally { setListing(false) }
+  }
   const check = async (command: string | null) => {
     setBusy(true)
+    setSaved(false)
+    setDirectory(null)
     setErr(null)
     try {
       const result = await api<ConnectionCheck>('POST', `/agents/${encodeURIComponent(id)}/connection`, { command, save: true })
@@ -120,10 +164,41 @@ export function CliPathFix({ id, error, onChecked, initial }: { id: string; erro
       }
       if (result.info) applyAgentCatalog(id, result.info, result.info)
       setPath(result.resolved.command ?? '')
+      setSaved(true)
       onChecked()
     } catch (error) { setErr(errorText(error)) }
     finally { setBusy(false) }
   }
+  if (settings) return <div className="agent-path">
+    <label className="field">
+      <span>Путь к программе</span>
+      <Input mono disabled={busy || listing} aria-label="Путь к программе" value={path} placeholder="Вставьте полный путь к файлу"
+        onChange={e => { setPath(e.target.value); setDirectory(null); setSaved(false); setErr(null) }} />
+    </label>
+    {directory && (directory.files.length
+      ? <Select label="Файл запуска" autoFocus placeholder="Выберите файл запуска" value=""
+          options={directory.files.map(file => ({ value: file, label: file }))}
+          onChange={file => {
+            const dir = directory.path
+            const separator = dir.includes('\\') ? '\\' : '/'
+            setPath(dir.replace(/[\\/]$/, '') + separator + file)
+            setDirectory(null)
+          }} />
+      : <p className="agent-help">В этой папке нет файлов. Выберите другую папку.</p>)}
+    <div className="agent-path-actions">
+      {folders && <Button size="sm" icon={<FolderOpen />} disabled={busy} busy={listing}
+        onClick={() => setPicking(true)}>Выбрать файл…</Button>}
+      <Button size="sm" disabled={busy || listing || !path.trim()} onClick={() => void check(path.trim())}>
+        {busy ? 'Проверяем…' : 'Проверить и сохранить'}
+      </Button>
+      <Button size="sm" variant="ghost" disabled={busy || listing} onClick={() => void check(null)}>Найти и сохранить автоматически</Button>
+    </div>
+    {picking && <FolderPicker title="Выберите папку с программой" submitLabel="Показать файлы"
+      initial={isAbsolutePath(path) ? folderCrumbs(path.trim()).at(-2)?.path : undefined}
+      onClose={() => setPicking(false)} onPick={dir => void browse(dir)} />}
+    {saved && <p role="status">Путь проверен и сохранён.</p>}
+    {err && <ConnectionError label="Путь не сохранён. Проверьте папку и файл запуска." detail={err} />}
+  </div>
   return (
     <div className="cli-fix">
       {error && <p className="status-error">{error}</p>}

@@ -1,8 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { FolderPlus } from 'lucide-react'
+import { Folder, FolderOpen, FolderPlus, Folders, GitBranch } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
-import { closeDialog, showPanel, openWorktree, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
-import { adoptSession, sessionActionKey, newChatInFolder } from '../lib/actions'
+import { closeDialog, showPanel, openWorktree, panelChatId, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
+import { adoptSession, sessionActionKey } from '../lib/actions'
 import { loadWorktrees } from '../ws'
 import { basename, isAbsolutePath, normPath } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -11,7 +11,10 @@ import { Modal } from './ui/Dialog'
 import { CleanupDialog, DeleteWorktreeDialog, WorktreeInfoDialog } from './WorktreeMenu'
 import { Button, Checkbox, Chip, Disclosure, Segmented, Select } from './ui'
 import { BranchRefPicker } from './pickers/BranchRefPicker'
-import { modeHint, modeShort, useSettings } from '../lib/agents'
+import { ModelPicker } from './pickers/ModelPicker'
+import '../styles/chat-setup.css'
+import { approvalOption } from './AgentModes'
+import { modeHint, useSettings } from '../lib/agents'
 import { pendingDeps, taskKey } from '../lib/tasks'
 import { loadPr } from '../lib/pr'
 import { FolderPicker } from './FolderPicker'
@@ -46,7 +49,7 @@ function DialogSwitch({ d }: { d: DialogRequest }) {
     case 'session-archive': return <SessionArchiveDialog id={d.id} />
     case 'session-perms': return <SessionPermsDialog id={d.id} />
     case 'bind-task': return <BindTaskDialog id={d.id} />
-    case 'folder-chat': return <FolderPicker title="Новый чат в папке" submitLabel="Начать чат здесь" onClose={closeDialog} onPick={(p) => { closeDialog(); void newChatInFolder(p) }} />
+    case 'folder-chat': return <ChatDialog startInFolder />
   }
 }
 
@@ -90,20 +93,26 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
   const [path, setPath] = useState('')
   const [folderName, setFolderName] = useState('')
   const [url, setUrl] = useState('')
-  const [dest, setDest] = useState('')
+  const [destInput, setDest] = useState<string | null>(null)
+  const dest = destInput ?? defaultParent
   const [cloneName, setCloneName] = useState('')
   const [picking, setPicking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, run, step] = useBusy()
   const pathId = useId()
   const browse = useRef<HTMLButtonElement>(null)
+  const pathInput = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const el = pathInput.current
+    if (el && document.activeElement !== el) el.scrollLeft = el.scrollWidth
+  }, [src, parentInput, destInput, path, defaultParent])
   const parent = parentInput ?? defaultParent
   const destination = src === 'new' ? parent : src === 'git' ? dest : path
   const target = isAbsolutePath(destination) ? destination.trim() : from || defaultParent
   const validFolder = isAbsolutePath(path)
-  const validName = !!newName.trim() && !/[<>:"/\\|?*\x00-\x1f]/.test(newName.trim()) && !/[.]$/.test(newName.trim())
-  const validClone = !!url.trim() && (!dest.trim() || isAbsolutePath(dest))
-  const validNew = createOn && validName && (!parentInput || isAbsolutePath(parent))
+  const validName = !!newName.trim() && !/[<>:"/\\|?*\x00-\x1f]/.test(newName.trim()) && !/[.]$/.test(newName.trim()) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(newName.trim())
+  const validClone = !!url.trim() && !url.trim().startsWith('-') && isAbsolutePath(dest)
+  const validNew = createOn && validName && isAbsolutePath(parent)
   const action = src === 'new' ? 'Создать проект' : src === 'git' ? 'Клонировать проект' : 'Добавить папку'
 
   function finishPick(selected?: string) {
@@ -121,8 +130,8 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
     return <div className="field">
       <label htmlFor={pathId}>{label}</label>
       <div className="workspace-path">
-        <input id={pathId} className="input mono" data-initial-focus={src === 'folder' || undefined}
-          placeholder={placeholder} value={value} aria-invalid={!!value && !isAbsolutePath(value)} onChange={(e) => setValue(e.target.value)} />
+        <input ref={pathInput} id={pathId} className="input mono" data-initial-focus={src === 'folder' || undefined}
+          placeholder={placeholder} value={value} title={value} aria-invalid={!!value && !isAbsolutePath(value)} onChange={(e) => setValue(e.target.value)} />
         <Button ref={browse} icon={<FolderPlus aria-hidden />} onClick={() => setPicking(true)}>Выбрать…</Button>
       </div>
       {value && !isAbsolutePath(value) && <span className="field-error">Введите абсолютный путь.</span>}
@@ -155,38 +164,34 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
             ...(createOn ? [{ value: 'new' as const, label: 'Новый проект' }] : []),
             { value: 'git', label: 'Клонировать' },
           ]} />
-        {src === 'new' ? <>
-          <label className="field">
-            <span>Имя проекта</span>
-            <input className="input" placeholder="Например, inventory-service" value={newName} onChange={(e) => setNewName(e.target.value)} />
-            {newName.trim() && !validName && <span className="field-error">Введите имя новой папки без недопустимых символов.</span>}
-          </label>
-          {parent && <p className="field-hint workspace-location">В папке <span className="mono">{parent}</span></p>}
-          <Checkbox checked={initGit} onChange={setInitGit}>Инициализировать Git</Checkbox>
-          <Disclosure className="workspace-options" summary="Изменить папку назначения">
+        <div className="workspace-fields" key={src}>
+          {src === 'new' ? <>
+            <label className="field">
+              <span>Имя проекта</span>
+              <input className="input" placeholder="Например, inventory-service" value={newName} onChange={(e) => setNewName(e.target.value)} />
+              {newName.trim() && !validName && <span className="field-error">Введите имя новой папки без недопустимых символов.</span>}
+            </label>
             {folderField('Родительская папка', parent, setParent, 'Абсолютный путь')}
-          </Disclosure>
-        </> : src === 'git' ? <>
-          <label className="field">
-            <span>URL репозитория</span>
-            <input className="input mono" data-initial-focus aria-label="URL репозитория" placeholder="https://git.example/team/repo.git" value={url} onChange={(e) => setUrl(e.target.value)} />
-          </label>
-          <Disclosure className="workspace-options" summary="Папка назначения и название">
-            {folderField('Куда клонировать', dest, setDest, projectsRoot || 'Папка проектов')}
+            <Checkbox checked={initGit} onChange={setInitGit}>Создать репозиторий Git</Checkbox>
+          </> : src === 'git' ? <>
+            <label className="field">
+              <span>URL репозитория</span>
+              <input className="input mono" data-initial-focus aria-label="URL репозитория" placeholder="https://git.example/team/repo.git" value={url} onChange={(e) => setUrl(e.target.value)} />
+            </label>
+            {folderField('Родительская папка', dest, setDest, 'Абсолютный путь')}
             <label className="field"><span>Название в списке</span>
               <input className="input" placeholder="По имени репозитория" value={cloneName} onChange={(e) => setCloneName(e.target.value)} />
             </label>
-          </Disclosure>
-        </> : <>
-          {folderField('Папка проекта', path, setPath, 'Абсолютный путь')}
-          <Disclosure className="workspace-options" summary="Название в списке">
-            <label className="field"><span>Название проекта</span>
+          </> : <>
+            {folderField('Папка проекта', path, setPath, 'Абсолютный путь')}
+            <label className="field"><span>Название в списке</span>
               <input className="input" placeholder={path ? basename(path) : 'По имени папки'} value={folderName} onChange={(e) => setFolderName(e.target.value)} />
             </label>
-          </Disclosure>
-        </>}
-        {offline && <p className="field-hint" role="status">Нет связи с сервером. Введённые данные сохранены в форме.</p>}
-        {error && <p className="field-error" role="alert">{error}</p>}
+            <p className="field-hint">Можно открыть обычную папку или репозиторий Git.</p>
+          </>}
+          {offline && <p className="field-hint" role="status">Нет связи с сервером. Введённые данные сохранены в форме.</p>}
+          {error && <p className="field-error" role="alert">{error}</p>}
+        </div>
       </fieldset>
     </Modal>
     {picking && <FolderPicker title={src === 'folder' ? 'Папка проекта' : 'Папка назначения'}
@@ -198,17 +203,20 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
 
 interface Where { workspaceId: string; cwd: string }
 
-function useWhere(init: Partial<Where>): [Where, (w: Where) => void] {
-  // «Проект» is a project, never the projects folder itself (that one is «Все проекты»)
-  const workspaces = useStore((s) => s.workspaces).filter((w) => w.kind !== 'root')
+function useLocations(projectsOnly = false) {
+  const all = useStore(s => s.workspaces)
+  return useMemo(() => all.filter(w => w.kind !== 'root' && (!projectsOnly || w.kind !== 'folder')), [all, projectsOnly])
+}
+
+function useWhere(init: Partial<Where>, projectsOnly = false): [Where, (w: Where) => void] {
+  const workspaces = useLocations(projectsOnly)
   const given = workspaces.find((w) => w.id === init.workspaceId)
   const first = given ?? workspaces[0]
   return useState<Where>({ workspaceId: first?.id ?? '', cwd: (given && init.cwd) || first?.path || '' })
 }
 
-function WhereFields({ value, onChange }: { value: Where; onChange: (w: Where) => void }) {
-  const all = useStore((s) => s.workspaces)
-  const workspaces = useMemo(() => all.filter((w) => w.kind !== 'root'), [all])
+function WhereFields({ value, onChange, projectsOnly }: { value: Where; onChange: (w: Where) => void; projectsOnly?: boolean }) {
+  const workspaces = useLocations(projectsOnly)
   const worktrees = useStore((s) => s.worktrees[value.workspaceId])
   const ws = workspaces.find((w) => w.id === value.workspaceId)
 
@@ -252,19 +260,31 @@ function WhereFields({ value, onChange }: { value: Where; onChange: (w: Where) =
 
 type Place = 'root' | 'project' | 'folder'
 
-function ChatDialog(init: Partial<Where>) {
+function ChatDialog(init: Partial<Where> & { startInFolder?: boolean }) {
   const agents = useStore((s) => s.agents)
   const enabled = useMemo(() => agents.filter((a) => a.enabled), [agents])
   const rootWs = useStore((s) => s.workspaces.find((w) => w.kind === 'root'))
   const foldersOn = useFeature('folders')
   const dirsOn = useFeature('include-dirs')
-  // «Где»: the projects folder unless the dialog was opened for a particular project/worktree.
-  const forRoot = !init.cwd || init.workspaceId === rootWs?.id || (!!rootWs && normPath(init.cwd) === normPath(rootWs.path))
-  const [place, setPlace] = useState<Place>(rootWs && forRoot ? 'root' : 'project')
+  const [where, setWhere] = useWhere(init, foldersOn)
+  const hasProject = !!where.workspaceId
+  const requested = useStore(s => s.workspaces.find(w => w.id === init.workspaceId))
+  // The starting directory is only a browsing hint. A folder needs explicit selection.
+  const initialDir = useStore(s => {
+    const id = panelChatId(s)
+    const chatDir = id && s.sessions.find(session => session.id === id)?.cwd
+    return chatDir || init.cwd || (s.view.kind === 'wt' && s.view.cwd)
+      || requested?.path || rootWs?.path || s.defaultProjectsDir || null
+  })
+  const [place, setPlace] = useState<Place>(() => {
+    if (foldersOn && (init.startInFolder || requested?.kind === 'folder')) return 'folder'
+    if (rootWs && (!hasProject || (!init.cwd && !init.workspaceId) || init.workspaceId === rootWs.id
+      || (init.cwd && normPath(init.cwd) === normPath(rootWs.path)))) return 'root'
+    return hasProject || !foldersOn ? 'project' : 'folder'
+  })
   const [folder, setFolder] = useState<string | null>(null)
   const [picking, setPicking] = useState<'folder' | 'dir' | null>(null)
   const [dirs, setDirs] = useState<string[]>([])
-  const [where, setWhere] = useWhere(init)
   const target: { cwd: string; workspaceId?: string } | null =
     place === 'root' ? (rootWs ? { cwd: rootWs.path, workspaceId: rootWs.id } : null)
       : place === 'folder' ? (folder ? { cwd: folder } : null)
@@ -273,119 +293,132 @@ function ChatDialog(init: Partial<Where>) {
   const [agentId, setAgentId] = useState((enabled.find((a) => a.id === defaultAgent) ?? enabled[0])?.id ?? '')
   const agent = enabled.find((a) => a.id === agentId)
   const [mode, setMode] = useState(agent?.approvalMode ?? '')
+  const [model, setModel] = useState<string | null>(null)
   const [role, setRole] = useState<'solo' | 'coordinator'>('solo')
   const [title, setTitle] = useState('')
   const [prompt, setPrompt] = useState('')
   const [busy, run, step, error, unconfirmed] = useBusy(sessionActionKey('chat', { cwd: target?.cwd }), 'Создаём чат')
 
+  const extraDirs = dirs.filter(d => !target || normPath(d) !== normPath(target.cwd))
+  const hint = modeHint(mode, agent?.approvalModeLabels)
   return (
     <Modal
       title="Новый чат с настройками"
-      submitLabel={prompt.trim() ? 'Начать' : 'Создать'}
+      submitLabel={prompt.trim() ? 'Отправить' : 'Создать чат'}
       busy={busy}
       progress={step || (busy ? "Создаём чат…" : undefined)}
       lockWhileBusy
-      disabled={unconfirmed || !agent || !target}
+      disabled={unconfirmed || !agent || !target || !!picking}
       wide
       onClose={closeDialog}
       onSubmit={() => run(async (jobId) => {
-        let ws = target!.workspaceId
+        if (!target || picking) return
+        let ws = target.workspaceId
         if (place === 'folder') { // a folder outside the projects: registered first, like «Новый чат в папке…»
-          const created = await api<Workspace>('POST', '/workspaces', { path: target!.cwd, kind: 'folder' })
+          const created = await api<Workspace>('POST', '/workspaces', { path: target.cwd, kind: 'folder' })
           if (!created) return
           ws = created.id
         }
         const s = await api<Session>('POST', '/sessions', {
-          kind: 'chat', agent: agentId, cwd: target!.cwd, workspaceId: ws,
+          kind: 'chat', agent: agentId, model: model ?? undefined, cwd: target.cwd, workspaceId: ws,
           title: title.trim() || undefined, prompt: prompt.trim() || undefined, role, approvalMode: mode || undefined,
-          includeDirs: dirsOn && dirs.length ? dirs : undefined,
+          includeDirs: dirsOn && extraDirs.length ? extraDirs : undefined,
         }, { jobId })
         if (!s) return
         closeDialog()
         adoptSession(s)
       })}
     >
-      <fieldset className="dialog-fields" disabled={busy}>
-      {error && <p className="field-error" role="alert">{error}</p>}
-      {(rootWs || foldersOn) && (
-        <div className="field">
-          <span>Где</span>
-          <Segmented label="Где запустить чат" value={place} onChange={(v) => { setPlace(v); if (v === 'folder' && !folder) setPicking('folder') }}
+      <fieldset className="chat-setup" disabled={busy}>
+        {error && <p className="field-error" role="alert">{error}</p>}
+        <div className="chat-location-choice">
+          {(rootWs || foldersOn) && <Segmented label="Рабочая папка" size="md" value={place} onChange={setPlace}
             options={[
-              ...(rootWs ? [{ value: 'root' as const, label: 'Все проекты', hint: rootWs.path }] : []),
-              { value: 'project' as const, label: 'Проект' },
-              ...(foldersOn ? [{ value: 'folder' as const, label: folder ? `Папка: ${basename(folder)}` : 'Папка…', hint: folder ?? 'Выбрать любую папку' }] : []),
-            ]} />
-          {place === 'root' && rootWs && <span className="field-hint">Агент видит все проекты в <span className="mono">{rootWs.path}</span>.</span>}
-          {place === 'folder' && folder && <span className="field-hint mono">{folder} <button type="button" className="link" onClick={() => setPicking('folder')}>изменить</button></span>}
-        </div>
-      )}
-      {place === 'project' && <WhereFields value={where} onChange={setWhere} />}
-      {dirsOn && (
-        <div className="field">
-          <span>Доп. папки</span>
-          <div className="chips-row">
-            {dirs.map((d) => <Chip key={d} mono tip={d} onRemove={() => setDirs(dirs.filter((x) => x !== d))} removeLabel={`Убрать ${d}`}>{basename(d)}</Chip>)}
-            <Button size="sm" variant="ghost" icon={<FolderPlus />} onClick={() => setPicking('dir')}>папка</Button>
+              ...(rootWs ? [{ value: 'root' as const, label: <><Folders aria-hidden />Общая папка</> }] : []),
+              ...(hasProject ? [{ value: 'project' as const, label: <><GitBranch aria-hidden />Проект</> }] : []),
+              ...(foldersOn ? [{ value: 'folder' as const, label: <><Folder aria-hidden />Папка</> }] : []),
+            ]} />}
+          <div className="chat-location-fields">
+            {place === 'root' && <p>Агент видит все проекты в общей папке. Для работы здесь Git не нужен.</p>}
+            {place === 'project' && <WhereFields projectsOnly={foldersOn} value={where} onChange={setWhere} />}
+            {place === 'folder' && <div className="chat-folder-choice">
+              <p>Агент начнёт работу в выбранной папке. Git не нужен.</p>
+              <Button icon={<FolderOpen />} data-initial-focus={!folder || undefined} onClick={() => setPicking('folder')}>
+                {folder ? 'Сменить папку' : 'Выбрать папку'}
+              </Button>
+            </div>}
+            {target && <div className="chat-location-path mono" tabIndex={0} data-tip={target.cwd}>{target.cwd}</div>}
           </div>
-          <span className="field-hint">Агенту будут доступны и эти папки (как /dir add в CLI).</span>
+          {dirsOn && <div className="chat-extra-folders">
+            <Button size="sm" variant="ghost" icon={<FolderPlus />} onClick={() => setPicking('dir')}
+              tip="Дать агенту доступ ещё к одной папке">Добавить папку</Button>
+            {extraDirs.map(d => <Chip key={d} tip={d} onRemove={() => setDirs(dirs.filter(x => x !== d))} removeLabel={`Убрать ${d}`}>
+              <span className="ellipsis">{basename(d) || d}</span>
+            </Chip>)}
+          </div>}
         </div>
-      )}
-      {picking && (
-        <FolderPicker
-          title={picking === 'folder' ? 'Где запустить чат' : 'Дополнительная папка'}
-          initial={picking === 'folder' ? folder : null}
-          onClose={() => { setPicking(null); if (place === 'folder' && !folder) setPlace(rootWs ? 'root' : 'project') }}
-          onPick={(p) => { if (picking === 'folder') setFolder(p); else if (!dirs.includes(p)) setDirs([...dirs, p]); setPicking(null) }}
-        />
-      )}
-      <label className="field">
-        <span>Первое сообщение</span>
-        <textarea className="textarea" rows={5} autoFocus placeholder="Что нужно сделать? Можно оставить пустым." value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-      </label>
-      <Disclosure className="dialog-more" summary={<span>Ещё: {agent?.label ?? agentId} · {modeShort(mode)}{role === 'coordinator' ? ' · координатор' : ''}</span>}>
-      <div className="dialog-grid">
-        <label className="field">
-          <span>Агент</span>
-          <Select
-            label="Агент"
-            size="lg"
-            value={agentId}
-            onChange={(id) => { setAgentId(id); setMode(enabled.find((a) => a.id === id)?.approvalMode ?? '') }}
-            options={enabled.map((a) => ({ value: a.id, label: a.label, hint: a.id === defaultAgent ? 'по умолчанию' : undefined }))}
-          />
-          {!enabled.length && <span className="field-error">Нет включённых агентов в конфигурации</span>}
-        </label>
-        <label className="field">
-          <span>Режим подтверждений</span>
-          <Select
-            label="Режим подтверждений" compactHints
-            size="lg"
-            value={mode}
-            onChange={setMode}
-            options={(agent?.approvalModes ?? []).map((m) => ({ value: m, label: modeShort(m), hint: modeHint(m, agent?.approvalModeLabels) }))}
-          />
-        </label>
-      </div>
-      <div className="dialog-grid">
-        <div className="field">
-          <span id="role-label">Роль</span>
-          <Segmented
-            label="Роль"
-            value={role}
-            onChange={setRole}
-            options={[{ value: 'solo', label: 'Один агент' }, { value: 'coordinator', label: 'Координатор', hint: 'Разбивает работу и запускает исполнителей' }]}
-          />
+        {picking && <FolderPicker
+          title={picking === 'folder' ? 'Рабочая папка' : 'Дополнительная папка'}
+          initial={(picking === 'folder' ? folder : target?.cwd) || initialDir}
+          onClose={() => setPicking(null)}
+          onPick={path => {
+            if (picking === 'folder') setFolder(path)
+            else if (!dirs.some(d => normPath(d) === normPath(path)) && (!target || normPath(target.cwd) !== normPath(path))) {
+              setDirs([...dirs, path])
+            } else toast('Эта папка уже доступна агенту')
+            setPicking(null)
+          }}
+        />}
+
+        <div className="chat-setup-composer">
+          <textarea rows={4} data-initial-focus aria-label="Первое сообщение" placeholder="Что нужно сделать?"
+            value={prompt} onChange={e => setPrompt(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                e.currentTarget.form?.requestSubmit()
+              }
+            }} />
+          <div className="chat-setup-controls">
+            <div className="field">
+              <span>Агент</span>
+              <Select label="Агент" value={agentId} disabled={!enabled.length}
+                onChange={id => {
+                  setAgentId(id)
+                  setModel(null)
+                  setMode(enabled.find(a => a.id === id)?.approvalMode ?? '')
+                }}
+                options={enabled.map(a => ({ value: a.id, label: a.label, hint: a.id === defaultAgent ? 'По умолчанию' : undefined }))}
+              />
+            </div>
+            {agent && <div className="field">
+              <span>Модель</span>
+              <ModelPicker key={agentId} agentId={agentId} variant="field" label="Модель" emptyText="По умолчанию"
+                value={model} onChange={setModel} disabled={busy} />
+            </div>}
+            {!!agent?.approvalModes.length && <div className="field">
+              <span>Режим</span>
+              <Select label="Режим подтверждений" compactHints value={mode} description={hint} placeholder="По умолчанию"
+                onChange={setMode} options={agent.approvalModes.map(m => approvalOption(m, agent.approvalModeLabels))} />
+            </div>}
+          </div>
+          {hint && <p className="chat-setup-hint">{hint}</p>}
+          {!enabled.length && <p className="field-error">Включите агента в настройках.</p>}
         </div>
-        <label className="field">
-          <span>Название</span>
-          <input className="input" placeholder="по первому сообщению" value={title} onChange={(e) => setTitle(e.target.value)} />
-        </label>
-      </div>
-      {role === 'coordinator' && (
-        <p className="field-hint">Координатор разбивает работу на задачи и запускает исполнителей, каждого в своём чате.</p>
-      )}
-      </Disclosure>
+        <Disclosure className="chat-setup-more" summary={role === 'coordinator' ? 'Координатор и название чата' : 'Роль и название чата'}>
+          <div className="dialog-grid">
+            <div className="field">
+              <span>Роль</span>
+              <Segmented label="Роль" value={role} onChange={setRole}
+                options={[{ value: 'solo', label: 'Один агент' }, { value: 'coordinator', label: 'Координатор' }]} />
+            </div>
+            <label className="field">
+              <span>Название чата</span>
+              <input className="input" placeholder="По первому сообщению" value={title} onChange={e => setTitle(e.target.value)} />
+            </label>
+          </div>
+          {role === 'coordinator' && <p className="chat-setup-hint">Координатор распределяет задачи между агентами. У каждого будет свой чат.</p>}
+        </Disclosure>
       </fieldset>
     </Modal>
   )
@@ -396,6 +429,7 @@ function ChatDialog(init: Partial<Where>) {
 function TerminalDialog(init: Partial<Where>) {
   const agents = useStore((s) => s.agents)
   const shell = useStore((s) => s.shell)
+  const profiles = useStore(s => s.shellProfiles)
   const [where, setWhere] = useWhere(init)
   const [program, setProgram] = useState('shell')
   const [command, setCommand] = useState('')
@@ -413,7 +447,8 @@ function TerminalDialog(init: Partial<Where>) {
       onClose={closeDialog}
       onSubmit={() => run(async (jobId) => {
         const s = await api<Session>('POST', '/sessions', {
-          kind: 'terminal', agent: program, cwd: where.cwd, workspaceId: where.workspaceId || undefined,
+          kind: 'terminal', agent: program.startsWith('shell:') ? 'shell' : program,
+          shellProfile: program.startsWith('shell:') ? program.slice(6) : undefined, cwd: where.cwd, workspaceId: where.workspaceId || undefined,
           title: title.trim() || undefined, command: command.trim() || undefined,
         }, { jobId })
         if (!s) return
@@ -432,14 +467,15 @@ function TerminalDialog(init: Partial<Where>) {
           value={program}
           onChange={setProgram}
           options={[
-            { value: 'shell', label: 'Оболочка', hint: shell || undefined },
+            { value: 'shell', label: 'По умолчанию', hint: shell || undefined },
+            ...profiles.map(p => ({ value: 'shell:' + p.id, label: p.label })),
             ...agents.filter((a) => a.enabled).map((a) => ({ value: a.id, label: a.label, hint: 'интерактивный режим CLI' })),
           ]}
         />
       </label>
       <label className="field">
         <span>Команда при запуске</span>
-        <input className="input mono" placeholder={program === 'shell' ? 'например, npm run dev' : 'по умолчанию: CLI агента'} value={command} onChange={(e) => setCommand(e.target.value)} />
+        <input className="input mono" placeholder={program.startsWith('shell') ? 'например, npm run dev' : 'по умолчанию: CLI агента'} value={command} onChange={(e) => setCommand(e.target.value)} />
       </label>
       <label className="field">
         <span>Название</span>

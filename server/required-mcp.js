@@ -103,7 +103,7 @@ function negative(body) {
     [body.ok, body.valid, body.isValid, body.passed, body.success, body.verdict, body.status]
       .some(value => value === false || typeof value === 'string' && rejected.test(value.trim())) ||
     typeof body.status === 'string' && /^[45]\d\d$/.test(body.status.trim()) ||
-    typeof body.severity === 'string' && /^(error|fatal)$/i.test(body.severity);
+    [body.severity, body.level].some(v => typeof v === 'string' && /^(error|fatal)$/i.test(v.trim()));
 }
 
 function indeterminate(body) {
@@ -135,8 +135,8 @@ export function inspectToolResult({ observation, resultBlocks, output }) {
       }
       return;
     }
-    warnings ||= [body.warning, body.warnings, body.warningCount].some(hasErrors) ||
-      [body.level, body.severity, body.status, body.verdict].some(v => typeof v === 'string' && /^warn(?:ing|ings)?$/i.test(v));
+    warnings ||= body.hasWarnings === true || [body.warning, body.warnings, body.warningCount].some(hasErrors) ||
+      [body.level, body.severity, body.status, body.verdict].some(v => typeof v === 'string' && /^warn(?:ing|ings)?$/i.test(v.trim()));
     failed ||= negative(body);
     incomplete ||= indeterminate(body);
     const root = role === 'root';

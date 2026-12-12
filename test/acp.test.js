@@ -1329,7 +1329,9 @@ test('ACP compression holds steer and queue receipts, then dispatches in priorit
   await waitFor(() => compressionPrompts().includes('/compress'), { what: 'compression submitted' });
   const queued = { text: 'Обычная очередь', deliveryMode: 'queue', clientMessageId: 'compaction-queue-input' };
   const steer = { text: 'Важное уточнение', deliveryMode: 'steer', cut: true, clientMessageId: 'compaction-steer-input' };
-  for (const body of [queued, steer]) {
+  const secondSteer = { ...steer, text: 'Следующее уточнение', clientMessageId: 'compaction-steer-second' };
+  const secondQueued = { ...queued, text: 'Второе в очереди', clientMessageId: 'compaction-queue-second' };
+  for (const body of [queued, steer, secondQueued, secondSteer]) {
     const first = await h.api('POST', route, body);
     assert.equal(first.status, 200);
     assert.equal(first.body.receipt.state, 'queued');
@@ -1338,9 +1340,13 @@ test('ACP compression holds steer and queue receipts, then dispatches in priorit
   assert.equal((await session(id)).compression.state, 'running');
   assert.equal((await h.api('POST', `/api/sessions/${id}/restart`, { keepContext: true })).status, 409);
   assert.deepEqual(compressionPrompts(), ['/compress']);
+  const order = [steer, secondSteer, queued, secondQueued];
+  assert.deepEqual((await session(id)).queue.map(q => q.clientMessageId), order.map(item => item.clientMessageId));
   fs.writeFileSync(compressionGate, 'end_turn');
-  await waitFor(async () => { const s = await session(id); return s.turnCount === 3 && s.status === 'idle'; }, { what: 'queue drained' });
-  assert.deepEqual(compressionPrompts(), ['/compress', steer.text, queued.text]);
+  await waitFor(async () => { const s = await session(id); return s.turnCount >= 4 && !s.queue.length && s.status === 'idle'; }, { what: 'queue drained' });
+  assert.deepEqual(compressionPrompts().slice(0, 3), ['/compress', steer.text, secondSteer.text]);
+  assert.deepEqual((await messages(id)).filter(m => m.kind === 'user' && m.text !== '/compress').map(m => m.text), order.map(item => item.text));
+  for (const item of order) assert.equal((await h.api('POST', route, item)).body.receipt.state, 'completed');
 });
 
 test('restart during submitted ACP compression preserves receipts without replay or automatic drain', async () => {

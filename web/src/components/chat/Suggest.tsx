@@ -10,6 +10,8 @@ import { ATT_REF } from '../../lib/attachments'
 import { isPasteTag } from '../../lib/pastedText'
 import { useListNav } from '../ui/listNav'
 
+export const REQUEST_PLACEHOLDER = 'Задайте вопрос. @ — файлы, / — команды'
+
 interface Item { key: string; text: string; insert: string; node: ReactNode }
 
 /**
@@ -27,26 +29,28 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, onInsert 
 }) {
   const tok = tokenAt(text, caret)
   const [dismissed, setDismissed] = useState<string | null>(null)
-  const [files, setFiles] = useState<{ path: string }[]>([])
+  const [matches, setMatches] = useState<{ cwd: string; query: string; files: { path: string }[] }>()
   const meta = useAgentMeta(tok?.kind === '/' ? agentId : null)
   const settings = useSettings()
   const seq = useRef(0)
   const searchOn = useFeature('fs-search')
 
   useEffect(() => {
-    if (tok?.kind !== '@' || !searchOn) return
     const n = ++seq.current
+    if (tok?.kind !== '@' || !searchOn || !cwd) return
+    const abort = new AbortController()
     const t = window.setTimeout(() => {
-      api<{ path: string }[]>('GET', `/fs/search${qs({ cwd, q: tok.query, limit: 30 })}`)
-        .then((r) => { if (n === seq.current) setFiles(Array.isArray(r) ? r : []) }, () => { if (n === seq.current) setFiles([]) })
+      api<{ path: string }[]>('GET', `/fs/search${qs({ cwd, q: tok.query, limit: 30 })}`, undefined, { signal: abort.signal })
+        .then((r) => { if (n === seq.current) setMatches({ cwd, query: tok.query, files: Array.isArray(r) ? r : [] }) }, () => { if (n === seq.current) setMatches(undefined) })
     }, 80)
-    return () => window.clearTimeout(t)
+    return () => { window.clearTimeout(t); abort.abort() }
   }, [tok?.kind, tok?.query, cwd, searchOn])
 
   const items = useMemo<Item[]>(() => {
     if (!tok) return []
     if (tok.kind === '@') {
-      return files.map((f) => {
+      if (matches?.cwd !== cwd || matches.query !== tok.query) return []
+      return matches.files.map((f) => {
         const { dir, name } = splitPath(f.path)
         return {
           key: f.path, text: f.path, insert: `@${f.path} `,
@@ -61,9 +65,10 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, onInsert 
       key: c, text: c, insert: `${c} `,
       node: <><Slash aria-hidden /><span className="option-main"><span className="option-label mono">{c.slice(1)}</span></span></>,
     }))
-  }, [tok?.kind, tok?.query, files, meta, settings, agentId])
+  }, [tok?.kind, tok?.query, cwd, matches, meta, settings, agentId])
 
   const sig = tok ? `${tok.kind}${tok.start}` : null
+  useEffect(() => { if (!sig) setDismissed(null) }, [sig])
   const open = !!tok && items.length > 0 && dismissed !== sig
   const pick = (i: number) => {
     const it = items[i]

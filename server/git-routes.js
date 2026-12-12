@@ -21,10 +21,13 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
   // + per file added/removed, totals, webUrl (the repo page in the code host: integrations.pr.webUrlTemplate)
   route('GET', '/api/git/status', async ({ query }) => {
     const cwd = cwdOf(query);
-    const st = await git.workingChanges(cwd, config.git.excludeFromCommit);
-    refreshBranch(query.cwd, st.branch);
     const tpl = config.integrations?.pr?.webUrlTemplate;
-    const origin = tpl ? (await git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] })).stdout.trim() : '';
+    const [st, remoteUrl] = await Promise.all([
+      git.workingChanges(cwd, config.git.excludeFromCommit),
+      tpl && git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }),
+    ]);
+    refreshBranch(cwd, st.branch);
+    const origin = remoteUrl ? remoteUrl.stdout.trim() : '';
     // only a code host remote (scheme://host/… or user@host:…), never a local folder
     const remote = /^(?!file:)[a-z][a-z0-9+.-]*:\/\/|^[^@/\\]+@[^:/\\]+:/i.test(origin) ? git.parseRemote(origin) : null;
     const webUrl = tpl && remote?.repository ? fillTemplate(tpl, { project: remote.project ?? '', repository: remote.repository, branch: st.branch ?? '' }) : null;

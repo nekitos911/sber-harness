@@ -17,14 +17,28 @@
 }
 
 .popover.ctx-pop[popover] {
-  width: min(520px, calc(100vw - 16px));
+  width: min(456px, calc(100vw - 16px));
   max-width: none;
+  padding: 12px 14px;
+  gap: 7px;
+  font-size: var(--fs-md);
   grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
   container-type: inline-size;
 }
 
+.ctx-usage { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; }
+.ctx-anchor .ctx-ring:is([data-level="low"], [data-level="nominal"]) .ctx-fill { stroke: var(--ink-2); }
+.ctx-anchor .ctx-ring[data-level="unknown"] .ctx-track { stroke-dasharray: 2 2; }
+:is(.ctx-pop, .ctx-preview) .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }
+.ctx-pop .ctx-info summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-sm); padding-block: 4px; }
+.ctx-pop .ctx-info[open] small { display: block; margin-top: 4px; }
+.ctx-pop .ctx-analysis .ctx-category .num { font-variant-numeric: tabular-nums; }
+.ctx-pop .ctx-category > :is(button, div) { border-bottom: 1px solid var(--rule-soft); }
+.ctx-pop .ctx-category > button .ctx-category-name { color: var(--ink); font-weight: 500; }
+.ctx-pop .ctx-category > button:focus-visible { outline-offset: -2px; }
+.ctx-pop .ctx-analysis .ctx-share { min-width: 6ch; }
 .ctx-pop .ctx-analysis { grid-template-columns: minmax(0, 1fr); }
 .ctx-pop .ctx-analysis .input { min-width: 0; width: 100%; }
 .ctx-pop .ctx-head, .ctx-preview .ctx-head, .ctx-pop .ctx-analysis-head { flex-wrap: wrap; gap: 4px 10px; }
@@ -85,3 +99,16 @@
 @media (forced-colors: active) {
   .model-picker .option[data-active] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
+
+.ctx-pop .ctx-analysis-head strong { margin-inline-end: auto; }
+.ctx-pop .ctx-analysis-head .btn svg, .ctx-actions .btn svg { width: 14px; height: 14px; }
+.ctx-pop .ctx-key { border-radius: 2px; width: 9px; height: 9px; }
+.ctx-pop .ctx-segments { gap: 3px; margin-block: 0 3px; }
+.ctx-pop .ctx-segments > span { background: var(--deck-3); height: 9px; display: flex; overflow: hidden; }
+.ctx-pop .ctx-thresholds, .ctx-pop .ctx-info { color: var(--ink-2); }
+.ctx-pop .ctx-info[open] summary, .ctx-pop .ctx-thresholds[open] summary { margin-bottom: 6px; }
+.ctx-pop .ctx-thresholds .ctx-rows { margin-top: 6px; }
+.ctx-pop .ctx-actions { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--rule); }
+.ctx-actions > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.ctx-pop .ctx-actions .btn { flex: 1 1 140px; min-height: 31px; }
+.ctx-pop .ctx-actions code { color: var(--ink-2); }

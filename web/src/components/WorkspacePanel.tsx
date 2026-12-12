@@ -2,6 +2,7 @@ import { useCompact } from '../lib/useMedia'
 import { useId, useState, type CSSProperties } from 'react'
 import { loadWorktreesOf } from '../ws'
 import { ownerWorkspace } from '../lib/actions'
+import { loadHistory } from '../lib/history'
 import { HistoryList } from './HistoryList'
 import { Files, FolderOpen, GitCompareArrows, History, LayoutList, X } from 'lucide-react'
 import { failCount, useSdd } from '../lib/sdd'
@@ -49,7 +50,7 @@ export function WorkspacePanel() {
   const issues = useStore((s) => s.sessions.find((session) => session.id === activeSession)?.nativeWorkflow?.openIssues ?? 0)
 
   if (!cwd) return null
-  const name = project && wtKey(project.path) !== wtKey(cwd) ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
+  const name = shared ? 'Общая папка' : project && wtKey(project.path) !== wtKey(cwd) ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
 
   const tabs = [
     { key: 'overview' as const, label: 'Работа', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' },
@@ -58,6 +59,7 @@ export function WorkspacePanel() {
     ...(historyOn ? [{ key: 'history' as const, label: 'История', Icon: History }] : []),
   ]
   const active = resolvePanelTab(tab, tabs.map((item) => item.key), overviewByDefault)
+  const refreshLabel = { verdicts: 'Обновить планы', files: 'Обновить список файлов', history: 'Обновить историю GigaCode', overview: 'Обновить рабочие деревья', changes: 'Обновить статус Git' }[active] ?? 'Обновить'
 
   return (
     <aside className="wpanel" aria-label="Файлы и изменения" style={{ '--panel-w': `${panelWidth}px` } as CSSProperties}>
@@ -67,9 +69,9 @@ export function WorkspacePanel() {
           const el = e.currentTarget
           el.setPointerCapture(e.pointerId)
           const move = (ev: PointerEvent) => setState({ panelWidth: clampPanel(panelWidth - (ev.clientX - startX)) })
-          const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up) }
+          const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('lostpointercapture', up) }
           el.addEventListener('pointermove', move)
-          el.addEventListener('pointerup', up)
+          el.addEventListener('lostpointercapture', up)
         }}
         onKeyDown={(e) => {
           if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
@@ -87,13 +89,18 @@ export function WorkspacePanel() {
         </div>
         <div className="wpanel-actions" role="group" aria-label="Действия с рабочей папкой">
           {openOn && <IconButton label="Открыть папку в файловом менеджере" icon={<FolderOpen />} onClick={() => openFolder(cwd)} />}
-          <RefreshButton compact busy={refreshing} tip="Обновить git-статус" onClick={async () => {
+          <RefreshButton compact busy={refreshing} tip={refreshLabel} onClick={async () => {
             setRefreshing(true)
             try {
-              if (shared) {
+              if (active === 'history') await loadHistory(cwd, true)
+              else if (shared) {
                 await loadWorktreesOf(workspaces.filter((p) => p.isGit).map((p) => p.id))
-                setRefreshId((n) => n + 1)
-              } else await refreshGit(cwd)
+                setRefreshId(n => n + 1)
+              } else if (active === 'files') setRefreshId(n => n + 1)
+              else {
+                if (active === 'overview' && project?.isGit) await loadWorktreesOf([project.id])
+                await refreshGit(cwd)
+              }
             } finally { setRefreshing(false) }
           }} />
           <IconButton label="Скрыть панель" icon={<X />} onClick={() => togglePanel(compact, false)} />
@@ -121,17 +128,17 @@ export function WorkspacePanel() {
           </button>
         ))}
       </div>
-      <div className="wpanel-body" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${active}`} tabIndex={0} key={`${context}|${active}|${refreshId}|${git?.status?.branch ?? ''}`}>
+      <div className="wpanel-body" id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${active}`} tabIndex={0} key={`${active === 'overview' || shared ? context : cwd}|${active}|${refreshId}`}>
         <ErrorBoundary key={active} area={active === 'overview' ? 'обзор' : active === 'files' ? 'файлы' : active === 'history' ? 'историю' : 'изменения'}>
           {active === 'overview' ? <>
             {tab !== 'verdicts' && activeSession && <OverviewTab sessionId={activeSession} />}
-            {!activeSession && (shared ? <TeamTrees cwd={cwd} section="changes" /> : <p className="wpanel-note">Выберите чат этого дерева, чтобы открыть его задачу и план.</p>)}
-            {plans && <details className="work-verdicts" key={tab} open={tab === 'verdicts' || undefined}>
+            {!activeSession && (shared ? <TeamTrees cwd={cwd} section="changes" /> : <div className="wpanel-empty"><strong>Работа в этой папке</strong><p>Откройте чат, чтобы увидеть его план и исполнителей.</p></div>)}
+            {plans && (plans.length > 0 || tab === 'verdicts' || allPlans) && <details className="work-verdicts" key={tab} open={tab === 'verdicts' || undefined}>
               <summary>Вердикты и планы папки{failCount(plans) > 0 && ` · провалено: ${failCount(plans)}`}</summary>
               <VerdictsTab cwd={cwd} plans={plans} scope={activeSession ? { all: allPlans, set: (all) => setAllPlansContext(all ? context : null) } : undefined} />
             </details>}
             {tab === 'verdicts' && activeSession && <OverviewTab sessionId={activeSession} />}
-          </> : active === 'history' && historyOn ? <div className="wpanel-section"><HistoryList cwd={cwd} /></div>
+          </> : active === 'history' && historyOn ? <div className="wpanel-section panel-history"><h3>История GigaCode</h3><HistoryList cwd={cwd} /></div>
             : active === 'files' && shared ? <TeamTrees cwd={cwd} section="files" />
             : active === 'files' ? <FilesTab cwd={cwd} status={git?.status ?? null} plans={plans ?? []} />
             : shared ? <TeamTrees cwd={cwd} section="changes" /> : <ChangesTab cwd={cwd} />}

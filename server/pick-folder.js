@@ -70,7 +70,7 @@ export function pickFolder({ title = 'Выбор папки', initial = null } =
       const path = t.length > 1 && t.endsWith('/') ? t.slice(0, -1) : t; // osascript ends a folder with «/»
       if (path) return resolve(path);
       // cancelled: osascript says so with code 1 («User canceled»), zenity with 1, Windows prints nothing
-      if (code === 0 || /cancel/i.test(err) || code === 1) return resolve(null);
+      if (code === 0 || (code === 1 && (process.platform === 'darwin' ? /cancel|\(-128\)/i.test(err) : process.platform !== 'win32' && !err.trim()))) return resolve(null);
       reject(Object.assign(new Error(`окно выбора папки не открылось: ${err.trim().split('\n').slice(-2).join(' ') || `код ${code}`}`), { status: 501 }));
     });
   }).finally(() => { open = null; });

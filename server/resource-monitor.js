@@ -12,6 +12,26 @@ const zero = () => ({ bytes: 0, cpu: 0 });
 const add = (a, b) => a === null || b === null ? null : a + b;
 const key = p => p.pid + ':' + p.startedAt;
 
+function accumulate(total, usage) {
+  total.bytes = add(total.bytes, usage.bytes);
+  total.cpu = add(total.cpu, usage.cpu);
+}
+
+function sameRoot(a, b) {
+  return a && a.handle === b.handle && a.startedAt === b.startedAt && a.sid === b.sid && a.kind === b.kind;
+}
+
+// Conflicting claims on a PID block the whole subtree, including attribution to the runtime.
+function rootsByPid(processes) {
+  const roots = new Map();
+  for (const p of processes) {
+    if (!Number.isInteger(p.pid) || p.pid <= 0) continue;
+    if (!roots.has(p.pid)) roots.set(p.pid, p);
+    else if (!sameRoot(roots.get(p.pid), p)) roots.set(p.pid, null);
+  }
+  return roots;
+}
+
 // Only numeric columns leave the OS collector. Its own PowerShell process is not harness workload.
 const windowsScript = `$ErrorActionPreference='Stop'
 $rows = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,UserModeTime,KernelModeTime,WorkingSetSize
@@ -118,30 +138,19 @@ export function createResourceMonitor(state, { table = processTable, now = () =>
     let rows;
     try { rows = await table(); } catch { rows = []; }
     const { processes, ...capacity } = state();
-    const start = new Map(before.processes.map(p => [p.pid, p]));
-    const roots = processes.map(p => {
-      const prior = start.get(p.pid);
-      // A child handle must still belong to the same live process after the OS snapshot.
-      return prior && prior.handle === p.handle && prior.startedAt === p.startedAt ? p : { ...p, handle: null, startedAt: null };
-    });
-    const present = new Set(roots.map(p => p.pid));
-    // A turn that closed during the scan must not be reclassified as runtime overhead.
-    for (const p of before.processes) if (!present.has(p.pid)) roots.push({ ...p, handle: null, startedAt: null });
+    const start = rootsByPid(before.processes);
+    const end = rootsByPid(processes);
+    const roots = [];
+    for (const pid of new Set([...start.keys(), ...end.keys()])) {
+      const current = end.get(pid);
+      // A changed or closed root must not turn its descendants into runtime overhead.
+      roots.push(current && sameRoot(start.get(pid), current) ? current : { pid });
+    }
     const assigned = attributeProcesses(rows, roots, runtimePid);
     const at = now(), cores = cpuCount();
     if (previous && at - previous.at > interval * 3) previous = undefined;
     const measured = new Map();
-    const groups = new Map();
-    const runtimeKnown = assigned.some(p => p.owner === 'runtime');
-    const harness = runtimeKnown ? zero() : unavailable();
-    const agents = zero();
-    const knownRoots = new Set();
-    function group(root) {
-      const location = root.worktree && path.normalize(root.worktree);
-      const id = JSON.stringify([root.project, process.platform === 'win32' ? location?.toLowerCase() : location]);
-      if (!groups.has(id)) groups.set(id, { project: root.project, worktree: root.worktree, ...zero() });
-      return groups.get(id);
-    }
+    const byOwner = new Map();
     for (const { row, owner } of assigned) {
       const uid = key(row);
       const last = previous?.times.get(uid) ?? (previous && row.startedAt >= previous.wall ? 0 : null);
@@ -149,18 +158,29 @@ export function createResourceMonitor(state, { table = processTable, now = () =>
         ? Math.min(100, 100 * (row.cpuMs - last) / (at - previous.at) / cores) : null;
       const bytes = valid(row.bytes) ? row.bytes : null;
       measured.set(uid, row.cpuMs);
-      for (const total of owner === 'runtime' ? [harness] : [agents, group(owner)]) {
-        total.bytes = add(total.bytes, bytes);
-        total.cpu = add(total.cpu, cpu);
-      }
-      if (owner !== 'runtime') knownRoots.add(owner.pid);
+      if (!byOwner.has(owner)) byOwner.set(owner, zero());
+      accumulate(byOwner.get(owner), { bytes, cpu });
     }
-    for (const p of processes) if (!knownRoots.has(p.pid)) {
-      Object.assign(group(p), unavailable());
-      Object.assign(agents, unavailable());
+    const harness = byOwner.get('runtime') ?? unavailable();
+    const agents = zero(), terminals = zero(), groups = new Map();
+    for (const p of new Set(processes)) {
+      // Duplicate references to the same confirmed root count only once.
+      if (end.get(p.pid) && end.get(p.pid) !== p) continue;
+      const usage = byOwner.get(p) ?? unavailable();
+      const kind = p.kind ?? 'chat';
+      accumulate(kind === 'terminal' ? terminals : agents, usage);
+      const location = p.worktree && path.normalize(p.worktree);
+      const id = JSON.stringify([p.project, process.platform === 'win32' ? location?.toLowerCase() : location]);
+      if (!groups.has(id)) groups.set(id, { project: p.project, worktree: p.worktree, ...zero(), sessions: new Map() });
+      const group = groups.get(id);
+      accumulate(group, usage);
+      if (!p.sid) continue;
+      if (!group.sessions.has(p.sid)) group.sessions.set(p.sid, { id: p.sid, kind, ...zero() });
+      accumulate(group.sessions.get(p.sid), usage);
     }
     previous = { at, wall: Date.now(), times: measured };
-    return { totalBytes: os.totalmem(), freeBytes: os.freemem(), harness, agents, groups: [...groups.values()],
+    return { totalBytes: os.totalmem(), freeBytes: os.freemem(), harness, agents, terminals,
+      groups: [...groups.values()].map(group => ({ ...group, sessions: [...group.sessions.values()] })),
       ...capacity, accounted: assigned.map(({ row: { pid, startedAt } }) => ({ pid, startedAt })) };
   }
   let pending;

@@ -45,3 +45,19 @@ test('a saved workspace becomes a Git repository without losing its id or linked
     assert.equal((await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body[0].branch, 'develop');
   } finally { await h.close(); rmrf(projects); }
 });
+
+test('clone uses the same folder as create, rejects duplicate or unsafe destinations', async t => {
+  const local = tmpDir();
+  const projects = path.join(local, 'мои проекты');
+  fs.mkdirSync(projects);
+  const url = makeRepo(path.join(local, 'source', 'пример'));
+  const h = await startTestServer({ workspaces: { root: projects, repos: [] } });
+  t.after(async () => { await h.close(); rmrf(local); });
+  const clone = source => h.api('POST', '/api/workspaces/clone', { url: source });
+  assert.equal((await clone('path/..')).status, 400);
+  const first = await clone(url);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.path, path.join(projects, 'пример'));
+  assert.ok(fs.existsSync(path.join(first.body.path, '.git')));
+  assert.equal((await clone(url)).status, 409);
+});

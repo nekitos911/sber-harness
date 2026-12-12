@@ -142,7 +142,7 @@ export function createContextInspection({
       const permissionReason = access?.permissionReason ?? row.permissionReason ?? null;
       const deferred = catalogScope === 'agent' && permissionReason === 'on_request' && canRequestMcp(config, actor, name);
       const canEnable = deferred && current && toolAllowed('mcp_enable', caller);
-      return { name, source, enabled: enabled ?? null, configured: source !== 'provider',
+      return { name, source, catalogScope, enabled: enabled ?? null, configured: source !== 'provider',
         ...(current && mcp_query && { observedTools: observedNames(row).filter(tool => catalogMatch(name) || catalogMatch(tool)).slice(0, 12) }),
         permitted: direct || deferred || mediated.length > 0,
         reported: current ? reported ?? null : null, verified: current && verified ? { state: verified.state, checkedAt: verified.checkedAt } : null,

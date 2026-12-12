@@ -1,10 +1,11 @@
 import { samePath, insidePath } from './workspace-paths.js';
-import { createWorktreeCleanup } from './worktree-cleanup.js';
+import { createWorktreeCleanup, gitFacts, unchangedOrphan, verifyWorktreeOwner } from './worktree-cleanup.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as spawnProcess } from 'node:child_process';
 import { expandHome } from './config.js';
 import { createProjectFolder } from './project-folder.js';
+import { focusExplorer } from './explorer-focus.js';
 import { newId } from './sessions.js';
 import { commonDir } from './orchestration.js';
 import * as git from './git.js';
@@ -22,6 +23,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   };
   // ---- worktree management ----
   // tests inject a stub instead of launching a file manager; a .cmd launcher (code.cmd) is resolved like the agent CLIs
+  const nativeOpen = !openSpawner;
   openSpawner ||= (command, args, o) => {
     const { file, args: pre } = resolveCommand(command);
     return spawnProcess(file, [...pre, ...args], o);
@@ -32,12 +34,6 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   const metaKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
   // sessions working in the worktree `root`, also from a subfolder of it (a known worktreePath is exact)
   const sessionsIn = (root) => db.sessions.filter((s) => !s.virtual && (s.worktreePath ? samePath(s.worktreePath, root) : insidePath(root, s.cwd)));
-  const waitGone = async (pid) => {
-    for (let i = 0; i < 50; i++) {
-      try { process.kill(pid, 0); } catch { return; }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  };
 
   function taskOf(ws, wt) {
     return db.tasks.find(t => t.worktrees?.some(row => row.workspaceId === ws.id && samePath(row.path, wt.path)))
@@ -59,7 +55,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
         wt.head ? git.git(wt.path, ['log', '-1', '--format=%ct', 'HEAD']).then((r) => Number(r.stdout.trim()) * 1000 || 0, () => 0) : 0,
       ]);
       if (!st) throw new Error('Состояние Git в рабочем дереве недоступно');
-      const ahead = baseRef && wt.head ? (await git.revList(wt.path, `${baseRef}..HEAD`).catch(() => null))?.length ?? null : 0;
+      const ahead = baseRef && wt.head ? (await git.revList(wt.path, `${baseRef}..HEAD`).catch(() => null))?.length ?? null : null;
       return { dirty: st.files.length, ahead, base, committedAt: ct || null };
     });
     wtCache.set(wt.path, { at: Date.now(), data });
@@ -245,11 +241,11 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('POST', '/api/workspaces/clone', async ({ body }) => {
     check(body, { url: 'string', dest: 'string?', name: 'string?' });
     const folder = String(body.url).trim().replace(/\/+$/, '').replace(/\.git$/i, '').split(/[/\\:]/).pop();
-    if (!folder) fail(400, `не удалось понять имя папки из адреса: ${body.url}`);
-    const dest = path.resolve(expandHome(body.dest || config.workspaces?.root || '.'));
+    if (!folder || folder === '.' || folder === '..') fail(400, `не удалось понять имя папки из адреса: ${body.url}`);
+    const dest = path.resolve(expandHome(body.dest?.trim() || defaultProjectsDir()));
     const dir = path.join(dest, folder);
     const known = db.workspaces.find((w) => samePath(w.path, dir));
-    if (known) return known;
+    if (known) fail(409, `Папка уже добавлена как проект «${known.name}». Выберите другую родительскую папку.`);
     await git.clone(body.url, dir);
     const ws = await addWorkspace(dir, body.name);
     rememberFolder(dir);
@@ -287,6 +283,9 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('POST', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
     check(body, { name: 'string', base: 'string?' });
+    const project = ws.isGit && git.localWorktree(ws.path);
+    if (!project || !samePath(project.root, physicalPath(ws.path)))
+      fail(409, 'Папка проекта не является корнем Git-репозитория');
     try {
       const { createdFrom, ...wt } = await git.addWorktree(ws.path, {
         branch: git.sanitizeBranch(body.name),
@@ -294,6 +293,8 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
         projectBase: projectSettings.baseFor(ws.id),
         worktreeRoot: config.worktreeRoot,
       });
+      if (wt.main || wt.locked || cleanup.reservedPath(wt.path)) fail(409, 'Ветка занята основным, заблокированным или удаляемым деревом');
+      verifyWorktreeOwner(ws, wt);
       const meta = createdFrom ? orch.markWorktree(wt.path, { createdBy: 'user', createdFrom }) : orch.worktreeMeta(wt.path);
       orch.markWorktree(ws.path, { lastError: undefined });
       return { ...wt, ...(meta ? { meta } : {}) };
@@ -303,28 +304,42 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     }
   });
 
+  const isPrimary = p => db.workspaces.some(w => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path)));
+  function activity(p, ws, wt) {
+    const actual = physicalPath(p);
+    const live = new Set(sessions.activeRuntimeSessions());
+    const uses = db.sessions.filter(s => [s.worktreePath, s.cwd, ...(s.includeDirs || [])].some(dir =>
+      dir && (insidePath(p, dir) || insidePath(actual, physicalPath(dir)))));
+    const active = s => live.has(s.id) || s.status === 'running' || s.turnClosing || s.warm || sessions.cliLive(s.id) ||
+      s.stopping || s.workerLiveness?.state === 'unverifiable' && s.pid ||
+      (s.kind === 'terminal' && (!!s.pid || !['exited', 'stopped'].includes(s.status)));
+    return [
+      uses.some(active) && 'Работает агент, терминал или фоновый процесс',
+      uses.some(s => !s.archived && (s.waitingFor || s.awaitedBy || s.interrupted || s.startRetryAt || s.revive?.due || s.queue?.length)) &&
+        'Есть ожидание, незавершённый ход или сообщения в очереди',
+      uses.some(s => s.pinnedAt) && 'В дереве есть закреплённый чат',
+      ['in_progress', 'review'].includes(taskOf(ws, wt)?.status) && 'Рабочее дерево используется активной задачей',
+    ].filter(Boolean);
+  }
+  function reportCleanup(dir, reasons, failed) {
+    const meta = orch.worktreeMeta(dir);
+    if (!meta?.createdBy) return;
+    if (!reasons.length && !['cleanup', 'protected'].includes(meta.lastError?.op)) return;
+    const text = reasons.join('. ').slice(0, 1000);
+    if (text && meta.lastError?.text === text && (meta.lastError.op === 'cleanup') === failed) return;
+    orch.markWorktree(dir, { lastError: text ? { text, op: failed ? 'cleanup' : 'protected', at: Date.now() } : undefined });
+  }
   const cleanup = createWorktreeCleanup({
+    report: reportCleanup,
     getWorkspace: getWs, samePath, keyOf: (p) => metaKey(physicalPath(p)),
-    isPrimary: (p) => db.workspaces.some((w) => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path))),
+    isPrimary,
     getMeta: (p) => orch.worktreeMeta(p) || {},
     baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id),
-    activity: (p, ws, wt) => {
-      const here = sessionsIn(p);
-      const actual = physicalPath(p);
-      const uses = db.sessions.filter((s) => [s.cwd, ...(s.includeDirs || [])].some((dir) => insidePath(actual, physicalPath(dir))));
-      const active = (s) => sessions.isRunning(s.id) || s.status === 'running' || s.turnClosing || s.warm || sessions.cliLive(s.id) || !!s.bgShells?.length ||
-        (s.kind === 'terminal' && (!!s.pid || !['exited', 'stopped'].includes(s.status)));
-      return [
-        [...here, ...uses].some(active) && 'Работает агент, терминал или фоновый процесс',
-        here.some((s) => !s.archived && (s.waitingFor || s.awaitedBy || s.interrupted || s.startRetryAt || s.revive?.due || s.queue?.length)) &&
-          'Есть ожидание, незавершённый ход или сообщения в очереди',
-        here.some((s) => s.pinnedAt) && 'В дереве есть закреплённый чат',
-        ['in_progress', 'review'].includes(taskOf(ws, wt)?.status) && 'Рабочее дерево используется активной задачей',
-      ].filter(Boolean);
-    },
+    activity,
     removed: (p) => {
       for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
       wtCache.delete(p);
+      orch.markWorktree(p, { lastError: undefined });
     },
     sleep: (p) => orch.markWorktree(p, { sleeping: true }),
   });
@@ -334,60 +349,91 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('DELETE', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
     check(body, { path: 'string', force: 'boolean?', deleteBranch: 'string?', orphan: 'boolean?' });
+    return cleanup.exclusive(body.path, () => removeTree(ws, body));
+  });
+
+  async function removeTree(ws, body) {
+    function protect(wt) {
+      if (isPrimary(wt.path) || wt.locked || orch.worktreeMeta(wt.path)?.pinned)
+        fail(409, 'Дерево закреплено, заблокировано или содержит проект');
+      const reasons = activity(wt.path, ws, wt);
+      if (reasons.length) fail(409, reasons.join('. '));
+    }
     if (body.orphan) {
       // «Удалить папку»: a leftover git no longer lists — only the folder goes (rename + rm), no git command on it
       const list = await git.worktrees(ws.path);
       const o = orphanWorktrees(list).find((x) => samePath(x.path, body.path)) || fail(404, `не оставшаяся папка рабочего дерева ${ws.name}: ${body.path}`);
-      for (const s of sessionsIn(o.path)) sessions.archive(s.id, true, { stop: true });
+      protect(o);
+      if (fs.existsSync(path.join(o.path, '.git')) || fs.lstatSync(o.path).isSymbolicLink())
+        fail(409, 'В папке обнаружен другой репозиторий или ссылка');
+      if (!body.force && fs.readdirSync(o.path).length &&
+          !await unchangedOrphan(ws.path, o.path, o.meta.createdFrom?.commit).catch(() => false))
+        fail(409, 'В оставшейся папке есть непроверенные файлы. Проверьте их перед принудительным удалением');
+      protect(o);
+      if (fs.existsSync(path.join(o.path, '.git')) || !orch.worktreeMeta(o.path)?.createdBy)
+        fail(409, 'Владение папкой изменилось во время проверки');
       if (!(await git.removeDir(o.path))) {
         orch.markWorktree(o.path, { lastError: { text: 'Не удалось удалить папку: файлы заняты другим процессом', at: Date.now() } });
         fail(409, `не удалось удалить папку ${o.path}: файлы заняты другим процессом`);
       }
+      for (const s of sessionsIn(o.path)) sessions.archive(s.id, true);
       delete db.worktreeMeta[metaKey(o.path)];
       store.save();
       bus.send({ t: 'worktree.meta', path: o.path, meta: {} });
-      await git.git(ws.path, ['worktree', 'prune', '--expire', 'now'], { ok: [0, 128] }).catch(() => {});
       return { removed: true, orphan: true, branchDeleted: false, archivedSessions: 0 };
     }
     if (body.deleteBranch && !['no', 'safe', 'force'].includes(body.deleteBranch)) fail(400, 'deleteBranch: no, safe или force');
     const wt = (await git.worktrees(ws.path)).find((w) => samePath(w.path, body.path)) || fail(404, `не рабочее дерево ${ws.name}: ${body.path}`);
     if (wt.main) fail(400, 'основное рабочее дерево репозитория удалить нельзя');
-    const info = await worktreeGit(ws, wt, true).catch(() => null);
-    if (!info || info.ahead === null) fail(409, 'Не удалось проверить рабочее дерево перед удалением');
+    protect(wt);
+    const base = taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id);
+    const facts = await gitFacts(ws, wt, base);
+    const unsynced = !facts.pushed && facts.hasRemote;
+    if (!body.force && (facts.status || !facts.integrated || unsynced)) {
+      const info = await worktreeGit(ws, wt, true).catch(() => null);
+      const dirty = info?.dirty || Number(!!facts.status);
+      const ahead = info?.ahead ?? null;
+      reportCleanup(wt.path, [
+        facts.status && 'Есть незакоммиченные файлы',
+        !facts.integrated && 'Слияние с ' + base + ' не подтверждено',
+        unsynced && 'Отправка коммитов не подтверждена',
+      ].filter(Boolean), false);
+      throw Object.assign(new Error(`Незакоммиченных изменений — ${dirty}, коммитов не в ${base} — ${ahead ?? 'неизвестно'}${unsynced ? ', отправка не подтверждена' : ''}`),
+        { status: 409, details: { dirty, ahead, running: 0 } });
+    }
     const here = sessionsIn(wt.path);
-    const running = here.filter((s) => s.status === 'running').length;
-    if ((info.dirty || info.ahead || running) && !body.force) {
-      throw Object.assign(new Error(`${wt.path}: незакоммиченных изменений — ${info.dirty}, коммитов не в ${info.base} — ${info.ahead}, идущих ходов — ${running}; передайте force, чтобы удалить всё равно`), { status: 409, details: { dirty: info.dirty, ahead: info.ahead, running } });
-    }
-    jobStep('Остановка сессий', { done: 0, total: here.length });
-    for (const [i, s] of here.entries()) {
-      jobStep('Остановка сессий', { done: i + 1, total: here.length });
-      if (s.status === 'running' || s.kind === 'terminal') {
-        try { sessions.stop(s.id); } catch {}
-      }
-      sessions.archive(s.id, true, { stop: true }); // hidden from the sidebar; transcripts kept
-    }
-    await Promise.all(here.filter((s) => s.pid).map((s) => waitGone(s.pid)));
+    const verify = async () => {
+      const current = (await git.worktrees(ws.path)).find(w => samePath(w.path, wt.path));
+      if (!current || current.main || current.branch !== wt.branch || current.head !== wt.head ||
+          JSON.stringify(await gitFacts(ws, current, base)) !== JSON.stringify(facts)) fail(409, 'Рабочее дерево изменилось при проверке');
+      protect(current);
+      return true;
+    };
     jobStep('git worktree remove');
     try {
-      await git.removeWorktree(ws.path, wt.path, { force: body.force === true });
+      if (body.force && facts.status) {
+        await verify();
+        await git.removeWorktree(ws.path, wt.path, { force: true });
+      } else await git.removeCheckedWorktree(ws.path, wt.path, verify);
     } catch (e) {
       orch.markWorktree(wt.path, { lastError: { text: `Не удалось удалить: ${e.message}`, at: Date.now() }, repo: ws.path }); // «Не удалось удалить» under it
       throw e;
     }
+    for (const s of here) if (!s.archived) sessions.archive(s.id, true);
     orch.markWorktree(wt.path, { lastError: undefined });
     // parents that could read this worktree (a child's includeDirs) stop referring to it
     for (const s of db.sessions.filter((x) => (x.includeDirs || []).some((d) => samePath(d, wt.path)))) {
       sessions.patch(s.id, { includeDirs: s.includeDirs.filter((d) => !samePath(d, wt.path)) }, { strict: false });
     }
     let branchDeleted = false;
-    if (wt.branch && body.deleteBranch && body.deleteBranch !== 'no') {
-      const r = await git.git(ws.path, ['branch', body.deleteBranch === 'force' ? '-D' : '-d', wt.branch], { ok: [0, 1] });
+    if (wt.branch && (body.deleteBranch === 'force' || body.deleteBranch === 'safe' && facts.integrated && !unsynced) &&
+        await git.resolveCommit(ws.path, 'refs/heads/' + wt.branch) === wt.head) {
+      const r = await git.git(ws.path, ['branch', body.deleteBranch === 'force' ? '-D' : '-d', '--', wt.branch], { ok: [0, 1] });
       branchDeleted = r.code === 0; // -d refuses an unmerged branch: kept
     }
     wtCache.delete(wt.path);
     return { removed: true, branchDeleted, archivedSessions: here.length };
-  });
+  }
   route('PATCH', '/api/worktrees/meta', async ({ body }) => {
     check(body, { path: 'string', label: 'string?', note: 'string?', pinned: 'boolean?', sleeping: 'boolean?', force: 'boolean?' });
     const p = path.resolve(body.path);
@@ -428,16 +474,24 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     let command;
     let args;
     let revealed;
+    let explorerFolder, selectedFile;
     // «file»: the default program for it; «reveal»: its folder, the file selected. `path` may be relative to `cwd`.
     if (body.target === 'file' || body.target === 'reveal') {
       check(body, { path: 'string' });
       const f = path.resolve(typeof body.cwd === 'string' ? body.cwd : '', body.path);
       if (!path.isAbsolute(body.path) && typeof body.cwd !== 'string') fail(400, 'path: абсолютный путь (или cwd)');
-      if (!(await openableRoot(f))) fail(400, `не в рабочей папке и не вложение чата: ${body.path}`);
+      // Chat also sends reveal for the workspace directory itself.
+      const windowsReveal = process.platform === 'win32' && body.target === 'reveal';
+      if (!(await openableRoot(f)) && !(windowsReveal && await registeredFolder(f))) fail(400, `не в рабочей папке и не вложение чата: ${body.path}`);
       if (!fs.existsSync(f)) fail(404, `файла больше нет: ${f}`);
       revealed = body.target === 'reveal' || RUNNABLE.test(f);
       command = fm;
-      args = !revealed ? [f] : process.platform === 'win32' ? ['/select,', f] : process.platform === 'darwin' ? ['-R', f] : [path.dirname(f)];
+      if (process.platform === 'win32' && revealed) {
+        const directory = fs.statSync(f).isDirectory();
+        explorerFolder = directory ? f : path.dirname(f);
+        selectedFile = directory ? undefined : f;
+        args = directory ? [f] : ['/select,', f];
+      } else args = !revealed ? [f] : process.platform === 'darwin' ? ['-R', f] : [path.dirname(f)];
     } else {
       check(body, { cwd: 'string' });
       const p = path.resolve(body.cwd);
@@ -449,6 +503,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       } else {
         command = fm;
         args = [p];
+        if (process.platform === 'win32') explorerFolder = p;
       }
     }
     const failOpen = (e) => fail(400, `Не удалось запустить «${[command].flat()[0]}»: ${e.message}`);
@@ -463,6 +518,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     child.on('error', () => {});
     if (!child.pid) await new Promise((resolve, reject) => child.once('error', reject)).catch(failOpen); // ENOENT etc. come async
     child.unref?.();
+    if (nativeOpen && explorerFolder) void focusExplorer(explorerFolder, selectedFile);
     return revealed === undefined ? { ok: true } : { ok: true, revealed };
   });
 

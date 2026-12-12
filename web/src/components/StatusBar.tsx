@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, CircleHelp, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
+import { ConnectionState } from './ConnectionState'
+import { ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
 import { openScreen, setState, useFeature, useStore } from '../store'
 import { runAction } from '../lib/jobs'
@@ -12,7 +13,7 @@ type Role = 'tasks' | 'pr'
 interface McpServer { name: string; enabled: boolean; ok: boolean | null; checked?: boolean; roles?: Role[] }
 interface ServiceCheck { server: string | null; ok: boolean; missing: string[]; error?: string }
 
-const PURPOSE = { tasks: 'Задачи', pr: 'Пулл-реквесты' }
+const PURPOSE = { tasks: 'Трекер задач', pr: 'Пулл-реквесты' }
 const ROLES = ['tasks', 'pr'] as const
 
 export function StatusBar() {
@@ -85,9 +86,9 @@ export function StatusBar() {
     const ready = server.enabled && !bad && !!result?.ok
     const state = !server.enabled ? 'Выключено'
       : error ? 'Проверка не прошла'
-      : bad ? 'Транспорт не отвечает'
-      : ready ? 'Проверено'
-      : server.ok ? 'Транспорт отвечает · инструменты не проверены'
+      : bad ? 'Нет связи'
+      : ready ? 'Подключено'
+      : server.ok ? 'Инструменты не проверены'
       : 'Не проверено'
     return [{ role, server, error, bad, ready, state }]
   }) : []
@@ -102,36 +103,39 @@ export function StatusBar() {
   return (
     <footer className="statusbar">
       {version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
+      <button type="button" className="sb-mcp sb-setup" data-tip="Мастер настройки" aria-label="Мастер настройки" onClick={() => openScreen('setup')}>
+        <SlidersHorizontal size={13} aria-hidden /><span>Мастер настройки</span>
+      </button>
       <WorkflowTools />
       <ResourceMonitor />
       <TokenUsage />
       <button ref={mcpBtn} type="button" className="sb-mcp" data-bad={needsCheck || undefined}
         aria-expanded={open} aria-haspopup="dialog" data-tip="Подключения приложения для задач и PR" onClick={() => setOpen(!open)}>
-        {needsCheck && <TriangleAlert className="sb-service-warning" aria-hidden />}
-        <span className="sb-service-text">{needsCheck ? 'Проверить сервисы' : 'Сервисы'}</span>
+        {needsCheck ? <TriangleAlert className="sb-service-warning" aria-hidden /> : <Unplug size={13} aria-hidden />}
+        <span className="sb-service-text">{needsCheck ? 'Сбой интеграции' : 'Интеграции'}</span>
       </button>
       <span className="conn" data-state={conn} title={connection} role="status"><span>{connection}</span></span>
-      <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Сервисы" role="dialog" className="sb-mcp-pop">
+      <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Интеграции приложения" role="dialog" className="sb-mcp-pop">
         <div className="sb-mcp-head">
-          <strong>Сервисы</strong>
+          <strong>Интеграции приложения</strong>
           <button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); mcpBtn.current?.focus() }}><X /></button>
         </div>
         {mcp && conn === 'open' ? <>
           {services.length === 0 && <p className="muted">Подключения для задач и PR не настроены.</p>}
           {services.map(({ role, server, error, bad, ready, state }) => {
+            const Icon = role === 'tasks' ? ListChecks : GitPullRequest
             const busy = role === 'tasks' ? checkingTasks : checkingPr
             const reconnect = canReconnect && server.checked && !server.ok
             const action = reconnect ? 'Переподключить' : 'Проверить'
             return <div key={role} className="sb-mcp-row" data-state={bad ? 'error' : ready ? 'ready' : 'unknown'}>
-              {bad ? <TriangleAlert aria-hidden /> : ready ? <Check aria-hidden /> : <CircleHelp aria-hidden />}
+              <Icon aria-hidden />
               <div className="sb-mcp-name">
-                <strong>{PURPOSE[role]}</strong>
-                <small className="mono">{server.name}</small>
-                <small role="status">{state}</small>
+                <div><strong>{PURPOSE[role]}</strong> <span className="mono">{server.name}</span></div>
+                <div role="status"><ConnectionState label={busy ? 'Проверяем…' : state} state={busy ? 'pending' : bad ? 'error' : ready ? 'ready' : !server.enabled ? 'off' : 'unknown'} /></div>
               </div>
-              {canCheck && server.enabled && <Button size="sm" variant="ghost" busy={busy} icon={<RefreshCw />}
+              {canCheck && server.enabled ? <Button size="sm" busy={busy} icon={<RefreshCw />}
                 disabled={checkingTasks || checkingPr} aria-label={action + ' подключение: ' + PURPOSE[role]}
-                onClick={() => void probe(role, reconnect ? server.name : undefined)}>{action}</Button>}
+                onClick={() => void probe(role, reconnect ? server.name : undefined)}>{action}</Button> : <Button size="sm" onClick={() => openSettings(role)}>Настроить</Button>}
               {bad && <div className="sb-mcp-err">
                 {error && <p>{error}</p>}
                 {error && /UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT|CERT_UNTRUSTED/i.test(error) &&
@@ -142,7 +146,7 @@ export function StatusBar() {
           })}
         </> : <p className="muted">{conn === 'open' ? 'Состояние сервисов пока недоступно.' : 'Сервисы проверяются после подключения.'}</p>}
         <div className="sb-status-actions">
-          <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => openSettings()}>Настроить подключения</Button>
+          <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => openSettings()}>Настройки интеграций</Button>
         </div>
       </Popover>
     </footer>

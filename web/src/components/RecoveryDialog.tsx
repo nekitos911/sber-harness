@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { closeDialog, openSession, setState, toast, useStore } from '../store'
 import { ago, basename, plural } from '../lib/format'
@@ -8,9 +8,8 @@ import type { RecoveryItem } from '../types'
 import { StatusIcon } from './bits'
 import { Modal } from './ui/Dialog'
 import { Checkbox, MenuButton } from './ui'
-import { Ellipsis } from 'lucide-react'
+import { Ellipsis, MessageSquare } from 'lucide-react'
 
-const REASON: Record<RecoveryItem['reason'], string> = { reboot: 'Перезагрузка ПК', harness_restart: 'Перезапуск harness', crash: 'Сбой', unknown_result: 'Исход работы инструмента неизвестен' }
 
 const preChecked = (s: RecoveryItem) => s.role === 'worker' || s.role === 'coordinator' || s.role === 'reviewer' || !!s.subagents?.length
 
@@ -26,9 +25,10 @@ export function RecoveryDialog() {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
   const submitting = useRef(false)
-  const reasons = useMemo(() => [...new Set(items.map((s) => REASON[s.reason] ?? s.reason))].join(' · '), [items])
   const left = items.filter((s) => !resumed.has(s.id))
-  const chosen = left.filter((s) => picked.has(s.id))
+  const chosen = left.length === 1 ? left : left.filter((s) => picked.has(s.id))
+  const many = items.length > 1
+  const checks = chosen.filter(it => it.reason === 'unknown_result').length
   const checksOnly = chosen.length > 0 && chosen.every(s => s.reason === 'unknown_result')
 
   const edit = (v: string) => { setMessage(v); saveDraft('recovery:message', v === recovery?.message ? null : v) }
@@ -79,20 +79,22 @@ export function RecoveryDialog() {
 
   return (
     <Modal
-      title={checksOnly ? 'Что успел сделать агент?' : 'Вернуться к работе'}
-      submitLabel={checksOnly ? 'Проверить результат' : left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
+      title={many ? 'Прерванные чаты' : 'Работа прервалась'}
+      submitLabel={!left.length ? 'Готово' : many ? 'Продолжить (' + chosen.length + ')' : 'Продолжить работу'}
       cancelLabel="Позже"
-      focusSubmit
+      lockWhileBusy
       busy={busy}
       disabled={left.length > 0 && !chosen.length}
       wide
       onClose={closeDialog}
       onSubmit={() => (left.length ? void resume(chosen) : closeDialog())}
     >
-      {checksOnly ? <p>Связь прервалась до ответа инструмента. Агент проверит, что уже сделано, без правок файлов и повторного запуска операции.</p> :
-        <p className="muted">{reasons ? `${reasons}. ` : ''}Выберите чаты для продолжения. История сохранена.</p>}
+      <div className="recovery-content">
+      {many && <div className="recovery-choose">
+        <Checkbox checked={left.length > 0 && chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map(it => it.id) : []))}>Выбрать все</Checkbox>
+        <span className="num muted">Выбрано {chosen.length} из {left.length}</span>
+      </div>}
       {feedback && <p className="field-error" role="status">{feedback}</p>}
-      {left.length > 1 && <Checkbox checked={chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map((it) => it.id) : []))}>Выбрать все</Checkbox>}
       <ul className="recovery-list">
         {items.map((it) => {
           const s = sessions.find((x) => x.id === it.id)
@@ -100,13 +102,14 @@ export function RecoveryDialog() {
           const done = resumed.has(it.id)
           return (
             <li key={it.id} className="recovery-row" data-done={done || undefined}>
-              <Checkbox checked={done || picked.has(it.id)} disabled={done} onChange={(v) => toggle(it.id, v)}>
-                <span className="recovery-title">
+              <div className="recovery-name">
+                {many && <Checkbox checked={done || picked.has(it.id)} disabled={busy || done} onChange={(v) => toggle(it.id, v)}><span className="sr-only">{it.title}</span></Checkbox>}
+                <button type="button" className="recovery-title" title="Открыть переписку" onClick={() => { closeDialog(); openSession(it.id) }}>
                   {s ? <StatusIcon session={s} /> : null}
                   <strong className="ellipsis" title={it.title}>{task?.title || it.title}</strong>
                   {task && <span className="chip chip-mono">{task.externalId ?? task.id}</span>}
-                </span>
-              </Checkbox>
+                </button>
+              </div>
               <span className="recovery-meta">
                 <span className="mono ellipsis" data-tip={it.cwd}>{basename(s?.worktreePath || it.cwd)}{s?.branch ? ` · ${s.branch}` : ''}</span>
                 {it.interrupted === false ? <span className="ellipsis">сам не прерван</span>
@@ -119,6 +122,7 @@ export function RecoveryDialog() {
                 </span>
               )}
               {done ? <span className="recovery-state">продолжена</span>
+                : !many ? <button className="btn btn-ghost btn-sm" type="button" onClick={() => { closeDialog(); openSession(it.id) }}><MessageSquare />Открыть чат</button>
                 : <MenuButton label={`Действия: ${it.title}`} icon={<Ellipsis />} align="right" items={[
                   { label: 'Посмотреть переписку', onSelect: () => { closeDialog(); openSession(it.id) } },
                   ...(it.reason !== 'unknown_result' ? [{ label: 'Скрыть уведомление', onSelect: () => void dismiss(it.id) }] : []),
@@ -127,12 +131,18 @@ export function RecoveryDialog() {
           )
         })}
       </ul>
-      {left.length > 0 && (
+      {!!left.length && <div className="recovery-next">
+        {checks > 0 && <p>Агент восстановит контекст. Если неясно, завершилась ли операция, он запросит подтверждение в чате.</p>}
+        {!checks && !!chosen.length && <p>История и очередь сохранены.</p>}
+        {!chosen.length && <p>Выберите чаты для продолжения.</p>}
+      </div>}
+      {left.length > 0 && !checksOnly && (
         <details className="recovery-instruction">
           <summary>Инструкция при продолжении</summary>
           <textarea aria-label="Инструкция при продолжении" className="textarea" rows={3} value={message} onChange={(e) => edit(e.target.value)} />
         </details>
       )}
+      </div>
     </Modal>
   )
 }

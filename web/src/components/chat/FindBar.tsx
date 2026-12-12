@@ -53,7 +53,7 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
   const input = useRef<HTMLInputElement>(null)
   const fresh = useRef(true) // a new query starts at the first match on screen, not at the old index
 
-  useLayoutEffect(() => { input.current?.focus(); input.current?.select() }, [focusKey])
+  useLayoutEffect(() => { input.current?.focus({ preventScroll: true }); input.current?.select() }, [focusKey])
 
   useEffect(() => {
     const needle = q.trim()

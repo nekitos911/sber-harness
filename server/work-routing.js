@@ -39,6 +39,13 @@ export async function gitIdentity(cwd) {
   return identity;
 }
 
+export function assertWorkspaceBinding(run, id, actual) {
+  const saved = run?.workspaceBindings?.[id];
+  if (saved && (!actual || saved.repo !== actual.repo || saved.tree !== actual.tree)) {
+    fail(409, `Привязка репозитория или рабочего дерева ${id} изменилась. Уточните область работы.`);
+  }
+}
+
 export function createWorkRouting({ store, sessions, config }) {
   const { db } = store;
   const records = db.workRuns ||= {};
@@ -376,7 +383,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const message = messageRequest(input, scope, delivery);
     const keyScope = scope.taskIds ? { ...scope, taskIds: [...scope.taskIds].sort(), workspaceIds: [...scope.workspaceIds].sort() } : scope;
     const key = message ? digest([message.sourceId, message.clientMessageId])
-      : digest([root.id, input.trim(), ...(!scope.taskIds && config.orchestration?.strategy && config.orchestration.strategy !== 'adaptive' ? [config.orchestration.strategy] : []), options.agent ?? current?.agent ?? null, options.model ?? null, options.approvalMode ?? null, keyScope, ...(options.startTask ? ['task-intent'] : options.workflow ? [options.workflow.hash] : [])]);
+      : digest([root.id, ...(options.requestId ? ['submission', options.requestId] : []), input.trim(), ...(!scope.taskIds && config.orchestration?.strategy && config.orchestration.strategy !== 'adaptive' ? [config.orchestration.strategy] : []), options.agent ?? current?.agent ?? null, options.model ?? null, options.approvalMode ?? null, keyScope, ...(options.startTask ? ['task-intent'] : options.workflow ? [options.workflow.hash] : [])]);
     const inFlight = pending.get(key);
     if (inFlight) {
       if (message && inFlight.hash !== message.hash) fail(409, 'Сообщение с этим clientMessageId уже принято с другим содержимым');
@@ -489,6 +496,10 @@ export function createWorkRouting({ store, sessions, config }) {
     if (found.length === 1) {
       const { owner, run, taskId, ids, plan } = found[0];
       if (sessions.cliLive(owner.id)) fail(409, 'Существующий чат занят внешним CLI');
+      // An exact run ID can bypass thematic matching, but cannot rebind the saved checkout.
+      await Promise.all(Object.keys(run?.workspaceBindings ?? {}).map(async id => {
+        assertWorkspaceBinding(run, id, await gitIdentity(workspace(id)?.path).catch(() => null));
+      }));
       const reuse = run ?? { id: randomUUID(), rootId: root.id, owner: owner.id, taskId, workspaceIds: ids,
         strategy: 'reuse', reason: plan ? 'Совпали точные сведения принятого плана' : 'Подтверждён существующий исполнитель', state: 'ready', revision: 1, requests: [] };
       const last = reuse.revision;
@@ -546,6 +557,7 @@ export function createWorkRouting({ store, sessions, config }) {
       }
       records[reuse.id] = reuse;
       if (run) reuse.revision++;
+      if (run && owner.routingId === run.id) sessions.update(owner.id, { workRoute: view(run) });
       if (reuse.revision === last + Number(!!run) && planRevision === (plan?.revision ?? null)) reuse.lastReconciliation = { revision: reuse.revision, planRevision, at: Date.now(), invalidated };
       if (admission) bindMessage(admission, reuse, owner, 'reuse', true);
       else {

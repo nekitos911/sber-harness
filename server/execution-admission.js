@@ -1,19 +1,33 @@
-import { freemem, totalmem } from 'node:os';
-
-const positiveLimit = (value, fallback) => Number.isInteger(value) && value >= 1 && value <= 50 ? value : fallback;
-export const executionLimits = (policy = {}) => ({
-  global: positiveLimit(policy.maxActiveWorkers, 4),
-  task: policy.strategy === 'solo' ? 1 : positiveLimit(policy.maxWorkersPerTask, 3),
-  checks: positiveLimit(policy.maxConcurrentChecks, 1),
-});
-const scopeOf = (scope) => typeof scope === 'function' ? scope() : scope;
+import os from 'node:os';
 
 const MiB = 1024 ** 2;
+const memoryCapacity = () => Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
+const positiveLimit = value => Number.isInteger(value) && value >= 1 && value <= 50 ? value : undefined;
+const scopeOf = (scope) => typeof scope === 'function' ? scope() : scope;
+
+function defaultWorkers() {
+  const gib = memoryCapacity() / 1024 ** 3;
+  const cpu = os.availableParallelism();
+  if (gib <= 4 || cpu <= 2) return 1;
+  if (gib <= 8 || cpu <= 4) return 2;
+  return 4;
+}
+
+export function executionLimits(policy = {}) {
+  const global = positiveLimit(policy.maxActiveWorkers);
+  const task = positiveLimit(policy.maxWorkersPerTask);
+  const fallback = global && task ? undefined : defaultWorkers();
+  return {
+    global: global ?? fallback,
+    task: policy.strategy === 'solo' ? 1 : task ?? Math.min(3, fallback),
+    checks: positiveLimit(policy.maxConcurrentChecks) ?? 1,
+  };
+}
 
 // The same pressure latch governs cold starts, managed commands and reclaimable ACP connections.
 export function createMemoryPressure(configuredFloor = () => 0,
-  freeBytes = () => process.availableMemory?.() ?? freemem(),
-  totalBytes = () => Math.min(totalmem(), process.constrainedMemory?.() || Infinity)) {
+  freeBytes = () => process.availableMemory?.() ?? os.freemem(),
+  totalBytes = memoryCapacity) {
   let low = false;
   return () => {
     const floor = configuredFloor();

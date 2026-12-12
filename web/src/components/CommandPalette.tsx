@@ -11,6 +11,7 @@ import { loadWorktreesOf } from '../ws'
 import { StatusIcon } from './bits'
 import { currentWhere, newChat, newTerminal, sessionActionKey } from '../lib/actions'
 import { useListNav } from './ui/listNav'
+import { useCompact, useRail } from '../lib/useMedia'
 
 const dialogWhere = () => {
   const w = currentWhere()
@@ -54,7 +55,10 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const workspaces = useStore((s) => s.workspaces)
   const worktrees = useStore((s) => s.worktrees)
   const active = useStore(activeTabOfView)
-  const chat = sessions.find(s => `s:${s.id}` === active && s.kind === 'chat' && !s.archived && !s.virtual && !s.continuedTo)
+  const rail = useRail()
+  const compact = useCompact()
+  const view = useStore(s => s.view)
+  const chat = sessions.find(s => `s:${s.id}` === active && s.kind === 'chat' && !s.archived && !s.virtual && !s.continuedTo && !s.userInputRestriction)
   const settings = useSettings()
   const agentMeta = useAgentMeta(chat?.agent)
   const fileSearchOn = useFeature('fs-search')
@@ -94,7 +98,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     return [
     { id: 'chat', label: 'Новый чат', icon: <MessageSquare />, run: () => void newChat(currentWhere()) },
     { id: 'chat-form', label: 'Новый чат с настройками…', icon: <MessageSquare />, run: () => openDialog({ kind: 'chat', ...dialogWhere() }) },
-    ...(hasFeature('folders') ? [{ id: 'chat-folder', label: 'Новый чат в папке…', icon: <FolderOpen />, run: () => openDialog({ kind: 'folder-chat' }) }] : []),
+    ...(hasFeature('folders') ? [{ id: 'chat-folder', label: 'Выбрать рабочую папку для чата…', icon: <FolderOpen />, run: () => openDialog({ kind: 'folder-chat' }) }] : []),
     { id: 'worktree', label: 'Новое рабочее дерево', icon: <GitBranchPlus />, run: () => openDialog({ kind: 'worktree' }) },
     { id: 'settings', label: 'Настройки', icon: <Settings />, run: () => openScreen('settings') },
     { id: 'term', label: 'Новый терминал', icon: <SquareTerminal />, run: () => { const w = currentWhere(); if (w.cwd) void newTerminal(w); else openDialog({ kind: 'terminal' }) } },
@@ -105,8 +109,11 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     { id: 'agents', label: 'Агенты', icon: <Bot />, run: () => openScreen('agents') },
     { id: 'prs', label: 'Пулл-реквесты', icon: <GitPullRequest />, run: () => openScreen('prs') },
     { id: 'inbox', label: 'Входящие', icon: <Inbox />, run: () => openScreen('inbox') },
-    { id: 'sidebar', label: 'Показать/скрыть боковую панель', icon: <PanelLeft />, run: () => setState((s) => ({ sidebar: !s.sidebar })) },
-    { id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => togglePanel(window.matchMedia('(max-width: 1199px)').matches) },
+    ...(view.kind === 'screen' && view.screen === 'settings' ? [] : [
+      { id: 'sidebar', label: 'Показать/скрыть боковую панель', icon: <PanelLeft />, run: () => setState(s =>
+        rail ? { sbOverlay: !s.sbOverlay, panelOverlay: false } : { sidebar: !s.sidebar }) },
+    ]),
+    ...(view.kind === 'wt' ? [{ id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => togglePanel(compact) }] : []),
     { id: 'theme', label: 'Переключить тему', icon: <Moon />, run: () => setState({ theme: getState().scheme === 'dark' ? 'light' : 'dark' }) },
     ...sessions.filter(s => !s.system && !s.continuityRootId).map((s) => ({
       id: `s:${s.id}`, label: s.title || s.id, section: 'Чаты' as const, workspaceId: s.workspaceId,
@@ -115,7 +122,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     })),
     ...tasks.map((t) => ({ id: `t:${t.id}`, label: `${t.externalId ?? t.id} ${t.title}`, section: 'Задачи' as const,
       workspaceId: t.workspaceId, hint: names.get(t.workspaceId ?? ''), icon: <FileText />, run: () => openTask(t.id) })),
-    ...workspaces.map(w => ({ id: `p:${w.id}`, label: w.kind === 'root' ? 'Все проекты' : w.name, hint: w.path, section: 'Проекты' as const,
+    ...workspaces.map(w => ({ id: `p:${w.id}`, label: w.kind === 'root' ? 'Общая папка' : w.name, hint: w.path, section: 'Проекты' as const,
       workspaceId: w.id, icon: <FolderOpen />, run: () => openWorktreeOverview(w.path) })),
     ...Object.entries(worktrees).filter(([id]) => names.has(id)).flatMap(([id, list]) => list.filter(w => !w.main && !w.orphan).map(w => ({
       id: `w:${wtKey(w.path)}`, label: w.meta?.label || w.branch || basename(w.path), hint: names.get(id),
@@ -126,7 +133,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       run: () => { openScreen('settings'); setState({ settingsCategory: category, settingsModelAgent: null }) },
     })),
     ]
-  }, [sessions, tasks, workspaces, worktrees])
+  }, [sessions, tasks, workspaces, worktrees, view, rail, compact])
 
   const slashCommands: Command[] = chat ? [...new Set([
     ...(settings?.agents[chat.agent]?.taskPromptPresets ?? []).map(p => p.split(/\s/)[0]).filter(p => p.startsWith('/')),
@@ -135,7 +142,12 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     id: `slash:${label}`, label, section: 'Slash-команды', hint: 'Вставить в поле ввода', icon: <Slash />, run: () => {
       const current = getState().drafts[chat.id] ?? ''
       setDraft(chat.id, current ? `${current.trimEnd()}\n${label} ` : `${label} `)
-      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
+      requestAnimationFrame(() => {
+        if (activeTabOfView(getState()) !== active) return
+        const field = document.querySelector<HTMLTextAreaElement>('.tabpanel:not([hidden]) .composer-input')
+        field?.focus({ preventScroll: true })
+        field?.setSelectionRange(field.value.length, field.value.length)
+      })
     },
   })) : []
   const files: Command[] = fileCwd && fileSearch?.key === fileKey ? fileSearch.paths.map(path => ({

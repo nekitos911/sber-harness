@@ -15,11 +15,10 @@ function display({ value, partial }: TokenTotals['total'], format = number) {
 
 function UsageRow({ label, usage }: { label: string; usage: TokenTotals }) {
   const value = usage.total.value
-  if (!value) return null
   return <div className="token-row">
     <span className="ellipsis" title={label}>{label}</span>
-    <span className="num" data-tip={value ? 'Вход ' + display(usage.input) + ' · Выход ' + display(usage.output) : undefined}>
-      {value ? display(usage.total) : 'Нет данных'}
+    <span className="num" data-tip={value != null ? 'Вход ' + display(usage.input) + ' · Выход ' + display(usage.output) : undefined}>
+      {value != null ? display(usage.total) : 'Нет данных'}
     </span>
   </div>
 }
@@ -39,7 +38,7 @@ function Breakdown({ all, sessions }: { all: TokenTotals; sessions: Session[] })
   const pct = total && all.input.value && all.output.value ? 100 * all.input.value / total : null
   return <>
     <div className="token-total">
-      {total ? <>
+      {total != null ? <>
         <div className="token-number"><span>{all.total.partial ? 'Учтено' : 'Всего'}</span><strong className="num">{number.format(total)}</strong></div>
         {pct != null && <span className="token-track token-split" aria-hidden><i style={{ width: pct + '%' }} /></span>}
         <div className="token-legend">
@@ -47,9 +46,9 @@ function Breakdown({ all, sessions }: { all: TokenTotals; sessions: Session[] })
           <span>Выход <b className="num">{all.output.value == null ? 'Нет данных' : number.format(all.output.value)}</b></span>
         </div>
         {all.total.partial && <small>Не все чаты передали статистику.</small>}
-      </> : <p>Расход появится, когда агент сообщит число токенов.</p>}
+      </> : <p>Нет данных. Агент ещё не сообщил расход токенов.</p>}
     </div>
-    {!!total && <>
+    {total != null && <>
       {chat && <UsageRow label="Текущий чат" usage={chat} />}
       {(team.length > 1 || active?.virtual) && <details>
         <summary>Чат с командой <span>{display(tokenTotals(team).total)}</span><ChevronDown /></summary>
@@ -98,6 +97,7 @@ export function TokenUsage() {
         <button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); anchor.current?.focus() }}><X /></button>
       </div>
       {!connected && <small role="status">Нет связи. Показаны последние доступные данные.</small>}
+      <small>Сколько текста обработано за всё время во всех сохранённых чатах, включая архив.</small>
       {open && <Breakdown all={all} sessions={sessions} />}
       <details className="token-settings">
       <summary><Bell />{limit == null ? 'Уведомлять о расходе' : warning ? 'Порог достигнут' : 'Порог уведомления'}

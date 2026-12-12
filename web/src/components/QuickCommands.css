@@ -1,0 +1,50 @@
+.menu-list[aria-label="Быстрые команды"] {
+  width: min(248px, calc(100vw - 28px));
+}
+.menu-list[aria-label="Быстрые команды"]:has(.menu-hint) {
+  width: min(370px, calc(100vw - 28px));
+}
+.menu-list[aria-label="Быстрые команды"] .option:has(.menu-hint) {
+  align-items: flex-start;
+  padding-block: var(--sp-2);
+}
+.menu-list[aria-label="Быстрые команды"] .option:has(.menu-hint) .option-label {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: var(--fs-sm)/1.5 var(--font-mono);
+  color: var(--ink-2);
+}
+.menu-list[aria-label="Быстрые команды"] .option-label::first-line {
+  font: 500 var(--fs-md)/1.6 var(--font-ui, system-ui);
+  color: var(--ink);
+}
+.quick-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+}
+.quick-name, .quick-scope { display: grid; align-items: start; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); }
+.quick-fields { gap: 15px; }
+.quick-fields .field { min-width: 0; }
+.quick-fields .input, .quick-fields .select-trigger { width: 100%; }
+.quick-fields .segmented, .quick-fields .input, .quick-fields .select-trigger { min-height: 32px; }
+.quick-fields textarea { resize: vertical; min-height: 88px; height: clamp(88px, 20vh, 185px); line-height: 1.55; padding: 12px; }
+.quick-fields .quick-editor { gap: 0; border-radius: var(--r-2); overflow: hidden; border: 1px solid var(--rule-strong); }
+.quick-fields .quick-editor > span { padding: 8px 12px; background: var(--deck-2); }
+.quick-fields .quick-editor textarea { border: none; border-top: 1px solid var(--rule); border-radius: 0; outline: none; }
+.quick-fields .quick-editor:focus-within { border-color: var(--ink-3); }
+.quick-fields .quick-toggle { min-height: 42px; }
+@media (max-width: 580px) {
+  .quick-name, .quick-scope { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .quick-scope > .field:last-child { min-height: 55px; }
+  .quick-fields .quick-toggle { min-height: 60px; }
+}
+.quick-fields .segmented { display: flex; flex-wrap: wrap; }
+.quick-fields .segmented button { flex: 1 1 auto; }
+.quick-toggle { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); }
+.quick-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dialog:has(.quick-fields) .dialog-actions .btn-danger { order: -1; margin-right: auto; }
+.quick-shortcut { align-self: center; color: var(--ink-2); font-size: var(--fs-sm); }
+@media (max-width: 460px) {
+  .quick-shortcut { order: 1; flex-basis: 100%; text-align: end; }
+}

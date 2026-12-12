@@ -13,8 +13,29 @@ description: >-
 # Harness orchestration
 
 The harness is a local UI (chats, task board, agents board, git) modelled on Orca. Every agent session has an MCP
-server `harness` with the tools below (`mcp__harness__<tool>`). Without MCP: `node <harness>/mcp/harness-mcp.js call
-<tool> '<json-args>'`.
+server `harness` with the tools below (`mcp__harness__<tool>`).
+
+### Если MCP harness недоступен
+
+При разрешённой оболочке вызови тот же инструмент из текущего чата. Пути к Node и скрипту уже в окружении. Не копируй токены, не печатай окружение и не подключай дополнительные MCP. После неизвестного результата записи сначала сверь состояние и квитанцию. Не дублируй запрос через другой транспорт.
+
+Windows PowerShell 5.1 передаёт JSON через stdin в UTF-8. Выбери нужную команду.
+
+```powershell
+$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+& $env:HARNESS_NODE $env:HARNESS_CLI tools
+& $env:HARNESS_NODE $env:HARNESS_CLI call whoami
+@{to='parent'; body='Проверка завершена'} | ConvertTo-Json -Compress -Depth 20 | & $env:HARNESS_NODE $env:HARNESS_CLI call send_message --stdin
+```
+
+Для POSIX-оболочки
+
+```sh
+"$HARNESS_NODE" "$HARNESS_CLI" call worktree_peers
+printf '%s' '{"question":"Какую ветку проверить?","blocking":false}' | "$HARNESS_NODE" "$HARNESS_CLI" call ask --stdin
+```
+
+Координатор проверяет `worker_list`, `worker_inspect` и `question_list`. Для ответа используй `answer_question` с точными `session_id`, `question_id`, `expected_turn` и при необходимости `plan_revision`. Обычное сообщение вопрос не закрывает.
 
 A parentless chat started from a task card leads that task. Handle a tightly coupled change in one working copy. Give parallel writers disjoint paths in separate worktrees from the same base and submit an integration node. When a child needs accepted uncommitted files, use the scoped checkpoint for those paths. Verify the integrated snapshot.
 
@@ -116,7 +137,7 @@ deliverable. Send fixes to the worker that did the work instead of doing them yo
 worktrees. **Several repositories:** one subtask per repo (`task_create(parent_id, workspace)`), same key → same branch
 `feature/<KEY>` everywhere; `deps` when one service must change first.
 
-**Multiple target branches.** Read the task’s current targets and PRs. When the latest user message changes the intended targets or publication and Harness has not applied it, use `task_propose_targets` with that message’s ID. Distinguish preparation, creation and updates to existing PRs. Implement once on the primary branch or reuse the verified source. Harness handles the per-target port, checks and authorized PRs. Report each required target’s outcome.
+**Multiple target branches.** Interpret the genuine request and its follow-ups, including instructions to reuse the same patch. Use inspect_context(include_targets:true, workspace_id) to read exact local and origin-tracking branches and the task’s recorded PR states. Narrow with target_query if matchingCount exceeds the returned list. Copy delivery.proposalBase into task_propose_targets. Check existing PRs before publishing. A branch mentioned in a bug report alone does not request publication. When the latest user message changes the intended targets or publication and Harness has not applied it, use `task_propose_targets` with that message’s ID. Distinguish preparation, creation and updates to existing PRs. Implement once on the primary branch or reuse the verified source. Harness handles the per-target port, checks and authorized PRs. Report each required target’s outcome.
 
 ## If you are a worker (or a helper started with `agent`)
 

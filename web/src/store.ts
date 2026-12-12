@@ -91,6 +91,7 @@ export interface State extends Prefs {
   agents: AgentInfo[]
   defaultAgent: string | null
   shell: string
+  shellProfiles: import('./types').ShellProfile[]
   integrations: Integrations
   messages: Record<string, Message[]>
   transcripts: Record<string, TranscriptMeta>
@@ -111,8 +112,10 @@ export interface State extends Prefs {
   agentGit: Record<string, AgentGitJob | undefined> // key = normPath(cwd): a commit / push / PR the agent is doing there
   sbOverlay: boolean // narrow window: the sidebar opened over the content from its icon rail
   panelOverlay: boolean // narrow window: the right panel opened over the content
+  historyErrors: Record<string, string>
   history: Record<string, HistoryItem[]> // key = normPath(cwd): CLI-recorded chats of that folder
   recovery: RecoveryState | null // interrupted sessions waiting for «продолжить» or «не продолжать»
+  demo: boolean
   features: string[] // optional API groups of this server; an optional endpoint is called only when listed
   version: AppVersion | null // the build this server runs (old servers: none)
   dirty: Record<string, boolean>
@@ -262,9 +265,9 @@ let state: State = {
   closedTabs: {},
   agentsMode: 'all',
   conn: 'connecting', loaded: false, authExpired: false, scheme: resolveScheme(prefs.theme),
-  tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '',
+  tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '', shellProfiles: [],
   integrations: { tasks: false, pr: false },
-  messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, recovery: null, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
+  messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, historyErrors: {}, recovery: null, demo: false, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
   desktop: (window as unknown as { harnessDesktop?: DesktopBridge }).harnessDesktop ?? null, // the shell's preload, if this page runs in its window
 }
 
@@ -316,10 +319,12 @@ function savePrefs(prev: State) {
 }
 
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
+const paused = () => () => {}
 
 /** Selector must return a stored reference (or a primitive), never a fresh object. */
-export function useStore<T>(selector: (s: State) => T): T {
-  return useSyncExternalStore(subscribe, () => selector(state))
+export function useStore<T>(selector: (s: State) => T, listen = true): T {
+  // Hidden views can skip notifications. Rendering again always reads the latest snapshot.
+  return useSyncExternalStore(listen ? subscribe : paused, () => selector(state))
 }
 
 /**
@@ -350,7 +355,7 @@ systemScheme?.addEventListener?.('change', () => {
 
 export type Feature = 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
   | 'agent-info' | 'models-refresh' | 'tracker-links' | 'worktree-meta' | 'open' | 'board-columns' | 'review-loop' | 'skills-install' | 'demo'
-  | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
+  | 'assistant-reply' | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
 
 /** Whether this server implements an optional API group (no flag list = an older server = none). */
 export const hasFeature = (f: Feature) => state.features.includes(f)

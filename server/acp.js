@@ -728,6 +728,13 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       onWarm(o.sid, true);
     } catch (e) {
       if (conns.get(o.sid) === c) drop(o.sid);
+      // The pipe can close before initialize observes the original spawn error.
+      if (!child.pid) {
+        const { error } = await exited;
+        if (error?.code === 'ENOENT' && fs.existsSync(o.cwd)) {
+          throw Object.assign(error, { errorCode: 'AGENT_EXECUTABLE_NOT_FOUND' });
+        }
+      }
       const tail = readTail(errFile);
       // the default plain-ACP switch is gone in this CLI: once more with --acp (remembered for the agent)
       if (!o.flagRetried && args.includes('--experimental-acp') && FLAG_REFUSED.test(tail)) {
@@ -921,6 +928,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           res.promptFailed = prompting;
           if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
           if (!prompting) {
+            if (e.errorCode) res.errorCode = e.errorCode;
             res.startFailure = e.rpcFailure;
             res.startTransportFailure = !!(e.transportClosed || e.rpcTimedOut || /^(ECONNRESET|EPIPE|ETIMEDOUT)$/.test(e.code ?? ''));
           }

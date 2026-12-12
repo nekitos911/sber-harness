@@ -88,6 +88,48 @@ test('кэш контекста не запускает CLI, объединяе�
   assert.deepEqual(switched.items, []);
 });
 
+test('активный ход показывает датированный кеш detail, замер не вытесняет сообщения', async t => {
+  const cwd = tmpDir('context-busy-');
+  const log = path.join(cwd, 'argv.jsonl');
+  const h = await startTestServer({ agents: { mock: { env: { MOCK_AGENT_ARGV_FILE: log } } } });
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, model: 'Qwen-Demo-4', prompt: '#usage' })).body;
+  const route = '/api/sessions/' + id;
+  const details = route + '/context?detail=1';
+  const state = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === id);
+  const idle = turn => waitFor(async () => {
+    const s = await state();
+    return s.turnCount >= turn && s.status === 'idle' && !s.turnClosing && !s.queued;
+  });
+  await idle(1);
+  const brief = (await h.api('GET', route + '/context?refresh=1')).body;
+  const fallback = (await h.api('GET', details)).body;
+  assert.equal(fallback.detail, false);
+  assert.ok(brief.items.length);
+  assert.deepEqual(fallback.items, brief.items);
+  const snapshot = (await h.api('GET', details + '&refresh=1')).body;
+  assert.equal(snapshot.gauge.used, 120500);
+  assert.equal(snapshot.gauge.limit, 183500);
+  assert.equal(snapshot.gauge.basis, 'auto');
+  assert.equal(snapshot.gauge.percent, 65.7);
+  assert.equal(snapshot.nominal, 262100);
+  const post = text => h.api('POST', route + '/messages', { text, deliveryMode: 'queue' });
+  await post('#slow');
+  await waitFor(async () => (await state()).status === 'running');
+  await post('После хода');
+  const cached = (await h.api('GET', details)).body;
+  assert.equal(cached.stale, true);
+  assert.equal(cached.at, snapshot.at);
+  assert.deepEqual(cached.items, snapshot.items);
+  assert.equal(cached.gauge.used, 120500);
+  assert.equal(cached.gauge.limit, 183500);
+  assert.equal((await h.api('GET', details + '&refresh=1')).status, 409);
+  await idle(3);
+  const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).argv).map(args => args[args.indexOf('-p') + 1]);
+  assert.equal(prompts.filter(prompt => prompt === '/context detail').length, 1);
+  assert.deepEqual(prompts.slice(-2), ['#slow', 'После хода']);
+});
+
 for (const nativeAuto of [true, false]) test(`native auto ${nativeAuto ? 'enabled' : 'disabled'} persists past report expiry and controls compaction ownership`, async (t) => {
   const cwd = tmpDir('context-native-policy-');
   const log = path.join(cwd, 'argv.jsonl');

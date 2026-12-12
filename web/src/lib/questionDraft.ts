@@ -28,6 +28,29 @@ export function restoreQuestionDraft(value: unknown, parts: readonly QuestionPar
 
 export const questionAnswerText = ({ text, selected }: QuestionAnswer) => text.trim() || selected.join(', ')
 
+/** Match whole option labels, including commas. Ambiguous prefixes keep the original answer visible. */
+export function selectedAnswers(part: QuestionPart, answer: string): Set<number> | null {
+  const selected = new Set<number>()
+  let rest = answer
+  while (rest) {
+    let match = -1
+    let length = 0
+    for (const [i, option] of part.options.entries()) {
+      for (const text of new Set([option.label, option.value])) {
+        if (!text || !(rest === text || (part.multiSelect && rest.startsWith(text + ', ')))) continue
+        if (match !== -1 || selected.has(i)) return null
+        match = i
+        length = text.length
+      }
+    }
+    if (match === -1) return null
+    selected.add(match)
+    if (length === rest.length) return selected
+    rest = rest.slice(length + 2)
+  }
+  return null
+}
+
 const SKIPPED = 'пропущен: ответа нет, реши сам (или спроси ещё раз, если без ответа нельзя)'
 
 const partPrefix = (part: QuestionPart, index: number) => (index + 1) + '. «' + part.text.split('\n')[0].slice(0, 200) + '» — '

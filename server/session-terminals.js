@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { launchers } from './launchers.js';
 import { mcpChildEnv } from './mcp-client.js';
+import { requireShellProfile } from './shell-profiles.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 let ptyModule; // undefined = not tried, null = failed
@@ -27,8 +28,10 @@ const utf8Locale = () => (process.platform !== 'win32' && !process.env.LANG && !
  * already gone, process.kill()s the shell's pid ~5 s later - a pid Windows may have given to another process by then
  * (it killed agents and git runs of other sessions). Closing the pseudoconsole ends the attached processes anyway.
  */
+const released = new WeakSet();
 export function killPty(p) {
-  if (!p) return;
+  if (!p || released.has(p)) return;
+  released.add(p);
   // shortcut: patches a private node-pty field (WindowsPtyAgent._getConsoleProcessList); re-check on a node-pty upgrade
   if (process.platform === 'win32' && p._agent) p._agent._getConsoleProcessList = () => Promise.resolve([]);
   try { p.kill(); } catch {}
@@ -60,15 +63,16 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
     }
   }
 
-  function spawnPty(s, pty, command = s.command) {
+  function spawnPty(s, pty, command = s.command, shell = s.shellProfile === undefined ? config.shell : requireShellProfile(s.shellProfile)) {
     const r = runtime(s.id);
     const env = openEnv(s);
-    const p = pty.spawn(config.shell.command, config.shell.args, {
+    const p = pty.spawn(shell.command, shell.args, {
       name: 'xterm-256color',
       cols: r.cols || 120,
       rows: r.rows || 30,
       cwd: s.cwd,
-      env: { ...mcpChildEnv(config, { ...process.env, ...utf8Locale(), ...agentEnv(s) }), ...env },
+      env: { ...mcpChildEnv(config, { ...process.env, ...utf8Locale(), ...agentEnv(s) }), ...env,
+        ...(shell.id === 'git-bash' ? { CHERE_INVOKING: '1' } : {}) },
     });
     r.pty = p;
     p.onData((data) => {
@@ -79,6 +83,8 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
     p.onExit(({ exitCode }) => {
       if (r.pty !== p) return;
       r.pty = null;
+      // Typing exit leaves the ConPTY worker and pipes open until the host is released.
+      if (process.platform === 'win32') killPty(p);
       onExit(s, r);
       const data = `\r\n[process exited with code ${exitCode}]\r\n`;
       store.appendTermLog(s.id, data);

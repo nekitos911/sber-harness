@@ -7,7 +7,28 @@
   transition: none !important;
   scroll-behavior: auto !important;
 }
-:root[data-motion="off"] :is(.step-text, .tool-run-text) {
+:root[data-motion="off"] :is(.step-text, .tool-run-text, .chat-compacting span) {
   background-image: none !important;
   -webkit-text-fill-color: currentColor !important;
+}
+
+/* Let the content below a disclosure move with the opening region. */
+:root[data-motion="smooth"] .disclosure > .collapse { transition: grid-template-rows 190ms var(--ease-out); }
+:root[data-motion="smooth"] .disclosure .chev { transition: transform 165ms var(--ease-out); }
+:is(.tree-children, .tree-kids):not([hidden]), .cq-items, .task-fold-body, .ov-sub-body, .commit-files, details[open] > :not(summary) {
+  animation: fade-in 150ms ease-out;
+}
+:root[data-motion="economy"] :is(.tree-children, .tree-kids, .cq-items, .task-fold-body, .ov-sub-body, .commit-files, details[open] > :not(summary)) {
+  animation-timing-function: steps(5, end);
+}
+@supports (interpolate-size: allow-keywords) {
+  :is(.ctx-pop, .mcp-pop, .wpanel, .quick-fields) details::details-content {
+    interpolate-size: allow-keywords;
+    height: 0;
+    overflow: clip;
+    transition: height 170ms var(--ease-out), content-visibility 170ms allow-discrete;
+  }
+  :is(.ctx-pop, .mcp-pop, .wpanel, .quick-fields) details[open]::details-content { height: auto; }
+  :root[data-motion="economy"] details::details-content { transition-timing-function: steps(6, end); }
+  :root[data-motion="off"] details::details-content { transition: none; }
 }

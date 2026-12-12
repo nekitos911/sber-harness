@@ -1,7 +1,9 @@
-import { useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { Check, ChevronRight, SlidersHorizontal } from 'lucide-react'
+import { memo, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { ChevronRight, SlidersHorizontal } from 'lucide-react'
+import { hiddenProjectIds, matchesProject } from '../lib/sidebarPrefs'
+import './workspace-params.css'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { DEFAULT_PREFS, hidesSomething, isDefault, loadPrefs, type ProjectOrder, type SbPrefs, type SortBy } from '../lib/sidebarPrefs'
+import { DEFAULT_PREFS, isDefault, loadPrefs, type ProjectOrder, type SbPrefs, type SortBy } from '../lib/sidebarPrefs'
 import { openDialog, useStore } from '../store'
 import type { Workspace } from '../types'
 import { Button, Checkbox, Popover, Segmented, Switch } from './ui'
@@ -21,67 +23,100 @@ export const useSbPrefs = () => useSyncExternalStore((f) => { subs.add(f); retur
 const SORT: [SortBy, string][] = [['activity', 'Активность агентов'], ['name', 'Имя'], ['new', 'Новые'], ['changes', 'Изменения']]
 const ORDER: [ProjectOrder, string][] = [['manual', 'Вручную'], ['alpha', 'По алфавиту'], ['activity', 'По активности']]
 const AGES: [number, string][] = [[0, "Не скрывать"], [1 / 24, "1 часа"], [3 / 24, "3 часов"], [6 / 24, "6 часов"], [12 / 24, "12 часов"], [1, "1 дня"], [3, "3 дней"], [7, "7 дней"], [14, "14 дней"], [30, "30 дней"]]
-// under «Скрыть рабочие деревья»
-const FILTERS: [keyof SbPrefs, string][] = [
-  ['hideSleeping', 'Спящие'],
-  ['hideMain', 'Основную копию'],
+const FILTERS = [
+  ['hideSleeping', 'В режиме сна'],
+  ['hideMain', 'Основные копии проектов'],
   ['hideAgentMade', 'Созданные агентами'],
-  ['hideDetached', 'С отсоединённым HEAD'],
-  ['hideEmpty', 'Без чатов и изменений'],
-]
+  ['hideDetached', 'Без привязки к ветке'],
+  ['hideEmpty', 'Без чатов, терминалов и изменений'],
+] as const
 
-export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
+function ProjectList({ projects, p }: { projects: Workspace[]; p: SbPrefs }) {
+  const [query, setQuery] = useState('')
+  const [onlyHidden, setOnlyHidden] = useState(false)
+  const hidden = hiddenProjectIds(projects, p)
+  const found = projects.filter(w => (!onlyHidden || hidden.has(w.id)) &&
+    (!query.trim() || matchesProject(w, query, p.projectNames[w.id])))
+  return <>
+    <input type="search" className="input" placeholder="Название или путь проекта" aria-label="Найти проект" value={query} onChange={e => setQuery(e.target.value)} />
+    <div className="sbp-tools">
+      <Checkbox checked={onlyHidden} onChange={setOnlyHidden}>Только скрытые</Checkbox>
+      <Button size="sm" variant="ghost" disabled={!hidden.size} onClick={() => { setSbPrefs({ hiddenProjects: [], folders: true }); setOnlyHidden(false) }}>Показать все</Button>
+    </div>
+    <div className="sbp-list">
+      {found.map(w => <div key={w.id} className="sbp-project">
+        <Checkbox checked={!hidden.has(w.id)} onChange={show => {
+          if (show) hidden.delete(w.id)
+          else hidden.add(w.id)
+          setSbPrefs({ hiddenProjects: [...hidden], folders: p.folders || (show && (!w.isGit || w.kind === 'folder')) })
+        }}>
+          <span>{p.projectNames[w.id] || w.name}</span>
+          <small data-tip={w.path}>{w.path}</small>
+        </Checkbox>
+        <button type="button" className="btn btn-ghost btn-sm" aria-label={'Только ' + w.name}
+          onClick={() => { setSbPrefs({ hiddenProjects: projects.filter(x => x.id !== w.id).map(x => x.id), folders: !w.isGit || w.kind === 'folder' }); setOnlyHidden(false) }}>Только этот</button>
+      </div>)}
+      {!found.length && <p className="sbp-hint">{query ? 'Совпадений нет. Измените поиск.' : onlyHidden ? 'Скрытых проектов нет.' : 'Нет подключённых проектов.'}</p>}
+    </div>
+  </>
+}
+
+export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { projects: Workspace[] }) {
   const p = useSbPrefs()
   const [open, setOpen] = useState(false)
   const [sub, setSub] = useState<string | null>(null)
   const btn = useRef<HTMLButtonElement>(null)
-  const worktrees = useStore((s) => s.worktrees)
-  const hidden = p.hiddenProjects.filter((id) => projects.some((w) => w.id === id)).length
-  const repos = projects.filter((w) => w.isGit && w.kind !== 'folder')
+  const worktrees = useStore((s) => sub === 'cleanup' ? s.worktrees : null)
+  const repos = projects.filter(w => w.isGit && w.kind !== 'folder')
+  const excluded = hiddenProjectIds(projects, p)
+  const hidden = projects.filter(w => excluded.has(w.id)).length
+  const active = [
+    p.runningOnly && 'В работе', hidden && `Скрыто проектов: ${hidden}`, !p.folders && 'Без папок',
+    !p.showCli && 'Без внешних чатов и деревьев', p.chatsMaxAgeDays > 0 && 'Скрыты старые чаты',
+    ...(!p.teamView ? FILTERS.filter(([key]) => p[key]).map(([, label]) => 'Скрыты: ' + label.toLowerCase()) : []),
+  ].filter(Boolean)
+  const title = 'Фильтры чатов и проектов'
   const toggle = (k: keyof SbPrefs) => (v: boolean) => setSbPrefs({ [k]: v })
   const close = () => { setOpen(false); setSub(null) }
   return (
     <>
-      <button ref={btn} type="button" className="icon-btn icon-btn-sm sb-params" aria-label="Фильтры чатов и проектов" data-tip="Фильтры чатов и проектов"
-        aria-expanded={open} data-dot={hidesSomething(p) || undefined} onClick={() => (open ? close() : setOpen(true))}>
+      <button ref={btn} type="button" className="icon-btn icon-btn-sm sb-params" aria-label={title} data-tip={[title, ...active].join('\n')}
+        aria-expanded={open} data-dot={active.length || undefined} onClick={() => (open ? close() : setOpen(true))}>
         <SlidersHorizontal />
+        {active.length > 0 && <span className="sbp-count">{active.length}</span>}
       </button>
       {/* closed: nothing built (the sidebar re-renders on every agent event) */}
       {open && <Popover anchor={btn} open={open} onClose={close} placement="right-start" label="Фильтры чатов и проектов" className="sbp">
         {/* a press elsewhere in the panel closes an open submenu (the submenus are portaled, but React events bubble here) */}
         <div onPointerDown={(e) => { if (!(e.target as Element).closest('.sbp-sub, .sbp-row[aria-expanded="true"]')) setSub(null) }}>
-          <div className="sbp-title">Фильтры чатов и проектов</div>
-          <div className="sbp-sec">Показать</div>
-          <Sub id="projects" label="Видимость проектов" value={hidden ? `${projects.length - hidden} из ${projects.length}` : p.folders ? 'Все' : 'Без папок'} sub={sub} setSub={setSub}>
-            <button type="button" className="sbp-row" disabled={!hidden} onClick={() => setSbPrefs({ hiddenProjects: [] })}>
-              <span className="sbp-check" aria-hidden>{!hidden && <Check />}</span>Показать все проекты
-            </button>
-            <div className="sbp-list">
-              {projects.map((w) => (
-                <Checkbox key={w.id} checked={!p.hiddenProjects.includes(w.id)}
-                  onChange={(v) => setSbPrefs({ hiddenProjects: v ? p.hiddenProjects.filter((x) => x !== w.id) : [...p.hiddenProjects, w.id] })}>
-                  {p.projectNames[w.id] || w.name}
-                </Checkbox>
-              ))}
-            </div>
-            <div className="sbp-div" />
-            <SwitchRow label="Папки" hint="Папка с проектами и другие папки с чатами" checked={p.folders} onChange={toggle('folders')} />
+          <div className="sbp-title">{title}
+            <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => { setSub(null); setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames }) }}>Сбросить</Button>
+          </div>
+          {active.length > 0 && <p className="sbp-active" role="status">{active.join(' · ')}</p>}
+          <h3 className="sbp-sec">Чаты</h3>
+          <SwitchRow label="Только работающие агенты" checked={p.runningOnly} onChange={toggle('runningOnly')} />
+          <p className="sbp-hint">Запросы и непросмотренные результаты остаются в разделе «Ждут вас». Закреплённые всегда видны.</p>
+          <SwitchRow label="Чаты из терминала и внешние деревья" hint="Чаты из истории GigaCode CLI и рабочие деревья, созданные вне приложения" checked={p.showCli} onChange={toggle('showCli')} />
+          <Sub id="age" label="Скрывать после бездействия" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
+            <RadioList label="Скрывать после бездействия" options={AGES} value={p.chatsMaxAgeDays} onChange={v => setSbPrefs({ chatsMaxAgeDays: v })} />
+            <p className="sbp-hint">Поиск находит и старые чаты. Открытый чат остаётся в списке.</p>
           </Sub>
-          <SwitchRow label="Из CLI" hint="Чаты, начатые в GigaCode CLI, и рабочие деревья, созданные вне harness" checked={p.showCli} onChange={toggle('showCli')} />
-          <Sub id="age" label="Скрывать чаты старше" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
-            <RadioList label="Скрывать чаты старше" options={AGES} value={p.chatsMaxAgeDays} onChange={(v) => setSbPrefs({ chatsMaxAgeDays: v })} />
-            <p className="sbp-hint">Открытый чат и те, что работают или ждут вас, остаются в списке. Поиск находит и более старые чаты.</p>
+          <h3 className="sbp-sec">Проекты и папки</h3>
+          <Sub id="projects" label="Видимые проекты" value={`${projects.length - hidden} из ${projects.length}`} sub={sub} setSub={setSub}>
+            {sub === 'projects' && <ProjectList projects={projects} p={p} />}
           </Sub>
-          <div className="sbp-sec">Скрыть рабочие деревья</div>
-          {FILTERS.map(([k, label]) => <SwitchRow key={k} label={label} checked={!!p[k]} onChange={toggle(k)} />)}
-          <p className="sbp-hint">Чаты, которые ждут вас, видны всегда: в разделе «Ждут вас».</p>
-          <div className="sbp-sec">Группировка и порядок</div>
+          <SwitchRow label="Общая папка и папки без Git" checked={p.folders} onChange={v => setSbPrefs({ folders: v, ...(v && { hiddenProjects: repos.filter(w => excluded.has(w.id)).map(w => w.id) }) })} />
+          <h3 className="sbp-sec">Как показывать чаты</h3>
           <div className="sbp-seg"><Segmented size="sm" label="Представление чатов" value={p.teamView ? 'teams' : 'places'}
-            options={[{ value: 'places', label: 'Рабочие места' }, { value: 'teams', label: 'Команды' }]}
+            options={[{ value: 'places', label: 'По папкам и веткам' }, { value: 'teams', label: 'По координаторам' }]}
             onChange={mode => setSbPrefs({ teamView: mode === 'teams' })} /></div>
+          {p.teamView ? <p className="sbp-hint">Исполнители собраны под своим координатором, даже если работают в разных проектах.</p> : <>
+          <h3 className="sbp-sec">Скрыть рабочие деревья Git</h3>
+          {FILTERS.map(([k, label]) => <SwitchRow key={k} label={label} checked={p[k]} onChange={toggle(k)} />)}
+          <h3 className="sbp-sec">Группировать рабочие деревья</h3>
           <div className="sbp-seg">
-            <Segmented size="sm" label="Группировать по" value={p.group} onChange={(group) => setSbPrefs({ group })}
-              options={[{ value: 'none', label: 'Нет' }, { value: 'status', label: 'Статус' }, { value: 'pr', label: 'PR' }, { value: 'project', label: 'Проект' }]} />
+            <Segmented size="sm" label="Группировать рабочие деревья" value={p.group} onChange={group => setSbPrefs({ group })}
+              options={[{ value: 'project', label: 'По проекту' }, { value: 'status', label: 'По статусу' }, { value: 'pr', label: 'По PR' }, { value: 'none', label: 'Без групп' }]} />
           </div>
           {p.group === 'project' && (
             <Sub id="order" label="Порядок проектов" value={ORDER.find(([v]) => v === p.order)?.[1]} sub={sub} setSub={setSub}>
@@ -90,9 +125,11 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
               {p.order === 'activity' && <p className="sbp-hint">Проект поднимается, когда в нём начинается ход агента; пока указатель над списком, порядок не меняется.</p>}
             </Sub>
           )}
-          <Sub id="sort" label="Рабочие деревья" value={SORT.find(([v]) => v === p.sort)?.[1]} sub={sub} setSub={setSub}>
-            <RadioList label="Порядок рабочих деревьев" options={SORT} value={p.sort} onChange={(v) => setSbPrefs({ sort: v })} />
+          <Sub id="sort" label="Порядок деревьев" value={SORT.find(([v]) => v === p.sort)?.[1]} sub={sub} setSub={setSub}>
+            <RadioList label="Порядок рабочих деревьев" options={SORT} value={p.sort} onChange={sort => setSbPrefs({ sort })} />
           </Sub>
+          </>}
+          <h3 className="sbp-sec">Вид списка</h3>
           <Sub id="cards" label="Карточки" value={p.cards === 'compact' ? 'Компактно' : 'Подробно'} sub={sub} setSub={setSub}>
             <RadioList label="Вид карточек" options={[["compact", "Компактно"], ["detailed", "Подробно"]]} value={p.cards} onChange={(cards) => setSbPrefs({ cards })} />
             <div className="sbp-div" />
@@ -103,7 +140,7 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
           {repos.length > 0 && <>
             <div className="sbp-div" />
             <Sub id="cleanup" label="Очистить рабочие деревья" sub={sub} setSub={setSub}>
-              {repos.map((w) => {
+              {worktrees && repos.map((w) => {
                 const extra = worktrees[w.id]?.filter((x) => !x.main).length
                 return (
                   <button key={w.id} type="button" className="sbp-row" onClick={() => { close(); openDialog({ kind: 'wt-cleanup', workspaceId: w.id }) }}>
@@ -115,14 +152,11 @@ export function WorkspaceParams({ projects }: { projects: Workspace[] }) {
               <p className="sbp-hint">Откроется список деревьев проекта. Деревья с незакоммиченными изменениями сервер пропустит.</p>
             </Sub>
           </>}
-          <div className="sbp-foot">
-            <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames })}>Сбросить</Button>
-          </div>
         </div>
       </Popover>}
     </>
   )
-}
+})
 
 /** A row «label · value ›» opening its own panel beside the popover. */
 function Sub({ id, label, value, sub, setSub, children }: { id: string; label: string; value?: string; sub: string | null; setSub: (v: string | null) => void; children: ReactNode }) {

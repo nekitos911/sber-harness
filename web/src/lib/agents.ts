@@ -41,20 +41,20 @@ export const modelLabel = (id: string | null | undefined, catalog: ModelEntry[])
 
 /** Short names for approval modes; the server's approvalModeLabels give the long explanation. */
 export const MODE_SHORT: Record<string, string> = {
-  plan: 'План', default: 'С подтверждением', 'auto-edit': 'Авто-правки', auto: 'Автоподтверждение',
-  acceptEdits: 'Авто-правки', bypassPermissions: 'Полный доступ', yolo: 'Полный доступ',
+  plan: 'Только анализ', default: 'Спрашивать разрешение', 'auto-edit': 'Править файлы без спроса', auto: 'Полный доступ',
+  acceptEdits: 'Править файлы без спроса', bypassPermissions: 'Полный доступ', yolo: 'Полный доступ',
 }
 export const FULL_ACCESS = new Set(['auto', 'yolo', 'bypassPermissions'])
 export const modeShort = (m: string) => MODE_SHORT[m] ?? m
 
 const MODE_HINTS: Record<string, string> = {
-  plan: 'Агент изучает задачу и планирует работу.',
-  default: 'Агент спрашивает разрешение перед защищёнными действиями.',
-  'auto-edit': 'Правки файлов разрешены. Для других действий агент может задать вопрос.',
-  auto: 'Харнес подтверждает разрешённые действия команды автоматически.',
+  plan: 'Агент изучит материалы и предложит план. Файлы останутся без изменений.',
+  default: 'Перед действием, которое требует разрешения, агент остановится. Вы сможете разрешить его или отказаться.',
+  'auto-edit': 'Агент сразу меняет файлы. Для некоторых команд он попросит разрешение.',
+  auto: 'Агент меняет файлы и выполняет разрешённые команды без подтверждения. Ограничения профиля сохраняются.',
 }
 export const modeHint = (mode: string, labels?: Record<string, string>) =>
-  MODE_HINTS[mode] || (FULL_ACCESS.has(mode) ? MODE_HINTS.auto : mode === 'acceptEdits' ? MODE_HINTS['auto-edit'] : labels?.[mode])
+  MODE_HINTS[mode] || labels?.[mode] || (FULL_ACCESS.has(mode) ? 'Полный доступ без подтверждения действий.' : mode === 'acceptEdits' ? 'Агент может править файлы без подтверждения.' : undefined)
 
 const inflight = new Set<string>()
 

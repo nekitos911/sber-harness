@@ -7,7 +7,7 @@ import { loadHistory, useHistory } from '../lib/history'
 import { basename, fullTime } from '../lib/format'
 import { historyTitle } from '../lib/historyTitle'
 import type { Message, Session } from '../types'
-import { Skeleton } from '../components/bits'
+import { HistoryLoading } from '../components/HistoryList'
 import { Button } from '../components/ui'
 import { MessageItem } from '../components/chat/MessageItem'
 import { buildItems, ToolRun, TurnFiles } from '../components/chat/Turn'
@@ -16,6 +16,10 @@ type HistoryTab = Extract<Tab, { kind: 'history' }>
 
 /** A recording from the CLI that can be imported without taking ownership. */
 export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) {
+  return <HistoryRecord key={`${tab.cwd}:${tabKey(tab)}`} tab={tab} owner={owner} />
+}
+
+function HistoryRecord({ tab, owner }: { tab: HistoryTab; owner: string }) {
   const [messages, setMessages] = useState<Message[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -27,6 +31,7 @@ export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) 
   }, [tab.agent, tab.id, tab.cwd])
   const record = useHistory(tab.cwd)?.find(h => h.id === tab.id && h.agent === tab.agent)
   const date = record?.updatedAt ?? record?.startedAt
+  const title = historyTitle(record?.title || tab.title, tab.id, record?.file)
   const items = useMemo(() => buildItems(messages ?? [], null, null), [messages])
 
   const importRecord = async () => {
@@ -43,20 +48,24 @@ export function HistoryView({ tab, owner }: { tab: HistoryTab; owner: string }) 
     <div className="chat history-view">
       <header className="chat-head">
         <History aria-hidden className="st" />
-        <span className="chat-title ellipsis">{historyTitle(record?.title || tab.title, tab.id, record?.file)}</span>
+        <span className="chat-title ellipsis" data-tip={title} data-tip-trunc>{title}</span>
       </header>
       <div className="history-banner" role="note">
-        <div><strong>{basename(tab.cwd)}</strong>{record?.model && ` · ${record.model}`}{date != null && ` · ${fullTime(date)}`}
-          <div>Запись CLI · только чтение</div>
-          <details className="history-details"><summary>Технические сведения</summary><code>{tab.id}</code></details>
+        <div className="history-context">
+          <strong data-tip={tab.cwd}>{basename(tab.cwd)}</strong>
+          {date != null && <time dateTime={new Date(date).toISOString()}>{fullTime(date)}</time>}
+          <span>Только чтение</span>
+          <details className="history-details"><summary>Сведения</summary>
+            <code>{tab.id}</code>{record?.model && <span>{record.model}</span>}
+          </details>
         </div>
-        <span className="grow" />
-        {record?.raw ? <span>Формат доступен только для просмотра</span> :
+        {!record?.raw &&
           <Button variant="primary" size="sm" busy={busy} disabled={!record} onClick={() => void importRecord()}>Импортировать историю</Button>}
       </div>
       <div className="chat-scroll">
         <div className="chat-col">
-          {!messages && !error && <Skeleton rows={6} label="Загрузка сессии…" />}
+          {!messages && !error && <HistoryLoading rows={6} label="Загрузка сессии…" />}
+          {messages?.length === 0 && <p className="muted">В этой записи нет сообщений.</p>}
           {error && <p className="field-error">Не удалось прочитать сессию: {error}</p>}
           {items.map((it) => {
             switch (it.kind) {

@@ -20,8 +20,9 @@ import { Markdown } from '../Markdown'
 import { editLines, SERVICE_FILE } from '../chat/Turn'
 import { TeamTreeList } from './TeamTrees'
 import { workerName, workerPlan } from '../../lib/workerName'
-import { nodeStatus, planCounts } from '../../lib/planProgress'
-import { PagedList } from '../PagedList'
+import { nodeStatus } from '../../lib/planProgress'
+import { PlanProgress } from '../PlanProgress'
+import { ScrollList } from '../ScrollList'
 
 /** The chat's original task: one line (a command with its task key and title) and its full text without the preamble. */
 export function chatTask(m: Message, task?: Task | null) {
@@ -42,11 +43,12 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const work = useRelatedWorktrees(session?.cwd ?? '', session ? sessionId : null)
   const evidence = work.transcripts[sessionId]
   const list = tail || evidence?.length ? evidence ?? tail : undefined
+  const original = useStore(st => st.transcripts[sessionId]?.first)
   if (!session) return null
   const owner = session.plan && sessions.find(s => s.orchestrationPlan?.id === session.plan!.planId)
   const ownNode = owner?.orchestrationPlan?.nodes.find(n => n.sessionId === session.id)
   const plan = session.orchestrationPlan
-  const first = list && firstTask(list)
+  const first = original ?? (list && firstTask(list))
   const t = first ? chatTask(first, task) : null
 
   return (
@@ -55,7 +57,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         <h3 className="sr-only">Цель</h3>
         {!list ? <Skeleton rows={2} label="Загрузка чата…" />
           : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
-            : <p className="muted">У чата пока нет задачи.</p>}
+            : <p className="muted">{nodes.length ? session.title : 'У чата пока нет задачи.'}</p>}
         {task && (
           <div className="ov-task">
             <button type="button" className="link-file mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
@@ -73,7 +75,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         <Attention session={session} nodes={nodes} messages={list} />
         {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
-        {plan && <p className="muted">План команды · принято {planCounts(plan).accepted} из {plan.nodes.length}</p>}
+        {(!!plan || !!session.planOpen?.length) && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={session} />}
         {owner && ownNode && <div className="panel-facts"><strong>{ownNode.goal.split('\n')[0]}</strong>
           <span>{nodeStatus(ownNode, session)}</span>
           {ownNode.evidence?.summary && <p>{ownNode.evidence.summary}</p>}
@@ -138,9 +140,9 @@ function WorkflowSkills({ skills }: { skills: Method[] }) {
     </dl>
   </details>
   return <section className="ov-workflow-skills" aria-label="Навыки">
-    {active.length > 0 && <><h4>Навыки</h4><PagedList items={active} size={4} render={row} /></>}
+    {active.length > 0 && <><h4>Навыки</h4><ScrollList items={active} size={4} render={row} /></>}
     {others.length > 0 && <Disclosure summary={<>{active.length ? 'Другие навыки' : 'Доступность навыков'} <span className="num muted">{others.length}</span></>}>
-      <PagedList size={6} items={others} render={row} />
+      <ScrollList size={6} items={others} render={row} />
     </Disclosure>}
   </section>
 }
@@ -174,7 +176,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
       {required > 0 ? <span className={workflow.openIssues ? 'muted num' : 'num'}>Подтверждено требований {verified} из {required}</span>
         : !workflow.openIssues && <strong>Подробности проверки</strong>}
     </>}>
-    {issues.length > 0 && <PagedList size={5} items={issues} render={(issue) => {
+    {issues.length > 0 && <ScrollList size={5} items={issues} render={(issue) => {
       const requirement = items?.find((item) => item.id === issue.requirementId)
       const label = issue.kind === 'infrastructure' ? 'Проверка недоступна' : 'Проверка выявила проблему'
       const observation = issue.observation
@@ -187,7 +189,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
     }} />}
     {error ? <div className="ov-plan-row" role="status">{error}<button type="button" className="link-file" onClick={() => setRetry((n) => n + 1)}>Повторить загрузку</button></div>
       : !items ? <Skeleton rows={2} label="Загрузка требований" />
-      : items.length > 0 && <PagedList size={8} items={items} render={(item) =>
+      : items.length > 0 && <ScrollList size={8} items={items} render={(item) =>
         <div className="ov-requirement" key={item.id} data-verified={item.verified || undefined}>
           {item.verified ? <Check aria-label="Проверено" role="img" /> : <Circle aria-label="Ожидает проверки" role="img" />}
           {item.evidence ? <details><summary>{item.text}</summary><p>{item.evidence}</p></details> : <span>{item.text}</span>}
@@ -261,14 +263,15 @@ function Attention({ session, nodes, messages }: { session: Session; nodes: Tree
 }
 
 const GROUPS = [
-  ['fail', 'Ошибки'], ['wait', 'Ждут решения'], ['run', 'В работе'], ['stop', 'Остановлены'], ['done', 'Без активности'],
+  ['fail', 'Ошибки'], ['wait', 'Ждут решения'], ['run', 'В работе'], ['queued', 'Ждут запуска'], ['stop', 'Остановлены'], ['done', 'Без активности'],
 ] as const
 
 function registryGroup(state: SubAgent['state']): (typeof GROUPS)[number][0] {
   switch (state) {
     case 'failed': case 'interrupted': case 'unverifiable': return 'fail'
     case 'waiting': case 'blocked': return 'wait'
-    case 'queued': case 'working': case 'restarting': case 'compacting': return 'run'
+    case 'queued': return 'queued'
+    case 'working': case 'restarting': case 'compacting': return 'run'
     default: return 'done'
   }
 }
@@ -292,7 +295,7 @@ function WorkerSections({ nodes, session, registry }: {
         const rows = [...chats, ...internal]
         if (!rows.length) return null
         const summary = <><strong>{label}</strong> <span className="muted num">{rows.length}</span></>
-        const body = <PagedList size={8} items={rows}
+        const body = <ScrollList size={8} items={rows}
           search={group === 'done' || rows.length > 8 ? {
             label: 'Имя или путь исполнителя',
             text: (r) => 's' in r ? `${r.s.title} ${r.s.worktreePath || r.s.cwd} ${r.s.agent}` : r.name,
@@ -396,14 +399,16 @@ function WorkSummary({ session, work }: { session: Session; work: ReturnType<typ
     if (!rows.has(key)) rows.set(key, { path: project.path, branch: project.branch ?? null, repo: project.name })
   }
   const list = [...rows.values()]
+  const counts = new Map<string, number>()
+  for (const tree of list) if (tree.repo) counts.set(tree.repo, (counts.get(tree.repo) ?? 0) + 1)
   const revision = here.map((s) => `${s.id}:${s.status}:${s.finishedAt ?? ''}`).join(',')
   if (!list.length) return null
   return <section className="wpanel-section ov-repos">
     <Disclosure summary={<><strong>Рабочие деревья</strong><span className="muted num">{list.length}</span></>}>
-      <PagedList items={list} size={8}
+      <ScrollList items={list} size={8}
         search={list.length > 8 ? { label: 'Репозиторий, ветка или путь', text: (w) => `${w.repo ?? ''} ${w.branch ?? ''} ${w.path}` } : undefined}
         render={(tree) => <TreeChanges key={tree.path} path={tree.path} name={tree.repo ?? basename(tree.path)} branch={tree.branch}
-          twins={list.filter((w) => w.repo && w.repo === tree.repo).length > 1} revision={revision} refreshed={refreshed} />}
+          twins={!!tree.repo && (counts.get(tree.repo) ?? 0) > 1} revision={revision} refreshed={refreshed} />}
       />
     </Disclosure>
   </section>
@@ -438,7 +443,7 @@ function TreeChanges({ path, name, branch, revision, refreshed, twins }: {
     actions={<button type="button" className="icon-btn icon-btn-sm ov-go" aria-label={`Перейти к изменениям в ${path}`}
       data-tip={`Перейти к изменениям\n${path}`} onClick={() => { openWorktreeOverview(path); showPanel('changes') }}><ArrowRight /></button>}>
     {error ? <p className="muted">Не удалось прочитать состояние Git.</p> : !status ? <Skeleton rows={1} label="Чтение Git…" />
-      : files.length ? <PagedList items={files} search={{ label: 'Имя или путь файла', text: (f) => `${path}/${f.path}` }} render={(f) => (
+      : files.length ? <ScrollList items={files} search={{ label: 'Имя или путь файла', text: (f) => `${path}/${f.path}` }} render={(f) => (
         <button type="button" key={f.path} className="ov-row" onClick={() => void openChatFileDiff(path, f.path)} data-tip={`${path}/${f.path}`}>
           <span className="gs" data-s={f.status} aria-hidden>{gsLetter(f.status)}</span><FileLabel file={f.path} />
         </button>
@@ -522,9 +527,10 @@ export function Changes({ list, cwd, sessions }: { list: Message[]; cwd: string;
     }
     return [...map.values()]
   }, [list, cwd, sessions])
+  if (!files.length) return null
   return <section className="wpanel-section ov-history">
-    <Disclosure summary={<><strong>История правок чата</strong><span className="muted num">{files.length}</span></>}>
-      {files.length ? <PagedList items={files} search={{ label: 'Имя или путь файла', text: (f) => f.path }}
+    <Disclosure defaultOpen={files.length <= 5} summary={<><strong>Правки чата</strong><span className="muted num">{files.length}</span></>}>
+      {files.length ? <ScrollList items={files} search={{ label: 'Имя или путь файла', text: (f) => f.path }}
         render={(f) => <FileHistory key={f.path} entry={f} cwd={cwd} />} />
         : <p className="muted">В чате нет записей о правках.</p>}
     </Disclosure>
@@ -556,10 +562,11 @@ function Timeline({ list, kids, sessionId, sessions }: { list: Message[]; kids: 
       }
     }
   }
+  if (!events.length) return null
   return (
     <section className="wpanel-section ov-timeline">
-      <Disclosure summary={<><strong>Хронология</strong><span className="muted num">{events.length}</span></>}>
-        <PagedList items={events} search={{ label: 'Поиск по событиям', text: (e) => `${who(e)} ${e.text} ${hhmm(e.at)}` }}
+      <Disclosure defaultOpen={events.length <= 8 && !kids.length} summary={<><strong>Хронология</strong><span className="muted num">{events.length}</span></>}>
+        <ScrollList items={events} search={events.length > 8 ? { label: 'Поиск по событиям', text: (e) => `${who(e)} ${e.text} ${hhmm(e.at)}` } : undefined}
           render={(e) => <TimelineRow key={e.key} e={e} who={who(e)} sessionId={sessionId} />} />
       </Disclosure>
     </section>

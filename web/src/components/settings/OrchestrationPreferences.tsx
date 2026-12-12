@@ -1,5 +1,6 @@
 ﻿import type { Settings } from '../../types'
 import { Select } from '../ui'
+import { questionOptions } from '../AgentModes'
 import { Row } from './Row'
 
 type Preferences = NonNullable<Settings['orchestration']>
@@ -15,6 +16,10 @@ export function OrchestrationPreferences({ form, update }: Props) {
   return <section className="settings-section">
     <h2>Как выполнять задачи</h2>
     <div className="set-rows">
+      <Row label="Когда задавать вопросы" hint="Для новых чатов. В каждом чате можно выбрать свой режим.">
+        <Select compactHints label="Когда задавать вопросы" value={value.defaultAutonomy ?? 'independent'} options={questionOptions}
+          onChange={defaultAutonomy => set({ defaultAutonomy })} />
+      </Row>
       <Row label="Стратегия выполнения" hint="В режиме «Авто» агент сам решает, когда разделить работу. «Только план» запрещает правки.">
         <Select label="Стратегия выполнения" value={value.strategy ?? 'adaptive'} onChange={(strategy) => set({ strategy })} options={[
           { value: 'adaptive', label: 'Авто' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Командная работа' }, { value: 'plan', label: 'Только план' },

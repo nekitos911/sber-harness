@@ -131,9 +131,10 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   const actual = variant !== 'field' ? live?.trim() : null
   const { id, entry: shownEntry } = pickerSelection(catalog, actual, value, allowDefault ? nextDefault : null)
   const current = shownEntry?.label ?? id ?? emptyText
+  const visibleName = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
   const choiceHint = actual && value && (selected?.id ?? value) !== (shownEntry?.id ?? actual) ? `Запрошена: ${value}. CLI: ${actual}.` : ''
   const isDefault = !value
-  const details = [choiceHint || (id && id !== current && id), id && modelLoad(shownEntry, Math.max(now, Date.now())).text].filter(Boolean).join(' · ')
+  const details = [choiceHint || (id && id !== visibleName && id), id && modelLoad(shownEntry, Math.max(now, Date.now())).text].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -143,15 +144,15 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         className={variant === 'field' ? 'select-trigger model-trigger' : 'model-chip'}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={`${label}: ${current}`}
+        aria-label={`${label}: ${visibleName}`}
         aria-description={details}
-        data-tip={open || variant === 'field' ? undefined : [`${label}: ${current}`, isDefault && id && (actual ? 'сообщила CLI' : 'по умолчанию'), details].filter(Boolean).join(' · ')}
+        data-tip={open || variant === 'field' ? undefined : [`${label}: ${visibleName}`, isDefault && id && (actual ? 'сообщила CLI' : 'по умолчанию'), details].filter(Boolean).join(' · ')}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
         {id && <ModelLoadDot entry={shownEntry} />}
         <span className="select-value" data-default={isDefault || undefined}>
-          {variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current}
+          {visibleName}
         </span>
         <ChevronDown className="select-chev" aria-hidden />
       </button>

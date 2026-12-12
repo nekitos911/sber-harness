@@ -24,6 +24,7 @@ export interface Outgoing {
   cut?: boolean
   deliveryMode?: DeliveryMode
   intent?: UserMessageIntent
+  replyTo?: string
   force?: boolean
   error: string | null
   checking: boolean
@@ -116,7 +117,7 @@ async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>): Promise<DeliveryRe
 
 async function post(o: Outgoing) {
   const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
-    text: o.text, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
+    text: o.text, replyTo: o.replyTo, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
     ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
   }, requestOptions)
   observed(o, response)
@@ -157,8 +158,8 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
   }
 }
 
-export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent) {
-  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent, checking: true, error: null }
+export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent, replyTo?: string) {
+  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent, replyTo, checking: true, error: null }
   put([...list, o])
   window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
   return reconcile(o, false, true)

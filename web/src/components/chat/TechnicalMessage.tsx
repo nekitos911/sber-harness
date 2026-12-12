@@ -1,4 +1,5 @@
-import { Info, ListTree } from 'lucide-react'
+import { Info, ListTree, SquareTerminal } from 'lucide-react'
+import { Disclosure } from '../ui'
 import { Markdown } from '../Markdown'
 import { planNotice } from '../../lib/planNotice'
 
@@ -8,6 +9,11 @@ export function TechnicalMessage({ text, source, harness = false, tasks, context
   const plan = harness ? planNotice(text) : null
   const [first, ...more] = text.trim().split(/\r?\n/)
   const fold = (more.some(Boolean) || first.length > 200) && !contextCompactions
+  if (harness && first.startsWith('Фоновая команда')) {
+    return <Disclosure className="shell-notice" chevron="end" summary={<><SquareTerminal aria-hidden /><span>{first.replaceAll(String.fromCharCode(96), '')}</span></>}>
+      <Markdown text={more.join('\n')} />
+    </Disclosure>
+  }
   const taskNames = new Map(tasks?.filter(task => task.title && task.title !== task.id).map(task => [task.id, task.title]))
   const states = plan && [...new Set(plan.groups.map(group => group.state))]
   return <article className="technical-message" data-plan={!!plan || undefined} aria-label={plan ? 'Итог плана' : source}>

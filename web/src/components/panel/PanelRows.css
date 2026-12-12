@@ -1,0 +1,69 @@
+.files-tab .files-tools {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 9px;
+}
+
+.files-tools .files-search {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.files-tools .files-filter-active {
+  color: var(--signal);
+  background: var(--deck-3);
+}
+
+.files-tab .file-row[data-git], .scm .change-row[data-file-state] {
+  --file-color: var(--lamp-run);
+}
+
+.files-tab .file-row:is([data-git="?"], [data-git="A"]),
+.scm .change-row:is([data-file-state="?"], [data-file-state="A"]) {
+  --file-color: var(--lamp-done);
+}
+
+.files-tab .file-row:is([data-git="D"], [data-git="U"]),
+.scm .change-row:is([data-file-state="D"], [data-file-state="U"]) {
+  --file-color: var(--lamp-fail);
+}
+
+.files-tab .file-row[data-git="R"], .scm .change-row[data-file-state="R"] {
+  --file-color: var(--signal);
+}
+
+.files-tab .file-row[data-git] > svg:not(.chev),
+.scm .change-row[data-file-state] .change-icon,
+.scm .change-row[data-file-state] .gs,
+.files-tab .file-row[data-git] .gs {
+  color: var(--file-color);
+}
+
+.files-tab .file-row .gs-dot { background: var(--file-color); }
+.files-tab .file-row[data-git] .ellipsis.grow { color: var(--ink); }
+.files-tab .file-row:not(.file-hit-open) { height: 26px; }
+.files-tab .files-list .tree-note { line-height: 1.5; overflow-wrap: anywhere; }
+.files-tab .files-list .tree-note .link-btn { margin-inline-start: 6px; }
+
+.scm .change-list .change-row {
+  gap: 5px;
+  height: 27px;
+  padding-right: 8px;
+}
+
+.scm .scm-group > .change-list .change-row { padding-left: 12px; }
+.scm .change-row .change-icon { width: 15px; height: 15px; }
+.scm .change-row .change-name { font-weight: 500; }
+.scm .change-row .change-dir { color: var(--ink-3); font-size: 11.5px; }
+.scm .change-row .diff-stat { flex: none; font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scm .change-row .gs { margin-left: 2px; }
+.scm .commit-files .change-row .change-dir { margin-right: auto; }
+.scm .commit-files .change-row .change-name:has(+ .gs) { margin-right: auto; }
+.scm .change-row:focus-within { background: var(--deck-2); }
+
+/* Reserve space even when the global hover rule sets width to zero. */
+.scm .change-row .change-actions { flex: 0 0 24px; min-width: 24px; justify-content: center; }
+.scm .change-row .change-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.scm .change-list .scroll-more, .files-list .scroll-more, .scm-dirs .scroll-more { width: 100%; }

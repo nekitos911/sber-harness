@@ -17,21 +17,24 @@ type PickerProps = { title?: string; initial?: string | null; submitLabel?: stri
 /** Use the desktop window's own picker when its preload supports it. */
 export function FolderPicker(props: PickerProps) {
   const native = useStore((s) => s.desktop?.pickFolder)
+  const localPicker = useFeature('pick-folder') && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
   const [fallback, setFallback] = useState(false)
   const request = useRef<Promise<string | null> | null>(null)
   useEffect(() => {
-    if (!native || fallback) return
+    if ((!native && !localPicker) || fallback) return
     let mounted = true
-    const initial = props.initial?.trim()
-    request.current ??= Promise.resolve().then(() => native(initial && isAbsolutePath(initial) ? initial : undefined))
+
+    const initial = props.initial && isAbsolutePath(props.initial) ? props.initial.trim() : undefined
+    request.current ??= Promise.resolve().then(() => native ? native(initial)
+      : api<{ path: string | null }>('POST', '/fs/pick-folder', { initial, title: props.title }).then(r => r.path))
     request.current.then((path) => {
       if (!mounted) return
       if (path) props.onPick(path)
       else props.onClose()
     }, () => { if (mounted) setFallback(true) })
     return () => { mounted = false }
-  }, [native, fallback]) // eslint-disable-line react-hooks/exhaustive-deps
-  return !native || fallback ? <FolderBrowser {...props} /> : null
+  }, [native, localPicker, fallback]) // eslint-disable-line react-hooks/exhaustive-deps
+  return (!native && !localPicker) || fallback ? <FolderBrowser {...props} /> : null
 }
 
 function FolderBrowser({ title = 'Выбор папки', initial, submitLabel = 'Выбрать эту папку', onPick, onClose }: PickerProps) {

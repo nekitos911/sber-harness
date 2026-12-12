@@ -19,7 +19,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
   const { trackerOnStart } = tracker;
   const {
     planReleases, targetsOf, gitRepos, releasePatch, targetNotes, askRelease, startReleaseTask,
-    releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets,
+    releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets, inspectTargets,
   } = registerReleaseRoutes({ route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, existingTask, trackerOnStart });
 
   const workScope = (body) => {
@@ -36,6 +36,9 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
   async function handoff({ body, initial, confirmed }) {
     check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?' });
     notGarbled(body.input, body.notes);
+    if (body.requestId != null && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(body.requestId))) {
+      fail(400, 'Некорректный идентификатор запроса');
+    }
     const explicit = targetsOf(body.targets); // the UI's chips override what the text says
     const input = body.input.trim() || fail(400, 'нужен текст или ссылка на задачу');
     if ('taskIds' in body) {
@@ -88,7 +91,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         return { prompt: original, agent, taskKey: null, location };
       }
       if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, model: body.model, userRequest: true }, workScope(body))), task: null };
+        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, userRequest: true }, workScope(body))), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
       const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model,
@@ -157,7 +160,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
     if (atRoot && !fullTaskCommand(input)) {
       return { ...(await routing.open(root, original,
-        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink, userRequest: true }, scope)),
+        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope)),
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
@@ -319,6 +322,6 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
 
   return {
     existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
-    planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets,
+    planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets, inspectTargets,
   };
 }

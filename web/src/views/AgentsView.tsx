@@ -1,3 +1,4 @@
+import { MoreRows } from '../components/ScrollList'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, LayoutList, MessageSquarePlus, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
@@ -128,11 +129,8 @@ export function AgentsView() {
   const visible = archive ? matchingArchive : filter === 'all' ? all : matching.filter(r => inFilter(r, filter))
   const groups = groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
   const showImportant = filter === 'all' && !query.trim()
-  const offset = archive ? Math.min(more, Math.max(0, Math.ceil(visible.length / PAGE) - 1) * PAGE) : 0
-  let skip = offset
-  let remaining = archive ? PAGE : PAGE + more
+  let remaining = PAGE + more
   const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: g.rows.filter((r) => {
-    if (skip > 0) { skip--; return false }
     if (showImportant && (r.cat !== 'done' || r.review)) return true
     if (remaining <= 0) return false
     remaining--
@@ -145,21 +143,6 @@ export function AgentsView() {
 
   const reset = () => { setPicked(new Set()); setDetail(null); setMore(0) }
   const updateFilter = (f: Filter) => { setState({ agentsMode: f }); reset(); setSelecting(false) }
-  const goArchive = (next: number) => {
-    setMore(next); setDetail(null); setPicked(new Set())
-    requestAnimationFrame(() => {
-      const list = document.querySelector('.agents-view .ag-list')
-      list?.scrollTo(0, 0)
-      list?.querySelector<HTMLButtonElement>('.ag-name')?.focus({ preventScroll: true })
-    })
-  }
-  const revealMore = () => {
-    const ids = new Set(rendered.map((r) => r.s.id))
-    const first = groups.flatMap((g) => g.rows).find((r) => !ids.has(r.s.id))
-    setMore((n) => n + PAGE)
-    if (first) requestAnimationFrame(() => document.getElementById(`agent-title-${encodeURIComponent(first.s.id)}`)?.focus())
-  }
-
   function confirmArchive(ids: string[]) {
     openDialog({
       kind: 'confirm', title: 'Убрать выбранные работы в архив?', text: 'Работы и их завершённые чаты исчезнут из списка. Вернуть чаты можно из раздела «Архив».',
@@ -197,7 +180,8 @@ export function AgentsView() {
         </div>
         <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
           options={(Object.keys(GROUPS) as GroupBy[]).map((g) => ({ value: g, label: GROUPS[g] }))} />
-        <button type="button" className="btn ag-new" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus aria-hidden />Новый чат…</button>
+        {(visible.length > 0 || filter !== 'all' || !!query.trim()) &&
+          <button type="button" className="btn ag-new" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus aria-hidden />Новый чат…</button>}
       </header>
 
       <span className="sr-only" role="status" aria-atomic="true">{loaded && `Работ в разделе «${FILTER_LABEL[filter]}» по текущему фильтру: ${visible.length}`}</span>
@@ -241,7 +225,8 @@ export function AgentsView() {
           <h2>{query.trim() ? 'Ничего не найдено' : EMPTY[filter]}</h2>
           {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset(); searchRef.current?.focus() }}>Очистить поиск</button>
             : filter !== 'all' ? <button type="button" className="btn" onClick={() => { updateFilter('all'); searchRef.current?.focus() }}>Все работы</button>
-            : <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}>Новый чат…</button>}
+            : <><p>Здесь видно, кто занят, кто ждёт ответа и что уже готово.</p>
+              <button type="button" className="btn btn-primary" onClick={() => openDialog({ kind: 'chat' })}>Начать чат</button></>}
         </div>
       ) : (
         <div key={JSON.stringify([filter, query, group])} className="ag-list">
@@ -257,16 +242,7 @@ export function AgentsView() {
               </ul>
             </section>
           ))}
-          {archive && visible.length > PAGE && <nav className="ag-pagination" aria-label="Страницы архива">
-            <button type="button" className="btn btn-sm" disabled={!offset} onClick={() => goArchive(offset - PAGE)}>Предыдущая</button>
-            <span className="muted num" role="status">{offset + 1}–{offset + rendered.length} из {visible.length}</span>
-            <button type="button" className="btn btn-sm" disabled={offset + rendered.length >= visible.length} onClick={() => goArchive(offset + PAGE)}>Следующая</button>
-          </nav>}
-          {!archive && rendered.length < visible.length && (
-            <button type="button" className="btn btn-ghost ag-more" onClick={revealMore}>
-              Показать ещё {Math.min(PAGE, visible.length - rendered.length)} <span className="muted">из {visible.length - rendered.length}</span>
-            </button>
-          )}
+          {rendered.length < visible.length && <MoreRows onMore={() => setMore(n => n + PAGE)} />}
         </div>
       )}
     </div>
@@ -462,7 +438,7 @@ function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: L
         </li>
       )})}
     </ul>
-    {limit < nodes.length && <button type="button" className="btn btn-sm btn-ghost" onClick={() => setLimit((n) => n + TEAM_PAGE)}>Показать ещё {Math.min(TEAM_PAGE, nodes.length - limit)}</button>}
+    {limit < nodes.length && <MoreRows onMore={() => setLimit(n => n + TEAM_PAGE)} />}
   </>
 }
 

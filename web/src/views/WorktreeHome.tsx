@@ -1,20 +1,24 @@
 import { useMemo } from 'react'
+import { ScrollList } from '../components/ScrollList'
 import { HistoryList } from '../components/HistoryList'
-import { ClipboardCopy, Ellipsis, FolderOpen, FolderTree, GitBranch, GitCompareArrows, House, MessageSquare, MessageSquarePlus, SquareTerminal } from 'lucide-react'
+import { Copy, FolderOpen, FolderTree, GitBranch, GitCompareArrows, MessageSquarePlus, SquareTerminal } from 'lucide-react'
 import { openSession, openTask, sessionWorktree, showPanel, useFeature, useStore, wtKey } from '../store'
 import { basename, relTime, shortHash, statusLabel } from '../lib/format'
-import { newChat, newTerminal, workspaceFor } from '../lib/actions'
+import { newChat, newTerminal, sessionActionKey, workspaceFor } from '../lib/actions'
+import { useActionJob } from '../lib/jobs'
 import { useGit } from '../lib/git'
 import { useNow } from '../lib/useNow'
-import { listedChat, taskAttentionLabel, waitsForMe } from '../lib/pending'
+import { listedChat, questionsForMe, waitsForMe } from '../lib/pending'
 import { chatDisplayTitle } from '../lib/overview'
 import { StatusIcon, statusText } from '../components/bits'
 import { copy, openFolder } from '../components/WorktreeMenu'
-import { Button, Disclosure, MenuButton } from '../components/ui'
+import { Button, Disclosure, IconButton } from '../components/ui'
+import '../styles/worktree-home.css'
 
 /** A worktree with no open tabs: what lives here and the quick ways to start. */
 export function WorktreeHome({ cwd }: { cwd: string }) {
   const sessions = useStore((s) => s.sessions)
+  const agents = useStore((s) => s.agents)
   const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
   const worktrees = useStore((s) => s.worktrees)
@@ -34,7 +38,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
 
   const here = useMemo(() => {
     const paths = Object.values(worktrees).flatMap((list) => list.filter((w) => !w.orphan).map((w) => w.path))
-    return sessions.filter((s) => wtKey(sessionWorktree(s, paths)) === wtKey(cwd)).sort((a, b) => b.createdAt - a.createdAt)
+    return sessions.filter((s) => wtKey(sessionWorktree(s, paths)) === wtKey(cwd))
   }, [sessions, worktrees, cwd])
   const linked = useMemo(() => {
     const ids = new Set(here.map((s) => s.id))
@@ -53,120 +57,99 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
     }
     return sessions.filter((s) => !ids.has(s.id) && !s.archived && s.kind === 'chat' && !s.virtual
       && (by.has(s.id) || mine.some((t) => t.id === s.taskId) || (s.includeDirs ?? []).some((d) => wtKey(d) === p)))
-      .sort((x, y) => y.createdAt - x.createdAt)
   }, [sessions, tasks, here, p, wt])
 
   const where = { cwd, workspaceId: wsId }
-  const rank = (s: (typeof sessions)[number]) => waitsForMe(s) ? 0
-    : s.status === 'running' ? 1 : s.interrupted || s.status === 'error' ? 2 : 3
-  const next = [...here, ...elsewhere].filter((s) => listedChat(s) && (s.lastActivityAt > s.createdAt || rank(s) < 3))
-    .sort((a, b) => rank(a) - rank(b) || b.lastActivityAt - a.lastActivityAt)[0]
-  const nextTitle = next ? chatDisplayTitle(next.title || next.id, linked.find((t) => t.id === next.taskId)) : ''
-  const outside = next && elsewhere.some((s) => s.id === next.id)
+  const chatJob = useActionJob(sessionActionKey('chat', where))
+  const terminalJob = useActionJob(sessionActionKey('terminal', where))
+  const rows = useMemo(() => {
+    const byTask = new Map(linked.map(t => [t.id, t]))
+    const agentNames = new Map(agents.map(a => [a.id, a.label]))
+    const outside = new Set(elsewhere.map(s => s.id))
+    return [...here, ...elsewhere]
+      .filter(s => !s.continuityRootId && (listedChat(s) || (s.kind === 'terminal' && !s.archived && !s.system)))
+      .map(s => {
+        const terminal = s.kind === 'terminal'
+        const rank = waitsForMe(s) || questionsForMe(s) ? 0
+          : s.status === 'running' || s.executionQueued || s.startWait || s.bgShells?.length ? 1 : 2
+        const task = byTask.get(s.taskId ?? '')
+        const label = s.title?.trim()
+        const autoTitle = !label || label === s.agent || label === agentNames.get(s.agent)
+        const fallback = terminal ? 'Терминал' : task?.title || 'Чат без названия'
+        const title = autoTitle ? fallback : chatDisplayTitle(label, task)
+        return { s, title, rank, terminal, outside: outside.has(s.id), status: statusText(s) }
+      })
+      .sort((a, b) => a.rank - b.rank || b.s.lastActivityAt - a.s.lastActivityAt)
+  }, [here, elsewhere, linked, agents])
+  const visibleIds = useMemo(() => new Set(rows.map(({ s }) => s.id)), [rows])
+  const origin = !main && !wt?.orphan && createdFrom
+  const name = ws?.name ?? basename(cwd)
 
   return (
-    <div className="wt-home">
+    <div className="wt-home" key={p}>
       <header className="wt-home-head">
-        {main ? <House aria-hidden /> : <GitBranch aria-hidden />}
-        <div>
-          <h1>{ws?.name ?? basename(cwd)}</h1>
-          {branch && <p className="wt-home-branch mono ellipsis" data-tip={branch}><GitBranch aria-hidden /><span className="ellipsis">{branch}</span></p>}
+        <div className="wt-home-title">
+          <h1>{name}</h1>
+          {branch && <span className="wt-home-branch mono" data-tip={branch}>
+            <GitBranch aria-hidden /><span className="ellipsis">{branch}</span>
+          </span>}
+        </div>
+        <Button variant="primary" icon={<MessageSquarePlus />} busy={!!chatJob && !chatJob.error}
+          disabled={!!chatJob} onClick={() => void newChat(where)}>Новый чат</Button>
+        <div className="wt-home-location">
+          <button type="button" className="wt-home-path mono" aria-label={`Копировать путь ${cwd}`}
+            data-tip={`Копировать путь\n${cwd}`} onClick={() => copy(cwd, 'путь')}>
+            <span className="ellipsis">{cwd}</span><Copy aria-hidden />
+          </button>
+          {openOn && <IconButton size="sm" label="Открыть в проводнике" icon={<FolderOpen />} onClick={() => openFolder(cwd)} />}
+        </div>
+        {origin && <p className="wt-home-origin">Создано из <code>{origin.ref.replace(/^refs\/(heads|remotes|tags)\//, '')}</code>
+          {' · '}<code tabIndex={0} data-tip={origin.commit}>{shortHash(origin.commit)}</code></p>}
+        <div className="wt-home-actions">
+          <Button size="sm" variant="ghost" icon={<SquareTerminal />} disabled={!!terminalJob}
+            busy={!!terminalJob && !terminalJob.error} onClick={() => void newTerminal(where)}>Терминал</Button>
+          <Button size="sm" variant="ghost" icon={<FolderTree />} onClick={() => showPanel('files')}>Файлы</Button>
+          <Button size="sm" variant="ghost" icon={<GitCompareArrows />} onClick={() => showPanel('changes')}>
+            Изменения{changed > 0 && <span className="num">{changed}</span>}
+          </Button>
         </div>
       </header>
 
-      {next && <p className="wt-home-next" data-tip={nextTitle}>
-        <strong className="ellipsis">{nextTitle}</strong>
-        <span className="muted">{outside ? (next.role === 'coordinator' ? 'Координатор в общей папке' : 'Чат в другой папке') : statusText(next)}</span>
-      </p>}
-      <div className="wt-home-actions">
-        <Button variant="primary" icon={next ? <MessageSquare /> : <MessageSquarePlus />} onClick={() => next ? openSession(next.id) : void newChat(where)}>
-          {next && waitsForMe(next) ? taskAttentionLabel(next) : next ? 'Продолжить работу' : 'Новый чат'}
-        </Button>
-        <Button variant="ghost" icon={<GitCompareArrows />} onClick={() => showPanel('changes')}>
-          Изменения{changed > 0 && <span className="count num">{changed}</span>}
-        </Button>
-        <Button variant="ghost" icon={<FolderTree />} onClick={() => showPanel('files')}>Файлы</Button>
-        <Button variant="ghost" icon={<SquareTerminal />} onClick={() => void newTerminal(where)}>Терминал</Button>
-        <MenuButton label="Действия с рабочей папкой" icon={<Ellipsis />} align="right" items={[
-          ...(next ? [{ label: 'Начать новый чат', icon: <MessageSquarePlus />, onSelect: () => void newChat(where) }] : []),
-          ...(openOn ? [{ label: 'Открыть в проводнике', icon: <FolderOpen />, onSelect: () => openFolder(cwd) }] : []),
-          { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(cwd, 'путь') },
-        ]} />
-      </div>
-
-      {elsewhere.length > 0 && (
-        <section className="wt-home-section">
-          <h2>Работа из других папок</h2>
-          <ul>
-            {elsewhere.map((s) => (
-              <li key={s.id}>
-                <button type="button" className="wt-home-row" onClick={() => openSession(s.id)} data-tip={`Работает с этим деревом из ${s.cwd}`}>
-                  <StatusIcon session={s} />
-                  <span className="ellipsis grow">{s.title || s.id}</span>
-                  <span className="muted wt-home-row-meta">{s.role === 'coordinator' ? 'координатор' : basename(s.cwd)}</span>
-                  <span className="muted num">{relTime(s.lastActivityAt, now)}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {here.length > 0 && (
-        <section className="wt-home-section">
-          <Disclosure defaultOpen={here.length <= 5} summary={<h2>Чаты и терминалы <span className="num">{here.length}</span></h2>}>
-            <ul>
-              {here.map((s) => (
-                <li key={s.id}>
-                  <button type="button" className="wt-home-row" onClick={() => openSession(s.id)}>
-                    {s.kind === 'terminal' ? <SquareTerminal className="st" aria-label="терминал" /> : <StatusIcon session={s} />}
-                    <span className="ellipsis grow">{s.title || s.id}</span>
-                    <span className="mono muted wt-home-row-meta">{s.kind === 'terminal' ? 'shell' : s.model ?? s.agent}</span>
-                    <span className="muted num">{relTime(s.lastActivityAt, now)}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </Disclosure>
-        </section>
-      )}
-
-
-      {linked.length > 0 && (
-        <section className="wt-home-section">
-          <h2>Задачи</h2>
-          <ul>
-            {linked.map((t) => (
-              <li key={t.id}>
-                <button type="button" className="wt-home-row" onClick={() => openTask(t.id)}>
-                  <span className="mono muted">{t.externalId ?? t.id}</span>
-                  <span className="ellipsis grow">{t.title}</span>
-                  <span className="muted">{statusLabel(t.status)}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      <section className="wt-home-section wt-home-details">
-        <Disclosure summary={<h2>Путь к папке</h2>}>
-          <div className="wt-home-path mono">{cwd}</div>
-        </Disclosure>
-        {wt && !main && !wt.orphan && <Disclosure summary={<h2>Исходная точка рабочего дерева</h2>}>
-          <div className="wt-home-path">
-            {createdFrom ? <>
-              <code>{createdFrom.ref.replace(/^refs\/(heads|remotes|tags)\//, '')}</code>
-              {' · '}<code tabIndex={0} data-tip={createdFrom.commit}>{shortHash(createdFrom.commit)}</code>
-            </> : 'Исходная ветка не записана.'}
-          </div>
-        </Disclosure>}
-        {historyOn && <Disclosure summary={<h2>История GigaCode</h2>}><HistoryList cwd={cwd} /></Disclosure>}
+      <section className="wt-home-section">
+        <h2>Чаты и терминалы <span className="num">{rows.length}</span></h2>
+        {rows.length ? <ScrollList items={rows}
+          search={rows.length > 12 ? { label: 'Поиск по чатам и терминалам', text: r => `${r.title} ${r.status} ${r.s.cwd}` } : undefined}
+          render={({ s, title, terminal, outside, status }) => (
+            <button type="button" key={s.id} className="wt-home-row" onClick={() => openSession(s.id)}
+              data-tip={outside ? `${title}\nЧат из папки ${s.cwd}` : title} data-tip-trunc={outside ? undefined : true}>
+              {terminal ? <SquareTerminal className="st" aria-label="Терминал" /> : <span aria-hidden><StatusIcon session={s} /></span>}
+              <span className="wt-home-subject">
+                <span className="ellipsis">{title}</span>
+                {outside && <span className="wt-home-source ellipsis">Из {basename(s.cwd)}</span>}
+              </span>
+              <span className="wt-home-state">{status}</span>
+              <span className="wt-home-time num">{relTime(s.lastActivityAt, now)}</span>
+            </button>
+          )} /> : <p className="wt-home-empty">В этой папке пока нет чатов и терминалов.</p>}
       </section>
 
-      {here.length === 0 && linked.length === 0 && elsewhere.length === 0 && (
-        <p className="muted wt-home-note">В этой ветке пока нет переписки.</p>
-      )}
+      {linked.length > 0 && <section className="wt-home-section">
+        <h2>Задачи <span className="num">{linked.length}</span></h2>
+        <ScrollList items={linked}
+          search={linked.length > 12 ? { label: 'Поиск по задачам', text: t => `${t.externalId ?? t.id} ${t.title}` } : undefined}
+          render={t => (
+            <button type="button" key={t.id} className="wt-home-row wt-home-task" onClick={() => openTask(t.id)}
+              data-tip={`${t.externalId ?? t.id} · ${t.title}`}>
+              <span className="mono ellipsis">{t.externalId ?? t.id}</span>
+              <span className="wt-home-subject ellipsis">{t.title}</span>
+              <span className="wt-home-state">{statusLabel(t.status)}</span>
+            </button>
+          )} />
+      </section>}
+
+      {historyOn && <Disclosure className="wt-home-history" summary="История GigaCode">
+        <HistoryList cwd={cwd} excludeSessions={visibleIds} />
+      </Disclosure>}
     </div>
   )
 }

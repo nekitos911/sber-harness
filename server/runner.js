@@ -58,7 +58,8 @@ export function resolveCommand(command, env = process.env) {
   if (command === 'node') return { file: process.execPath, args: [] };
   const found = locate(command, env);
   if (!found) {
-    throw new Error(`Команда «${command}» не найдена в PATH. Укажите "command" в harness.config.json абсолютным путём или массивом argv, например ["node", "C:/path/to/cli.js"].`);
+    throw Object.assign(new Error(`Команда «${command}» не найдена в PATH. Укажите "command" в harness.config.json абсолютным путём или массивом argv, например ["node", "C:/path/to/cli.js"].`),
+      { errorCode: 'AGENT_EXECUTABLE_NOT_FOUND' });
   }
   if (!isWin) return { file: found, args: [] };
   const ext = path.extname(found).toLowerCase();
@@ -94,7 +95,11 @@ export function spawnOptions(o = {}, { group = false, platform = process.platfor
 export function killTree(pid) {
   if (!pid) return;
   if (isWin) {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], spawnOptions(), () => {});
+    // A project may intentionally launch with a minimal PATH. Resolve the Windows tool
+    // under SystemRoot, never relative to the project or the agent's tool directories.
+    const system = process.env.SystemRoot || process.env.windir;
+    const taskkill = system && path.isAbsolute(system) ? path.join(system, 'System32', 'taskkill.exe') : 'taskkill.exe';
+    execFile(taskkill, ['/PID', String(pid), '/T', '/F'], spawnOptions(), () => {});
     return;
   }
   // the child leads its own process group (detached: true): a polite SIGTERM first, SIGKILL after 3 s
@@ -351,13 +356,14 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
       const args = [...pre, ...launcher.buildArgs(ctx)];
       log.write(`\n=== ${new Date().toISOString()} ${shortArg(file)} ${args.map(shortArg).join(' ')}\n`);
       const out = fs.openSync(outFile, 'w');
-      const err = fs.openSync(errFile, 'w');
+      let err;
       try {
+        err = fs.openSync(errFile, 'w');
         // files instead of pipes + detached: the turn outlives a harness restart
         child = spawn(file, args, spawnOptions({ cwd, env, stdio: ['ignore', out, err] }, { group: true }));
       } finally {
         fs.closeSync(out);
-        fs.closeSync(err);
+        if (err !== undefined) fs.closeSync(err);
       }
       child.unref();
       pid = child.pid ?? null;
@@ -490,6 +496,7 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
     };
     if (child) {
       child.on('error', (e) => {
+        if (!child.pid && e.code === 'ENOENT' && fs.existsSync(cwd)) res.errorCode = 'AGENT_EXECUTABLE_NOT_FOUND';
         res.error = e.code === 'ENOENT' ? `Не удалось запустить агента: ${e.message}` : e.message;
         if (!child.pid) finish();
       });

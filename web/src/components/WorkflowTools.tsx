@@ -109,27 +109,25 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
     apply: 'apply-change', validate: 'validate-change', verify: 'verify-change' }
   const found = stages.filter(stage => result?.resources?.[stage]).length
   const loaded = useStore(st => st.loaded)
-  const harnessLabel = skill === 'installed' ? 'установлен' : skill === 'missing' ? 'нет навыка оркестрации' : skill === 'different' ? 'другая версия' : 'нет данных'
+  const harnessLabel = skill === 'installed' ? 'Harness' : skill === 'missing' ? 'Навык оркестрации не установлен'
+    : skill === 'different' ? 'Harness · другая версия' : 'Harness · нет данных'
   const opsxLabel = result ? catalog.length ? found + '/' + stages.length : reported.length ? 'сообщено CLI' : 'не найден'
     : error ? 'ошибка проверки' : canCheck ? 'проверяем…' : 'нет данных'
   const pending = connected && (!loaded || (agent && !skill && !result && canCheck && !error && meta === undefined))
   const common = !connected ? 'Нет связи' : pending ? 'Проверяем…' : !agent ? 'Нужен профиль GigaCode'
     : !skill && !result ? error ? 'Ошибка проверки' : 'Нет данных' : null
-  const description = common ? 'Harness и OPSX · ' + common : 'Harness ' + harnessLabel + ', OPSX ' + opsxLabel
+  const heading = common ? 'Harness и OPSX' : harnessLabel
+  const detail = common ?? 'OPSX ' + opsxLabel
+  const description = heading + ' ' + detail
   const warning = connected && (skill === 'missing' || skill === 'different' || result && !catalog.length && !reported.length)
   return <>
     <button type="button" ref={anchor} className="sb-mcp sb-skills" data-bad={warning || undefined}
       aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки и команды: ' + description}
       title={description}
       onClick={() => setOpen(v => !v)}>
-      {common ? <>
-        {pending ? <LoaderCircle className="spinner" aria-hidden /> : <BookOpen aria-hidden />}
-        <span>Harness и OPSX</span><span className="sb-skills-detail">{common}</span>
-      </> : <>
-        {warning ? <TriangleAlert className="sb-service-warning" aria-hidden /> : skill === 'installed' ? <Check aria-hidden /> : <BookOpen aria-hidden />}
-        <span>Harness{skill === 'installed' ? '' : ' · ' + harnessLabel}</span>
-        <span className="sb-skills-detail">OPSX {opsxLabel}</span>
-      </>}
+      {pending ? <LoaderCircle className="spinner" aria-hidden /> : !common && warning ? <TriangleAlert className="sb-service-warning" aria-hidden />
+        : !common && skill === 'installed' ? <Check aria-hidden /> : <BookOpen aria-hidden />}
+      <span>{heading}</span>{' '}<span className="sb-skills-detail">{detail}</span>
     </button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки и команды" className="sb-mcp-pop sb-skills-pop">
       <div className="sb-mcp-head"><strong>Навыки и команды</strong>
@@ -137,7 +135,7 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
       {!connected ? <p role="status">Нет связи с Harness.</p> : !agent ? <p role="status">В этой области нет профиля GigaCode.</p> : <>
         <HarnessSkillInstall id={agent} />
         <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
-          <div className="sb-workflow-tools-head"><strong>OpenSpec (OPSX)</strong>
+          <div className="sb-workflow-tools-head"><strong>Работа со спецификациями (OPSX)</strong>
             <IconButton label="Проверить навыки и команды снова" icon={<RefreshCw />} onClick={refresh} /></div>
           {result && <p className="spec-catalog-scope">{result.scopeLabel}</p>}
           {!canCheck ? <p role="status">Проверка OPSX недоступна на этом сервере.</p>

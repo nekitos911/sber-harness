@@ -1,6 +1,7 @@
 import { Bug, ListTodo, FilePenLine, GitCompareArrows, ListChecks, Search } from 'lucide-react'
 
 const EXAMPLES = [
+  { icon: GitCompareArrows, label: 'Сравнить требования', hint: 'Укажите два файла через @', text: 'Сравни требования в этих двух файлах. Перечисли расхождения и вопросы к заказчику. ' },
   { icon: Search, label: 'Найти в коде', hint: 'Логика и связи сервисов', text: 'Найди в коде ' },
   { icon: ListChecks, label: 'Задача', hint: 'Реализовать задачу по ссылке или описанию', text: 'Реализуй задачу ' },
   { icon: Bug, label: 'Исправить баг', hint: 'По ссылке на баг', text: 'Поправь баг ' },

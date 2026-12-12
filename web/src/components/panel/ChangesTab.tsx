@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
-import { ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { Check, ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
 import { api, qs } from '../../api'
-import { getState, openDialog, openTab, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
+import { getState, openDialog, openTab, showPanel, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
 import { normPath, plural, relTime, shortHash } from '../../lib/format'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { gsLetter, refreshGit, splitPath, useGit, useGitWatch } from '../../lib/git'
@@ -19,6 +19,7 @@ import { BranchPicker } from '../pickers/BranchPicker'
 import { copy, openFile, openFolder, REVEAL } from '../WorktreeMenu'
 import { changedFolders } from '../../lib/changedFolders'
 import { flowState } from '../../lib/flow'
+import { PanelRows } from './PanelRows'
 import { TeamTrees } from './TeamTrees'
 import { CommitScope, type CommitPreview } from './CommitScope'
 
@@ -51,6 +52,8 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const now = useNow()
   const pr = usePr(prEnabled && prSupported ? cwd : null)
   const [suggest, setSuggest] = useState<GitSuggest | null>(null)
+  const [logRetry, setLogRetry] = useState(0)
+  const [logError, setLogError] = useState(false)
   const [log, setLog] = useState<GitCommit[] | null>(null)
   const draftKey = `commit:${normPath(cwd)}`
   const [saved] = useState(() => loadDraft<{ title: string; body: string }>(draftKey)) // typed before a reload
@@ -70,11 +73,11 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const moreRef = useRef<HTMLButtonElement>(null)
   const splitRef = useRef<HTMLButtonElement>(null)
   const commitsKey = `commits:open:${normPath(cwd)}`
-  const [commitsOpen, setCommitsOpenState] = useState(() => loadDraft<boolean>(commitsKey) ?? false)
-  const setCommitsOpen = (v: boolean) => { setCommitsOpenState(v); saveDraft(commitsKey, v || null) }
+  const [commitsOpen, setCommitsOpenState] = useState(() => loadDraft<boolean>(commitsKey) ?? true)
+  const setCommitsOpen = (v: boolean) => { setCommitsOpenState(v); saveDraft(commitsKey, v) }
 
   const status = git?.status ?? null
-  const filesSig = status?.files.map((f) => f.status + f.path).join('|') ?? ''
+  const filesSig = useMemo(() => status?.files.map((f) => f.status + f.path).join('|') ?? '', [status])
   const branch = status?.branch
   const ready = !!status
 
@@ -87,15 +90,29 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       setSuggest({ ...s, branch: s.branch ?? branch ?? null })
       if (!touched.current && !generated.current) setMsg(join(s.commit))
     }, () => undefined)
-    api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => undefined)
+    setLogError(false)
+    api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => { if (live) setLogError(true) })
     return () => { live = false }
-  }, [cwd, filesSig, branch, ready])
+  }, [cwd, filesSig, branch, ready, logRetry])
 
   // The change set: sorted paths with their status and the diff stat. The ✨ message belongs to one change set.
-  const commitFiles = status?.files.filter((f) => !f.service) ?? []
-  const statSig = commitFiles.map((f) => `${f.status}${f.path}:${f.added}/${f.removed}`).sort().join('|')
+  const { files, service, staged, unstaged, statSig } = useMemo(() => {
+    const fallback = new Map(git?.files?.map(f => [f.path, f]))
+    const all = (status?.files ?? []).map(f => {
+      const diff = fallback.get(f.path)
+      if (!diff) return f
+      return { ...f, added: f.added === undefined ? diff.added : f.added, removed: f.removed === undefined ? diff.removed : f.removed }
+    })
+    const files = all.filter(f => !f.service).sort((a, b) => pathOrder.compare(a.path, b.path))
+    return {
+      files, service: all.filter(f => f.service),
+      staged: stageOn ? files.filter(f => f.staged) : [],
+      unstaged: stageOn ? files.filter(f => !f.staged) : files,
+      statSig: files.map(f => `${f.status}${f.path}:${f.added}/${f.removed}`).join('|'),
+    }
+  }, [status, git?.files, stageOn])
   const changeSig = `${normPath(cwd)}|${statSig}|${status?.totals?.added}/${status?.totals?.removed}`
-  const hasChanges = commitFiles.length > 0
+  const hasChanges = files.length > 0
   // a message the agent wrote is kept for its change set: coming back to the panel shows it instead of the template
   const generatedSig = useRef<string | null>(null)
   useEffect(() => {
@@ -135,11 +152,6 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     setMsg('')
   }
 
-  const files = commitFiles.sort((a, b) => pathOrder.compare(a.path, b.path))
-  const service = status.files.filter((f) => f.service)
-  // staging: only when the server reports it (GitFile.staged) and can change it (feature git-stage); else commit-all
-  const staged = stageOn ? files.filter((f) => f.staged) : []
-  const unstaged = stageOn ? files.filter((f) => !f.staged) : files
   const { title } = split(msg)
   const via = currentVia()
 
@@ -253,6 +265,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   ]
   const q = query?.trim().toLowerCase() ?? ''
   const match = (f: GitFile) => !q || f.path.toLowerCase().includes(q)
+  const partial = files.some(f => f.x === '?' && f.added == null)
   const totals = status.totals
   const visibleService = service.filter(match)
   const taskKey = suggest?.taskId ? suggest.key ?? suggest.taskId : null
@@ -271,7 +284,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           <GitBranch aria-hidden /><span className="mono ellipsis">{branch ?? 'нет ветки'}</span><ChevronDown aria-hidden />
         </BranchPicker>}
         {!hasChanges && totals && (totals.added > 0 || totals.removed > 0) && (
-          <LineCounts added={totals.added} removed={totals.removed} />
+          <LineCounts partial={partial} added={totals.added} removed={totals.removed} />
         )}
       </div>}
       {status.upstream && (
@@ -311,13 +324,17 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       {showPrimary && blockedReason && <p className="scm-disabled-reason" role="status">{blockedReason}</p>}
       <AgentGitLine cwd={cwd} />
       <div className="scm-list-view" role="group" aria-label="Действия со списком файлов">
+        {!files.length && <span className="scm-summary">
+          {!service.length && log?.length !== 0 && <Check aria-hidden />}
+          {service.length ? 'Только исключённые файлы' : log?.length === 0 && !logError ? 'Новый репозиторий' : 'Нет изменений'}
+        </span>}
         {files.length > 0 && <Segmented size="sm" label="Вид изменённых файлов" value={byFolder ? 'folders' : 'list'} options={[
           { value: 'list', label: <><List aria-hidden /><span className="sr-only">Список</span></>, hint: 'Список' },
           { value: 'folders', label: <><ListTree aria-hidden /><span className="sr-only">По папкам</span></>, hint: 'По папкам' },
         ]} onChange={(v) => { setByFolder(v === 'folders'); saveDraft(groupModeKey, v === 'folders' ? true : null) }} />}
-        {hasChanges && totals && <LineCounts added={totals.added} removed={totals.removed} />}
+        {hasChanges && totals && <LineCounts partial={partial} added={totals.added} removed={totals.removed} />}
         <span className="grow" />
-        <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>
+        {(hasChanges || query !== null) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
         <button ref={moreRef} type="button" className="icon-btn icon-btn-sm" aria-label="Ещё" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis /></button>
         <Menu anchor={moreRef} open={menu === 'more'} onClose={() => setMenu(null)} items={moreItems} label="Изменения" placement="bottom-end" />
       </div>
@@ -326,13 +343,16 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         <input className="input scm-search" autoFocus placeholder="Найти файл" aria-label="Найти в изменённых файлах" value={query}
           onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setQuery(null)} />
       )}
-      {files.length === 0 && <p className="muted scm-clean">{service.length ? 'Нет изменений для коммита.' : 'Рабочая копия чистая.'}</p>}
+      {!status.files.length && log?.length === 0 && !logError && <div className="scm-first">
+        <p>Добавьте файл в папку проекта, чтобы создать первый коммит.</p>
+        {!inline && <Button size="sm" icon={<FolderOpen />} onClick={() => showPanel('files')}>Открыть файлы</Button>}
+      </div>}
       {staged.length > 0 && (
-        <FileGroup label="Проиндексировано" files={staged.filter(match)} total={staged.length} groupedByFolder={byFolder && !q} cwd={cwd} git={git} staged stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Проиндексировано" files={q ? staged.filter(match) : staged} total={staged.length} groupedByFolder={byFolder && !q} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
           onAll={() => void stage('all', false)} onStage={(f) => void stage([f.path], false)} onDiscard={discard} />
       )}
       {unstaged.length > 0 && (
-        <FileGroup label="Изменения" files={unstaged.filter(match)} total={unstaged.length} groupedByFolder={byFolder && !q} cwd={cwd} git={git} stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Изменения" files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} groupedByFolder={byFolder && !q} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
           onAll={() => void stage('all', true)} onStage={(f) => void stage([f.path], true)} onDiscard={discard} onDiscardAll={() => discardAll(unstaged)} />
       )}
       {(showExcluded || q) && visibleService.length > 0 && (
@@ -340,20 +360,20 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           actions={stageOn && <MenuButton className="icon-btn-sm" label="Действия с исключёнными файлами" icon={<Ellipsis />} placement="bottom-end"
             items={[{ label: visibleService.every(isNewFile) ? 'Удалить новые файлы…' : 'Сбросить изменения в файлах…', danger: true, disabled: gitBlocked, onSelect: () => discardAll(visibleService, true) }]} />}>
           <p className="muted scm-clean">Файлы исключены правилом <code>git.excludeFromCommit</code>.</p>
-          <ul className="change-list">{visibleService.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} stageOn={stageOn} blocked={gitBlocked} onDiscard={() => discard(f)} />)}</ul>
+          <ul className="change-list"><PanelRows list items={visibleService}>{(f) => <ChangeRow key={f.path} cwd={cwd} f={f} stageOn={stageOn} blocked={gitBlocked} onDiscard={() => discard(f)} />}</PanelRows></ul>
         </Disclosure>
       )}
 
-      <section className="scm-group">
+      {logError ? <p role="status" className="scm-clean">Не удалось загрузить коммиты. <button className="link-btn" type="button" onClick={() => setLogRetry(v => v + 1)}>Повторить</button></p> : log?.length !== 0 && <section className="scm-group">
         <button type="button" className="scm-group-head" aria-expanded={commitsOpen} onClick={() => setCommitsOpen(!commitsOpen)}>
-          <ChevronRight className="chev" aria-hidden />Коммиты{log && <span className="num muted">{log.length}</span>}
+          <ChevronRight className="chev" aria-hidden />Последние коммиты{log && <span className="num muted">{log.length}</span>}
         </button>
-        {commitsOpen && (log === null ? <Skeleton rows={3} /> : log.length === 0 ? <p className="muted">Коммитов пока нет.</p> : (
+        {commitsOpen && (log === null ? <Skeleton rows={3} /> : (
           <div>
             {log.map((c) => <CommitRow key={c.hash} cwd={cwd} c={c} now={now} />)}
           </div>
         ))}
-      </section>
+      </section>}
     </div>
   )
 }
@@ -381,13 +401,13 @@ function CommitRow({ cwd, c, now }: { cwd: string; c: GitCommit; now: number }) 
       {open && (files === null ? <Skeleton rows={2} /> : files === 'error' ? <p className="muted commit-files">Не удалось получить изменения коммита.</p> : (
         <div className="commit-files">
           <ul className="change-list">
-            {files.map((f) => {
+            <PanelRows list items={files}>{(f) => {
               const { dir, name } = splitPath(f.path)
               const Icon = iconOf(f.path)
               const s = DIFF_LETTER[f.status]
               return (
                 <li key={f.path} className="change">
-                  <div className="change-row" role="button" tabIndex={0} data-tip={`${f.path}: ${STATUS_LABEL[s]}`} data-tip-trunc
+                  <div className="change-row" data-file-state={s} role="button" tabIndex={0} data-tip={`${f.path}: ${STATUS_LABEL[s]}`} data-tip-trunc
                     onClick={() => openTab({ kind: 'diff', cwd, path: f.path, rev: c.hash })}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTab({ kind: 'diff', cwd, path: f.path, rev: c.hash }) } }}>
                     <Icon className="change-icon" aria-hidden />
@@ -398,7 +418,7 @@ function CommitRow({ cwd, c, now }: { cwd: string; c: GitCommit; now: number }) 
                   </div>
                 </li>
               )
-            })}
+            }}</PanelRows>
           </ul>
           <button type="button" className="commit-all" onClick={() => openTab({ kind: 'diff', cwd, path: null, rev: c.hash })}><FileDiff aria-hidden />Все изменения коммита</button>
         </div>
@@ -416,17 +436,15 @@ function saveVia(v: GitVia) {
   })
 }
 
-type GitData = ReturnType<typeof useGit>
-
 /** «ПРОИНДЕКСИРОВАНО n» / «ИЗМЕНЕНИЯ n»: collapsible, «＋/− всё» and «Просмотреть всё» in the header. */
-function FileGroup({ label, files, total, groupedByFolder, cwd, git, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
-  label: string; files: GitFile[]; total: number; groupedByFolder: boolean; cwd: string; git: GitData; staged?: boolean; stageOn: boolean; blocked: boolean
+function FileGroup({ label, files, total, groupedByFolder, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+  label: string; files: GitFile[]; total: number; groupedByFolder: boolean; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
   onAll: () => void; onStage: (f: GitFile) => void; onDiscard: (f: GitFile) => void; onDiscardAll?: () => void
 }) {
   const [open, setOpen] = useState(true)
   const folderKey = `scm-folders:${normPath(cwd)}:${staged ? 'staged' : 'unstaged'}`
   const [expanded, setExpanded] = useState(() => loadDraft<string[]>(folderKey) ?? [])
-  const grouped = groupedByFolder ? changedFolders(files) : null
+  const grouped = useMemo(() => groupedByFolder ? changedFolders(files) : null, [groupedByFolder, files])
   const toggleFolder = (dir: string) => {
     const next = expanded.includes(dir) ? expanded.filter((d) => d !== dir) : [...expanded, dir]
     setExpanded(next)
@@ -434,8 +452,8 @@ function FileGroup({ label, files, total, groupedByFolder, cwd, git, staged = fa
   }
   const rows = (items: GitFile[], showDir: boolean) => (
     <ul className="change-list">
-      {items.map((f) => <ChangeRow key={f.path} cwd={cwd} f={f} git={git} staged={staged} stageOn={stageOn} blocked={blocked} showDir={showDir}
-        onStage={() => onStage(f)} onDiscard={() => onDiscard(f)} />)}
+      <PanelRows list items={items}>{(f) => <ChangeRow key={f.path} cwd={cwd} f={f} staged={staged} stageOn={stageOn} blocked={blocked} showDir={showDir}
+        onStage={() => onStage(f)} onDiscard={() => onDiscard(f)} />}</PanelRows>
     </ul>
   )
   return (
@@ -451,7 +469,7 @@ function FileGroup({ label, files, total, groupedByFolder, cwd, git, staged = fa
         </span>
       </div>
       {open && (!files.length ? <p className="muted scm-clean">Файлы не найдены.</p> : grouped ? <ul className="scm-dirs">
-        {grouped.map(({ dir, label, files }) => {
+        <PanelRows list items={grouped}>{({ dir, label, files }) => {
           const unfolded = expanded.includes(dir)
           return <li key={dir}>
             <button type="button" className="scm-dir-trigger" aria-expanded={unfolded} aria-label={`${dir || label}: файлов ${files.length}`}
@@ -461,7 +479,7 @@ function FileGroup({ label, files, total, groupedByFolder, cwd, git, staged = fa
             </button>
             {unfolded && rows(files, false)}
           </li>
-        })}
+        }}</PanelRows>
       </ul> : rows(files, true))}
     </section>
   )
@@ -481,20 +499,19 @@ function ChangeName({ name }: { name: string }) {
   return <span className="change-name" title={name}><span>{ending ? name.slice(0, -ending.length) : name}</span>{ending && <span>{ending}</span>}</span>
 }
 
-function LineCounts({ added, removed }: { added?: number | null; removed?: number | null }) {
-  if (!added && !removed) return null
-  return <span className="diff-stat num">
-    {!!added && <span className="add">+{added}</span>}
+function LineCounts({ added, removed, partial }: { partial?: boolean; added?: number | null; removed?: number | null }) {
+  if (!added && !removed && !partial) return null
+  return <span className="diff-stat num" data-tip={partial ? 'Часть новых файлов не подсчитана. Показан минимум добавленных строк.' : undefined}>
+    {(!!added || partial) && <span className="add">{partial ? added ? '≥+' + added : '…' : '+' + added}</span>}
     {!!added && !!removed && ' '}
     {!!removed && <span className="del">−{removed}</span>}
   </span>
 }
 
-function ChangeRow({ cwd, f, git, staged = false, stageOn = false, blocked = false, showDir = true, onStage, onDiscard }: {
-  cwd: string; f: GitFile; git: GitData; staged?: boolean; stageOn?: boolean; blocked?: boolean; showDir?: boolean; onStage?: () => void; onDiscard?: () => void
+function ChangeRow({ cwd, f, staged = false, stageOn = false, blocked = false, showDir = true, onStage, onDiscard }: {
+  cwd: string; f: GitFile; staged?: boolean; stageOn?: boolean; blocked?: boolean; showDir?: boolean; onStage?: () => void; onDiscard?: () => void
 }) {
   const { dir, name } = splitPath(f.path)
-  const diff = git?.files?.find((d) => d.path === f.path)
   const Icon = iconOf(f.path)
   const [menu, setMenu] = useState(false)
   const row = useRef<HTMLDivElement>(null)
@@ -535,7 +552,7 @@ function ChangeRow({ cwd, f, git, staged = false, stageOn = false, blocked = fal
         <span className="change-actions">
           <button type="button" className="icon-btn icon-btn-sm" aria-haspopup="menu" aria-expanded={menu} aria-label={`Действия с файлом ${f.path}`} data-tip="Действия с файлом" onClick={stop(() => setMenu(true))}><Ellipsis /></button>
         </span>
-        <LineCounts added={f.added !== undefined ? f.added : diff?.added} removed={f.removed !== undefined ? f.removed : diff?.removed} />
+        <LineCounts added={f.added} removed={f.removed} />
         <span className="gs" data-s={f.status} aria-label={STATUS_LABEL[f.status]}>{gsLetter(f.status)}</span>
       </div>
       <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={items} label={`Файл ${name}`} placement="bottom-end" />

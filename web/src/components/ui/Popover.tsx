@@ -2,13 +2,14 @@ import { createPortal } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ErrorBoundary } from '../ErrorBoundary'
 
-export type Placement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | 'right-start'
+export type Placement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | 'top-center' | 'right-start'
 
 interface Props {
   anchor: RefObject<HTMLElement | null>
   open: boolean
   onClose: () => void
   placement?: Placement
+  preferAbove?: boolean
   /** Match the anchor's width (selects). */
   matchWidth?: boolean
   className?: string
@@ -28,7 +29,7 @@ const MARGIN = 8
  * scroll containers and still shows above an open <dialog>. Outside click and Esc close it; Esc returns
  * focus to the anchor. It flips above/below and stays inside the viewport.
  */
-export function Popover({ anchor, open, onClose, placement = 'bottom-start', matchWidth, className, style, label, role = 'dialog', initialFocus, children }: Props) {
+export function Popover({ anchor, open, onClose, placement = 'bottom-start', preferAbove, matchWidth, className, style, label, role = 'dialog', initialFocus, children }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const close = useRef(onClose)
   close.current = onClose
@@ -39,7 +40,10 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
     if (!open || !el || !a) return
     try { el.showPopover() } catch { /* already shown or unsupported: stays inline */ }
     const place = () => {
+      if (!a.isConnected || a.closest('[hidden], [inert]')) { close.current(); return }
       const r = a.getBoundingClientRect()
+      const column = placement === 'top-center' ? a.closest('.chat-col')?.getBoundingClientRect() : undefined
+      if (column) el.style.maxWidth = Math.max(0, column.width - 24) + 'px'
       const vw = window.innerWidth
       const vh = window.innerHeight
       if (matchWidth) el.style.minWidth = `${Math.min(r.width, vw - 2 * MARGIN)}px`
@@ -50,19 +54,20 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
       const preferred = wantTop ? above : below
       const other = wantTop ? below : above
       const full = Math.max(el.offsetHeight, el.scrollHeight)
-      const flipped = preferred < full && preferred < other
+      const flipped = !(preferAbove && wantTop && above >= 80) && preferred < full && preferred < other
       const top = flipped ? !wantTop : wantTop
       const room = beside ? vh - 2 * MARGIN : Math.max(0, top ? above : below)
       el.style.maxHeight = `${room}px`
       el.style.setProperty('--list-room', `${Math.max(0, room - 8)}px`)
       const w = el.offsetWidth
       const h = el.offsetHeight
-      let x = placement.endsWith('end') ? r.right - w : r.left
+      let x = placement === 'top-center' ? r.left + (r.width - w) / 2 : placement.endsWith('end') ? r.right - w : r.left
       let y = top ? r.top - GAP - h : r.bottom + GAP
       if (beside) {
         x = r.right + w - 2 <= vw - MARGIN ? r.right - 2 : r.left - w + 2
         y = r.top - 4
       }
+      if (column) x = Math.max(column.left + 12, Math.min(x, column.right - w - 12))
       el.style.left = `${Math.max(MARGIN, Math.min(x, vw - w - MARGIN))}px`
       el.style.top = `${Math.max(MARGIN, Math.min(y, vh - h - MARGIN))}px`
       el.dataset.side = beside ? (x < r.left ? 'left' : 'right') : top ? 'top' : 'bottom'
@@ -81,7 +86,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
       window.removeEventListener('scroll', place, true)
       try { el.hidePopover() } catch { /* not shown */ }
     }
-  }, [open, anchor, placement, matchWidth, initialFocus])
+  }, [open, anchor, placement, preferAbove, matchWidth, initialFocus])
 
   useEffect(() => {
     if (!open) return

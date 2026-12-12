@@ -165,6 +165,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
               aria-description={compactHints && typeof o.hint === 'string' ? o.hint : undefined}
               aria-disabled={o.disabled || undefined}
               className="option"
+              data-value={o.value}
               data-active={i === nav.active || undefined}
               onPointerMove={(event) => {
                 if (o.disabled || event.pointerType === 'touch') return

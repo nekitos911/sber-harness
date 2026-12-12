@@ -99,6 +99,18 @@ test('open in the file manager or the configured IDE, only for registered folder
   assert.equal((await h.api('PUT', '/api/settings', { ide: { command: '' } })).status, 400);
 });
 
+test('Windows chat reveal opens a registered root and selects only files inside it', { skip: process.platform !== 'win32' }, async () => {
+  const reveal = path => h.api('POST', '/api/open', { target: 'reveal', path });
+  assert.deepEqual((await reveal(repo)).body, { ok: true, revealed: true });
+  assert.deepEqual(spawned.at(-1).args, [repo]);
+  const file = path.join(repo, 'файл & раздел, 2.txt');
+  fs.writeFileSync(file, 'test');
+  assert.equal((await reveal(file)).status, 200);
+  assert.deepEqual(spawned.at(-1).args, ['/select,', file]);
+  assert.ok(!spawned.at(-1).opts.shell);
+  assert.equal((await reveal(root)).status, 400);
+});
+
 test('a file from the chat: opened by its program, or shown in its folder; never a program, never outside', async () => {
   const doc = path.join(repo, 'спека.docx');
   fs.writeFileSync(doc, 'x');

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { lazy, memo, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { HomeView } from './views/HomeView'
 import { useCompact, useRail } from './lib/useMedia'
 import { RotateCw, WifiOff } from 'lucide-react'
@@ -203,7 +203,7 @@ function ScreenContent({ screen }: { screen: Screen }) {
   }
 }
 
-function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: string }) {
+const TabContent = memo(function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: string }) {
   const [visited, setVisited] = useState(active)
   if (active && !visited) setVisited(true)
   if (!active && !visited) return null
@@ -214,7 +214,7 @@ function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: 
     case 'recorded-diff': return <RecordedDiffView tab={tab} active={active} />
     case 'history': return <HistoryView tab={tab} owner={owner} />
   }
-}
+})
 
 function SessionTab({ id, active }: { id: string; active: boolean }) {
   const kind = useStore((s) => s.sessions.find((x) => x.id === id)?.kind)

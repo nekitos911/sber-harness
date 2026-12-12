@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { executionLimits } from './execution-admission.js';
 
 export const CODE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,8 +80,14 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.dataDir = path.resolve(root, expandHome(dataDir || cfg.dataDir || './data'));
   cfg.host ||= '127.0.0.1';
   cfg.agents ||= {};
+  const limits = executionLimits();
   for (const [id, profile] of Object.entries(cfg.agents)) {
-    if (profile?.launcher === 'gigacode') profile.maxStarting ??= 2;
+    if (profile?.launcher === 'gigacode') {
+      // A waiting parent keeps its ACP process even when it yields the only worker slot.
+      if (profile.acpMaxLoaded === undefined) profile.acpMaxLoaded = limits.global * 2;
+      if (profile.acpMaxWarm === undefined) profile.acpMaxWarm = Math.floor(limits.global / 2);
+      profile.maxStarting ??= limits.global === 4 ? 2 : 1;
+    }
     if (profile) {
       const idleMin = 'acpIdleMin' in profile ? profile.acpIdleMin : profile.acpIdleTimeoutMin;
       profile.acpIdleMin = idleMin === undefined ? 30 : idleMin ?? 0;
@@ -104,7 +111,8 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.terminal = { autoRespawn: true, ...cfg.terminal };
   cfg.recovery = { autoResume: false, message: 'Был перезапуск, твой предыдущий ход прервался. Продолжи с того места, где остановился — сначала проверь текущее состояние рабочего дерева.', ...cfg.recovery };
   cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1,
-    strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: 4, maxWorkersPerTask: 3, maxConcurrentChecks: 1, minFreeMemoryMiB: 0, ...cfg.orchestration };
+    defaultAutonomy: 'independent', strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: limits.global,
+    maxWorkersPerTask: limits.task, maxConcurrentChecks: limits.checks, minFreeMemoryMiB: 0, ...cfg.orchestration };
   cfg.orchestration.review = { grade: 'review', maxRounds: 2, agent: null, ...cfg.orchestration.review };
   cfg.board = {
     columns: [

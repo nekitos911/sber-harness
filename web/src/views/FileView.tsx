@@ -1,26 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
 import { EditorView, keymap } from '@codemirror/view'
-import { EditorState, Prec, Transaction, type Text } from '@codemirror/state'
+import { Compartment, EditorState, Prec, Transaction, type Text } from '@codemirror/state'
 import { syntaxHighlighting } from '@codemirror/language'
 import { gotoLine, openSearchPanel } from '@codemirror/search'
-import { FileWarning, ListOrdered, MessageSquarePlus, Save, Search } from 'lucide-react'
+import { Check, ClipboardCopy, Ellipsis, FileWarning, FolderOpen, ListOrdered, MessageSquarePlus, Save, Search, WrapText } from 'lucide-react'
 import { api, ApiError, errorText, qs } from '../api'
-import { dirtyKey, openDialog, setDirty, tabKey, toast } from '../store'
+import { dirtyKey, openDialog, setDirty, tabKey, toast, useFeature } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { AgentComment } from '../components/AgentComment'
 import { shortcut } from '../lib/keys'
 import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
 import { Markdown } from '../components/Markdown'
-import { IconButton, RefreshButton, Segmented } from '../components/ui'
+import { IconButton, MenuButton, RefreshButton, Segmented } from '../components/ui'
+import { copy, openFile, REVEAL } from '../components/WorktreeMenu'
+import { MarkdownToolbar } from './MarkdownToolbar'
 import { splitPath } from '../lib/git'
 import './FileView.css'
 
 const fileModes = [
-  { value: 'read', label: 'Чтение' },
   { value: 'source', label: 'Исходник' },
+  { value: 'read', label: 'Просмотр' },
 ] as const
+
+const wrapping = new Compartment()
 
 const theme = EditorView.theme({
   '&': { height: '100%', backgroundColor: 'var(--canvas)', color: 'var(--ink)', fontSize: '13px' },
@@ -50,7 +54,11 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const [load, setLoad] = useState<Load>({ state: 'loading' })
   const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''
   const isMarkdown = extension === 'md' || extension === 'markdown'
-  const [mode, setMode] = useState<'read' | 'source'>('read')
+  const canReveal = useFeature('open-file')
+  const untitled = /(?:^|[\\/])untitled(?:-\d+)?\.md$/i.test(path)
+  const [mode, setMode] = useState<'read' | 'source'>(untitled ? 'source' : 'read')
+  const focusSource = useRef(untitled)
+  const [wrap, setWrap] = useState(isMarkdown)
   const reading = isMarkdown && mode === 'read'
   const [draft, setDraft] = useState<string | null>(null)
   const [dirty, setLocalDirty] = useState(false)
@@ -77,11 +85,18 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   useEffect(() => {
     let live = true
     api<FsFile>('GET', endpoint).then(
-      (f) => { if (live) setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', file: f }) },
+      (f) => {
+        if (!live) return
+        if (isMarkdown && !f.binary && !f.content) {
+          focusSource.current = true
+          setMode('source')
+        }
+        setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', file: f })
+      },
       (e) => { if (live) setLoad({ state: 'error', error: errorText(e) }) },
     )
     return () => { live = false }
-  }, [endpoint])
+  }, [endpoint, isMarkdown])
 
   const mark = (v: boolean) => { setLocalDirty(v); setDirty(key, v) }
 
@@ -100,6 +115,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       annotations: Transaction.addToHistory.of(false),
     })
     v.scrollDOM.scrollTop = scrollTop
+    if (isMarkdown) setDraft(file.content)
     setConflict(null)
     setCompare(false)
     setDiskUpdated(true)
@@ -113,8 +129,15 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
     const draftAtRead = v.state.doc
     setChecking(true)
     try {
-      const file = await api<FsFile>('GET', endpoint)
+      // Discard needs the full text even if the disk still matches the saved version.
+      const url = discardDraft ? endpoint : endpoint + '&ifVersion=' + encodeURIComponent(version.current)
+      const file = await api<FsFile | { unchanged: true; version: string }>('GET', url)
       if (id !== readId.current || view.current !== v) return false
+      if ('unchanged' in file) {
+        setConflict(null)
+        setCompare(false)
+        return true
+      }
       if (file.binary || !file.version) {
         setConflict({ message: 'На диске теперь двоичный или слишком большой файл.' })
         return false
@@ -189,6 +212,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         doc: load.file.content,
         extensions: [
           basicSetup,
+          wrapping.of(isMarkdown ? EditorView.lineWrapping : []),
           EditorState.readOnly.of(clipboardFile),
           EditorView.editable.of(!clipboardFile),
           EditorView.contentAttributes.of({ 'aria-label': `Редактор ${path}` }),
@@ -200,7 +224,6 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
           EditorView.updateListener.of((u) => {
             if (!u.docChanged) return
             mark(!u.state.doc.eq(savedDoc.current!))
-            if (isMarkdown) setDraft(u.state.doc.toString())
             if (compareRef.current) setComparisonDraft(u.state.doc.toString())
           }),
         ],
@@ -214,8 +237,13 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   }, [load, extension, isMarkdown, clipboardFile, path])
 
   useEffect(() => {
-    if (active && !reading) view.current?.requestMeasure()
-  }, [active, reading])
+    if (!active || reading || !view.current) return
+    view.current.requestMeasure()
+    if (focusSource.current) {
+      focusSource.current = false
+      view.current.focus()
+    }
+  }, [active, reading, load])
 
   if (load.state === 'loading') return <Loading label="Открываем файл…" />
   if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p></div>
@@ -230,6 +258,14 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   }
 
   const { dir, name } = splitPath(path)
+  const sep = cwd.includes('\\') ? '\\' : '/'
+  const relative = load.file.path
+  const absolute = cwd.replace(/[\\/]+$/, '') + sep + relative.replaceAll('/', sep)
+  const switchMode = (next: 'read' | 'source') => {
+    if (next === 'read') setDraft(view.current?.state.doc.toString() ?? load.file.content)
+    focusSource.current = next === 'source'
+    setMode(next)
+  }
   const disk = conflict?.file
   const downloadDraft = () => {
     const doc = view.current?.state.doc
@@ -252,9 +288,9 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         <span className="mono ellipsis" data-tip={clipboardFile ? 'Исходный текст · только чтение' : `${cwd} / ${path}`}>
           {dir && <span className="muted">{dir} / </span>}<strong>{name}</strong>
         </span>
-        {dirty ? <span className="muted">Не сохранён</span> : diskUpdated && <span className="muted" role="status">Обновлён с диска</span>}
+        {dirty ? <span className="muted file-save-state">Не сохранён</span> : diskUpdated && <span className="muted" role="status">Обновлён с диска</span>}
         <span className="grow" />
-        {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={setMode} label="Режим Markdown" size="sm" />}
+        {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={switchMode} label="Режим Markdown" size="sm" />}
         {!reading && <>
           <IconButton size="sm" label="Поиск по файлу" icon={<Search />}
             onClick={() => { if (view.current) openSearchPanel(view.current) }} />
@@ -276,6 +312,16 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
           <Save />
           {saving ? 'Сохраняем…' : 'Сохранить'}
         </button></>}
+        {!clipboardFile && <MenuButton label="Действия с файлом" icon={<Ellipsis />} placement="bottom-end" className="icon-btn-sm" items={[
+          ...(canReveal ? [{ label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(relative, 'reveal', cwd) }] : []),
+          { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(absolute, 'путь') },
+          { label: 'Копировать относительный путь', icon: <ClipboardCopy />, onSelect: () => copy(relative, 'относительный путь') },
+          { label: 'Перенос строк', icon: wrap ? <Check /> : <WrapText />, divider: true, hint: wrap ? 'Вкл.' : 'Выкл.',
+            onSelect: () => {
+              view.current?.dispatch({ effects: wrapping.reconfigure(wrap ? [] : EditorView.lineWrapping) })
+              setWrap(!wrap)
+            } },
+        ]} />}
       </div>
       {conflict && <section className="file-conflict" aria-label="Изменения на диске">
         <div role="status"><strong>{dirty ? 'Конфликт сохранения' : 'Файл изменился на диске'}</strong><p>{conflict.message}</p></div>
@@ -302,6 +348,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         </div>}
       </section>}
       {ask && <AgentComment cwd={cwd} path={path} from={ask.from} to={ask.to} snippet={ask.snippet} onDone={() => setAsk(null)} />}
+      {isMarkdown && !reading && <MarkdownToolbar editor={view} />}
       <div className="file-editor" ref={host} hidden={reading} />
       {reading && <div className="file-reading" role="region" aria-label="Чтение Markdown" tabIndex={0}>
         <Markdown text={draft ?? load.file.content} />

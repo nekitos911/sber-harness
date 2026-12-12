@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { Folder, GitBranch, House } from 'lucide-react'
+import { ClipboardCopy, Copy, Files, Folder, FolderOpen, GitBranch, GitCompare, House, ListChecks, MessagesSquare, SquareTerminal } from 'lucide-react'
 import type { Session } from '../../types'
 import { openSession, openTask, openWorktreeOverview, showPanel, useFeature, useStore, wtKey } from '../../store'
 import { basename, ROLE } from '../../lib/format'
@@ -31,7 +31,7 @@ export function ChatLocation({ session }: { session: Session }) {
   const detached = git && !branch && (tree?.detached || observed === null && !!tree?.head)
   const projectNames = useSbPrefs().projectNames
   const repo = workspace ? projectNames[workspace.id] || workspace.name : undefined
-  const location = workspace?.kind === 'root' && wtKey(workspace.path) === wtKey(root) ? 'Все проекты' : kind === 'linked' && repo ? repo + (tree && worktreeCaption(tree) !== branch ? ' / ' + worktreeCaption(tree) : '')
+  const location = workspace?.kind === 'root' && wtKey(workspace.path) === wtKey(root) ? 'Общая папка' : kind === 'linked' && repo ? repo + (tree && worktreeCaption(tree) !== branch ? ' / ' + worktreeCaption(tree) : '')
     : workspace && wtKey(workspace.path) === wtKey(root) ? repo : basename(root)
   const role = session.virtual ? 'Внутренний субагент CLI' : session.system ? 'Служебный агент'
     : session.role !== 'solo' ? ROLE[session.role] : null
@@ -46,14 +46,15 @@ export function ChatLocation({ session }: { session: Session }) {
       <LocationIcon aria-hidden />{location}</button>
     <Menu anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Рабочее окружение"
       items={[
-        { label: 'Открыть рабочую область', hint: root, onSelect: () => openWorktreeOverview(root) },
-        { label: 'Файлы', onSelect: () => panel('files') },
-        ...(git ? [{ label: 'Изменения Git', onSelect: () => panel('changes') }] : []),
-        { label: 'Терминал в папке чата', hint: cwd, onSelect: () => void newTerminal({ cwd, workspaceId: workspace?.id }) },
-        ...(folderOp ? [{ label: REVEAL, onSelect: () => void openFolder(cwd) }] : []),
-        ...(parent ? [{ label: session.plan ? 'К координатору' : 'Родительский чат', hint: parent.title, onSelect: () => openSession(parent.id) }] : []),
-        ...(taskId ? [{ label: 'Связанная задача', onSelect: () => openTask(taskId) }] : []),
-        { label: 'Скопировать сведения об окружении', hint: runtime, tip: details, onSelect: () => void copy(details, 'сведения об окружении') },
+        { label: 'Обзор рабочей папки', icon: <LocationIcon />, tip: root, onSelect: () => openWorktreeOverview(root) },
+        { label: 'Файлы', icon: <Files />, onSelect: () => panel('files') },
+        ...(git ? [{ label: 'Изменения Git', icon: <GitCompare />, onSelect: () => panel('changes') }] : []),
+        { label: 'Открыть терминал', icon: <SquareTerminal />, tip: cwd, onSelect: () => void newTerminal({ cwd, workspaceId: workspace?.id }) },
+        ...(folderOp ? [{ label: REVEAL, icon: <FolderOpen />, tip: cwd, onSelect: () => void openFolder(cwd) }] : []),
+        ...(parent ? [{ label: session.plan ? 'К координатору' : 'Родительский чат', tip: parent.title, icon: <MessagesSquare />, onSelect: () => openSession(parent.id) }] : []),
+        ...(taskId ? [{ label: 'Связанная задача', icon: <ListChecks />, onSelect: () => openTask(taskId) }] : []),
+        { label: 'Копировать путь', divider: true, icon: <Copy />, tip: cwd, onSelect: () => void copy(cwd, 'путь') },
+        { label: 'Копировать окружение', icon: <ClipboardCopy />, tip: details, onSelect: () => void copy(details, 'сведения об окружении') },
       ]} />
     {git && (branch || detached) && <BranchPicker cwd={root} branch={branch} label="Сменить текущую ветку"
       className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>

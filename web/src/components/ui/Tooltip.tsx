@@ -16,6 +16,7 @@ export function TooltipLayer() {
     let pressed: HTMLElement | null = null
     const show = (el: HTMLElement, pointer = false) => {
       const blocked = offline() && el.matches(MUTATING)
+      if (el.matches('[aria-expanded="true"], input, textarea, [data-tip-off]')) { hide(); return }
       if (el === current || el === pressed) return
       hide()
       const text = blocked ? 'Нет связи с сервером' : el.dataset.tip || (!el.textContent?.trim() && el.getAttribute('aria-label'))
@@ -27,7 +28,7 @@ export function TooltipLayer() {
         if (!label || label.scrollWidth <= label.clientWidth) return
       }
       current = el
-      timer = window.setTimeout(() => { if (el.isConnected) setTip({ text, el }) }, pointer ? 550 : 350)
+      timer = window.setTimeout(() => { if (el.isConnected && !el.matches('[aria-expanded="true"]') && (!pointer || el.matches(':hover'))) setTip({ text, el }) }, pointer ? 850 : 650)
     }
     const hide = () => {
       window.clearTimeout(timer)
@@ -46,7 +47,7 @@ export function TooltipLayer() {
       const el = (e.target as Element).closest?.<HTMLElement>(TARGET)
       if (el && el.matches(':focus-visible')) show(el)
     }
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') hide() }
+    const key = () => hide()
     document.addEventListener('pointerover', over)
     document.addEventListener('pointerout', out)
     // a click hides the tooltip, and it stays hidden while the pointer is still on what was clicked

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../api'
-import { Button } from '../ui'
+import { Activity, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
+import { Button, Disclosure } from '../ui'
 
 interface Report {
   version: string | null
@@ -40,31 +41,59 @@ export function Diagnostics() {
       setCopyStatus('Отчёт скопирован')
     } catch { setCopyStatus('Не удалось скопировать отчёт') }
   }
+  const failures = report && Object.values(report.errors.startup).reduce((a, b) => a + b, 0)
+  const serviceLabel = (v: Report['mcp']['integrations']) => [
+    v.ready ? 'Доступно ' + v.ready : '', v.unavailable ? 'Нет связи ' + v.unavailable : '',
+    v.unknown ? 'Не проверено ' + v.unknown : '',
+  ].filter(Boolean).join(' · ') || 'Нет данных'
   return <section className="settings-section" id="set-diagnostics" aria-labelledby="diagnostics-title">
-    <h2 id="diagnostics-title">Состояние системы</h2>
-    {status === 'loading' && <p className="set-note" role="status">Загружаем состояние…</p>}
-    {status === 'error' && <p className="field-error" role="alert">Диагностика недоступна.</p>}
-    {report && <dl className="status-grid">
-      <dt>Harness</dt><dd>{report.version ?? 'Не определена'}</dd>
-      <dt>GigaCode</dt><dd>{report.gigacode.version ?? 'Версия не определена'} · {transportLabel[report.gigacode.transport]}</dd>
-      <dt>Авторизация</dt><dd>{authLabel[report.gigacode.auth]}</dd>
-      <dt>Сервисы Harness</dt><dd>Доступно {report.mcp.integrations.ready} · недоступно {report.mcp.integrations.unavailable}</dd>
-      <dt>MCP агента</dt><dd>Настроено {report.mcp.agentOnly} · подключено {report.mcp.agentObserved.ready} · недоступно {report.mcp.agentObserved.unavailable}</dd>
-      <dt>Расширения</dt><dd>Обнаружено профилей: {report.extensions.observedProfiles}. Команд: {report.extensions.observedCommands}. Тестовых профилей: {report.extensions.mockProfiles}.{report.extensions.demo && ' Деморежим.'}</dd>
-      <dt>Источники настроек</dt><dd>{configLabels[report.sources.configuration]}. Ключи: {credentialLabels[report.sources.credentials]}.
-        {report.sources.localOverrides && ' Есть локальные настройки.'}{report.sources.agentSettings && ' Используются настройки агента.'}
-        {report.sources.projectPreferences && ' Есть настройки проектов.'}</dd>
-      <dt>Процессы</dt><dd>{report.processes}</dd>
-      <dt>В очереди</dt><dd>Сообщений {report.queue.messages} · ждут запуска {report.queue.waitingForSlot} · ждут ответа {report.queue.waitingForAnswer}</dd>
-      <dt>Ошибки запуска</dt><dd>Таймаут: {report.errors.startup.timeout}. Вход: {report.errors.startup.authorization}. Процесс: {report.errors.startup.process}.</dd>
-      <dt>Восстановление</dt><dd>Прерванных чатов: {report.errors.interrupted}. Требуют восстановления: {report.errors.recoveryRequired}. Прерванных проверок: {report.errors.interruptedChecks}. Неизвестный исход внешних действий: {report.errors.unknownExternalResults ?? 'нет данных'}.</dd>
-    </dl>}
-    <div className="connection-buttons">
-      {report && <Button size="sm" onClick={() => void copy()}>Копировать отчёт</Button>}
-      <Button size="sm" disabled={status === 'loading'} onClick={() => { setCopyStatus(''); setStatus('loading'); refresh((value) => value + 1) }}>
+    <div className="diag-header">
+      <h2 id="diagnostics-title">Состояние системы</h2>
+      {report && <Button size="sm" icon={<Copy />} onClick={() => void copy()}>Копировать отчёт</Button>}
+      <Button size="sm" icon={<RefreshCw />} busy={status === 'loading'} onClick={() => { setCopyStatus(''); setStatus('loading'); refresh(v => v + 1) }}>
         {status === 'error' ? 'Повторить' : 'Обновить'}
       </Button>
     </div>
-    <p className="set-note" role="status">{copyStatus}</p>
+    {status === 'error' && <p className="field-error" role="alert">Диагностика недоступна.</p>}
+    {copyStatus && <p className="set-note" role="status">{copyStatus}</p>}
+    {report && <>
+      <div className="diag-panel">
+        <div className="diag-title"><Activity aria-hidden />Harness {report.version}{report.extensions.demo && ' · Демо'}</div>
+        <dl className="diag-table">
+          <dt>Агент GigaCode</dt><dd>{report.gigacode.version || 'Версия не определена'}{report.gigacode.transport !== 'unknown' && ' · ' + transportLabel[report.gigacode.transport]}</dd>
+          <dt>Авторизация</dt><dd>{authLabel[report.gigacode.auth]}</dd>
+          <dt>Интеграции</dt><dd>{serviceLabel(report.mcp.integrations)}</dd>
+          <dt>MCP агента</dt><dd>{serviceLabel(report.mcp.agentObserved)}</dd>
+        </dl>
+      </div>
+      <div className="diag-panel">
+        <div className="diag-title">Сейчас в работе</div>
+        <dl className="diag-table">
+          <dt>Процессы</dt><dd>{report.processes}</dd>
+          <dt>Сообщения в очереди</dt><dd>{report.queue.messages}</dd>
+          <dt>Ждут запуска</dt><dd>{report.queue.waitingForSlot}</dd>
+          <dt>Ждут ответа</dt><dd>{report.queue.waitingForAnswer}</dd>
+        </dl>
+        <Disclosure summary={<>{!!(failures || report.errors.interrupted || report.errors.unknownExternalResults) && <TriangleAlert aria-hidden />}Сбои и восстановление</>}>
+          <dl className="diag-table">
+            <dt>Ошибки запуска</dt><dd>Ожидание {report.errors.startup.timeout} · Вход {report.errors.startup.authorization} · Процесс {report.errors.startup.process}</dd>
+            <dt>Прерванные чаты</dt><dd>{report.errors.interrupted}</dd>
+            <dt>Нужно восстановить</dt><dd>{report.errors.recoveryRequired}</dd>
+            <dt>Прерванные проверки</dt><dd>{report.errors.interruptedChecks}</dd>
+            <dt>Результат не подтверждён</dt><dd>{report.errors.unknownExternalResults ?? 'Нет данных'}</dd>
+          </dl>
+        </Disclosure>
+      </div>
+      <Disclosure summary="Файлы настроек и обнаруженные инструменты">
+        <dl className="diag-table">
+          <dt>Основной файл</dt><dd>{configLabels[report.sources.configuration]}</dd>
+          <dt>Дополнения</dt><dd>{[report.sources.localOverrides && 'Локальные',report.sources.agentSettings && 'Агент',report.sources.projectPreferences && 'Проект'].filter(Boolean).join(' · ') || 'Нет'}</dd>
+          <dt>Ключи доступа</dt><dd>{credentialLabels[report.sources.credentials]}</dd>
+          <dt>Профили агентов</dt><dd>{report.extensions.observedProfiles} · Тестовые {report.extensions.mockProfiles}</dd>
+          <dt>Команды</dt><dd>{report.extensions.observedCommands}</dd>
+          <dt>Серверы MCP агента</dt><dd>{report.mcp.agentOnly}</dd>
+        </dl>
+      </Disclosure>
+    </>}
   </section>
 }

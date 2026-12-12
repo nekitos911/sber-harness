@@ -142,3 +142,11 @@ test('one mixed group counts commands, read and edited paths, and MCP calls', ()
     msg('mcp__onework__sbertrack_getIssue', {}), ...Array.from({ length: 15 }, () => msg('shell', { command: 'git status' }))]
   assert.equal(toolRunSummary(messages, false, '', true), '15 команд · чтение 1 файла · правка 1 файла · 1 вызов MCP')
 })
+
+test('command totals use nominative, while an active statement takes an object', () => {
+  for (const [n, word] of [[1,'команда'],[2,'команды'],[5,'команд'],[11,'команд'],[21,'команда']] as const) {
+    const tools = Array.from({length: n}, () => msg('run_shell_command', {command:'ls'}))
+    assert.equal(toolRunSummary(tools, false, '', true), n + ' ' + word)
+    if (n === 1) assert.equal(toolRunSummary(tools, true), 'Выполняет 1 команду')
+  }
+})

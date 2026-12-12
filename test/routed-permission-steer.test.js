@@ -296,7 +296,11 @@ for (const transport of ['headless', 'acp']) test(`${transport}: ordinary steer 
   const kid = await h.tool(owner, 'worker_run', { spec: transport === 'acp' ? '#slow' : '#hang 7000', profile: 'Explore' });
   assert.equal(kid.status, 200, JSON.stringify(kid.body));
   assert.equal((await h.session(kid.body.sessionId)).awaitedBy, owner);
-  await waitFor(async () => !(await h.session(kid.body.sessionId)).awaitedBy);
+  // A wall-clock correction must not swallow the one-shot wait release.
+  const now = Date.now;
+  const clock = transport === 'acp' && t.mock.method(Date, 'now', () => now() - 500);
+  try { await waitFor(async () => !(await h.session(kid.body.sessionId)).awaitedBy, { timeout: 3500 }); }
+  finally { if (clock) clock.mock.restore(); }
   await h.settle(owner, 2);
   const messages = await h.messages(owner);
   assert.ok(messages.some(m => m.kind === 'assistant' && m.turn === 1 && (transport === 'acp' ? (m.text.match(/ slow/g) || []).length === 20 : /Done\./.test(m.text))),

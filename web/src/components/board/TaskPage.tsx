@@ -100,7 +100,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const owner = ctx.owners.get(task.id)
   const chatTarget = attention ?? owner?.session ?? session
   const chatAction = attention ? taskAttentionLabel(attention) : chatTarget?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
-  const root = useStore((s) => s.workspaces.some((w) => w.kind === 'root'))
+  const root = useStore((s) => s.workspaces.find(w => w.kind === 'root')?.path)
   const reworkOn = useFeature('rework')
   const reworkable = reworkOn && !!session && (session.status !== 'running' || task.status === 'review')
   const [pop, setPop] = useState<'start' | 'rework' | 'handoff' | null>(null)
@@ -160,8 +160,9 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             {chatTarget ? (
               <Button variant="primary" icon={<StatusIcon session={chatTarget} />} onClick={() => openSession(chatTarget.id)}>{chatAction}</Button>
             ) : (
-              <Button ref={primaryRef} variant="primary" icon={<Play />} disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}>
-                {root ? 'Запустить из папки проектов' : 'Передать агенту'}
+              <Button ref={primaryRef} variant="primary" icon={<Play />} disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}
+                data-tip={root ? 'Рабочая папка · ' + root : undefined}>
+                {root ? 'Начать чат по задаче' : 'Передать агенту'}
               </Button>
             )}
             {reworkable && !attention && <Button ref={primaryRef} size="sm" variant="ghost" icon={<Wrench />} onClick={() => setPop('rework')}>Доработать</Button>}
@@ -720,7 +721,7 @@ function Ports({ task }: { task: Task }) {
               )}
               {index > 0 && !task.ports.some((row) => row.primary) && (!p || p.status === 'failed') && (
                 <button type="button" className="btn btn-sm" disabled={!task.branch || busy !== null} onClick={() => void port(target)}>
-                  {busy === target ? 'Переносим…' : `Портировать в ${target}`}
+                  {busy === target ? 'Переносим…' : `Перенести изменения в ${target}`}
                 </button>
               )}
               {p?.branch && <span className="port-branch"><Branch name={p.branch} /></span>}

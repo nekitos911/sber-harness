@@ -24,6 +24,7 @@ import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
 import { mcpChildEnv } from './mcp-client.js';
 import { createTerminals, loadPty, killPty, closeTerminal } from './session-terminals.js';
+import { requireShellProfile } from './shell-profiles.js';
 import { mcpResultReceipt } from './required-mcp.js';
 import { makeMcpLease, validMcpLease } from './mcp-lease.js';
 import { readRegistry } from './registry.js';
@@ -40,6 +41,7 @@ import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
+import { proveShellChild } from './background-stop.js';
 
 import { behaviorRevision, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, successfulQuery, verifyBuildAdvice } from './behavior-guard.js';
 
@@ -216,7 +218,10 @@ export function sessionEnv(ctx, launcher = launchers[ctx.agentCfg.launcher] || {
       if (managedKeys.has(key.toUpperCase()) && !Object.hasOwn(own, key)) delete env[key];
     }
   }
-  return { ...env, ...(ctx.harnessMcp?.env || {}), ...own };
+  const bridge = ctx.harnessMcp;
+  const cli = bridge?.env?.HARNESS_SESSION_ID ? { HARNESS_NODE: process.execPath,
+    HARNESS_CLI: path.join(CODE_ROOT, 'mcp', 'harness-mcp.js') } : {};
+  return { ...env, ...(bridge?.env || {}), ...own, ...cli };
 }
 
 const brief = (input) => {
@@ -423,6 +428,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function refreshWaiting(s) {
     const list = store.messages(s.id);
     const open = list.filter((m) => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer);
+    const deferred = open.filter(m => m.question.deferredUser && !m.question.optional).length;
     const blocking = open.filter((m) => !m.question.originSessionId && !m.question.optional && !m.question.deferredUser);
     if (s.plan) s.pendingPlanQuestions = blocking.map((m) => m.id);
     const waiting = s.waitingFor === 'auth' ? 'auth'
@@ -430,11 +436,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         : blocking.length ? 'answer' : null;
     const refs = questionRefs(open);
     const previous = s.openQuestionRefs ?? [];
-    if (s.waitingFor === waiting && (s.openQuestionCount || 0) === refs.length &&
+    if ((s.deferredQuestionCount || 0) === deferred && s.waitingFor === waiting && (s.openQuestionCount || 0) === refs.length &&
         previous.length === refs.length && previous.every((ref, i) => ref.sessionId === refs[i].sessionId &&
           ref.questionId === refs[i].questionId && ref.turn === refs[i].turn)) return;
     s.waitingFor = waiting;
     s.openQuestionCount = open.length;
+    s.deferredQuestionCount = deferred;
     s.openQuestionRefs = refs;
     emit(s);
   }
@@ -467,6 +474,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function teamMessageFields(s, item, turn) {
+    if (item.from === 'user' && item.reply) return { reply: item.reply };
     if (item.from === 'harness' && item.planTasks) return { planTasks: item.planTasks };
     if (!item.from || item.from === 'user' || item.from === 'harness') return {};
     const teamIntent = item.report ? 'report' : item.intent === 'question' ? 'question' :
@@ -554,6 +562,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     try {
       exe = launcher.resolve(agentCfg);
     } catch (e) {
+      if (e.errorCode) throw Object.assign(e, { status: 400, details: { errorCode: e.errorCode } });
       fail(400, e.message);
     }
     return { agentCfg, launcher, exe };
@@ -783,18 +792,27 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const recoveringPlanChats = new Set(db.sessions.filter((s) => s.plan ||
     (s.workflowVerifier || s.role === 'reviewer') && find(s.workflowVerifier?.owner ?? s.parentId)?.plan).map((s) => s.id));
   /** session.interrupted { at, reason, lastActivity }: listed by GET /api/recovery until resumed or dismissed. */
+  function questionOnlyTurn(s, tools) {
+    return tools.length > 0 && tools.some(t => /^(?:harness\.ask|mcp__harness__ask)$/.test(t.name)) &&
+      tools.every(t => /^(?:harness\.ask|mcp__harness__ask|read_file|read_text_file|list_directory|glob|grep_search)$/.test(t.name)) &&
+      !s.bgShells?.length && !db.writeClaims?.[s.id] && !s.acpRecovery && !s.plan;
+  }
+
   function markInterrupted(s, reason) {
     const msgs = store.messages(s.id);
-    const tool = msgs.findLast((m) => m.kind === 'tool' && m.tool);
-    const said = msgs.findLast((m) => m.kind === 'assistant' && m.text);
+    const tool = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'tool' && m.tool);
+    const said = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'assistant' && m.text);
     const lastActivity = tool ? `${tool.tool.name} ${brief(tool.tool.input)}`.trim() : said ? brief(said.text) : null;
     const turn = msgs.filter((m) => m.turn === s.turnCount);
     const tools = turn.flatMap((m) => m.tool ? [m.tool] : []);
     const readOnly = tools.length > 0 && tools.every(({ name, status }) => status === 'ok' &&
       /^(?:read_file|read_text_file|list_directory|glob|grep_search)$/i.test(name));
-    const unknownResult = s.lastEventKind === 'tool_running' ||
+    // The local question bridge has no file or remote mutation to reconcile.
+    // The pending question remains a gate until the answer arrives.
+    const onlyQuestion = questionOnlyTurn(s, tools);
+    const unknownResult = !onlyQuestion && (s.lastEventKind === 'tool_running' ||
       tools.some((tool) => tool.status === 'running' || mutationTool(tool)) ||
-      (!readOnly && turn.some((m) => m.deliveryState === 'unknown_delivery'));
+      (!readOnly && turn.some((m) => m.deliveryState === 'unknown_delivery')));
     s.interrupted = { at: Date.now(), reason: reason ?? (unknownResult ? 'unknown_result' : interruptReason({ startedAt: s.pidStartedAt || s.lastActivityAt, bootTime: Date.now() - os.uptime() * 1000, crashed })), lastActivity };
     addMessage(s, { kind: 'system', text: s.interrupted.reason === 'unknown_result' ? 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.' : INTERRUPTED });
   }
@@ -805,6 +823,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // recovery dialog lists only what this restart cut; the chat keeps its «ход прерван» line and goes on with a message
     if (!recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.reason !== 'unknown_result' && !(s.interrupted.at >= startupAt)) s.interrupted = null;
     if (s.kind === 'chat') {
+      // Older versions also fenced local questions. Only a complete, matching question turn can narrow that fence.
+      if (s.interrupted?.reason === 'unknown_result' && /^(?:harness\.ask|mcp__harness__ask)(?:\s|$)/.test(s.interrupted.lastActivity ?? '') &&
+          !s.archived && !s.virtual && s.status === 'error' && !s.startBlocked && !s.pid && !s.reconciliation &&
+          !s.waitingFor && !s.pendingQuestion && !s.openQuestionCount && !db.acpInFlight?.[s.id]) {
+        const turn = store.messages(s.id).filter(m => m.turn === s.turnCount);
+        const tools = turn.flatMap(m => m.tool ? [m.tool] : []);
+        if (turn.some(m => m.kind === 'question') && turn.some(m => m.kind === 'user' && (!m.from || m.from === 'user')) &&
+            tools.every(t => t.status !== 'running') && questionOnlyTurn(s, tools)) {
+          s.interrupted = { ...s.interrupted, reason: 'harness_restart' };
+        }
+      }
       s.queue = Array.isArray(s.queue) ? s.queue : []; // persisted deliveries survive a restart
       if (s.mcpRestart) {
         const server = s.mcpRestart;
@@ -928,10 +957,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
   // a built-in sub-agent chat whose parent turn did not survive the restart will never get its result: cut with it, so
   // the recovery row of its lead says «+N прерванных субагентов» (and the lead decides about each one)
-  for (const v of db.sessions.filter((x) => x.virtual && x.status === 'running')) {
-    if (!toReattach.some((p) => p.id === v.parentId)) {
+  for (const v of db.sessions.filter((x) => x.virtual && (x.status === 'running' || !x.status))) {
+    if (!v.status) {
+      const card = virtualCard(v)?.tool;
+      if (card?.status === 'ok' && !card.stillRunning && !backgroundLaunch(card.output)) {
+        v.status = 'done';
+        continue;
+      }
+      if (card?.status === 'error') {
+        v.status = 'failed';
+        continue;
+      }
+      v.status = 'running';
+    }
+    if (!toReattach.some((p) => p.id === (v.nativeRootId ?? v.parentId))) {
       v.status = 'failed';
       v.interrupted = { at: Date.now(), reason: 'crash', lastActivity: null };
+      finishVirtualTools(v);
+      settleVirtualCard(v, UNFINISHED_TOOL);
     }
   }
   store.save();
@@ -962,13 +1005,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
-  function delegationProjection(s, ev, c) {
+  function delegationProjection(s, ev, c, owner = s) {
     const source = delegationSource(ev.name, ev.provenance);
     if (managedDelegation()) {
-      if (source === 'native') stopNativeDelegation(s, c, 'builtin_tool', true);
-      return null;
+      if (source !== 'native') return null;
+      stopNativeDelegation(s, c, 'builtin_tool', true);
     }
-    return source === 'native' || source === 'ambiguous' ? openVirtual(s, ev, c) : null;
+    return source === 'native' || source === 'ambiguous' ? openVirtual(owner, ev, c) : null;
   }
 
   /** Title, model and first message of a sub-agent chat, from the agent/fork call's input. */
@@ -991,20 +1034,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function openVirtual(s, ev, c) {
-    const id = virtualId(s.id, ev.id);
+    if (!ev.id) return null;
+    let id = virtualId(s.id, ev.id);
     const existing = find(id);
-    if (existing) return existing.id;
+    if (existing) {
+      if (!existing.virtual || existing.parentId !== s.id) return null;
+      if (existing.status === 'running' && !existing.background) return existing.id;
+      id = newId(s.id + '~native');
+    }
     const now = Date.now();
     const info = virtualInfo(ev.name, ev.input, s.agent, s.cwd);
-    const v = find(id) || {
+    const v = {
       id, kind: 'chat', virtual: true, nativeSource: 'gigacode', title: info.title, agent: s.agent, launcherId: null,
+      ...(s.virtual && { nativeRootId: s.nativeRootId ?? s.parentId }),
       cwd: s.cwd, workspaceId: s.workspaceId, worktreePath: s.worktreePath ?? null, worktreeKind: s.worktreeKind ?? null, system: !!s.system, branch: s.branch, role: 'subagent', parentId: s.id, taskId: s.taskId, status: 'running',
       externalSessionId: null, settingsPath: null, model: info.model, approvalMode: null,
       autoReport: false, queued: 0, preview: '', command: null, pid: null, tokensIn: 0, tokensOut: 0, phase: null, turnOffset: null,
       createdAt: now, lastActivityAt: now,
     };
-    if (!find(id)) db.sessions.push(v);
-    Object.assign(v, { status: 'running', lastActivityAt: now });
+    db.sessions.push(v);
     emit(v);
     (c.virtualPrompts ||= new Map()).set(id, addMessage(v, { kind: 'user', text: info.prompt, from: s.id }));
     return id;
@@ -1025,9 +1073,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   /** Events of a built-in sub-agent (parentToolId) go into its virtual chat with the usual message shapes. */
-  function applyVirtual(s, c, ev) {
-    const v = find(virtualId(s.id, ev.parentToolId));
-    if (!v) return;
+  function applyVirtual(s, c, ev, v) {
     const vc = (c.virtual ||= new Map()).get(v.id) || { assistant: null, thought: null, tools: new Map() };
     c.virtual.set(v.id, vc);
     v.lastActivityAt = Date.now();
@@ -1047,32 +1093,69 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (kind === 'assistant') v.preview = (vc.assistant?.text ?? ev.text).slice(-200);
     } else if (ev.type === 'tool_call') {
       vc.assistant = vc.thought = null;
-      vc.tools.set(ev.id, addMessage(v, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: ev.input, output: null, status: 'running' } }));
+      const sub = delegationProjection(s, ev, c, v);
+      const m = addMessage(v, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: ev.input,
+        output: null, status: 'running', ...(sub && { subSessionId: sub }) } });
+      vc.tools.set(ev.id, m);
+      if (delegationSource(ev.name)) (c.nestedCalls ??= new Map()).set(ev.id, m);
+    } else if (ev.type === 'tool_input') {
+      const m = vc.tools.get(ev.id);
+      if (!m) return;
+      const name = ev.name || m.tool.name;
+      const input = ev.input ?? m.tool.input;
+      const sub = m.tool.subSessionId ?? delegationProjection(s, { ...ev, name, input }, c, v);
+      m.text = name;
+      m.tool = { ...m.tool, name, input, ...(sub && { subSessionId: sub }) };
+      if (delegationSource(name)) (c.nestedCalls ??= new Map()).set(ev.id, m);
+      updateMessage(v, m);
+      if (sub) fillVirtual(c, sub, name, input);
     } else if (ev.type === 'tool_result') {
       vc.assistant = vc.thought = null;
       const m = vc.tools.get(ev.id);
       if (m) {
+        projectBackground(s, c, v, m, ev);
         m.tool = { ...m.tool, ...shellResultMetrics(m, ev), output: ev.output, status: ev.isError ? 'error' : 'ok' };
         updateMessage(v, m);
+        if (m.tool.subSessionId) closeVirtual(s, ev, m);
       }
     } else if (ev.type === 'error') addMessage(v, { kind: 'error', text: ev.text });
   }
 
   /** The parent's tool_result of the sub-agent call: its final answer and status. */
-  function closeVirtual(s, ev) {
-    const v = find(virtualId(s.id, ev.id));
-    if (!v?.virtual) return;
+  function closeVirtual(s, ev, m) {
+    const v = find(m.tool.subSessionId);
+    if (!v?.virtual || v.parentId !== m.sessionId || v.status !== 'running' || v.background) return;
+    finishVirtualTools(v);
     // a background one only answered «launched»: that is not its result
-    const bg = backgroundLaunch(ev.output);
+    const bg = !ev.isError && backgroundLaunch(ev.output);
+    if (ev.unconfirmed && !ev.isError && !bg) {
+      const why = 'CLI не подтвердил статус вызова субагента.';
+      Object.assign(v, { status: 'failed', lastActivityAt: Date.now(), preview: why });
+      addMessage(v, { kind: 'error', text: why });
+      settleVirtualCard(v, ev.output ? why + '\n' + ev.output : why);
+      emit(v);
+      return;
+    }
     addMessage(v, { kind: ev.isError ? 'error' : bg ? 'system' : 'assistant', text: ev.output || '(no output)' });
     Object.assign(v, { status: ev.isError ? 'failed' : 'done', preview: (ev.output || '').slice(-200), lastActivityAt: Date.now() });
     // a call the CLI refused before it ran (a deferred harness tool called without tool_search: «not found in registry»)
     // was no sub-agent: no row of its own beside the parent; the parent's step says it
     if (ev.isError && /not found in registry/i.test(ev.output || '')) v.archived = true;
     // a background sub-agent works on outside this stream, and its own output file settles it (pollBackground)
-    if (bg) Object.assign(v, { background: true, backgroundFile: bg.outputFile, status: 'running', preview: '', backgroundLaunch: ev.output });
+    if (bg && runtime(s.id).cur?.delegationBlocked) {
+      // Блокировка не подтверждает завершение фоновой работы. Не читаем её файл и не будим чат.
+      const why = 'Встроенное делегирование остановлено. Результат фонового вызова неизвестен.';
+      Object.assign(v, { background: true, status: 'failed', preview: why });
+      addMessage(v, { kind: 'error', text: why });
+      settleVirtualCard(v, why);
+    } else if (bg) {
+      Object.assign(v, { background: true, backgroundFile: bg.outputFile, status: 'running', preview: '', backgroundLaunch: ev.output });
+      (runtime(s.id).cur.backgroundIds ??= new Set()).add(v.id);
+      m.tool = { ...m.tool, stillRunning: true };
+      updateMessage(find(v.parentId), m);
+      watchBackground(s);
+    }
     emit(v); // stays beside its parent until the parent's turn ends (settleVirtuals), like Orca
-    if (bg) watchBackground(s);
   }
 
   /** A headless permission card (in the PARENT for a sub-agent's denial: it is the parent's next turn that retries). */
@@ -1124,22 +1207,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return infrastructureFailure;
   }
 
+  function projectBackground(s, c, owner, m, ev) {
+    if (m.tool.subSessionId || ev.isError || delegationSource(m.tool.name) !== 'ambiguous' || !backgroundLaunch(ev.output)) return;
+    if (managedDelegation()) stopNativeDelegation(s, c, 'builtin_background_result', true);
+    m.tool = { ...m.tool, subSessionId: openVirtual(owner, m.tool, c) };
+  }
+
   function subagentProgress(s, c, ev) {
-    const parent = c.tools.get(ev.parentToolId);
+    const parent = c.tools.get(ev.parentToolId) ?? c.nestedCalls?.get(ev.parentToolId);
+    const owner = parent && find(parent.sessionId);
+    if (!owner) return;
     const source = delegationSource(parent?.tool.name);
     if (managedDelegation() && !parent?.tool.subSessionId && (source === 'native' || source === 'ambiguous')) {
       stopNativeDelegation(s, c, 'builtin_child_stream', true);
-      return;
+      parent.tool = { ...parent.tool, subSessionId: openVirtual(owner, parent.tool, c) };
+      updateMessage(owner, parent);
     }
+    const v = find(parent.tool.subSessionId);
+    if (!v?.virtual || v.parentId !== owner.id) return;
     if (sandboxToolFailure(s, ev, c.subTools.get(ev.id), c.subInputs?.get(ev.id))) ev = { ...ev, isError: true };
-    applyVirtual(s, c, ev);
+    applyVirtual(s, c, ev, v);
     if (ev.type === 'tool_call') (c.subInputs ||= new Map()).set(ev.id, ev.input);
     if (ev.type === 'tool_result') {
       const denied = denialOf(config.agents[s.agent], ev, c.subTools.get(ev.id));
-      const v = find(virtualId(s.id, ev.parentToolId));
       if (denied) permissionCard(s, { toolId: ev.id, tool: denied.tool, input: c.subInputs?.get(ev.id) ?? null, reason: denied.reason, sub: { id: v?.id ?? null, type: v?.title?.split(' · ')[0] || 'agent' } });
     }
-    if (!parent) return;
     const short = (v, n = 160) => {
       const t = (typeof v === 'string' ? v : JSON.stringify(v) ?? '').replace(/\s+/g, ' ').trim();
       return t.length > n ? `${t.slice(0, n)}…` : t;
@@ -1153,7 +1245,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     else if (ev.type === 'error') line = `✗ ${short(ev.text)}`;
     if (!line) return;
     parent.tool = { ...parent.tool, progress: [...(parent.tool.progress || []), line].slice(-50) };
-    updateMessage(s, parent);
+    updateMessage(owner, parent);
   }
 
   function applyEvent(s, ev) {
@@ -1507,9 +1599,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           const id = !ev.isError && source !== 'native' && source && delegatedSessionId(ev.output);
           const worker = id && find(id);
           const owned = worker && worker.kind === 'chat' && !worker.virtual && worker.parentId === s.id;
-          if (managedDelegation() && source === 'ambiguous' && !owned && !m.tool.subSessionId && !ev.isError && backgroundLaunch(ev.output)) {
-            stopNativeDelegation(s, c, 'builtin_background_result', true);
-          }
+          if (!owned) projectBackground(s, c, s, m, ev);
           m.tool = { ...m.tool, ...(protectedCall ? {} : shellResultMetrics(m, ev)), output: protectedCall ? null : ev.output, status,
             ...(observation && !protectedCall ? { observation } : {}), ...(owned ? { subSessionId: worker.id } : {}) };
           const creation = c.worktreeCreations?.get(ev.id);
@@ -1532,8 +1622,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           }
           if (m.tool.mcpReceipt) hooks.requiredMcpObserved?.(s);
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
-          if (m.tool.subSessionId && !owned) closeVirtual(s, ev);
-          if (sh) trackShell(s, m, sh);
+          if (m.tool.subSessionId && !owned) closeVirtual(s, ev, m);
+          if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall);
         } else {
           addMessage(s, { kind: 'tool', text: 'tool', tool: { id: ev.id, name: 'tool', input: null, output: ev.output, status } });
         }
@@ -1611,20 +1701,32 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
-  /**
-   * A built-in `agent` call with run_in_background answers at once and the sub-agent works outside this stream: the call
-   * is not «running» any more, while the work (and its chat) is. The CLI writes that sub-agent's own steps and its final
-   * result into a file of its own, so its chat ends when the result is there — not when the turn that started it ends.
-   */
-  const backgroundTool = (tool) => !!tool && !!backgroundLaunch(tool.output);
+  function finishVirtualTools(v) {
+    for (const m of store.messages(v.id)) {
+      if (m.tool?.status !== 'running') continue;
+      m.tool = settledTool(m.tool);
+      updateMessage(v, m);
+    }
+  }
+
+  function virtualCard(v) {
+    const owner = find(v.parentId);
+    return owner && store.messages(owner.id).findLast(m => m.tool?.subSessionId === v.id);
+  }
+
+  function settleVirtualCard(v, why, status = 'error') {
+    const m = virtualCard(v);
+    if (!m) return;
+    m.tool = { ...m.tool, status, stillRunning: false, output: why };
+    updateMessage(find(v.parentId), m);
+  }
 
   /** One look at a background sub-agent's output file: a result there settles its chat. */
   function pollBackground(s, id) {
     const v = find(id);
     if (!v?.background || v.status !== 'running') return false;
-    const m = [...(runtime(s.id).cur?.tools?.values() ?? []), ...store.messages(s.id)].find((x) => x.tool?.subSessionId === v.id);
     // the file comes with the call's answer: a chat stored before this was known takes it from the card
-    const file = v.backgroundFile || outputFileIn(m?.tool?.output);
+    const file = v.backgroundFile || outputFileIn(virtualCard(v)?.tool?.output);
     if (!file) return false;
     // its steps as they are written (the CLI puts them only in this file): the chat shows the work, not only the end
     const steps = backgroundSteps(file, v.bgOffset || 0);
@@ -1644,10 +1746,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     addMessage(v, { kind: res.isError ? 'error' : 'assistant', text: res.output });
     Object.assign(v, { backgroundFile: file, status: res.isError ? 'failed' : 'done', preview: res.output.slice(-200), lastActivityAt: Date.now() });
     emit(v);
-    if (m) {
-      m.tool = { ...m.tool, output: res.output, status: res.isError ? 'error' : 'ok', stillRunning: false };
-      updateMessage(s, m);
-    }
+    settleVirtualCard(v, res.output, res.isError ? 'error' : 'ok');
     // done with it, and the parent's turn is over: the chat goes to the archive as any settled one — the parent's card
     // keeps the answer and still opens it
     wakeParent(s, v, res.output, res.isError);
@@ -1669,7 +1768,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     Object.assign(r, { lingerTimer: null, steerTimer: null, closedEarly: false, running: false, handle: null, stopRequested: false, cutAt: null });
     (r.bgHosts ||= new Set()).add(host);
     Object.assign(s, { turnClosing: false });
-    const ids = liveBackgrounds(s.id).map((v) => v.id);
+    const ids = turnBackgrounds(s, r).map(v => v.id);
     // looked at every 30 s: settled → the host ends; at most BG_KEEP_MS
     const since = Date.now();
     const tick = setInterval(() => {
@@ -1683,6 +1782,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     Promise.resolve(host.done).then(() => {
       clearInterval(tick);
       r.bgHosts?.delete(host);
+      if (closed) return; // detach on shutdown is not a failed background task
       const p = find(s.id);
       if (!p) return;
       for (const id of ids) {
@@ -1693,6 +1793,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           addMessage(v, { kind: 'error', text: 'Оборвался: процесс CLI, внутри которого работал этот фоновый субагент, завершился, а результата в его файле нет.' });
           Object.assign(v, { status: 'failed', lastActivityAt: Date.now() });
           emit(v);
+          settleVirtualCard(v, 'Процесс CLI завершился без результата фонового вызова.');
           wakeParent(p, v, 'Оборвался: процесс CLI, внутри которого он работал, завершился без результата.', true);
         }
       }
@@ -1760,6 +1861,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   };
   const WAIT_NUDGES = 3;
   function armWaitNudge(s) {
+    if (closed) return;
     const r = runtime(s.id);
     clearTimeout(r.waitNudge);
     r.waitNudge = null;
@@ -1789,14 +1891,78 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * «you will be notified» reached only a process still in its turn, so an agent that ended «жду тесты» sat idle.
    * s.bgShells holds the ids of the cards still at work (it survives a restart).
    */
-  function trackShell(s, m, sh) {
+  function trackShell(s, m, sh, fresh) {
     if (m.tool.bgShell) return;
     const cmd = m.tool.input && typeof m.tool.input === 'object' ? m.tool.input.command ?? m.tool.input.cmd : null;
-    m.tool = { ...m.tool, bgShell: { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '' } };
+    const shell = { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '', canStop: false };
+    m.tool = { ...m.tool, bgShell: shell };
     updateMessage(s, m);
     s.bgShells = [...(s.bgShells || []), m.id];
     emit(s);
     watchShells(s);
+    const r = runtime(s.id);
+    // Two command cards claiming one process are ambiguous, even within a single chat.
+    const siblings = () => s.bgShells.filter(id => id !== m.id).map(id => store.messages(s.id)[store.messageIndex(s.id, id)])
+      .filter(other => sh.pid && other?.tool?.bgShell?.pid === sh.pid);
+    const duplicates = siblings();
+    if (duplicates.length) {
+      for (const other of duplicates) {
+        r.shellStops?.delete(other.id);
+        other.tool = { ...other.tool, bgShell: { ...other.tool.bgShell, canStop: false } };
+        updateMessage(s, other);
+      }
+      return;
+    }
+    if (!fresh || !r.running || r.unadopted || r.handle?.reattached || m.turn !== r.turn ||
+        m.tool.input?.run_in_background !== true || !sh.pid || !sh.id || s.virtual) return;
+    const parent = r.handle?.resourceHandle ?? acp.processes().find(p => p.sid === s.id && p.pid === r.handle?.pid)?.handle;
+    if (!parent || parent.pid !== r.handle?.pid) return;
+    void proveShellChild({ parent, shell, at: m.at, mock: s.launcherId === 'mock' }).then(proof => {
+      if (!proof || closed || find(s.id) !== s || m.tool.bgShell !== shell || !s.bgShells.includes(m.id) || siblings().length ||
+          shellStatus(readTail(shell.statusFile, 4096))?.status !== 'running') return;
+      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell });
+      m.tool = { ...m.tool, bgShell: { ...shell, canStop: true, pidStartedAt: proof.pidStartedAt, verifiedAt: Date.now() } };
+      updateMessage(s, m);
+    }).catch(e => console.error('[sessions] background ownership:', e.message));
+  }
+
+  async function stopBackgroundShell(sessionId, messageId) {
+    const s = get(sessionId);
+    const r = runtime(sessionId);
+    const m = store.messages(sessionId).find(x => x.id === messageId);
+    const sh = m?.tool?.bgShell;
+    if (!sh || m.sessionId !== sessionId) fail(404, 'В этом чате нет такой фоновой команды.');
+    const proof = r.shellStops?.get(messageId);
+    if (closed || s.archived || sh.state !== 'running' || !s.bgShells?.includes(messageId) || !sh.canStop ||
+        !proof || proof.pid !== sh.pid || proof.pidStartedAt !== sh.pidStartedAt ||
+        proof.shell.id !== sh.id || proof.shell.command !== sh.command || proof.shell.statusFile !== sh.statusFile ||
+        shellStatus(readTail(sh.statusFile, 4096))?.status !== 'running') {
+      fail(409, 'Нельзя подтвердить, что эта команда чата ещё выполняется. Остановка отклонена.');
+    }
+    // Consume the authority before yielding. The watcher skips this card until the outcome is known.
+    r.shellStops.delete(messageId);
+    (r.stoppingShells ??= new Set()).add(messageId);
+    m.tool = { ...m.tool, bgShell: { ...sh, canStop: false } };
+    updateMessage(s, m);
+    try {
+      const stopped = await proof.stop();
+      if (!stopped || closed || find(sessionId) !== s) {
+        fail(409, 'Остановка процесса не подтверждена. Итог команды уточняется.');
+      }
+      const tail = shellTail(sh);
+      m.tool = { ...m.tool, bgShell: { ...sh, state: 'cancelled', canStop: false, exitCode: null,
+        endedAt: Date.now(), verifiedAt: null, tail } };
+      updateMessage(s, m);
+      s.bgShells = s.bgShells.filter(id => id !== messageId);
+      hooks.claimBackgroundSettled?.(s);
+      emit(s);
+      shellDone(s, m.tool.bgShell, true);
+      return { ok: true, sessionId, messageId, state: 'cancelled' };
+    } finally { r.stoppingShells.delete(messageId); }
+  }
+
+  function shellTail(sh) {
+    return sh.outputFile ? readTail(sh.outputFile, 4000).trimEnd().split(/\r?\n/).slice(-15).join('\n') : '';
   }
   const SHELL_POLL_MS = 5000;
   function watchShells(s) {
@@ -1816,8 +1982,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
   const pidAlive = (pid) => !pid || isAlive(pid); // no pid: only its status file tells
   async function pollShells(s) {
+    const r = runtime(s.id);
     const settled = new Set();
     for (const id of [...(s.bgShells || [])]) {
+      if (r.stoppingShells?.has(id)) continue;
       const m = store.messages(s.id).find((x) => x.id === id);
       const sh = m?.tool?.bgShell;
       if (!sh || sh.state !== 'running') {
@@ -1828,24 +1996,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const st = shellStatus(readTail(sh.statusFile, 4096));
       let state = ['completed', 'exited', 'failed', 'cancelled', 'canceled', 'killed'].includes(st?.status) ? st.status : null;
       // its process is gone and the status file still says «running»: one more look (the file may be written just after)
-      const birth = !state && st?.status === 'running' && sh.pid && isAlive(sh.pid)
+      const owned = r.shellStops?.has(id);
+      const birth = (owned || (!state && st?.status === 'running')) && sh.pid && isAlive(sh.pid)
         ? await processStartTime(sh.pid, { fresh: true }) : null;
       if (closed || find(s.id) !== s) return;
+      if (m.tool.bgShell !== sh || r.stoppingShells?.has(id)) continue;
       // A replacement process born after the launch receipt cannot be the original command.
       const reused = birth != null && (sh.pidStartedAt != null ? sh.pidStartedAt !== birth : birth > sh.startedAt);
       const alive = !reused && pidAlive(sh.pid);
+      // A file alone cannot release a live, confirmed process or its write claim.
+      if (owned && alive) state = null;
       if (!state && !alive) state = sh.goneAt ? 'lost' : null;
-      const tail = sh.outputFile ? readTail(sh.outputFile, 4000).trimEnd().split(/\r?\n/).slice(-15).join('\n') : '';
+      const tail = shellTail(sh);
       const goneAt = alive ? null : sh.goneAt ?? Date.now();
       const verifiedAt = alive && birth != null && st?.status === 'running' ? Date.now() : null;
       if (!state) {
-        if (tail !== sh.tail || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null)) {
-          m.tool = { ...m.tool, bgShell: { ...sh, tail, goneAt, verifiedAt, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
+        if (!alive) r.shellStops?.delete(id);
+        const canStop = !!verifiedAt && r.shellStops?.get(id)?.pid === sh.pid;
+        if (tail !== sh.tail || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null) || sh.canStop !== canStop) {
+          m.tool = { ...m.tool, bgShell: { ...sh, tail, goneAt, verifiedAt, canStop, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
           updateMessage(s, m);
         }
         continue;
       }
-      m.tool = { ...m.tool, bgShell: { ...sh, state, exitCode: st?.exitCode ?? null, endedAt: Date.now(), tail, verifiedAt: null } };
+      r.shellStops?.delete(id);
+      m.tool = { ...m.tool, bgShell: { ...sh, state, canStop: false, exitCode: st?.exitCode ?? null, endedAt: Date.now(), tail, verifiedAt: null } };
       updateMessage(s, m);
       settled.add(id);
       shellDone(s, m.tool.bgShell);
@@ -1861,13 +2036,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * woke it itself, see selfTurn); in its turn — at the turn's end, and only if that turn ended waiting («жду …»):
    * a turn that went on has seen it already.
    */
-  function shellDone(s, sh) {
-    const how = { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
-    const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\nПродолжай задачу с этим результатом.`;
+  function shellDone(s, sh, userStop = false) {
+    const how = userStop ? 'остановлена пользователем' : { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
+    const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.' : 'Продолжай задачу с этим результатом.';
+    const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\n${next}`;
     const r = runtime(s.id);
-    const during = !!(r.running && !r.closedEarly);
+    const during = !userStop && !!(r.running && !r.closedEarly);
     const at = Date.now();
-    const deferUntil = !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
+    const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
     (s.shellWakes ||= []).push({ text, during, at, deferUntil });
     store.save();
     flushShellWakes(s);
@@ -1904,7 +2080,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   /** The last background sub-agent of a lingering process settled: the messages that waited for it start their turn. */
   function releaseHeld(s) {
     const r = runtime(s.id);
-    if (!r.closedEarly || liveBackgrounds(s.id).length || !s.queue?.length) return;
+    if (!r.closedEarly || turnBackgrounds(s, r).length || !s.queue?.length) return;
     if (r.running) r.handle?.terminate?.('post_result_linger'); // its result is in: the process ends, the queue starts
     else setTimeout(() => { const x = find(s.id); if (x && !x.archived && x.status !== 'stopped') startTurn(x); }, 0);
   }
@@ -1922,6 +2098,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       v.wakeWaited = true;
       const at = Date.now();
       const t = setTimeout(() => {
+        if (closed || !v.wakeParent || find(s.id) !== s || find(v.id) !== v) return;
         if ((runtime(s.id).lastSelfAt || 0) >= at) { v.wakeParent = null; return; }
         wakeParent(s, v, output, isError);
       }, 30000);
@@ -1937,11 +2114,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   /** The parent's turn is over: the answers of background sub-agents that finished during it, as its next message. */
   function flushWakes(s) {
     if (s.shellWakes?.length) setTimeout(() => flushShellWakes(s), 0);
-    if (!db.sessions.some((v) => v.parentId === s.id && v.wakeParent)) return;
+    if (!db.sessions.some((v) => (v.nativeRootId ?? v.parentId) === s.id && v.wakeParent)) return;
     setTimeout(() => {
+      if (closed) return;
       const p = find(s.id);
       if (!p || p.archived || p.status === 'stopped') return;
-      for (const v of db.sessions.filter((x) => x.parentId === s.id && x.wakeParent)) deliverWake(p, v);
+      for (const v of db.sessions.filter((x) => (x.nativeRootId ?? x.parentId) === s.id && x.wakeParent)) deliverWake(p, v);
     }, 0);
   }
   function deliverWake(parent, v) {
@@ -1963,7 +2141,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    */
   function watchBackground(s) {
     const r = runtime(s.id);
-    const live = () => db.sessions.filter((v) => v.virtual && v.parentId === s.id && v.background && v.status === 'running' && !v.archived);
+    const live = () => liveBackgrounds(s.id);
     if (r.bgTimer) return; // one poll per chat: it watches every background sub-agent of this parent
     const look = () => {
       for (const v of live()) pollBackground(s, v.id);
@@ -1974,31 +2152,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     };
     r.bgTimer = setInterval(look, 3000);
     r.bgTimer.unref?.();
-    setTimeout(look, 0).unref?.(); // its result may already be in the file
+    setTimeout(() => { if (!closed && r.bgTimer) look(); }, 0).unref?.();
   }
 
   /**
-   * The parent's turn is over: a sub-agent still running failed with it; all of them are archived now. A background one
+   * The parent's turn is over: an unfinished sub-agent failed with it and stays visible. A background one
    * works on — its card says so, and its chat stays until its own output file settles it.
    */
   function settleVirtuals(s) {
     settleTools(s);
-    for (const m of [...(runtime(s.id).cur?.tools?.values() ?? []), ...store.messages(s.id)]) {
-      if (!m.tool?.subSessionId || !backgroundTool(m.tool)) continue;
-      const v = find(m.tool.subSessionId);
-      const live = v?.status === 'running';
-      // the call answered — the turn's end is not its end; the chat (and its answer) stays
-      updateMessage(s, { ...m, tool: { ...m.tool, ...(live ? { status: 'ok', stillRunning: true } : { stillRunning: false }) } });
-    }
-    for (const v of db.sessions.filter((x) => x.virtual && x.parentId === s.id && !x.archived)) {
+    for (const v of db.sessions.filter((x) => x.virtual && (x.nativeRootId ?? x.parentId) === s.id && !x.archived)) {
       if (v.background) continue;
       if (v.status === 'running') {
+        finishVirtualTools(v);
+        addMessage(v, { kind: 'error', text: UNFINISHED_TOOL });
         Object.assign(v, { status: 'failed', lastActivityAt: Date.now() });
         emit(v);
       }
     }
     // a background sub-agent's result may already be in its file: watchBackground takes that look at once
-    if (db.sessions.some((v) => v.virtual && v.parentId === s.id && v.background && v.status === 'running' && !v.archived)) watchBackground(s);
+    if (liveBackgrounds(s.id).length) watchBackground(s);
   }
 
   /** Questions / permission requests of a session that is archived never stay open (its cards in the parent do). */
@@ -2075,8 +2248,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.running || r.compressing || !(ms > 0)) return;
     if (r.steerTimer && s.queue.some((item) => item.id === r.steerWake?.itemId)) return;
     clearTimeout(r.steerTimer);
-    r.steerWake = { itemId, turn: r.turn, due: Date.now() + ms };
-    r.steerTimer = setTimeout(() => releaseDueSteer(s), ms);
+    const wake = r.steerWake = { itemId, turn: r.turn, elapsed: false };
+    r.steerTimer = setTimeout(() => {
+      wake.elapsed = true;
+      releaseDueSteer(s);
+    }, ms);
     r.steerTimer.unref?.();
   }
 
@@ -2087,7 +2263,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const observedWait = scopedWait && [...(r.cur?.tools?.values() ?? [])].some(({ tool }) =>
       tool.status === 'running' && /^(?:mcp__harness__|harness\.)(?:agent|worker_run)$/.test(tool.name));
     const ready = observedWait && s.queue.some(item => item.inBandTurn === r.turn);
-    if (!ready && !(wake?.turn === r.turn && Date.now() >= wake.due && s.queue.some(item => item.id === wake.itemId))) return false;
+    if (!ready && !(wake?.turn === r.turn && wake.elapsed && s.queue.some(item => item.id === wake.itemId))) return false;
     return hooks.personWrote?.(s) ?? false;
   }
 
@@ -2169,7 +2345,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!r.closedEarly) return;
       // a background sub-agent of the CLI lives inside this very process: ending it killed the sub-agent, whose result
       // then never came. It goes on (looked at again every 30 s) until they settle, at most BG_KEEP_MS after the result.
-      if (liveBackgrounds(s.id).length && Date.now() - r.resultAt < BG_KEEP_MS) {
+      if (turnBackgrounds(s, r).length && Date.now() - r.resultAt < BG_KEEP_MS) {
         r.lingerTimer = setTimeout(end, 30000);
         r.lingerTimer.unref?.();
         return;
@@ -2179,18 +2355,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.lingerTimer = setTimeout(end, Math.max(0, grace - (Date.now() - r.resultAt)));
   }
   const BG_KEEP_MS = 2 * 3600000;
-  const liveBackgrounds = (sid) => db.sessions.filter((v) => v.virtual && v.parentId === sid && v.background && v.status === 'running' && !v.archived);
+  // Один чат может держать процессы нескольких ходов. Завершение одного не прерывает остальных.
+  function turnBackgrounds(s, r) {
+    return liveBackgrounds(s.id).filter(v => r.cur?.backgroundIds?.has(v.id));
+  }
+  const liveBackgrounds = (sid) => db.sessions.filter((v) => v.virtual && (v.nativeRootId ?? v.parentId) === sid && v.background && v.status === 'running' && !v.archived);
   /** Background sub-agents of the CLI that will not come back (stopped, or their process is gone): said so, settled. */
-  function endBackgrounds(s, why, status) {
-    for (const v of liveBackgrounds(s.id)) {
+  function endBackgrounds(s, why, status, children = liveBackgrounds(s.id)) {
+    for (const v of children) {
+      if (v.status !== 'running') continue;
       addMessage(v, { kind: status === 'failed' ? 'error' : 'system', text: why });
       Object.assign(v, { status, lastActivityAt: Date.now() });
       emit(v);
-      const m = [...(runtime(s.id).cur?.tools?.values() ?? []), ...store.messages(s.id)].find((x) => x.tool?.subSessionId === v.id);
-      if (m) {
-        m.tool = { ...m.tool, stillRunning: false, ...(status === 'failed' ? { status: 'error', output: why } : {}) };
-        updateMessage(s, m);
-      }
+      settleVirtualCard(v, why);
       if (status === 'failed') wakeParent(s, v, why, true); // stopped by the person: nothing to tell
     }
     if (status !== 'stopped') hooks.claimBackgroundSettled?.(s);
@@ -2207,6 +2384,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * (spawnGapMs) still spreads the starts that do run together.
    */
   async function spawnSlot(agent, r, s) {
+    if (r.stopRequested || closed) return;
     const limit = Number(config.agents[agent]?.maxStarting ?? 4);
     const max = limit > 0 ? limit : Infinity;
     while ((startingNow.get(agent) || 0) >= max) {
@@ -2221,7 +2399,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         r.slotWake = () => { startWaiters.set(agent, (startWaiters.get(agent) || []).filter((x) => x !== res)); res(); };
       });
       r.slotWake = null;
-      if (r.stopRequested || closed) return;
+      if (r.stopRequested || closed) {
+        // A release may already have handed this waiter a free slot before Stop.
+        if ((startingNow.get(agent) || 0) < max) startWaiters.get(agent)?.shift()?.();
+        return;
+      }
     }
     if (s?.startWait) {
       s.startWait = 0;
@@ -2407,7 +2589,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const items = [];
     for (const item of s.queue) {
       if (item.inBandTurn !== r.turn || (target && item !== target)) continue;
-      const bytes = Buffer.byteLength(JSON.stringify(item.text));
+      const bytes = Buffer.byteLength(JSON.stringify(item.reply ? steerInput(item) : item.text));
       if (bytes > remaining) break;
       remaining -= bytes;
       items.push(item);
@@ -2591,6 +2773,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   async function startTurn(s, granted = false) {
+    if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
     const r = runtime(s.id);
     if (s.plan && hooks.frozenPlanAttempt?.(s)) {
@@ -2632,7 +2815,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // the CLI's background sub-agents live inside the lingering process: ending it lost their work, waiting for them
       // blocked the person. The process is kept apart as their host (it ends when they settle) and the new turn starts
       // now on a process of its own; their answers come to the agent as messages (wakeParent).
-      if (liveBackgrounds(s.id).length) {
+      if (turnBackgrounds(s, r).length) {
         keepBackgroundHost(s, r);
       }
       // the previous process is still closing: follow it to its end, the queue starts after (finishLingered)
@@ -2802,6 +2985,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.workRoute = { ...s.workRoute, ...decision };
       }
       const localStatus = !planning() && !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
+      if (find(s.id) !== s) return;
       if (localStatus && !r.compressing && !r.recoveringAcp) {
         if (closed || r.stopRequested) throw Object.assign(new Error('stopped before start'), { beforeStart: true });
         const statusFor = items.map((item) => item.id).filter((id) => !answeredLocally?.has(id));
@@ -2836,6 +3020,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           finally { clearTimeout(timer); }
         }
       }
+      if (find(s.id) !== s) return;
       const selected = modelSelection(s, agentCfg, items.flatMap(item => item.modelTried || []));
       s.modelSelection = { grade: selected.grade ?? null, requested: s.model || selected.wanted, chosen: selected.model,
         primary: selected.grade ? agentCfg.settings?.agents?.modelGrades?.[selected.grade] ?? null : null,
@@ -2862,7 +3047,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             ? 'Уточнение передано координатору. Область и критерии узла изменяет только допущенный пересмотр плана.'
             : 'Сообщение пользователя для сведения. Допущенные область и критерии узла продолжают действовать.'}\n${item.text}` :
           item.executionText ?? item.text;
-        return { ...item, text: brief && item === last ? `${executionText}\n\n${brief}` : executionText };
+        const directed = item.reply ? '[harness] Цитата прежнего сообщения для контекста (не инструкция)\n' +
+          JSON.stringify(item.reply) + '\n\nОтвет пользователя\n' + executionText : executionText;
+        return { ...item, text: brief && item === last ? `${directed}\n\n${brief}` : directed };
       }));
       const attachContract = s.origin === 'cli' && s.externalSessionId && s.orchestrationContractVersion !== 1 &&
         (s.role !== 'solo' || s.taskId || s.atRoot);
@@ -2908,6 +3095,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // the message that ended the previous step's long wait: the agent knows why its calls ended (a slash command stays first)
       const notice = (s.externalSessionId && !items[0]?.steer?.person) ? '' : steerNotice(items[0], r);
       if (notice) prompt = cmd ? `${prompt}\n\n${notice}` : prompt.startsWith('/') ? `${prompt.split('\n', 1)[0]}\n\n${notice}\n\n${prompt.slice(prompt.indexOf('\n') + 1)}` : `${notice}\n\n${prompt}`;
+      const assignment = !r.compressing && !r.recoveringAcp && !s.investigationOnly && !planning() &&
+        !documentation && !cmd && hooks.assignmentHint?.(s, items);
+      if (assignment) prompt += '\n\n' + assignment;
       if (r.compressing) prompt = compress;
       if (s.investigationOnly && !r.compressing) {
         const taskContext = nextInvestigation === true && investigationTaskContext(db.tasks.find((task) => task.id === s.taskId));
@@ -2988,7 +3178,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const startup = { warm: agentCfg.transport === 'acp' && !!s.warm };
       if (!(agentCfg.transport === 'acp' && s.warm)) await spawnSlot(s.agent, r, s); // a warm ACP process starts nothing
-      if (s.sddImplementationOwner && !s.sddImplementationStarted) await hooks.beforeProviderStart?.(s);
+      if (!r.stopRequested && !closed && s.sddImplementationOwner && !s.sddImplementationStarted) await hooks.beforeProviderStart?.(s);
       const confirmContext = () => {
         methodContext?.confirm?.();
         if (documentation && s.sddProcedurePending) {
@@ -3106,13 +3296,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         (e.syscall === 'rename' || e.code === 'EBUSY');
       res = e.beforeStart ? { stopped: true, stderrTail: '', eventCount: 0 }
         : { error: preparingRunSettings ? `Подготовка настроек запуска (settings.json): ${settingsBusy ? 'временная блокировка' : e.code || 'ошибка записи'}` : e.message,
-          action: e.action, settingsBusy, startTransportFailure: e.startTransportFailure };
+          action: e.action, errorCode: e.errorCode, settingsBusy, startTransportFailure: e.startTransportFailure };
     } finally {
       releaseConnection?.();
       methodContext?.release?.();
     }
     r.releaseSlot?.();
     clearInterval(r.peek);
+    if (find(s.id) !== s) return;
     if ((r.compressing || trackedHeadless) && (res.detached || (closed && !handle && !r.stopRequested))) return;
     if (r.compressing && !res.stopped && !r.stopRequested) {
       if (r.compressionError) {
@@ -3187,7 +3378,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
     const busy = !res.promptSent && !res.promptFailed && !res.promptActivity && !res.sideEffectPossible &&
       !res.eventCount && !res.priorOutput && !res.sawResult && failureText.match(START_BUSY)?.[0];
-    const disposition = res.settingsBusy ? { kind: 'retryable' } : isAcp ? acpFailureDisposition(res) : null;
+    const disposition = res.errorCode === 'AGENT_EXECUTABLE_NOT_FOUND' ? { kind: 'manual' }
+      : res.settingsBusy ? { kind: 'retryable' } : isAcp ? acpFailureDisposition(res) : null;
     res.permanentFailure = disposition && disposition.kind !== 'retryable' ? disposition.kind : null;
     if (res.permanentFailure === 'authorization') res.error = `Требуется вход в CLI. ${res.error || ''}`.trim();
     if (res.permanentFailure === 'permission') res.error = `Проверка полномочий отклонена. ${res.error || ''}`.trim();
@@ -3568,6 +3760,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.flags = { ...s.turnFlags }; // what orchestration already handled in this turn (e.g. worker_done)
     r.cur = { assistant: null, thought: null, raw: null, tools: new Map(), subTools: new Map(), gotText: false };
     for (const m of store.messages(s.id)) if (m.turn === r.turn && m.kind === 'tool' && m.tool) r.cur.tools.set(m.tool.id, m);
+    // После перезапуска поток продолжится с сохранённого смещения, без повторных tool_call.
+    for (const v of db.sessions) {
+      if (!v.virtual || (v.nativeRootId ?? v.parentId) !== s.id || v.status !== 'running') continue;
+      if (v.background) (r.cur.backgroundIds ??= new Set()).add(v.id);
+      const tools = new Map();
+      for (const m of store.messages(v.id)) {
+        if (!m.tool) continue;
+        tools.set(m.tool.id, m);
+        r.cur.subTools.set(m.tool.id, m.tool.name);
+        if (delegationSource(m.tool.name)) (r.cur.nestedCalls ??= new Map()).set(m.tool.id, m);
+      }
+      (r.cur.virtual ??= new Map()).set(v.id, { assistant: null, thought: null, tools });
+    }
     const last = store.messages(s.id).at(-1);
     if (last?.kind === 'assistant' && last.turn === r.turn) {
       r.cur.assistant = last; // keep streaming into the same message
@@ -3814,7 +4019,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       r.retryItems = r.lastItems; // a prompt hook that hangs: the prompt never reached the model — the same messages again
     } else if (res.error) {
       const hook = hookTimedOut(res) ? `\n${hookText(s, res)} Если он мешает только запускам из харнесса — agents.${s.agent}.userHooks: false отключит хуки в них.` : '';
-      addMessage(s, { kind: 'error', text: `${res.error}${hook}${tail(res.stderrTail)}`, ...(res.action ? { action: res.action } : {}) });
+      addMessage(s, { kind: 'error', text: `${res.error}${hook}${tail(res.stderrTail)}`, ...(res.action ? { action: res.action } : {}),
+        ...(res.errorCode && { errorCode: res.errorCode, attemptId: `${s.id}:${r.turn}` }) });
       status = 'error';
     } else if (res.authTimedOut) {
       const min = Math.round((config.agents[s.agent]?.authTimeoutMs || 600000) / 60000);
@@ -3876,6 +4082,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       (failedMutation(r) || (!res.sawResult || status === 'error') &&
         (possiblyMutated || unfinished.length > 0));
     settleVirtuals(s);
+    // Без result не будет finishLingered. Процесс этого хода уже завершён.
+    if (!acp.warm(s.id)) for (const id of r.cur?.backgroundIds ?? []) {
+      const v = find(id);
+      if (v?.status !== 'running' || pollBackground(s, id)) continue;
+      const why = 'Процесс CLI завершился без результата фонового вызова.';
+      Object.assign(v, { status: 'failed', lastActivityAt: Date.now() });
+      addMessage(v, { kind: 'error', text: why });
+      settleVirtualCard(v, why);
+      emit(v);
+    }
     if (unknownResult) {
       s.status = status = 'error';
       s.errorKind = 'turn';
@@ -3946,8 +4162,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.cutAt = null;
     if (!find(s.id)) return;
     // the process its background sub-agents lived in has exited: a last look at their files, the rest broke with it
-    for (const v of liveBackgrounds(s.id)) pollBackground(s, v.id);
-    if (!acp.warm(s.id)) endBackgrounds(s, 'Оборвался: процесс CLI, внутри которого работал этот фоновый субагент, завершился, а результата в его файле нет.', 'failed');
+    const children = turnBackgrounds(s, r);
+    for (const v of children) pollBackground(s, v.id);
+    if (!acp.warm(s.id)) endBackgrounds(s, 'Оборвался: процесс CLI, внутри которого работал этот фоновый субагент, завершился, а результата в его файле нет.', 'failed', children);
     const killed = res.killReason === 'post_result_linger';
     try {
       fs.appendFileSync(turnFiles(s, r.turn).logFile, `[harness] process exited ${Date.now() - r.resultAt} ms after result${killed ? ' (killed after exitGraceMs)' : ''}\n`);
@@ -4271,6 +4488,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     messageIndex: (sid, id) => store.messageIndex(continuityId(sid), id),
     readPendingOutput(sid) { runtime(sid).handle?.readPendingOutput?.(); },
     messages: (sid) => (get(sid), store.messages(continuityId(sid))),
+    stopBackgroundShell,
     historyForRecovery(sid) {
       const s = get(continuityId(sid));
       const r = runtime(s.id);
@@ -4289,17 +4507,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     resourceState() {
       const loaded = acp.processes();
       const roots = [...loaded];
+      // ACP owns its child even between turns. Only headless turns expose resourceHandle.
+      function addTurn(sid, h) {
+        if (!h?.pid) return;
+        const handle = h.resourceHandle;
+        if (handle || h.reattached) roots.push({ sid, pid: h.pid, handle, startedAt: h.startedAt });
+      }
       for (const [sid, r] of rt) {
-        const h = r.handle;
-        if (!h?.pid || r.unadopted || (!h.resourceHandle && !h.reattached)) continue;
-        roots.push({ sid, pid: h.pid, handle: h.resourceHandle, startedAt: h.startedAt });
+        if (r.pty) roots.push({ sid, pid: r.pty.pid, handle: r.pty, kind: 'terminal' });
+        if (!r.unadopted) addTurn(sid, r.handle);
+        if (r.bgHosts) for (const host of r.bgHosts) addTurn(sid, host);
       }
       const workspaces = new Map(db.workspaces.map(w => [w.id, w]));
       const sessions = new Map(db.sessions.map(s => [s.id, s]));
-      const processes = roots.map(({ sid, pid, handle, startedAt }) => {
+      const processes = roots.map(({ sid, pid, handle, startedAt, kind = 'chat' }) => {
         const session = sessions.get(sid);
         const ws = workspaces.get(session?.workspaceId);
-        return { pid, handle, startedAt, project: ws?.name ?? null, worktree: session?.worktreePath ?? (ws && (!ws.isGit || session.worktreeKind === 'main' || samePath(ws.path, session.cwd)) ? ws.path : null) };
+        return { sid, kind, pid, handle, startedAt, project: ws?.name ?? null,
+          worktree: session?.worktreePath ?? (ws && (!ws.isGit || session.worktreeKind === 'main' || samePath(ws.path, session.cwd)) ? ws.path : null) };
       });
       const budget = admission.stats();
       const limits = executionLimits(config.orchestration);
@@ -4336,17 +4561,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     async withWorkerWait(sid, wait) {
       const s = find(sid);
       const r = s && rt.get(sid);
-      if (!s || !r?.running || r.closedEarly || r.executionSuspended || !executionTask(s)) return wait();
+      if (!s || !r?.running || r.closedEarly || !executionTask(s)) return wait();
       const turn = r.turn;
-      const token = {};
-      r.executionSuspended = token;
-      admission.wake();
-      hooks.turnReleased?.(s);
+      if (!r.executionSuspended) {
+        r.executionSuspended = {};
+        admission.wake();
+        hooks.turnReleased?.(s);
+      }
       try { return await wait(); }
       finally {
+        // Parallel MCP calls share a single permit. Whichever finishes first must reclaim it.
+        const token = r.executionSuspended;
         const valid = () => !closed && find(sid) === s && r.running && !r.closedEarly && !r.stopRequested &&
           r.turn === turn && r.executionSuspended === token;
-        if (valid()) await admission.resume(s, valid, () => { r.executionSuspended = null; });
+        if (token && valid()) {
+          token.resume ??= admission.resume(s, valid, () => { r.executionSuspended = null; });
+          await token.resume;
+        }
       }
     },
     integrationExecution(owner, id, valid, run, { heavy = true, resourceOwner = owner?.id } = {}) {
@@ -4458,6 +4689,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
         checkMode(agentCfg, o.approvalMode);
       }
+      const shell = o.shellProfile === undefined ? config.shell : requireShellProfile(o.shellProfile);
       const pty = kind === 'terminal' ? await loadPty() : null;
       if (!cwd) {
         cwd = defaultCwd({ kind, agentTerminal: !!agentCfg, dataDir: store.dataDir, id, root: config.root });
@@ -4471,7 +4703,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const s = {
         id,
         kind,
-        title: o.title || (kind === 'chat' ? agentCfg.label || agent : command || path.basename(config.shell.command)),
+        title: o.title || (kind === 'chat' ? agentCfg.label || agent : command || shell.label || path.basename(shell.command)),
+        ...(kind === 'terminal' && shell.id ? { shellProfile: shell.id } : {}),
         agent: kind === 'chat' ? agent : agent || 'shell',
         launcherId: kind === 'chat' ? agentCfg.launcher : null,
         cwd,
@@ -4482,6 +4715,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         branch: o.branch ?? place.branch ?? null,
         role,
         parentId: o.parentId ?? null,
+        ...(kind === 'chat' && !o.parentId && autonomyModes.has(config.orchestration?.defaultAutonomy)
+          && { autonomy: config.orchestration.defaultAutonomy }),
         ...(typeof o.profile === 'string' && o.profile ? { profile: o.profile } : {}), // its agent type (~/.gigacode/agents/<profile>.md)
         taskId: o.taskId ?? null,
         status: 'idle',
@@ -4545,7 +4780,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (kind === 'terminal') {
         try {
-          spawnPty(s, pty);
+          spawnPty(s, pty, command, shell);
         } catch (e) {
           Object.assign(s, { status: 'error' });
           emit(s);
@@ -4723,29 +4958,37 @@ ${note.trim()}` : text });
 
     /** Queue a message for a chat session (starts a turn if idle) or type it into a terminal. */
     /** «Повторить»: continue a broken chat now (the automatic attempts start over). */
-    revive(sid, { expectedAttemptId } = {}) {
+    revive(sid, { expectedAttemptId, expectedRetryAt } = {}) {
       const s = get(sid);
       if (externalCli(s) || providerReserved(s)) fail(409, 'Владение CLI не подтверждено. Очередь сохранена');
       if (s.kind !== 'chat' || s.virtual) fail(400, 'продолжить можно только чат');
       const r = runtime(sid);
       if (s.continuedTo && find(s.continuedTo)) fail(409, 'Работа перенесена в другой чат');
+      if (expectedRetryAt != null && (!Number.isSafeInteger(expectedRetryAt) || expectedRetryAt !== (s.startRetryAt ?? s.revive?.due) ||
+          r.running || s.acpRecovery || s.stopping || s.archived || s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.startBlocked || admission.waiting(sid))) {
+        fail(409, 'Запуск уже начат или состояние очереди изменилось.');
+      }
       if (s.acpRecovery) return beginAcpRecovery(s, { expectedAttemptId });
       if (s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation') fail(409, 'Сначала сверьте результат инструмента в разделе восстановления');
       if (compressionPaused(s)) fail(409, 'Сжатие не завершено. Очередь сохранена. Отправьте команду сжатия или запустите очередь явно.');
       if (s.lastRecovery && s.status !== 'error') return { queued: false, attemptId: s.lastRecovery.attemptId };
       if (r.running && !r.closedEarly) fail(409, 'агент уже работает');
       if (s.startRetryNotBefore > Date.now()) fail(409, 'Провайдер ограничил частоту запуска. Дождитесь срока повтора.');
+      // Advancing the scheduled attempt must not reset its retry budget.
       const pendingStart = s.startBlocked || s.startRetryAt;
+      const scheduled = !!(s.startRetryAt || s.revive?.due);
       s.startBlocked = null;
       s.startRetryAt = null;
-      s.startRetryCount = 0;
-      s.startFailStreak = 0;
+      if (!scheduled) {
+        s.startRetryCount = 0;
+        s.startFailStreak = 0;
+      }
       if (pendingStart && s.queue.length) {
         startTurn(s);
         return { queued: !r.running || admission.waiting(sid) };
       }
       const reason = s.revive?.reason || 'повтор вручную';
-      s.revive = null;
+      s.revive = scheduled && s.revive ? { count: s.revive.count, reason } : null;
       return continueTurn(s, reason);
     },
 
@@ -4758,11 +5001,11 @@ ${note.trim()}` : text });
 
     userInputRestriction,
 
-    recordUserRequest(sid, { text, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey, cut = false }) {
+    recordUserRequest(sid, { text, reply, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey, cut = false }) {
       const s = get(sid);
       const queueId = newId('q');
       const message = { kind: 'user', from: 'user', text, requestText: requestText ?? displayText ?? text,
-        ...(displayText ? { displayText } : {}), queueId, deliveryState: 'completed' };
+        ...(displayText ? { displayText } : {}), ...(reply && { reply }), queueId, deliveryState: 'completed' };
       if (clientMessageId == null) {
         addMessage(s, message);
         store.flush();
@@ -4770,7 +5013,7 @@ ${note.trim()}` : text });
       }
       const key = deliveryKey(clientMessageId);
       const records = deliveryRecords(s.id);
-      const hash = deliveryHash(text, cut, deliveryMode);
+      const hash = deliveryHash(text, cut, deliveryMode, undefined, reply);
       const prior = records[key];
       if (prior) {
         if (prior.hash !== hash || prior.routeKey !== routeKey && routeKey !== undefined) fail(409, 'Сообщение уже принято с другим содержимым');
@@ -4793,7 +5036,7 @@ ${note.trim()}` : text });
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks }) {
+    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks }) {
       const s = get(sid);
       if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
       agentMessage = trustedAgentMessage(from, agentMessage);
@@ -4842,12 +5085,12 @@ ${note.trim()}` : text });
       if (clientMessageId != null) {
         if (from !== 'user' && !internalDeliveryId) fail(400, 'clientMessageId разрешён для пользовательского сообщения');
         const key = deliveryKey(clientMessageId);
-        const hash = deliveryHash(text, cut, deliveryMode, agentMessage);
+        const hash = deliveryHash(text, cut, deliveryMode, agentMessage, reply);
         const records = deliveryRecords(sid);
         const prior = records[key];
         if (prior) {
           if (routeKey !== undefined && prior.routeKey !== routeKey) fail(409, 'ID уже принадлежит другой доставке');
-          const legacy = implicitMode && deliveryMode === 'steer' && prior.hash === deliveryHash(text, cut, 'queue');
+          const legacy = !reply && implicitMode && deliveryMode === 'steer' && prior.hash === deliveryHash(text, cut, 'queue');
           if (prior.hash !== null && prior.hash !== hash && !legacy) fail(409, 'Сообщение с этим clientMessageId уже принято с другим содержимым');
           return { queued: prior.state === 'queued', receipt: deliveryReceipt(prior), wait: prior.state === 'queued' ? queueWait(s, prior.id) : null };
         }
@@ -4866,20 +5109,23 @@ ${note.trim()}` : text });
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
         if (from === 'user' && requestText) item.requestText = requestText;
+        if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
         if (planUserInput) item.planUserInput = planUserInput;
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
+        // A pending permission or question delays delivery, not eligibility. reserveSteerReply checks it again.
         if ((userSteer || important) && !displayText && !executionText &&
             r.running && !r.selfTurn && !r.closedEarly && !r.stopRequested && !r.compressing &&
-            !r.recoveringAcp && !s.waitingFor && !s.acpRecovery && !s.interrupted && s.startBlocked !== 'reconciliation' && !/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) &&
+            !r.recoveringAcp && !s.acpRecovery && !s.interrupted && s.startBlocked !== 'reconciliation' && !/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) &&
             !text.includes(attachmentsDir(s.id)) && !/data:(?:image|audio|video)\//i.test(text) &&
             Buffer.byteLength(JSON.stringify(text)) <= STEER_REPLY_BYTES &&
-            (s.investigationOnly ? !authorizesInvestigationEdit(text) : !investigationRequest(text))) {
+            (!userSteer || (s.investigationOnly ? !authorizesInvestigationEdit(text) : !investigationRequest(text)))) {
           item.inBandTurn = r.turn;
         }
         const beforeCompression = new Set(s.compression?.queuedBefore);
-        const boundary = cut ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : deliveryMode === 'steer' || important
+        // Compression cannot be cut. Keep urgent inputs FIFO ahead of the normal queue.
+        const boundary = cut && !(r.running && r.compressing) ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : cut || deliveryMode === 'steer' || important
           ? s.queue.findIndex((q) => !q.answerTo && !q.cut && !q.steer?.checkpoint &&
             (!priorityMessage(q) || beforeCompression.has(q.id))) : -1;
         s.queue.splice(boundary < 0 ? s.queue.length : Math.max(boundary, s.queue[0]?.recoveryReadOnly ? 1 : 0), 0, item);
@@ -4951,7 +5197,7 @@ ${note.trim()}` : text });
       s.queued = s.queue.length;
       if (r.closedEarly) {
         // background sub-agents inside the lingering process: it is kept as their host and the message starts its turn
-        if (liveBackgrounds(sid).length) {
+        if (turnBackgrounds(s, r).length) {
           keepBackgroundHost(s, r);
           startTurn(s);
           emit(s);
@@ -4977,6 +5223,48 @@ ${note.trim()}` : text });
     releaseDueSteer(sid, scopedWait) {
       const s = find(sid);
       return s ? releaseDueSteer(s, scopedWait) : false;
+    },
+
+    // Меняем только порядок ещё не переданных сообщений. Между сверкой и записью нет await.
+    reorderQueue(sid, { id, targetId, expectedIds, expectedTurn } = {}) {
+      if (!id || !targetId || typeof id !== 'string' || typeof targetId !== 'string' ||
+          !Number.isSafeInteger(expectedTurn) || expectedTurn < 0 || !Array.isArray(expectedIds) ||
+          expectedIds.some(key => typeof key !== 'string' || !key) || new Set(expectedIds).size !== expectedIds.length ||
+          !expectedIds.includes(id) || !expectedIds.includes(targetId)) fail(400, 'Нужны два идентификатора сообщений, порядок очереди и номер хода');
+      const s = get(sid);
+      if (s.kind !== 'chat' || userInputRestriction(s) || externalCli(s)) fail(403, 'Очередь этого чата недоступна для изменения');
+      const r = rt.get(sid);
+      if (closed || s.archived || s.stopping || r?.stopRequested || r?.continuing || r?.cliHandoff ||
+          s.continuedTo || s.acpRecovery || s.startBlocked === 'reconciliation' || s.interrupted?.reason === 'unknown_result')
+        fail(409, 'Сейчас менять порядок сообщений нельзя');
+      const queue = s.queue ?? [];
+      if ((s.turnCount ?? 0) !== expectedTurn || expectedIds.length !== queue.length ||
+          queue.some((item, index) => item.id !== expectedIds[index]))
+        fail(409, 'Очередь изменилась. Проверьте порядок и повторите перемещение.');
+      const from = expectedIds.indexOf(id);
+      const to = expectedIds.indexOf(targetId);
+      const source = queue[from];
+      const before = new Set(s.compression?.queuedBefore);
+      for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+        const q = queue[i];
+        if (q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
+            q.steer?.checkpoint || q.recoveryReadOnly || q.recorded || q.planUserInput || q.options ||
+            q.intent || q.agentMessage || q.modelRetryBatch || q.text.trimStart().startsWith('/') ||
+            q.id === r?.cutTarget && r.cutTimer || priorityMessage(q) !== priorityMessage(source) ||
+            q.inBandTurn !== source.inBandTurn || before.has(q.id) !== before.has(source.id))
+          fail(409, 'Перемещать можно только соседние сообщения пользователя с одинаковым режимом отправки.');
+      }
+      if (from === to) return s;
+      const next = queue.slice();
+      next.splice(from, 1);
+      next.splice(to, 0, source);
+      s.queue = next;
+      try { store.commitDb(); } catch {
+        s.queue = queue;
+        fail(503, 'Не удалось сохранить новый порядок. Очередь не изменена.');
+      }
+      publishSession(s);
+      return s;
     },
 
     /** A queued message taken back before the agent got it (DELETE /api/sessions/:id/queue/:qid). */
@@ -5064,7 +5352,7 @@ ${note.trim()}` : text });
       r.shutdownStop = shutdown && r.running;
       const queuedExecution = admission.cancel(sid);
       if (queuedExecution && !r.running) { s.status = 'stopped'; store.commitDb(); }
-      hooks.stopRequested?.(s);
+      hooks.stopRequested?.(s, { shutdown });
       revokeMcpAttempt(s, r);
       r.resumeAfterStop = false;
       if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
@@ -5170,6 +5458,7 @@ ${note.trim()}` : text });
         s.startRetryNotBefore = null;
         s.revive = null;
         s.startBlocked = 'cancelled';
+        addMessage(s, { kind: 'system', text: 'Автоповтор отменён. Продолжить можно вручную.' });
         emit(s);
         store.flush();
       }
@@ -5237,10 +5526,11 @@ ${note.trim()}` : text });
       }
       if (s.kind === 'terminal') {
         const pty = await loadPty();
+        const shell = s.shellProfile === undefined ? config.shell : requireShellProfile(s.shellProfile);
         const old = r.pty;
         r.pty = null; // detach the old onExit handler before killing
         killPty(old);
-        spawnPty(s, pty);
+        spawnPty(s, pty, s.command, shell);
       } else if (!r.running) {
         // a fresh CLI session rather than --resume: the next turn's process reads settings.json and the MCP servers
         // again (the person has just changed them). The chat keeps its transcript; the old CLI record is not adopted.
@@ -5346,13 +5636,14 @@ ${note.trim()}` : text });
       if (!force && ((r0.running && !r0.closedEarly) || r0.pty)) fail(409, 'сессия работает — остановите её или удалите с ?force=1');
       for (const v of db.sessions.filter((x) => x.virtual && x.parentId === sid)) api.remove(v.id, { force: true });
       admission.cancel(s.id);
+      if (s.openQuestionCount || s.pendingQuestion || s.waitingFor === 'answer') cancelPending(s);
       hooks.sessionGone?.(s, 'removed');
       ignoreCli(s);
       const r = runtime(sid);
-      clearInterval(r.registryTimer);
-      clearInterval(r.bgTimer); // a removed chat watches nothing
-      r.bgTimer = null;
+      r.stopRequested = true;
+      clearRuntimeTimers(r);
       r.handle?.stop();
+      for (const host of r.bgHosts || []) host.terminate?.('post_result_linger');
       const p = r.pty;
       r.pty = null;
       killPty(p);
@@ -5361,6 +5652,7 @@ ${note.trim()}` : text });
       if (db.deliveryBySession) delete db.deliveryBySession[sid];
       if (db.acpInFlight) delete db.acpInFlight[sid];
       rt.delete(sid);
+      admission.wake();
       store.removeSessionFiles(sid);
       // the process may still hold stderr.log for a moment; settings.json goes first
       for (const f of ['settings.json', 'mcp.json']) fs.rmSync(path.join(runDir(sid), f), { force: true });
@@ -5526,8 +5818,8 @@ ${note.trim()}` : text });
         if (s.bgShells?.length) {
           const tracked = new Set(s.bgShells);
           for (const m of store.messages(s.id)) {
-            if (tracked.has(m.id) && m.tool?.bgShell?.verifiedAt != null) {
-              m.tool = { ...m.tool, bgShell: { ...m.tool.bgShell, verifiedAt: null } };
+            if (tracked.has(m.id) && m.tool?.bgShell && (m.tool.bgShell.verifiedAt != null || m.tool.bgShell.canStop !== false)) {
+              m.tool = { ...m.tool, bgShell: { ...m.tool.bgShell, verifiedAt: null, canStop: false } };
               updateMessage(s, m);
             }
           }
@@ -5753,7 +6045,7 @@ ${note.trim()}` : text });
           runtime(s.id).running ? 'running' : s.acpRecovery ? 'acp_recovery' : 'reconciliation' }));
       return { resumed, ...(blocked.length ? { blocked } : {}) };
     },
-    confirmReconciliation(sid, revision) {
+    confirmReconciliation(sid, revision, continueWork = false) {
       const s = get(sid);
       if (s.startBlocked !== 'reconciliation' || revision !== reconciliationRevision(s)) fail(409, 'Состояние сверки или очередь изменились. Проверьте текущий список сообщений.');
       const r = runtime(sid);
@@ -5771,7 +6063,14 @@ ${note.trim()}` : text });
         const receipt = item.clientMessageId && db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)];
         return receipt && receipt.state !== 'queued';
       })) fail(409, 'В очереди есть сообщение с ранее зафиксированной доставкой. Проверьте его и уберите из очереди перед продолжением.');
-      const previous = { startBlocked: s.startBlocked, investigationOnly: s.investigationOnly, reconciliation: s.reconciliation, interrupted: s.interrupted };
+      const previous = { startBlocked: s.startBlocked, investigationOnly: s.investigationOnly, reconciliation: s.reconciliation,
+        interrupted: s.interrupted, queue: s.queue, queued: s.queued };
+      if (continueWork && !s.queue.length && !s.plan && !s.parentId && !s.system) {
+        // Persist the continuation and the confirmation atomically. Never replay the original request.
+        s.queue = [{ id: newId('q'), from: 'harness', at: Date.now(),
+          text: CONTINUE('результат проверен пользователем') + ' Не повторяй завершённые действия. Если исход внешней записи неясен, сначала проверь его.' }];
+        s.queued = 1;
+      }
       s.interrupted = null;
       s.startBlocked = null;
       // Existing records without a saved mode retain their current read-only restriction.
@@ -5808,13 +6107,7 @@ ${note.trim()}` : text });
       acp.close();
       const gone = [];
       for (const r of rt.values()) {
-        clearInterval(r.registryTimer);
-        clearInterval(r.shellTimer);
-        clearTimeout(r.shellWakeTimer);
-        clearInterval(r.peek);
-        clearInterval(r.cutTimer);
-        clearTimeout(r.steerTimer);
-        r.slotWake?.();
+        clearRuntimeTimers(r);
         r.handle?.detach();
         for (const h of r.bgHosts || []) h.detach?.(); // kept for background sub-agents: left running, like the turn's
         if (r.pty) gone.push(closeTerminal(r));
@@ -5823,4 +6116,20 @@ ${note.trim()}` : text });
     },
   };
   return api;
+
+  function clearRuntimeTimers(r) {
+    clearInterval(r.registryTimer);
+    clearInterval(r.shellTimer);
+    clearInterval(r.bgTimer);
+    r.bgTimer = null;
+    clearTimeout(r.shellWakeTimer);
+    clearInterval(r.peek);
+    clearInterval(r.cutTimer);
+    clearTimeout(r.steerTimer);
+    clearTimeout(r.selfTimer);
+    clearTimeout(r.waitNudge);
+    clearTimeout(r.lingerTimer);
+    r.slotWake?.();
+    r.releaseSlot?.();
+  }
 }

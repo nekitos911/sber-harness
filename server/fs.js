@@ -67,7 +67,7 @@ export function list(cwd, rel = '') {
     .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
 }
 
-export function readFile(cwd, rel) {
+export function readFile(cwd, rel, ifVersion) {
   const { root, abs } = resolveInside(cwd, rel);
   let st;
   try {
@@ -81,7 +81,9 @@ export function readFile(cwd, rel) {
   if (st.size > MAX_TEXT) return { ...res, binary: true }; // too large to show as text
   const buf = fs.readFileSync(abs);
   if (buf.length > MAX_TEXT || buf.subarray(0, 8000).includes(0)) return { ...res, size: buf.length, binary: true };
-  return { ...res, size: buf.length, content: buf.toString('utf8'), version: versionOf(buf) };
+  const version = versionOf(buf);
+  if (version === ifVersion) return { unchanged: true, version };
+  return { ...res, size: buf.length, content: buf.toString('utf8'), version };
 }
 
 export function writeFile(cwd, rel, content, version) {
@@ -118,36 +120,48 @@ export function writeFile(cwd, rel, content, version) {
 
 const SEARCH_TTL_MS = 10000;
 const WALK_CAP = 50000;
-const fileCache = new Map(); // cwd -> { at, files }
+const fileCache = new Map();
 
-function walk(root) {
+async function walk(root) {
+  // A common folder may contain many services. Visit siblings first so a
+  // single large checkout cannot crowd out every other project's root files.
   const files = [];
-  const stack = [''];
-  while (stack.length && files.length < WALK_CAP) {
-    const rel = stack.pop();
-    let entries = [];
-    try { entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { continue; }
-    for (const e of entries) {
-      if (SKIP.has(e.name)) continue;
-      const p = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) stack.push(p);
-      else files.push(p);
+  const dirs = [''];
+  for (let cursor = 0; cursor < dirs.length && files.length < WALK_CAP; ) {
+    const batch = dirs.slice(cursor, cursor + 4);
+    const lists = await Promise.all(batch.map(rel =>
+      fs.promises.readdir(path.join(root, rel), { withFileTypes: true }).catch(() => [])));
+    for (const [i, entries] of lists.entries()) {
+      const rel = batch[i];
+      for (const entry of entries) {
+        if (SKIP.has(entry.name) || entry.isSymbolicLink()) continue;
+        const p = rel ? rel + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) dirs.push(p);
+        else if (entry.isFile()) files.push(p);
+        if (files.length >= WALK_CAP) return files;
+      }
     }
+    cursor += batch.length;
   }
   return files;
 }
 
-/** Workspace files (git ls-files incl. untracked, not ignored; else a walk), cached per cwd for ~10 s. */
-async function workspaceFiles(cwd) {
+async function listWorkspace(cwd) {
+  try {
+    const { stdout } = await git(cwd, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+    return [...new Set(stdout.split('\0').filter(Boolean))];
+  } catch {
+    return walk(cwd);
+  }
+}
+
+/** Share concurrent lookups while typing and bound memory across worktrees. */
+function workspaceFiles(cwd) {
   const hit = fileCache.get(cwd);
   if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.files;
-  let files;
-  try {
-    files = (await git(cwd, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).stdout.split('\0').filter(Boolean);
-  } catch {
-    files = walk(cwd);
-  }
-  files = [...new Set(files)];
+  const files = listWorkspace(cwd);
+  fileCache.delete(cwd);
+  if (fileCache.size >= 16) fileCache.delete(fileCache.keys().next().value);
   fileCache.set(cwd, { at: Date.now(), files });
   return files;
 }

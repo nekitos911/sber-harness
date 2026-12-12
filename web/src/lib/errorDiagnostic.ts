@@ -28,6 +28,33 @@ function jsonObject(raw: string) {
   } catch { return null }
 }
 
+const missingLauncher = /^(?:Не удалось запустить агента:\s*)?Лаунчер GigaCode не найден:/iu
+
+// Only coalesce identical adjacent records. A timestamp or a turn alone is not an attempt ID.
+export function groupLauncherErrors(list: Message[]): Message[] {
+  let grouped: Message[] | undefined
+  for (let i = 0; i < list.length; i++) {
+    const first = list[i]
+    if (first.kind === 'error' && !first.action && !first.link && missingLauncher.test(first.text)) {
+      const start = i
+      while (i + 1 < list.length) {
+        const next = list[i + 1]
+        if (next.kind !== 'error' || next.action || next.link || next.sessionId !== first.sessionId || next.text !== first.text) break
+        i++
+      }
+      if (i > start) {
+        grouped ??= list.slice(0, start)
+        const records = list.slice(start, i + 1)
+        const log = records.map(m => `${new Date(m.at).toLocaleString('ru-RU')} · ${m.id}`).join('\n')
+        grouped.push({ ...list[i], text: first.text + '\n\nЗаписей об ошибке: ' + records.length + '\n' + log })
+        continue
+      }
+    }
+    grouped?.push(first)
+  }
+  return grouped ?? list
+}
+
 export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherId?: string | null) {
   const [head, ...stderrParts] = plain(message.text).split(/\r?\n\r?\nstderr:\r?\n/u)
   const stderr = stderrParts.join('\n\nstderr:\n').trim()
@@ -36,8 +63,9 @@ export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherI
   const [first, ...rest] = head.trim().split(/\r?\n/u)
   const firstFailure = startupNotice(first) ? [...rest, ...stderr.split(/\r?\n/u)].find(line => line.trim() && !startupNotice(line)) : first
   const reported = obj(parsed?.error).message ?? parsed?.message
-  const summary = diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : firstFailure || 'Причина сбоя не указана в логе')
-  const details = parsed || stderr || startupNotice(first) || rest.some((line) => line.trim())
+  const missing = missingLauncher.test(first)
+  const summary = missing ? 'GigaCode не найден' : diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : firstFailure || 'Причина сбоя не указана в логе')
+  const details = missing || parsed || stderr || startupNotice(first) || rest.some((line) => line.trim())
     ? bounded([
       parsed ? safeJson(parsed) : diagnosticText(head.trim()),
       stderr && ('stderr:\n' + (parsedStderr ? safeJson(parsedStderr) : diagnosticText(stderr))),

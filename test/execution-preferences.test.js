@@ -44,6 +44,9 @@ async function setup(t, overrides = {}) {
 }
 
 test('orchestration settings round-trip without rewriting legacy settings and reject invalid limits', async t => {
+  t.mock.method(os, 'availableParallelism', () => 8);
+  t.mock.method(os, 'totalmem', () => 16 * 1024 ** 3);
+  t.mock.method(process, 'constrainedMemory', () => 0);
   const { h } = await setup(t, { customPolicy: 'preserve-me' });
   const read = async () => (await h.api('GET', '/api/settings')).body.orchestration;
   const write = (orchestration) => h.api('PUT', '/api/settings', { orchestration });
@@ -110,7 +113,9 @@ test('explicit worker_start and ephemeral share global admission, and a saturate
 });
 
 test('per-task slot is released on a synchronous worker wait and the parent resumes on a permit', async t => {
-  const h = await setup(t, { maxActiveWorkers: 1, maxWorkersPerTask: 1 });
+  t.mock.method(os, 'availableParallelism', () => 1);
+  const h = await setup(t);
+  assert.equal(h.h.srv.config.orchestration.maxActiveWorkers, 1);
   const owner = await h.open();
   const parent = await h.run(owner, '#agentmcp Explore #done Grandchild\n#done Parent');
   await waitFor(async () => (await h.state()).sessions.some((s) => s.parentId === parent && s.report?.summary === 'Grandchild'), { what: 'grandchild reports within one slot' });

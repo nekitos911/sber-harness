@@ -1,7 +1,7 @@
 // Console-level MCP client: the harness itself calls MCP servers (task tracker, PR service).
 // Servers: config.mcpServers merged over the mcpServers of config.mcpServersFrom (~/.gigacode/settings.json,
 // env CONSOLE_MCP_SETTINGS). Transports: stdio (newline-delimited JSON-RPC) and streamable HTTP (POST; JSON or
-// SSE response; Mcp-Session-Id). Every call connects, initializes, calls and closes (per-call timeout).
+// SSE response; Mcp-Session-Id). Reads share a connection. Writes use a fresh connection and are never replayed.
 // Secrets (docs/ARCHITECTURE.md "Console MCP"): resolved at call time, never logged or returned by an API.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -546,7 +546,7 @@ function timeoutError(name, method, ms) {
   return Object.assign(new Error(`MCP ${name}: ${method} — нет ответа за ${ms} мс`), { status: 504, kind: 'timeout' });
 }
 
-function stdioTransport(name, cfg, root) {
+function stdioTransport(name, cfg, root, disconnected) {
   const { file, args } = resolveCommand(cfg.command);
   const child = spawn(file, [...args, ...(cfg.args || [])], spawnOptions({
     cwd: cfg.cwd ? path.resolve(root, cfg.cwd) : root,
@@ -564,6 +564,7 @@ function stdioTransport(name, cfg, root) {
     dead = true;
     for (const p of pending.values()) p.reject(err);
     pending.clear();
+    disconnected?.();
   };
 
   readRpcFrames(child.stdout, (line) => {
@@ -582,6 +583,8 @@ function stdioTransport(name, cfg, root) {
   }, (error) => { die(error); endChild(child); });
   child.stderr.setEncoding('utf8').on('data', (d) => { stderr = (stderr + d).slice(-2000); });
   child.stdin.on('error', die);
+  child.stdout.on('error', die);
+  child.stderr.on('error', die);
   child.stdout.on('close', () => die(new Error('MCP output closed')));
   child.on('error', (e) => die(rpcError(name, e)));
   child.on('exit', (code) => die(rpcError(name, { message: `сервер завершился с кодом ${code}${stderr ? `: ${stderr.trim()}` : ''}` })));
@@ -649,23 +652,25 @@ function httpTransport(name, cfg, getHeaders = () => cfg.headers) {
     const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...getHeaders() };
     if (sessionId) headers['mcp-session-id'] = sessionId;
     if (protocolVersion) headers['mcp-protocol-version'] = protocolVersion;
-    let res;
+    let res, text;
+    const signal = AbortSignal.timeout(ms);
     try {
-      res = await fetch(cfg.url, { method: 'POST', redirect: 'error', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(ms), ...(dispatcher ? { dispatcher } : {}) });
+      res = await fetch(cfg.url, { method: 'POST', redirect: 'error', headers, body: JSON.stringify(body), signal, ...(dispatcher ? { dispatcher } : {}) });
+      sessionId = res.headers.get('mcp-session-id') || sessionId;
+      if (res.ok && body.id != null) text = await boundedResponse(res);
+      else await res.body?.cancel();
     } catch (e) {
       // a bare «fetch failed» says nothing about what to fix: name the reason and the address that did not answer
-      if (e.name === 'TimeoutError') throw timeoutError(name, body.method, ms);
+      if (signal.aborted || e.name === 'TimeoutError') throw timeoutError(name, body.method, ms);
       throw Object.assign(new Error(`MCP ${name}: сеть — ${networkReason(e)} (${cfg.url})`), { status: 502, network: true, kind: 'transport' });
     }
-    sessionId = res.headers.get('mcp-session-id') || sessionId;
     if (!res.ok) {
-      await res.body?.cancel();
       const kind = res.status === 401 ? 'auth' : res.status === 403 ? 'permission' : 'transport';
       throw rpcError(name, { message: 'HTTP ' + res.status, kind });
     }
-    if (body.id == null) { await res.body?.cancel(); return null; }
+    if (body.id == null) return null;
     // shortcut: an SSE response is read to its end; streamable-HTTP servers close it after the response.
-    const msg = (res.headers.get('content-type') || '').includes('text/event-stream') ? parseSse(await boundedResponse(res), body.id) : JSON.parse(await boundedResponse(res));
+    const msg = (res.headers.get('content-type') || '').includes('text/event-stream') ? parseSse(text, body.id) : JSON.parse(text);
     if (!validRpcMessage(msg) || msg.id !== body.id || msg.method) throw rpcError(name, { message: 'в потоке событий нет ответа JSON-RPC' });
     if (msg.error) throw rpcError(name, msg.error);
     return msg.result;
@@ -677,7 +682,7 @@ function httpTransport(name, cfg, getHeaders = () => cfg.headers) {
       if (method === 'initialize') protocolVersion = result?.protocolVersion || PROTOCOL;
       return result;
     },
-    notify: (method, params) => post({ jsonrpc: '2.0', method, ...(params ? { params } : {}) }, 10000).catch(() => {}),
+    notify: (method, params) => post({ jsonrpc: '2.0', method, ...(params ? { params } : {}) }, cfg.timeoutMs || 15000),
     reusable: () => !!sessionId,
     close() {
       if (sessionId) fetch(cfg.url, { method: 'DELETE', redirect: 'error', headers: { 'mcp-session-id': sessionId, ...cfg.headers }, signal: AbortSignal.timeout(2000), ...(dispatcher ? { dispatcher } : {}) }).then((res) => res.body?.cancel()).catch(() => {}).finally(() => dispatcher?.destroy().catch(() => {}));
@@ -743,11 +748,11 @@ export function createMcpManager(config) {
   const idleMs = 30000;
   let closed = false;
 
-  async function open(name, cfg) {
+  async function open(name, cfg, disconnected) {
     const ms = cfg.timeoutMs || 15000;
     const transport = cfg.transport === 'http'
       ? httpTransport(name, { ...cfg, dispatcher: tlsDispatcher(cfg, config) })
-      : stdioTransport(name, cfg, config.root);
+      : stdioTransport(name, cfg, config.root, disconnected);
     try {
       const init = await transport.request('initialize', { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: CLIENT_INFO }, ms);
       await transport.notify('notifications/initialized');
@@ -804,7 +809,11 @@ export function createMcpManager(config) {
     let entry = pool.get(name);
     if (entry?.revision !== revision) {
       if (entry) invalidate(name);
-      entry = { revision, cfg, active: 0, connection: open(name, cfg), tools: null };
+      entry = { revision, cfg, active: 0, tools: null };
+      entry.connection = open(name, cfg, () => {
+        // Active requests handle their own failures and cooldown. An idle exit has no waiter.
+        if (!entry.active && pool.get(name) === entry) invalidate(name);
+      });
       pool.set(name, entry);
     }
     if (entry.active >= 16) fail(503, 'MCP read queue is full');
@@ -844,7 +853,8 @@ export function createMcpManager(config) {
     do {
       const result = await request('tools/list', cursor ? { cursor } : {});
       if (!Array.isArray(result?.tools) || result.tools.some((tool) => typeof tool?.name !== 'string')) fail(502, 'Invalid MCP tools list');
-      tools.push(...result.tools);
+      // One valid RPC frame can contain more entries than V8 permits as call arguments.
+      for (const tool of result.tools) tools.push(tool);
       cursor = result.nextCursor;
       if (cursor && (typeof cursor !== 'string' || cursors.has(cursor) || cursors.size >= 99)) fail(502, 'Invalid MCP tools cursor');
       cursors.add(cursor);

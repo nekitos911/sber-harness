@@ -1,3 +1,4 @@
+import { StopCommand } from './StopActivity'
 import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Bot, Brain, Check, CircleHelp, CircleX, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs } from '../../api'
@@ -260,7 +261,8 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
       </span>
     </>}>
     <div className="step-details">
-      <strong>Фоновая команда</strong>
+      <div className="shell-step-title"><strong>Фоновая команда</strong>
+        <StopCommand owner={message.sessionId} id={message.id} /></div>
       {invocation && <pre tabIndex={0} aria-label="Команда">{invocation}</pre>}
       <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
       <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>

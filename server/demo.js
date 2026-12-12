@@ -19,7 +19,7 @@ export function demoOverrides(root, dataDir) {
     defaultAgent: 'mock',
     agents: {
       gigacode: { skillsDir: path.join(dataDir, 'gigacode', 'skills'), commandsDir: path.join(dataDir, 'gigacode', 'commands') },
-      mock: { skillsDir: path.join(dataDir, 'mock', 'skills'), commandsDir: path.join(dataDir, 'mock', 'commands') },
+      mock: { env: { HARNESS_DEMO_UI: '1' }, skillsDir: path.join(dataDir, 'mock', 'skills'), commandsDir: path.join(dataDir, 'mock', 'commands') },
     },
     mcpServersFrom: null,
     history: { adopt: false },

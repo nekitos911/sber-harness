@@ -60,24 +60,31 @@ export function descendants(sessions: Session[], id: string): TreeNode[] {
   }
   const out: TreeNode[] = []
   const seen = new Set([id]) // a parent loop must not hang the panel
-  const walk = (pid: string, depth: number) => {
-    for (const s of [...(kids.get(pid) ?? [])].sort((a, b) => a.createdAt - b.createdAt)) {
-      if (seen.has(s.id)) continue
-      seen.add(s.id)
-      out.push({ s, depth })
-      walk(s.id, depth + 1)
-    }
+  const pending: TreeNode[] = []
+  const push = (parent: string, depth: number) => {
+    const rows = kids.get(parent)
+    if (!rows) return
+    rows.sort((a, b) => a.createdAt - b.createdAt)
+    for (let i = rows.length - 1; i >= 0; i--) pending.push({ s: rows[i], depth })
   }
-  walk(id, 0)
+  push(id, 0)
+  while (pending.length) {
+    const node = pending.pop()!
+    if (seen.has(node.s.id)) continue
+    seen.add(node.s.id)
+    out.push(node)
+    push(node.s.id, node.depth + 1)
+  }
   return out
 }
 
-export type Bucket = 'run' | 'wait' | 'done' | 'fail' | 'stop'
+export type Bucket = 'queued' | 'run' | 'wait' | 'done' | 'fail' | 'stop'
 
 /** A helper's state in the counts at the top: its report decides once it settled, else what it is doing. */
 export function bucket(v: VisualState, report?: Session['report']): Bucket {
   if (v === 'waiting_answer' || v === 'waiting_permission' || v === 'auth') return 'wait'
-  if (v === 'running' || v === 'starting' || v === 'stalled' || v === 'queued') return 'run'
+  if (v === 'queued') return 'queued'
+  if (v === 'running' || v === 'starting' || v === 'stalled') return 'run'
   if (v === 'error' || v === 'interrupted' || report?.status === 'failed' || report?.status === 'timeout') return 'fail'
   if (v === 'stopped' || report?.status === 'stopped') return 'stop'
   return 'done'
@@ -293,12 +300,9 @@ export function branchHasTask(branch: string | null, keys: Set<string>) {
   return (branch?.toUpperCase().match(/(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![A-Z0-9_])/g) ?? []).some((key) => keys.has(key))
 }
 
-/** One bounded page, even when a query or a new turn shrinks the list. */
-export function inspectorPage<T>(items: T[], position: number, size: number, query = '', text?: (item: T) => string) {
+/** Filter the whole collection before limiting the mounted rows. */
+export function inspectorRows<T>(items: T[], limit: number, query = '', text?: (item: T) => string) {
   const needle = query.trim().replace(/\\/g, '/').toLowerCase()
   const matching = needle && text ? items.filter((item) => text(item).replace(/\\/g, '/').toLowerCase().includes(needle)) : items
-  const total = matching.length
-  const pages = Math.ceil(total / size)
-  const page = Math.max(0, Math.min(position, pages - 1))
-  return { rows: matching.slice(page * size, (page + 1) * size), page, pages, total }
+  return { rows: matching.slice(0, limit), total: matching.length }
 }

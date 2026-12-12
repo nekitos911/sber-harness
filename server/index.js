@@ -43,6 +43,8 @@ import { registerWorkspaceRoutes } from './workspace-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerHandoffRoutes } from './handoff-routes.js';
 import { registerSessionRoutes } from './session-routes.js';
+import { shellProfiles } from './shell-profiles.js';
+import { terminalIcons } from './terminal-icons.js';
 import { registerGitRoutes } from './git-routes.js';
 import { registerPrRoutes } from './pr-routes.js';
 import { registerHistoryRoutes } from './history-routes.js';
@@ -57,7 +59,7 @@ const MIME = {
 };
 const NO_BUILD_HTML = '<!doctype html><meta charset="utf-8"><title>Harness</title><body style="font-family:sans-serif;padding:2rem"><h1>UI is not built</h1><p>Run <code>npm run build</code> (or start with <code>npm run dev</code>) and reload.</p></body>';
 // optional API groups this server implements (docs/ARCHITECTURE.md "Feature flags"); a flag ships with its route
-export const FEATURES = ['handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
+export const FEATURES = ['assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
   'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters', 'pr-exact-status'];
 // titles of operations the UI may follow by sending x-job-id (WS { t: 'job' } frames)
 const JOB_TITLES = {
@@ -202,7 +204,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   }
   const commitScope = createCommitScope({ store, sessions, config });
   const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, projectSettings, mcp, commitScope,
-    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p), proposeTargets: (...args) => intake.proposeReleaseTargets(...args) });
+    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p), inspectTargets: (...args) => intake.inspectTargets(...args), proposeTargets: (...args) => intake.proposeReleaseTargets(...args) });
   const tokenBuf = Buffer.from(store.token);
   const sameToken = (token, expected) => {
     if (typeof token !== 'string' || token.length > expected.length) return false;
@@ -343,7 +345,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       ide: config.ide ?? null,
       orchestration: {
         reviewMode: config.orchestration.reviewMode, subagents: config.orchestration.subagents, workerMayCommit: !!config.orchestration.workerMayCommit, review: config.orchestration.review,
-        strategy: config.orchestration.strategy, depthPreference: config.orchestration.depthPreference, reviewPreference: config.orchestration.reviewPreference,
+        defaultAutonomy: config.orchestration.defaultAutonomy, strategy: config.orchestration.strategy, depthPreference: config.orchestration.depthPreference, reviewPreference: config.orchestration.reviewPreference,
         maxActiveWorkers: config.orchestration.maxActiveWorkers, maxWorkersPerTask: config.orchestration.maxWorkersPerTask,
         maxConcurrentChecks: config.orchestration.maxConcurrentChecks, minFreeMemoryMiB: config.orchestration.minFreeMemoryMiB,
         subagentRetention: config.orchestration.subagentRetention,
@@ -639,7 +641,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   function orchestrationPatch(o) {
     if (!isObj(o)) fail(400, 'orchestration: нужен объект');
     const p = {};
-    for (const [key, choices] of Object.entries({ strategy: ['adaptive', 'solo', 'team', 'plan'],
+    for (const [key, choices] of Object.entries({ defaultAutonomy: ['consult', 'independent', 'no_questions'], strategy: ['adaptive', 'solo', 'team', 'plan'],
       depthPreference: ['auto', 'fast', 'standard', 'thorough'], reviewPreference: ['auto', 'substantial', 'requested'] })) {
       if (!(key in o)) continue;
       if (!choices.includes(o[key])) fail(400, `orchestration.${key}: одно из ${choices.join(', ')}`);
@@ -1056,6 +1058,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
 
   runtimeControl.register(route);
   route('GET', '/api/diagnostics', () => diagnostics({ config, db, mcp, demo: opts.demo, connectionKeyFor: agentConnectionKey }));
+  route('GET', '/api/terminal-icons', () => terminalIcons());
   route('GET', '/api/state', () => ({
     cursor: bus.cursor,
     defaultProjectsDir: defaultProjectsDir(),
@@ -1078,7 +1081,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     defaultAgent: config.agents[config.defaultAgent] && config.agents[config.defaultAgent].enabled !== false
       ? config.defaultAgent
       : Object.keys(config.agents).find((id) => config.agents[id].enabled !== false) ?? null,
-    shell: { command: config.shell.command },
+    shell: { command: config.shell.command, profiles: shellProfiles() },
     features: FEATURES,
     recentFolders: db.prefs?.recentFolders || [],
     demo: !!opts.demo,
@@ -1090,9 +1093,9 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
   route('POST', '/api/recovery/confirm', ({ req, body }) => {
     if (callerId(req) || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) fail(403, 'Подтвердить сверку может только локальный пользователь');
-    const { sessionId, revision, confirmed } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean' });
+    const { sessionId, revision, confirmed, continueWork } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean', continueWork: 'boolean?' });
     if (confirmed !== true) fail(400, 'Подтвердите проверку результата');
-    return sessions.confirmReconciliation(sessionId, revision);
+    return sessions.confirmReconciliation(sessionId, revision, continueWork);
   });
   route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds, body.acknowledgeUnknown === true));
   route('GET', '/api/sessions/:id/mcp-discovery', ({ params, query }) =>

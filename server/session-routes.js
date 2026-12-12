@@ -1,4 +1,5 @@
-import { clipboardFile, expandClipboard } from './clipboard-attachments.js';
+import { redactHistory } from './acp-recovery.js';
+import { clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
 import { settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
@@ -10,6 +11,29 @@ import { check, fail, pick, notGarbled } from './route-validation.js';
 
 const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
 
+// Порядковый номер остаётся тем же и в отфильтрованном списке. Тексты ответов не читаем.
+function userNavigation(list, query) {
+  const requested = Number(query.offset);
+  const offset = Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
+  const limit = query.limit === '0' ? 0 : 100;
+  const needle = String(query.q ?? '').trim().slice(0, 256).toLowerCase();
+  const items = [];
+  let count = 0;
+  let total = 0;
+  let before = 0;
+  for (const m of list) {
+    if (m.id === query.anchor) before = count;
+    if (m.kind !== 'user' || (m.from && m.from !== 'user')) continue;
+    count++;
+    if (needle && !m.displayText?.toLowerCase().includes(needle) && !m.text?.toLowerCase().includes(needle)) continue;
+    if (total++ < offset || items.length >= limit) continue;
+    const text = m.displayText ?? m.text ?? '';
+    const label = clipboardLabelText(text.slice(0, 512)).replace(/\s+/gu, ' ').trim().slice(0, 160);
+    items.push({ id: m.id, n: count, at: m.at, text: label || 'Вложения' });
+  }
+  return { count, before, total, offset, items };
+}
+
 export function registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake }) {
   const {
     existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
@@ -19,7 +43,10 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   // sessions
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
-    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs']);
+    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs', 'shellProfile']);
+    if (opts.shellProfile !== undefined && (opts.kind !== 'terminal' || (opts.agent !== undefined && opts.agent !== 'shell'))) {
+      fail(400, 'shellProfile доступен только для терминала с agent: shell');
+    }
     if (opts.model) opts.userModelOverride = opts.model;
     if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string') {
       const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
@@ -64,9 +91,10 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   route('GET', '/api/sessions/:id/workflow', ({ params }) =>
     orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
+    const list = sessions.messages(params.id);
+    if (query.view === 'user-nav') return userNavigation(list, query);
     const s = sessions.find(params.id);
     const live = !!s && sessions.isRunning(s.virtual ? s.parentId : s.id); // a sub-agent lives while its parent runs
-    const list = sessions.messages(params.id);
     if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512));
     if (query.view === 'context') return { items: transcriptContext(list) };
     const page = query.view === 'page';
@@ -77,6 +105,11 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (m.kind !== 'tool' || !m.tool) return m;
       // a call left «running» by a turn that is over (a restart, a lost result) shows as ended, not spinning forever
       let tool = m.tool.status === 'running' && !live ? settledTool(m.tool) : m.tool;
+      if (tool.bgShell) {
+        const canStop = tool.bgShell.canStop === true && tool.bgShell.state === 'running' &&
+          !s?.archived && s?.bgShells?.includes(m.id) === true;
+        if (tool.bgShell.canStop !== canStop) tool = { ...tool, bgShell: { ...tool.bgShell, canStop } };
+      }
       if (typeof tool.output === 'string' && tool.output.length > OUTPUT_MAX) tool = { ...tool, output: tool.output.slice(0, OUTPUT_MAX), outputTruncated: true };
       return tool === m.tool ? m : { ...m, tool };
     };
@@ -94,8 +127,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
-    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent } = check(body, {
-      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?',
+    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo } = check(body, {
+      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?', replyTo: 'string?',
     });
     const session = sessions.get(params.id);
     const restricted = sessions.userInputRestriction(session);
@@ -108,6 +141,16 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
     const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
+    if (replyTo != null) {
+      if (!replyTo || session.kind !== 'chat' || Object.keys(scope).length || text.trimStart().startsWith('/')) {
+        fail(400, 'Ответ на сообщение доступен для обычного текста в этом чате');
+      }
+      const source = sessions.messages(session.id).find(m => m.id === replyTo && (m.kind === 'assistant' ||
+        (m.kind === 'user' && (!m.from || m.from === 'user') && !m.options?.length)));
+      if (!source?.text?.trim()) fail(409, 'Исходное сообщение не найдено в этом чате.');
+      const quote = redactHistory(source.displayText || source.text).trim().replace(/\s+/gu, ' ');
+      delivery.reply = { id: source.id, author: source.kind, turn: source.turn, text: quote.length > 960 ? quote.slice(0, 960) + '…' : quote };
+    }
     const deliverHere = () => session.plan
       ? orch.userPlanMessage(session, { ...delivery, text, intent })
       : sessions.deliver(params.id, { ...delivery, from: 'user', text, humanSteer: true });
@@ -129,6 +172,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (Object.keys(scope).length) fail(409, 'Сообщение узлу отправляется в текущий чат');
       return deliverHere();
     }
+    if (delivery.reply) return deliverHere();
     if (session.workflow?.intent === 'draft-sdd') {
       if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
       return deliverHere();
@@ -229,7 +273,17 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
   });
   route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
-  route('POST', '/api/sessions/:id/revive', ({ params, body }) => sessions.revive(params.id, check(body || {}, { expectedAttemptId: 'string?' }))); // «Повторить»: continue a broken chat
+  route('POST', '/api/sessions/:id/background/:messageId/stop', ({ params, req, body }) => {
+    if (req.harnessActor || req.headers['x-harness-session'] !== undefined ||
+        !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+      fail(403, 'Остановить команду может только локальный пользователь.');
+    }
+    if (body && Object.keys(body).length) fail(400, 'Для остановки нужны только идентификаторы чата и сообщения.');
+    // The router can follow a chat continuation. A stop request must name the actual owner.
+    if (decodeURIComponent(req.url.split('/')[3]) !== params.id) fail(409, 'Чат изменился. Обновите список команд.');
+    return sessions.stopBackgroundShell(params.id, params.messageId);
+  });
+  route('POST', '/api/sessions/:id/revive', ({ params, body }) => sessions.revive(params.id, check(body || {}, { expectedAttemptId: 'string?', expectedRetryAt: 'number?' }))); // «Повторить»: continue a broken chat
   // «Привязать задачу»: a tracker key or link (imported, else a local task with that key) bound to a chat that worked without one
   route('POST', '/api/sessions/:id/task', async ({ params, body }) => {
     check(body, { ref: 'string', rename: 'boolean?' });
@@ -243,6 +297,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return orch.bindTask(task, s, { rename: body.rename !== false });
   });
   route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.view(sessions.unqueue(params.id, params.qid)));
+  route('POST', '/api/sessions/:id/queue/reorder', ({ params, body }) =>
+    sessions.view(sessions.reorderQueue(params.id, body ?? {})));
   route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.view(sessions.sendQueue(params.id,
     check(body || {}, { interrupt: 'boolean?', targetId: 'string?', expectedTurn: 'number?' }))));
   route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {

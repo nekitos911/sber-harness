@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/overview.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorPage, workerGroup } from './overview.ts'
+import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorRows, workerGroup } from './overview.ts'
 import type { Message, Session } from '../types'
 
 const s = (id: string, parentId: string | null, extra: Partial<Session> = {}) =>
@@ -114,15 +114,15 @@ test('a bound tracker link uses the task title in chat chrome', () => {
   assert.equal(chatDisplayTitle('Сверка / повторный запуск', task), 'Сверка / повторный запуск')
 })
 
-test('inspector pages reach the oldest item and search across all 682 paths', () => {
+test('inspector rows extend through the oldest item and search across all 682 paths', () => {
   const files = Array.from({ length: 682 }, (_, i) => `service/src/Controller${i}.java`)
   const text = (path: string) => path
-  const last = inspectorPage(files, 100, 12)
-  assert.equal(last.pages, 57)
-  assert.equal(last.rows.length, 10)
+  const last = inspectorRows(files, 700)
+  assert.equal(inspectorRows(files, 32).rows.length, 32)
+  assert.equal(last.rows.length, 682)
   assert.equal(last.rows.at(-1), files.at(-1))
-  assert.deepEqual(inspectorPage(files, 100, 12, ' SRC\\Controller681 ', text).rows, [files[681]])
-  assert.equal(inspectorPage(files, 2, 12, 'absent', text).total, 0)
+  assert.deepEqual(inspectorRows(files, 12, ' SRC\\Controller681 ', text).rows, [files[681]])
+  assert.equal(inspectorRows(files, 12, 'absent', text).total, 0)
 })
 
 test('coordinator decisions stay discoverable among the workers who wait', () => {
@@ -185,4 +185,12 @@ test('shell activity requires recent watcher evidence', () => {
   assert.equal(backgroundActivityRunning({ verifiedAt: 9000 }, 10000), true)
   assert.equal(backgroundActivityRunning({ verifiedAt: null }, 10000), false)
   assert.equal(backgroundActivityRunning({ verifiedAt: 9000 }, 30000), false)
+})
+
+test('deep agent chains do not overflow the stack, queued helpers are separate', () => {
+  const many = Array.from({ length: 15000 }, (_, i) => s(String(i + 1), String(i)))
+  const result = descendants(many, '0')
+  assert.equal(result.length, many.length)
+  assert.equal(result.at(-1)?.depth, 14999)
+  assert.equal(workerGroup(many[0], 'queued'), 'queued')
 })

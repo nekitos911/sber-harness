@@ -1,0 +1,32 @@
+.file-view .md-format {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--canvas);
+}
+
+.md-format-group { display: flex; align-items: center; gap: 1px; }
+.md-format-group + .md-format-group::before {
+  content: '';
+  width: 1px;
+  height: 15px;
+  margin-right: 5px;
+  background: var(--rule);
+}
+
+.md-format .icon-btn {
+  width: 27px;
+  height: 26px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.md-format .icon-btn svg { width: 15px; height: 15px; }
+.md-format .icon-btn:is(:hover, :focus-visible) { color: var(--ink); background: var(--deck-2); }
+.file-view .file-bar { flex-wrap: wrap; height: auto; min-height: 34px; padding-block: 4px; }
+.file-view .file-bar > .file-save-state { white-space: nowrap; }

@@ -48,7 +48,7 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
   route('GET', '/api/fs/file', ({ query }) => {
     const cwd = cwdOf(query);
     const rel = check(query, { path: 'string' }).path;
-    return clipboardPreview(path.join(store.dataDir, 'runs'), cwd, rel) ?? wfs.readFile(cwd, rel);
+    return clipboardPreview(path.join(store.dataDir, 'runs'), cwd, rel) ?? wfs.readFile(cwd, rel, query.ifVersion);
   });
   route('PUT', '/api/fs/file', ({ body }) => {
     if (typeof body.path === 'string' && typeof body.cwd === 'string' && isClipboardPath(path.resolve(body.cwd, body.path))) fail(409, 'Вставленный текст доступен для чтения');

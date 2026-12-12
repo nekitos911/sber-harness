@@ -1,12 +1,14 @@
+import { useState, useEffect } from 'react'
 import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
 import { sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
+  if (s.deferredQuestionCount && state === 'waiting_answer' && !s.waitingFor) return { state, label: s.status === 'running' ? 'Работает · нужно уточнение' : 'Нужно уточнение' }
   if (state === 'kids') return { state, label: [
     kidsWorking && `Исполнители: ${kidsWorking}`, shells && `В фоне: ${shells}`,
   ].filter(Boolean).join(' · ') }
@@ -75,7 +77,17 @@ export function Branch({ name }: { name: string | null | undefined }) {
   )
 }
 
+function useLoadingDelay() {
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 500)
+    return () => window.clearTimeout(timer)
+  }, [])
+  return visible
+}
+
 export function Loading({ label = 'Загрузка…' }: { label?: string }) {
+  if (!useLoadingDelay()) return null
   return (
     <div className="empty" role="status">
       <LoaderCircle className="spinner empty-icon" aria-hidden />
@@ -108,6 +120,7 @@ export function SubStateIcon({ state }: { state: SubAgentState }) {
 
 /** Placeholder rows shaped like the content that is loading (no spinner in the middle of a list). */
 export function Skeleton({ rows = 3, label = 'Загрузка…' }: { rows?: number; label?: string }) {
+  if (!useLoadingDelay()) return null
   return (
     <div className="skeleton" role="status" aria-label={label}>
       {Array.from({ length: rows }, (_, i) => <span key={i} style={{ width: `${88 - ((i * 23) % 40)}%` }} />)}

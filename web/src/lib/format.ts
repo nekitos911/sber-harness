@@ -9,7 +9,7 @@ export const COLUMNS: { id: TaskStatus; label: string }[] = [
 ]
 export const statusLabel = (s: TaskStatus) => COLUMNS.find((c) => c.id === s)?.label ?? s
 
-export const ROLE: Record<SessionRole, string> = { solo: 'solo', coordinator: 'координатор', worker: 'исполнитель', reviewer: 'ревью', subagent: 'субагент' }
+export const ROLE: Record<SessionRole, string> = { solo: 'Один агент', coordinator: 'координатор', worker: 'исполнитель', reviewer: 'ревью', subagent: 'субагент' }
 
 export const PRIORITY = { high: 'Высокий', medium: 'Средний', low: 'Низкий' } as const
 

@@ -1,8 +1,11 @@
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
+import { approvalOption } from '../components/AgentModes'
 import { ModelCatalog } from '../components/settings/ModelCatalog'
 import { ModelLoadDot } from '../components/pickers/ModelLoadDot'
 import { Row, SaveError, SaveErrors } from '../components/settings/Row'
+import { ProjectPath, ProjectPicker } from '../components/settings/ProjectPicker'
 import { Diagnostics } from '../components/settings/Diagnostics'
+import { ScopePicker } from '../components/settings/ScopePicker'
 import { ExtensionCatalog } from '../components/settings/ExtensionCatalog'
 import type { McpEntry } from '../components/settings/McpAccessTable'
 import { OrchestrationPreferences } from '../components/settings/OrchestrationPreferences'
@@ -186,7 +189,14 @@ export function SettingsView() {
               {q ? (found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
                 : <p className="settings-nav-empty">Ничего не найдено</p>)
                 : <>
-                  {CATEGORIES.map(categoryLink)}
+                  <div className="settings-group">Приложение</div>
+                  {CATEGORIES.slice(0, 1).map(categoryLink)}
+                  <div className="settings-group">Агенты</div>
+                  {CATEGORIES.slice(1, 4).map(categoryLink)}
+                  <div className="settings-group">Проекты</div>
+                  {CATEGORIES.slice(4, 6).map(categoryLink)}
+                  <div className="settings-group">Система</div>
+                  {CATEGORIES.slice(6).map(categoryLink)}
                 </>}
               </div>
               <div className="settings-mobile-menu"><Select label="Раздел настроек" value={page.name} onChange={(name) => { setQuery(''); setState({ settingsCategory: name }) }}
@@ -211,10 +221,12 @@ export function SettingsView() {
               </>}
               {(q || category === 'Субагенты') && <>
                 <OrchestrationPreferences form={form} update={update} />
+                <StartupLimits form={form} update={update} />
+                <OrchestrationSection form={form} update={update} />
+                <RecoverySettings form={form} update={update} />
                 {!q && modelAgent && !form.agents[modelAgent] && <p className="set-note" role="status">Агент из уведомления больше не настроен.</p>}
                 {profileAgent && <AgentProfiles key={profileAgent} id={profileAgent} form={form} update={update}
                   focusModels={!q && category === 'Субагенты' && modelAgent === profileAgent} />}
-                <OrchestrationSection form={form} update={update} />
               </>}
               {(q || page.name === 'MCP') && <ExtensionSettings defaultId={giga} query={q} form={form} update={update} fieldError={fieldError} />}
               {(q || page.name === 'tasks-connection') && <McpPage form={form} update={update} main={main} fieldError={fieldError} scope="services" />}
@@ -225,17 +237,16 @@ export function SettingsView() {
                 <Diagnostics />
                 <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
                   <h2>Таймауты MCP</h2>
-                  <Advanced id="mcp-timeouts"><McpTimeoutsRows form={form} update={update} /></Advanced>
+                  <Advanced id="mcp-timeouts" label="Время ожидания подключения и ответа"><McpTimeoutsRows form={form} update={update} /></Advanced>
                 </section>
-                <RecoverySettings form={form} update={update} />
                 <section className="settings-section" data-search="mock demo тестовые профили мастер setup">
                   <h2>Профили запуска</h2>
                   <div className="set-rows"><Row label="Профиль новых чатов">
                     <Select label="Агент по умолчанию" value={form.defaultAgent} onChange={(v) => update({ ...form, defaultAgent: v })}
                       options={Object.keys(form.agents).filter(k => form.agents[k].enabled !== false || k === form.defaultAgent)
-                        .map(k => ({ value: k, label: labels.find(a => a.id === k)?.label ?? k }))} />
+                        .map(k => ({ value: k, label: profileLabel(k, labels) }))} />
                   </Row></div>
-                  {others.map((id) => <Disclosure key={id} className="agent-options" open={q ? true : undefined} summary={labels.find((a) => a.id === id)?.label ?? id}>
+                  {others.map((id) => <Disclosure key={id} className="agent-options" open={q ? true : undefined} summary={profileLabel(id, labels)}>
                     <AgentSection id={id} form={form} update={update} fieldError={fieldError} />
                   </Disclosure>)}
                   <Button size="sm" variant="ghost" className="settings-setup" onClick={() => openScreen('setup')}>Мастер первого запуска</Button>
@@ -340,7 +351,8 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
     let any = false
     for (const sec of el.querySelectorAll('.settings-section')) {
       if (sec.parentElement?.closest('.settings-section')) continue // another agent's section: rows of the outer one
-      const head = has(sec.querySelector(':scope > h2, :scope > .connection-row h2, :scope > .connection-copy h2')) || matchesSettingSearch(sec.getAttribute('data-search') ?? '', q)
+      const head = has(sec.querySelector(':scope > h2, :scope > .connection-row h2, :scope > .connection-copy h2'))
+        || has(sec.querySelector('.agent-connection')) || matchesSettingSearch(sec.getAttribute('data-search') ?? '', q)
       const rows = [...sec.querySelectorAll('.set-row')]
       // the whole row: its label, hint and the choices on it («На каждое сообщение» is an option of «Запуск»)
       for (const r of rows) if (!head && !has(r)) hide(r)
@@ -376,9 +388,9 @@ function Shell({ children, status, failures, category }: { children: ReactNode; 
   return (
     <div className="settings-view">
       <header className="settings-head">
-        <button type="button" className="settings-back" aria-label="Вернуться в приложение" data-tip="Вернуться в приложение" onClick={back}><ArrowLeft aria-hidden /><span>Настройки</span></button>
+        <button type="button" className="settings-back" onClick={back}><ArrowLeft aria-hidden /><span>Вернуться в приложение</span></button>
         <div className="settings-head-main">
-          <h1>{category ?? 'Настройки'}</h1>
+          <h1>{category && <span>Настройки　/　</span>}{category ?? 'Настройки'}</h1>
           <span className="grow" /><span className="settings-status" role="status">{status}</span>
           {failures}
           <button type="button" className="icon-btn" aria-label="Закрыть настройки" title="Закрыть настройки" onClick={back}><X /></button>
@@ -390,17 +402,18 @@ function Shell({ children, status, failures, category }: { children: ReactNode; 
 }
 
 function BasicSettings({ form, update, main }: SectionProps & { main: string }) {
+  const searching = useContext(Searching)
   const a = form.agents[main]
   const set = (patch: Partial<AgentSettings>) => update({ ...form, agents: { ...form.agents, [main]: { ...a, ...patch } } })
   if (!a) return null
   return (
-    <section className="settings-section settings-basic" id="set-basic">
+    <section className="settings-section settings-basic" id="set-basic" data-search="GigaCode CLI подключение программа файл путь к программе команда запуска вход авторизация версия диагностика">
       <h2>Подключение и модель</h2>
       <div className="set-card">
-        <AgentStatus id={main} />
+        <AgentStatus id={main} searching={searching} />
         <div className="set-rows">
-          <Row label="Модель">
-            <ModelPicker variant="field" agentId={main} label="Модель по умолчанию" value={a.model} onChange={(m) => set({ model: m })} placement="bottom-start" emptyText="как в CLI" />
+          <Row label="Модель для новых чатов" hint="В отдельном чате можно выбрать другую модель.">
+            <ModelPicker variant="field" agentId={main} label="Модель по умолчанию" value={a.model} onChange={(m) => set({ model: m })} placement="bottom-start" emptyText="Выбирает GigaCode" />
             <CatalogStatus id={main} />
           </Row>
         </div>
@@ -438,19 +451,17 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
         <summary>Навык оркестрации Harness</summary>
         <HarnessSkillInstall id={agentId} />
       </details> : undefined}
-      onOpenIntegrations={() => setState({ settingsCategory: 'tasks-connection' })}
       scopeControls={<div className="extension-scope">
       {(profiles.length > 1 || !agentId && profiles.length > 0) &&
         <Select label="Профиль каталога" placeholder="Выберите профиль" value={agentId} onChange={setPicked}
           options={profiles.map(a => ({ value: a.id, label: a.label }))} />}
-      {agentId && <Select label="Проект" value={workspaceId} onChange={selectProject}
+      {agentId && <ScopePicker label="Проект" value={workspaceId} onChange={selectProject}
         options={[{ value: '', label: 'Глобальные настройки' }, ...projects.map(w => ({ value: w.id,
-          label: projects.some(p => p.id !== w.id && p.name === w.name) ? w.name + ' · ' + w.path : w.name }))]} />}
-      {agentId && project?.isGit && <Select label="Рабочее дерево" value={treePath ?? ''}
+          label: w.name, detail: w.path }))]} />}
+      {agentId && project?.isGit && <ScopePicker label="Рабочее дерево" value={treePath ?? ''}
         onChange={tree => setSelection({ project: workspaceId, tree })}
         options={[{ value: '', label: 'Основное дерево' }, ...linked.map(tree => ({ value: tree.path,
-          label: tree.branch ?? tree.path }))]} />}
-      {project && <small className="extension-selected-path mono">{treePath ?? project.path}</small>}
+          label: tree.branch ?? tree.path, detail: tree.path }))]} />}
     </div>}
       mcpControls={(entries, refreshCatalog, refreshing) => <McpPage form={form} update={update} main={agentId} fieldError={fieldError}
         scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
@@ -481,11 +492,11 @@ function SecuritySection({ form, update, fieldError, main }: SectionProps & { ma
           options={Object.keys(form.agents).map(k => ({ value: k, label: labels.find(x => x.id === k)?.label ?? k }))} />
       </Row>}
       {!!a.approvalModes.length && <Row label="Режим подтверждений" hint={modeHint(a.approvalMode ?? '', a.approvalModeLabels ?? {})} error={fieldError('mode')}>
-        <Select label="Режим подтверждений" value={a.approvalMode ?? ''} onChange={v => set({ approvalMode: v })}
-          options={a.approvalModes.map(m => ({ value: m, label: modeShort(m), hint: a.approvalModeLabels?.[m] }))} />
+        <Select compactHints label="Режим подтверждений" value={a.approvalMode ?? ''} onChange={v => set({ approvalMode: v })}
+          options={a.approvalModes.map(m => approvalOption(m, a.approvalModeLabels))} />
       </Row>}
-      {a.autoSandbox !== undefined && a.approvalModes.some(m => FULL_ACCESS.has(m)) && <Row label="Песочница рабочего каталога"
-        hint={a.sandboxBroken ? 'Последний запуск CLI сообщил об ошибке песочницы.' : 'Запрашивается у CLI при полном доступе. Поддержка зависит от среды запуска.'}>
+      {a.autoSandbox !== undefined && a.approvalModes.some(m => FULL_ACCESS.has(m)) && <Row label="Изоляция рабочей папки"
+        hint={a.sandboxBroken ? 'Последний запуск CLI сообщил об ошибке песочницы.' : 'В режиме полного доступа GigaCode попробует ограничить изменения рабочей папкой. Доступность зависит от компьютера.'}>
         <Switch label="Песочница для полного доступа" checked={!!a.autoSandbox} onChange={v => set({ autoSandbox: v ? 'workspace' : null })} />
         {a.sandboxBroken && <Button size="sm" busy={checking} onClick={async () => {
           setChecking(true)
@@ -497,7 +508,7 @@ function SecuritySection({ form, update, fieldError, main }: SectionProps & { ma
           } finally { setChecking(false) }
         }}>Проверить при следующем запуске</Button>}
       </Row>}
-      {a.allowedTools && <AllowedToolsRow a={a} set={set} />}
+      {a.allowedTools && <AllowedToolsRow key={id} a={a} set={set} />}
       {form.permissions?.allowedToolsByWorkspace && <ProjectToolsRow form={form} update={update} />}
     </div>
   </section>
@@ -544,75 +555,99 @@ interface SectionProps { form: Settings; update: (s: Settings) => void; fieldErr
 
 // ---------- agent (GigaCode first) ----------
 
+function profileLabel(id: string, agents: { id: string; label?: string }[]) {
+  const label = agents.find(a => a.id === id)?.label
+  return id === 'mock' && label === 'Mock agent (demo)' ? 'Демо-агент (mock)' : label ?? (id === MAIN ? 'GigaCode' : id)
+}
+
 function AgentSection({ id, form, update, fieldError, primary }: SectionProps & { id: string; primary?: boolean }) {
   const labels = useStore((s) => s.agents)
   const a = form.agents[id]
   const set = (patch: Partial<AgentSettings>) => update({ ...form, agents: { ...form.agents, [id]: { ...a, ...patch } } })
-  const label = labels.find((x) => x.id === id)?.label ?? (id === MAIN ? 'GigaCode' : id)
+  const label = profileLabel(id, labels)
   const acpOn = useFeature('acp')
   const reworkOn = useFeature('rework')
   return (
-    <section className="settings-section" id={primary ? 'set-gigacode' : `set-${id}`}>
+    <section className="settings-section" data-search="Запуск Headless ACP простой таймаут транспорт шаблоны сообщений для задач" id={primary ? 'set-gigacode' : `set-${id}`}>
       {primary && <h2>Запуск GigaCode</h2>}
       {!primary && <div className="set-rows">
-        <Row label="Модель по умолчанию" hint="Если пусто, модель выбирает сам CLI.">
-          <ModelPicker variant="field" agentId={id} label="Модель по умолчанию" value={a.model} onChange={(m) => set({ model: m })} placement="bottom-start" emptyText="как в CLI" />
+        <Row label="Модель по умолчанию" hint="Если модель не указана, её выберет агент.">
+          <ModelPicker variant="field" agentId={id} label="Модель по умолчанию" value={a.model} onChange={(m) => set({ model: m })} placement="bottom-start" emptyText="Выбирает агент" />
         </Row>
       </div>}
 
       <div className="set-rows">
         {primary && acpOn && (
-            <Row label="Запуск новых чатов" hint="Headless запускает CLI на каждое сообщение. ACP сохраняет процесс между ходами. Начатый чат сохраняет свой режим." wide>
-              <Segmented label="Транспорт новых чатов" value={a.transport ?? 'headless'} onChange={(v) => set({ transport: v })}
-                options={[{ value: 'headless', label: 'На каждое сообщение (Headless)' }, { value: 'acp', label: 'Процесс на чат (ACP)' }]} />
+            <Row label="Как запускать агента" hint="Отдельный запуск экономит память между сообщениями. Постоянное подключение помогает быстрее начать следующий ответ. Выбор действует только для новых чатов." wide>
+              <Segmented label="Запуск новых чатов" value={a.transport ?? 'headless'} onChange={(v) => set({ transport: v })}
+                options={[{ value: 'headless', label: 'На каждое сообщение', hint: 'Headless' }, { value: 'acp', label: 'Держать подключение', hint: 'ACP' }]} />
             </Row>
         )}
         {acpOn && a.transport === 'acp' && (
           <>
-          <Row label="Простой выгружает процесс через" hint="Выгружаются чаты, для которых провайдер поддерживает загрузку исходной сессии. Если загрузка не удастся, сообщение останется в очереди.">
-            <Select label="Простой выгружает процесс через" value={!a.acpIdleMin ? 'never' : String(a.acpIdleMin)}
+          <Row label="Отключать после паузы" hint="Освобождает память, если чат можно восстановить. Если подключиться снова не удастся, сообщение останется в очереди.">
+            <Select label="Отключать после паузы" value={!a.acpIdleMin ? 'never' : String(a.acpIdleMin)}
               onChange={(v) => set({ acpIdleMin: v === 'never' ? 0 : Number(v) })}
               options={[{ value: '15', label: '15 мин' }, { value: '30', label: '30 мин' }, { value: '60', label: '60 мин' }, { value: 'never', label: 'никогда' }]} />
           </Row>
           {(['acpMaxLoaded', 'acpMaxWarm'] as const).map(key => {
             const loaded = key === 'acpMaxLoaded'
             const value = a[key] ?? (loaded ? 8 : 2)
-            const label = loaded ? 'Всего подключений ACP' : 'Подключений в простое'
-            return <Row key={key} label={label} hint={loaded ? 'При достижении лимита новые чаты ждут своей очереди.' : 'Сначала выгружаются давно не использованные чаты, для которых провайдер поддерживает восстановление.'}>
+            const label = loaded ? 'Чатов в памяти' : 'Из них без активности'
+            return <Row key={key} label={label} hint={loaded ? 'Когда все подключения заняты, новые чаты ждут в очереди.' : 'Сначала отключаются чаты, которыми дольше всего не пользовались. История сохраняется.'}>
               <Select label={label} value={String(value)} onChange={v => set({ [key]: Number(v) })}
                 options={[...new Set([...(loaded ? [] : [0]), 1, 2, 4, 8, 12, 20, 50, value])].sort((a,b) => a-b).map(n => ({ value: String(n), label: String(n) }))} />
             </Row>
           })}
           </>
         )}
-      </div>
-      <Advanced id={`agent-${id}`}>
-      <div className="set-rows">
-        <CommandRow id={id} a={a} set={set} error={fieldError('command')} />
-        {a.freePromptTemplate !== undefined && <Row label="Сообщение для задачи по описанию" wide>
-          <Textarea mono rows={2} aria-label="Шаблон задачи по описанию" placeholder="{text}{notes}"
-            value={effectiveTemplate(a.freePromptTemplate)} onChange={e => set({ freePromptTemplate: e.target.value || null })} />
-          <PromptPreview value={effectiveTemplate(a.freePromptTemplate) || '{text}{notes}'} />
-        </Row>}
-        {primary && reworkOn && <ReworkRow a={a} set={set} />}
-
         {a.enabled !== undefined && (
-          <Row label="Включён" hint="Выключенный агент не предлагается для новых чатов и задач.">
+          <Row label="Использовать в новых чатах" hint="Если выключить, агента нельзя будет выбрать для новых чатов и задач.">
             <Switch label={`${label} включён`} checked={a.enabled !== false} onChange={(v) => set({ enabled: v })} />
           </Row>
         )}
         {a.firstEventTimeoutMs != null && a.firstEventTimeoutMs > 0 && (
-          <Row label="Таймаут запуска" hint="Сколько ждать первого ответа CLI. Для GigaCode в поставляемом профиле задано 120 с.">
-            <Select label="Таймаут запуска" value={String(a.firstEventTimeoutMs)} onChange={(v) => set({ firstEventTimeoutMs: Number(v) })}
+          <Row label="Ожидание первого ответа" hint="Если агент часто не успевает подключить инструменты при запуске, увеличьте время ожидания.">
+            <Select label="Ожидание первого ответа" value={String(a.firstEventTimeoutMs)} onChange={(v) => set({ firstEventTimeoutMs: Number(v) })}
               options={[...new Set([...TIMEOUTS.map(s => s * 1000), a.firstEventTimeoutMs])].sort((x, y) => x - y).map(ms => ({
                 value: String(ms), label: (ms / 1000).toLocaleString('ru-RU') + ' с' + (TIMEOUTS.includes(ms / 1000) ? '' : ' · значение профиля'),
               }))} />
           </Row>
         )}
       </div>
+      <Advanced id={`agent-${id}`} label="Шаблоны сообщений для задач">
+      <div className="set-rows">
+        <CommandRow id={id} a={a} set={set} error={fieldError('command')} />
+        {a.freePromptTemplate !== undefined && <Row label="Задача без ссылки на трекер" wide>
+          <Textarea mono rows={2} aria-label="Шаблон задачи по описанию" placeholder="{text}{notes}"
+            value={effectiveTemplate(a.freePromptTemplate)} onChange={e => set({ freePromptTemplate: e.target.value || null })} />
+          <PromptPreview value={effectiveTemplate(a.freePromptTemplate) || '{text}{notes}'} />
+        </Row>}
+        {primary && reworkOn && <ReworkRow a={a} set={set} />}
+      </div>
       </Advanced>
     </section>
   )
+}
+
+function StartupLimits({ form, update }: Omit<SectionProps, 'fieldError'>) {
+  const agents = useStore(s => s.agents)
+  const profiles = Object.entries(form.agents).filter(([, a]) => a.maxStarting !== undefined)
+  if (!profiles.length) return null
+  return <section className="settings-section" data-search="нагрузка одновременный запуск процессов параллельность CLI MCP">
+    <h2>Одновременный запуск</h2>
+    <p className="settings-section-note">Если компьютер замедляется, уменьшите число одновременных запусков. После первого ответа одного агента сможет запуститься следующий. Уже работающих агентов лимит не затрагивает.</p>
+    <div className="set-rows">
+      {profiles.map(([id, a]) => {
+        const label = agents.find(agent => agent.id === id)?.label ?? id
+        return <Row key={id} label={label}>
+          <Select label={`Одновременных запусков · ${label}`} value={String(a.maxStarting)}
+            onChange={v => update({ ...form, agents: { ...form.agents, [id]: { ...a, maxStarting: Number(v) } } })}
+            options={[...new Set([1, 2, 3, 4, 6, 8, 12, 0, a.maxStarting ?? 0])].map(n => ({ value: String(n), label: n ? String(n) : 'Без ограничения' }))} />
+        </Row>
+      })}
+    </div>
+  </section>
 }
 
 function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Settings; update: (next: Settings) => void; focusModels: boolean }) {
@@ -653,9 +688,9 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
             <Select value={id} label="Агент для настройки моделей" onChange={(agentId) => setState({ settingsModelAgent: agentId })}
               options={Object.keys(form.agents).map((agentId) => ({ value: agentId, label: agents.find((x) => x.id === agentId)?.label ?? agentId }))} />
           </Row>}
-          <Row label="Уровни моделей" hint="Какая модель стоит за каждым уровнем у внутренних агентов harness.">
+          <Row label="Уровни моделей" hint="Можно назначить разные модели для поиска, разработки и проверки изменений.">
             <div className="auto-value">
-              <span className="auto-text">{configured ? `Настроено ${configured} из ${GRADES.length}` : 'Список CLI'}</span>
+              <span className="auto-text">{configured ? `Настроено ${configured} из ${GRADES.length}` : 'Автоматически'}</span>
               <Button size="sm" variant="ghost" aria-expanded={gradesOpen || searching} onClick={() => setGradesOpen(!gradesOpen)}>
                 {gradesOpen || searching ? 'Скрыть уровни' : 'Показать уровни'}
               </Button>
@@ -670,7 +705,7 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
           <div className="set-rows">
             <Row label="Модель по умолчанию" error={gone(a.model ?? undefined) ? 'Назначенная модель недоступна' : undefined}>
               <ModelPicker variant="field" agentId={id} label="Модель по умолчанию" value={a.model}
-                onChange={(model) => set({ model })} placement="bottom-start" emptyText={awaiting ? 'Выберите модель' : 'как в CLI'} />
+                onChange={(model) => set({ model })} placement="bottom-start" emptyText={awaiting ? 'Выберите модель' : 'Выбирает агент'} />
             </Row>
           </div>
           <div className="set-rows">
@@ -694,7 +729,7 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
                 </details>
               </Row>
             )})}
-            <Row label="Разрешённые уровни" hint="Какие уровни агенту можно запрашивать.">
+            <Row label="Разрешённые уровни" hint="Агент сможет выбирать только отмеченные уровни.">
               <div className="chips">
                 {GRADES.map((g) => {
                   const on = a.allowedGrades.includes(g)
@@ -706,15 +741,6 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
           <ModelCatalog catalog={catalog} settings={a} set={set} refresh={<CatalogStatus id={id} />} />
         </>
       )}
-
-      <div className="set-rows">
-        {a.maxStarting !== undefined && (
-          <Row label="Одновременный запуск процессов" hint="Число процессов, которые загружают CLI и MCP в одно время. Освобождает слот после первого ответа.">
-            <Select label="Одновременных запусков" value={String(a.maxStarting)} onChange={(v) => set({ maxStarting: Number(v) })}
-              options={[...new Set([1, 2, 3, 4, 6, 8, 12, 0, a.maxStarting])].map((n) => ({ value: String(n), label: n === 0 ? 'без предела' : String(n) }))} />
-          </Row>
-        )}
-      </div>
     </section>
 }
 
@@ -731,17 +757,18 @@ function CatalogStatus({ id }: { id: string }) {
   if (!meta?.resolved.ok) return null
   const c = agent?.catalog ?? meta.catalog
   const hasList = (agent?.models?.length ?? meta.models?.length ?? 0) > 0
-  const from = c?.at ? `список от ${ago(c.at, now)}` : 'список из настроек'
-  const text = refreshing ? null : c?.running ? <span className="muted">список моделей обновляется…</span>
-    : c?.error && hasList ? <span className="muted" data-tip={c.error}>{from}; {c.timedOut ? c.error : 'CLI не отдал список'}, повторим позже</span>
-      : c?.error ? <span className="field-error">Список моделей не получен: {c.error}</span>
-        : c?.at ? <span className="muted">список моделей обновлён {ago(c.at, now)}</span> : null
+  const text = refreshing ? null : c?.running ? <span className="muted">Обновляем список моделей…</span>
+    : c?.error ? <details className="agent-catalog-error">
+        <summary>{hasList ? 'Показан сохранённый список. Обновить его не удалось.' : 'Не удалось получить список моделей.'}</summary>
+        <pre className="agent-diagnostic">{c.error}</pre>
+      </details>
+      : c?.at ? <span className="muted">Список обновлён {ago(c.at, now)}</span> : null
   if (!text && !refreshOn) return null
   return (
-    <span className="status-auth set-hint">
+    <div className="status-auth set-hint">
       {text}
       {refreshOn && <RefreshButton busy={refreshing} tip="Обновить список моделей" onClick={() => void refreshModels(id)} />}
-    </span>
+    </div>
   )
 }
 
@@ -803,7 +830,7 @@ function ProjectToolsRow({ form, update }: { form: Settings; update: (s: Setting
   const set = (id: string, list: string[]) =>
     update({ ...form, permissions: { ...form.permissions, allowedToolsByWorkspace: { ...by, [id]: list } } })
   return (
-    <Row label="Разрешённые команды по проектам" hint="Добавляются кнопкой «Разрешать всегда в этом проекте» в карточке разрешения; действуют во всех чатах проекта." wide>
+    <Row label="Разрешённые команды по проектам" hint={entries.length ? "Действуют во всех чатах выбранного проекта." : "В запросе разрешения выберите «Разрешать всегда в этом проекте»."} wide>
       {entries.length ? (
         <dl className="project-tools">
           {entries.map(([id, list]) => (
@@ -813,7 +840,7 @@ function ProjectToolsRow({ form, update }: { form: Settings; update: (s: Setting
             </div>
           ))}
         </dl>
-      ) : <span className="set-hint">Пока нет: появятся из карточек разрешений.</span>}
+      ) : <span className="set-hint">Исключений пока нет.</span>}
     </Row>
   )
 }
@@ -826,15 +853,16 @@ function AllowedToolsRow({ a, set }: { a: AgentSettings; set: (p: Partial<AgentS
   const all = list.includes('*') // what «Полный доступ» passes when the sandbox is off
   const missing = QUICK_TOOLS.filter((t) => !list.includes(t))
   return (
-    <Row label="Разрешённые команды" hint="Что CLI выполняет без вопроса в любом чате (шаблон вида run_shell_command(git)). Остальное агент попросит разрешить. «Полный доступ» этот список не спрашивает." wide>
-      {all
-        ? <span className="set-line">Список не используется: в наборе есть <code>*</code>, то есть разрешено всё без вопроса.</span>
-        : <ChipsInput label="шаблон" values={list} onChange={(v) => set({ allowedTools: v })} />}
+    <Row label="Команды без подтверждения" hint={FULL_ACCESS.has(a.approvalMode ?? '') ? 'В режиме полного доступа список не ограничивает агента.' : 'Список действует для всех проектов этого профиля.'} wide>
+      <Disclosure className="access-rules" summary={'Изменить список · ' + list.length}>
+      {all && <span className="set-line">Шаблон <code>*</code> разрешает все команды. Уберите его, чтобы ограничить список.</span>}
+      <ChipsInput label="шаблон" values={list} onChange={(v) => set({ allowedTools: v })} />
       {!all && missing.length > 0 && (
         <div className="chips quick-tools" aria-label="Быстро добавить">
           {missing.map((t) => <Chip key={t} mono onClick={() => set({ allowedTools: [...list, t] })} tip="Добавить">+ {t}</Chip>)}
         </div>
       )}
+      </Disclosure>
     </Row>
   )
 }
@@ -917,96 +945,119 @@ function TrackerSection({ form, update, fieldError }: SectionProps) {
 // ---------- git ----------
 
 function useProjectSettings() {
-  const workspaces = useStore((s) => s.workspaces)
+  const workspaces = useStore(s => s.workspaces)
+  const projects = useMemo(() => workspaces.filter(w => !w.kind).map(w => ({ id: w.id, name: w.name, cwd: w.path })), [workspaces])
   const [state, setState] = useState<{ projects?: ProjectSettingsSummary[]; error?: string }>({})
   const [selected, setSelected] = useState('')
   const [revision, retry] = useState(0)
   useEffect(() => {
+    if (!projects.length) return
     let active = true
     api<{ projects: ProjectSettingsSummary[] }>('GET', '/projects/settings').then(
       ({ projects }) => { if (active) setState({ projects }) },
-      (error: unknown) => { if (active) setState({ error: errorText(error) }) },
+      (error: unknown) => { if (active) setState(prev => ({ ...prev, error: errorText(error) })) },
     )
     return () => { active = false }
-  }, [revision, workspaces])
-  const project = state.projects?.find((item) => item.id === selected) ?? state.projects?.[0]
-  return { ...state, project, setSelected, retry: () => { setState({}); retry((current) => current + 1) } }
-}
-
-function ProjectPicker({ projects, project, setSelected, error, retry }: ReturnType<typeof useProjectSettings>) {
-  if (error) return <Row label="Проекты" error={error}><Button size="sm" onClick={retry}>Повторить</Button></Row>
-  if (!projects) return <Skeleton rows={2} label="Загрузка проектов…" />
-  if (!project) return null
-  return <Row label="Проект" hint={<span className="mono">{project.cwd}</span>}>
-    <Select label="Проект" value={project.id} onChange={setSelected} options={projects.map((item) => ({ value: item.id, label: item.name, hint: item.cwd }))} />
-  </Row>
+  }, [revision, projects])
+  const current = projects.find(p => p.id === selected) ?? projects[0]
+  const project = current && state.projects?.find(p => p.id === current.id && p.cwd === current.cwd)
+  return { projects, project, selected, setSelected, error: state.error,
+    retry: () => { setState(prev => ({ ...prev, error: undefined })); retry(n => n + 1) } }
 }
 
 function ProjectGitSettings(props: SectionProps) {
-  const projects = useProjectSettings()
+  const { projects, project, selected, setSelected, error, retry } = useProjectSettings()
+  const g = props.form.git
+  const branch = project && g.baseByWorkspace?.[project.id]
+  const base = project?.base.detected || g.defaultBase || project?.base.effective
+  const setBase = (value: string | null) => project && props.update({
+    ...props.form, git: { ...g, baseByWorkspace: { ...g.baseByWorkspace, [project.id]: value } },
+  })
   return <>
-    <div className="set-rows"><ProjectPicker {...projects} /></div>
-    <GitSection {...props} project={projects.project} />
-    {props.form.checks && projects.project && <ChecksCard form={props.form} update={props.update} project={projects.project} />}
+    <GitSection {...props} />
+    <section className="settings-section git-scope" data-search="проект Git репозиторий путь папки и правила проекта базовая ветка проекта команда проверки переопределение последний запуск проверка рабочие деревья хранилище SDD инструкции расширения ревью">
+      <h2>Настройки проекта</h2>
+      <ProjectPicker projects={projects} selected={selected} onSelect={setSelected} />
+      {projects.length > 0 && error && <div className="git-empty" role="status">
+        <div>Не удалось обновить настройки проекта.<details><summary>Подробности</summary>{error}</details></div>
+        <Button size="sm" onClick={retry}>Повторить</Button>
+      </div>}
+      {projects.length > 0 && !project && !error && <div className="git-pending"><Skeleton rows={3} label="Загрузка настроек проекта…" /></div>}
+      {project && <>
+        <div className="set-rows">
+          {project.isGit ? <Row label="Базовая ветка проекта" hint={project.base.detected
+            ? <>Git определил ветку <code>{base}</code>. Укажите другую, если задачи нужно начинать от неё.</>
+            : <>Без своего значения проект использует общую ветку <code>{base}</code>.</>}>
+            <div className="git-edit">
+              <Input key={project.id} mono aria-label={`Базовая ветка ${project.name}`} value={branch ?? ''} placeholder={base}
+                onChange={e => setBase(e.target.value || null)} />
+              {branch && <Button size="sm" variant="ghost" onClick={() => setBase(null)}>Сбросить</Button>}
+            </div>
+          </Row> : <p className="git-folder-note">В этой папке нет репозитория Git. Выбор ветки недоступен.</p>}
+          {props.form.checks && <ChecksCard form={props.form} update={props.update} project={project} />}
+        </div>
+        {(project.isGit || project.sddStorage || project.instructions.length > 0 || project.extensions.length > 0 || project.reviewMode) &&
+        <Advanced id="project-info" label="Папки и правила проекта">
+          <div className="set-rows">
+            {project.isGit && <Row label="Репозиторий Git">{project.repository
+              ? <ProjectPath path={project.repository} /> : <span className="muted">Адрес не определён</span>}</Row>}
+            {project.worktreeRoot && <Row label="Рабочие деревья" hint="Здесь создаются отдельные копии проекта для задач."><ProjectPath path={project.worktreeRoot} /></Row>}
+            {project.sddStorage && <Row label="Планы задач" hint="Папка SDD из профиля основного агента."><ProjectPath path={project.sddStorage} /></Row>}
+            {project.instructions.length > 0 && <Row label="Инструкции для агента"><span className="mono">{project.instructions.join(', ')}</span></Row>}
+            {project.extensions.length > 0 && <Row label="Расширения проекта"><span>{project.extensions.join(', ')}</span></Row>}
+            {project.reviewMode && <Row label="Проверка изменений" hint="Задаётся в разделе «Оркестрация».">
+              <span>{project.reviewMode === 'harness' ? 'Отдельный агент' : 'Команда задачи'}</span>
+            </Row>}
+          </div>
+        </Advanced>}
+      </>}
+    </section>
   </>
 }
 
-function GitSection({ form, update, fieldError, project }: SectionProps & { project?: ProjectSettingsSummary }) {
+function GitSection({ form, update, fieldError }: SectionProps) {
   const viaOn = useFeature('git-via-agent')
   const g = form.git
   const set = (patch: Partial<Settings['git']>) => update({ ...form, git: { ...g, ...patch } })
-  const override = project && g.baseByWorkspace?.[project.id]
-  const inherited = project?.base.detected || g.defaultBase || project?.base.effective
-  const setBase = (branch: string | null) => project && set({ baseByWorkspace: { ...g.baseByWorkspace, [project.id]: branch } })
+  const checks = form.checks
   return (
-    <section className="settings-section" id="set-git">
-      <h2>Параметры Git</h2>
+    <section className="settings-section git-scope" id="set-git" data-search="глобальные параметры Git шаблоны названия веток ветка портирования коммит push PR проверки попыток исправить">
+      <h2>Для всех проектов</h2>
       <div className="set-rows">
-        {project && <>
-          <Row label="Git-репозиторий"><span className="set-readonly mono">{project.repository ?? 'Обычная папка'}</span></Row>
-          {project.isGit && <>
-            <Row label="Базовая ветка проекта" hint={<>{project.base.detected ? 'Обнаружена в репозитории' : 'Глобальная резервная ветка'}{override && <> · <span className="mono">{inherited}</span></>}</>}>
-              <Input key={project.id} mono aria-label={`Базовая ветка ${project.name}`} value={override ?? ''} placeholder={inherited} onChange={(e) => setBase(e.target.value || null)} />
-              {override && <Button size="sm" variant="ghost" onClick={() => setBase(null)}>Наследовать</Button>}
-            </Row>
-            <Row label="Рабочие деревья" hint="Папка вычисляется по глобальным правилам."><span className="set-readonly mono">{project.worktreeRoot}</span></Row>
-          </>}
-          {project.sddStorage && <Row label="Хранилище SDD" hint="Из профиля агента по умолчанию."><span className="set-readonly mono">{project.sddStorage}</span></Row>}
-          {project.instructions.length > 0 && <Row label="Инструкции"><span className="set-readonly mono">{project.instructions.join(', ')}</span></Row>}
-          {project.extensions.length > 0 && <Row label="Расширения проекта"><span className="set-readonly mono">{project.extensions.join(', ')}</span></Row>}
-          {project.reviewMode && <Row label="Ревью" hint="Наследуется."><span className="set-readonly">{project.reviewMode === 'harness' ? 'Harness' : 'Средствами агента'}</span></Row>}
-        </>}
-      </div>
-      <div className="set-rows">
-        <Row label="Резервная ветка" hint="Для задач без выбранного проекта и репозиториев, где базовую ветку определить не удалось." error={fieldError('base')}>
-          <Input mono aria-label="Резервная базовая ветка" value={g.defaultBase ?? ''} onChange={(e) => set({ defaultBase: e.target.value })} />
+        <Row label="Резервная ветка" hint="Используется, если Git не определил базовую ветку и вы не выбрали её в проекте." error={fieldError('base')}>
+          <Input mono aria-label="Резервная базовая ветка" value={g.defaultBase ?? ''} onChange={e => set({ defaultBase: e.target.value })} />
         </Row>
-        <TemplateRow f={GIT_TEMPLATES[0]} value={g[GIT_TEMPLATES[0].key] ?? ''} onChange={(v) => set({ [GIT_TEMPLATES[0].key]: v })} error={fieldError('git')} />
-        {viaOn && (
-          <Row label="Коммит, push и PR" hint="Git выполняет настроенные Git-хуки в обоих режимах. Режим через агента дополнительно использует хуки и навыки GigaCode.">
-            <Segmented label="Коммит, push и PR" value={g.via ?? 'agent'} onChange={(v) => set({ via: v })}
-              options={[{ value: 'agent', label: 'Через агента' }, { value: 'harness', label: 'Напрямую' }]} />
-          </Row>
-        )}
+        {viaOn && <Row label="Коммиты, отправка и PR" hint="В обоих режимах работают проверки Git. Агент дополнительно применяет свои навыки и правила GigaCode.">
+          <Segmented label="Коммит, push и PR" value={g.via ?? 'agent'} onChange={v => set({ via: v })}
+            options={[{ value: 'agent', label: 'Через агента' }, { value: 'harness', label: 'Напрямую' }]} />
+        </Row>}
+        {checks && <Row label="Попытки исправления" hint="Сколько раз агент может повторить проверку при ошибке. Лимит общий для всех проектов.">
+          <Select label="Попытки исправления" value={String(checks.maxRounds)}
+            onChange={v => update({ ...form, checks: { ...checks, maxRounds: Number(v) } })}
+            options={[1, 2, 3, 4, 5].map(n => ({ value: String(n), label: String(n) }))} />
+        </Row>}
       </div>
-      <Advanced id="git">
+      <Advanced id="git" label="Названия веток, коммитов и PR">
         <div className="set-rows">
-          {GIT_TEMPLATES.slice(1).map((f) => <TemplateRow key={f.key} f={f} value={g[f.key] ?? ''} onChange={(v) => set({ [f.key]: v })} error={fieldError('git')} />)}
+          {GIT_TEMPLATES.map(f => <TemplateRow key={f.key} f={f} value={g[f.key] ?? ''}
+            onChange={v => set({ [f.key]: v })} error={fieldError('git')} />)}
         </div>
       </Advanced>
-      <p className="set-note">Превью на примере задачи <span className="mono">{SAMPLE.key}</span> «{SAMPLE.title}», цель <span className="mono">{SAMPLE.target}</span>.</p>
     </section>
   )
 }
 
 function TemplateRow({ f, value, onChange, error }: { f: (typeof GIT_TEMPLATES)[number]; value: string; onChange: (v: string) => void; error?: string }) {
-  const [custom, setCustom] = useState(!!value && !f.presets.includes(value))
+  const [custom, setCustom] = useState(!f.presets.includes(value))
+  const port = f.key === 'portBranchTemplate'
+  const label = port ? 'Ветка для переноса изменений' : f.label
   return (
-    <Row label={f.label} hint={<>{f.hint} <span className="set-preview">→ <span className="mono">{value ? render(value) : 'не задано'}</span></span></>} error={error}>
-      <Select label={f.label} mono value={custom ? CUSTOM : value || CUSTOM}
+    <Row label={label} hint={<>{port ? 'Для переноса изменений в другую целевую ветку.' : f.hint}
+      {value && <span className="git-example">Пример <code>{render(value)}</code></span>}</>} error={error}>
+      <Select label={label} mono value={custom ? CUSTOM : value || CUSTOM}
         onChange={(v) => { if (v === CUSTOM) setCustom(true); else { setCustom(false); onChange(v) } }}
-        options={[...f.presets.map((p) => ({ value: p, label: p, hint: render(p) })), { value: CUSTOM, label: 'Свой…', text: 'Свой' }]} />
-      {custom && <Input mono aria-label={`${f.label}: свой шаблон`} value={value} placeholder={f.presets[0]} onChange={(e) => onChange(e.target.value)} />}
+        options={[...f.presets.map((p) => ({ value: p, label: p, hint: render(p) })), { value: CUSTOM, label: 'Свой шаблон…', text: 'Свой' }]} />
+      {custom && <Input mono aria-label={`${label}: свой шаблон`} value={value} placeholder={f.presets[0]} onChange={(e) => onChange(e.target.value)} />}
     </Row>
   )
 }
@@ -1045,36 +1096,34 @@ function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>
   const o = form.orchestration ?? {}
   const mode = o.reviewMode ?? 'builtin'
   return (
-    <section className="settings-section" id="set-orchestration">
-      <h2>Делегирование</h2>
+    <section className="settings-section" id="set-orchestration" data-search="делегирование исполнители ревью ревьюер Native Workflow субагенты глубина план CLI кто проверяет изменения">
+      <h2>Работа в команде</h2>
       <div className="set-rows">
-        <Row label="Делегировать через харнесс"
-          hint="У каждого исполнителя свой чат. В нём можно посмотреть работу и ответить на вопрос.">
-          <Switch label="Показывать субагентов отдельными чатами" checked={(o.subagents ?? 'harness') === 'harness'}
+        <Row label="Отдельный чат для каждого исполнителя"
+          hint="Вы сможете следить за работой каждого агента и отвечать на вопросы в его чате. Если выключить, помощниками управляет сам агент.">
+          <Switch label="Отдельный чат для каждого исполнителя" checked={(o.subagents ?? 'harness') === 'harness'}
             onChange={(v) => update({ ...form, orchestration: { ...o, subagents: v ? 'harness' : 'builtin' } })} />
         </Row>
         {o.planCheck !== undefined && (
-          <Row label="Напоминать о незакрытых пунктах CLI" hint="Один раз напомнить агенту о незавершённых пунктах в его списке. Проверка требований управляемой задачи действует всегда.">
-            <Switch label="Напоминать о незакрытых пунктах CLI" checked={o.planCheck !== false} onChange={(v) => update({ ...form, orchestration: { ...o, planCheck: v } })} />
+          <Row label="Напоминать о незавершённых шагах" hint="Агент получит одно напоминание, если в плане останутся открытые пункты. Обязательные проверки сохранятся.">
+            <Switch label="Напоминать о незавершённых шагах" checked={o.planCheck !== false} onChange={(v) => update({ ...form, orchestration: { ...o, planCheck: v } })} />
           </Row>
         )}
 
-      </div>
-      <Advanced id="orchestration">
-        <div className="set-rows">
-        <Row label="Ревью задач вне Native Workflow" wide hint="Для обычной CLI-задачи проверку может вести её команда или отдельный ревьюер Harness. В Native Workflow проверками управляет политика риска.">
-          <Segmented label="Ревью задач вне Native Workflow" value={mode} onChange={(v) => update({ ...form, orchestration: { ...o, reviewMode: v } })}
-            options={[{ value: 'builtin', label: 'Агент сам' }, { value: 'harness', label: 'Отдельный ревьюер' }]} />
-        </Row>
-        </div>
         {o.maxSubagentDepth !== undefined && (
-          <div className="set-rows">
-            <Row label="Глубина делегирования" hint="1 — координатор запускает исполнителей. При 2 исполнитель может делегировать ещё один уровень. Параллельность задают лимиты команды.">
-              <Select label="Глубина делегирования" value={String(o.maxSubagentDepth)} onChange={(v) => update({ ...form, orchestration: { ...o, maxSubagentDepth: Number(v) } })}
+            <Row label="Уровни команды" hint="При одном уровне только координатор назначает исполнителей. При двух исполнители тоже могут привлекать помощников.">
+              <Select label="Уровни команды" value={String(o.maxSubagentDepth)} onChange={(v) => update({ ...form, orchestration: { ...o, maxSubagentDepth: Number(v) } })}
                 options={[...new Set([1, 2, 3, o.maxSubagentDepth])].sort((a, b) => a - b).map(n => ({ value: String(n), label: String(n) }))} />
             </Row>
-          </div>
         )}
+      </div>
+      <Advanced id="orchestration" label="Кто проверяет изменения">
+        <div className="set-rows">
+          <Row label="Проверка обычных задач" wide hint="Для задач с обязательными проверками действуют правила проекта. В остальных случаях можно поручить проверку отдельному агенту.">
+            <Segmented label="Кто проверяет изменения" value={mode} onChange={(v) => update({ ...form, orchestration: { ...o, reviewMode: v } })}
+              options={[{ value: 'builtin', label: 'Команда задачи' }, { value: 'harness', label: 'Отдельный агент' }]} />
+          </Row>
+        </div>
         {mode === 'harness' && <div className="set-rows"><ReviewRows form={form} update={update} /></div>}
       </Advanced>
     </section>
@@ -1117,20 +1166,20 @@ function ReviewRows({ form, update }: Omit<SectionProps, 'fieldError'>) {
   }
   return (
     <>
-      <p className="set-note set-row-note">Ревьюер проверяет изменения в отдельном чате. Замечания возвращаются исполнителю.</p>
-      <Row label="Модель ревьюера" hint={resolved ? <>уровень {grade}: <span className="mono">{entry?.label ?? resolved}</span>{entry?.available === false && <span className="field-warn"> · модели нет в каталоге, ревью пойдёт с моделью по умолчанию</span>}</> : 'Уровень не настроен: модель по умолчанию CLI.'}>
-        <Select label="Уровень модели ревьюера" mono value={grade} onChange={(v) => set({ grade: v })} options={GRADES.map((g) => ({ value: g, label: g, hint: agent?.modelGrades[g] ?? 'не задан' }))} />
+      <p className="set-note set-row-note">Агент проверит изменения в отдельном чате и отправит замечания исполнителю.</p>
+      <Row label="Модель для проверки" hint={resolved ? <>{gradeLabel[grade]} · <span className="mono">{entry?.label ?? resolved}</span>{entry?.available === false && <span className="field-warn"> · модель недоступна, проверку выполнит модель по умолчанию</span>}</> : 'Используется модель по умолчанию.'}>
+        <Select label="Уровень модели для проверки" value={grade} onChange={(v) => set({ grade: v })} options={GRADES.map((g) => ({ value: g, label: gradeLabel[g], hint: agent?.modelGrades[g] ?? 'По умолчанию' }))} />
       </Row>
-      <Row label="Режим ревьюера" hint="По умолчанию «План»: ревьюер только читает.">
-        <Select label="Режим ревьюера" value={r.approvalMode ?? 'plan'} onChange={(v) => set({ approvalMode: v })}
+      <Row label="Права при проверке" hint="В режиме «План» агент читает файлы без изменений.">
+        <Select label="Права при проверке" value={r.approvalMode ?? 'plan'} onChange={(v) => set({ approvalMode: v })}
           options={(agent?.approvalModes ?? ['plan']).map((m) => ({ value: m, label: modeShort(m), hint: agent?.approvalModeLabels?.[m] }))} />
       </Row>
-      <Row label="Раундов ревью, не больше" hint="После последнего раунда придёт уведомление с замечаниями.">
+      <Row label="Сколько раз проверять" hint="Если после последней проверки останутся замечания, вы получите уведомление.">
         <Select label="Максимум раундов" value={String(r.maxRounds ?? 2)} onChange={(v) => set({ maxRounds: Number(v) })} options={[1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: String(n) }))} />
       </Row>
-      <Row label="Промпт ревьюера" wide hint="Пусто: встроенный (ревью diff с базовой веткой, находки CRITICAL/HIGH/MEDIUM/LOW, VERDICT в конце).">
-        <Textarea ref={area} mono rows={5} aria-label="Промпт ревьюера" value={tpl} onChange={(e) => set({ promptTemplate: e.target.value })} />
-        <div className="chips">{REVIEW_VARS.map((v) => <Chip key={v} mono onClick={() => insert(v)} tip="Вставить в промпт">{v}</Chip>)}</div>
+      <Row label="Инструкция для проверки" wide hint="Оставьте поле пустым, чтобы агент сравнил изменения с исходной веткой и оценил важность замечаний.">
+        <Textarea ref={area} mono rows={5} aria-label="Инструкция для проверки" value={tpl} onChange={(e) => set({ promptTemplate: e.target.value })} />
+        <div className="chips">{REVIEW_VARS.map((v) => <Chip key={v} mono onClick={() => insert(v)} tip="Вставить в инструкцию">{v}</Chip>)}</div>
       </Row>
     </>
   )
@@ -1144,70 +1193,161 @@ const SEMANTIC: { value: TaskStatus; label: string }[] = [
 /** Board columns of the team workflow and how they talk to the tracker. */
 function BoardSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const tasks = useStore((s) => s.tasks)
+  useEffect(() => { void import('./BoardSection.css') }, [])
+  const searching = useContext(Searching)
+  const [expanded, setExpanded] = useState(false)
+  const [filter, setFilter] = useState('')
+  const [drag, setDrag] = useState<{ from: TaskStatus; to: TaskStatus } | null>(null)
+  const [announcement, announce] = useState('')
+  const root = useRef<HTMLElement>(null)
   const b = form.board
   if (!b) return null
   const set = (patch: Partial<BoardSettings>) => update({ ...form, board: { ...b, ...patch } })
   const cols = b.columns
   const setCol = (i: number, patch: Partial<BoardColumn>) => set({ columns: cols.map((c, j) => (j === i ? { ...c, ...patch } : c)) })
-  const move = (i: number, d: -1 | 1) => { const next = [...cols]; [next[i], next[i + d]] = [next[i + d], next[i]]; set({ columns: next }) }
+  const move = (from: number, to: number) => {
+    if (!cols[from] || !cols[to] || from === to) return
+    const next = [...cols]
+    const [column] = next.splice(from, 1)
+    next.splice(to, 0, column)
+    set({ columns: next })
+    announce(`«${column.label}» теперь на месте ${to + 1} из ${cols.length}`)
+    requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>(`[data-move="${column.status}"]`)?.focus())
+  }
   const known = [...new Set([...tasks.map((t) => t.externalStatus).filter((x): x is string => !!x), ...cols.flatMap((c) => c.trackerStatuses), ...Object.keys(form.integrations?.tasks?.statusMap ?? {})])].sort()
   const reviewCol = cols.find((c) => c.status === 'review')
   const free = SEMANTIC.filter((s) => !cols.some((c) => c.status === s.value))
   const assign = (external: string, value: string) => set({ columns: cols.map((col) => ({ ...col,
     trackerStatuses: col.status === value ? [...new Set([...col.trackerStatuses, external])] : col.trackerStatuses.filter((status) => status !== external),
   })) })
+  const names: Record<string, string> = {
+    created: 'Создана', new: 'Новая', open: 'Открыта', todo: 'К работе', development: 'Разработка',
+    to_code_review: 'Ожидает проверки кода', code_review: 'Проверка кода', qa: 'Тестирование', discover_issue: 'Выявление проблемы',
+    ready_for_ift: 'Готова к ИФТ', ift: 'ИФТ', ready_for_uat: 'Готова к приёмочному тестированию',
+    done: 'Готово', closed: 'Закрыта', cancelled: 'Отменена', canceled: 'Отменена', resolved: 'Решена',
+  }
+  const rules = known.map(external => {
+    const name = Object.hasOwn(names, external) ? names[external] : external.replaceAll('_', ' ')
+    const assigned = cols.filter(c => c.trackerStatuses.includes(external))
+    const fallback = form.integrations?.tasks?.statusMap?.[external]
+    const fallbackLabel = cols.find(c => c.status === fallback)?.label || SEMANTIC.find(item => item.value === fallback)?.label
+    return { external, name, assigned, fallbackLabel }
+  })
+  const visible = rules.filter(r => searching || matchesSettingSearch(
+    [r.name, r.external, r.assigned[0]?.label || r.fallbackLabel, !r.assigned.length && 'авто по правилам интеграции'].filter(Boolean).join(' '), filter))
+  const groups = [...cols.map(c => ({ id: c.status, label: c.label || c.status })), { id: '', label: 'По правилам интеграции' }]
   return (
-    <section className="settings-section" id="set-board">
+    <section ref={root} className="settings-section" id="set-board" data-search={`доска канбан колонки порядок название статусы трекера по колонкам соответствие сопоставление перенос карточек синхронизация с трекером mapping statusMap ${cols.map(c => c.label).join(' ')}`}>
       <h2>Доска</h2>
-      <p className="set-note">Название, статус и порядок колонок.</p>
-      <div className="board-cols">
+      <p className="set-note">Первая колонка будет слева на доске. Чтобы изменить порядок, перетащите строку за ручку или нажмите ↑ или ↓, когда ручка в фокусе.</p>
+      <span className="sr-only" role="status">{announcement}</span>
+      <div className="be-columns" role="list" aria-label="Колонки доски">
+        <div className="be-head" aria-hidden="true"><span>Название на доске</span><span>Статус задачи</span></div>
         {cols.map((c, i) => (
-          <div key={`${c.status}-${i}`} className="board-col-row">
-            <div className="board-col-order">
-              <IconButton size="sm" label="Выше" icon={<ArrowUp />} disabled={i === 0} onClick={() => move(i, -1)} />
-              <IconButton size="sm" label="Ниже" icon={<ArrowDown />} disabled={i === cols.length - 1} onClick={() => move(i, 1)} />
-            </div>
-            <Input aria-label="Название колонки" value={c.label} invalid={!c.label.trim()} onChange={(e) => setCol(i, { label: e.target.value })} />
-            <Select label="Статус колонки" value={c.status} onChange={(v) => setCol(i, { status: v as TaskStatus })}
+          <div key={c.status} className="be-column" role="listitem" data-source={drag?.from === c.status || undefined}
+            data-drop={drag && drag.from !== c.status && drag.to === c.status ? (cols.findIndex(col => col.status === drag.from) < i ? 'after' : 'before') : undefined}
+            onDragOver={e => {
+              if (!drag) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              if (drag.to !== c.status) setDrag({ ...drag, to: c.status })
+            }}
+            onDrop={e => {
+              if (!drag) return
+              e.preventDefault()
+              move(cols.findIndex(col => col.status === drag.from), i)
+              setDrag(null)
+            }}>
+            <button type="button" className="icon-btn be-grip" draggable={cols.length > 1} disabled={cols.length === 1}
+              data-move={c.status} aria-label={`Переместить колонку «${c.label}», ${i + 1} из ${cols.length}`}
+              aria-keyshortcuts="ArrowUp ArrowDown" data-tip="Перетащите или нажмите ↑ / ↓"
+              onDragStart={e => {
+                e.dataTransfer.setData('application/x-board-column', c.status)
+                e.dataTransfer.effectAllowed = 'move'
+                e.dataTransfer.setDragImage(e.currentTarget.parentElement!, 14, 18)
+                setDrag({ from: c.status, to: c.status })
+              }}
+              onDragEnd={() => setDrag(null)}
+              onKeyDown={e => {
+                if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+                e.preventDefault()
+                e.stopPropagation()
+                move(i, i + (e.key === 'ArrowUp' ? -1 : 1))
+              }}><span aria-hidden /></button>
+            <Input aria-label={`Название колонки ${i + 1}`} value={c.label} placeholder="Введите название" invalid={!c.label.trim()} onChange={(e) => setCol(i, { label: e.target.value })} />
+            <Select size="sm" label={`Статус колонки «${c.label}»`} value={c.status} onChange={(v) => setCol(i, { status: v as TaskStatus })}
               options={SEMANTIC.filter((s) => s.value === c.status || !cols.some((x) => x.status === s.value)).map((s) => ({ value: s.value, label: s.label }))} />
-            <IconButton size="sm" label="Убрать колонку" icon={<X />} disabled={cols.length <= 1} onClick={() => set({ columns: cols.filter((_, j) => j !== i) })} />
-            {b.moveSyncsTracker && (
-              <div className="board-col-transition">
-                <SuggestInput mono label={`Переход для «${c.label}»`} placeholder="переход: подбирается автоматически" value={b.columnTransitions?.[c.status] ?? ''}
-                  suggestions={c.trackerStatuses} onChange={(v) => set({ columnTransitions: { ...b.columnTransitions, [c.status]: v } })} />
-              </div>
-            )}
+            <div className="be-tools">
+              <IconButton size="sm" label={`Выше · ${c.label}`} icon={<ArrowUp />} disabled={!i} onClick={() => move(i, i - 1)} />
+              <IconButton size="sm" label={`Ниже · ${c.label}`} icon={<ArrowDown />} disabled={i === cols.length - 1} onClick={() => move(i, i + 1)} />
+              <IconButton size="sm" label={`Убрать колонку «${c.label}»`} icon={<X />} disabled={cols.length <= 1} onClick={() => set({ columns: cols.filter(col => col !== c) })} />
+            </div>
           </div>
         ))}
       </div>
       {free.length > 0 && (
-        <Button size="sm" icon={<Plus />} onClick={() => set({ columns: [...cols, { status: free[0].value, label: free[0].label[0].toUpperCase() + free[0].label.slice(1), trackerStatuses: [] }] })}>Добавить колонку</Button>
+        <Button size="sm" variant="ghost" icon={<Plus />} onClick={() => {
+          const { value, label } = free[0]
+          set({ columns: [...cols, { status: value, label: label[0].toUpperCase() + label.slice(1), trackerStatuses: [] }] })
+          requestAnimationFrame(() => root.current?.querySelector<HTMLInputElement>('.be-column:last-child input')?.select())
+        }}>Добавить колонку</Button>
       )}
-      {known.length > 0 && <div className="set-rows">
-        {known.map((external) => {
-          const assigned = cols.filter((col) => col.trackerStatuses.includes(external))
-          const fallback = form.integrations?.tasks?.statusMap?.[external]
-          const fallbackLabel = cols.find((col) => col.status === fallback)?.label ?? SEMANTIC.find((item) => item.value === fallback)?.label
-          const legacy = assigned.length > 1
-          return <Row key={external} label={external} hint={legacy ? `Старое правило. Первая колонка имеет приоритет: ${assigned[0].label}.` : undefined}>
-            <Select label={`Колонка для статуса ${external}`} value={legacy ? '__legacy' : assigned[0]?.status ?? ''}
-              onChange={(value) => { if (value !== '__legacy') assign(external, value) }} options={[
-                ...(legacy ? [{ value: '__legacy', label: `По текущему приоритету · ${assigned[0].label}` }] : []),
-                { value: '', label: fallbackLabel ? `По правилу интеграции · ${fallbackLabel}` : 'По правилу интеграции' },
-                ...cols.map((col) => ({ value: col.status, label: col.label })),
-              ]} />
-          </Row>
-        })}
-      </div>}
-      <Advanced id="board">
+      <Disclosure className="be-mapping" open={expanded || searching} onToggle={setExpanded}
+        summary={<><strong>Статусы трекера по колонкам</strong><span className="muted num">{known.length}</span></>}>
+        <p className="set-note">При загрузке задачи её статус в трекере определяет колонку. Здесь можно выбрать другую. Статус в самом трекере при этом не меняется.</p>
+        {!known.length ? <p className="set-note">Статусы появятся после загрузки задач из трекера.</p> : <>
+          {!searching && <div className="be-filter">
+            <div className="search"><Search aria-hidden /><Input type="search" aria-label="Фильтр статусов и колонок"
+              placeholder="Статус или колонка" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+            <span className="muted num" role="status">{filter.trim() ? `Найдено ${visible.length} из ${known.length}` : `По правилам интеграции · ${rules.filter(r => !r.assigned.length).length}`}</span>
+          </div>}
+          <div className="be-rules">
+            {!visible.length && <Button size="sm" variant="ghost" onClick={() => setFilter('')}>Сбросить фильтр</Button>}
+            {groups.map(group => {
+              const rows = visible.filter(rule => (rule.assigned[0]?.status ?? '') === group.id)
+              if (!rows.length) return null
+              return <div key={group.id} className="be-group">
+                <h3>{group.label}</h3>
+                {rows.map(({ external, name, assigned, fallbackLabel }) => {
+                  const legacy = assigned.length > 1
+                  return <div key={external} data-rule={external}>
+                    <Row label={name} hint={<>{name !== external && <code>{external}</code>}
+                      {legacy && <span> Несколько правил. Действует первая колонка «{assigned[0].label}».</span>}</>}>
+                      <Select size="sm" label={`Колонка для статуса ${external}`} value={legacy ? '__legacy' : assigned[0]?.status ?? ''}
+                        onChange={value => {
+                          if (value === '__legacy') return
+                          assign(external, value)
+                          requestAnimationFrame(() => {
+                            const target = root.current?.querySelector<HTMLButtonElement>(`[data-rule="${CSS.escape(external)}"] button`)
+                            if (target) target.focus()
+                            else root.current?.querySelector<HTMLInputElement>('.be-filter input')?.focus()
+                          })
+                        }} options={[
+                          ...(legacy ? [{ value: '__legacy', label: `Первая · ${assigned[0].label}` }] : []),
+                          { value: '', label: fallbackLabel ? `Авто · ${fallbackLabel}` : 'По правилу интеграции' },
+                          ...cols.map(col => ({ value: col.status, label: col.label || col.status })),
+                        ]} />
+                    </Row>
+                  </div>
+                })}
+              </div>
+            })}
+          </div>
+        </>}
+      </Disclosure>
+      <Advanced id="board" label="Перенос карточек и синхронизация с трекером">
       <div className="set-rows">
-        <Row label="Когда агент закончил" hint="Карточка получает отметку агента в любом случае.">
+        <Row label="Когда агент закончил" hint={reviewCol ? 'Выберите, куда попадёт карточка после успешного завершения работы.' : 'Чтобы видеть задачи на проверке, добавьте колонку со статусом «на проверке».'}>
           <Segmented label="Когда агент закончил" value={b.onWorkerDone ?? 'stay'} onChange={(v) => set({ onWorkerDone: v })}
-            options={[{ value: 'stay' as const, label: 'Оставить в колонке' }, ...(reviewCol ? [{ value: 'review' as const, label: `Перенести в «${reviewCol.label}»` }] : [])]} />
+            options={[{ value: 'stay' as const, label: 'Оставить в колонке' }, ...(reviewCol || b.onWorkerDone === 'review' ? [{ value: 'review' as const, label: reviewCol ? `Перенести в «${reviewCol.label}»` : 'На проверку (колонка скрыта)' }] : [])]} />
         </Row>
-        <Row label="Двигать задачу в трекере" hint="При переносе карточки (и при «Взять в работу»): переход подбирается автоматически из доступных в трекере.">
+        <Row label="Двигать задачу в трекере" hint="При переносе карточки или начале работы агентом приложение попробует изменить статус задачи в трекере.">
           <Switch label="Двигать задачу в трекере при переносе карточки" checked={!!b.moveSyncsTracker} onChange={(v) => set({ moveSyncsTracker: v })} />
         </Row>
+        {b.moveSyncsTracker && cols.map(c => <Row key={c.status} label={`Переход в «${c.label}»`} hint="Оставьте поле пустым для автоматического выбора.">
+          <SuggestInput mono label={`Переход для «${c.label}»`} placeholder="ID перехода" value={b.columnTransitions?.[c.status] ?? ''}
+            suggestions={c.trackerStatuses} onChange={v => set({ columnTransitions: { ...b.columnTransitions, [c.status]: v } })} />
+        </Row>)}
       </div>
       </Advanced>
     </section>
@@ -1282,37 +1422,37 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
 
 /** «Интерфейс»: kept in this browser, saved at once (no «Сохранить»). */
 function RecoverySettings({ form, update }: Omit<SectionProps, 'fieldError'>) {
-  return <section className="settings-section" data-search="восстановление recovery таймаут timeout зависание тишина">
+  return <section className="settings-section" data-search="восстановление recovery таймаут timeout зависание тишина повторные попытки и уведомления">
     <h2>Восстановление</h2>
     <div className="set-rows">
         {form.recovery !== undefined && (
-          <Row label="Продолжать прерванные сессии сами" hint="По умолчанию после перезапуска нужно подтверждение. Автовосстановление продолжает только ходы с известным состоянием.">
-            <Switch label="Продолжать прерванные сессии автоматически" checked={!!form.recovery.autoResume} onChange={(v) => update({ ...form, recovery: { ...form.recovery, autoResume: v } })} />
+          <Row label="Продолжать работу после сбоя" hint="После перезапуска агент вернётся к задаче. Если неизвестно, успел ли он записать изменения, приложение попросит подтверждение.">
+            <Switch label="Продолжать работу после сбоя" checked={!!form.recovery.autoResume} onChange={(v) => update({ ...form, recovery: { ...form.recovery, autoResume: v } })} />
           </Row>
         )}
     </div>
-      <Advanced id="recovery">
+      <Advanced id="recovery" label="Повторные попытки и уведомления">
       <div className="set-rows">
         {form.recovery !== undefined && (
-          <Row label="Сообщение для продолжения" hint="Что получает агент, когда его прерванный ход продолжают." wide>
+          <Row label="Сообщение для продолжения" hint="Агент получит этот текст при возобновлении работы." wide>
             <Textarea rows={2} aria-label="Сообщение для продолжения" value={form.recovery.message ?? ''} onChange={(e) => update({ ...form, recovery: { ...form.recovery, message: e.target.value } })} />
           </Row>
         )}
         {form.session?.revive && (
           <>
-            <Row label="Если агент оборвался" hint="Число попыток продолжить сессию после устранимой ошибки. Остановка пользователем сохраняется.">
-              <Select label="Если агент оборвался" value={String(form.session.revive.attempts)} onChange={(v) => update({ ...form, session: { ...form.session, revive: { ...form.session!.revive!, attempts: Number(v) } } })}
+            <Row label="Попытки после ошибки" hint="Если вы сами остановили агента, он не запустится снова.">
+              <Select label="Попытки после ошибки" value={String(form.session.revive.attempts)} onChange={(v) => update({ ...form, session: { ...form.session, revive: { ...form.session!.revive!, attempts: Number(v) } } })}
                 options={[...new Set([0, 1, 3, 5, 10, form.session.revive.attempts])].map((n) => ({ value: String(n), label: n === 0 ? 'не продолжать, сразу уведомить' : n === 1 ? 'продолжить 1 раз' : `продолжить до ${n} раз` }))} />
             </Row>
-            <Row label="Уведомление о длительной тишине" hint="Harness сообщит, что агент давно не присылал событий. Ожидание команды или ответа учитывается отдельно.">
-              <Select label="Уведомление о длительной тишине" value={String(form.session.revive.stallWakeMin)} onChange={(v) => update({ ...form, session: { ...form.session, revive: { ...form.session!.revive!, stallWakeMin: Number(v) } } })}
+            <Row label="Когда прислать уведомление" hint="Вы получите уведомление, если от агента долго нет новостей. Ожидание команды или вашего ответа учитывается отдельно.">
+              <Select label="Когда прислать уведомление" value={String(form.session.revive.stallWakeMin)} onChange={(v) => update({ ...form, session: { ...form.session, revive: { ...form.session!.revive!, stallWakeMin: Number(v) } } })}
                 options={[{ value: '0', label: 'Не уведомлять' }, ...[...new Set([10, 15, 30, 60, form.session.revive.stallWakeMin])].filter(Boolean).map((m) => ({ value: String(m), label: `${m} мин` }))]} />
             </Row>
           </>
         )}
         {form.session?.stallSec !== undefined && (
-            <Row label="«Нет вывода» через" hint="Через этот интервал Harness показывает предупреждение о тишине.">
-              <Select label="«Нет вывода» через" value={String(form.session.stallSec)} onChange={(v) => update({ ...form, session: { ...form.session, stallSec: Number(v) } })}
+            <Row label="Когда показать предупреждение" hint="Если от агента нет новых сообщений или действий, в чате появится статус «Нет вывода».">
+              <Select label="Когда показать предупреждение" value={String(form.session.stallSec)} onChange={(v) => update({ ...form, session: { ...form.session, stallSec: Number(v) } })}
                 options={[...new Set([30, 60, 120, 300, 600, 900, form.session.stallSec])].sort((x, y) => x - y).map((s) => ({ value: String(s), label: s < 60 ? `${s} с` : `${s / 60} мин` }))} />
             </Row>
         )}
@@ -1375,7 +1515,7 @@ function InterfaceSection() {
  * «Проверка перед «готово»»: the project's own command (tests, lint) that the harness runs in the agent's worktree once it
  * reports — a failure goes back to the agent with the output. One per project; «Проверить сейчас» runs it on the project.
  */
-function ChecksCard({ form, update, project }: { form: Settings; update: (s: Settings) => void; project?: ProjectSettingsSummary }) {
+function ChecksCard({ form, update, project }: { form: Settings; update: (s: Settings) => void; project: ProjectSettingsSummary }) {
   const c = form.checks!
   const setCmd = (id: string, v: string | null) => update({ ...form, checks: { ...c, byWorkspace: { ...c.byWorkspace, [id]: v } } })
   const [runs, setRuns] = useState<Record<string, { busy?: boolean; result?: ProjectCheckRun; error?: string }>>({})
@@ -1388,42 +1528,40 @@ function ChecksCard({ form, update, project }: { form: Settings; update: (s: Set
       setRuns((r) => ({ ...r, [id]: { result: r[id]?.result, error: errorText(error) } }))
     }
   }
-  const run = project && runs[project.id]
-  const result = run?.result ?? project?.check.lastRun
-  const override = project && c.byWorkspace[project.id]
-  const inherited = project?.check.inherited ?? project?.check.discovered
-  const effective = override?.trim() || inherited || ''
-  return (
-    <section className="settings-section project-checks">
-      <h2>Проверки проектов</h2>
-      <div className="set-rows">
-        {project && <>
-          {project.check.discovered && <Row label="Обнаруженная команда"><span className="set-readonly mono">{project.check.discovered}</span></Row>}
-          <Row label="Переопределение" hint={project.check.inherited
-            ? <>Унаследованная команда из конфигурации · <span className="mono">{project.check.inherited}</span></>
-            : 'Обнаруженную команду можно запустить вручную. Переопределение применяется и в рабочих деревьях исполнителей.'} error={run?.error}>
-            <div className="check-row">
-              <Input key={project.id} mono aria-label={`Проверка ${project.name}`} value={override ?? ''} placeholder={inherited ?? 'Команда проверки'} onChange={(e) => setCmd(project.id, e.target.value || null)} />
-              {override && <Button size="sm" variant="ghost" onClick={() => setCmd(project.id, null)}>Сбросить</Button>}
-              <Button size="sm" disabled={!effective || run?.busy} onClick={() => void tryNow(project.id, effective)}>{run?.busy ? 'Идёт…' : 'Проверить в проекте'}</Button>
-            </div>
-          </Row>
-          {result && <Row label="Последний запуск" hint={<>{new Date(result.at).toLocaleString('ru-RU')} · {result.scope === 'worktree' ? 'Рабочее дерево' : 'Папка проекта'}
-            {result.head && <> · <span className="mono">{result.head.slice(0, 8)}</span></>}</>}>
-            <span className={result.ok ? 'ok-text' : 'field-error'}>{result.ok ? 'Прошла' : result.state === 'stale' ? 'Снимок изменился' : result.state === 'cancelled' ? 'Прервана' : `Не прошла${result.code == null ? '' : ` (код ${result.code})`}`} · {Math.round(result.ms / 1000)} с</span>
-            <span className="set-readonly mono">{result.command}</span>
-            {result.output?.trim() && <Disclosure className="check-result" summary="Вывод"><pre className="mono">{result.output}</pre></Disclosure>}
-          </Row>}
-        </>}
-        {project && (
-          <Row label="Попыток исправить" hint="После последней попытки придёт уведомление.">
-            <Select label="Попыток исправить" value={String(c.maxRounds)} onChange={(v) => update({ ...form, checks: { ...c, maxRounds: Number(v) } })}
-              options={[1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: String(n) }))} />
-          </Row>
-        )}
+  const run = runs[project.id]
+  const result = run?.result ?? project.check.lastRun
+  const command = c.byWorkspace[project.id]
+  const { inherited, discovered } = project.check
+  const effective = command?.trim() || inherited || discovered || ''
+  const hint = command?.trim()
+    ? 'Агент запустит эту команду в рабочей копии задачи. Сброс вернёт исходную настройку.'
+    : inherited ? 'Команда из настроек проекта. Введите другую, чтобы заменить её для этого проекта.'
+      : discovered ? 'Команда найдена в проекте. Пока поле пустое, её можно запустить только вручную.'
+        : 'Введите команду, которую агент должен выполнить перед завершением задачи.'
+  return <>
+    <Row label="Команда проверки" hint={hint} error={run?.error}>
+      <div className="git-edit">
+        <Input key={project.id} mono aria-label={`Проверка ${project.name}`} value={command ?? ''}
+          placeholder={inherited || discovered || 'Например, npm test'} onChange={e => setCmd(project.id, e.target.value || null)} />
+        {command && <Button size="sm" variant="ghost" onClick={() => setCmd(project.id, null)}>Сбросить</Button>}
       </div>
-    </section>
-  )
+      <div className="git-run">
+        <Button size="sm" disabled={!effective || run?.busy} onClick={() => void tryNow(project.id, effective)}>
+          {run?.busy ? 'Проверяем…' : 'Запустить проверку'}
+        </Button>
+        <span className="set-hint">В папке проекта</span>
+      </div>
+      {discovered && discovered !== effective && <span className="set-hint">В проекте также найдена команда <code>{discovered}</code></span>}
+    </Row>
+    {result && <Row label="Последняя проверка" hint={<>{new Date(result.at).toLocaleString('ru-RU')} · {result.scope === 'worktree' ? 'Рабочая копия задачи' : 'Папка проекта'}
+      {result.head && <> · <code>{result.head.slice(0, 8)}</code></>}</>}>
+      <span role="status" className={result.ok ? 'ok-text' : 'field-error'}>
+        {result.ok ? 'Пройдена' : result.state === 'stale' ? 'Файлы изменились, повторите проверку' : result.state === 'cancelled' ? 'Прервана' : `Не пройдена${result.code == null ? '' : ` (код ${result.code})`}`} · {Math.round(result.ms / 1000)} с
+      </span>
+      <code>{result.command}</code>
+      {result.output?.trim() && <Disclosure key={project.id} className="check-result" summary="Вывод команды"><pre className="mono">{result.output}</pre></Disclosure>}
+    </Row>}
+  </>
 }
 
 /** Per-section «Расширенные»: closed by default, remembered in this browser. */

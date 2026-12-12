@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { Minimize2, Terminal, X } from 'lucide-react'
 import { useStore } from '../../store'
 import { catalogModel } from '../../lib/models'
 import { modelLoad } from '../../lib/modelLoad'
@@ -23,11 +23,24 @@ const windowSources = {
 export function ContextRing({ session, running }: { session: Session; running: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const [open, setOpen] = useState(false)
+  const agentBusy = useStore(s => open && s.sessions.some(other => other.agent === session.agent &&
+    (other.status === 'running' || other.turnClosing || other.stopping)))
+  const waiting = !!(running || agentBusy || session.queued || session.executionQueued || session.waitingFor || session.compression?.state === 'running')
+  const blocked = !!(session.archived || session.interrupted || session.acpRecovery || session.virtual || session.startBlocked ||
+    session.compression?.state === 'stopped' || session.compression?.state === 'failed')
   const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
   const compress = agent?.compressCommand
+  const detail = agent?.contextCommand ? agent.contextCommand + ' detail' : null
+  const cannotSend = blocked || running || !!session.queued || !!session.executionQueued || !!session.waitingFor || !!session.stopping || !!session.turnClosing
+  const inChat = async (command: string) => {
+    if (busy || cannotSend) return
+    setBusy(true)
+    setOpen(false)
+    try { await deliver(session.id, command, 'queue') } finally { setBusy(false) }
+  }
   // Prefer the model reported by the CLI over the requested model.
   const modelId = session.cliModel || session.model || agent?.defaultModel || (grades.default && agent?.models?.some((m) => (typeof m === 'string' ? m : m.id) === grades.default) ? grades.default : null)
   const model = catalogModel(modelId, normModels(agent?.models))
@@ -46,21 +59,18 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const limitLabel = nominal != null ? shownWindow : gauge?.limitDisplay ?? (gauge?.limit ? number.format(gauge.limit) : null)
   const share = percent == null ? null : Math.max(0, Math.min(1, percent / 100))
   const pct = percent == null ? null : Math.round(percent * 10) / 10
-  const estimated = gauge?.estimated || (pct != null && (nominal != null ? window?.precision : sessionWindow?.policyPrecision) === 'approximate')
+  const estimated = gauge?.estimated || (pct != null && (nominal != null ? window?.precision === 'approximate'
+    : sessionWindow?.policyPrecision === 'approximate' || sessionWindow?.policyScope === 'estimate'))
   const pctLabel = pct == null ? null : `${estimated ? '≈' : ''}${number.format(pct)}%`
-  const basis = nominal != null ? 'Номинальное окно' : gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
-  const remaining = gauge?.remaining == null ? null : (gauge.basis === 'auto' ? 'До автосжатия' : 'Свободно в эффективном окне') + ' · ' + tokens(gauge.remaining)
+  const basis = nominal != null ? 'Полное окно' : gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
+  const remaining = gauge?.basis === 'auto' && gauge.limit && gaugeUsed != null && gaugeUsed > gauge.limit
+    ? 'Порог автосжатия превышен на ' + number.format(gaugeUsed - gauge.limit)
+    : gauge?.remaining == null ? null : (gauge.basis === 'auto' ? 'До автосжатия' : 'Свободно') + ' · ' + number.format(gauge.remaining)
   const level = nominal != null ? 'nominal' : ({ hard: 'critical', auto: 'high', warn: 'mid', safe: 'low', unknown: 'unknown' } as const)[gauge?.level ?? 'unknown']
-  const usage = gaugeUsed == null ? 'Нет данных о расходе' : `Токены · ${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''}`
+  const usage = gaugeUsed == null ? 'Нет данных о расходе' : `${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''} токенов`
   const hint = ['Контекст', estimated && 'оценка', pctLabel, usage, pctLabel && basis, remaining,
     window?.stale && 'Размер окна устарел'].filter(Boolean).join(' · ')
   const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
-  const sendCompress = async () => {
-    if (!compress) return
-    setBusy(true)
-    setOpen(false)
-    try { await deliver(session.id, compress, 'queue') } finally { setBusy(false) }
-  }
   const summary = <>
     <div className="ctx-head">
       <strong>Контекст{estimated ? ' · оценка' : ''}</strong>
@@ -71,9 +81,8 @@ export function ContextRing({ session, running }: { session: Session; running: b
     {pct != null && <div className="ctx-bar" data-level={level} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,pct)} aria-label={basis} aria-valuetext={hint}>
       <span style={{ width: `${Math.min(100,pct)}%` }} />
     </div>}
-    <span className="num">{usage}</span>
-    {pctLabel && <small className="muted">{basis}</small>}
-    {remaining && <small className="muted">{remaining} токенов</small>}
+    <div className="ctx-usage"><span className="num">{usage}</span>{limitLabel && <small className="muted">{basis}{pct == null && ' · ' + limitLabel}</small>}</div>
+    {remaining && <small className="muted num">{remaining} токенов</small>}
     {window?.stale && <small className="ctx-stale">Размер номинального окна устарел</small>}
     {session.context && !ctx && <small className="muted">Расход другой модели или профиля не учитывается.</small>}
   </>
@@ -95,27 +104,36 @@ export function ContextRing({ session, running }: { session: Session; running: b
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}
-        {gauge?.estimated && <span className="muted">Расход оценён CLI. Замера текущего чата пока нет.</span>}
+        <small className="muted">Сколько информации агент учитывает сейчас</small>
+        <details className="ctx-info">
+          <summary>Модель и полное окно</summary>
         <dl className="ctx-rows">
-          {(turn.input !== undefined || turn.output !== undefined) && (
-            <><dt>Последний ход</dt><dd className="num">
-              {[turn.input !== undefined && `вход ${tokens(turn.input)}`, turn.output !== undefined && `выход ${tokens(turn.output)}`, turn.cached && `из кэша ${tokens(turn.cached)}`].filter(Boolean).join(' · ')}
-            </dd></>
-          )}
-          {session.tokensIn + session.tokensOut > 0 && <><dt>Всего в сессии</dt><dd className="num">вход {tokens(session.tokensIn)}, выход {tokens(session.tokensOut)}</dd></>}
+          <dt>Полное окно</dt><dd className="num">{window ? `${window.precision === 'approximate' ? '≈' : ''}${shownWindow} · ${windowSources[window.source]}`
+            : 'CLI пока не сообщил размер'}</dd>
           <dt>{session.cliModel ? 'Модель CLI' : session.model ? 'Выбрана' : 'По умолчанию'}</dt>
           <dd>{model?.label && model.label !== modelId ? `${model.label} (${modelId})` : modelId ?? 'Не определена'}</dd>
-          {session.cliModel && session.model && session.model !== session.cliModel && <><dt>Запрошена</dt><dd>{session.model}</dd></>}
-          <dt>Номинальное окно</dt><dd>{window ? `${window.precision === 'approximate' ? '≈' : ''}${shownWindow} · ${windowSources[window.source]}`
-            : 'CLI пока не сообщил размер'}</dd>
-        </dl>
-        {open && modelId && <small className="muted">{modelLoad(model, Math.max(now, Date.now())).text}</small>}
-        {compress && (
-          <Button size="sm" busy={busy} disabled={running || busy} onClick={() => void sendCompress()} tip={running ? 'Дождитесь конца хода' : `Отправить агенту ${compress}`}>Сжать контекст</Button>
-        )}
-        {open && agent?.contextCommand && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
-          sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={!!(running || session.stopping || session.archived || session.waitingFor || session.queued || session.interrupted || session.acpRecovery)}
-          requestInChat={() => { setOpen(false); void deliver(session.id, agent.contextCommand + ' detail', 'queue') }} />}
+            {(turn.input != null || turn.output != null) && (
+              <><dt>Последний ход</dt><dd className="num">
+                {[turn.input != null && `вход ${tokens(turn.input)}`, turn.output != null && `выход ${tokens(turn.output)}`, turn.cached && `из кэша ${tokens(turn.cached)}`].filter(Boolean).join(' · ')}
+              </dd></>
+            )}
+            {session.cliModel && session.model && session.model !== session.cliModel && <><dt>Запрошена</dt><dd>{session.model}</dd></>}
+          </dl>
+          {open && modelId && <small className="muted">{modelLoad(model, Math.max(now, Date.now())).text}</small>}
+        </details>
+        {open && agent?.contextCommand && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
+          sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked}
+          limit={gauge?.limit ?? window?.limit} basis={basis} />}
+        {!session.virtual && (detail || compress) && <footer className="ctx-actions">
+          <div>
+            {detail && <Button size="sm" variant="primary" icon={<Terminal />} disabled={cannotSend || busy}
+              onClick={() => void inChat(detail)}>Запросить отчёт этого чата</Button>}
+            {compress && <Button size="sm" icon={<Minimize2 />} disabled={cannotSend || busy}
+              onClick={() => void inChat(compress)}>Сжать контекст</Button>}
+          </div>
+          {cannotSend ? <small className="muted">{blocked ? 'Команды в этом состоянии чата недоступны.' : 'Команды станут доступны после ответа агента.'}</small>
+            : detail && <small className="muted">Агент получит <code>{detail}</code> и покажет ответ в переписке.</small>}
+        </footer>}
       </Popover>
     </>
   )

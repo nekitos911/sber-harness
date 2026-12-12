@@ -9,6 +9,7 @@ import { restrictedMcp } from './launchers.js';
 import { nativeWork } from './native-workflow.js';
 import { gitIdentity } from './work-routing.js';
 import { fail, truncateBytes, obj, str, strArr, treeOf } from './orchestration-common.js';
+import { sharesActivity, workerActivity } from './orchestration-activity.js';
 
 // Project only the reservation held by this exact assignment. A background reservation can outlive a turn.
 export function teamClaimEvidence(claim, session, plan, node) {
@@ -44,6 +45,8 @@ const mailSubtypes = ['info', 'dependency_result', 'blocking_finding', 'requirem
   'read_request', 'contract_proposal', 'contract_confirmation'];
 export const mailClosed = (target) => !target || target.kind !== 'chat' || target.virtual || target.archived ||
   target.continuedTo || target.continuityRootId || target.stopping || target.status === 'stopped';
+const idleRecipient = s => !mailClosed(s) && s.status !== 'running' && !s.bgShells?.length && !s.waitingFor && !s.pendingQuestion &&
+  !(s.queue?.length ?? s.queued) && !s.acpRecovery && !s.interrupted && !s.startBlocked;
 
 export function createAgentMail({
     config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
@@ -170,7 +173,8 @@ export function createAgentMail({
         accepted: node?.state === 'accepted' ? { revision: node.attemptRevision, attemptId: node.attemptId,
           snapshots: (node.evidence?.candidates ?? []).slice(0, 4).map(({ head, fingerprint }) => ({ head, fingerprint })) } : null,
         workspaceId: session.workspaceId, branch: session.branch, worktree: session.worktreePath ?? session.cwd,
-        state: node?.state ?? session.status, canMessage,
+        state: node?.state ?? session.status, status: session.status, waitingFor: session.waitingFor ?? null,
+        queued: session.queue?.length ?? session.queued ?? 0, canMessage,
         ...(!canMessage && caller.id !== session.id ? { reason: 'Попытка не принимает сообщения' } : {}),
         ...(node?.state === 'accepted' && node.evidence?.summary ? { result: truncateBytes(redactHistory(node.evidence.summary), 900) } : {}) };
     });
@@ -185,6 +189,10 @@ export function createAgentMail({
   async function scopedPeers(caller, args) {
     const team = planTeam(caller, args);
     if (!team || args.session_id && !team.members.length) fail(403, 'Адресат вне области команды');
+    if (sharesActivity(caller)) for (const member of team.members) {
+      const peer = sessions.find(member.sessionId);
+      if (sharesActivity(peer) && !peer.archived) Object.assign(member, workerActivity(peer, store));
+    }
     if (args.session_id) {
       const peer = team.members[0];
       peer.git = null;
@@ -369,6 +377,79 @@ export function createAgentMail({
     return mailId(stamp(sender), stamp(target));
   }
 
+  // Stop can settle without turnEnded (queued execution, idle chat or unanswered question).
+  // Persist the original recipient with the stop, never infer a new owner during replay.
+  const pendingStops = db.pendingWorkerStops ||= {};
+  const stopId = worker => mailId('worker_stopped', worker.id, worker.turnCount ?? 0, worker.plan?.attemptId);
+  let stopRetry;
+
+  function stopOwner(worker) {
+    if (!sharesActivity(worker) || worker.role !== 'worker' || !worker.parentId) return null;
+    const owner = sessions.find(worker.parentId);
+    if (!sharesActivity(owner) || owner.id === worker.id) return null;
+    if (worker.plan) {
+      const membership = teamMembership(worker);
+      if (!membership || teamMembership(owner)?.plan !== membership.plan) return null;
+    }
+    return owner;
+  }
+
+  function requested(worker, { shutdown = false } = {}) {
+    if (shutdown || worker.report || worker.archived) return;
+    const owner = stopOwner(worker);
+    if (!owner) return;
+    const id = stopId(worker);
+    pendingStops[id] ??= { sender: worker.id, target: owner.id, scope: reportScope(worker, owner) };
+    store.save();
+  }
+
+  function deliverStop(id, event) {
+    const worker = sessions.find(event.sender);
+    const owner = stopOwner(worker);
+    if (owner && owner.id === event.target && event.scope === reportScope(worker, owner)) {
+      if (!event.confirmed && stopId(worker) === id && worker.status === 'stopped' && !worker.stopping) {
+        event.confirmed = true;
+      }
+      if (event.confirmed) {
+        try {
+          if (!sessions.readDelivery(owner.id, id)) {
+            const metadata = mailMetadata(worker, 'report', 'worker_stopped', { status: 'stopped' });
+            const result = queueAgentMail(owner, worker, `Исполнитель ${worker.id} остановлен. Состояние фоновых команд проверь через worker_inspect.`,
+              metadata, id, { report: true });
+            if (!result?.receipt && !result?.recorded) throw new Error('Нет квитанции остановки');
+          }
+        } catch {
+          // A lost response can follow a committed delivery. Retry the same receipt only.
+          store.save();
+          stopRetry ??= setTimeout(() => {
+            stopRetry = null;
+            resume();
+          }, 5000).unref();
+          return;
+        }
+      } else if (worker.stopping || worker.status === 'running') return;
+    }
+    delete pendingStops[id];
+    store.save();
+  }
+
+  function resume() {
+    for (const [id, event] of Object.entries(pendingStops)) deliverStop(id, event);
+  }
+
+  const workerStops = {
+    requested, resume,
+    confirm(worker) {
+      const id = stopId(worker);
+      const event = pendingStops[id];
+      if (event) {
+        event.confirmed = true;
+        deliverStop(id, event);
+      }
+    },
+    close() { clearTimeout(stopRetry); },
+  };
+
   function saveRunReport(s, result, askedParent = s.askedParent) {
     const target = askedParent && s.parentId && sessions.find(s.parentId);
     const at = Date.now();
@@ -412,13 +493,13 @@ export function createAgentMail({
       const actors = member.plan.nodes.map(n => n.sessionId && sessions.find(n.sessionId)).filter(s => s &&
         s.id !== c.id && teamMembership(s)?.plan === member.plan && !s.archived);
       if (to === '@all') return actors;
-      if (to === '@idle') return actors.filter(s => s.status !== 'running');
+      if (to === '@idle') return actors.filter(idleRecipient);
       if (to.startsWith('@worktree:') && to.length > 10) return actors.filter(s => samePath(treeOf(s), to.slice(10)));
       fail(400, 'Неизвестная группа');
     }
     const live = (s) => !s.archived && s.kind === 'chat';
     if (to === '@all') return descendants(c).filter(live);
-    if (to === '@idle') return descendants(c).filter((s) => live(s) && s.status !== 'running'); // waiting for instructions
+    if (to === '@idle') return descendants(c).filter(idleRecipient);
     const wt = to.match(/^@worktree:(.+)$/)?.[1];
     if (wt) return db.sessions.filter((s) => s.id !== c?.id && !s.archived && !s.virtual && s.kind === 'chat' && samePath(s.worktreePath || s.cwd, wt));
     fail(400, `неизвестная группа ${to}: @all, @idle или @worktree:<путь>`);
@@ -505,7 +586,7 @@ export function createAgentMail({
       };
       if (a.to.startsWith('@')) {
         if (c?.plan || c?.role === 'reviewer' || c?.readOnly && !member) fail(403, 'групповые сообщения запрещены в этой роли');
-        const team = scoped && !member ? new Set(descendants(c).map((session) => session.id)) : null;
+        const team = scoped && !member && a.to.startsWith('@worktree:') ? new Set(descendants(c).map(session => session.id)) : null;
         const current = groupTargets(a.to, c).filter((target) => {
           if (c && target.blindReview) return false;
           if (!member) return !team || team.has(target.id);
@@ -522,10 +603,11 @@ export function createAgentMail({
           try { store.commitDb(); }
           catch { delete batches[id]; fail(503, 'Не удалось сохранить адресатов сообщения'); }
         }
+        const currentIds = new Set(current.map(target => target.id));
         const targets = batch.targets.map((targetId) => {
           try {
             const target = sessions.find(targetId);
-            if (!target || (!current.includes(target) && !sessions.readDelivery(targetId, idFor(targetId), routeKey))) {
+            if (!target || (!currentIds.has(targetId) && !sessions.readDelivery(targetId, idFor(targetId), routeKey))) {
               fail(409, 'Адресат больше не входит в эту группу');
             }
             return send(target, true);
@@ -543,5 +625,5 @@ export function createAgentMail({
 
   return { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
-    mailMetadata, countMail, queueAgentMail, relatedMail, reportMail, saveRunReport, reportToAsker, sendMessageTool };
+    mailMetadata, countMail, queueAgentMail, relatedMail, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
 }

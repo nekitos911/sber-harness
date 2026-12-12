@@ -1,4 +1,5 @@
 import { worktreeCaption } from '../lib/workContext'
+import { hiddenProjectIds } from '../lib/sidebarPrefs'
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { ArrowUp, CornerLeftUp, Bot, Check, CircleHelp, ChevronDown, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, MessageCircle, MessageSquarePlus, Moon, Play, Search, Settings, SquareKanban, SquareTerminal, Sun } from 'lucide-react'
 import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, openWorktreeOverview, setState, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
@@ -17,7 +18,7 @@ import { basename, plural, ROLE, relTime, tokens } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { newChat } from '../lib/actions'
 import type { Session, SubAgent, Task, Workspace, Worktree } from '../types'
-import { compareChats, compareRows, worktreeFilterReason, keepOrder, matchesProject, moveTo, orderProjects, pinnedChats, prGroup, PR_GROUPS, staleChat, statusGroup, STATUS_GROUPS, turnStarts, type SbPrefs, type SortBy, type TurnStarts } from '../lib/sidebarPrefs'
+import { byProject, chatHidden, containingKey, hidesSomething, compareChats, compareRows, worktreeFilterReason, keepOrder, matchesProject, moveTo, orderProjects, pinnedChats, prGroup, PR_GROUPS, statusGroup, STATUS_GROUPS, turnStarts, type SbPrefs, type SortBy, type TurnStarts } from '../lib/sidebarPrefs'
 import type { VisualState } from '../lib/sessionState'
 import { loadPr } from '../lib/pr'
 import { setSbPrefs, useSbPrefs, WorkspaceParams } from './WorkspaceParams'
@@ -76,7 +77,7 @@ export function Sidebar() {
     const names = new Map<string, string>()
     for (const ws of workspaces) {
       const project = sbp.projectNames[ws.id] || ws.name
-      names.set(wtKey(ws.path), ws.kind === 'root' ? `Общая папка · ${basename(ws.path)}` : project)
+      names.set(wtKey(ws.path), ws.kind === 'root' ? 'Общая папка' : project)
       for (const wt of allWorktrees[ws.id] ?? []) {
         names.set(wtKey(wt.path), wt.main ? project : `${project} / ${worktreeCaption(wt)}`)
       }
@@ -113,14 +114,23 @@ export function Sidebar() {
   }, [openTab, sessions])
   const ageMinute = sbp.chatsMaxAgeDays ? Math.floor(now / 60000) : 0
   const turns = useRef<TurnStarts>(new Map())
+  const attention = useMemo(() => sessions.filter(s => listedChat(s) && !s.continuityRootId &&
+    (s.openQuestionCount || s.waitingFor || needsYou(s, now, review))), [sessions, review, Math.floor(now / 60000)])
   const tree = useMemo(() => {
     turns.current = turnStarts(turns.current, sessions) // idempotent: safe however often the memo runs
-    return buildTree(sessions.filter((s) => !s.continuityRootId && (!s.archived || leaving.has(s.id)) && (sbp.showCli || s.origin !== 'cli') &&
-      (filtering || openTab === `s:${s.id}` || !staleChat(sbp, s, ageMinute * 60000))), search, allWorktrees, workspaces, sbp.sort, turns.current,
-    sessions.filter(isLegacyArchivedSubagent), sbp.teamView, sbp.projectNames, sbp.hiddenProjects, sbp.folders)
-  }, [sessions, filtering, search, allWorktrees, workspaces, leaving, sbp, openTab, ageMinute])
+    const important = new Set(attention.map(s => s.id))
+    const hidden: Session[] = []
+    const visible = sessions.filter(s => {
+      if (s.continuityRootId || (s.archived && !leaving.has(s.id))) return false
+      if (!listedChat(s) || !chatHidden(sbp, s, ageMinute * 60000, important.has(s.id) || openTab === `s:${s.id}`, filtering, BUSY.has(sessionVisualState(s)))) return true
+      hidden.push(s)
+      return false
+    })
+    return buildTree(visible, search, allWorktrees, workspaces, sbp.sort, turns.current,
+    sessions.filter(isLegacyArchivedSubagent), sbp.teamView, sbp.projectNames, sbp.hiddenProjects, sbp.folders, hidden)
+  }, [sessions, filtering, search, allWorktrees, workspaces, leaving, sbp, openTab, ageMinute, attention])
   const rootWs = workspaces.find((w) => w.kind === 'root')
-  const projects = workspaces.filter((w) => w.kind !== 'root')
+  const projects = useMemo(() => workspaces.filter((w) => w.kind !== 'root'), [workspaces])
   const prefs = sbp
   // Nothing changes place under the pointer: the order catches up when it leaves the tree.
   const [hold, setHold] = useState(false)
@@ -128,10 +138,10 @@ export function Sidebar() {
   // The projects folder's agents make worktrees in any project: lists of folded projects too, read again when a turn
   // there starts or ends (the only way a new worktree shows before someone opens its project).
   const gitIds = projects.filter((w) => !isFolder(w)).map((w) => w.id).join()
+  const folderIds = new Set(workspaces.filter(isFolder).map(w => w.id))
   const runningFolders = tree.all.filter((s) => {
     if (!BUSY.has(sessionVisualState(s))) return false
-    const owner = workspaces.find((w) => w.id === tree.owner(s))
-    return owner && isFolder(owner)
+    return folderIds.has(tree.owner(s) ?? '')
   }).map((s) => s.id).sort().join()
   const previousFolderRuns = useRef('')
   useEffect(() => {
@@ -147,18 +157,17 @@ export function Sidebar() {
     return m
   }, [madeKey]) // eslint-disable-line react-hooks/exhaustive-deps
   // by turn starts; a worktree's own time (git touches, read with the list) only where no chat is
-  const lastOf = (ws: Workspace) => Math.max(0, ...tree.all.filter((x) => tree.owner(x) === ws.id).map(tree.turnAt), ...(allWorktrees[ws.id] ?? []).filter((w) => !w.sessions).map((w) => w.lastActivityAt ?? 0))
+  const lastOf = (ws: Workspace) => Math.max(0, ...(tree.byOwner.get(ws.id) ?? []).map(tree.turnAt), ...(allWorktrees[ws.id] ?? []).filter((w) => !w.sessions).map((w) => w.lastActivityAt ?? 0))
   const ordered = useHeld(orderProjects(projects, prefs, lastOf), (w) => w.id, hold && prefs.order !== 'manual') // a drag shows at once
-  const listed = ordered.filter((w) => !prefs.hiddenProjects.includes(w.id) && (prefs.folders || !isFolder(w)))
-  const searchHit = (ws: Workspace) => matchesProject(ws, search, prefs.projectNames[ws.id]) || tree.roots.some((s) => tree.owner(s) === ws.id)
-  const shownProjects = filtering ? listed.filter(searchHit) : listed
+  const excluded = hiddenProjectIds(projects, prefs)
+  const listed = ordered.filter(w => !excluded.has(w.id))
+  const searchHit = (ws: Workspace) => tree.rootsByOwner.has(ws.id) || (!prefs.runningOnly && (!filtering || matchesProject(ws, search, prefs.projectNames[ws.id])))
+  const shownProjects = listed.filter(searchHit)
   const visibleProjectIds = new Set(listed.map((w) => w.id))
   if (rootWs && prefs.folders) visibleProjectIds.add(rootWs.id)
-  const hiddenChats = !filtering && (!prefs.showCli || prefs.chatsMaxAgeDays) ? sessions.filter((s) => {
-    if (s.kind !== 'chat' || s.archived || s.virtual || s.system) return false
+  const hiddenChats = !filtering ? tree.hidden.filter((s) => {
     const owner = tree.owner(s)
-    if (owner && !visibleProjectIds.has(owner)) return false
-    return (!prefs.showCli && s.origin === 'cli') || (openTab !== `s:${s.id}` && staleChat(prefs, s, ageMinute * 60000))
+    return !owner || visibleProjectIds.has(owner)
   }).length : 0
   const projectList = useTreeExpansion('sb:projects-folded', true, selected && tree.owner(selected) && tree.owner(selected) !== rootWs?.id ? openTab : null, true)
   const showProjects = filtering || projectList.open
@@ -218,14 +227,17 @@ export function Sidebar() {
       <SidebarSearch.Provider value={search}>
       <HoldOrder.Provider value={hold}><MadeBy.Provider value={madeBy}><PlaceNames.Provider value={placeNames}><SelectedPlaces.Provider value={selectedPlaces}>
       <div className="tree" ref={treeScroll} aria-label="Проекты и сессии" data-chat-open={openTab?.startsWith('s:') || undefined} onPointerEnter={() => setHold(true)} onPointerLeave={() => setHold(false)}>
+        {(hidesSomething(sbp) || filtering) && attention.length > 0 && <SidebarDisclosure id="sb:attention" label="Ждут вас" count={attention.length} level={0} defaultOpen>
+          {attention.map(s => <SessionRow key={s.id} s={s} nested={false} level={1} />)}
+        </SidebarDisclosure>}
         <PinnedSection sessions={sessions} workspaces={workspaces} worktrees={allWorktrees} tree={tree} />
         {sbp.teamView ? <TeamTree tree={tree} /> : <>
-        {rootWs && (!filtering || searchHit(rootWs)) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
+        {rootWs && prefs.folders && searchHit(rootWs) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
         <div className="tree-row sb-head">
-          <SectionToggle label="Проекты" icon={<Layers />} count={filtering ? shownProjects.length : listed.length}
+          <SectionToggle label="Проекты" icon={<Layers />} count={shownProjects.length}
             open={showProjects} controls="sidebar-projects" disabled={filtering} toggle={projectList.toggle} />
           <div className="sb-project-tools">
-            {projects.some(w => w.isGit) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Рабочие деревья" data-tip="Обзор рабочих деревьев"
+            {projects.some(w => w.isGit) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Рабочие деревья" data-tip="Рабочие деревья · поиск и очистка"
               onClick={() => openDialog({ kind: 'wt-cleanup' })}><FolderTree aria-hidden /></button>}
             <button type="button" className="icon-btn icon-btn-sm" data-tip="Добавить проект" aria-label="Добавить проект" onClick={() => openDialog({ kind: 'workspace' })}>
               <FolderPlus />
@@ -235,11 +247,12 @@ export function Sidebar() {
         <div id="sidebar-projects" className="sb-project-list" hidden={!showProjects}>
         {showProjects && (grouped ? (
           <>
-            <GroupedWorktrees projects={listed.filter((w) => !isFolder(w))} tree={tree} />
-            {listed.filter(isFolder).map((ws) => <ProjectNode key={ws.id} ws={ws} tree={tree} query={search} activeTab={openTab} />)}
+            <GroupedWorktrees projects={shownProjects.filter((w) => !isFolder(w))} tree={tree} />
+            {shownProjects.filter(isFolder).map((ws) => <ProjectNode key={ws.id} ws={ws} tree={tree} query={search} activeTab={openTab} />)}
           </>
         ) : shownProjects.map((ws) => <ProjectNode key={ws.id} ws={ws} tree={tree} query={search} activeTab={openTab} drag={drag(ws)} />))}
         {filtering && shownProjects.length === 0 && <div className="tree-note">Проекты не найдены</div>}
+        {!filtering && !shownProjects.length && projects.length > 0 && <div className="tree-note">Нет проектов по выбранным фильтрам. Измените условия или сбросьте фильтры.</div>}
         </div>
         {tree.loose.length > 0 && <OutsideProjects tree={tree} activeTab={openTab} />}
         </>}
@@ -254,7 +267,7 @@ export function Sidebar() {
           </div>
         )}
         {hiddenChats > 0 && <button type="button" className="tree-row tree-more" style={depth(0)}
-          onClick={() => setSbPrefs({ showCli: true, chatsMaxAgeDays: 0 })}>
+          onClick={() => setSbPrefs({ showCli: true, chatsMaxAgeDays: 0, runningOnly: false })}>
           <Ellipsis aria-hidden /><span>Показать скрытые чаты ({hiddenChats})</span>
         </button>}
       </div>
@@ -262,8 +275,9 @@ export function Sidebar() {
       </SidebarSearch.Provider>
 
       <div className="sb-foot">
-        <NavItem screen="settings" icon={<Settings />} label="Настройки" />
-        <span className="grow" />
+        <button type="button" className="icon-btn" data-tip="Настройки" aria-label="Настройки" onClick={() => openScreen('settings')}>
+          <Settings aria-hidden />
+        </button>
         <button
           type="button"
           className="icon-btn"
@@ -373,7 +387,7 @@ function SidebarNewChat({ root }: { root?: Workspace }) {
     }}>
     <MessageSquarePlus aria-hidden />
     <span className="sb-new-chat-label">{label}</span>
-    {root && <span className="sb-new-chat-place ellipsis">Все проекты</span>}
+    {root && <span className="sb-new-chat-place ellipsis">Общая папка</span>}
   </button>
 }
 
@@ -390,6 +404,11 @@ function NavItem({ screen, icon, label, end }: { screen: Screen; icon: ReactNode
 }
 
 interface Tree {
+  hidden: Session[]
+  rootsByOwner: Map<string, Session[]>
+  byOwner: Map<string, Session[]>
+  terminalsByOwner: Map<string, Session[]>
+  workers: Set<string>
   owner: (s: Session) => string | null // the project a session shows under: the one whose worktree it runs in, else its workspaceId
   roots: Session[] // chats without a (living) parent; workers hang under their coordinator
   kids: Map<string, Session[]>
@@ -406,18 +425,19 @@ function worktreeOf(s: Session, paths: string[]): string | null {
   return path ? wtKey(path) : null
 }
 
-function buildTree(sessions: Session[], query: string, worktrees: Record<string, Worktree[]>, workspaces: Workspace[], sort: SortBy, turns: TurnStarts, legacy: Session[], teams: boolean, names: Record<string, string>, hidden: string[], folders: boolean): Tree {
+function buildTree(sessions: Session[], query: string, worktrees: Record<string, Worktree[]>, workspaces: Workspace[], sort: SortBy, turns: TurnStarts, legacy: Session[], teams: boolean, names: Record<string, string>, hidden: string[], folders: boolean, hiddenChats: Session[]): Tree {
   // A known worktree decides the project (a folder workspace may contain another project's worktrees).
   const byPath = new Map<string, string>()
   for (const [id, list] of Object.entries(worktrees)) for (const w of list) byPath.set(wtKey(w.path), id)
   for (const ws of workspaces) byPath.set(wtKey(ws.path), ws.id)
-  const paths = [...byPath.keys()]
+  const excluded = new Set(hidden)
   const projectIds = new Set(workspaces.map((w) => w.id))
   const ownerBySession = new Map<string, string | null>()
   const placeBySession = new Map<string, string>()
   const shared = workspaces.find(ws => ws.kind === 'root')
-  for (const s of sessions) {
-    const w = shared && wtKey(shared.path) === wtKey(s.cwd) ? wtKey(shared.path) : worktreeOf(s, paths)
+  for (const s of sessions.concat(hiddenChats)) {
+    const cwd = wtKey(s.cwd)
+    const w = shared && wtKey(shared.path) === cwd ? cwd : s.worktreePath ? wtKey(s.worktreePath) : containingKey(cwd, byPath)
     const id = (w && byPath.get(w)) || s.workspaceId
     placeBySession.set(s.id, w || wtKey(s.cwd))
     ownerBySession.set(s.id, id && projectIds.has(id) ? id : null)
@@ -431,7 +451,7 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
   const folderIds = new Set(workspaces.filter(isFolder).map(w => w.id))
   const family = sidebarFamily(teams ? sorted.filter(s => {
     const id = owner(s)
-    return !id || !hidden.includes(id) && (folders || !folderIds.has(id))
+    return !id || !excluded.has(id) && (folders || !folderIds.has(id))
   }) : sorted, legacy, teams, s => placeBySession.get(s.id) || wtKey(s.worktreePath || s.cwd))
   const kids = family.kids
   let roots = [...family.roots].sort(compareChats(sort))
@@ -443,7 +463,9 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
       (kids.get(s.id) ?? []).some(hit)
     roots = roots.filter(hit)
   }
-  return { owner, roots, kids, loose: roots.filter((s) => !owner(s)), terminals, system, all: sorted, turnAt: (s) => turns.get(s.id)?.at ?? s.lastActivityAt }
+  return { owner, roots, kids, loose: roots.filter((s) => !owner(s)), terminals, system, all: sorted, turnAt: (s) => turns.get(s.id)?.at ?? s.lastActivityAt,
+    rootsByOwner: byProject(roots, owner), byOwner: byProject(sorted, owner), terminalsByOwner: byProject(terminals, owner),
+    workers: new Set(sorted.filter(s => s.parentId).map(s => s.id)), hidden: hiddenChats }
 }
 
 const WAITS: Partial<Record<VisualState, string>> = {
@@ -649,9 +671,9 @@ function taskAtWorktree(tasks: Task[], wt: Worktree) {
 
 /** A project's worktree rows: the sessions and terminals in each, and what the sorts, filters and groups need. */
 function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tree, tasks: Task[], activeCwd: string | null, now: number): WtRow[] {
-  const mine = tree.roots.filter((s) => tree.owner(s) === ws.id)
-  const all = tree.all.filter((s) => tree.owner(s) === ws.id)
-  const myTerminals = tree.terminals.filter((t) => tree.owner(t) === ws.id)
+  const mine = tree.rootsByOwner.get(ws.id) ?? []
+  const all = tree.byOwner.get(ws.id) ?? []
+  const myTerminals = tree.terminalsByOwner.get(ws.id) ?? []
   // Git's worktrees only: a session in a subfolder belongs to the worktree containing it (no pseudo-worktree rows).
   const list: Worktree[] = worktrees?.length ? worktrees : [{ path: ws.path, branch: null, head: '', main: true }]
   const paths = list.map((w) => wtKey(w.path))
@@ -683,6 +705,7 @@ function worktreeRows(ws: Workspace, worktrees: Worktree[] | undefined, tree: Tr
 
 /** The rows the filters keep (the ones needing you and the one on screen always stay), in the chosen order. */
 function filterReason(r: WtRow, p: SbPrefs) {
+  if (p.runningOnly && !r.here.length && !r.active) return 'нет работающих чатов'
   return r.attention || r.active || r.wt.orphan ? '' : worktreeFilterReason(p, {
       main: r.wt.main, detached: !!r.wt.detached || (!r.wt.branch && !!r.wt.head), sleeping: !!r.wt.meta?.sleeping,
       createdBy: r.wt.meta?.createdBy ?? r.wt.createdBy, empty: !r.hosted.length && !r.terms.length && !(r.wt.dirty ?? 0) && !(r.wt.ahead ?? 0),
@@ -763,7 +786,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
 }) {
   const involved = useContext(SelectedPlaces).projects.has(ws.id)
   const projectTip = involved ? `В открытой работе\n${ws.path}` : ws.path
-  const mine = tree.roots.filter((s) => tree.owner(s) === ws.id)
+  const mine = tree.rootsByOwner.get(ws.id) ?? []
   const activeCwd = useActiveCwd()
   const worktrees = useStore((s) => s.worktrees[ws.id])
   const tasks = useStore((s) => s.tasks)
@@ -771,7 +794,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const holdsActive = !!activeCwd && (wtKey(activeCwd) === wtKey(ws.path) || (worktrees ?? []).some((w) => wtKey(w.path) === wtKey(activeCwd)) || mine.some((s) => wtKey(s.cwd) === wtKey(activeCwd)))
   // Keep the project list compact and expand the active project or a newly created worktree.
   const isRoot = ws.kind === 'root'
-  const selectedWorker = activeTab?.startsWith('s:') && tree.all.some(s => s.id === activeTab.slice(2) && !!s.parentId)
+  const selectedWorker = activeTab?.startsWith('s:') && tree.workers.has(activeTab.slice(2))
   const reveal = holdsActive || !selectedWorker && (worktrees ?? []).some(w => isFresh(w.path, now))
   const expansion = useTreeExpansion(`sb:open:${ws.id}`, reveal, holdsActive ? activeTab : null)
   const open = expansion.open
@@ -804,7 +827,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const loaded = worktrees !== undefined
 
   const prefs = useSbPrefs()
-  const myTerminals = tree.terminals.filter((t) => tree.owner(t) === ws.id)
+  const myTerminals = tree.terminalsByOwner.get(ws.id) ?? []
   // Lazy: only an expanded project asks for its (enriched, slower) worktree list, and again when its sessions change.
   const sig = mine.filter((s) => s.kind !== 'chat' || s.status !== 'idle' || s.finishedAt || s.externalSessionId).map((s) => s.id + s.status).join()
   useEffect(() => {
@@ -819,7 +842,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
     : moreChoice ? rows : rows.filter((r) => r.matters))
     .toSorted((a, b) => Number(b.wt.main) - Number(a.wt.main))
 
-  const name = isRoot ? `Общие чаты · ${basename(ws.path) || ws.path}` : prefs.projectNames[ws.id] || ws.name
+  const name = isRoot ? 'Общая папка' : prefs.projectNames[ws.id] || ws.name
   const [alias, editAlias] = useState<string | null>(null)
   function saveAlias() {
     const names = { ...prefs.projectNames }
@@ -830,6 +853,9 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   }
   const chatLabel = isRoot ? 'Новый чат в общей папке' : `Новый чат в проекте «${name}»`
   const linked = visible.filter(r => !r.wt.main)
+  const [linkedLimit, setLinkedLimit] = useState(10)
+  const shownLinked = linked.filter((r, i) => filtering || i < linkedLimit || r.active || r.wt.meta?.lastError || r.here.some(c => c.waitingFor))
+  const hiddenLinked = linked.length - shownLinked.length
   const worktreeNode = (r: WtRow) => <WorktreeNode key={r.wt.path} ws={ws} wt={r.wt} sessions={r.here} terminals={r.terms}
     dup={r.dup} kids={tree.kids} active={r.active} states={r.states} />
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
@@ -926,7 +952,9 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
                 <>
                   {visible.filter(r => r.wt.main).map(worktreeNode)}
                   {linked.length <= 2 ? linked.map(worktreeNode) : <SidebarDisclosure id={`sb:linked:${ws.id}`} label="Дочерние деревья" count={linked.length} level={1} defaultOpen current={linked.some(r => r.active)} target={linked.some(r => r.active) ? activeTab : null}>
-                    {linked.map(worktreeNode)}
+                    {shownLinked.map(worktreeNode)}
+                    {hiddenLinked > 0 && <button type="button" className="tree-row tree-more" style={depth(2)}
+                      onClick={() => setLinkedLimit(n => n + 10)}><Ellipsis />Показать ещё {Math.min(10, hiddenLinked)} из {hiddenLinked}</button>}
                   </SidebarDisclosure>}
                   {(!filtering || projectMatch) && <HiddenTreesToggle rows={allRows} prefs={prefs} open={moreChoice} toggle={() => setMore(!moreChoice)} />}
                 </>
@@ -1019,7 +1047,8 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
   const errFull = typeof err === 'string' ? err : err?.text ?? err?.message
   const errHead = errFull ? /^(Не удалось [^:]+):\s*([\s\S]*)$/.exec(errFull) : null
   const errDelete = (typeof err === 'object' && err?.op === 'delete') || /^Не удалось удалить/.test(errFull ?? '')
-  const errTitle = errHead?.[1] ?? (errDelete ? 'Не удалось удалить' : 'Ошибка')
+  const cleanup = typeof err === 'object' && (err?.op === 'protected' || err?.op === 'cleanup')
+  const errTitle = cleanup ? err.op === 'protected' ? 'Дерево сохранено' : 'Не удалось удалить' : errHead?.[1] ?? (errDelete ? 'Не удалось удалить' : 'Ошибка')
   const errText = errHead?.[2] || errFull
   // made by an agent: which chat (worktrees from the projects folder's chats are otherwise a mystery)
   const byAgent = (wt.meta?.createdBy ?? wt.createdBy) === 'agent'
@@ -1069,11 +1098,15 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
       <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)} items={menu ? worktreeMenu(ws, wt, task, ideEnabled()) : []} label={`Рабочее дерево ${name}`} placement="bottom-end" />
       {errText && (
         <>
-          <button ref={errRow} type="button" className="tree-row wt-error" style={depth(3)} onClick={() => setErrOpen(!errOpen)} aria-expanded={errOpen}>
+          <button ref={errRow} type="button" className="tree-row wt-error" data-protected={cleanup && err.op === 'protected' || undefined} style={depth(pinned ? 1 : 2)} onClick={() => setErrOpen(!errOpen)} aria-expanded={errOpen}>
             <TriangleAlert aria-hidden />{errTitle}
           </button>
           <Popover anchor={errRow} open={errOpen} onClose={() => setErrOpen(false)} placement="bottom-start" label={errTitle} className="wt-error-pop">
             <p className="wt-error-text">{errText}</p>
+            {cleanup && !wt.main && <Button size="sm" onClick={() => {
+              setErrOpen(false)
+              openDialog({ kind: 'wt-cleanup', workspaceId: ws.id })
+            }}>Проверить деревья проекта</Button>}
             {errDelete && !wt.main && (
               <Button size="sm" onClick={() => { setErrOpen(false); openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }}>Повторить</Button>
             )}

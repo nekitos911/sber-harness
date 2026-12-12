@@ -7,3 +7,13 @@ export function tokenAt(text: string, caret: number): { kind: '@' | '/'; query: 
   if (sl) return { kind: '/', query: sl[1], start: 0 }
   return null
 }
+
+export const PROJECT_FILE = 'application/x-harness-project-file'
+
+export function projectFileDrop(transfer: DataTransfer, cwd: string) {
+  try {
+    const file = JSON.parse(transfer.getData(PROJECT_FILE))
+    if (file.cwd !== cwd || typeof file.path !== 'string' || /[\r\n\0]/.test(file.path)) return null
+    return '@' + file.path + ' '
+  } catch { return null }
+}

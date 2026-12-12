@@ -26,8 +26,8 @@ export const steerNotice = (item, r) => {
  */
 export const personCutNotice = (tail, by = 'person') => `[harness] Твой предыдущий ход прерван: ${by === 'report' ? 'пришли сообщения ниже (итог субагента или харнесса)' : 'человек отправил сообщения ниже'}, не дожидаясь конца шага.${tail ? ` Ты остановился на: ${tail}.` : ''} Учти их и продолжай задачу с того места, где остановился, если человек не просит другого.`;
 
-export function steerInput({ text, agentMessage, planUserInput }) {
-  return agentMessage ? { role: 'agent', ...agentMessage, text } : { role: 'user', text, ...(planUserInput ? { intent: planUserInput } : {}) };
+export function steerInput({ text, agentMessage, planUserInput, reply }) {
+  return agentMessage ? { role: 'agent', ...agentMessage, text } : { role: 'user', text, ...(reply && { replyTo: reply }), ...(planUserInput ? { intent: planUserInput } : {}) };
 }
 
 export function steerReply(token, items) {

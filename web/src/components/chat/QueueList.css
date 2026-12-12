@@ -1,0 +1,26 @@
+.cq-sortable { position: relative; border-radius: var(--r-2); }
+.cq-sortable .cq-grip {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 26px;
+  margin-inline: -4px -6px;
+  color: var(--ink-3);
+  cursor: grab;
+  touch-action: none;
+}
+.cq-grip svg { width: 15px; height: 15px; }
+.cq-grip:focus-visible { outline: 2px solid var(--ink-2); outline-offset: -2px; }
+.cq-sortable:is(:hover, :focus-within) .cq-grip { color: var(--ink); }
+.cq-sortable[data-moving="true"] {
+  z-index: 1;
+  background: var(--deck-3);
+  box-shadow: inset 0 0 0 1px var(--rule-strong);
+}
+.cq-sortable[data-moving="true"] .cq-grip { cursor: grabbing; }
+.cq-items[aria-busy="true"] .cq-grip { cursor: progress; }
+@container chat (max-width: 420px) {
+  .cq-sortable .cq-body { flex-basis: calc(100% - 60px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cq-sortable { transition: none !important; }
+}
