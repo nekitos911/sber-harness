@@ -12,9 +12,9 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   /** The model's context size: the model the CLI reported runs the chat; else, before the first word from the agent,
    *  the one it starts on (the chat's choice or the configured default). */
   function contextModel(s) { return s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null; }
-  function contextWindow(s, model = contextModel(s)) {
+  function contextWindow(s, model = contextModel(s), batch = {}) {
     if (!model) return null;
-    const models = catalog?.merged(s.agent) ?? [];
+    const models = batch.models ??= catalog?.merged(s.agent) ?? [];
     const ids = models.filter(e => e.available === true).map(e => e.id);
     const actual = catalogueHit(ids, model) || model;
     const match = catalogueHit(models.filter(e => e.available !== false).map(e => e.id), actual);
@@ -113,9 +113,10 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   }
 
   // Один снимок на чтение. Между запросами профиль и состав инструментов могут измениться.
-  function snapshotFor(s) {
-    const model = contextModel(s);
-    const window = contextWindow(s, model);
+  function snapshotFor(s, batch = {}) {
+    if (s.cliModel == null && s.model == null && !Object.hasOwn(batch, 'defaultModel')) batch.defaultModel = contextModel(s);
+    const model = s.cliModel ?? s.model ?? batch.defaultModel;
+    const window = contextWindow(s, model, batch);
     const records = contextReports.get(s.id);
     const profile = s.cliModel || records ? catalog?.windowProfile(s.agent) : null;
     const live = matchingContextUsage(s, profile) ? s.context : null;
@@ -135,8 +136,8 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     return { model, window, live, policy, gauge, records, scope };
   }
 
-  function contextView(s) {
-    const { window, live, policy, gauge } = snapshotFor(s);
+  function contextView(s, batch) {
+    const { window, live, policy, gauge } = snapshotFor(s, batch);
     const { profile: _profile, ...usage } = s.context ?? {};
     return {
       contextWindow: window && { ...window, nominal: window.limit, ...policy },

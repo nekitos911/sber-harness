@@ -82,6 +82,7 @@ export function connect() {
       if (socket !== ws) return
       if (cursor < 0) { ws.close(4101, 'state unavailable'); return }
       retry = 0
+      if (getState().connectionAttempt) setState({ connectionAttempt: 0 })
       for (const ev of duringSnapshot ?? []) {
         if (ev.t === 'agent.models') apply(ev)
         else if (ev.seq === undefined || ev.seq > cursor) queue(ev)
@@ -118,7 +119,7 @@ export function connect() {
     loading.clear()
     messageCursors.clear()
     if (!opened) failed++
-    setState({ conn: 'closed' })
+    setState({ conn: 'closed', connectionAttempt: retry + 1 })
     if (getState().authExpired) return
     // A restarted server rejects our old token: the probe flips authExpired and reconnecting stops making sense.
     if (!opened) api('GET', '/state', undefined, { timeoutMs: 8000 }).catch((e) => { if (e instanceof ApiError && e.status === 401) window.clearTimeout(retryTimer) })

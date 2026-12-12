@@ -99,6 +99,26 @@ test('open in the file manager or the configured IDE, only for registered folder
   assert.equal((await h.api('PUT', '/api/settings', { ide: { command: '' } })).status, 400);
 });
 
+test('opening another registered project never scans unrelated worktrees', async () => {
+  const cwd = makeRepo(path.join(root, 'second-repo'));
+  const opened = [];
+  const isolated = await startTestServer({ workspaces: { repos: [repo, cwd] } }, {
+    openSpawner: (_, args) => { opened.push(args); return { pid: 1, on() {} }; },
+  });
+  const previous = process.env.GIT_TRACE2_EVENT;
+  const trace = path.join(root, 'open-folder.jsonl');
+  process.env.GIT_TRACE2_EVENT = trace;
+  try {
+    assert.equal((await isolated.api('POST', '/api/open', { cwd, target: 'explorer' })).status, 200);
+    assert.deepEqual(opened, [[cwd]]);
+    if (fs.existsSync(trace)) assert.doesNotMatch(fs.readFileSync(trace, 'utf8'), /"worktree","list"/);
+  } finally {
+    if (previous == null) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previous;
+    await isolated.close();
+  }
+});
+
 test('Windows chat reveal opens a registered root and selects only files inside it', { skip: process.platform !== 'win32' }, async () => {
   const reveal = path => h.api('POST', '/api/open', { target: 'reveal', path });
   assert.deepEqual((await reveal(repo)).body, { ok: true, revealed: true });

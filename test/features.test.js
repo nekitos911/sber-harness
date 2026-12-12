@@ -63,6 +63,9 @@ test('each feature flag has a working route (not 404/405)', async () => {
       sdd: ['GET', `/api/sdd?cwd=${q}`, (b) => Array.isArray(b.plans)],
       'prs-mine': ['GET', '/api/prs?scope=mine'],
       'pr-exact-status': ['GET', '/api/prs/status?workspaceId=' + workspace.id + '&repo=PROJ%2Frepo&index=1'], // 400: no origin configured
+      'memory-reclaim': ['POST', '/api/runtime/reclaim-memory', b => Number.isInteger(b.releasedConnections) && Number.isInteger(b.releasedTranscripts), {}],
+      'launch-autonomy': ['POST', '/api/sessions', b => b.autonomy === 'no_questions',
+        { kind: 'chat', agent: 'mock', cwd: repo, autonomy: 'no_questions' }],
       'prs-filters': ['GET', '/api/prs?scope=review&state=all'], // 501 here: no PR server
       'git-generate': ['POST', '/api/git/generate', null, { cwd: repo, kind: 'commit' }], // 400 here: nothing to commit
       'git-via-agent': ['POST', '/api/git/commit', null, { cwd: repo, message: '', via: 'agent' }], // 400: no message

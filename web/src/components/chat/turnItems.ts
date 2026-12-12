@@ -1,0 +1,107 @@
+import type { Message, Session } from '../../types'
+import type { ChatMode } from './ToolSteps'
+import { fileEdit, toPerson } from '../../lib/toolcall.ts'
+import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
+import { compactionModelNote, type quietCompactionTurns } from './contextCompaction.ts'
+
+/** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
+export type Item =
+  | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number } // until: when a thought ended; count: a repeated ⚠
+  | { kind: 'technical'; key: string; msgs: Message[] }
+  | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
+  | { kind: 'tools'; key: string; msgs: Message[] }
+  | { kind: 'head'; key: string; start: number; end: number | null }
+  | { kind: 'files'; key: string; msgs: Message[] }
+  | { kind: 'new'; key: string }
+  | { kind: 'compacted'; key: string }
+
+const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool) && !toPerson(m.tool)
+  && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
+
+// Keep actionable notices visible even when the provider tagged them as routine metadata.
+const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
+  m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
+
+/**
+ * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
+ * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
+ */
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
+  const list = messages.filter(m => (mode !== 'normal' || !routineNote(m)) &&
+    (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action))
+  const out: Item[] = []
+  const turns = new Map<number, Message[]>()
+  for (const message of list) {
+    const turn = turns.get(message.turn)
+    if (turn) turn.push(message)
+    else turns.set(message.turn, [message])
+  }
+  let newDone = newSince === null
+  const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i]
+    const compact = quiet.get(m.turn)
+    if (compact?.repeats.has(m.id)) continue
+    if (m.kind === 'system' && compact && compactionModelNote(m)) continue
+    if (m.kind === 'user' && m.answerTo) continue
+    if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) {
+      const seen = warnings.get(`${m.turn}|${m.text.trim()}`)
+      if (seen) { seen.count = (seen.count ?? 1) + 1; continue }
+    }
+    const prev = list[i - 1]
+    if (!compact && !newDone && m.at > newSince! && m.kind !== 'user') { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
+    // Turn header right after the turn's user message(s), when the turn's start is on this page.
+    if (mode === 'diagnostic' && !compact && m.kind !== 'user' && prev?.kind === 'user' && prev.deliveryVia !== 'mcp' && prev.turn === m.turn) {
+      out.push(...head(list, i - 1, runningTurn, lastActivity))
+    }
+    if (routineNote(m)) {
+      const first = i
+      while (i + 1 < list.length && list[i + 1].turn === m.turn && routineNote(list[i + 1])) i++
+      out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
+    } else if (isGroupable(m)) {
+      // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.
+      const start = i
+      while (i + 1 < list.length && list[i + 1].turn === m.turn && isGroupable(list[i + 1])) i++
+      const run = list.slice(start, i + 1)
+      out.push(run.length > 1 || toolKind(m.tool!.name) !== 'edit'
+        ? { kind: 'tools', key: `tools-${m.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
+    } else if (m.kind === 'thought') {
+      const first = i
+      while (list[i + 1]?.kind === 'thought' && list[i + 1].turn === m.turn) i++
+      out.push({ kind: 'thoughts', key: m.id, msgs: list.slice(first, i + 1),
+        until: list[i + 1]?.at ?? (m.turn === runningTurn ? null : list[i].at) })
+    } else {
+      const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m }
+      if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
+      out.push(item)
+      if (compact?.request === m && !compact.hasOutcome && m.turn !== runningTurn
+        && (m.deliveryState === 'completed' || (compression?.turn === m.turn && compression.state === 'completed'))) {
+        out.push({ kind: 'compacted', key: `compacted-${m.id}` })
+      }
+    }
+    const after = list[i + 1]
+    const turnEnds = !after || after.turn !== list[i].turn
+    if (turnEnds) {
+      const turn = turns.get(list[i].turn)!
+      if (turn.some((x) => x.kind === 'tool' && x.tool?.status === 'ok' && fileEdit(x.tool.input))) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
+    }
+  }
+  return out
+}
+
+/**
+ * Messages keep their creation time while they stream, so a finished turn's end is its last message's time, or for the
+ * latest turn the session's last activity. A finished turn under a second says nothing: no header then.
+ */
+function head(list: Message[], userIdx: number, runningTurn: number | null, lastActivity: number): Item[] {
+  const u = list[userIdx]
+  let first = userIdx
+  while (first > 0 && list[first - 1].kind === 'user' && list[first - 1].turn === u.turn) first--
+  let end = userIdx
+  while (end + 1 < list.length && list[end + 1].turn === u.turn) end++
+  const start = list[first].at
+  if (u.imported) return [] // a recorded CLI chat: its timing is not this harness's
+  if (u.turn === runningTurn) return []
+  const stop = end === list.length - 1 ? Math.max(list[end].at, lastActivity) : list[end].at
+  return stop - start >= 1000 ? [{ kind: 'head', key: `head-${u.id}`, start, end: stop }] : []
+}

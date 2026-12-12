@@ -132,7 +132,7 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
       <div className="workspace-path">
         <input ref={pathInput} id={pathId} className="input mono" data-initial-focus={src === 'folder' || undefined}
           placeholder={placeholder} value={value} title={value} aria-invalid={!!value && !isAbsolutePath(value)} onChange={(e) => setValue(e.target.value)} />
-        <Button ref={browse} icon={<FolderPlus aria-hidden />} onClick={() => setPicking(true)}>Выбрать…</Button>
+        <Button ref={browse} busy={picking} icon={<FolderPlus aria-hidden />} onClick={() => setPicking(true)}>Выбрать…</Button>
       </div>
       {value && !isAbsolutePath(value) && <span className="field-error">Введите абсолютный путь.</span>}
     </div>

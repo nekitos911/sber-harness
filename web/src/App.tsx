@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { HomeView } from './views/HomeView'
 import { useCompact, useRail } from './lib/useMedia'
 import { RotateCw, WifiOff } from 'lucide-react'
@@ -53,6 +53,7 @@ export function App() {
   const conn = useStore((s) => s.conn)
   const hasDirtyFiles = useStore((s) => Object.values(s.dirty).some(Boolean))
   const [palette, setPalette] = useState(false)
+  const openPalette = useCallback(() => setPalette(true), [])
   const [pageFind, setPageFind] = useState(0) // Ctrl/⌘+F outside a chat and the settings: each press refocuses
   const mainRef = useRef<HTMLElement>(null)
 
@@ -65,7 +66,7 @@ export function App() {
 
   // No connection: actions that change something do nothing but say why (navigation and reading still work).
   useEffect(() => {
-    if (conn !== 'closed') return
+    if (conn === 'open') return
     const block = (e: MouseEvent) => {
       if (!(e.target as Element).closest?.(MUTATING)) return
       e.preventDefault()
@@ -106,7 +107,12 @@ export function App() {
   }, [])
 
   // Overlays (narrow window) close on navigation (the panel stays with its worktree) and on Esc.
-  useEffect(() => { setState(view.kind === 'wt' ? { sbOverlay: false } : { sbOverlay: false, panelOverlay: false }) }, [view])
+  useEffect(() => {
+    const { sbOverlay, panelOverlay } = getState()
+    if (sbOverlay || (view.kind !== 'wt' && panelOverlay)) {
+      setState(view.kind === 'wt' ? { sbOverlay: false } : { sbOverlay: false, panelOverlay: false })
+    }
+  }, [view])
   useEffect(() => {
     if (!sbOverlay && !panelOverlay) return
     const onKey = (e: KeyboardEvent) => {
@@ -142,7 +148,7 @@ export function App() {
       data-desktop={desktop ? 'on' : undefined}
       data-platform={desktop?.platform}
       style={{ '--sb-w': rail ? '48px' : sidebar ? `${width}px` : '0px' } as CSSProperties}>
-      <ErrorBoundary area="верхнюю панель"><TopBar onCommand={() => setPalette(true)} /></ErrorBoundary>
+      <ErrorBoundary area="верхнюю панель"><TopBar onCommand={openPalette} /></ErrorBoundary>
       <div className="workspace-sidebar-slot" hidden={settingsOpen}><ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary></div>
       <main className="main" ref={mainRef}>
         {pageFind > 0 && <FindBar root={mainRef} focusKey={pageFind} label="Найти на странице" mark="page-find" className="page-find-anchor" onClose={() => setPageFind(0)} />}
@@ -158,14 +164,7 @@ export function App() {
             const key = tabKey(t)
             const shown = showsTab && k === here && e.active === key
             const id = tabDomId(e.cwd, key)
-            return (
-              <section key={id} id={`panel-${id}`} className="tabpanel" role="tabpanel"
-                aria-labelledby={`tab-${id}`} tabIndex={shown ? 0 : undefined} hidden={!shown}>
-                <ErrorBoundary area={t.kind === 'session' ? 'эту сессию' : t.kind === 'file' ? 'файл' : 'изменения'}>
-                  <TabVisible.Provider value={shown}><TabContent tab={t} active={shown} owner={e.cwd} /></TabVisible.Provider>
-                </ErrorBoundary>
-              </section>
-            )
+            return <TabPanel key={id} id={id} tab={t} active={shown} owner={e.cwd} />
           }))}
           {view.kind === 'wt' && !showsTab && (
             <section className="tabpanel" key={`home:${here}`}>
@@ -178,13 +177,8 @@ export function App() {
       {((rail && sbOverlay) || (compact && panelOverlay && view.kind === 'wt')) && (
         <div className="overlay-scrim" aria-hidden onClick={() => setState({ sbOverlay: false, panelOverlay: false })} />
       )}
-      <StatusBar />
-      <DesktopCloseDialog />
-      <ErrorBoundary area="диалог"><Dialogs /></ErrorBoundary>
+      <AppServices />
       {palette && <ErrorBoundary area="палитру команд"><CommandPalette onClose={() => setPalette(false)} /></ErrorBoundary>}
-      <ErrorBoundary area="уведомления"><Toasts /></ErrorBoundary>
-      <AuthExpired />
-      <TooltipLayer />
     </div>
   )
 }
@@ -203,7 +197,30 @@ function ScreenContent({ screen }: { screen: Screen }) {
   }
 }
 
-const TabContent = memo(function TabContent({ tab, active, owner }: { tab: Tab; active: boolean; owner: string }) {
+// These components have their own subscriptions. A tab change alone doesn't invalidate them.
+const AppServices = memo(function AppServices() {
+  return <>
+    <StatusBar />
+    <DesktopCloseDialog />
+    <ErrorBoundary area="диалог"><Dialogs /></ErrorBoundary>
+    <ErrorBoundary area="уведомления"><Toasts /></ErrorBoundary>
+    <AuthExpired />
+    <TooltipLayer />
+  </>
+})
+
+type TabProps = { tab: Tab; active: boolean; owner: string }
+
+const TabPanel = memo(function TabPanel({ id, tab, active, owner }: TabProps & { id: string }) {
+  return <section id={`panel-${id}`} className="tabpanel" role="tabpanel"
+    aria-labelledby={`tab-${id}`} tabIndex={active ? 0 : undefined} hidden={!active}>
+    <ErrorBoundary area={tab.kind === 'session' ? 'эту сессию' : tab.kind === 'file' ? 'файл' : 'изменения'}>
+      <TabVisible.Provider value={active}><TabContent tab={tab} active={active} owner={owner} /></TabVisible.Provider>
+    </ErrorBoundary>
+  </section>
+})
+
+function TabContent({ tab, active, owner }: TabProps) {
   const [visited, setVisited] = useState(active)
   if (active && !visited) setVisited(true)
   if (!active && !visited) return null
@@ -214,7 +231,7 @@ const TabContent = memo(function TabContent({ tab, active, owner }: { tab: Tab; 
     case 'recorded-diff': return <RecordedDiffView tab={tab} active={active} />
     case 'history': return <HistoryView tab={tab} owner={owner} />
   }
-})
+}
 
 function SessionTab({ id, active }: { id: string; active: boolean }) {
   const kind = useStore((s) => s.sessions.find((x) => x.id === id)?.kind)
@@ -225,14 +242,15 @@ function SessionTab({ id, active }: { id: string; active: boolean }) {
 
 function ConnectionBanner() {
   const conn = useStore((s) => s.conn)
+  const attempt = useStore(s => s.connectionAttempt ?? 0)
   const loaded = useStore((s) => s.loaded)
   const expired = useStore((s) => s.authExpired)
-  if (conn !== 'closed' || expired) return null
+  if (conn === 'open' || expired || attempt < 5) return null
   return (
     <div className="banner" role="alert">
       <WifiOff aria-hidden />
-      {loaded ? 'Связь с сервером потеряна. Переподключаемся…' : 'Сервер harness недоступен. Запустите его (npm start), и страница подключится сама.'}
-      <button type="button" className="btn btn-sm" onClick={reconnectNow}>Повторить</button>
+      {loaded ? 'Пока нет связи с Harness. Повторяем подключение автоматически.' : 'Harness недоступен. Проверьте, запущен ли он на этом компьютере.'}
+      <button type="button" className="btn btn-sm" disabled={conn === 'connecting'} onClick={reconnectNow}>Повторить сейчас</button>
     </div>
   )
 }

@@ -82,8 +82,13 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
 
   // The component is keyed by cwd, so this runs once per folder.
   useEffect(() => {
-    load('')
-    saved?.open.forEach(load)
+    let live = true
+    queueMicrotask(() => {
+      if (!live) return
+      load('')
+      saved?.open.forEach(load)
+    })
+    return () => { live = false }
   }, [saved])
 
   useLayoutEffect(() => {

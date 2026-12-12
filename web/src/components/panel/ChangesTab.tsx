@@ -20,6 +20,7 @@ import { copy, openFile, openFolder, REVEAL } from '../WorktreeMenu'
 import { changedFolders } from '../../lib/changedFolders'
 import { flowState } from '../../lib/flow'
 import { PanelRows } from './PanelRows'
+import { groupStats, orderedChanges } from './changeOrder'
 import { TeamTrees } from './TeamTrees'
 import { CommitScope, type CommitPreview } from './CommitScope'
 
@@ -85,29 +86,37 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   useEffect(() => {
     if (!ready) return
     let live = true
-    api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`).then((s) => {
-      if (!live || (s.branch && s.branch !== branch)) return
-      setSuggest({ ...s, branch: s.branch ?? branch ?? null })
-      if (!touched.current && !generated.current) setMsg(join(s.commit))
-    }, () => undefined)
-    setLogError(false)
-    api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => { if (live) setLogError(true) })
+    queueMicrotask(() => {
+      if (!live) return
+      api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`).then((s) => {
+        if (!live || (s.branch && s.branch !== branch)) return
+        setSuggest({ ...s, branch: s.branch ?? branch ?? null })
+        if (!touched.current && !generated.current) setMsg(join(s.commit))
+      }, () => undefined)
+      setLogError(false)
+      api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => { if (live) setLogError(true) })
+    })
     return () => { live = false }
   }, [cwd, filesSig, branch, ready, logRetry])
 
   // The change set: sorted paths with their status and the diff stat. The ✨ message belongs to one change set.
-  const { files, service, staged, unstaged, statSig } = useMemo(() => {
+  const { files, service, staged, unstaged, stagedStats, unstagedStats, statSig } = useMemo(() => {
     const fallback = new Map(git?.files?.map(f => [f.path, f]))
     const all = (status?.files ?? []).map(f => {
       const diff = fallback.get(f.path)
       if (!diff) return f
       return { ...f, added: f.added === undefined ? diff.added : f.added, removed: f.removed === undefined ? diff.removed : f.removed }
     })
-    const files = all.filter(f => !f.service).sort((a, b) => pathOrder.compare(a.path, b.path))
+    const files = orderedChanges(all.filter(f => !f.service))
+    const staged = stageOn ? files.filter(f => f.staged) : []
+    const unstaged = stageOn ? files.filter(f => !f.staged) : files
+    const mixed = staged.length && unstaged.length
+    const total = { ...status?.totals, partial: files.some(f => f.x === '?' && f.added == null) }
     return {
       files, service: all.filter(f => f.service),
-      staged: stageOn ? files.filter(f => f.staged) : [],
-      unstaged: stageOn ? files.filter(f => !f.staged) : files,
+      staged, unstaged,
+      stagedStats: mixed ? groupStats(staged) : total,
+      unstagedStats: mixed ? groupStats(unstaged) : total,
       statSig: files.map(f => `${f.status}${f.path}:${f.added}/${f.removed}`).join('|'),
     }
   }, [status, git?.files, stageOn])
@@ -265,7 +274,6 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   ]
   const q = query?.trim().toLowerCase() ?? ''
   const match = (f: GitFile) => !q || f.path.toLowerCase().includes(q)
-  const partial = files.some(f => f.x === '?' && f.added == null)
   const totals = status.totals
   const visibleService = service.filter(match)
   const taskKey = suggest?.taskId ? suggest.key ?? suggest.taskId : null
@@ -284,7 +292,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           <GitBranch aria-hidden /><span className="mono ellipsis">{branch ?? 'нет ветки'}</span><ChevronDown aria-hidden />
         </BranchPicker>}
         {!hasChanges && totals && (totals.added > 0 || totals.removed > 0) && (
-          <LineCounts partial={partial} added={totals.added} removed={totals.removed} />
+          <LineCounts added={totals.added} removed={totals.removed} />
         )}
       </div>}
       {status.upstream && (
@@ -332,7 +340,6 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           { value: 'list', label: <><List aria-hidden /><span className="sr-only">Список</span></>, hint: 'Список' },
           { value: 'folders', label: <><ListTree aria-hidden /><span className="sr-only">По папкам</span></>, hint: 'По папкам' },
         ]} onChange={(v) => { setByFolder(v === 'folders'); saveDraft(groupModeKey, v === 'folders' ? true : null) }} />}
-        {hasChanges && totals && <LineCounts partial={partial} added={totals.added} removed={totals.removed} />}
         <span className="grow" />
         {(hasChanges || query !== null) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
         <button ref={moreRef} type="button" className="icon-btn icon-btn-sm" aria-label="Ещё" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis /></button>
@@ -349,10 +356,12 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       </div>}
       {staged.length > 0 && (
         <FileGroup label="Проиндексировано" files={q ? staged.filter(match) : staged} total={staged.length} groupedByFolder={byFolder && !q} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
+          stats={stagedStats}
           onAll={() => void stage('all', false)} onStage={(f) => void stage([f.path], false)} onDiscard={discard} />
       )}
       {unstaged.length > 0 && (
         <FileGroup label="Изменения" files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} groupedByFolder={byFolder && !q} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
+          stats={unstagedStats}
           onAll={() => void stage('all', true)} onStage={(f) => void stage([f.path], true)} onDiscard={discard} onDiscardAll={() => discardAll(unstaged)} />
       )}
       {(showExcluded || q) && visibleService.length > 0 && (
@@ -437,7 +446,8 @@ function saveVia(v: GitVia) {
 }
 
 /** «ПРОИНДЕКСИРОВАНО n» / «ИЗМЕНЕНИЯ n»: collapsible, «＋/− всё» and «Просмотреть всё» in the header. */
-function FileGroup({ label, files, total, groupedByFolder, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+function FileGroup({ label, files, total, stats, groupedByFolder, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+  stats: { added?: number; removed?: number; partial: boolean }
   label: string; files: GitFile[]; total: number; groupedByFolder: boolean; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
   onAll: () => void; onStage: (f: GitFile) => void; onDiscard: (f: GitFile) => void; onDiscardAll?: () => void
 }) {
@@ -461,6 +471,7 @@ function FileGroup({ label, files, total, groupedByFolder, cwd, staged = false, 
       <div className="scm-group-head-row">
         <button type="button" className="scm-group-head" aria-expanded={open} onClick={() => setOpen(!open)}>
           <ChevronRight className="chev" aria-hidden />{label}<span className="num muted">{total}</span>
+          <LineCounts {...stats} />
         </button>
         <span className="scm-group-actions">
           {stageOn && onDiscardAll && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить все изменения" data-tip="Отменить все изменения" disabled={blocked} onClick={onDiscardAll}><RotateCcw /></button>}
@@ -490,8 +501,6 @@ const iconOf = (path: string) => ICONS.find(([re]) => re.test(path))?.[1] ?? Fil
 const stop = (fn: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn() }
 
 /** A changed file: type icon, name strong + dir muted, +N −M, the coloured status letter; a click opens its diff. */
-const pathOrder = new Intl.Collator('ru', { numeric: true })
-
 function ChangeName({ name }: { name: string }) {
   const ending = name.length > 24
     ? /\d+(?:\.[\p{L}\p{N}]{1,7})?$|[-_][\p{L}\p{N}]{1,14}(?:\.[\p{L}\p{N}]{1,7})?$|[A-Z][a-z]+(?:\.[\p{L}\p{N}]{1,7})?$|\.[\p{L}\p{N}]{1,7}$/u.exec(name)?.[0] ?? ''

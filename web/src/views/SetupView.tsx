@@ -1,12 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, FolderOpen, FolderPlus, ArrowLeft, ArrowRight, TriangleAlert } from 'lucide-react'
+import { Bot, Check, ChevronRight, FolderOpen, FolderPlus, ArrowLeft, ArrowRight, RefreshCw, TriangleAlert } from 'lucide-react'
 import { api, errorText } from '../api'
-import { getState, openDialog, openScreen, setState, toast, useStore } from '../store'
+import { getState, openDialog, openScreen, setState, toast, useFeature, useStore } from '../store'
 import { loadAgentMeta, modeShort, modeHint, useAgentMeta, useSettings } from '../lib/agents'
 import type { Settings } from '../types'
 import { FolderPicker } from '../components/FolderPicker'
 import { Button, Select, Switch } from '../components/ui'
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
+import { workflowStageNames } from '../components/WorkflowTools'
+import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
 import { approvalOption, questionModes, questionOptions } from '../components/AgentModes'
 import { AgentStatus } from '../components/AgentConnection'
 
@@ -32,7 +34,8 @@ export function useSetupNeeded(): boolean | null {
 }
 
 
-const steps = ['Агент и папка', 'Порядок работы', 'Подключения']
+const steps = ['Агент и папка', 'Порядок работы', 'Проверка и навыки']
+const strategies = [{ value: 'adaptive', label: 'По сложности задачи' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Команда' }, { value: 'plan', label: 'Только план' }] as const
 
 type Options = NonNullable<Settings['orchestration']>
 type Profile = Pick<Partial<Settings['agents'][string]>, 'approvalMode' | 'model' | 'transport'>
@@ -42,18 +45,42 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 }
 
 function SpecAvailability({ id }: { id: string }) {
-  const [result, setResult] = useState('Проверяем наличие команд…')
+  const folders = useStore(s => s.workspaces)
+  const supported = useFeature('workflow-tools')
+  const [scope, setScope] = useState('')
+  const [revision, setRevision] = useState(0)
+  const [result, setResult] = useState<Record<string, unknown> | null>()
+  const workspaceId = folders.some(w => w.id === scope) ? scope : ''
   useEffect(() => {
+    if (!supported) return
     const controller = new AbortController()
-    api<{resources: Record<string, unknown>}>('GET', '/agents/' + encodeURIComponent(id) + '/workflow-tools', undefined, { signal: controller.signal })
-      .then(({ resources }) => {
-        if (!controller.signal.aborted) setResult(resources.validate && resources.verify
-          ? 'Найдены процедуры проверки спецификации и реализации.'
-          : 'Часть проверок недоступна. Для задач с SDD проверьте установку OPSX в проекте.')
-      }, () => { if (!controller.signal.aborted) setResult('Не удалось проверить команды OPSX.') })
+    setResult(undefined)
+    const query = workspaceId ? '?workspaceId=' + encodeURIComponent(workspaceId) : ''
+    api<{resources: Record<string, unknown>}>('GET', '/agents/' + encodeURIComponent(id) + '/workflow-tools' + query, undefined, { signal: controller.signal })
+      .then(({ resources }) => { if (!controller.signal.aborted) setResult(resources) },
+        () => { if (!controller.signal.aborted) setResult(null) })
     return () => controller.abort()
-  }, [id])
-  return <p>{result}</p>
+  }, [id, supported, workspaceId, revision])
+  const stages = Object.entries(workflowStageNames)
+  const found = stages.filter(([key]) => result?.[key]).length
+  return <div className="setup-spec">
+    <div className="skill-heading"><strong>OpenSpec и OPSX</strong>
+      <span className="skill-state" role="status">{!supported ? 'Проверка недоступна' : result === undefined ? 'Проверяем…'
+        : !result ? 'Не удалось проверить' : found ? `Этапы · ${found} из ${stages.length}` : 'Навыки не найдены'}</span>
+    </div>
+    <p>Для задач по спецификации. В обычном чате можно работать без OPSX.</p>
+    {supported && <div className="setup-scope">
+      <Select label="Где проверить OPSX" value={workspaceId} onChange={setScope}
+        options={[{ value: '', label: 'Профиль GigaCode' }, ...folders.map(w => ({ value: w.id, label: w.kind === 'root' ? 'Общая папка' : w.name }))]} />
+      <Button size="sm" icon={<RefreshCw />} disabled={result === undefined} onClick={() => setRevision(n => n + 1)}>Проверить снова</Button>
+    </div>}
+    {result && <details>
+      <summary>{found === stages.length ? 'Доступные этапы' : 'Как подключить и чего не хватает'}</summary>
+      {found < stages.length && <p>Выберите проект выше. Если навыков нет, добавьте навыки OpenSpec в папку <code>.gigacode/skills</code> или команды OPSX в <code>.gigacode/commands</code> проекта. Затем нажмите «Проверить снова».</p>}
+      {stages.map(([key, title]) => <div className="setup-stage" key={key}><span>{title}</span>
+        <span>{result[key] ? 'Найдено' : 'Нет в этой области'}</span></div>)}
+    </details>}
+  </div>
 }
 
 export function SetupView() {
@@ -71,6 +98,7 @@ export function SetupView() {
   const [picking, setPicking] = useState(false)
   const [busy, setBusy] = useState(false)
   const [profile, setProfile] = useState<Profile>({})
+  const [demoDraft, setDemoDraft] = useState<{ id: string; profile: Profile }>()
   const [options, setOptions] = useState<Options>({})
   const [resume, setResume] = useState<boolean>()
   const a = settings?.agents[id]
@@ -83,6 +111,31 @@ export function SetupView() {
   const folders = workspaces.filter(w => w.kind !== 'root')
   const ready = !!(agent && meta?.resolved?.ok && meta?.connection?.probe?.state !== 'failed' && (root || folders.length) && settings)
   const configured = meta?.mcpServers?.filter(m => !m.excluded).map(m => m.name)
+  const demo = agent?.launcher === 'mock'
+  const giga = agents.find(profile => profile.launcher === 'gigacode' && profile.enabled)
+  const useGiga = () => {
+    if (demo) setDemoDraft({ id, profile })
+    if (giga && giga.id !== id) { setChoice(giga.id); setProfile({}) }
+    changeStep(0)
+  }
+  const returnToDemo = () => {
+    if (!demoDraft) return
+    setChoice(demoDraft.id)
+    setProfile(demoDraft.profile)
+    setDemoDraft(undefined)
+    changeStep(2)
+  }
+  const folder = root ?? folders[0]
+  const autoResume = resume ?? !!settings?.recovery?.autoResume
+  const selectedModel = profile.model === undefined ? a?.model : profile.model
+  const model = selectedModel || meta?.defaultModel || agent?.defaultModel
+  const modelLabel = meta?.models?.find(m => m.id === model)?.label || model || 'Автовыбор модели'
+  const team = (options.subagents ?? settings?.orchestration?.subagents) !== 'builtin'
+  const recoveryField = <Field label="Продолжать после сбоя" hint={autoResume
+    ? 'При сомнении в результате записи агент дождётся подтверждения.'
+    : 'После перезапуска вы решаете, когда продолжить работу.'}>
+    <Switch label="Продолжать после сбоя" checked={autoResume} onChange={setResume} />
+  </Field>
   const save = async (action: 'finish' | 'skip' | 'settings', category?: 'MCP' | 'tasks-connection' | 'Агенты' | 'Субагенты') => {
     if (busy) return
     setBusy(true)
@@ -117,8 +170,8 @@ export function SetupView() {
     document.querySelector('.home-view:has(.firstrun)')?.scrollTo(0, 0)
   }
   const link = (label: string, page: Parameters<typeof save>[1]) => <Button size="sm" onClick={() => void save('settings', page)}>{label}<ChevronRight aria-hidden /></Button>
-  const access = mode === 'auto' ? 'Агент может менять файлы и выполнять разрешённые команды. Если у исполнителя более строгие настройки, он запросит разрешение.'
-    : mode === 'auto-edit' ? 'Файлы можно менять сразу. Для части команд потребуется ваше разрешение.' : modeHint(mode, a?.approvalModeLabels)
+  const access = mode === 'auto' ? 'Правки и разрешённые команды выполняются без запроса. Ограничения исполнителя сохраняются.'
+    : mode === 'auto-edit' ? 'Для некоторых команд агент попросит разрешение.' : modeHint(mode, a?.approvalModeLabels)
   return <section className="firstrun" aria-label="Первый запуск">
     <header><h1>Настройка Harness</h1>
       <nav aria-label="Шаги настройки">{steps.map((label, index) => <button key={label} type="button" aria-current={step === index ? 'step' : undefined}
@@ -148,7 +201,7 @@ export function SetupView() {
             <Select label="Запуск GigaCode" value={transport} onChange={transport => setProfile({ ...profile, transport })}
               options={[{ value: 'acp', label: 'Держать подключение' }, { value: 'headless', label: 'На каждое сообщение' }]} />
           </Field>}
-          {agent && agent.launcher !== 'mock' && <AgentStatus key={id} id={id} />}
+          {agent && agent.launcher !== 'mock' && <AgentStatus key={id} id={id} transport={transport} />}
           {agent && meta === undefined && <Button size="sm" onClick={() => loadAgentMeta(id, true)}>Проверить ещё раз</Button>}
         </div>
       </>}
@@ -159,27 +212,29 @@ export function SetupView() {
             <Select compactHints label="Режим подтверждений" value={mode} onChange={approvalMode => setProfile({ ...profile, approvalMode })}
               options={agent.approvalModes.map(m => approvalOption(m, a?.approvalModeLabels))} />
           </Field>}
-          <Field label="Когда задавать вопросы" hint={questionModes[autonomy].hint}>
+          <Field label="Когда задавать вопросы" hint={autonomy === 'independent' ? 'Агент спросит, только если без ответа нельзя продолжить.' : questionModes[autonomy].hint}>
             <Select compactHints label="Когда задавать вопросы" value={autonomy} options={questionOptions}
               onChange={defaultAutonomy => setOptions({ ...options, defaultAutonomy })} />
           </Field>
         </div>
         <h2>Распределение работы и восстановление</h2>
         <div className="setup-block">
-          <Field label="Как распределять задачи" hint={strategy === 'adaptive' ? 'Простые запросы выполняет один агент. Независимые части можно поручить команде.' :
+          <Field label="Как распределять задачи" hint={strategy === 'adaptive' ? 'Команда подключится, если задачу можно разделить.' :
             strategy === 'plan' ? 'Работа остановится после составления плана.' : strategy === 'team' ? 'Для независимых частей агент соберёт команду.' : 'Один исполнитель, кроме обязательных проверок.'}>
             <Select label="Стратегия выполнения" value={strategy} onChange={strategy => setOptions({ ...options, strategy })}
-              options={[{ value: 'adaptive', label: 'По сложности задачи' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Команда' }, { value: 'plan', label: 'Только план' }]} />
+              options={[...strategies]} />
           </Field>
-          <Field label="Отдельный чат для каждого исполнителя" hint="Harness распределяет задания. В чате исполнителя видны его действия, вопросы и результат.">
+          <Field label="Отдельный чат для каждого исполнителя" hint="В чате можно следить за работой и давать уточнения.">
             <Switch label="Делегировать через Harness" checked={(options.subagents ?? settings?.orchestration?.subagents) !== 'builtin'} onChange={v => setOptions({ ...options, subagents: v ? 'harness' : 'builtin' })} />
           </Field>
-          <Field label="Продолжать после сбоя" hint="После перезапуска агент вернётся к задаче. Если неизвестно, выполнена ли запись, он попросит проверить результат.">
-            <Switch label="Продолжать после сбоя" checked={resume ?? !!settings?.recovery?.autoResume} onChange={setResume} />
-          </Field>
+          {recoveryField}
         </div>
         <h2>Нагрузка на компьютер</h2>
         <div className="setup-block">
+          {settings?.orchestration?.memoryBudgetMiB != null && <Field label="Бюджет памяти Harness" hint="При превышении лимита новые запуски ждут. Текущие процессы могут использовать больше памяти.">
+            <MemoryBudgetPicker value={options.memoryBudgetMiB ?? settings.orchestration.memoryBudgetMiB}
+              onChange={memoryBudgetMiB => setOptions({ ...options, memoryBudgetMiB })} />
+          </Field>}
           <Field label="Агентов одновременно" hint="Остальные дождутся свободного места.">
             <Select label="Лимит исполнителей" value={String(options.maxActiveWorkers ?? settings?.orchestration?.maxActiveWorkers ?? 4)}
               onChange={v => setOptions({ ...options, maxActiveWorkers: Number(v) })}
@@ -188,29 +243,61 @@ export function SetupView() {
         </div>
       </>}
       {step === 2 && <>
-        <h2>Что доступно агенту</h2>
+        <h2>Перед началом</h2>
         <div className="setup-block">
-          {agent?.launcher === 'gigacode' && <HarnessSkillInstall key={id} id={id} />}
-          <Field label="Инструменты MCP" hint={configured?.length ? configured.slice(0, 4).join(', ') + (configured.length > 4 ? '…' : '') : 'Проверьте серверы в профиле агента и папке проекта.'}>
-            {link('Настроить MCP и навыки', 'MCP')}
+          <div className="setup-readiness" role="status" data-state={!ready ? 'missing' : demo ? 'demo' : auth === 'ok' ? 'ready' : 'verify'}>
+            {!ready ? <TriangleAlert /> : demo ? <Bot /> : auth === 'ok' ? <Check /> : <TriangleAlert />}
+            <div>
+              <strong>{!agent ? 'Выберите агента' : !folder ? 'Выберите рабочую папку' :
+                !ready ? 'Проверьте запуск агента' : demo ? 'Можно начать в деморежиме' : auth === 'ok' ? 'Агент подключён' :
+                  auth === 'required' ? 'Войдите в аккаунт агента' : 'Подключение ещё не проверено'}</strong>
+              <p>{!agent || !folder ? 'Укажите недостающие данные на первом шаге.' :
+                demo ? 'Демо имитирует ответы. Для работы с файлами выберите установленный GigaCode.' :
+                !ready ? 'На первом шаге проверьте путь к программе и подключение.' :
+                auth === 'ok' ? 'Новые чаты будут использовать эти параметры.' :
+                'На первом шаге проверьте подключение и при необходимости войдите через терминал.'}</p>
+            </div>
+            {agent && !folder ? <Button size="sm" onClick={() => changeStep(0)}>Выбрать папку</Button>
+              : demo && giga ? <Button size="sm" onClick={useGiga}>Выбрать GigaCode</Button>
+              : !agent || demo ? link('Настроить агента', 'Агенты')
+              : <Button size="sm" onClick={() => changeStep(0)}>{ready && auth === 'ok' ? 'Изменить' : 'К настройке'}</Button>}
+          </div>
+          <Field label="Новые чаты" hint={[demo ? 'Демо-агент' : agent?.label, modelLabel, folder ? basename(folder.path) || folder.path : 'Папка не выбрана'].filter(Boolean).join(' · ')}>
+            <Button size="sm" onClick={() => changeStep(0)} tip={folder?.path}>Агент и папка<ChevronRight /></Button>
           </Field>
-          {agent?.launcher === 'gigacode' && <div className="setup-spec"><strong>OpenSpec и OPSX</strong><SpecAvailability id={id} /></div>}
+          <Field label="Как будет работать агент" hint={[mode && modeShort(mode), questionModes[autonomy].label,
+            strategies.find(item => item.value === strategy)?.label, team ? 'Чаты исполнителей в Harness' : 'Встроенные исполнители'].filter(Boolean).join(' · ')}>
+            <Button size="sm" onClick={() => changeStep(1)}>Изменить<ChevronRight /></Button>
+          </Field>
+          {recoveryField}
+        </div>
+        <h2>Навыки GigaCode</h2>
+        <div className="setup-block">
+          {agent?.launcher === 'gigacode' ? <>
+            <HarnessSkillInstall key={id} id={id} />
+            <SpecAvailability key={'spec-' + id} id={id} />
+          </> : <>
+            <Field label="Оркестрация Harness" hint="Навык объясняет, как разделить работу между исполнителями и собрать их результаты.">
+              <small className="muted">Нужен GigaCode</small>
+            </Field>
+            <Field label="OpenSpec и OPSX" hint="Помогают описать требования и проверить реализацию. Для проверки навыков и команд выберите профиль GigaCode.">
+              <small className="muted">Нужен GigaCode</small>
+            </Field>
+          </>}
+        </div>
+        <h2>Дополнительные подключения</h2>
+        <div className="setup-block">
+          <Field label="Инструменты агента (MCP)" hint={configured?.length ? 'В профиле настроены ' + configured.slice(0, 4).join(', ') + (configured.length > 4 ? '…' : '') : 'Для доступа агента к внешним сервисам добавьте их серверы.'}>
+            {link('Настроить MCP', 'MCP')}
+          </Field>
           <Field label="Задачи и пулл-реквесты" hint="Нужны для импорта по ссылке и публикации изменений.">
             {link('Открыть интеграции', 'tasks-connection')}
           </Field>
         </div>
-        <h2>Перед началом</h2>
-        <div className="setup-checks">
-          <p>{ready ? <Check /> : <TriangleAlert />}{ready ? 'Агент и рабочая папка выбраны.' : 'На первом шаге выберите доступного агента и рабочую папку.'}</p>
-          {agent?.launcher === 'mock' ? <p><TriangleAlert />Демо-агент не выполняет реальные задачи.</p>
-            : auth !== 'ok' && <p><TriangleAlert />Вход в GigaCode пока не подтверждён.</p>}
-          {strategy === 'plan' && <p><TriangleAlert />Включено только планирование. Изменения в проект вноситься не будут.</p>}
-          {mode !== 'auto' && <p><TriangleAlert />Режим «{modeShort(mode)}» может потребовать вашего участия.</p>}
-          {!(resume ?? settings?.recovery?.autoResume) && <p><TriangleAlert />После сбоя продолжить работу нужно будет вручную.</p>}
-        </div>
       </>}
     </div>
     <footer>
+      {demoDraft && !demo && <Button variant="ghost" disabled={busy} icon={<ArrowLeft />} onClick={returnToDemo}>Вернуться в демо</Button>}
       <button className="link-btn" type="button" disabled={busy} onClick={() => void save('skip')}>{hasSettings && settings?.user?.setupDone ? 'Закрыть' : 'Пропустить'}</button>
       {step > 0 && <Button icon={<ArrowLeft />} onClick={() => changeStep(step - 1)}>Назад</Button>}
       {step < 2 ? <Button variant="primary" onClick={() => changeStep(step + 1)}>Далее <ArrowRight /></Button>

@@ -93,7 +93,10 @@ export function StatusBar() {
     return [{ role, server, error, bad, ready, state }]
   }) : []
   const needsCheck = services.some((service) => service.bad)
-  const connection = conn === 'open' ? 'Harness подключён' : conn === 'connecting' ? 'Подключение к Harness…' : 'Нет связи с Harness'
+  const attempt = useStore(s => s.connectionAttempt ?? 0)
+  const reconnecting = conn !== 'open' && attempt > 0 && attempt < 5
+  const connection = conn === 'open' ? 'Harness подключён' : reconnecting ? `Восстанавливаем связь · попытка ${attempt}`
+    : conn === 'connecting' ? 'Подключение к Harness…' : 'Нет связи с Harness'
   const openSettings = (role?: Role) => {
     setOpen(false)
     setState({ settingsCategory: role === 'pr' ? 'pr-connection' : 'tasks-connection' })
@@ -114,7 +117,7 @@ export function StatusBar() {
         {needsCheck ? <TriangleAlert className="sb-service-warning" aria-hidden /> : <Unplug size={13} aria-hidden />}
         <span className="sb-service-text">{needsCheck ? 'Сбой интеграции' : 'Интеграции'}</span>
       </button>
-      <span className="conn" data-state={conn} title={connection} role="status"><span>{connection}</span></span>
+      <span className="conn" data-state={reconnecting ? 'connecting' : conn} title={connection} role="status"><span>{connection}</span></span>
       <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Интеграции приложения" role="dialog" className="sb-mcp-pop">
         <div className="sb-mcp-head">
           <strong>Интеграции приложения</strong>

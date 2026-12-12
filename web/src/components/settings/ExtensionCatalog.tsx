@@ -185,7 +185,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
           {tab === 'mcp' && <>
             <small>{[
               entry.transport && entry.transport.toUpperCase(),
-              entry.roles?.map((role) => role === 'tasks' ? 'OneWork' : 'SourceControl').join(' · '),
+              entry.roles?.map((role) => role === 'tasks' ? 'Трекер задач' : 'Пулл-реквесты').join(' · '),
               entry.available !== undefined && (entry.available ? 'Доступен чату по политике' : 'Недоступен чату'),
               entry.workerAvailable !== undefined && (entry.workerAvailable ? 'Доступен исполнителям' : 'Недоступен исполнителям'),
             ].filter(Boolean).join(' · ')}</small>

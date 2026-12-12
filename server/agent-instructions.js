@@ -10,6 +10,7 @@ const REUSE = 'При уточнении сначала найди владел�
 const TEAM = 'Для выбора исполнителя и порядка работы в пределах плана используй ask(answer_authority:"coordination"). Координатор отвечает через answer_question с ID, ходом и plan_revision либо передаёт вопрос пользователю через escalate_reason. Это не меняет права или требования. В начале задания проверь inspect_context.team и адресованные contracts. Для точного снимка соседа вызови worktree_peers(scope="team", session_id). planned — назначенные пути, granted — выданная резервация, git — наблюдение дерева, accepted — принятый результат. Передай вопрос о совместимости через send_message(subtype="contract_proposal", to="parent") с ревизией, видом вопроса, свидетельством и ID производителей и потребителей. Подтверждает координатор через contract_confirmation. Для чтения у соседа используй read_request с его ID и plan_revision. На адресный вопрос отвечай через answer_question.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
+const SUPERVISE = 'При worker_checkpoint вызови worker_inspect. Сверь исходное поручение с текущим ходом, веткой, изменениями и последним ответом. Пропусти устаревший сигнал или нормальную работу. При отклонении передай одну конкретную поправку через send_message(to, subtype="requirements_clarification", body, expected_turn=turn, plan_revision=planRevision при наличии). При явном риске дальнейшего ущерба или продолжении ошибочных правок после поправки останови только этого исполнителя через worker_stop(session_id, expected_turn, plan_revision при наличии). Не останавливай по одному повтору или тишине. Сверь итог и фоновые команды до переназначения.';
 export const DELEGATION = 'Небольшую неделимую задачу выполни в одном чате. Перед разделением проверь inspect_context и plan_status. Сохрани начатые шаги, полномочия и деревья. Для независимых узлов передай один submit_plan с зависимостями, областью и критериями. Принятые узлы запускает Harness. Технические вопросы команды решай через question_list и answer_question. Итог сверяй с первоначальной постановкой и совместимостью принятых результатов.';
 export const BRIEF_GUIDANCE = 'В goal и acceptance опиши цель и проверку. Предположения вынеси в hypotheses. Для дословных условий укажи sourceRefs на строки исходных сообщений, нужные конкретному исполнителю. inspect_context показывает ID, read_chat_history(scope="requirements") — исходный текст.';
 
@@ -66,7 +67,7 @@ export function buildAgentInstructions(s, ctx) {
     ctx.route.assessmentPending && 'Один раз оцени объём через assess_work: answer, local_edit или independent_parts. Затем используй обычный допуск плана.',
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
     'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Для реализации подтверди репозиторий через workspace_list и inspect_context. Один writer достаточен для одного локального изменения. Узлы запускает submit_plan, действующий план меняет revise_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
-    TEAM, REUSE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
+    TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
     preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
   const readonly = s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
@@ -79,7 +80,7 @@ export function buildAgentInstructions(s, ctx) {
   const autonomy = ctx.native || protocol && ctx.autonomy !== 'independent' ? autonomyPreference[ctx.autonomy] : null;
   return [protocol, preference, autonomy, autonomy && ctx.autonomyProposal && AUTONOMY_SOURCE,
     ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
-    s.role === 'coordinator' && REUSE, ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
+    s.role === 'coordinator' && REUSE, s.role === 'coordinator' && SUPERVISE, ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
 }
 
 /** A resumed attempt has pinned identities and digests, without the original CLI text. */

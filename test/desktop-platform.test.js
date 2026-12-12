@@ -71,7 +71,7 @@ test('Darwin ps parses elapsed CPU and UTC birth, excluding zombies and the coll
   assert.deepEqual(rows, [{ pid: 231, parent: 1, bytes: 2097152, cpuMs: 7503420, startedAt: Date.UTC(2024, 0, 2, 3, 4, 5) }]);
 });
 
-test('native process collector accounts for this process', { skip: process.platform !== 'darwin' }, async () => {
+test('native process collector accounts for this process', { skip: !['darwin', 'win32'].includes(process.platform) }, async () => {
   const own = (await processTable()).find(p => p.pid === process.pid);
   assert.ok(own.bytes > 0 && own.cpuMs >= 0 && own.parent === process.ppid);
   assert.ok(Math.abs(Date.now() - process.uptime() * 1000 - own.startedAt) < 5000);

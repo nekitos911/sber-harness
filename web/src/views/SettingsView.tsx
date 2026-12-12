@@ -103,9 +103,8 @@ export function SettingsView() {
   useEffect(() => {
     if (!ready) return
     const target = category === 'pr-connection' ? 'set-pr' : category === 'tasks-connection' ? 'set-tracker' : null
-    const heading = target && scroll.current?.querySelector<HTMLElement>('#' + target + ' h3')
+    const heading = target && scroll.current?.querySelector<HTMLElement>('#' + target + ' .disclosure-toggle')
     if (heading) {
-      heading.tabIndex = -1
       heading.focus({ preventScroll: true })
       heading.scrollIntoView({ block: 'start' })
     } else scroll.current?.scrollTo(0, 0)
@@ -221,9 +220,9 @@ export function SettingsView() {
               </>}
               {(q || category === 'Субагенты') && <>
                 <OrchestrationPreferences form={form} update={update} />
+                <RecoverySettings form={form} update={update} />
                 <StartupLimits form={form} update={update} />
                 <OrchestrationSection form={form} update={update} />
-                <RecoverySettings form={form} update={update} />
                 {!q && modelAgent && !form.agents[modelAgent] && <p className="set-note" role="status">Агент из уведомления больше не настроен.</p>}
                 {profileAgent && <AgentProfiles key={profileAgent} id={profileAgent} form={form} update={update}
                   focusModels={!q && category === 'Субагенты' && modelAgent === profileAgent} />}
@@ -235,10 +234,6 @@ export function SettingsView() {
               {(q || category === 'Безопасность') && <SecuritySection form={form} update={update} fieldError={fieldError} main={giga || main} />}
               {(q || category === 'Диагностика') && <>
                 <Diagnostics />
-                <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
-                  <h2>Таймауты MCP</h2>
-                  <Advanced id="mcp-timeouts" label="Время ожидания подключения и ответа"><McpTimeoutsRows form={form} update={update} /></Advanced>
-                </section>
                 <section className="settings-section" data-search="mock demo тестовые профили мастер setup">
                   <h2>Профили запуска</h2>
                   <div className="set-rows"><Row label="Профиль новых чатов">
@@ -250,6 +245,9 @@ export function SettingsView() {
                     <AgentSection id={id} form={form} update={update} fieldError={fieldError} />
                   </Disclosure>)}
                   <Button size="sm" variant="ghost" className="settings-setup" onClick={() => openScreen('setup')}>Мастер первого запуска</Button>
+                </section>
+                <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
+                  <Advanced id="mcp-timeouts" label="Время ожидания ответа MCP"><McpTimeoutsRows form={form} update={update} /></Advanced>
                 </section>
               </>}
               </Searching.Provider>
@@ -351,9 +349,10 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
     let any = false
     for (const sec of el.querySelectorAll('.settings-section')) {
       if (sec.parentElement?.closest('.settings-section')) continue // another agent's section: rows of the outer one
-      const head = has(sec.querySelector(':scope > h2, :scope > .connection-row h2, :scope > .connection-copy h2'))
+      const head = has(sec.querySelector(':scope > h2, :scope > .diag-header h2, :scope > .connection-row h2, :scope > .connection-copy h2'))
         || Array.from(sec.querySelectorAll(':scope > h3')).some(has)
         || has(sec.querySelector('.agent-connection')) || matchesSettingSearch(sec.getAttribute('data-search') ?? '', q)
+        || Array.from(sec.querySelectorAll(':scope > .disclosure > .disclosure-head > .disclosure-toggle')).some(has)
       const rows = [...sec.querySelectorAll('.set-row')]
       // the whole row: its label, hint and the choices on it («На каждое сообщение» is an option of «Запуск»)
       for (const r of rows) if (!head && !has(r)) hide(r)
@@ -570,7 +569,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
   const reworkOn = useFeature('rework')
   return (
     <section className="settings-section" data-search="Запуск Headless ACP простой таймаут транспорт шаблоны сообщений для задач" id={primary ? 'set-gigacode' : `set-${id}`}>
-      {primary && <h2>Запуск GigaCode</h2>}
+      {primary && <h2>Новые чаты</h2>}
       {!primary && <div className="set-rows">
         <Row label="Модель по умолчанию" hint="Если модель не указана, её выберет агент.">
           <ModelPicker variant="field" agentId={id} label="Модель по умолчанию" value={a.model} onChange={(m) => set({ model: m })} placement="bottom-start" emptyText="Выбирает агент" />
@@ -578,12 +577,20 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
       </div>}
 
       <div className="set-rows">
+        {a.enabled !== undefined && (
+          <Row label="Использовать в новых чатах" hint="Если выключить, агента нельзя будет выбрать для новых чатов и задач.">
+            <Switch label={`${label} включён`} checked={a.enabled !== false} onChange={(v) => set({ enabled: v })} />
+          </Row>
+        )}
         {primary && acpOn && (
-            <Row label="Как запускать агента" hint="Отдельный запуск экономит память между сообщениями. Постоянное подключение помогает быстрее начать следующий ответ. Выбор действует только для новых чатов." wide>
+            <Row label="Как запускать агента" hint="Отдельный запуск экономит память между сообщениями. Постоянное подключение помогает быстрее начать следующий ответ. Выбор действует только для новых чатов.">
               <Segmented label="Запуск новых чатов" value={a.transport ?? 'headless'} onChange={(v) => set({ transport: v })}
                 options={[{ value: 'headless', label: 'На каждое сообщение', hint: 'Headless' }, { value: 'acp', label: 'Держать подключение', hint: 'ACP' }]} />
             </Row>
         )}
+      </div>
+      {((acpOn && a.transport === 'acp') || !!a.firstEventTimeoutMs) && <Advanced id={`limits-${id}`} label="Память и ожидание ответа">
+      <div className="set-rows">
         {acpOn && a.transport === 'acp' && (
           <>
           <Row label="Отключать после паузы" hint="Освобождает память, если чат можно восстановить. Если подключиться снова не удастся, сообщение останется в очереди.">
@@ -602,11 +609,6 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
           })}
           </>
         )}
-        {a.enabled !== undefined && (
-          <Row label="Использовать в новых чатах" hint="Если выключить, агента нельзя будет выбрать для новых чатов и задач.">
-            <Switch label={`${label} включён`} checked={a.enabled !== false} onChange={(v) => set({ enabled: v })} />
-          </Row>
-        )}
         {a.firstEventTimeoutMs != null && a.firstEventTimeoutMs > 0 && (
           <Row label="Ожидание первого ответа" hint="Если агент часто не успевает подключить инструменты при запуске, увеличьте время ожидания.">
             <Select label="Ожидание первого ответа" value={String(a.firstEventTimeoutMs)} onChange={(v) => set({ firstEventTimeoutMs: Number(v) })}
@@ -616,6 +618,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
           </Row>
         )}
       </div>
+      </Advanced>}
       <Advanced id={`agent-${id}`} label="Шаблоны сообщений для задач">
       <div className="set-rows">
         <CommandRow id={id} a={a} set={set} error={fieldError('command')} />
@@ -636,8 +639,8 @@ function StartupLimits({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const profiles = Object.entries(form.agents).filter(([, a]) => a.maxStarting !== undefined)
   if (!profiles.length) return null
   return <section className="settings-section" data-search="нагрузка одновременный запуск процессов параллельность CLI MCP">
-    <h2>Одновременный запуск</h2>
-    <p className="settings-section-note">Если компьютер замедляется, уменьшите число одновременных запусков. После первого ответа одного агента сможет запуститься следующий. Уже работающих агентов лимит не затрагивает.</p>
+    <Advanced id="startup" label="Одновременный запуск по профилям">
+    <p className="settings-section-note">Уменьшите лимит, если компьютер замедляется. Уже запущенные агенты продолжат работу.</p>
     <div className="set-rows">
       {profiles.map(([id, a]) => {
         const label = agents.find(agent => agent.id === id)?.label ?? id
@@ -648,6 +651,7 @@ function StartupLimits({ form, update }: Omit<SectionProps, 'fieldError'>) {
         </Row>
       })}
     </div>
+    </Advanced>
   </section>
 }
 
@@ -900,18 +904,18 @@ function TrackerSection({ form, update, fieldError }: SectionProps) {
     <div>
       <div className="set-rows">
         {t && <>
-            <Row label="Импорт задач"><Switch label="Импорт задач из трекера" checked={!!t.enabled} onChange={(v) => set({ enabled: v })} /></Row>
-            <Row label="Пространства" hint="Enter или запятая: добавить." error={fieldError('space')}>
-              <ChipsInput label="пространство" values={spaces}
+            <Row label="Импорт задач на доску"><Switch label="Импорт задач из трекера" checked={!!t.enabled} onChange={(v) => set({ enabled: v })} /></Row>
+            <Row label="Коды проектов" hint="Укажите код пространства из трекера. Несколько кодов можно ввести через запятую." error={fieldError('space')}>
+              <ChipsInput label="пространство" example="Например, PROJ" values={spaces}
                 onChange={(v) => { const up = [...new Set(v.map((x) => x.trim().toUpperCase()).filter(Boolean))]; set({ space: up.length === 1 ? up[0] : up }) }} />
             </Row>
         </>}
-        <Row label="Синхронизация" hint="Как часто перечитывать задачи из трекера." error={fieldError('sync')}>
+        <Row label="Обновлять задачи" hint="Синхронизация с трекером обновляет задачи на доске." error={fieldError('sync')}>
           <Select label="Интервал синхронизации" value={String(refresh)} onChange={(v) => update({ ...form, tasks: { ...form.tasks, refreshSec: Number(v) } })}
             options={[...SYNC, ...(SYNC.some((s) => s.v === refresh) ? [] : [{ v: refresh, l: `каждые ${refresh} с` }])].map((s) => ({ value: String(s.v), label: s.l }))} />
         </Row>
       </div>
-      <Advanced id="tracker">
+      <Advanced id="tracker" label="Ссылки и статусы">
       <div className="set-rows">
         {t && (
           <Row label="Ссылка на задачу" hint={sample ? <>Пример: <span className="mono">{sample}</span></> : 'Шаблон с {key}; из него берётся {taskUrl}.'} error={fieldError('url')} wide>
@@ -977,7 +981,7 @@ function ProjectGitSettings(props: SectionProps) {
   return <>
     <GitSection {...props} />
     <section className="settings-section git-scope" data-search="проект Git репозиторий путь папки и правила проекта базовая ветка проекта команда проверки переопределение последний запуск проверка рабочие деревья хранилище SDD инструкции расширения ревью">
-      <h2>Настройки проекта</h2>
+      <h2>Для выбранного проекта</h2>
       <ProjectPicker projects={projects} selected={selected} onSelect={setSelected} />
       {projects.length > 0 && error && <div className="git-empty" role="status">
         <div>Не удалось обновить настройки проекта.<details><summary>Подробности</summary>{error}</details></div>
@@ -987,8 +991,8 @@ function ProjectGitSettings(props: SectionProps) {
       {project && <>
         <div className="set-rows">
           {project.isGit ? <Row label="Базовая ветка проекта" hint={project.base.detected
-            ? <>Git определил ветку <code>{base}</code>. Укажите другую, если задачи нужно начинать от неё.</>
-            : <>Без своего значения проект использует общую ветку <code>{base}</code>.</>}>
+            ? `Git определил ветку ${base}. Укажите другую, если задачи нужно начинать от неё.`
+            : `Если оставить поле пустым, проект использует общую ветку ${base}.`}>
             <div className="git-edit">
               <Input key={project.id} mono aria-label={`Базовая ветка ${project.name}`} value={branch ?? ''} placeholder={base}
                 onChange={e => setBase(e.target.value || null)} />
@@ -1071,7 +1075,7 @@ function PrSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const lim = pr.limits ?? {}
   return (
     <div className="set-rows">
-        <Row label="Создание пулл-реквестов" hint="В режиме «Авто» Harness использует настроенный сервер хостинга кода.">
+        <Row label="Создание пулл-реквестов" hint="В режиме «Авто» публикация доступна, когда настроено подключение к репозиторию.">
           <Segmented label="PR-интеграция" value={String(pr.enabled ?? 'auto') as 'auto' | 'true' | 'false'}
             onChange={(v) => update({ ...form, integrations: { ...form.integrations, pr: { ...pr, enabled: v === 'auto' ? 'auto' : v === 'true' } } })}
             options={[
@@ -1080,13 +1084,13 @@ function PrSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
               { value: 'false', label: 'Выкл' },
             ]} />
         </Row>
-        <Row label="Ваш логин" hint="Для «Мои PR». Если пусто, логин берётся из sourcecontrol (git_get_user), а если он не ответил, имя пользователя ОС.">
-          <input className="input mono" aria-label="Ваш логин в sourcecontrol" placeholder="авто" value={pr.me ?? ''}
+        <Row label="Ваш логин" hint="Для фильтра «Мои». Без логина Harness запросит имя у сервера репозитория. Если сервер не ответит, возьмёт имя пользователя компьютера.">
+          <input className="input mono" aria-label="Ваш логин на сервере репозитория" placeholder="Определять автоматически" value={pr.me ?? ''}
             onChange={(e) => update({ ...form, integrations: { ...form.integrations, pr: { ...pr, me: e.target.value || null } } })} />
         </Row>
-        <Row label="Ограничения" hint="Лимиты сервера sourcecontrol в байтах UTF-8: буква кириллицы занимает 2 байта.">
-          <span className="set-readonly">заголовок до <span className="num">{lim.titleBytes ?? 100}</span> байт, описание до <span className="num">{lim.bodyBytes ?? 512}</span> байт</span>
-        </Row>
+        <Advanced id="pr-text" label="Ограничения на текст">
+          <p className="set-note">Заголовок до {lim.titleBytes ?? 100} байт, описание до {lim.bodyBytes ?? 512} байт. Русская буква занимает 2 байта.</p>
+        </Advanced>
     </div>
   )
 }
@@ -1098,7 +1102,7 @@ function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>
   const mode = o.reviewMode ?? 'builtin'
   return (
     <section className="settings-section" id="set-orchestration" data-search="делегирование исполнители ревью ревьюер Native Workflow субагенты глубина план CLI кто проверяет изменения">
-      <h2>Работа в команде</h2>
+      <Advanced id="team-chats" label="Чаты и роли исполнителей">
       <div className="set-rows">
         <Row label="Отдельный чат для каждого исполнителя"
           hint="Вы сможете следить за работой каждого агента и отвечать на вопросы в его чате. Если выключить, помощниками управляет сам агент.">
@@ -1118,6 +1122,7 @@ function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>
             </Row>
         )}
       </div>
+      </Advanced>
       <Advanced id="orchestration" label="Кто проверяет изменения">
         <div className="set-rows">
           <Row label="Проверка обычных задач" wide hint="Для задач с обязательными проверками действуют правила проекта. В остальных случаях можно поручить проверку отдельному агенту.">
@@ -1196,6 +1201,7 @@ function BoardSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const tasks = useStore((s) => s.tasks)
   useEffect(() => { void import('./BoardSection.css') }, [])
   const searching = useContext(Searching)
+  const hasError = useContext(SaveErrors).some(edit => edit.path[0] === 'board')
   const [expanded, setExpanded] = useState(false)
   const [filter, setFilter] = useState('')
   const [drag, setDrag] = useState<{ from: TaskStatus; to: TaskStatus } | null>(null)
@@ -1239,8 +1245,8 @@ function BoardSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const groups = [...cols.map(c => ({ id: c.status, label: c.label || c.status })), { id: '', label: 'По правилам интеграции' }]
   return (
     <section ref={root} className="settings-section" id="set-board" data-search={`доска канбан колонки порядок название статусы трекера по колонкам соответствие сопоставление перенос карточек синхронизация с трекером mapping statusMap ${cols.map(c => c.label).join(' ')}`}>
-      <h2>Доска</h2>
-      <p className="set-note">Первая колонка будет слева на доске. Чтобы изменить порядок, перетащите строку за ручку или нажмите ↑ или ↓, когда ручка в фокусе.</p>
+      <Disclosure className="board-editor" summary="Колонки и правила доски" open={searching || hasError ? true : undefined}>
+      <p className="set-note">Перетащите строку за ручку или выберите ручку и нажмите ↑ или ↓.</p>
       <span className="sr-only" role="status">{announcement}</span>
       <div className="be-columns" role="list" aria-label="Колонки доски">
         <div className="be-head" aria-hidden="true"><span>Название на доске</span><span>Статус задачи</span></div>
@@ -1351,6 +1357,7 @@ function BoardSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
         </Row>)}
       </div>
       </Advanced>
+      </Disclosure>
     </section>
   )
 }

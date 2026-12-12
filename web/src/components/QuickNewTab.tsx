@@ -22,8 +22,11 @@ type Props = {
   describe: (tab: Tab) => { title: string; hint: string; icon: ReactNode }
 }
 
+type Draft = { choice: string; text: string; filter: string }
+
 export function QuickNewTab(props: Props) {
   const anchor = useRef<HTMLButtonElement>(null)
+  const [drafts] = useState(() => new Map<string, Draft>())
   const [open, setOpen] = useState(false)
   const creating = useRef(false)
   const close = () => setOpen(false)
@@ -34,7 +37,7 @@ export function QuickNewTab(props: Props) {
         if (e.key === 'ArrowDown') { e.preventDefault(); setOpen(true) }
       }}><Plus aria-hidden /></button>
     <Popover anchor={anchor} open={open} onClose={close} label="Новая вкладка" className="quick-tab">
-      {open && <QuickTabContent {...props} close={close} markdown={() => {
+      {open && <QuickTabContent key={props.cwd} {...props} drafts={drafts} close={close} markdown={() => {
         if (creating.current) return
         creating.current = true
         void createMarkdown(props.cwd).catch(e => toast(errorText(e), 'error')).finally(() => { creating.current = false })
@@ -64,8 +67,9 @@ function useFiles(cwd: string, query: string) {
   return { pending: !!key && result?.key !== key, result: result?.key === key ? result : undefined }
 }
 
-function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { close: () => void; markdown: () => void }) {
+function QuickTabContent({ cwd, tabs, describe, close, markdown, drafts }: Props & { close: () => void; markdown: () => void; drafts: Map<string, Draft> }) {
   const [input, setInput] = useState('')
+  const [panel, setPanel] = useState<string | null>(null)
   const root = useStore(st => st.workspaces.some(w => w.kind === 'root' && wtKey(w.path) === wtKey(cwd)))
   const id = useId()
   const query = input.trim().toLowerCase()
@@ -98,14 +102,14 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
   ]
   const run = (action: () => void) => { close(); action() }
   const nav = useListNav(rows.map(row => row.title), () => false, i => run(rows[i].run), query ? 0 : -1)
-  useActiveRow(id, nav.active)
+  useActiveRow(id, nav.revealIndex)
   return <>
     <div className="search quick-tab-search">
       <Search aria-hidden />
       <input className="input" type="search" role="combobox" aria-expanded="true" aria-controls={id} aria-autocomplete="list"
         aria-activedescendant={nav.active >= 0 ? `${id}-${nav.active}` : undefined}
         aria-label="Поиск по вкладкам, чатам и файлам" placeholder="Вкладки, чаты и файлы" value={input}
-        onChange={e => { setInput(e.target.value); nav.setActive(e.target.value.trim() ? 0 : -1) }}
+        onChange={e => { setPanel(null); setInput(e.target.value); nav.setActive(e.target.value.trim() ? 0 : -1) }}
         onKeyDown={e => nav.onKeyDown(e, { typeahead: false })} />
     </div>
     {!query && <QuickTabTools markdown={markdown} where={where} busy={!!termJob} close={close} />}
@@ -115,6 +119,7 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
       {enabled.map(agent => {
         const catalog = pickerModels(agent.models, settings?.agents[agent.id]?.models)
         return <AgentRow key={agent.id} agent={agent} catalog={catalog} where={where} close={close}
+          drafts={drafts} open={panel === agent.id} setPanel={setPanel}
           chatBusy={!!chatJob} terminalBusy={!!termJob} />
       })}
       {!enabled.length && <p>Нет включённых агентов. Проверьте настройки агентов.</p>}
@@ -129,7 +134,7 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
       {rows.map((row, i) => <div key={i} role="presentation">
         {rows[i - 1]?.group !== row.group && <h3 aria-hidden>{row.group}</h3>}
         <div id={`${id}-${i}`} role="option" aria-selected={nav.active === i} data-tip={row.hint}
-          onMouseMove={() => nav.setActive(i)} onClick={() => run(row.run)}>
+          onMouseMove={() => nav.hover(i)} onClick={() => run(row.run)}>
           {row.icon}<span className="ellipsis">{row.title}</span>
           {row.hint.split('\n')[0] !== row.title && <small className="ellipsis">{row.hint.split('\n')[0]}</small>}
         </div>
@@ -140,6 +145,7 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown }: Props & { clo
 }
 
 interface AgentRowProps {
+  drafts: Map<string, Draft>
   agent: AgentInfo
   catalog: ModelEntry[]
   where: { cwd: string; workspaceId?: string }
@@ -148,43 +154,77 @@ interface AgentRowProps {
   close: () => void
 }
 
-function AgentRow(props: AgentRowProps) {
-  const { agent, where, close, chatBusy } = props
+function AgentRow(props: AgentRowProps & { open: boolean; setPanel: (agent: string | null) => void }) {
+  const { agent, where, close, chatBusy, open, setPanel } = props
   const anchor = useRef<HTMLButtonElement>(null)
-  const [open, setOpen] = useState(false)
+  const initialFocus = useRef<HTMLElement | null>(null)
+  const hover = useRef<number | undefined>(undefined)
+  const cancelHover = () => window.clearTimeout(hover.current)
+  useEffect(() => cancelHover, [])
+  const show = () => {
+    cancelHover()
+    if (open) {
+      anchor.current?.closest('.quick-tab')?.querySelector<HTMLElement>('.quick-agent-panel input, .quick-agent-panel textarea')?.focus()
+      return
+    }
+    initialFocus.current = null
+    setPanel(agent.id)
+  }
   const back = () => {
-    setOpen(false)
+    setPanel(null)
     anchor.current?.focus({ preventScroll: true })
   }
   return <div className="quick-tab-agent">
-    <button ref={anchor} type="button" aria-expanded={open} aria-haspopup="dialog"
-      onClick={() => setOpen(!open)} onKeyDown={e => { if (e.key === 'ArrowRight') setOpen(true) }}>
-      {agent.launcher === 'gigacode' ? <img alt="" width={16} height={16} src={gigacode} /> : <Bot aria-hidden />}
-      <span className="ellipsis grow">{agent.label}</span><ChevronRight aria-hidden />
-    </button>
-    <button type="button" className="icon-btn" disabled={chatBusy} aria-label={`Начать чат · ${agent.label}`}
-      data-tip="Начать чат с настройками по умолчанию" onClick={() => {
+    <button type="button" className="quick-agent-start" disabled={chatBusy} aria-label={`Начать чат · ${agent.label}`}
+      data-tip="Начать чат с настройками по умолчанию"
+      onKeyDown={e => { if (e.key === 'ArrowRight') { e.preventDefault(); show() } }}
+      onClick={() => {
         close()
         void newChat(where, undefined, { agent: agent.id })
-      }}><Plus aria-hidden /></button>
-    <Popover anchor={anchor} placement="beside-parent" open={open} onClose={() => setOpen(false)}
+      }}>
+      {agent.launcher === 'gigacode' ? <img alt="" width={16} height={16} src={gigacode} /> : <Bot aria-hidden />}
+      <span className="ellipsis grow">{agent.label}</span>
+    </button>
+    <button ref={anchor} type="button" className="icon-btn quick-agent-options"
+      aria-label={`Модель и первое сообщение · ${agent.label}`} aria-expanded={open} aria-haspopup="dialog"
+      onPointerEnter={e => {
+        if (open || e.pointerType !== 'mouse' || e.buttons) return
+        cancelHover()
+        hover.current = window.setTimeout(() => {
+          // Preview without moving focus out of the parent search field.
+          const focused = document.activeElement
+          if (focused?.closest('.quick-agent-panel')) return
+          initialFocus.current = focused instanceof HTMLElement ? focused : anchor.current
+          setPanel(agent.id)
+        }, 200)
+      }}
+      onPointerLeave={cancelHover} onPointerCancel={cancelHover}
+      onClick={show} onKeyDown={e => { if (e.key === 'ArrowRight') { e.preventDefault(); show() } }}>
+      <ChevronRight aria-hidden />
+    </button>
+    <Popover anchor={anchor} placement="beside-parent" open={open} initialFocus={initialFocus} onClose={() => setPanel(null)}
       label={`Новый чат · ${agent.label}`} className="quick-agent-panel">
-      {open && <AgentLaunch {...props} back={back} />}
+      {open && <AgentLaunch {...props} back={back} focusOnOpen={!initialFocus.current} />}
     </Popover>
   </div>
 }
 
-function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, back }: AgentRowProps & { back: () => void }) {
-  const [filter, setFilter] = useState('')
-  const [choice, setChoice] = useState('')
-  const [text, setText] = useState('')
-  const [caret, setCaret] = useState(0)
+function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, back, drafts, focusOnOpen }: AgentRowProps & { back: () => void; focusOnOpen: boolean }) {
+  const key = JSON.stringify([wtKey(where.cwd), agent.id])
+  const [filter, setFilter] = useState(() => drafts.get(key)?.filter ?? '')
+  const [choice, setChoice] = useState(() => drafts.get(key)?.choice ?? '')
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? '')
+  const [caret, setCaret] = useState(text.length)
+  useEffect(() => {
+    if (choice || text || filter) drafts.set(key, { choice, text, filter })
+    else drafts.delete(key)
+  }, [drafts, key, choice, text, filter])
   const input = useRef<HTMLTextAreaElement>(null)
   const search = useRef<HTMLInputElement>(null)
-  useEffect(() => { (search.current ?? input.current)?.focus({ preventScroll: true }) }, [])
+  useEffect(() => { if (focusOnOpen) (search.current ?? input.current)?.focus({ preventScroll: true }) }, [focusOnOpen])
   const id = useId()
   const standard = catalogModel(agent.defaultModel, catalog)
-  const chosen = choice ? catalog.find(m => m.id === choice) : standard
+  const chosen = choice ? catalog.find(m => m.id === choice) : standard?.available === false ? undefined : standard
   const invalid = !!choice && (!chosen || chosen.available === false)
   const match = filter.trim().toLowerCase()
   const options = standard && standard.available !== false ? [standard, ...catalog.filter(m => m !== standard)]
@@ -192,7 +232,7 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
   const models = options.filter(m => !match || (m.id + ' ' + (m.label || '')).toLowerCase().includes(match))
   const pick = (m: ModelEntry) => setChoice(m === standard ? '' : m.id)
   const nav = useListNav(models.map(m => m.label || m.id), i => models[i].available === false, i => pick(models[i]))
-  useActiveRow(id, nav.active)
+  useActiveRow(id, nav.revealIndex)
   const suggest = useComposerSuggest({ input, text, caret, cwd: where.cwd, agentId: agent.id, onInsert: (start, end, value) => {
     const position = start + value.length
     setText(text.slice(0, start) + value + text.slice(end))
@@ -200,7 +240,9 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
     requestAnimationFrame(() => input.current?.setSelectionRange(position, position))
   } })
   const start = () => {
-    if (!chatBusy && !invalid) void newChat(where, text.trim() || undefined, { agent: agent.id, model: choice || undefined, onCreated: close })
+    if (!chatBusy && !invalid) void newChat(where, text.trim() || undefined, {
+      agent: agent.id, model: choice || undefined, onCreated: () => { drafts.delete(key); close() },
+    })
   }
   return <>
     <div className="row">
@@ -220,13 +262,18 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
         {models.map((m, i) => <button key={m.id} role="option" type="button" disabled={m.available === false}
           aria-selected={m.id === (chosen?.id ?? '')} data-active={nav.active === i || undefined} id={id + '-' + i}
           data-tip={m.available === false ? 'Модель недоступна' : m.description || m.id}
-          onClick={() => pick(m)} onPointerMove={() => nav.setActive(i)}>
+          onClick={() => pick(m)} onPointerMove={() => nav.hover(i)}>
           <span className="ellipsis grow">{m.label || m.id}</span>
           {options[0] === m && <small className="muted">По умолчанию</small>}
           {m.id === (chosen?.id ?? '') && <Check aria-hidden />}
         </button>)}
         {!models.length && <p>Нет подходящих моделей</p>}
       </div>
+      {match && !invalid && !models.some(m => m.id === (chosen?.id ?? '')) &&
+        <button type="button" className="btn btn-ghost btn-sm" aria-label="Показать выбранную модель"
+          onClick={() => { setFilter(''); nav.setActive(Math.max(0, options.findIndex(m => m.id === (chosen?.id ?? '')))); search.current?.focus() }}>
+          <Check aria-hidden /><span className="ellipsis">Выбрано · {chosen?.label || chosen?.id || 'Настройки агента'}</span>
+        </button>}
     </>}
     <textarea ref={input} className="textarea" rows={3} value={text} placeholder={REQUEST_PLACEHOLDER}
       aria-label="Первое сообщение" onChange={e => { setText(e.target.value); setCaret(e.target.selectionStart) }}

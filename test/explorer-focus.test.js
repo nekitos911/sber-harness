@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { focusExplorer } from '../server/explorer-focus.js';
+import { focusExplorer, windowsShellHelper } from '../server/explorer-focus.js';
+
+test('the Windows picker and Explorer share a single lazy helper or a single fallback', async () => {
+  const first = windowsShellHelper();
+  assert.equal(first, windowsShellHelper());
+  const file = await first;
+  assert.equal(await windowsShellHelper(), file);
+  if (process.platform !== 'win32') assert.equal(file, null);
+});
 
 test('folder and selection are separate literal arguments, including spaces, Cyrillic and metacharacters', async () => {
   const folder = 'C:\\Два слова & %TEMP%';

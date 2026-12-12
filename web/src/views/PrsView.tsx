@@ -150,7 +150,7 @@ function WorktreePrs() {
       )}
       {declining && (
         <Dialog title={`Отклонить PR #${declining.pr.index}?`} submitLabel="Отклонить PR" danger busy={busy} onClose={() => setDeclining(null)} onSubmit={() => void decline(declining)}>
-          <p>PR #{declining.pr.index} будет отклонён в sourcecontrol. Ветка останется; новый PR можно будет создать заново.</p>
+          <p>PR #{declining.pr.index} будет отклонён в репозитории. Ветка останется, и вы сможете создать новый PR.</p>
         </Dialog>
       )}
     </div>

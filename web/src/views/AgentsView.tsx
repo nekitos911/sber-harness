@@ -1,19 +1,21 @@
 import { MoreRows } from '../components/ScrollList'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, LayoutList, MessageSquarePlus, Search, Square, UsersRound } from 'lucide-react'
+import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, GitBranch, LayoutList, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
 import { getState, openDialog, openSession, openTask, openWorktree, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
 import { useSbPrefs } from '../components/WorkspaceParams'
 import { workerName, workerPlan } from '../lib/workerName'
 import { PlanProgress } from '../components/PlanProgress'
+import { taskReports } from '../components/board/taskReportData'
+import { safeToolText } from '../lib/toolRun'
 import { useSettings } from '../lib/agents'
 import { Loading, StatusIcon, statusText } from '../components/bits'
-import { Checkbox, Chip, MenuButton, Select, type MenuItem } from '../components/ui'
+import { Checkbox, MenuButton, Select, type MenuItem } from '../components/ui'
 import { WaitingItem } from './InboxView'
 import { ago, basename, fullTime, plural, ROLE } from '../lib/format'
 import { useNow } from '../lib/useNow'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { missingReport, openEscalations, waitsForMe } from '../lib/pending'
+import { missingReport, openEscalations, questionsForMe, waitsForMe } from '../lib/pending'
 import { sessionVisualState, teamProgress } from '../lib/sessionState'
 import { useStateLine } from '../lib/live'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
@@ -31,6 +33,27 @@ const EMPTY: Record<Filter, string> = {
 }
 const PAGE = 24
 const TEAM_PAGE = 12
+const PERIODS = [
+  { value: 'app', label: 'Как в приложении' },
+  { value: '1', label: 'За сутки' }, { value: '3', label: 'За 3 дня' },
+  { value: '7', label: 'За 7 дней' }, { value: '30', label: 'За 30 дней' }, { value: '0', label: 'Всё время' },
+]
+const DECISIONS = ['you', 'fail', 'review', 'run'] as const
+const DECISION_LABEL = { you: 'Ждут вас', fail: 'Ошибки', review: 'На проверку', run: 'В работе' }
+
+function needsAttention(row: Row) {
+  return row.cat !== 'done' || row.blocked || [row.s, ...row.kids, ...row.related].some(s => !s.archived && (
+    s.pinnedAt || s.waitingFor || s.openQuestionCount || s.deferredQuestionCount || s.queued || s.turnClosing ||
+    s.executionQueued || s.bgShells?.length || s.interrupted || s.status === 'running' ||
+    (s.orchestrationPlan && !s.orchestrationPlan.settledAt &&
+      s.orchestrationPlan.nodes.some(n => n.state !== 'accepted' && n.state !== 'cancelled'))
+  ))
+}
+
+function olderThan(row: Row, cutoff: number) {
+  return cutoff > 0 && !needsAttention(row) &&
+    [row.s, ...row.kids, ...row.related].every(s => s.archived || s.lastActivityAt < cutoff)
+}
 
 type Detail = { root: string; reply?: string }
 type LocationOf = (s: Session) => { name: string; repo: boolean }
@@ -75,7 +98,12 @@ export function AgentsView() {
     const saved = loadDraft<GroupBy>('agents:group')
     return saved && GROUPS[saved] ? saved : 'status'
   })
-  const [detail, setDetail] = useState<Detail | null>(null)
+  const [detail, setDetail] = useState<Detail | null>()
+  const [period, setPeriod] = useState(() => {
+    const stored = loadDraft<string>('agents:period')
+    return PERIODS.find(item => item.value === stored)?.value ?? 'app'
+  })
+  const now = useNow()
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [bulkBusy, setBulkBusy] = useState(false)
@@ -88,6 +116,7 @@ export function AgentsView() {
   useEffect(() => saveDraft('agents:filter', filter), [filter])
   useEffect(() => saveDraft('agents:query', query || null), [query])
   useEffect(() => saveDraft('agents:group', group), [group])
+  useEffect(() => saveDraft('agents:period', period === 'app' ? null : period), [period])
 
   const policy = useSettings()?.orchestration
   const budget = useStore(s => s.executionBudget)
@@ -99,7 +128,7 @@ export function AgentsView() {
     return { total: nodes.length, pending: nodes.filter(node => node.state === 'pending').length }
   }, [sessions])
   const archive = filter === 'archive'
-  const { projectNames } = useSbPrefs()
+  const { projectNames, chatsMaxAgeDays } = useSbPrefs()
   const project = useMemo(() => locationOf(workspaces, trees, projectNames), [workspaces, trees, projectNames])
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
   const taskOf = useMemo(() => taskLookup(tasks), [tasks])
@@ -113,7 +142,9 @@ export function AgentsView() {
     preferred: new Map(tasks.filter((t) => t.assigneeSessionId).map((t) => [t.id, t.assigneeSessionId!])),
     ...reviews,
   }), [reviews, taskOf, tasks, missingReports])
-  const active = useMemo(() => agentRows(sessions, sessionVisualState, false, options), [sessions, options])
+  const active = useMemo(() => agentRows(sessions, sessionVisualState, false, options).map(row =>
+    row.cat === 'done' && questionsForMe(row.s) ? { ...row, cat: 'you' as const, who: row.s } : row
+  ), [sessions, options])
   const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
@@ -130,31 +161,48 @@ export function AgentsView() {
     if (match) hits.set(r, match)
     return !!match
   }
-  const matching = active.filter(matches)
+  const days = period === 'app' ? chatsMaxAgeDays : Number(period)
+  const cutoff = !days || query.trim() || archive ? 0 : now - days * 86_400_000
+  const matching = active.filter(r => matches(r) && !olderThan(r, cutoff))
+  const hidden = cutoff ? active.length - matching.length : 0
   const matchingArchive = archived.filter(matches)
-  const all = matching.filter(r => query.trim() || showFinished || r.cat === 'review' || !isSettledSubagent(r.s))
+  const all = matching.filter(r => query.trim() || showFinished || needsAttention(r) || !isSettledSubagent(r.s))
   const counts = countCats(matching)
   const blocked = matching.filter(r => r.blocked).length
   const totals = { ...counts, all: all.length, archive: matchingArchive.length, blocked }
-  const visible = archive ? matchingArchive : filter === 'all' ? all : matching.filter(r => inFilter(r, filter))
+  const dashboard = filter === 'all' && !query.trim() && !selecting && group === 'status'
+  const important = all.filter(needsAttention)
+  const overview = dashboard && important.length > 0
+  const visible = archive ? matchingArchive : filter === 'all' ? (overview ? important : all) : matching.filter(r => inFilter(r, filter))
   const groups = query.trim() ? ['В названии', 'Другие совпадения', 'В пути'].map((label, rank) => ({
     key: String(rank), label, rows: visible.filter(r => hits.get(r)?.rank === rank),
   })) : groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
-  const showImportant = filter === 'all' && !query.trim()
   let remaining = PAGE + more
-  const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: g.rows.filter((r) => {
-    if (showImportant && r.cat !== 'done') return true
+  const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: overview ? g.rows.slice(0, 3) : g.rows.filter(() => {
     if (remaining <= 0) return false
     remaining--
     return true
   }) }))
   const rendered = renderedGroups.flatMap((g) => g.rows)
+  // Только один видимый вопрос получает историю, при явном сворачивании detail равен null.
+  const firstQuestion = dashboard && detail === undefined ? rendered.find(r =>
+    r.cat === 'you' && r.who.waitingFor === 'answer' && waitsForMe(r.who)) : undefined
+  const expanded = firstQuestion ? { root: firstQuestion.s.id, reply: firstQuestion.who.id } : detail
   const chosen = rendered.filter((r) => picked.has(r.s.id))
   const canArchive = chosen.filter((r) => archivable(r, sessionVisualState))
   const running = archive ? [] : chosen.filter((r) => r.s.status === 'running')
 
-  const reset = () => { setPicked(new Set()); setDetail(null); setMore(0) }
+  const reset = () => { setPicked(new Set()); setDetail(undefined); setMore(0) }
   const updateFilter = (f: Filter) => { setState({ agentsMode: f }); reset(); setSelecting(false) }
+  const showOlder = () => { setPeriod('0'); updateFilter('done') }
+  const recent = overview ? all.filter(r => !needsAttention(r))
+    .sort((a, b) => b.s.lastActivityAt - a.s.lastActivityAt).slice(0, 3) : []
+  const issues = useMemo(() => {
+    const bySession = new Map<string, typeof notices[number]>()
+    for (const n of notices) if (n.sessionId && ['error', 'failed', 'escalation'].includes(n.kind) &&
+      n.at > (bySession.get(n.sessionId)?.at ?? 0)) bySession.set(n.sessionId, n)
+    return bySession
+  }, [notices])
   function confirmArchive(ids: string[]) {
     openDialog({
       kind: 'confirm', title: 'Убрать выбранные работы в архив?', text: 'Работы и их завершённые чаты исчезнут из списка. Вернуть чаты можно из раздела «Архив».',
@@ -174,41 +222,23 @@ export function AgentsView() {
 
   return (
     <div className="agents-view">
-      <header className="view-head ag-view-head">
+      <header className="ag-dashboard">
         <h1>Агенты</h1>
-        {policy?.maxActiveWorkers && <span className="ag-limits" data-tip="Максимальное число параллельных запусков">
-          Занято мест {budget ? `${budget.usedSlots}/` : ''}{policy.maxActiveWorkers}{policy.maxWorkersPerTask && ` · на задачу ${policy.strategy === 'solo' ? 1 : policy.maxWorkersPerTask}`}{queuedExecutions > 0 && ` · в очереди ${queuedExecutions}`}
-          {budget && ` · проверки ${budget.activeBuilds}/${policy.maxConcurrentChecks ?? 1}`}
-          {!!budget?.waitingForBuild && ` · ждут проверки ${budget.waitingForBuild}`}
-          {!!budget?.waitingForMemory && ` · ждут памяти ${budget.waitingForMemory}`}
-          {planQueue.total > 0 && ` · узлов в планах ${planQueue.total}, ждут запуска ${planQueue.pending}`}
-        </span>}
-        <span className="grow" />
-        <div className="search ag-search">
-          <Search aria-hidden />
-          <input ref={searchRef} className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
-            onChange={(e) => { setQuery(e.target.value); reset() }} />
+        <div className="ag-controls">
+          <div className="search ag-search">
+            <Search aria-hidden />
+            <input ref={searchRef} className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
+              onChange={e => { setQuery(e.target.value); reset() }} />
+          </div>
+          <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
+            options={(Object.keys(GROUPS) as GroupBy[]).map(g => ({ value: g, label: GROUPS[g] }))} />
+          <Select size="sm" label="Фильтр работ" value={filter} onChange={updateFilter}
+            options={FILTERS.map(f => ({ value: f, label: `${FILTER_LABEL[f]} (${totals[f]})` }))} />
+          {(selecting || visible.length > 0) && <button type="button" className="btn btn-sm" aria-pressed={selecting}
+            onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Закончить выбор' : 'Выбрать'}</button>}
         </div>
-        <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
-          options={(Object.keys(GROUPS) as GroupBy[]).map((g) => ({ value: g, label: GROUPS[g] }))} />
-        {(visible.length > 0 || filter !== 'all' || !!query.trim()) &&
-          <button type="button" className="btn ag-new" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus aria-hidden />Новый чат…</button>}
       </header>
-
       <span className="sr-only" role="status" aria-atomic="true">{loaded && `Работ в разделе «${FILTER_LABEL[filter]}» по текущему фильтру: ${visible.length}`}</span>
-      <div className="ag-toolbar">
-        <div className="ag-chips" role="group" aria-label="Фильтр работ">
-          {FILTERS.map(f => (
-            <Chip key={f} pressed={filter === f} onClick={() => updateFilter(f)}>
-              {FILTER_LABEL[f]} <span className="ag-chip-n num">{totals[f]}</span>
-            </Chip>
-          ))}
-        </div>
-        <Select size="sm" label="Фильтр работ" value={filter} onChange={updateFilter}
-          options={FILTERS.map(f => ({ value: f, label: `${FILTER_LABEL[f]} (${totals[f]})` }))} />
-        {(selecting || visible.length > 0) && <button type="button" className="btn btn-sm btn-ghost" aria-pressed={selecting}
-          onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Закончить выбор' : 'Выбрать'}</button>}
-      </div>
       {selecting && rendered.length > 0 && (
         <div className="ag-selection" role="group" aria-label="Действия с выбранными чатами">
           <Checkbox checked={chosen.length === rendered.length} onChange={(on) => setPicked(on ? new Set(rendered.map((r) => r.s.id)) : new Set())}>
@@ -231,11 +261,52 @@ export function AgentsView() {
         </div>
       )}
 
+      <div className="ag-workspace" data-overview={overview || undefined}>
+        {loaded && !archive && !query.trim() && (active.length > 0 || hidden > 0) && (
+          <aside className="ag-insights" aria-label="Обзор работы">
+            <section>
+              <h2>Сейчас</h2>
+              <div className="ag-distribution" aria-hidden="true">
+                {DECISIONS.map(cat => counts[cat] > 0 && <span key={cat} data-cat={cat} style={{ flex: counts[cat] }} />)}
+              </div>
+              <div className="ag-breakdown" role="group" aria-label="Состояние работ">
+                {DECISIONS.map(cat => <button type="button" key={cat} data-cat={cat} aria-pressed={filter === cat}
+                  onClick={() => updateFilter(filter === cat ? 'all' : cat)}>
+                  <span>{DECISION_LABEL[cat]}</span><strong>{counts[cat]}</strong>
+                </button>)}
+              </div>
+            </section>
+            {!!policy?.maxActiveWorkers && <section className="ag-resources">
+              <h2>Нагрузка <span>{budget ? `${budget.usedSlots} из ${policy.maxActiveWorkers} мест` : 'Нет данных'}</span></h2>
+              {budget && <progress aria-label="Занято мест" max={policy.maxActiveWorkers} value={budget.usedSlots} />}
+              <div>В очереди <strong>{queuedExecutions}</strong></div>
+              {budget && <div>Проверки <strong>{budget.activeBuilds} из {policy.maxConcurrentChecks ?? 1}</strong></div>}
+              {!!budget?.waitingForMemory && <div>Ждут памяти <strong>{budget.waitingForMemory}</strong></div>}
+              {!!budget?.waitingForBuild && <div>Ждут проверки <strong>{budget.waitingForBuild}</strong></div>}
+              {!!planQueue.pending && <div>Ждут запуска в планах <strong>{planQueue.pending}</strong></div>}
+            </section>}
+            <section className="ag-history-panel">
+              <h2>История <Select label="Давность неактивных работ" size="sm" value={period} options={PERIODS}
+                description={period !== 'app' ? 'Период для неактивных работ' : !days ? 'В приложении показана вся история' :
+                  days < 1 ? `Как в приложении · ${Math.round(days * 24)} ч` : `Как в приложении · ${days} дн.`}
+                onChange={value => { setPeriod(value); reset() }} /></h2>
+              {overview && recent.map(r => <button className="ag-past" key={r.s.id} type="button"
+                onClick={() => openSession(r.s.id)} data-tip={r.s.title}>
+                <span className="ellipsis">{r.s.title}</span><small>{ago(r.s.lastActivityAt, now)}</small>
+              </button>)}
+              {counts.done > 0 && <button className="link" type="button" onClick={() => updateFilter(filter === 'done' ? 'all' : 'done')}>
+                {filter === 'done' ? 'К обзору' : `Без активности · ${counts.done}`}
+              </button>}
+              {hidden > 0 && <button className="link" type="button" onClick={showOlder}>Показать старые · {hidden}</button>}
+            </section>
+          </aside>
+        )}
       {!loaded ? <Loading label="Загружаем работы…" /> : !visible.length ? (
         <div className="empty ag-empty">
-          <h2>{query.trim() ? 'Ничего не найдено' : EMPTY[filter]}</h2>
+          <h2>{query.trim() ? 'Ничего не найдено' : hidden && (filter === 'all' || filter === 'done') ? 'За этот период работ нет' : EMPTY[filter]}</h2>
           {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset(); searchRef.current?.focus() }}>Очистить поиск</button>
             : filter !== 'all' ? <button type="button" className="btn" onClick={() => { updateFilter('all'); searchRef.current?.focus() }}>Все работы</button>
+            : hidden ? <button type="button" className="btn" onClick={showOlder}>Показать старые · {hidden}</button>
             : <><p>Здесь видно, кто занят, кто ждёт ответа и что уже готово.</p>
               <button type="button" className="btn btn-primary" onClick={() => openDialog({ kind: 'chat' })}>Начать чат</button></>}
         </div>
@@ -243,19 +314,23 @@ export function AgentsView() {
         <div key={JSON.stringify([filter, query, group])} className="ag-list">
           {renderedGroups.filter((g) => g.rows.length > 0).map((g) => (
             <section key={g.key} aria-label={g.label || (archive ? 'Архивные чаты' : 'Работы')}>
-              {g.label && <h2 className="ag-group">{g.label} <span className="num muted">{g.total}</span></h2>}
+            {g.label && <h2 className="ag-group">{overview && g.key === 'you' ? 'Нужен ваш ответ' : g.label} <span className="num muted">{g.total}</span>
+              {overview && g.total > g.rows.length && <button className="link" type="button" onClick={() => updateFilter(g.rows[0].cat)}>Показать все {g.total}</button>}
+            </h2>}
               <ul className="ag-items">
                 {g.rows.map((r) => (
                   <AgentRow key={r.s.id} r={r} pathHit={hits.get(r)?.path} missing={missingReports.has(r.who.id)} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
-                    detail={detail?.root === r.s.id ? detail : null} onDetail={setDetail}
+                    overview={overview} issue={issues.get(r.who.id)?.text}
+                    detail={expanded?.root === r.s.id ? expanded : null} onDetail={setDetail}
                     selecting={selecting} picked={picked.has(r.s.id)} onPick={() => setPicked((p) => toggle(p, r.s.id))} />
                 ))}
               </ul>
             </section>
           ))}
-          {rendered.length < visible.length && <MoreRows onMore={() => setMore(n => n + PAGE)} />}
+          {!overview && rendered.length < visible.length && <MoreRows onMore={() => setMore(n => n + PAGE)} />}
         </div>
       )}
+      </div>
     </div>
   )
 }
@@ -275,7 +350,8 @@ function Model({ session }: { session: Session }) {
   </span>
 }
 
-function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, missing }: {
+function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, missing, overview, issue }: {
+  overview: boolean; issue?: string
   pathHit?: string; missing: boolean
   r: Row; task?: Task; project: LocationOf; detail: Detail | null; onDetail: (d: Detail | null) => void
   selecting: boolean; picked: boolean; onPick: () => void
@@ -294,12 +370,13 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const key = selectingTask?.key ?? agentTaskKey(s.title)
   const position = project(s)
   const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
-  const waiting = !s.archived && state !== 'auth' && waitsForMe(who)
-  const open = !!detail
+  const waiting = !s.archived && state !== 'auth' && (waitsForMe(who) || questionsForMe(who))
+  const recipient = detail?.reply ? [s, ...r.kids, ...r.related].find(x => x.id === detail.reply && (waitsForMe(x) || questionsForMe(x))) : null
+  const open = !!detail && (!detail.reply || !!recipient)
   const detailId = `agents-details-${encodeURIComponent(s.id)}`
   const toggleOpen = () => onDetail(open ? null : { root: s.id })
   const replyTo = (id: string) => {
-    if (detail?.reply === id) { onDetail(null); return }
+    if (recipient?.id === id) { onDetail(null); return }
     onDetail({ root: s.id, reply: id })
     requestAnimationFrame(() => document.getElementById(detailId)?.focus())
   }
@@ -311,18 +388,24 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   else if (waiting) { primary = state === 'waiting_permission' ? 'Решить запрос' : 'Ответить'; run = showReply }
   else if (state === 'auth') primary = 'Открыть вход'
   else if (state === 'interrupted') primary = 'Открыть чат'
-  else if (missing) primary = 'Разобрать'
-  else if (r.cat === 'fail') primary = 'Открыть ошибку'
+  else if (missing) { primary = 'Разобрать'; run = () => openPanel(who.id, 'overview') }
+  else if (r.cat === 'fail') primary = 'Разобрать'
+  else if (r.cat === 'review' && task) { primary = 'Проверить'; run = () => openTask(task.id) }
   else if (s.orchestrationPlan?.nodes.some(n => n.state !== 'accepted')) { primary = 'Открыть план'; run = () => openPanel(s.id, 'overview') }
   else if (checkWork) { primary = r.cat === 'review' ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }
 
   const step = useAgentStep(who)
   const stateLabel = s.archived ? 'В архиве' : missing ? 'Нет отчёта' : state === 'interrupted' ? 'Прервано'
+    : waiting && state === 'stopped' ? 'Остановлен · ждёт ответа'
     : state === 'error' ? who.errorKind === 'not_started' ? 'Сбой запуска' : 'Ошибка шага'
     : r.cat === 'review' ? CAT_LABEL.review : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
     : r.cat === 'run' && catOf(state) === 'you' ? step || 'Ждёт решения команды'
     : r.cat === 'done' && task?.status === 'done' && state !== 'stopped' ? 'Задача принята' : statusText(who)
-  const context = (!s.archived && step !== stateLabel && step) || (checkWork && s.report?.summary?.trim()) || (s.role && ROLE[s.role])
+  const report = safeToolText((task && checkWork && taskReports(task, s).current?.summary) || who.report?.summary?.trim() || s.report?.summary?.trim() || '')
+  const problem = r.cat === 'fail' ? safeToolText(who.startBlocked || who.acpRecovery?.detail || issue || report ||
+    (who.errorKind === 'not_started' ? 'Агент не смог запуститься' : 'Ход прервался. Подробности в чате.')) : ''
+  const context = problem || (!s.archived && step !== stateLabel && step) || (checkWork && report) ||
+    (s.role && s.role !== 'solo' ? ROLE[s.role] : null)
   const branch = who.branch || (who === s && task?.assigneeSessionId === s.id ? task.branch : null)
   const { busy, attention } = r
   const progress = teamProgress(r.kids, s.orchestrationPlan)
@@ -391,31 +474,45 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
           </div>
           <div className="ag-meta">
             {pathHit && <span className="ellipsis" data-tip={pathHit}>{pathHit}</span>}
-            <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>
+            {(!overview || !['fail', 'review'].includes(r.cat)) && <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>}
             <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
+            {branch && <span className="ag-branch mono muted" data-tip={branch}><GitBranch aria-label="Ветка" /><span className="ellipsis">{branch}</span></span>}
             {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
             {s.queued > 0 && <span>В очереди {s.queued}</span>}
           </div>
         </div>
         <div className="ag-context">
           <span className="ag-identity">
-            {context && <span className="ellipsis" data-tip={context}>{context}</span>}
-            {branch && <span className="ellipsis mono muted" data-tip={branch}>{branch}</span>}
+            {context && !recipient && <span className="ellipsis" data-tip={context}>{context}</span>}
           </span>
-          {(r.kids.length > 0 || s.orchestrationPlan) && <button type="button" className="ag-team-count" onClick={toggleOpen}
+          {!!s.orchestrationPlan?.nodes.length && <progress className="ag-progress" aria-label="Принято этапов" max={s.orchestrationPlan.nodes.length} value={progress.accepted} />}
+          {(r.kids.length > 0 || s.orchestrationPlan) && !recipient && <button type="button" className="ag-team-count" onClick={toggleOpen}
             aria-expanded={open} aria-label={`Команда: ${r.kids.length}. ${teamLabel}`}>
             <UsersRound aria-hidden /><span>{teamLabel || `Исполнители: ${r.kids.length}`}</span>
           </button>}
         </div>
         <time className="ag-time muted num" dateTime={new Date(who.lastActivityAt).toISOString()} data-tip={fullTime(who.lastActivityAt)}>{ago(who.lastActivityAt, now)}</time>
         <div className="ag-actions">
-          <button type="button" className={`btn btn-sm ${waiting ? 'btn-primary' : 'btn-ghost'}`} onClick={run} aria-label={`${primary} · ${title}`}
-            aria-expanded={waiting ? detail?.reply === who.id : undefined} aria-controls={waiting && detail?.reply === who.id ? detailId : undefined}>{primary}</button>
+          {!recipient && <button type="button" className={`btn btn-sm ${waiting ? 'btn-primary' : 'btn-ghost'}`} onClick={run} aria-label={`${primary} · ${title}`}
+            aria-expanded={waiting ? false : undefined}>{primary}</button>}
           <MenuButton label={`Действия: ${title}`} icon={<Ellipsis aria-hidden />} align="right" className="icon-btn-sm" items={menu} />
         </div>
       </div>
-      {detail && <div id={detailId} className="ag-detail" tabIndex={-1}>
-        {detail.reply && [s, ...r.kids, ...r.related].map((x) => x.id === detail.reply && waitsForMe(x) ? <WaitingItem key={x.id} s={x} /> : null)}
+      {recipient && <div id={detailId} className="ag-detail ag-reply" tabIndex={-1}
+        onKeyDown={e => {
+          if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+            e.preventDefault()
+            onDetail(null)
+            document.getElementById(`agent-title-${encodeURIComponent(s.id)}`)?.focus()
+          }
+        }}>
+        {recipient.id !== s.id && <button className="link ag-recipient" type="button" onClick={() => openSession(recipient.id)}>
+          Ответ для исполнителя · {recipient.title || recipient.id}
+        </button>}
+        <WaitingItem key={recipient.id} s={recipient} compact />
+      </div>}
+      {detail && !detail.reply && <div id={detailId} className="ag-detail" tabIndex={-1}>
+        {(problem || report) && <div className="ag-report" tabIndex={0} role="region" aria-label={problem ? 'Причина ошибки' : 'Отчёт исполнителя'}>{problem || report}</div>}
         <div className="ag-detail-foot">
           <Model session={s} />
           <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>

@@ -96,6 +96,51 @@ try {
   };
 
   const bench = process.env.HARNESS_EMPTYCHAT_BENCH === '1';
+  const checkQuickPanel = async () => {
+    const count = async () => (await app.api('GET', '/api/state')).body.sessions.length;
+    const before = await count();
+    const key = async (key, windowsVirtualKeyCode) => {
+      for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
+    };
+    const move = async (selector) => {
+      const point = await evaluate(selector => {
+        const r = document.querySelector(selector).getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }, selector);
+      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    };
+    const panel = () => evaluate(() => !!document.querySelector('.quick-agent-panel'));
+    await move('.quick-agent-options');
+    assert.equal(await panel(), false, 'passing the arrow must not instantly open a panel');
+    await until('delayed agent preview', panel);
+    assert.ok(await evaluate(() => document.activeElement.matches('.quick-tab-search input')), 'hover preserves search focus');
+    await move('.quick-agent-panel textarea');
+    await evaluate(() => document.querySelector('.quick-agent-panel textarea').focus());
+    await call('Input.insertText', { text: 'Только черновик' });
+    await evaluate(() => [...document.querySelectorAll('.quick-agent-models button')].find(el => el.textContent.includes('mock-beta')).click());
+    await move('.quick-agent-options');
+    await move('.quick-agent-panel input');
+    await evaluate(() => document.querySelector('.quick-agent-panel input').focus());
+    await call('Input.insertText', { text: 'mock-alpha' });
+    await until('chosen model remains visible outside filter', () => evaluate(() =>
+      document.querySelector('[aria-label="Показать выбранную модель"]')?.textContent.includes('mock-beta')));
+    await key('Escape', 27);
+    await until('Esc closes only the agent panel', () => evaluate(() =>
+      !document.querySelector('.quick-agent-panel') && document.activeElement.matches('.quick-agent-options')));
+    await key('ArrowRight', 39);
+    await until('keyboard opens the panel', () => evaluate(() => document.activeElement.matches('.quick-agent-panel input')));
+    await evaluate(() => document.querySelector('[aria-label="Показать выбранную модель"]').click());
+    assert.deepEqual(await evaluate(() => [
+      document.querySelector('.quick-agent-panel textarea').value,
+      document.querySelector('.quick-agent-models [aria-selected=true]').textContent.trim(),
+    ]), ['Только черновик', 'mock-beta']);
+    await evaluate(() => document.querySelector('[aria-label="К агентам"]').click());
+    await evaluate(() => document.querySelector('.quick-agent-options').click());
+    await until('click restores the draft', () => evaluate(() =>
+      document.querySelector('.quick-agent-panel textarea')?.value === 'Только черновик'));
+    await key('Escape', 27);
+    assert.equal(await count(), before, 'hover, model choice and editing the draft create no sessions');
+  };
   const rounds = bench ? Number(process.env.HARNESS_EMPTYCHAT_ROUNDS || 5) : 1;
   const samples = { root: { cold: [], warm: [] }, repo: { cold: [], warm: [] }, linked: { cold: [], warm: [] } };
   let idleRuns = 0;
@@ -110,7 +155,8 @@ try {
       user: { setupDone: true },
       workspaces: { root: projects, repos },
       agents: {
-        mock: { modelsDiscovery: discovery },
+        gigacode: { enabled: false, modelRefsScan: [], history: { dirs: [] } },
+        mock: { modelsDiscovery: discovery, history: { dirs: [] }, ...(!bench && { models: ['mock-alpha', 'mock-beta'] }) },
         second: { launcher: 'mock', modelsDiscovery: discovery },
         acpmock: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
         missing: { launcher: 'mock', command: [path.join(root, 'missing-agent.exe')] },
@@ -138,12 +184,15 @@ try {
           await evaluate(() => document.querySelector('[aria-label="Новая вкладка в этом дереве"]').click());
         }
         // The first row is the configured default agent. Match the old menu too for baseline runs.
-        const selector = useHomeButton ? '.wt-home-head button' : '.quick-tab-agent button[aria-label^="Начать чат · "], [role=menuitem]';
+        const selector = useHomeButton ? '.wt-home-head button' : bench
+          ? '.quick-tab-agent button[aria-label^="Начать чат · "], [role=menuitem]' : '.quick-tab-agent > .quick-agent-start';
         const actionIndex = await until('empty chat action', () => evaluate((selector) => {
           const index = [...document.querySelectorAll(selector)].findIndex(el => el.getClientRects().length && !el.disabled &&
             (el.getAttribute('aria-label')?.startsWith('Начать чат · ') || ['Новый чат', 'Начать работу'].includes(el.textContent.trim())));
           return index >= 0 && { index };
         }, selector));
+        if (!bench && !useHomeButton && kind === 'root') await checkQuickPanel();
+        const before = !bench && !useHomeButton ? (await app.api('GET', '/api/state')).body.sessions : null;
         const previousTrace = await read(trace);
         const mcpBefore = mcpCalls;
         process.env.GIT_TRACE2_EVENT = trace;
@@ -154,7 +203,7 @@ try {
             const prior = new Set(store.getState().sessions.map((s) => s.id));
             const action = document.querySelectorAll(selector)[index];
             const start = performance.now();
-            action.click();
+            (action.querySelector('.ellipsis') ?? action).click();
             while (performance.now() - start < 10000) {
               await new Promise(requestAnimationFrame);
               const state = store.getState();
@@ -168,6 +217,13 @@ try {
             throw new Error('Composer was not ready');
           }, selector, actionIndex.index);
         } finally { delete process.env.GIT_TRACE2_EVENT; }
+        if (before) {
+          const created = (await app.api('GET', '/api/state')).body.sessions.filter(s => !before.some(old => old.id === s.id));
+          assert.deepEqual(created.map(s => s.id), [result.session.id], 'click on the agent name creates exactly one session');
+          assert.equal(result.session.agent, 'mock');
+          assert.notEqual(result.session.model, 'mock-beta', 'the name uses defaults, not the model draft');
+          assert.equal(result.session.turnCount ?? 0, 0, 'the draft was not sent');
+        }
         const git = records((await read(trace)).slice(previousTrace.length)).filter((e) => e.event === 'start').map((e) => e.argv.slice(1));
         const prepared = result.session.settingsPath && await fs.stat(result.session.settingsPath).then(() => true, () => false);
         const expected = workspaces.find((entry) => entry.path === (kind === 'linked' ? repos[1] : cwd));

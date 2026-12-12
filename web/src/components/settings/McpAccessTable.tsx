@@ -15,7 +15,7 @@ const sources: Record<string, string> = {
   user: 'GigaCode · глобально', project: 'Проект', agent: 'Профиль CLI', provider: 'Сессия CLI',
   'managed-agent': 'Инструменты агентов', 'harness-config': 'Harness', 'harness-imported': 'Импорт из GigaCode',
 }
-const integrations = { tasks: 'OneWork', pr: 'SourceControl' }
+const integrations = { tasks: 'Трекер задач', pr: 'Пулл-реквесты' }
 const sourceLabel = (entry: McpEntry) => sources[entry.source ?? ''] || entry.source || 'Источник не указан'
 const applicationLabel = (entry: McpEntry) => (entry.roles ?? []).map(role => integrations[role]).join(' · ')
 type Access = { checked: boolean; disabled: boolean; state: string; reason: string; change: (on: boolean) => void }

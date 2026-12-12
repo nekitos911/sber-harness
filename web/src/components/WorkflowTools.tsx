@@ -12,6 +12,7 @@ const names: Record<Stage, string> = {
   explore: 'Исследование', propose: 'Новая спецификация', continue: 'Следующий артефакт', update: 'Обновление SDD',
   apply: 'Реализация', validate: 'Валидация спецификации', verify: 'Проверка реализации',
 }
+export { names as workflowStageNames }
 type Resource = { kind: 'skill' | 'command'; name: string; file: string; stage?: string }
 const operations: Record<string, string> = {
   explore: 'Исследование', propose: 'Предложение', new: 'Новое изменение', continue: 'Следующий артефакт',
@@ -120,6 +121,8 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
   const detail = common ?? 'OPSX ' + opsxLabel
   const description = heading + ' ' + detail
   const warning = connected && (skill === 'missing' || skill === 'different' || result && !catalog.length && !reported.length)
+  const specStatus = !canCheck ? 'Нет данных' : error ? 'Ошибка проверки' : !result ? 'Проверяем…'
+    : found ? `Доступно ${found} из ${stages.length}` : catalog.length ? 'Нет этапов' : reported.length ? 'По данным CLI' : 'Не найдено'
   return <>
     <button type="button" ref={anchor} className="sb-mcp sb-skills" data-bad={warning || undefined}
       aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки и команды: ' + description}
@@ -131,18 +134,23 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
     </button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки и команды" className="sb-mcp-pop sb-skills-pop">
       <div className="sb-mcp-head"><strong>Навыки и команды</strong>
+        {agent && connected && <IconButton label="Проверить навыки и команды снова" icon={<RefreshCw />} onClick={refresh} />}
         <IconButton label="Закрыть" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} /></div>
       {!connected ? <p role="status">Нет связи с Harness.</p> : !agent ? <p role="status">В этой области нет профиля GigaCode.</p> : <>
         <HarnessSkillInstall id={agent} />
         <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
-          <div className="sb-workflow-tools-head"><strong>Работа со спецификациями (OPSX)</strong>
-            <IconButton label="Проверить навыки и команды снова" icon={<RefreshCw />} onClick={refresh} /></div>
-          {result && <p className="spec-catalog-scope">{result.scopeLabel}</p>}
-          {!canCheck ? <p role="status">Проверка OPSX недоступна на этом сервере.</p>
-            : error ? <p role="alert">{error}</p> : !result ? <p role="status">Проверяем файлы…</p>
-            : catalog.length ? <Catalog catalog={catalog} /> : !reported.length && <p>OPSX не найден.</p>}
+          <div className="skill-heading">
+            <strong>Спецификации OPSX</strong>
+            <span className="skill-state" role="status" data-state={error ? 'error' : found === stages.length ? 'installed' : undefined}>
+              {specStatus}
+            </span>
+          </div>
+          {!canCheck ? <p className="skill-explanation">Этот сервер не поддерживает проверку OPSX.</p>
+            : error ? <details className="skill-error"><summary>Подробности ошибки</summary><p>{error}</p></details>
+            : result && <p className="skill-explanation">Команды OPSX помогают описать требования и проверить реализацию по спецификации.</p>}
+          {!!catalog.length && <Catalog catalog={catalog} />}
           {result && found < stages.length && <details className="missing-opsx">
-            <summary>Не найдены · {stages.length - found}</summary>
+            <summary>Каких этапов не хватает ({stages.length - found})</summary>
             {stages.filter(stage => !result.resources[stage]).map(stage => <div key={stage}>
               <span>{names[stage]}</span><code>/opsx-{stage}</code><code>openspec-{suffix[stage]}</code>
             </div>)}
@@ -150,6 +158,7 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
           {missing && result && !result.resources[missing] && <p className="field-warn">Для текущей задачи требуется «{names[missing]}».</p>}
           {reported.length > 0 && <details><summary>Команды, о которых сообщил CLI ({reported.length})</summary>
             <ul className="workflow-catalog">{reported.map(name => <li key={name}><code>/{name.replace(/^\//, '')}</code></li>)}</ul></details>}
+          {result?.scopeLabel && <p className="spec-catalog-scope">Область поиска · {result.scopeLabel}</p>}
         </section>
       </>}
     </Popover>

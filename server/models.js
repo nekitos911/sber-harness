@@ -514,12 +514,18 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
     const m = meta(agent);
     const discovered = m.catalog?.at ? m.catalog.models : null;
     const known = discovered && new Set(discovered.map(x => x.id));
+    // Keep the first case-insensitive match, as catalogueHit does, without rescanning all models per row.
+    const exact = new Map();
+    for (const id of known ?? []) {
+      const key = id.toLowerCase();
+      if (!exact.has(key)) exact.set(key, id);
+    }
     const confirmedAvailability = !!known?.size && isFresh(agent);
     const listedModels = new Map((discovered ?? []).map(entry => [entry.id, entry]));
     const entries = new Map();
     const manual = new Map();
     const add = (entry, configured = false) => {
-      const hit = known && catalogueHit(known, entry.id);
+      const hit = known && (exact.get(entry.id.toLowerCase()) ?? catalogueHit(known, entry.id));
       const id = hit || entry.id;
       const key = id.toLowerCase();
       if (configured && entry.context != null && !manual.has(key)) manual.set(key, entry.context);

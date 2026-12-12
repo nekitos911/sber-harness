@@ -21,16 +21,21 @@ async function compile() {
     try { fs.unlinkSync(exe); } catch {}
     try { fs.rmdirSync(dir); } catch {}
   });
-  const source = fileURLToPath(new URL('./explorer-focus.cs', import.meta.url));
-  await exec(compiler, ['/nologo', '/target:winexe', '/out:' + exe, source], { ...options, cwd: dir, timeout: 8000 });
+  const sources = ['./explorer-focus.cs', './windows-usage.cs'].map(file => fileURLToPath(new URL(file, import.meta.url)));
+  await exec(compiler, ['/nologo', '/target:winexe', '/reference:System.Windows.Forms.dll', '/reference:System.Management.dll',
+    '/out:' + exe, ...sources], { ...options, cwd: dir, timeout: 8000 });
   return exe;
+}
+
+export function windowsShellHelper() {
+  return helper ??= compile().catch(() => null);
 }
 
 // Explorer itself has already been launched. Restricted machines can block local compilation
 // or COM, in which case opening still works and Windows decides the stacking order.
-export async function focusExplorer(folder, file = '', build = compile, run = exec) {
+export async function focusExplorer(folder, file = '', build = windowsShellHelper, run = exec) {
   try {
-    const exe = await (build === compile ? (helper ??= compile().catch(() => null)) : build());
+    const exe = await build();
     if (!exe) return false;
     await run(exe, [folder, file], options);
     return true;

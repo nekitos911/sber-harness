@@ -505,6 +505,21 @@ test('похожее имя, неизвестный ID и неоднозначн
   assert.equal(picked.body.sessionId, goals[0].body.session.id);
 });
 
+test('продолжение учитывает похожие поручения в очереди до первого запуска', async t => {
+  const { h, alpha } = await setup(t);
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  assert.equal((await h.api('POST', '/api/runtime/pause', { instanceId })).status, 200);
+  const send = async input => (await h.api('POST', '/api/handoff', { input, workspaceIds: [alpha.id] })).body;
+  const first = await send('Обнови обработку запросов');
+  const second = await send('Проверь обработку запросов');
+  assert.equal(first.session.turnCount, 0);
+  assert.equal(second.session.turnCount, 0);
+  const next = await send('Продолжи обработку запросов');
+  assert.equal(next.routing.state, 'selection_required');
+  assert.deepEqual(new Set(next.routing.candidates.map(c => c.sessionId)), new Set([first.session.id, second.session.id]));
+  assert.equal(next.session.turnCount, 0);
+});
+
 test('рабочее дерево с dirty изменениями не становится базой writer', async (t) => {
   const { h, alpha, submit, node } = await setup(t);
   const filename = path.join(alpha.path, 'dirty.txt');

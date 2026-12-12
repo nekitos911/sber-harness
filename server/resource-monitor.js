@@ -3,6 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { memoryBudgetBytes } from './execution-admission.js';
+import { windowsShellHelper } from './explorer-focus.js';
 
 const exec = promisify(execFile);
 const interval = 4000;
@@ -32,7 +34,7 @@ function rootsByPid(processes) {
   return roots;
 }
 
-// Only numeric columns leave the OS collector. Its own PowerShell process is not harness workload.
+// Fallback for Windows systems without a usable local compiler.
 const windowsScript = `$ErrorActionPreference='Stop'
 $rows = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,UserModeTime,KernelModeTime,WorkingSetSize
 foreach ($p in $rows) {
@@ -66,8 +68,13 @@ export async function processTable() {
     return parseDarwinTable((await scan).stdout, scan.child.pid);
   }
   if (process.platform === 'win32') {
-    const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsScript],
-      { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 ** 2 });
+    const options = { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 ** 2 };
+    const exe = await windowsShellHelper();
+    const legacy = () => exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsScript], options);
+    const { stdout } = await (exe ? exec(exe, ['resources'], options).catch(err => {
+      if (err.killed) throw err;
+      return legacy();
+    }) : legacy());
     return stdout.trim().split(/\r?\n/).flatMap(line => {
       const [pid, parent, birth, ticks, bytes] = line.split(',');
       if (!Number(pid) || !Number(birth)) return [];
@@ -130,14 +137,23 @@ export function attributeProcesses(rows, roots, runtimePid) {
   return assigned;
 }
 
-export function createResourceMonitor(state, { table = processTable, now = () => performance.now(), cpuCount = () => os.cpus().length, runtimePid = process.pid } = {}) {
-  let cached, previous;
+export function createResourceMonitor(state, { table = processTable, now = () => performance.now(), cpuCount = () => os.cpus().length,
+  runtimePid = process.pid, budgetMiB = () => 0, timeoutMs = 10000 } = {}) {
+  let cached, previous, sampledRoots;
   let collected = -Infinity;
   async function collect() {
     const before = state();
-    let rows;
-    try { rows = await table(); } catch { rows = []; }
+    let rows, timer;
+    try {
+      rows = await Promise.race([table(), new Promise(resolve => {
+        timer = setTimeout(() => resolve([]), timeoutMs);
+        timer.unref();
+      })]);
+    } catch { rows = []; }
+    finally { clearTimeout(timer); }
+    if (!Array.isArray(rows)) rows = [];
     const { processes, ...capacity } = state();
+    sampledRoots = processes.map(p => p.pid);
     const start = rootsByPid(before.processes);
     const end = rootsByPid(processes);
     const roots = [];
@@ -179,15 +195,48 @@ export function createResourceMonitor(state, { table = processTable, now = () =>
       accumulate(group.sessions.get(p.sid), usage);
     }
     previous = { at, wall: Date.now(), times: measured };
-    return { totalBytes: os.totalmem(), freeBytes: os.freemem(), harness, agents, terminals,
+    const memoryUsedBytes = add(harness.bytes, add(agents.bytes, terminals.bytes));
+    return { totalBytes: os.totalmem(), freeBytes: os.freemem(), harness, agents, terminals, memoryUsedBytes,
       groups: [...groups.values()].map(group => ({ ...group, sessions: [...group.sessions.values()] })),
       ...capacity, accounted: assigned.map(({ row: { pid, startedAt } }) => ({ pid, startedAt })) };
   }
-  let pending;
-  return () => {
-    if (pending) return pending;
-    if (cached && now() - collected < interval) return Promise.resolve(cached);
-    pending = collect().then(result => { collected = now(); cached = result; return result; }).finally(() => { pending = undefined; });
+  let pending, invalidated = false, admissionOnly = false, configured;
+  function current() {
+    if (!cached || now() - collected >= interval) return null;
+    const value = budgetMiB();
+    if (configured !== value || cached.memoryBudgetBytes == null) {
+      configured = value;
+      const limit = memoryBudgetBytes(value);
+      cached = { ...cached, memoryBudgetBytes: limit,
+        memoryBudgetExceeded: cached.memoryUsedBytes != null && cached.memoryUsedBytes >= limit };
+    }
+    return cached;
+  }
+  function read(forAdmission = false) {
+    if (pending) {
+      if (!forAdmission) admissionOnly = false;
+      return invalidated ? pending.then(() => read(forAdmission)) : pending;
+    }
+    const fresh = current();
+    if (fresh && !forAdmission && admissionOnly) {
+      // The first window must include processes launched after the pre-start sample.
+      admissionOnly = false;
+      const { processes } = state();
+      if (processes.length === sampledRoots.length && processes.every((p, i) => p.pid === sampledRoots[i])) return Promise.resolve(fresh);
+      previous = undefined;
+    } else if (fresh) return Promise.resolve(fresh);
+    admissionOnly = forAdmission;
+    invalidated = false;
+    pending = collect().then(result => {
+      collected = now();
+      cached = result;
+      const sample = current();
+      if (invalidated) { cached = null; previous = undefined; }
+      return sample;
+    }).finally(() => { pending = undefined; });
     return pending;
-  };
+  }
+  read.current = current;
+  read.invalidate = () => { cached = null; previous = undefined; invalidated = true; };
+  return read;
 }

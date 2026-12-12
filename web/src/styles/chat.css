@@ -137,6 +137,13 @@
 .thought-text { padding: 4px 0 2px 19px; font-size: 12px; line-height: 1.55; color: var(--ink-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Turn: header clock, folded tool runs, changed files, the «НОВОЕ» mark. */
+.chat-retry { font-size: var(--fs-sm); padding: 4px 8px; color: var(--ink-3); overflow-wrap: anywhere; }
+.chat-retry .row { flex-wrap: wrap; gap: 5px 8px; }
+.chat-retry .spinner { width: 14px; height: 14px; }
+.chat-retry .row .btn { margin-inline-start: auto; }
+.chat-retry summary { cursor: pointer; list-style-position: inside; }
+.chat-retry pre { max-height: 16vh; overflow: auto; white-space: pre-wrap; }
+.chat-retry [role="alert"] { color: var(--lamp-fail); }
 .turn-head { font-size: 11.5px; color: var(--ink-3); margin: -4px 0 -2px; }
 .tool.tool-run > .disclosure-head { height: auto; min-height: 29px; padding-inline: 0 4px; }
 .tool-run > .disclosure-head .disclosure-toggle { display: flex; align-items: center; gap: 7px; min-height: 26px; height: auto; min-width: 0; }

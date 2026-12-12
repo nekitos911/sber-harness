@@ -15,6 +15,8 @@ import { LinkButton } from '../components/chat/MessageItem'
 import { PermissionCard, permissionSettled, QuestionDock, questionSettled } from '../components/chat/Attention'
 import { ensureMessages } from '../ws'
 import { Loading } from '../components/bits'
+import { MoreRows } from '../components/ScrollList'
+import { useHistoryCutoff, useSbPrefs } from '../components/WorkspaceParams'
 import type { Message, Session, Task } from '../types'
 
 /** Sessions a restart interrupted: reopens the recovery dialog. */
@@ -139,7 +141,7 @@ function DoneItem({ t, s }: { t: Task; s?: Session }) {
 }
 
 /** A waiting chat's open question / permission, answerable in place (also under a row of «Агенты»). */
-export function WaitingItem({ s, showTask, expanded = !showTask, request }: { s: Session; showTask?: boolean; expanded?: boolean; request?: InboxRequest }) {
+export function WaitingItem({ s, showTask, expanded = !showTask, request, compact }: { s: Session; showTask?: boolean; expanded?: boolean; request?: InboxRequest; compact?: boolean }) {
   useEffect(() => { ensureMessages(s.id) }, [s.id])
   const refs = useStore((st) => st.transcripts[s.id]?.refs)
   const messages = useStore((st) => st.messages[s.id])
@@ -149,6 +151,11 @@ export function WaitingItem({ s, showTask, expanded = !showTask, request }: { s:
   const questions = [...new Map(items.filter(m => m.question?.text && !questionSettled(m.question) &&
     (!request?.questionKeys || request.questionKeys.has(questionIdentity(questionAddress(m)))))
     .map(m => [questionIdentity(questionAddress(m)), m])).values()]
+  if (compact) return <>
+    {open && <PermissionCard m={open} />}
+    {questions.length > 0 && <QuestionDock sessionId={s.id} questions={questions} compact />}
+    {!open && !questions.length && <button type="button" className="link" onClick={() => openSession(s.id)}>Открыть запрос в чате</button>}
+  </>
   return (
     <InboxRow icon={open ? ShieldAlert : CircleHelp} expanded={expanded} action={open ? 'Рассмотреть' : s.waitingFor === 'auth' ? 'Войти' : 'Ответить'}
       title={open ? `Разрешить ${open.permission!.tool}?` : questions[0]?.question?.parts?.[0]?.text || questions[0]?.question?.text ||
@@ -184,6 +191,16 @@ const FILTERS = [
 ] as const
 const errorKinds = new Set<NotificationKind>(['error', 'failed', 'escalation', 'recovery'])
 
+function needsAction(n: Notification, session?: Session, task?: Task) {
+  if (n.kind === 'done') return task?.status === 'review'
+  if (n.kind === 'question' || n.kind === 'permission') return !settledAsk(n, session ? [session] : [])
+  if (!errorKinds.has(n.kind)) return false
+  if (session && !session.archived && (session.interrupted || session.stalled || session.status === 'error' || session.status === 'failed')) return true
+  if (task && task.status !== 'done' && (task.agentState === 'failed' || task.agentState === 'changes_requested' ||
+      task.agentState === 'review_stopped' || task.checks?.state === 'interrupted' || task.checks?.state === 'failed')) return true
+  return !!n.actions?.includes('retry')
+}
+
 export function InboxView() {
   const loaded = useStore((s) => s.loaded) // before the first state, «nothing new» would be a false claim
   const notifications = useStore((s) => s.notifications)
@@ -192,6 +209,10 @@ export function InboxView() {
   const recovery = useStore((s) => s.recovery?.sessions.length ?? 0)
   const [filter, setFilter] = useState<(typeof FILTERS)[number]['id']>('all')
   const [reading, setReading] = useState(false)
+  const cutoff = useHistoryCutoff()
+  const { chatsMaxAgeDays } = useSbPrefs()
+  const [showEarlier, setShowEarlier] = useState(false)
+  useEffect(() => setShowEarlier(false), [chatsMaxAgeDays])
   const requests = useMemo(() => inboxRequests(sessions), [sessions])
   const done = useMemo(() => tasks.filter(doneForReview), [tasks])
   const closed = useStore(s => s.closedEscalations)
@@ -213,9 +234,22 @@ export function InboxView() {
   }, [sessions, requests, done, escalations])
   // Unread questions and permission requests first: someone is waiting.
   const urgent = (n: Notification) => !n.read && (n.kind === 'question' || n.kind === 'permission')
-  const list = useMemo(() => notifications.filter((n) => !shownAbove(n) && (
-    filter === 'all' || filter === 'error' && errorKinds.has(n.kind) || filter === 'result' && n.kind === 'done'
-  )).sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || b.at - a.at), [notifications, shownAbove, filter])
+  const { list, earlier } = useMemo(() => {
+    const fold = !!cutoff && !showEarlier
+    const bySession = fold ? new Map(sessions.map(s => [s.id, s])) : null
+    const byTask = fold ? new Map(tasks.map(t => [t.id, t])) : null
+    let earlier = 0
+    const list = notifications.filter(n => {
+      const matches = filter === 'all' || filter === 'error' && errorKinds.has(n.kind) || filter === 'result' && n.kind === 'done'
+      if (!matches || shownAbove(n)) return false
+      if (fold && n.read && n.at < cutoff && !needsAction(n, bySession?.get(n.sessionId ?? ''), byTask?.get(n.taskId ?? ''))) {
+        earlier++
+        return false
+      }
+      return true
+    }).sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || b.at - a.at)
+    return { list, earlier }
+  }, [notifications, shownAbove, filter, cutoff, showEarlier, sessions, tasks])
   const feedGroups = [
     { title: 'Ошибки и предупреждения', items: list.filter(n => errorKinds.has(n.kind)) },
     { title: 'Результаты', items: list.filter(n => n.kind === 'done') },
@@ -252,24 +286,32 @@ export function InboxView() {
       <div className="inbox-scroll"><div className="inbox-column">
       <div className="inbox-filters" role="group" aria-label="Фильтр входящих">
         {FILTERS.map(f => <button type="button" key={f.id} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>{f.label}</button>)}
+        {earlier > 0 && <button type="button" onClick={() => setShowEarlier(true)}>Показать более ранние · {earlier}</button>}
       </div>
       {showRecovery && <Interrupted />}
       <WaitingForYou sessions={sessions} waiting={visibleWaiting} done={visibleDone} escalations={visibleEscalations} count={showWaiting ? requests.count : 0} />
       {!loaded ? <Loading label="Загружаем уведомления…" /> : !hasContent ? (
         <div className="empty">
           <Inbox className="empty-icon" aria-hidden />
-          <h2>{{ all: 'Новых уведомлений нет', decision: 'Решений не требуется', result: 'Пока нет результатов', error: 'Ошибок нет' }[filter]}</h2>
-          {filter === 'all' ? <p>Здесь появятся вопросы агентов и результаты работы.</p> :
+          <h2>{earlier ? 'За выбранный период уведомлений нет' : { all: 'Новых уведомлений нет', decision: 'Решений не требуется', result: 'Пока нет результатов', error: 'Ошибок нет' }[filter]}</h2>
+          {earlier ? null : filter === 'all' ? <p>Здесь появятся вопросы агентов и результаты работы.</p> :
             <button type="button" className="btn btn-sm" onClick={() => setFilter('all')}>Все уведомления</button>}
         </div>
-      ) : feedGroups.map(group => group.items.length > 0 && (
-        <section key={group.title} className="inbox-feed"><h2>{group.title} <span className="count">{group.items.length}</span></h2><ul className="inbox-list">
-          {group.items.map((n) => <Item key={n.id} n={n} />)}
-        </ul></section>
-      ))}
+      ) : feedGroups.map(group => group.items.length > 0 && <Feed key={group.title} {...group} />)}
       </div></div>
     </div>
   )
+}
+
+function Feed({ title, items }: { title: string; items: Notification[] }) {
+  const [limit, setLimit] = useState(24)
+  return <section className="inbox-feed">
+    <h2>{title} <span className="count">{items.length}</span></h2>
+    <ul className="inbox-list">
+      {items.slice(0, limit).map(n => <Item key={n.id} n={n} />)}
+    </ul>
+    {limit < items.length && <MoreRows onMore={() => setLimit(n => n + 32)} />}
+  </section>
 }
 
 function Item({ n }: { n: Notification }) {

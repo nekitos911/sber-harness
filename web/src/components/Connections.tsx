@@ -8,8 +8,8 @@ import { loadSettings } from '../lib/agents'
 import { mcpAccessDisplay } from '../lib/mcpPresentation'
 import { useFeature } from '../store'
 import { Modal } from './ui/Dialog'
-import { Button, Disclosure, Input, Segmented, Select, Switch, Textarea } from './ui'
-import { useIntegrationsCheck } from './IntegrationStatus'
+import { Button, Disclosure, Input, Segmented, Switch, Textarea } from './ui'
+import { IntegrationSource, useIntegrationsCheck } from './IntegrationStatus'
 
 type Transport = 'http' | 'stdio'
 type Source = 'none' | 'value' | 'env'
@@ -38,7 +38,7 @@ type Editor = { kind: 'add' } | { kind: 'address' | 'auth'; server: Connection }
 
 type Exclusions = { off: string[]; set: (list: string[]) => void }
 type Role = 'tasks' | 'pr'
-const ROLE_LABEL = { tasks: 'OneWork', pr: 'SourceControl' }
+const ROLE_LABEL = { tasks: 'Трекер задач', pr: 'Репозиторий и пулл-реквесты' }
 const ROLE_TITLE: Record<string, string> = {
   reviewer: 'ревьюер', analyst: 'аналитик', researcher: 'исследователь', worker: 'исполнитель', coordinator: 'координатор',
 }
@@ -138,39 +138,50 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     const result = integration?.[role]
     const server = result?.server ? byName.get(result.server) : servers?.find((entry) => entry.roles?.includes(role))
     const id = role === 'tasks' ? 'set-tracker' : 'set-pr'
-    const state = checking === role ? 'Проверяется…'
-      : server?.enabled === false ? 'Подключение выключено'
-        : result?.checked ? (result.ok ? 'Проверено · ' + new Date(result.checkedAt ?? 0).toLocaleTimeString() : result.error ? 'Не отвечает' : 'Нет нужных инструментов')
-          : !enabled ? (role === 'tasks' ? 'Импорт выключен' : 'Пулл-реквесты выключены')
-            : server ? 'Не проверено' : 'Подключение не выбрано'
+    const source = result?.server || server?.name
+    const absent = !!servers && !server && !!source
+    const state = checking === role ? 'Проверяем…'
+      : server?.enabled === false ? 'Сервер выключен'
+      : absent ? 'Сервер не найден'
+      : !enabled ? (role === 'tasks' ? 'Импорт выключен' : 'Пулл-реквесты выключены')
+      : !server ? servers ? 'Не выбрано' : errors.list ? 'Нет данных' : 'Загружаем…'
+      : !result?.checked ? 'Не проверено'
+      : result.ok ? 'Доступен' : result.error ? 'Не отвечает' : 'Нет нужных инструментов'
     const verify = !!server && server.enabled
     const Icon = role === 'tasks' ? ListChecks : GitPullRequest
     return <article className="connection-integration" id={id}>
-      <div className="connection-row">
-        <div className="connection-copy">
-          <h3><Icon aria-hidden />{ROLE_LABEL[role]}</h3><p>{desc}</p>
-          <span className="connection-state" data-ready={result?.checked && result.ok || undefined} role="status">{state}</span>
-        </div>
-        {server ? <div className="connection-scopes">
+      <Disclosure className="connection-details" open={searching || !!open[role]} onToggle={(value) => reveal(role, value)}
+        summary={<span className="connection-copy">
+          <span className="integration-title"><Icon aria-hidden />{ROLE_LABEL[role]}</span>
+          <span className="connection-state" role="status"
+            data-ready={enabled && verify && result?.checked && result.ok || undefined}
+            data-issue={absent || (verify && result?.checked && !result.ok) || undefined}
+            data-tip={result?.checkedAt ? 'Проверено ' + new Date(result.checkedAt).toLocaleString() : undefined}>{state}</span>
+          <span className="integration-source">{source ? <>Источник · <code>{source}</code></> : 'Выберите источник'}</span>
+        </span>}
+        actions={<div className="connection-scopes">
           {verify && <Button size="sm" icon={<RefreshCw />} busy={checking === role} disabled={checking !== null} aria-label={'Проверить ' + ROLE_LABEL[role]} onClick={() => void recheck(role)}>Проверить</Button>}
-          {appAccess(server, role)}
-        </div> : <Button size="sm" onClick={() => reveal(role, !open[role])}>Настроить</Button>}
-      </div>
-      {errors[role] && <p className="field-error" role="alert">{errors[role]}</p>}
-      <Disclosure className="connection-details" summary={role === 'tasks' ? 'Сервер и импорт задач' : 'Сервер и создание PR'} open={searching || !!open[role]} onToggle={(value) => reveal(role, value)}>
+          {server && appAccess(server, role)}
+        </div>}>
         <div className="connection-options">
           {server?.health?.checkedAt && !result?.checked && <p className="set-note">Последняя проверка транспорта: {new Date(server.health.checkedAt).toLocaleString()}.</p>}
           {(result?.error || !!result?.missing.length) && <p className="field-error">{result.error || 'Сервер не предоставляет: ' + result.missing.join(', ')}</p>}
           {servers && <div className="connection-setting set-row">
-            <span><strong>Сервер MCP</strong></span>
-            <Select size="sm" label={'Сервер для ' + ROLE_LABEL[role]} placeholder="Выбрать сервер" value={result?.server ?? server?.name ?? ''}
-              disabled={pending.has(role)} onChange={(name) => changeServer(role, name)}
-              options={servers.map((entry) => ({ value: entry.name, label: (entry.agentName ?? entry.name) +
+            <span>
+              <span>Источник для всех проектов <SettingHelp label={ROLE_LABEL[role]}>
+                <p>{desc}</p><p>Выберите сервер MCP. Harness проверит его до смены подключения.</p>
+              </SettingHelp></span>
+              {!servers.some(entry => entry.name !== 'harness') && <small>Добавьте сервер в разделе «Инструменты».</small>}
+            </span>
+            <IntegrationSource key={result?.server || server?.name} kind={role} current={result?.server ?? server?.name ?? ''}
+              disabled={pending.has(role)} onApply={(name) => changeServer(role, name)}
+              options={servers.filter(entry => entry.name !== 'harness').map((entry) => ({ value: entry.name, disabled: !entry.enabled, label: (entry.agentName ?? entry.name) +
                 (entry.name.startsWith('user:') ? ' · GigaCode' : entry.conflict ? ' · Harness' : '') + (entry.enabled ? '' : ' · выключен') }))} />
           </div>}
           {settings}
         </div>
       </Disclosure>
+      {errors[role] && <p className="field-error" role="alert">{errors[role]}</p>}
     </article>
   }
 
@@ -178,8 +189,8 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     {scope !== 'agents' && <section className="settings-section connection-service" id="set-connections-services" data-search="OneWork SourceControl трекер задачи пулл-реквесты">
       <h2>Подключения приложения</h2>
       <div className="settings-service-list">
-        {service('tasks', 'Импорт задач и синхронизация статусов.', tasksEnabled, tasks)}
-        {service('pr', 'Диффы, ревью и слияние пулл-реквестов.', prEnabled, pr)}
+        {service('tasks', 'Загружает задачи на доску и обновляет их статусы.', tasksEnabled, tasks)}
+        {service('pr', 'Показывает изменения и комментарии. Позволяет создавать и вливать пулл-реквесты.', prEnabled, pr)}
       </div>
     </section>}
     {scope !== 'services' && <section className="settings-section connection-service" data-search="инструменты разработчика GigaCode подключения" id="set-mcp">

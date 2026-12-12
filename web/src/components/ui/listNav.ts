@@ -1,14 +1,21 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 
 /**
  * Keyboard model shared by listbox, menu and combobox lists: arrows/Home/End move over enabled items,
  * Enter picks, and typing a few letters jumps to the next item whose text starts with them (typeahead).
  */
 export function useListNav(texts: string[], disabled: (i: number) => boolean, onPick: (i: number) => void, start = 0) {
-  const [index, setActive] = useState(start)
+  const [{ index, pointer }, setPosition] = useState({ index: start, pointer: false })
+  const setActive = useCallback((i: number) => {
+    setPosition(prev => prev.index === i && !prev.pointer ? prev : { index: i, pointer: false })
+  }, [])
   const enabled = (i: number) => i >= 0 && i < texts.length && !disabled(i)
   // Results may shrink or become busy without another keypress.
   const active = enabled(index) ? index : start < 0 ? -1 : texts.findIndex((_, i) => !disabled(i))
+  // A partially visible row must stay under the pointer. Arrow keys still start from that row.
+  const hover = (i: number) => {
+    if (enabled(i) && (!pointer || index !== i)) setPosition({ index: i, pointer: true })
+  }
   const typed = useRef({ text: '', at: 0 })
 
   const step = (from: number, dir: 1 | -1) => {
@@ -52,7 +59,7 @@ export function useListNav(texts: string[], disabled: (i: number) => boolean, on
     }
   }
 
-  return { active, setActive, onKeyDown }
+  return { active, setActive, hover, revealIndex: pointer ? -1 : active, onKeyDown }
 }
 
 export function useActiveRow(id: string, active: number) {

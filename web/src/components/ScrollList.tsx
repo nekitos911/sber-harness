@@ -19,15 +19,19 @@ export function MoreRows({ onMore }: { onMore: () => void }) {
   return <button type="button" className="btn btn-ghost btn-sm scroll-more" ref={end} onClick={onMore}>Показать ещё</button>
 }
 
-export function ScrollList<T>({ items, render, search, size = 12 }: {
+export function ScrollList<T>({ items, render, search, size = 12, older }: {
   items: T[]
+  older?: (item: T) => boolean
   render: (item: T) => ReactNode
   search?: { label: string; text: (item: T) => string }
   size?: number
 }) {
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(Math.max(size, 24))
-  const { rows, total } = inspectorRows(items, limit, query, search?.text)
+  const [includeEarlier, setIncludeEarlier] = useState(false)
+  const recent = older && !query.trim() ? items.filter(item => !older(item)) : items
+  const hidden = items.length - recent.length
+  const { rows, total } = inspectorRows(includeEarlier ? items : recent, limit, query, search?.text)
   return <>
     {search && <label className="ov-search">
       <Search aria-hidden />
@@ -40,6 +44,8 @@ export function ScrollList<T>({ items, render, search, size = 12 }: {
       style={{ maxHeight: total > size ? 'min(' + Math.min(size * 36, 380) + 'px, 42vh)' : undefined }}>
       {rows.map(render)}
       {rows.length < total && <MoreRows onMore={() => setLimit(n => n + 32)} />}
-    </div> : <p className="muted" role="status">{items.length ? 'Совпадений нет.' : 'Записей пока нет.'}</p>}
+    </div> : !hidden && <p className="muted" role="status">{items.length ? 'Совпадений нет.' : 'Записей пока нет.'}</p>}
+    {hidden > 0 && <button type="button" className="btn btn-ghost btn-sm scroll-more" aria-expanded={includeEarlier}
+      onClick={() => setIncludeEarlier(!includeEarlier)}>{includeEarlier ? 'Свернуть историю' : `Показать более ранние · ${hidden}`}</button>}
   </>
 }

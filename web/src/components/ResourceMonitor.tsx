@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTerminal, X } from 'lucide-react'
-import { api } from '../api'
-import { getState, openScreen, openSession, setState, useStore } from '../store'
+import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTerminal, TriangleAlert, X } from 'lucide-react'
+import { api, errorText } from '../api'
+import { getState, openScreen, openSession, setState, useFeature, useStore } from '../store'
 import { basename } from '../lib/format'
 import type { RuntimeResources, ResourceUsage } from '../types'
 import './resource-monitor.css'
@@ -34,11 +34,11 @@ function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals:
     const rows = group.sessions.filter(row => chats.get(row.id)?.title?.toLowerCase().includes(search))
     return rows.length ? [{ ...group, sessions: rows }] : []
   })
-  if (!visible.length) return <p className="process-empty">{terminals ? 'Нет открытых терминалов' : 'Нет активных процессов в проектах'}</p>
-  return <>
+  if (!visible.length) return <p className="process-empty">{terminals ? 'Нет открытых терминалов' : 'В проектах нет запущенных процессов'}</p>
+  return <section className="process-tree" aria-label="Процессы по проектам">
     {(query || visible.length > 4 || visible.some(g => g.sessions.length > 5)) && <input className="input" type="search"
       aria-label="Поиск по процессам" placeholder="Проект, папка или чат" value={query} onChange={e => setQuery(e.target.value)} />}
-    <div className="process-row process-head"><span>Проект и рабочая копия</span>
+    <div className="process-row process-head"><span>Проект и процесс</span>
       {(['cpu', 'bytes'] as const).map(field => <button key={field} type="button" aria-pressed={field === sort}
         onClick={() => setSort(field)}>{field === sort && <ArrowDown />}{field === 'cpu' ? 'ЦП' : 'Память'}</button>)}
     </div>
@@ -49,7 +49,7 @@ function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals:
         const label = [g.project, name !== g.project && name].filter(Boolean).join(' / ') || 'Другая папка'
         return <details key={JSON.stringify([g.project, g.worktree])} open={!!search || visible.length <= 4}>
           <summary className="process-row" data-tip={g.worktree || label}>
-            <span><ChevronRight /><b className="ellipsis">{label}</b></span>{values(g)}
+            <span><ChevronRight aria-hidden /><b className="ellipsis">{label}</b></span>{values(g)}
           </summary>
           {g.sessions.map(row => {
             const chat = chats.get(row.id)
@@ -63,38 +63,63 @@ function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals:
         </details>
       })}
     </div>
-  </>
+  </section>
 }
 
-function Readings({ r, terminals, close }: { r: RuntimeResources | null; terminals: boolean; close: () => void }) {
+function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage | null }) {
+  const auto = useStore(s => s.settings?.orchestration?.memoryBudgetMiB === 0)
+  const waiting = useStore(s => s.executionBudget?.waitingForMemory ?? 0)
+  const parts = [['Harness', r.harness], ['Агенты', r.agents], ['Терминалы', r.terminals]] as const
+  const sum = parts.some(([, item]) => item.bytes == null) ? null : parts.reduce((total, [, item]) => total + item.bytes!, 0)
+  // У старого сервера нет поля, а явный null означает, что замер недоступен.
+  const used = r.memoryUsedBytes === undefined ? sum : r.memoryUsedBytes
+  const limit = r.memoryBudgetBytes
+  const exceeded = r.memoryBudgetExceeded || (limit != null && limit > 0 && used != null && used >= limit)
+  const scale = limit || r.totalBytes
+  const ratio = scale > 0 && used != null ? Math.min(1, used / scale) : 0
+  return <section className="resource-budget" aria-label="Память Harness">
+    <div className="resource-memory">
+      <strong>{limit ? 'Бюджет памяти' : 'Доля ОЗУ компьютера'}</strong>
+      <span><strong>{ram(used)}</strong> из {ram(scale || null)}{!!limit && auto && <small> · авто</small>}</span>
+    </div>
+    <div className="process-totals">{parts.map(([label, row]) => <span key={label} data-tip={'ЦП · ' + cpu(row.cpu)}>
+      <span>{label}</span><b>{ram(row.bytes)}</b>
+    </span>)}</div>
+    <div className="process-track" aria-hidden="true">
+      {sum ? parts.map(([label, row]) => <i key={label} style={{ width: (100 * ratio * (row.bytes ?? 0) / sum) + '%' }} />)
+        : <i style={{ width: (100 * ratio) + '%' }} />}
+    </div>
+    {!!limit && used != null && <span className="resource-remainder">
+      {used > limit ? `Сверх бюджета · ${ram(used - limit)}` : `Остаток бюджета · ${ram(limit - used)}`}
+    </span>}
+    {(exceeded || waiting > 0) && <div className="resource-pressure" role="status">
+      <TriangleAlert aria-hidden /><span>{exceeded ? 'Бюджет памяти исчерпан.' : 'Не хватает свободной памяти.'}
+        {' '}Новые запуски будут ждать. Активные процессы продолжают работу.</span>
+    </div>}
+    {used == null && <small className="muted">Полный замер памяти пока недоступен.</small>}
+    <div className="resource-system">
+      <span>На компьютере свободно {ram(r.freeBytes)}{!!limit && <> из {ram(r.totalBytes)}</>}</span>
+      {desktop !== undefined && <span>Окно приложения · {ram(desktop?.bytes ?? null)} вне бюджета</span>}
+    </div>
+  </section>
+}
+
+function Readings({ r, desktop, terminals, close }: { r: RuntimeResources; desktop?: ResourceUsage | null; terminals: boolean; close: () => void }) {
   const budget = useStore(s => s.executionBudget)
   const settings = useStore(s => s.settings?.orchestration)
-  const used = budget?.usedSlots ?? r?.workers.used
-  const limit = r?.workers.limit ?? settings?.maxActiveWorkers
-  const queued = budget?.executionQueued ?? r?.executionQueued
-  const parts = [['Harness', r?.harness], ['Агенты', r?.agents], ['Терминалы', r?.terminals]] as const
-  const accounted = parts.reduce((total, [, value]) => total + (value?.bytes ?? 0), 0)
+  const used = budget?.usedSlots ?? r.workers.used
+  const limit = r.workers.limit ?? settings?.maxActiveWorkers
+  const queued = budget?.executionQueued ?? r.executionQueued
   return <>
-    {!terminals && <>
-      <div className="resource-memory"><strong>Память</strong>
-        <span data-tip="Память процессов Harness и агентов, всего на компьютере">
-          <strong>{accounted ? ram(accounted) : '—'}</strong> / {ram(r?.totalBytes ?? null)}
-        </span>
-      </div>
-      <div className="process-totals">{parts.map(([label, row]) => <span key={label} data-tip={'ЦП · ' + cpu(row?.cpu ?? null)}>
-        <span>{label}</span><b>{ram(row?.bytes ?? null)}</b>
-      </span>)}</div>
-      <div className="process-track" aria-hidden>{parts.map(([label, row]) => <i key={label}
-        style={{ width: (r?.totalBytes ? Math.min(100, 100 * (row?.bytes ?? 0) / r.totalBytes) : 0) + '%' }} />)}</div>
-      <small className="muted">{r ? 'Свободно на компьютере ' + ram(r.freeBytes) : 'Получаем данные системы…'}</small>
-    </>}
-    {r && <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} />}
+    {!terminals && <Memory r={r} desktop={desktop} />}
+    <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} />
     {!terminals && <details className="process-limits">
-      <summary><ChevronRight />Занято мест {used ?? '—'}{limit != null && ' из ' + limit} · ждут запуска {queued ?? '—'}</summary>
+      <summary><ChevronRight aria-hidden />Занято мест {used ?? '—'}{limit != null && ' из ' + limit} · в очереди {queued ?? '—'}</summary>
+      {!!r.memoryBudgetBytes && <p>Бюджет ограничивает новые запуски. Уже запущенные процессы могут превысить его.</p>}
       <dl>
-        <dt>Сборки и тесты</dt><dd>{budget?.activeBuilds ?? r?.checks.used ?? '—'} из {r?.checks.limit ?? settings?.maxConcurrentChecks ?? '—'}</dd>
-        {!!r?.waiting && <><dt>В плане</dt><dd>{r.waiting}</dd></>}
-        {r?.acp.map(a => <div key={a.provider} className="resource-acp"><dt>ACP · {a.provider}</dt><dd>{a.loaded} из {a.limit} · в резерве {a.warm}</dd></div>)}
+        <dt>Сборки и тесты</dt><dd>{budget?.activeBuilds ?? r.checks.used} из {r.checks.limit ?? settings?.maxConcurrentChecks ?? '—'}</dd>
+        {!!r.waiting && <><dt>В плане</dt><dd>{r.waiting}</dd></>}
+        {r.acp.map(a => <div key={a.provider} className="resource-acp"><dt>ACP · {a.provider}</dt><dd>{a.loaded} из {a.limit} · в резерве {a.warm}</dd></div>)}
       </dl>
     </details>}
   </>
@@ -105,7 +130,28 @@ export function ResourceMonitor() {
   const [open, setOpen] = useState(false)
   const [terminals, setTerminals] = useState(false)
   const [refresh, setRefresh] = useState(0)
-  const [data, setData] = useState<RuntimeResources | null>(null)
+  const [sample, setSample] = useState<{ data: RuntimeResources; desktop?: ResourceUsage | null } | null>(null)
+  const data = sample?.data
+  const canReclaim = useFeature('memory-reclaim')
+  const connected = useStore(s => s.conn === 'open')
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [failure, setFailure] = useState('')
+  async function reclaim() {
+    if (busy || !connected || !canReclaim) return
+    setBusy(true)
+    setNotice('')
+    setFailure('')
+    try {
+      const { releasedConnections, releasedTranscripts } = await api<{ releasedConnections: number; releasedTranscripts: number }>(
+        'POST', '/runtime/reclaim-memory', {})
+      setNotice(!releasedConnections && !releasedTranscripts ? 'Сейчас нечего выгружать'
+        : `Подключений на закрытие: ${releasedConnections}. Историй выгружено: ${releasedTranscripts}. Замер может обновиться с задержкой.`)
+      setRefresh(n => n + 1)
+    } catch (e) {
+      setFailure(errorText(e))
+    } finally { setBusy(false) }
+  }
   const [measured, setMeasured] = useState('')
   const [failed, setFailed] = useState(false)
   useEffect(() => {
@@ -116,14 +162,13 @@ export function ResourceMonitor() {
       try {
         const next = await api<RuntimeResources>('GET', '/runtime/resources', undefined, { signal: request.signal })
         const desktop = getState().desktop
-        if (desktop && !request.signal.aborted) {
-          const own = await desktop.resourceMetrics?.(next.accounted).catch(() => null)
-          next.harness = {
-            bytes: own?.bytes != null && next.harness.bytes != null ? next.harness.bytes + own.bytes : null,
-            cpu: own?.cpu != null && next.harness.cpu != null ? next.harness.cpu + own.cpu : null,
-          }
+        if (request.signal.aborted) return
+        const own = await desktop?.resourceMetrics?.(next.accounted).catch(() => null)
+        if (!request.signal.aborted) {
+          setSample({ data: next, desktop: own })
+          setMeasured(new Date().toLocaleTimeString('ru-RU'))
+          setFailed(false)
         }
-        if (!request.signal.aborted) { setData(next); setMeasured(new Date().toLocaleTimeString('ru-RU')); setFailed(false) }
       } catch {
         if (!request.signal.aborted) { setFailed(true) }
       } finally {
@@ -133,7 +178,7 @@ export function ResourceMonitor() {
     void read()
     return () => { request.abort(); clearTimeout(timer) }
   }, [open, refresh])
-  const close = () => setOpen(false)
+  const close = () => { setOpen(false); setNotice(''); setFailure('') }
   return <>
     <button ref={anchor} type="button" className="sb-mcp end resource-trigger" aria-label="Ресурсы" data-tip={open ? undefined : 'Ресурсы компьютера и Harness'}
       aria-expanded={open} aria-haspopup="dialog" onClick={() => open ? close() : setOpen(true)}><Activity aria-hidden /><span>Ресурсы</span></button>
@@ -146,11 +191,26 @@ export function ResourceMonitor() {
         <button type="button" className="icon-btn" aria-label="Обновить" data-tip={measured ? 'Обновлено в ' + measured : 'Обновить'} onClick={() => setRefresh(n => n + 1)}><RefreshCw /></button>
         <button type="button" className="icon-btn" aria-label="Закрыть" onClick={() => { close(); anchor.current?.focus() }}><X /></button>
       </div>
-      {open && <Readings r={data} terminals={terminals} close={close} />}
-      {failed && <small role="status">Данные не обновились. Следующая попытка через 4 с.</small>}
-      <div className="sb-status-actions"><Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => {
-        close(); setState({ settingsCategory: 'Субагенты', settingsModelAgent: null }); openScreen('settings')
-      }}>Настроить нагрузку</Button></div>
+      <div className="resource-body">
+        {failed && <p className="resource-pressure" role="status">Данные не обновились. Следующая попытка через 4 с.</p>}
+        {!data && !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
+        {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} close={close} />}
+      </div>
+      <footer className="resource-actions">
+        {notice && <p role="status">{notice}</p>}
+        {failure && <p role="alert">{failure}</p>}
+        <div>
+          <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => {
+            close()
+            setState({ settingsCategory: 'Субагенты', settingsModelAgent: null })
+            openScreen('settings')
+          }}>Настроить нагрузку</Button>
+          {canReclaim && <Button size="sm" disabled={!connected} busy={busy} onClick={() => void reclaim()}
+            tip="Выгрузить неактивные истории и закрыть простаивающие подключения. Активные процессы продолжат работу.">
+            Освободить память
+          </Button>}
+        </div>
+      </footer>
     </Popover>
   </>
 }

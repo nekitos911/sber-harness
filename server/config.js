@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { executionLimits } from './execution-admission.js';
+import { executionLimits, validMemoryBudget } from './execution-admission.js';
 
 export const CODE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -112,7 +112,8 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.recovery = { autoResume: false, message: 'Был перезапуск, твой предыдущий ход прервался. Продолжи с того места, где остановился — сначала проверь текущее состояние рабочего дерева.', ...cfg.recovery };
   cfg.orchestration = { workerMayCommit: false, reviewMode: 'builtin', subagents: 'harness', subagentRetention: 'archive', maxSubagentDepth: 1,
     defaultAutonomy: 'independent', strategy: 'adaptive', depthPreference: 'auto', reviewPreference: 'auto', maxActiveWorkers: limits.global,
-    maxWorkersPerTask: limits.task, maxConcurrentChecks: limits.checks, minFreeMemoryMiB: 0, ...cfg.orchestration };
+    maxWorkersPerTask: limits.task, maxConcurrentChecks: limits.checks, minFreeMemoryMiB: 0, memoryBudgetMiB: 0, ...cfg.orchestration };
+  if (!validMemoryBudget(cfg.orchestration.memoryBudgetMiB)) throw new Error('orchestration.memoryBudgetMiB: 0 (авто) или целое число 512–262144 МиБ');
   cfg.orchestration.review = { grade: 'review', maxRounds: 2, agent: null, ...cfg.orchestration.review };
   cfg.board = {
     columns: [

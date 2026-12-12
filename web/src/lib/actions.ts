@@ -32,7 +32,7 @@ function startChat(where: Where, fn: (activate: () => boolean, jobId: string) =>
   return request
 }
 
-type ChatChoice = { agent: string; model?: string; onCreated?: () => void }
+type ChatChoice = { agent: string; model?: string; onCreated?: (session: Session) => void }
 
 /** Quick choices apply only to this session. */
 export function newChat(where: Where = {}, prompt?: string, choice?: ChatChoice) {
@@ -53,7 +53,7 @@ async function createChat(where: Where, activate: () => boolean, jobId: string, 
   }, { jobId })
   if (s) {
     adoptSession(s, activate())
-    choice?.onCreated?.()
+    choice?.onCreated?.(s)
   }
 }
 

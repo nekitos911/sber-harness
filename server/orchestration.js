@@ -46,6 +46,7 @@ import { createDelegatedApprovals } from './orchestration-approvals.js';
 import { createTaskPorts, portDigest } from './orchestration-ports.js';
 import { createAgentMail, clipResult, mailId, mailClosed } from './orchestration-mail.js';
 import { sharesActivity, workerActivity } from './orchestration-activity.js';
+import { createWorkerSupervision } from './worker-supervision.js';
 import { createContextInspection } from './orchestration-context.js';
 
 export { NO_SUBAGENTS, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from './agent-instructions.js';
@@ -704,7 +705,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const resources = made ? workerMcp(cwd) : initialMcp;
         s = await sessions.create({
           kind: 'chat', agent, cwd, workspaceId: ws?.id, title, role: 'worker', profile: o.agentProfile,
-          parentId: caller?.id ?? null, taskId: task?.id ?? null, model, modelGrade: pick.grade,
+          parentId: caller?.id ?? null, taskId: task?.id ?? null, model, modelGrade: pick.grade, autonomy: o.autonomy,
           ...(userModel ? { userModelOverride: model } : {}),
           adaptiveModel: !o.model || !!o.plan || Object.hasOwn(config.agents[agent]?.settings?.agents?.modelGrades || {}, o.model),
           ...(policy.mode ? { approvalMode: policy.mode } : {}), branch, inWorktree, includeDirs, autoIncludeDirs: !o.scopedTree, atRoot: o.atRoot === true, repoHints: o.repoHints,
@@ -1751,6 +1752,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants,
   });
 
+  sessions.hooks.workerProgress = createWorkerSupervision({
+    sessions, teamMembership, teamMayMessage, mailMetadata, queueAgentMail, toolAllowed, releaseCall,
+  });
+
   const { inspectContext, inspectFacilities } = createContextInspection({
     config, sessions, tasks, routing, mcp, native, db, findWs, gitCfg, isActive,
     conflictOwner, boundTask, planView, loadProfile, profileChoices, teamMembership, planTeam, descendants, toolAllowed,
@@ -1808,7 +1813,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   /** Common parent folder of the given absolute paths (null when there is none, e.g. different drives). */
 
   /** "Take into work" for a parent task: a coordinator that starts one worker per subtask/repository. */
-  async function startCoordinator(task, { agent, notes, approvalMode, model, initial, nativeStart }) {
+  async function startCoordinator(task, { agent, notes, approvalMode, autonomy, model, initial, nativeStart }) {
     agent = agent || config.defaultAgent;
     sessions.resolveAgent(agent);
     promptTemplate(agent);
@@ -1818,7 +1823,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     let cwd = root && fs.existsSync(root) ? root : !subs.length && findWs(task.workspaceId)?.path || commonDir(wsPaths.length > 1 ? wsPaths : wsPaths.map((p) => path.dirname(p)));
     if (cwd && !fs.existsSync(cwd)) cwd = null;
     const run = (async () => {
-      const s = await sessions.create({ kind: 'chat', agent, cwd: cwd ?? undefined, title: `${tasks.key(task)}: ${task.title}`, role: 'coordinator', taskId: task.id, approvalMode, model, userModelOverride: model, includeDirs: initial?.includeDirs, ...(nativeStart ? { workflow: { harness: true, intent: 'implement-description' } } : {}) });
+      const s = await sessions.create({ kind: 'chat', agent, cwd: cwd ?? undefined, title: `${tasks.key(task)}: ${task.title}`, role: 'coordinator', taskId: task.id, approvalMode, autonomy, model, userModelOverride: model, includeDirs: initial?.includeDirs, ...(nativeStart ? { workflow: { harness: true, intent: 'implement-description' } } : {}) });
       const preference = config.orchestration?.strategy ?? 'adaptive';
       const executionMode = approvalMode === 'plan' || preference === 'plan' ? 'plan' : preference === 'solo' ? 'solo' : 'team';
       const remaining = subs.filter(t => t.status !== 'done');
@@ -3584,7 +3589,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const base = task?.targets?.[0] || projectSettings?.baseFor(w.workspaceId) || config.git.defaultBase;
     const state = w.stopping ? 'stopping' : w.status === 'stopped' ? 'stopped' : w.stalled ? 'stalled' :
       w.waitingFor ? `waiting_${w.waitingFor}` : w.lastEventKind || w.phase || w.status;
-    const out = { id: w.id, status: w.status, awaitedBy: w.awaitedBy, state, title: w.title, cwd: w.cwd, branch: w.branch,
+    const out = { id: w.id, turn: w.turnCount, status: w.status, awaitedBy: w.awaitedBy, state, title: w.title, cwd: w.cwd, branch: w.branch,
       waitingFor: w.waitingFor ?? null, report: w.report ?? null, updatedAt: w.lastActivityAt };
     if ((!caller || sharesActivity(caller)) && sharesActivity(w) && (!w.plan || teamMembership(w))) {
       Object.assign(out, workerActivity(w, store));
@@ -3594,6 +3599,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (w.plan) {
       const { planId, nodeId, attemptId, revision } = w.plan;
       out.plan = { planId, nodeId, attemptId, revision };
+      out.planRevision = teamMembership(w)?.plan.revision;
     }
     if (await git.isRepo(w.cwd)) {
       const st = await git.status(w.cwd).catch(() => null);
@@ -4280,9 +4286,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'worker_stop',
       description: 'Stop one of your workers (its running turn; a persistent worker keeps its chat). The harness still answers whatever the turn had already asked in its name (your question, a permission card), so nothing is left waiting.',
-      inputSchema: obj({ session_id: str('worker session id') }, ['session_id']),
+      inputSchema: obj({ session_id: str('worker session id'),
+        expected_turn: { type: 'number', description: 'turn returned by worker_inspect, required for supervision' },
+        plan_revision: { type: 'number', description: 'current plan revision for a managed worker' } }, ['session_id']),
       run: (a, c) => {
         const w = ownDescendant(c, a.session_id);
+        const supervising = c && (routedCoordinator(c) || nativeLead(c) || c.workRoute?.executionMode === 'team');
+        if (supervising || a.expected_turn != null || a.plan_revision != null) {
+          if (!c || w.parentId !== c.id || w.role !== 'worker' || !sharesActivity(w) || !sharesActivity(c) ||
+              mailClosed(c) || c.report || c.interrupted || c.acpRecovery) fail(403, 'Остановить можно только своего действующего исполнителя');
+          const member = teamMembership(w);
+          if (a.expected_turn !== w.turnCount || w.report || w.interrupted || w.acpRecovery ||
+              (w.plan && (!member?.node || member.plan !== teamMembership(c)?.plan || !teamMayMessage(w, member))) ||
+              a.plan_revision !== member?.plan.revision) fail(409, 'Поручение изменилось. Сверьте ход и план исполнителя.');
+        }
         if ((!sessions.isRunning(w.id) || w.status === 'stopped') && w.waitingFor !== 'answer') return { stopped: false, status: 'stop_unknown', sessionStatus: w.status };
         sessions.stop(w.id);
         return { stopped: true };
@@ -5111,29 +5128,30 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
      * projects folder; else a HIGH-confidence suggestion; else the projects folder (never a low-confidence guess); with
      * no projects folder the only repository. A parent of subtasks is coordinated as before.
      */
-    async start(taskId, { agent, notes, workspaceId, location, approvalMode, model, initial, nativeStart = true } = {}) {
+    async start(taskId, { agent, notes, workspaceId, location, approvalMode, autonomy, model, initial, nativeStart = true } = {}) {
       const task = tasks.get(taskId);
       nativeStart = nativeStart && config.agents[agent || config.defaultAgent]?.launcher === 'gigacode';
       const existing = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
       if (existing && !existing.archived) return { ...existing, jumped: true };
       return claimStart(task, async () => {
-        if (config.orchestration?.strategy === 'plan' || approvalMode === 'plan' || db.tasks.some((t) => t.parentId === task.id && !t.hidden)) return startCoordinator(task, { agent, notes, approvalMode, model, initial, nativeStart });
+        if (config.orchestration?.strategy === 'plan' || approvalMode === 'plan' || db.tasks.some((t) => t.parentId === task.id && !t.hidden)) return startCoordinator(task, { agent, notes, approvalMode, autonomy, model, initial, nativeStart });
         if (workspaceId && !findWs(workspaceId)) fail(404, `рабочая папка ${workspaceId} не найдена`);
         const explicit = findWs(workspaceId) || findWs(task.workspaceId);
         const sure = task.suggestedWorkspace?.confidence === 'high' ? findWs(task.suggestedWorkspace.id) : null;
         const ws = location === 'root' ? null : explicit || sure;
         const a = agent || config.defaultAgent;
-        if (ws) return launchWorker(task, { agent: a, workspaceId: ws.id, worktree: ws.isGit ? 'new' : 'current', notes, approvalMode, model, userModelOverride: model, initial, nativeStart }, null);
+        const launch = { agent: a, notes, approvalMode, autonomy, model, userModelOverride: model, initial, nativeStart };
+        if (ws) return launchWorker(task, { ...launch, workspaceId: ws.id, worktree: ws.isGit ? 'new' : 'current' }, null);
         const root = db.workspaces.find((w) => w.kind === 'root');
         if (!root) {
           const repos = db.workspaces.filter((w) => !w.kind);
-          if (location !== 'root' && repos.length === 1) return launchWorker(task, { agent: a, workspaceId: repos[0].id, worktree: repos[0].isGit ? 'new' : 'current', notes, approvalMode, model, userModelOverride: model, initial, nativeStart }, null);
+          if (location !== 'root' && repos.length === 1) return launchWorker(task, { ...launch, workspaceId: repos[0].id, worktree: repos[0].isGit ? 'new' : 'current' }, null);
           fail(400, 'нет папки проектов (workspaces.root) — выберите репозиторий для задачи');
         }
         tasks.update(task.id, { location: 'root' }, 'harness');
         // the paths the task names, looked up in every repository: the agent starts in the right service
         const repoHints = await codeHints(`${task.title}\n${task.description || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []);
-        const started = await launchWorker(task, { agent: a, cwd: root.path, worktree: 'current', atRoot: true, notes, approvalMode, model, userModelOverride: model, repoHints, initial, nativeStart }, null);
+        const started = await launchWorker(task, { ...launch, cwd: root.path, worktree: 'current', atRoot: true, repoHints }, null);
         if (repoHints.length && started?.id) sessions.note(started.id, hintsLine(repoHints)); // the person sees the same hint
         return started;
       }, true);

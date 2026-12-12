@@ -1,8 +1,8 @@
 import { REQUEST_PLACEHOLDER, useComposerSuggest } from '../components/chat/Suggest'
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useTextareaHeight } from '../lib/useTextareaHeight'
 import { RequestStarters } from '../components/RequestStarters'
-import { ArrowUp, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, SlidersHorizontal, Wrench } from 'lucide-react'
+import { ArrowUp, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, Wrench } from 'lucide-react'
 import { api, errorText } from '../api'
 import { openDialog, openScreen, openSession, openWorktree, showPanel, toast, useFeature, useStore } from '../store'
 import { adoptSession, sessionActionKey } from '../lib/actions'
@@ -11,10 +11,11 @@ import { loadDraft, saveDraft } from '../lib/draft'
 import { ago, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
-import { approvalOption } from '../components/AgentModes'
+import { approvalOption, questionModes, questionOptions } from '../components/AgentModes'
 import { FULL_ACCESS, modeShort, useSettings } from '../lib/agents'
 import { useNow } from '../lib/useNow'
-import { listedChat } from '../lib/pending'
+import { useHistoryCutoff } from '../components/WorkspaceParams'
+import { listedChat, questionsForMe } from '../lib/pending'
 import { resultLabel } from '../lib/agentsBoard'
 import type { Session, Settings, Task } from '../types'
 import { StatusIcon } from '../components/bits'
@@ -23,46 +24,8 @@ import { Select } from '../components/ui'
 import { ModelPicker } from '../components/pickers/ModelPicker'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
-import { TargetsLine } from '../components/ReleaseTargets'
 import { SetupView, useSetupNeeded } from './SetupView'
-import { loadWorktrees } from '../ws'
 
-const REF = /https?:\/\/\S+|[A-Z][A-Z0-9_]+-\d+/
-const fill = (tpl: string, v: Record<string, string>) => tpl.replace(/\{(\w+)\}/g, (m, k: string) => (k in v ? v[k] : m))
-
-/**
- * What the agent will get, as the server builds it: a task link/key → the agent's task template («/full-task {taskUrl}{notes}»),
- * anything else → its free-text template. With `handoff-dry-run` the server says it itself (POST /handoff dryRun).
- */
-function usePromptPreview(input: string, notes: string, agentId: string, targets: string[], workspaceId?: string) {
-  const settings = useSettings()
-  const dryRun = useFeature('handoff-dry-run')
-  const [server, setServer] = useState<string | null>(null)
-  const text = input.trim()
-  useEffect(() => {
-    setServer(null)
-    if (!dryRun || !text) return
-    let live = true
-    const t = window.setTimeout(() => {
-      api<{ prompt?: string }>('POST', '/handoff', { dryRun: true, input: text, notes: notes.trim() || undefined, agent: agentId || undefined, workspaceId, ...(targets.length ? { targets } : {}) })
-        .then((r) => { if (live && r?.prompt) setServer(r.prompt) }, () => undefined)
-    }, 300)
-    return () => { live = false; window.clearTimeout(t) }
-  }, [dryRun, text, notes, agentId, workspaceId, targets.join('|')]) // eslint-disable-line react-hooks/exhaustive-deps
-  if (!text) return ''
-  if (dryRun) return server ?? ''
-  const conf = settings?.agents[agentId] as ({ taskPromptTemplate?: string | null; freePromptTemplate?: string | null } | undefined)
-  const ref = text.match(REF)?.[0]
-  const rest = [ref ? text.replace(ref, '').trim() : '', notes.trim()].filter(Boolean).join(' ')
-  if (ref && conf?.taskPromptTemplate) return fill(conf.taskPromptTemplate, { taskUrl: ref, key: ref, title: '', notes: rest ? ` ${rest}` : '' }).trim()
-  const free = conf?.freePromptTemplate ?? '{text}{notes}' // the server says the agent's default (settings)
-  return fill(free, { text, notes: notes.trim() ? ` ${notes.trim()}` : '' }).trim()
-}
-
-/**
- * «Главная»: hand a task to the agent the way the CLI does it (/full-task <link> in the projects folder: the agent picks
- * the repository itself), and see what the agents are doing now.
- */
 export function HomeView() {
   // a fresh install: the first-run setup stands in for «Главная» until it is done or skipped
   const setup = useSetupNeeded()
@@ -77,10 +40,7 @@ export function HomeView() {
   )
 }
 
-type HomeMode = 'auto' | 'chat' | 'task'
-
 function Handoff() {
-  const [kind, setKind] = useState<HomeMode>(() => loadDraft<HomeMode>('home:mode') ?? 'auto')
   const inputKey = 'home:request'
   const [legacyKey] = useState(() => loadDraft('home:kind') === 'chat' && loadDraft('home:chat') ? 'home:chat' : 'home:input')
   const agents = useStore((s) => s.agents)
@@ -90,30 +50,28 @@ function Handoff() {
   const repos = workspaces.filter((w) => !w.kind)
   // where the agent starts: the projects folder; without one (not everyone keeps all projects in one), a project
   const [projectId, setProjectId] = useState(() => loadDraft<string>(`${inputKey}:project`) ?? loadDraft<string>(`${legacyKey}:project`))
-  const [worktree, setWorktree] = useState('')
-  const chooseProject = (id: string) => { setProjectId(id); setWorktree(''); saveDraft(`${inputKey}:project`, id) }
-  const where = workspaces.find((w) => w.id === projectId) ?? root ?? (repos.length === 1 ? repos[0] : undefined)
-  const task = kind === 'task' || (kind === 'auto' && !!where)
-  const treeProject = kind === 'chat' && where?.isGit ? where.id : undefined
-  const worktrees = useStore((s) => treeProject ? s.worktrees[treeProject] : undefined)
-  useEffect(() => { if (treeProject) void loadWorktrees(treeProject) }, [treeProject])
-  const cwd = worktrees?.find((w) => w.path === worktree)?.path ?? where?.path
+  const where = repos.find(w => w.id === projectId) ?? root ?? (repos.length === 1 ? repos[0] : undefined)
+  const cwd = where?.path
   const workspaceId = where?.kind === 'root' ? undefined : where?.id
-  const handoffOn = useFeature('handoff')
-  const enabled = agents.filter((a) => a.enabled)
-  // the explicit choice, else the default agent (the agents list may arrive after the first render)
-  const [picked, setAgentId] = useState<string | null>(null)
-  const agentId = picked ?? (enabled.find((a) => a.id === defaultAgent) ?? enabled[0])?.id ?? ''
-  const agent = agents.find((a) => a.id === agentId)
+  const handoff = useFeature('handoff') && !!where
+  const canChooseAutonomy = useFeature('launch-autonomy')
+  const [autonomy, setAutonomy] = useState<Session['autonomy']>()
+  const defaultAutonomy = useSettings()?.orchestration?.defaultAutonomy
+  const questionMode = autonomy ?? defaultAutonomy ?? 'independent'
+  const { Icon: QuestionIcon, label: questionLabel, hint: questionHint } = questionModes[questionMode]
+  const agent = agents.find(a => a.enabled && a.id === defaultAgent) ?? agents.find(a => a.enabled)
+  const agentId = agent?.id ?? ''
   const [model, setModel] = useState<string | null>(null)
   const [mode, setMode] = useState<string | null>(null)
   const [input, setInput] = useState(() => loadDraft<string>(inputKey) ?? loadDraft<string>(legacyKey) ?? loadDraft<string>('home:chat') ?? '')
-  const [notes, setNotes] = useState(() => loadDraft<string>('home:notes') ?? '')
-  const [optionsOpen, setOptionsOpen] = useState(() => !!notes)
+  const [savedNote, setSavedNote] = useState(() => {
+    const note = loadDraft<string>('home:notes')
+    return typeof note === 'string' && note.trim() ? note : ''
+  })
   const request = useRef<{ key: string; id: string } | null>(null)
   const actionKey = `handoff:${inputKey}`
   const currentAction = useActionJob(actionKey)
-  const scopedAction = useActionJob(task && handoffOn ? `home-handoff:${where?.id ?? ''}` : sessionActionKey('chat', { cwd }))
+  const scopedAction = useActionJob(handoff ? `home-handoff:${where.id}` : sessionActionKey('chat', { cwd }))
   const action = currentAction ?? scopedAction
   const job = !!action && !action.error
   const step = action?.step
@@ -121,12 +79,22 @@ function Handoff() {
   const [picking, setPicking] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   useTextareaHeight(box, input, 260)
-  const [targets, setTargets] = useState<string[]>([]) // «Куда»: empty until the text or the person sets it (then sent as is)
-  const preview = usePromptPreview(task && optionsOpen ? input : '', notes, agentId, targets, workspaceId)
-  const [previewOpen, setPreviewOpen] = useState(false)
+  const chooseProject = (id: string) => {
+    setProjectId(id)
+    saveDraft(`${inputKey}:project`, id)
+  }
 
+  // Keep an explicit empty draft so a previously sent legacy input cannot reappear.
   const edit = (v: string) => { setInput(v); saveDraft(inputKey, v); setError(null) }
   const [caret, setCaret] = useState(0)
+  const restoreNote = () => {
+    const next = input.trim() ? `${input}\n\n${savedNote}` : savedNote
+    edit(next)
+    if (loadDraft(inputKey) === next) saveDraft('home:notes', null)
+    setSavedNote('')
+    setCaret(next.length)
+    requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(next.length, next.length) })
+  }
   const suggest = useComposerSuggest({
     input: box, text: input, caret, cwd: cwd ?? '', agentId,
     onInsert: (start, end, value) => {
@@ -136,31 +104,29 @@ function Handoff() {
       requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(pos, pos) })
     },
   })
-  const editNotes = (v: string) => { setNotes(v); saveDraft('home:notes', v || null) }
   const effectiveMode = mode ?? agent?.approvalMode ?? null
 
-  const needsProject = !where && (task || repos.length > 1)
+  const needsProject = !where && repos.length > 1
   const go = async () => {
     const text = input.trim()
     if (!text || needsProject || !agentId || action) return
-    await runAction(actionKey, task ? 'Передаём задачу агенту' : 'Создаём чат', async (id) => {
+    await runAction(actionKey, handoff ? 'Передаём запрос агенту' : 'Создаём чат', async (id) => {
       setError(null)
-      const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined }
+      const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined,
+        ...(canChooseAutonomy && autonomy ? { autonomy } : {}) }
       // Same click retried after a lost response keeps its key. A subsequent intentional send must get a fresh result.
-      const key = JSON.stringify([text, notes, opts, targets, workspaceId])
+      const key = JSON.stringify([text, opts, where?.id])
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
-      const r = task && handoffOn
+      const r = handoff
         ? await api<{ session: Session; task: Task | null; jumped?: boolean; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
-          { input: text, requestId: request.current.id, notes: notes.trim() || undefined, ...opts, ...(targets.length ? { targets } : {}), workspaceId }, { jobId: id })
-        : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd, workspaceId: where?.id, prompt: [text, task && notes.trim()].filter(Boolean).join('\n\n'), ...opts }, { jobId: id }) }
+          { input: text, requestId: request.current.id, ...opts, workspaceId }, { jobId: id })
+        : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd, workspaceId: where?.id, prompt: text, ...opts }, { jobId: id }) }
       request.current = null
       if ('trackerError' in r && r.trackerError) toast(`Трекер не ответил (${r.trackerError}), агент запущен по тексту`, 'info')
       if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
       if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
-      setTargets([])
+      setAutonomy(undefined)
       edit('')
-      if (task) editNotes('')
-      setOptionsOpen(false)
       adoptSession(r.session)
     }, { inline: true, confirmOutcome: true, onError: setError })
   }
@@ -188,14 +154,17 @@ function Handoff() {
           {suggest.popover}
         </div>
         <div className="composer-bar handoff-bar">
-          <button type="button" className="icon-btn" aria-label="Параметры запуска" aria-expanded={optionsOpen} aria-controls="handoff-options"
-            data-tip="Параметры запуска" onClick={() => setOptionsOpen(!optionsOpen)}><SlidersHorizontal aria-hidden /></button>
           {agent && agent.approvalModes.length > 0 && <Select compactHints size="sm" label="Режим подтверждений"
             disabled={job} className={FULL_ACCESS.has(effectiveMode ?? '') ? 'mode-select mode-access' : 'mode-select'}
             value={effectiveMode ?? ''} display={modeShort(effectiveMode ?? '')} onChange={setMode}
             options={agent.approvalModes.map(m => approvalOption(m, agent.approvalModeLabels))} />}
+          {agent && canChooseAutonomy && <Select size="sm" label="Самостоятельность" disabled={job}
+            className={'composer-mode-icon' + (questionMode === 'no_questions' ? ' mode-access' : '')}
+            triggerIcon={<QuestionIcon aria-hidden />} placement="top-start" compactHints
+            description={`Новый чат · ${questionLabel}. ${questionHint} В существующем чате режим сохранится.`}
+            value={questionMode} options={questionOptions} onChange={setAutonomy} />}
           {(root || repos.length > 0) && (
-            <Select size="sm" label="Проект" disabled={!!action} placeholder="Выберите проект" value={where?.id ?? ''} onChange={chooseProject}
+            <Select size="sm" label="Проект" description={cwd ? `Рабочая папка · ${cwd}` : undefined} disabled={!!action} placeholder="Выберите проект" value={where?.id ?? ''} onChange={chooseProject}
               options={[...(root ? [{ value: root.id, label: 'Общая папка', hint: root.path }] : []), ...repos.map((w) => ({ value: w.id, label: w.name, hint: w.path }))]} />
           )}
           <span className="grow" />
@@ -207,29 +176,6 @@ function Handoff() {
             </button>
           </div>
         </div>
-        <div id="handoff-options" hidden={!optionsOpen}>
-          <div className="handoff-options">
-            {cwd && <span className="set-note">Рабочая папка · {cwd}</span>}
-            <div className="handoff-pickers">
-              <Select size="sm" label="Сценарий" disabled={job} value={kind} onChange={(v: HomeMode) => { setKind(v); saveDraft('home:mode', v) }}
-                options={[{ value: 'auto', label: 'Авто' }, { value: 'chat', label: 'Чат' }, { value: 'task', label: 'Задача' }]} />
-              <Select size="sm" label="Агент" disabled={job} value={agentId} onChange={(v) => { setAgentId(v); setModel(null); setMode(null) }}
-                options={enabled.map((a) => ({ value: a.id, label: a.label }))} />
-
-              {!!worktrees?.some(w => !w.main && !w.orphan) && <Select size="sm" label="Рабочее дерево" value={worktree} disabled={job} onChange={setWorktree}
-                options={[{ value: '', label: 'Основная папка' }, ...worktrees.filter(w => !w.main && !w.orphan).map(w => ({ value: w.path, label: w.meta?.label || w.branch || w.path }))]} />}
-            </div>
-            {task && <textarea className="textarea" rows={2} value={notes} disabled={!!job} placeholder="Заметка для агента" aria-label="Заметки"
-              onChange={(e) => editNotes(e.target.value)} onKeyDown={onKey} />}
-            {task && <TargetsLine targets={targets} onChange={setTargets} workspaceId={workspaceId} detectText={`${input} ${notes}`} />}
-            {preview && preview !== [input.trim(), notes.trim()].filter(Boolean).join(' ') && (
-              <button type="button" className="handoff-preview" aria-expanded={previewOpen} onClick={() => setPreviewOpen(!previewOpen)}>
-                <span className="handoff-preview-label">Будет отправлено:</span>
-                <span className="mono handoff-preview-text" data-open={previewOpen || undefined}>{preview}</span>
-              </button>
-            )}
-          </div>
-        </div>
       </div>
       {!input && !job && <RequestStarters choose={text => {
         edit(text)
@@ -238,16 +184,20 @@ function Handoff() {
           box.current?.setSelectionRange(text.length, text.length)
         })
       }} />}
+      {savedNote && <div className="handoff-note">
+        Сохранённая заметка не войдёт в запрос.
+        <button type="button" className="link-btn" disabled={!!action} onClick={restoreNote}>Вернуть в запрос</button>
+      </div>}
       {!agentId && <p className="handoff-note">Выберите доступного агента в настройках.
         <button type="button" className="link-btn" onClick={() => openScreen('settings')}>Настроить агента</button>
       </p>}
-      {needsProject && (repos.length ? (
+      {!where && (needsProject ? (
         <p className="handoff-note">Выберите проект или укажите папку, где лежат все проекты: тогда агент выберет его сам.
           <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}><FolderOpen />Общая папка…</button>
         </p>
       ) : (
         <p className="handoff-note handoff-warn">
-          Где ваши проекты? Откройте проект, в котором работать, или папку, где лежат все проекты.
+          Без проекта агент начнёт работу в отдельной папке чата.
           <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'workspace' })}><FolderOpen />Открыть проект…</button>
           <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}>Общая папка…</button>
         </p>
@@ -259,29 +209,38 @@ function Handoff() {
 }
 
 const WAIT = new Set<VisualState>(['waiting_answer', 'waiting_permission', 'auth', 'interrupted', 'stalled', 'error'])
-const RUN = new Set<VisualState>(['running', 'starting'])
-const DAY = 24 * 3600 * 1000
+const RUN = new Set<VisualState>(['running', 'starting', 'queued'])
+
+// A release clarification can arrive before turn 1, while the chat is still idle.
+function homeState(s: Session): VisualState {
+  const state = sessionVisualState(s)
+  return state === 'idle' && questionsForMe(s) ? 'waiting_answer' : state
+}
 
 /** «Сейчас»: the handed-off work in three calm groups, one line each. */
 function Now() {
   const interrupted = useStore(st => st.recovery?.sessions.length ?? 0)
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
-  const now = useNow()
-  const [moreDone, setMoreDone] = useState(false)
+  const cutoff = useHistoryCutoff()
+  const [limit, setLimit] = useState(5)
   const groups = useMemo(() => {
     const top = sessions.filter((s) => listedChat(s) && !s.parentId).sort((a, b) => b.lastActivityAt - a.lastActivityAt)
-    return {
-      wait: top.filter((s) => WAIT.has(sessionVisualState(s))),
-      run: top.filter((s) => RUN.has(sessionVisualState(s))),
-      done: top.filter((s) => !WAIT.has(sessionVisualState(s)) && !RUN.has(sessionVisualState(s)) && (s.finishedAt || s.preview?.trim() || s.status === 'done') && now - s.lastActivityAt < DAY),
+    const wait: Session[] = [], run: Session[] = [], done: Session[] = []
+    for (const s of top) {
+      const state = homeState(s)
+      if (WAIT.has(state)) wait.push(s)
+      else if (RUN.has(state)) run.push(s)
+      else if ((s.finishedAt || s.preview?.trim() || s.status === 'done') && s.lastActivityAt >= cutoff) done.push(s)
     }
-  }, [sessions, now])
-  const taskOf = (s: Session) => (s.taskId ? tasks.find((t) => t.id === s.taskId) : undefined)
+    return { wait, run, done }
+  }, [sessions, cutoff])
+  const byId = useMemo(() => new Map(tasks.map(t => [t.id, t])), [tasks])
+  const taskOf = (s: Session) => (s.taskId ? byId.get(s.taskId) : undefined)
   if (!interrupted && !groups.wait.length && !groups.run.length && !groups.done.length) {
     return null
   }
-  const done = moreDone ? groups.done : groups.done.slice(0, 5)
+  const done = groups.done.slice(0, limit)
   return (
     <div className="now" data-tip-quiet>
       {(groups.wait.length > 0 || interrupted > 0) && (
@@ -301,12 +260,12 @@ function Now() {
         </section>
       )}
       {groups.done.length > 0 && (
-        <section className="now-group" aria-label="Ответили за сутки">
-          <h2>Ответили за сутки <span className="num">{groups.done.length}</span></h2>
+        <section className="now-group" aria-label="Недавние ответы">
+          <h2>Недавние ответы <span className="num">{groups.done.length}</span></h2>
           {done.map((s) => <NowRow key={s.id} s={s} task={taskOf(s)} />)}
-          {groups.done.length > 5 && (
-            <button type="button" className="link now-more" onClick={() => setMoreDone(!moreDone)}>{moreDone ? 'Свернуть' : `Ещё ${groups.done.length - 5}`}</button>
-          )}
+          {groups.done.length > limit && <button type="button" className="link now-more" onClick={() => setLimit(n => n + 20)}>
+            Ещё {Math.min(20, groups.done.length - limit)}</button>}
+          {limit > 5 && <button type="button" className="link now-more" onClick={() => setLimit(5)}>Свернуть</button>}
         </section>
       )}
     </div>
@@ -314,7 +273,7 @@ function Now() {
 }
 
 function NowRow({ s, task }: { s: Session; task?: Task }) {
-  const v = sessionVisualState(s)
+  const v = homeState(s)
   const tool = useCurrentTool(s)
   const start = useTurnStart(s)
   const now = useNow()
@@ -338,7 +297,7 @@ function NowRow({ s, task }: { s: Session; task?: Task }) {
       onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openSession(s.id) } }}>
       <StatusIcon session={s} />
       <span className="now-title">
-        {key && <span className="mono now-key">{key}</span>}
+        {key && key !== task?.title && <span className="mono now-key">{key}</span>}
         {s.origin === 'cli' && <CliGlyph />}
         <span className="ellipsis">{task?.title ?? s.title}</span>
       </span>

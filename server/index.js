@@ -14,6 +14,7 @@ import { WebSocketServer } from 'ws';
 import { ACP_POOL_DEFAULTS, validAcpLimit, loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
 import { createRuntimeControl, localOrigin, runtimeProof } from './runtime-control.js';
+import { validMemoryBudget } from './execution-admission.js';
 import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
 import { createTasks, STATUSES } from './tasks.js';
@@ -59,7 +60,7 @@ const MIME = {
 };
 const NO_BUILD_HTML = '<!doctype html><meta charset="utf-8"><title>Harness</title><body style="font-family:sans-serif;padding:2rem"><h1>UI is not built</h1><p>Run <code>npm run build</code> (or start with <code>npm run dev</code>) and reload.</p></body>';
 // optional API groups this server implements (docs/ARCHITECTURE.md "Feature flags"); a flag ships with its route
-export const FEATURES = ['assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
+export const FEATURES = ['launch-autonomy', 'memory-reclaim', 'assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
   'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters', 'pr-exact-status'];
 // titles of operations the UI may follow by sending x-job-id (WS { t: 'job' } frames)
 const JOB_TITLES = {
@@ -181,7 +182,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   let resumingAttempts = true;
   const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed, issueAgentToken });
   let ready = false;
-  const runtimeControl = createRuntimeControl({ store, config, sessions, getUrl: () => url, shutdown: async () => {
+  const runtimeControl = createRuntimeControl({ store, config, sessions, resourceOptions: opts.resourceOptions, getUrl: () => url, shutdown: async () => {
     await service.close();
     opts.onRuntimeShutdown?.();
   } });
@@ -348,6 +349,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         defaultAutonomy: config.orchestration.defaultAutonomy, strategy: config.orchestration.strategy, depthPreference: config.orchestration.depthPreference, reviewPreference: config.orchestration.reviewPreference,
         maxActiveWorkers: config.orchestration.maxActiveWorkers, maxWorkersPerTask: config.orchestration.maxWorkersPerTask,
         maxConcurrentChecks: config.orchestration.maxConcurrentChecks, minFreeMemoryMiB: config.orchestration.minFreeMemoryMiB,
+        memoryBudgetMiB: config.orchestration.memoryBudgetMiB,
         subagentRetention: config.orchestration.subagentRetention,
         showFinishedSubagents: config.orchestration.showFinishedSubagents ?? config.orchestration.subagentRetention === 'keep',
         maxSubagentDepth: config.orchestration.maxSubagentDepth,
@@ -556,7 +558,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if ('server' in t) {
         if (typeof t.server !== 'string' || !t.server.trim()) fail(400, 'integrations.tasks.server: имя MCP-сервера трекера');
         p.server = t.server.trim();
-        if (!Object.hasOwn(serverDefs(config), p.server)) fail(400, 'Выберите существующее подключение OneWork');
+        if (!Object.hasOwn(serverDefs(config), p.server)) fail(400, 'Выберите существующее подключение к трекеру задач');
       }
       if ('statusMap' in t) {
         if (!isObj(t.statusMap) || Object.values(t.statusMap).some((v) => !STATUSES.includes(v))) fail(400, `integrations.tasks.statusMap: значения — из ${STATUSES.join(', ')}`);
@@ -582,7 +584,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if ('server' in i.pr) {
         if (typeof i.pr.server !== 'string' || !i.pr.server.trim()) fail(400, 'integrations.pr.server: имя MCP-сервера пулл-реквестов');
         const server = i.pr.server.trim();
-        if (!Object.hasOwn(serverDefs(config), server)) fail(400, 'Выберите существующее подключение SourceControl');
+        if (!Object.hasOwn(serverDefs(config), server)) fail(400, 'Выберите существующее подключение для пулл-реквестов');
         out.pr = { ...out.pr, server };
       }
       if ('me' in i.pr) {
@@ -655,6 +657,10 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if ('minFreeMemoryMiB' in o) {
       if (!Number.isSafeInteger(o.minFreeMemoryMiB) || o.minFreeMemoryMiB < 0) fail(400, 'minFreeMemoryMiB: нужно неотрицательное целое число');
       p.minFreeMemoryMiB = o.minFreeMemoryMiB;
+    }
+    if ('memoryBudgetMiB' in o) {
+      if (!validMemoryBudget(o.memoryBudgetMiB)) fail(400, 'memoryBudgetMiB: 0 (авто) или целое число 512–262144 МиБ');
+      p.memoryBudgetMiB = o.memoryBudgetMiB;
     }
     if ('reviewMode' in o) {
       if (!['builtin', 'harness'].includes(o.reviewMode)) fail(400, 'orchestration.reviewMode: "builtin" или "harness"');
@@ -1065,7 +1071,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     executionBudget: sessions.executionStats(),
     tasks: db.tasks,
     workspaces: db.workspaces,
-    sessions: db.sessions.map((s) => sessions.view(s)),
+    sessions: sessions.views(),
     notifications: db.notifications,
     agents: Object.entries(config.agents).map(([id, a]) => {
       return {
@@ -1206,19 +1212,28 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
    * «Проверить подключение» of the tracker and the code host: is their MCP server defined (the harness's config or the
    * agent's ~/.gigacode/settings.json), does it answer, has it the tools the harness calls. → { tasks, pr, servers }
    */
-  route('GET', '/api/integrations/check', async ({ query }) => {
+  route('GET', '/api/integrations/check', async ({ query, req }) => {
     const defs = serverDefs(config);
     if (query.kind && !['tasks', 'pr'].includes(query.kind)) fail(400, 'Неизвестная интеграция');
+    const candidate = query.candidate;
+    if (candidate !== undefined) {
+      if (req.harnessActor) fail(403, 'Выбрать сервер может только пользователь');
+      if (!query.kind || query.passive === '1' || !candidate || candidate === 'harness' || !Object.hasOwn(defs, candidate)) {
+        fail(400, 'Выберите доступный сервер приложения и его назначение');
+      }
+    }
     const check = async (kind, server, need) => {
       const probe = query.passive !== '1' && (!query.kind || query.kind === kind);
-      if (!server || !defs[server]) return { server: server || null, found: false, ok: false, missing: [], checked: false };
+      if (!server || !Object.hasOwn(defs, server)) return { server: server || null, found: false, ok: false, missing: [], checked: false };
       if (!defs[server].enabled) return { server, found: true, ok: false, missing: [], checked: false, error: 'сервер выключен в настройках' };
       if (!probe) return { server, found: true, ok: false, missing: [], checked: false, health: mcp.health(server) };
       try {
-        const tools = (await mcp.listTools(server)).map((x) => x.name);
-        const missing = need.filter((n) => n && !tools.includes(n));
+        const tools = new Set((await mcp.listTools(server)).map(x => x.name));
+        const missing = need.filter(n => n && !tools.has(n));
         mcp.recordHealth(server, true);
-        return { server, found: true, ok: !missing.length, missing, checked: true, checkedAt: Date.now() };
+        const absent = need.some(n => !n);
+        return { server, found: true, ok: !absent && !missing.length, missing, checked: true, checkedAt: Date.now(),
+          ...(absent && { error: 'В настройках интеграции не заданы обязательные инструменты.' }) };
       } catch (e) {
         mcp.recordHealth(server, false);
         return { server, found: true, ok: false, missing: [], checked: true, checkedAt: Date.now(), error: e.message };
@@ -1226,6 +1241,10 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     };
     const t = config.integrations.tasks || {};
     const p = config.integrations.pr || {};
+    if (candidate !== undefined) {
+      const required = query.kind === 'tasks' ? [t.tools?.find, t.tools?.get] : [p.tool, ...(p.listTool ? [p.listTool] : [])];
+      return { candidate: await check(query.kind, candidate, required) };
+    }
     const [tasks, pr] = await Promise.all([check('tasks', t.server, [t.tools?.find, t.tools?.get]), check('pr', p.server, [p.tool])]);
     return { tasks, pr, servers: Object.keys(defs).filter((n) => n !== 'harness' && defs[n].enabled).sort() };
   });

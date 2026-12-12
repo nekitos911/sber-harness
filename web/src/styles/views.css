@@ -355,7 +355,7 @@
 .wpanel-section h3 > svg { width: 13px; height: 13px; color: var(--ink-3); }
 
 .prs-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.prs-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 24px 32px; }
+.prs-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 24px; scroll-padding-block-start: 36px; container: prlist / inline-size; }
 .prs-list > section { max-width: 960px; margin: 0 auto 18px; }
 .prs-group { display: flex; align-items: center; gap: 8px; padding: 10px 0 6px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .pr-row { display: flex; align-items: center; gap: 12px; padding: 10px 8px; border-top: 1px solid var(--rule-soft); }
@@ -746,14 +746,14 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .pr-reviewer[data-k="changes"] { color: var(--lamp-fail); }
 .pr-reviewer[data-k="pending"] { color: var(--ink-3); }
 .pr-agent svg { width: 12px; height: 12px; }
-/* «Пулл-реквесты» as a table: status · whose · «Фильтры» · search, then ID | title/context | reviewers | merge | updated | step */
+/* Keep the search, filters and list headings aligned with the task list. */
 .prs-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 16px; border-bottom: 1px solid var(--rule-soft); }
 .prs-toolbar .count { margin-left: 4px; }
-.prs-search { flex: 1 1 220px; width: auto; min-width: 0; }
+.prs-search { flex: 1 1 155px; min-width: 144px; max-width: 240px; }
 .prs-search .input { width: 100%; }
-.pr-table { display: grid; grid-template-columns: 84px minmax(0, 1fr) minmax(90px, max-content) 128px 112px max-content; border: 1px solid var(--rule); border-radius: var(--r-2); }
-.pr-tr { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--rule-soft); }
-.pr-th { border-top: 0; padding-block: 8px; color: var(--ink-3); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.pr-table { display: grid; grid-template-columns: 104px minmax(0, 1fr) minmax(90px, max-content) 128px 112px max-content; }
+.pr-tr { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: 16px; padding: 9px 8px; border-bottom: 1px solid var(--rule-soft); }
+.pr-th { position: sticky; top: 0; z-index: 1; min-height: 32px; padding-block: 0; background: var(--canvas); border-bottom-color: var(--rule); color: var(--ink-3); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
 .pr-tr.pr-row-link { border-radius: 0; }
 .pr-td-id { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: 12px; }
 .pr-td-id .pr-glyph { width: 14px; height: 14px; }
@@ -773,12 +773,19 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 }
 :is(.prs-view, .inbox-column) .empty svg.empty-icon { width: 32px; height: 32px; stroke-width: 1.4; color: var(--ink-3); }
 :is(.prs-view, .inbox-column) .empty h2 { font-size: var(--fs-xl); }
-/* narrow: title and context, where it stands, its step; one line per PR as on the wide table */
-@media (max-width: 900px) {
-  .pr-table { grid-template-columns: minmax(0, 1fr) max-content max-content; }
-  .pr-th { display: none; }
-  .pr-tr > :nth-child(1), .pr-tr > :nth-child(3), .pr-tr > :nth-child(5) { display: none; }
-  .prs-toolbar { padding-inline: 16px; }
+@container prlist (max-width: 790px) {
+  .pr-table { grid-template-columns: 76px minmax(0, 1fr) 128px max-content; }
+  .pr-tr > :nth-child(3), .pr-tr > :nth-child(5) { display: none; }
+  .pr-table .pr-tr { gap: 8px; }
+}
+@container prlist (max-width: 560px) {
+  .pr-table { grid-template-columns: 65px minmax(0, 1fr) max-content; }
+  .pr-table .pr-th { display: none; }
+  .pr-table .pr-tr .pr-row-main { grid-column: 1 / -1; order: -1; }
+  .pr-table .pr-tr .pr-standing-cell { overflow-wrap: anywhere; min-width: 0; }
+  .pr-table .pr-tr .pr-row-title { white-space: normal; overflow-wrap: anywhere; }
+  .pr-table .pr-tr .pr-row-meta { flex-wrap: wrap; }
+  .pr-table .pr-tr .pr-row-meta > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 .prs-errors { margin-top: 16px; }
 .prs-errors ul { display: grid; gap: 4px; margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
@@ -1023,6 +1030,12 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .pr-comments { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .pr-comments li { padding: 8px 10px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--deck); }
 .pr-comment-head { font-size: 12px; margin-bottom: 4px; }
+.pr-comment-send { margin-inline-start: auto; flex: none; }
+.popover.pr-comment-target { width: min(340px, calc(100vw - 20px)); display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 14px; }
+.pr-comment-target p { margin: 0; font-size: var(--fs-sm); line-height: 1.5; }
+.pr-comment-target .btn { max-width: 100%; justify-content: flex-start; }
+.pr-comment-target .ov-list .btn { display: flex; width: 100%; min-height: 30px; gap: 10px; }
+.pr-comment-target small { margin-inline-start: auto; flex: none; color: var(--ink-3); }
 
 
 .connection-head, .credential-keys { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -1219,6 +1232,10 @@ button.timeline-by:hover { text-decoration: underline; }
 .connection-setting > span { display: grid; gap: 4px; }
 .connection-setting > .select-trigger { width: min(100%, 220px); }
 .connection-setting small { color: var(--ink-3); }
+.integration-preview { flex: 1 0 100%; min-width: 0; display: grid; gap: 8px; padding: 10px 12px; font-size: var(--fs-sm); background: var(--deck); border-radius: var(--r-2); overflow-wrap: anywhere; }
+.integration-preview .row { justify-content: flex-end; gap: 8px; }
+.integration-preview details { color: var(--ink-3); }
+.integration-preview summary { cursor: pointer; }
 .connection-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .connection-scopes { display: grid; gap: 5px; flex: 0 1 232px; width: min(100%, 232px); }
 .connection-scope { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 30px; color: var(--ink-2); }

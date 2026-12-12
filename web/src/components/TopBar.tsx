@@ -1,4 +1,4 @@
-import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useMemo, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, History, GitCompare, List, MessageSquare, PanelLeft, PanelRight, Pencil, Pin, PinOff, Search, Undo2, X } from 'lucide-react'
 import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
@@ -7,7 +7,7 @@ import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
 import { useGit } from '../lib/git'
-import type { GitStatus, Session } from '../types'
+import type { GitStatus, Session, SessionPlan } from '../types'
 import { SessionTabIcon } from './ToolIcons'
 import { isMenuKey, Menu, MenuButton, type MenuItem } from './ui/Menu'
 import { QuickCommands } from './QuickCommands'
@@ -24,7 +24,7 @@ export function BrandMark() {
   )
 }
 
-export function TopBar({ onCommand }: { onCommand: () => void }) {
+export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => void }) {
   const sidebar = useStore((s) => s.sidebar)
   const panel = useStore(desktopPanel)
   const sbOverlay = useStore((s) => s.sbOverlay)
@@ -70,7 +70,7 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
       <WindowControls />
     </header>
   )
-}
+})
 
 /** The desktop shell removes the native title bar and draws its own controls in the app's top bar. */
 export function WindowControls() {
@@ -115,6 +115,12 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   const dragging = useRef<string | null>(null)
   const recent = useStore((s) => s.closedTabs[k])
   const tabs = entry?.tabs ?? []
+  const byId = useMemo(() => new Map(sessions.map(session => [session.id, session])), [sessions])
+  const describe = useCallback((tab: Tab) => {
+    const session = tab.kind === 'session' ? byId.get(tab.id) : undefined
+    return describeTab(tab, session, workerPlan(session, sessions), git?.status ?? null)
+  }, [byId, sessions, git?.status])
+  const descriptions = useMemo(() => tabs.map(describe), [tabs, describe])
   const view = useStore((s) => s.view)
   const active = view.kind === 'wt' && !view.overview ? entry?.active ?? null : null
   const tabbable = active ?? entry?.active ?? (tabs[0] && tabKey(tabs[0]))
@@ -128,7 +134,7 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   if (!seen.current) seen.current = new Set(tabs.map((t) => `${k}|${tabKey(t)}`))
   useLayoutEffect(() => { for (const t of tabs) seen.current!.add(`${k}|${tabKey(t)}`) })
 
-  const tabButton = (key: string) => document.getElementById('tab-' + tabDomId(cwd, key))
+  const tabButton = useCallback((key: string) => document.getElementById('tab-' + tabDomId(cwd, key)), [cwd])
   const updateScroll = useCallback((reveal = false) => {
     const bar = tabBar.current
     const frame = tabWindow.current
@@ -179,7 +185,7 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
     const bar = tabBar.current
     if (bar) bar.scrollLeft += direction * Math.ceil(bar.clientWidth * 0.65)
   }
-  const closeMany = (keys: string[]) => {
+  const closeMany = useCallback((keys: string[]) => {
     const restoreFocus = strip.current?.contains(document.activeElement) || document.activeElement?.closest('[role="menu"]')
     requestCloseTabs(cwd, keys, () => {
       if (!restoreFocus) return
@@ -195,8 +201,8 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
         next?.focus()
       })
     })
-  }
-  const close = (key: string) => closeMany([key])
+  }, [cwd, k, tabButton])
+  const close = useCallback((key: string) => closeMany([key]), [closeMany])
   const [menu, setMenu] = useState<{ key: string; el: HTMLElement } | null>(null)
   const menuAnchor = useRef<HTMLElement | null>(null)
   menuAnchor.current = menu?.el ?? null
@@ -230,80 +236,14 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
         {overflow && <button type="button" className="tab-scroll" aria-label="Прокрутить вкладки влево" disabled={!canScrollLeft}
           onMouseDown={(e) => { if (e.button === 0) e.preventDefault() }} onClick={() => scrollTabs(-1)}><ChevronLeft aria-hidden /></button>}
         <div className="tabbar" ref={tabBar} role="tablist" aria-label="Вкладки рабочего дерева" onScroll={() => updateScroll()}>
-        {tabs.map((t) => {
+        {tabs.map(t => {
           const key = tabKey(t)
-          const { icon, title, hint, badge, file } = describeTab(t, sessions, git?.status ?? null)
-          const renamed = renaming === key && t.kind === 'session' ? sessions.find((x) => x.id === t.id) : undefined
-          const id = tabDomId(cwd, key)
-          return (
-            <div key={id} role="presentation" className="tab" data-active={key === active || undefined}
-              data-enter={!seen.current!.has(`${k}|${key}`) || undefined} data-file={file || undefined}
-              onDragOver={(e) => {
-                if (!dragging.current) return
-                e.preventDefault()
-                e.dataTransfer.dropEffect = 'move'
-              }}
-              onDrop={(e) => {
-                if (!dragging.current) return
-                e.preventDefault()
-                moveTab(cwd, dragging.current, key)
-                dragging.current = null
-              }}>
-              <button
-                type="button" className="tab-select" role="tab" id={`tab-${id}`}
-                draggable={!renamed}
-                onDragStart={(e) => {
-                  dragging.current = key
-                  e.dataTransfer.effectAllowed = 'move'
-                  e.dataTransfer.setData('application/x-harness-tab', key)
-                }}
-                onDragEnd={() => { dragging.current = null }}
-                tabIndex={key === tabbable && !renamed ? 0 : -1}
-                aria-selected={key === active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
-                aria-label={dirty[dirtyKey(cwd, key)] ? `${title}, не сохранено` : title}
-                aria-description={hint} data-tip={hint || title}
-                onClick={() => activateTab(cwd, key)}
-                onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
-                onAuxClick={(e) => { if (e.button === 1) close(key) }}
-                onContextMenu={(e) => { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }}
-                onKeyDown={(e) => {
-                  if (isMenuKey(e)) { e.preventDefault(); setMenu({ key, el: e.currentTarget }); return }
-                  if (e.key === 'Delete') { e.preventDefault(); close(key); return }
-                  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
-                  const index = tabs.findIndex((tab) => tabKey(tab) === key)
-                  const targets: Record<string, number> = {
-                    ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
-                    Home: 0, End: tabs.length - 1,
-                  }
-                  const next = targets[e.key]
-                  if (next === undefined) return
-                  e.preventDefault()
-                  const target = tabKey(tabs[next])
-                  activateTab(cwd, target)
-                  tabButton(target)?.focus({ preventScroll: true })
-                }}
-              >
-                {icon}
-                <span className="tab-title">{title}</span>
-                {badge && <span className="gs" data-s={badge}>{badge}</span>}
-                {dirty[dirtyKey(cwd, key)] && <span className="tab-dirty" aria-hidden />}
-              </button>
-              {renamed && <input className="input tab-rename" autoFocus defaultValue={renamed.title} aria-label="Название вкладки"
-                onBlur={(e) => { setRenaming(null); void renameSession(renamed, e.currentTarget.value) }}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                  if (e.key === 'Enter' || e.key === 'Escape') {
-                    e.preventDefault()
-                    if (e.key === 'Escape') e.currentTarget.value = renamed.title
-                    tabButton(key)?.focus()
-                  }
-                }} />}
-              <button type="button" tabIndex={-1} className="icon-btn icon-btn-sm tab-close"
-                aria-label={`Закрыть «${title}»`} data-tip={`Закрыть (${CLOSE_KEYS})`} onClick={() => close(key)}>
-                <X />
-              </button>
-            </div>
-          )
+          const session = t.kind === 'session' ? byId.get(t.id) : undefined
+          return <TabButton key={key} tab={t} cwd={cwd} tabs={tabs} active={key === active} tabbable={key === tabbable}
+            enter={!seen.current!.has(`${k}|${key}`)} dirty={!!dirty[dirtyKey(cwd, key)]} session={session}
+            plan={workerPlan(session, sessions)} status={t.kind === 'file' ? git?.status ?? null : null}
+            dragging={dragging} renaming={renaming === key} setRenaming={setRenaming}
+            close={close} tabButton={tabButton} setMenu={setMenu} />
         })}
         </div>
         {overflow && <button type="button" className="tab-scroll" aria-label="Прокрутить вкладки вправо" disabled={!canScrollRight}
@@ -311,26 +251,109 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
       </div>
       {menu && <Menu anchor={menuAnchor} open onClose={() => setMenu(null)} items={menuItems(menu.key)} label="Вкладка" placement="bottom-start" />}
       {(tabs.length > 1 || recent) && <MenuButton label="Открытые вкладки" icon={<List />} items={[
-        ...tabs.map((tab) => {
+        ...tabs.map((tab, i) => {
           const key = tabKey(tab)
-          const { title, icon } = describeTab(tab, sessions, git?.status ?? null)
+          const { title, icon } = descriptions[i]
           return { label: title, icon, hint: key === active ? 'Активная' : undefined, onSelect: () => activateTab(cwd, key) }
         }),
         ...(recent ? [{ label: 'Восстановить закрытую вкладку', icon: <Undo2 />, divider: tabs.length > 0, onSelect: () => reopenClosedTab(cwd) }] : []),
       ]} />}
-      <QuickNewTab cwd={cwd} tabs={tabs} describe={tab => describeTab(tab, sessions, git?.status ?? null)} />
+      <QuickNewTab cwd={cwd} tabs={tabs} describe={describe} />
       <QuickCommands cwd={cwd} />
       <div className="grow" />
     </div>
   )
 })
 
-function describeTab(t: Tab, sessions: Session[], status: GitStatus | null) {
+// Updating the selected tab or another agent must not redraw the rest of the strip.
+const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, enter, dirty, session, plan, status,
+  dragging, renaming, setRenaming, close, tabButton, setMenu }: {
+  tab: Tab; cwd: string; tabs: Tab[]; active: boolean; tabbable: boolean; enter: boolean; dirty: boolean
+  session?: Session; plan?: SessionPlan; status: GitStatus | null
+  dragging: RefObject<string | null>; renaming: boolean; setRenaming: (key: string | null) => void
+  close: (key: string) => void; tabButton: (key: string) => HTMLElement | null
+  setMenu: (menu: { key: string; el: HTMLElement }) => void
+}) {
+  const key = tabKey(tab)
+  const id = tabDomId(cwd, key)
+  const renamed = renaming ? session : undefined
+  const { icon, title, hint, badge, file } = describeTab(tab, session, plan, status)
+  return (
+    <div role="presentation" className="tab" data-active={active || undefined}
+      data-enter={enter || undefined} data-file={file || undefined}
+      onDragOver={(e) => {
+        if (!dragging.current) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+      }}
+      onDrop={(e) => {
+        if (!dragging.current) return
+        e.preventDefault()
+        moveTab(cwd, dragging.current, key)
+        dragging.current = null
+      }}>
+      <button
+        type="button" className="tab-select" role="tab" id={`tab-${id}`}
+        draggable={!renamed}
+        onDragStart={(e) => {
+          dragging.current = key
+          e.dataTransfer.effectAllowed = 'move'
+          e.dataTransfer.setData('application/x-harness-tab', key)
+        }}
+        onDragEnd={() => { dragging.current = null }}
+        tabIndex={tabbable && !renamed ? 0 : -1}
+        aria-selected={active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
+        aria-label={dirty ? `${title}, не сохранено` : title}
+        aria-description={hint} data-tip={hint || title}
+        onClick={() => activateTab(cwd, key)}
+        onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
+        onAuxClick={(e) => { if (e.button === 1) close(key) }}
+        onContextMenu={(e) => { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }}
+        onKeyDown={(e) => {
+          if (isMenuKey(e)) { e.preventDefault(); setMenu({ key, el: e.currentTarget }); return }
+          if (e.key === 'Delete') { e.preventDefault(); close(key); return }
+          if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+          const index = tabs.findIndex((tab) => tabKey(tab) === key)
+          const targets: Record<string, number> = {
+            ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+            Home: 0, End: tabs.length - 1,
+          }
+          const next = targets[e.key]
+          if (next === undefined) return
+          e.preventDefault()
+          const target = tabKey(tabs[next])
+          activateTab(cwd, target)
+          tabButton(target)?.focus({ preventScroll: true })
+        }}
+      >
+        {icon}
+        <span className="tab-title">{title}</span>
+        {badge && <span className="gs" data-s={badge}>{badge}</span>}
+        {dirty && <span className="tab-dirty" aria-hidden />}
+      </button>
+      {renamed && <input className="input tab-rename" autoFocus defaultValue={renamed.title} aria-label="Название вкладки"
+        onBlur={(e) => { setRenaming(null); void renameSession(renamed, e.currentTarget.value) }}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+          if (e.key === 'Enter' || e.key === 'Escape') {
+            e.preventDefault()
+            if (e.key === 'Escape') e.currentTarget.value = renamed.title
+            tabButton(key)?.focus()
+          }
+        }} />}
+      <button type="button" tabIndex={-1} className="icon-btn icon-btn-sm tab-close"
+        aria-label={`Закрыть «${title}»`} data-tip={`Закрыть (${CLOSE_KEYS})`} onClick={() => close(key)}>
+        <X />
+      </button>
+    </div>
+  )
+})
+
+function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefined, status: GitStatus | null) {
   switch (t.kind) {
     case 'session': {
-      const s = sessions.find((x) => x.id === t.id)
       if (!s) return { icon: <MessageSquare />, title: 'Сессия', hint: t.id }
-      const name = workerName(s, workerPlan(s, sessions))
+      const name = workerName(s, plan)
       return {
         icon: <SessionTabIcon session={s} />,
         title: name.primary || s.id,

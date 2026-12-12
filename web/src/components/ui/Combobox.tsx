@@ -37,7 +37,7 @@ export function ComboList({ items, placeholder, label, extra, empty = 'Ниче�
   const nav = useListNav(shown.map((i) => i.text), (i) => !!shown[i]?.disabled, (i) => shown[i]?.onSelect(), firstEnabled)
 
   useEffect(() => { nav.setActive(firstEnabled) }, [q]) // the best match leads after every keystroke
-  useActiveRow(id, nav.active)
+  useActiveRow(id, nav.revealIndex)
 
   let lastGroup: string | undefined
   return (
@@ -74,7 +74,7 @@ export function ComboList({ items, placeholder, label, extra, empty = 'Ниче�
                 aria-disabled={it.disabled || undefined}
                 className="option"
                 data-active={i === nav.active || undefined}
-                onPointerMove={() => { if (!it.disabled && nav.active !== i) nav.setActive(i) }}
+                onPointerMove={() => nav.hover(i)}
                 onClick={() => { if (!it.disabled) it.onSelect() }}
               >
                 {it.node}

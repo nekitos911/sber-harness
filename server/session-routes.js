@@ -1,7 +1,7 @@
 import { redactHistory } from './acp-recovery.js';
 import { clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
-import { settledTool } from './sessions.js';
+import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { exactTaskIntent, hasTaskLink } from './task-intent.js';
 import { fullTaskCommand } from './work-routing.js';
@@ -43,7 +43,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   // sessions
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
-    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs', 'shellProfile']);
+    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'autonomy', 'model', 'command', 'includeDirs', 'shellProfile']);
+    checkLaunchAutonomy(opts.autonomy, opts.kind);
     if (opts.shellProfile !== undefined && (opts.kind !== 'terminal' || (opts.agent !== undefined && opts.agent !== 'shell'))) {
       fail(400, 'shellProfile доступен только для терминала с agent: shell');
     }
@@ -61,7 +62,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
         if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
       }
       if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
-        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']), userRequest: true }, workScope(body))).session;
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs', 'autonomy']), userRequest: true }, workScope(body))).session;
       if (prepared) return sessions.create({
         ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
         ...(prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
@@ -73,7 +74,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (root) {
         const scope = workScope(body);
         const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask, userRequest: true }, scope)).session;
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy']), ignoreImplicitTask, userRequest: true }, scope)).session;
       }
     }
     const s = await sessions.create({ ...opts, deferSetup: true,
@@ -122,7 +123,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return query.withCursor === '1' ? { items, cursor: bus.cursor } : items;
   });
   route('GET', '/api/sessions/:id/messages/:mid/output', ({ params }) => {
-    const m = sessions.messages(params.id).find((x) => x.id === params.mid) || fail(404, `сообщение ${params.mid} не найдено`);
+    const m = sessions.messages(params.id)[sessions.messageIndex(params.id, params.mid)] || fail(404, `сообщение ${params.mid} не найдено`);
     return { output: m.tool?.output ?? null };
   });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
@@ -145,9 +146,11 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (!replyTo || session.kind !== 'chat' || Object.keys(scope).length || text.trimStart().startsWith('/')) {
         fail(400, 'Ответ на сообщение доступен для обычного текста в этом чате');
       }
-      const source = sessions.messages(session.id).find(m => m.id === replyTo && (m.kind === 'assistant' ||
-        (m.kind === 'user' && (!m.from || m.from === 'user') && !m.options?.length)));
-      if (!source?.text?.trim()) fail(409, 'Исходное сообщение не найдено в этом чате.');
+      const source = sessions.messages(session.id)[sessions.messageIndex(session.id, replyTo)];
+      if (!source?.text?.trim() || !(source.kind === 'assistant' ||
+          source.kind === 'user' && (!source.from || source.from === 'user') && !source.options?.length)) {
+        fail(409, 'Исходное сообщение не найдено в этом чате.');
+      }
       const quote = redactHistory(source.displayText || source.text).trim().replace(/\s+/gu, ' ');
       delivery.reply = { id: source.id, author: source.kind, turn: source.turn, text: quote.length > 960 ? quote.slice(0, 960) + '…' : quote };
     }

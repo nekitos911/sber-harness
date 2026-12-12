@@ -161,8 +161,9 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   }
   /** A registered workspace or one of its worktrees (the only folders /api/open and worktree meta accept). */
   async function registeredFolder(p) {
+    const direct = db.workspaces.find(ws => samePath(ws.path, p));
+    if (direct) return direct;
     for (const ws of db.workspaces) {
-      if (samePath(ws.path, p)) return ws;
       if (ws.isGit && (await git.worktrees(ws.path).catch(() => [])).some((w) => samePath(w.path, p))) return ws;
     }
     return null;

@@ -3,7 +3,6 @@
   .wpanel .wpanel-head { gap: 2px; padding-inline: 5px; }
   .wpanel .wpanel-tab { flex: 1 1 auto; gap: 3px; padding-inline: 4px; min-width: 0; }
   .wpanel .wpanel-tab > .wtab-text { display: block; }
-  .wpanel .wpanel-tab .count { max-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
 }
 @container (max-width: 359px) {
   .wpanel .wpanel-tab > svg { display: none; }
@@ -14,3 +13,8 @@
 .wpanel .ov-snapshot > div { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
 .wpanel .ov-snapshot strong { color: var(--ink-3); font-size: 12px; font-weight: 500; }
 .wpanel .ov-snapshot .link-file { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.wpanel .scm-group-head-row .scm-group-head { flex-wrap: wrap; gap: 2px 5px; padding-left: 17px; }
+.wpanel .scm-group-head-row .scm-group-head .chev { margin-left: -17px; }
+.wpanel .scm-group-head .diff-stat { white-space: nowrap; font-size: 11.5px; }
+.wpanel .scm-group-actions { flex: none; }
+.wpanel .scm .change-row .change-actions { opacity: 1; pointer-events: auto; }

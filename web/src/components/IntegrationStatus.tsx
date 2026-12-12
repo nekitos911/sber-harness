@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, CircleAlert, RefreshCw, X } from 'lucide-react'
-import { api, tryApi } from '../api'
+import { api, errorText, qs, tryApi } from '../api'
 import { openScreen, setState, useFeature } from '../store'
 import { loadSettings } from '../lib/agents'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -36,6 +36,51 @@ export function useIntegrationsCheck() {
 
 const LABEL = { tasks: 'трекера задач', pr: 'пулл-реквестов' }
 
+/** Choosing a candidate only reads its tool catalogue. Saving is a separate, explicit action. */
+export function IntegrationSource({ kind, current, options, disabled, onApply }: {
+  kind: 'tasks' | 'pr'
+  current: string
+  options: { value: string; label: string; disabled?: boolean }[]
+  disabled?: boolean
+  onApply: (name: string) => void
+}) {
+  const [candidate, setCandidate] = useState('')
+  const [result, setResult] = useState<One>()
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!candidate) return
+    const controller = new AbortController()
+    api<{ candidate: One }>('GET', '/integrations/check' + qs({ kind, candidate }), undefined, { signal: controller.signal })
+      .then(({ candidate: checked }) => {
+        if (checked?.server !== candidate) throw new Error('Обновите сервер Harness для проверки перед сменой подключения.')
+        if (!controller.signal.aborted) setResult(checked)
+      }).catch(e => {
+        if (!controller.signal.aborted) setResult({ server: candidate, checked: false, ok: false, found: false, missing: [], error: errorText(e) })
+      })
+    return () => controller.abort()
+  }, [candidate, kind, attempt])
+  const choose = (name: string) => { setResult(undefined); setCandidate(name === current ? '' : name) }
+  const approved = result?.ok && result.checked && result.server === candidate && options.some(o => o.value === candidate && !o.disabled)
+  const label = kind === 'tasks' ? 'трекера задач' : 'пулл-реквестов'
+  return <>
+    <Select size="sm" label={'Сервер для ' + label} placeholder="Выбрать сервер" value={candidate || current}
+      disabled={disabled || !options.length} onChange={choose} options={options} />
+    {candidate && <div className="integration-preview">
+      <div role="status">{!result ? 'Проверяем список инструментов…'
+        : approved ? 'Нужные инструменты найдены. Права и формат данных проверятся при работе.'
+        : result.missing.length ? `Нет нужных инструментов для ${label}. Подключение не изменено.`
+        : 'Не удалось проверить сервер. Подключение не изменено.'}</div>
+      {!!(result?.error || result?.missing.length) && <details><summary>Подробности</summary>
+        <code>{result.error || result.missing.join(', ')}</code></details>}
+      <div className="row">
+        <Button size="sm" disabled={disabled} onClick={() => choose('')}>Отмена</Button>
+        {approved ? <Button size="sm" variant="primary" busy={disabled} onClick={() => onApply(candidate)}>Применить</Button>
+          : result && <Button size="sm" disabled={disabled} onClick={() => { setResult(undefined); setAttempt(n => n + 1) }}>Проверить снова</Button>}
+      </div>
+    </div>}
+  </>
+}
+
 /**
  * On the board and the PR screen: the harness ITSELF talks to the tracker and the code host through their MCP servers
  * (an agent having them is not enough). Shown only while that server is missing or not answering, with the fix at hand;
@@ -52,10 +97,6 @@ export function IntegrationBanner({ kind }: { kind: 'tasks' | 'pr' }) {
         <strong>{kind === 'tasks' ? 'Задачи из трекера не загружаются' : 'Пулл-реквесты недоступны'}</strong>
         <IconButton size="sm" label="Скрыть" icon={<X />} onClick={() => { saveDraft(key, true); setHidden(true) }} />
       </div>
-      <p className="muted">
-        {kind === 'tasks' ? 'Задачи' : 'PR'} харнесс берёт сам, через MCP-сервер {LABEL[kind]}, а не через агента. Обычно он уже есть
-        в ~/.gigacode/settings.json и подхватывается без настройки; если там он называется иначе — выберите его ниже.
-      </p>
       <IntegrationStatus kind={kind} check={check} />
       <Button size="sm" onClick={() => {
         if (kind === 'pr') openPrSettings()
@@ -96,7 +137,7 @@ export function IntegrationStatus({ kind, check }: { kind: 'tasks' | 'pr'; check
       </p>
       <div className="integ-actions">
           {others.length > 0 && (
-            <Select size="sm" label={`Сервер ${LABEL[kind]}`} placeholder="Выбрать другой сервер…" value="" onChange={(v) => void pick(v)}
+            <IntegrationSource key={c.server} current={c.server || ''} kind={kind} onApply={v => void pick(v)}
               options={others.map((s) => ({ value: s, label: s }))} />
           )}
           <Button size="sm" icon={<RefreshCw />} busy={pending === kind} disabled={pending !== null} onClick={() => void recheck(kind)}>Проверить</Button>

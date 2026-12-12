@@ -3,6 +3,7 @@ import { ChevronRight, SlidersHorizontal } from 'lucide-react'
 import { hiddenProjectIds, matchesProject } from '../lib/sidebarPrefs'
 import './workspace-params.css'
 import { loadDraft, saveDraft } from '../lib/draft'
+import { useNow } from '../lib/useNow'
 import { DEFAULT_PREFS, isDefault, loadPrefs, type ProjectOrder, type SbPrefs, type SortBy } from '../lib/sidebarPrefs'
 import { openDialog, useStore } from '../store'
 import type { Workspace } from '../types'
@@ -20,9 +21,15 @@ export function setSbPrefs(patch: Partial<SbPrefs>) {
 
 export const useSbPrefs = () => useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => prefs)
 
+export function useHistoryCutoff() {
+  const { chatsMaxAgeDays } = useSbPrefs()
+  const now = useNow()
+  return chatsMaxAgeDays > 0 ? Math.floor(now / 60000) * 60000 - Math.round(chatsMaxAgeDays * 86400000) : 0
+}
+
 const SORT: [SortBy, string][] = [['activity', 'Активность агентов'], ['name', 'Имя'], ['new', 'Новые'], ['changes', 'Изменения']]
 const ORDER: [ProjectOrder, string][] = [['manual', 'Вручную'], ['alpha', 'По алфавиту'], ['activity', 'По активности']]
-const AGES: [number, string][] = [[0, "Не скрывать"], [1 / 24, "1 часа"], [3 / 24, "3 часов"], [6 / 24, "6 часов"], [12 / 24, "12 часов"], [1, "1 дня"], [3, "3 дней"], [7, "7 дней"], [14, "14 дней"], [30, "30 дней"]]
+const AGES: [number, string][] = [[0, 'Всё время'], [1 / 24, 'За час'], [3 / 24, 'За 3 часа'], [6 / 24, 'За 6 часов'], [12 / 24, 'За 12 часов'], [1, 'За сутки'], [3, 'За 3 дня'], [7, 'За 7 дней'], [14, 'За 14 дней'], [30, 'За 30 дней']]
 const FILTERS = [
   ['hideSleeping', 'В режиме сна'],
   ['hideMain', 'Основные копии проектов'],
@@ -72,7 +79,7 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { pro
   const hidden = projects.filter(w => excluded.has(w.id)).length
   const active = [
     p.runningOnly && 'В работе', hidden && `Скрыто проектов: ${hidden}`, !p.folders && 'Без папок',
-    !p.showCli && 'Без внешних чатов и деревьев', p.chatsMaxAgeDays > 0 && 'Скрыты старые чаты',
+    !p.showCli && 'Без внешних чатов и деревьев', p.chatsMaxAgeDays !== DEFAULT_PREFS.chatsMaxAgeDays && 'Период истории изменён',
     ...(!p.teamView ? FILTERS.filter(([key]) => p[key]).map(([, label]) => 'Скрыты: ' + label.toLowerCase()) : []),
   ].filter(Boolean)
   const title = 'Фильтры чатов и проектов'
@@ -93,13 +100,13 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { pro
             <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => { setSub(null); setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames }) }}>Сбросить</Button>
           </div>
           {active.length > 0 && <p className="sbp-active" role="status">{active.join(' · ')}</p>}
-          <h3 className="sbp-sec">Чаты</h3>
+          <h3 className="sbp-sec">Чаты и история</h3>
           <SwitchRow label="Только работающие агенты" checked={p.runningOnly} onChange={toggle('runningOnly')} />
           <p className="sbp-hint">Запросы и непросмотренные результаты остаются в разделе «Ждут вас». Закреплённые всегда видны.</p>
           <SwitchRow label="Чаты из терминала и внешние деревья" hint="Чаты из истории GigaCode CLI и рабочие деревья, созданные вне приложения" checked={p.showCli} onChange={toggle('showCli')} />
-          <Sub id="age" label="Скрывать после бездействия" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
-            <RadioList label="Скрывать после бездействия" options={AGES} value={p.chatsMaxAgeDays} onChange={v => setSbPrefs({ chatsMaxAgeDays: v })} />
-            <p className="sbp-hint">Поиск находит и старые чаты. Открытый чат остаётся в списке.</p>
+          <Sub id="age" label="Показывать историю" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
+            <RadioList label="Период истории" options={AGES} value={p.chatsMaxAgeDays} onChange={v => setSbPrefs({ chatsMaxAgeDays: v })} />
+            <p className="sbp-hint">Старые чаты, завершённые задачи и прочитанные уведомления сворачиваются. Данные сохраняются.</p>
           </Sub>
           <h3 className="sbp-sec">Проекты и папки</h3>
           <Sub id="projects" label="Видимые проекты" value={`${projects.length - hidden} из ${projects.length}`} sub={sub} setSub={setSub}>

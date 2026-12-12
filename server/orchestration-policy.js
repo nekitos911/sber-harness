@@ -61,7 +61,7 @@ const SAFE_TOOLS = new Set([
   'send_message', 'ask', 'worker_done', 'plan_status', 'inspect_context', 'read_chat_history', 'question_list', 'answer_question',
 ]);
 
-const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revise_plan']);
+const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revise_plan', 'worker_stop']);
 
 const PLANNING_TOOLS = new Set([...ACP_RECOVERY_TOOLS, 'plan_status', 'inspect_context', 'ask', 'workflow_read_source']);
 

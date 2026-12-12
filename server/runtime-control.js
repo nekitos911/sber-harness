@@ -1,5 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { createResourceMonitor } from './resource-monitor.js';
+import { memoryBudgetBytes } from './execution-admission.js';
 import { pendingMutations } from './integrations/mutations.js';
 
 export function localOrigin(value) {
@@ -18,13 +19,40 @@ export function runtimeProof(token, challenge, { pid, instanceId, dataDir, url }
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const local = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.harnessActor;
 
-export function createRuntimeControl({ store, config, sessions, getUrl, shutdown }) {
+export function createRuntimeControl({ store, config, sessions, getUrl, shutdown, resourceOptions }) {
   const { db } = store;
   const instanceId = randomUUID();
   const currentPlans = () => Object.values(db.orchestrationPlans ?? {}).filter(plan => !plan.settledAt);
   const pendingNodes = plans => plans.reduce((total, plan) => total + plan.nodes.filter(node => node.state === 'pending').length, 0);
-  const resources = createResourceMonitor(() => ({ ...sessions.resourceState(), waiting: pendingNodes(currentPlans()) }));
+  const budgetMiB = () => config.orchestration?.memoryBudgetMiB ?? 0;
+  const resources = createResourceMonitor(() => ({ ...sessions.resourceState(), waiting: pendingNodes(currentPlans()) }),
+    { ...resourceOptions, budgetMiB });
+  let closed = false, measuringUntil = null, measurement;
+  // Only an actual admission request can start a scan. The idle ACP timer just reads the last fresh result.
+  if (sessions.hooks) sessions.hooks.budgetPressure = demand => {
+    if (closed) return false;
+    const sample = resources.current();
+    if (sample) return sample.memoryBudgetExceeded;
+    if (!demand) return false;
+    // Slow OS accounting may finish later for the UI. Never hold a start on a hung collector.
+    if (measuringUntil !== null) return performance.now() < measuringUntil;
+    if (!budgetMiB() && !sessions.hasResourceChildren()) return process.memoryUsage.rss() >= memoryBudgetBytes(0);
+    measuringUntil = performance.now() + 2000;
+    measurement = resources(true).then(result => {
+      measuringUntil = null;
+      if (closed) return;
+      if (result.memoryBudgetExceeded) sessions.refreshAcpPool();
+      sessions.wakeExecution();
+    }, () => { measuringUntil = null; });
+    return true;
+  };
   let mode = db.runtimePaused ? 'paused' : 'running';
+  async function awaitMeasurement() {
+    let timer;
+    try {
+      await Promise.race([measurement, new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+    } finally { clearTimeout(timer); }
+  }
   let timer;
   let requests = 0;
   let stopping = false;
@@ -133,11 +161,19 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
   }
   return {
     identity,
-    close: () => clearInterval(timer),
+    close() { closed = true; clearInterval(timer); },
     register(route) {
       route('GET', '/api/runtime/resources', ({ req }) => {
         if (!local(req)) fail(403, 'Ресурсы доступны только локальному владельцу');
         return resources();
+      });
+      route('POST', '/api/runtime/reclaim-memory', ({ req }) => {
+        if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');
+        if (closed || stopping || mode === 'shutting_down') fail(409, 'Harness останавливается');
+        const released = sessions.reclaimMemory();
+        resources.invalidate();
+        sessions.wakeExecution();
+        return released;
       });
       route('GET', '/api/runtime/status', ({ req, query }) => {
         if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');
@@ -151,6 +187,13 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       }
     },
     async run(pathname, method, req, body, call) {
+      // An internal wake can start a turn without a corresponding HTTP submission.
+      // Order reads and follow-ups for that chat behind the same pending measurement.
+      if (measuringUntil !== null) {
+        const chat = /^\/api\/sessions\/([^/]+)\/messages$/.exec(pathname);
+        const sid = chat ? decodeURIComponent(chat[1]) : pathname === '/api/agent/worker_done' && req.headers['x-harness-session'];
+        if (sid && sessions.executionQueued(sid)) await awaitMeasurement();
+      }
       if (pathname.startsWith('/api/runtime/') || method === 'GET') return call();
       if (mode === 'shutting_down') fail(409, 'Harness останавливается');
       if (mode === 'draining' && !req.harnessActor && !/\/(answer|permission|resolve|stop|cancel)$/.test(pathname) &&
@@ -159,7 +202,17 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
         fail(409, 'Harness завершает принятую работу. Отмените ожидание для новой задачи.');
       }
       requests++;
-      try { return await call(); } finally { requests--; }
+      try {
+        const result = await call();
+        // A cold measurement is not a decision to queue. Let its admission microtask
+        // run before acknowledging a launch, without delaying Stop or waiting for free RAM.
+        if (method === 'POST' && measuringUntil !== null &&
+            (result?.queued === true || sessions.executionQueued(result?.sessionId ?? result?.session?.id ?? result?.id) ||
+              sessions.executionQueued(req.headers['x-harness-session']))) {
+          await awaitMeasurement();
+        }
+        return result;
+      } finally { requests--; }
     },
   };
 }

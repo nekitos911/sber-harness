@@ -45,6 +45,65 @@ function fixture(t) {
     async restart() { store.commitDb(); await close(); open(); api.resumeWaits(); } };
 }
 
+test('supervision wakes the direct lead on progress or a warning, with bounded traffic and no raw data', async t => {
+  const h = fixture(t);
+  const worker = h.add('worker', 'lead', { status: 'running', turnStartedAt: Date.now(), preview: 'sensitive' });
+  const step = event => h.sessions.hooks.workerProgress(worker, event);
+  for (let i = 0; i < 11; i++) step('step');
+  assert.equal(h.owner.queue.length, 0);
+  for (let i = 0; i < 100; i++) step('step');
+  assert.equal(h.owner.queue.length, 1);
+  const note = h.owner.queue[0];
+  assert.equal(note.agentMessage.subtype, 'worker_checkpoint');
+  assert.equal(note.agentMessage.expectedTurn, 1);
+  assert.doesNotMatch(note.text, /sensitive/);
+  h.owner.queue = [];
+  step('repeat');
+  step('stall');
+  assert.equal(h.owner.queue.length, 1);
+  assert.match(h.owner.queue[0].text, /Повторяются/);
+  assert.equal(worker.status, 'running');
+  assert.equal(h.store.db.notifications.length, 0);
+});
+
+test('a late correction or stop cannot restart a finished worker or affect the next turn', async t => {
+  const h = fixture(t);
+  const w = h.member('worker', { status: 'running', turnStartedAt: Date.now() - 60000 });
+  for (let i = 0; i < 4; i++) h.sessions.hooks.workerProgress(w, 'step');
+  assert.equal(h.owner.queue[0].agentMessage.planRevision, 1);
+  const send = (turn, revision) => h.call('lead', 'send_message', {
+    to: w.id, expected_turn: turn, plan_revision: revision, subtype: 'requirements_clarification', body: 'Проверь только расчёт.',
+  });
+  const stop = turn => h.call('lead', 'worker_stop', { session_id: w.id, expected_turn: turn, plan_revision: 1 });
+  await assert.rejects(send(1, 0), { status: 409 });
+  assert.equal((await send(1, 1)).accepted, true);
+  assert.equal(w.queue[0].agentMessage.priority, 'important');
+  w.turnCount++;
+  await assert.rejects(send(1, 1), { status: 409 });
+  await assert.rejects(stop(1), { status: 409 });
+  w.report = { status: 'done' };
+  await assert.rejects(send(2, 1), { status: 409 });
+  await assert.rejects(stop(2), { status: 409 });
+  assert.equal(w.queue.length, 1);
+  assert.equal(w.report.status, 'done');
+});
+
+test('supervision keeps protected sessions, archived owners and stale assignments isolated', t => {
+  const h = fixture(t);
+  const w = h.member('worker', { status: 'running' });
+  for (const flag of ['blindReview', 'workflowVerifier', 'sddParticipant', 'acpRecovery', 'targetRepair']) {
+    w[flag] = true;
+    h.sessions.hooks.workerProgress(w, 'repeat');
+    delete w[flag];
+  }
+  h.owner.archived = true;
+  h.sessions.hooks.workerProgress(w, 'stall');
+  h.owner.archived = false;
+  w.plan.attemptId = 'old';
+  h.sessions.hooks.workerProgress(w, 'repeat');
+  assert.equal(h.owner.queue.length, 0);
+});
+
 test('scoped broadcast traverses nested workers once and excludes busy chats from @idle', async t => {
   const h = fixture(t);
   for (let i = 0; i < 50; i++) h.add('w' + i, i ? 'w' + (i - 1) : 'lead',

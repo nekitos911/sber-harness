@@ -511,6 +511,7 @@ export function createAgentMail({
     description: 'Queue an agent message or publish to the user inbox. Returns acceptance and current receipts, one per broadcast target. Informational messages follow FIFO. Structured findings, dependencies and proposals in the same work can reach the next safe boundary. This does not grant write or decision authority. To answer a question use answer_question with its origin session, question and turn.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
+      expected_turn: { type: 'number', description: 'Only correct this live turn of your direct worker. Never reopen a finished assignment.' },
       plan_revision: { type: 'number', description: 'current plan revision from inspect_context.team' },
       issue_kind: str('contract issue', { enum: ['functional', 'api', 'semantic'] }), evidence: str('short observed evidence'),
       producer_ids: strArr('affected producer node IDs'), consumer_ids: strArr('affected consumer node IDs'),
@@ -525,6 +526,8 @@ export function createAgentMail({
       if (a.client_op_id != null && !/^[\w.:-]{1,100}$/.test(a.client_op_id)) fail(400, 'Некорректный client_op_id');
       if (c && (mailClosed(c) || c.interrupted?.reason === 'unknown_result')) fail(409, 'Попытка отправителя закрыта или требует сверки');
       const subtype = a.subtype ?? 'info';
+      if (a.expected_turn != null && (!c || a.to.startsWith('@') || ['user', 'parent', 'affected'].includes(a.to) ||
+          subtype !== 'requirements_clarification')) fail(400, 'Укажите исполнителя и тип requirements_clarification');
       const record = (result, key) => {
         if (c && result.accepted) {
           const targets = result.targets ? result.targets.filter(t => t.accepted || t.receipt).map(t => t.target) : [result.target];
@@ -584,6 +587,11 @@ export function createAgentMail({
         if (previous) {
           if (!sessions.readDelivery(target.id, id, routeKey)) fail(409, 'client_op_id уже занят другим сообщением');
           return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued };
+        }
+        if (a.expected_turn != null && (c.id !== target.parentId || target.role !== 'worker' || !sharesActivity(target) ||
+            target.turnCount !== a.expected_turn || target.status !== 'running' || target.turnClosing || target.report ||
+            target.interrupted || target.acpRecovery || a.plan_revision !== recipient?.plan.revision)) {
+          fail(409, 'Поручение изменилось. Сверьте ход и план исполнителя.');
         }
         const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
         if (recipient && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует');

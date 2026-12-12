@@ -41,7 +41,7 @@ export const DEFAULT_PREFS: SbPrefs = {
   teamView: false, projectNames: {}, hiddenProjects: [], folders: true, group: 'project', sort: 'activity', order: 'manual', projectOrder: [],
   cards: 'compact', showAction: true, showModel: true, showTime: true,
   hideSleeping: false, hideMain: false, hideAgentMade: false, hideDetached: false, hideEmpty: false,
-  showCli: true, chatsMaxAgeDays: 0, runningOnly: false,
+  showCli: true, chatsMaxAgeDays: 1, runningOnly: false,
 }
 
 /** Saved prefs of any version: the old «Скрыть созданные вне harness (CLI)» is now the off position of «Из CLI». */
@@ -52,7 +52,7 @@ export function loadPrefs(saved: (Partial<SbPrefs> & { hideExternal?: boolean })
 
 /** Something is hidden by the choice: the dot on the sliders button. */
 export const hidesSomething = (p: SbPrefs) =>
-  p.runningOnly || p.hiddenProjects.length > 0 || !p.folders || !p.showCli || p.chatsMaxAgeDays > 0 || p.hideSleeping || p.hideMain || p.hideAgentMade || p.hideDetached || p.hideEmpty
+  p.runningOnly || p.hiddenProjects.length > 0 || !p.folders || !p.showCli || p.chatsMaxAgeDays > 0 && p.chatsMaxAgeDays !== DEFAULT_PREFS.chatsMaxAgeDays || p.hideSleeping || p.hideMain || p.hideAgentMade || p.hideDetached || p.hideEmpty
 
 export function hiddenProjectIds(projects: { id: string; isGit?: boolean; kind?: string | null }[], p: SbPrefs) {
   const hidden = new Set(p.hiddenProjects)
@@ -94,8 +94,11 @@ export const isDefault = (p: SbPrefs) =>
   (Object.keys(DEFAULT_PREFS) as (keyof SbPrefs)[]).every((k) => k === 'projectOrder' || k === 'projectNames' || JSON.stringify(p[k]) === JSON.stringify(DEFAULT_PREFS[k]))
 
 /** «Скрывать чаты старше N дней»: an idle chat with no activity for N days; one that works or waits for you never is. */
-export function staleChat(p: SbPrefs, s: { lastActivityAt: number; status: string; waitingFor?: string | null }, now: number): boolean {
-  return p.chatsMaxAgeDays > 0 && s.status !== "running" && !s.waitingFor && now - s.lastActivityAt > p.chatsMaxAgeDays * 86400000
+export function staleChat(p: SbPrefs, s: { lastActivityAt: number; status: string; waitingFor?: string | null; pinnedAt?: number | null
+  queued?: number; deferredQuestionCount?: number; openQuestionCount?: number; bgShells?: string[]; interrupted?: unknown; executionQueued?: boolean }, now: number): boolean {
+  return p.chatsMaxAgeDays > 0 && s.status !== 'running' && !s.waitingFor && !s.pinnedAt && !s.queued &&
+    !s.openQuestionCount && !s.deferredQuestionCount && !s.bgShells?.length && !s.interrupted && !s.executionQueued &&
+    now - s.lastActivityAt > p.chatsMaxAgeDays * 86400000
 }
 
 export interface WtFacts { main: boolean; detached: boolean; sleeping: boolean; createdBy?: string | null; empty: boolean; chats?: boolean }

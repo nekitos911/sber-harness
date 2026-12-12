@@ -92,10 +92,9 @@ export function useGitWatch(cwd: string | null) {
     previous.current = { cwd, sig, loaded, tab }
     if (!cwd || !loaded) return
     const navigationOnly = before?.cwd === cwd && before.sig === sig && before.loaded
-    const fromEditor = before?.tab?.startsWith('f:')
     const fromTerminal = before?.tab?.startsWith('s:') && getState().sessions.some((s) => s.kind === 'terminal' && s.id === before.tab?.slice(2))
-    // The diff tab revalidates its own data. Keep status reads after edits and agent activity.
-    if (navigationOnly && tab?.startsWith('d:') && !fromEditor && !fromTerminal) return
+    // Files and diffs revalidate on activation. File saves refresh Git directly.
+    if (navigationOnly && !fromTerminal && (tab?.startsWith('d:') || tab?.startsWith('f:')) && getState().git[wtKey(cwd)]?.status) return
     refreshGit(cwd)
   }, [cwd, sig, loaded, tab])
   useEffect(() => {

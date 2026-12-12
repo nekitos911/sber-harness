@@ -1,19 +1,20 @@
-import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
-import { Check, CircleDot, LoaderCircle, MessageSquare, PauseCircle, RotateCcw, X, ExternalLink, FolderGit2, GitCommitHorizontal, GitCompare, GitMerge, GitPullRequest, Link2, ListChecks, Lock, Play, Wrench } from 'lucide-react'
+import { memo, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
+import { Check, ChevronRight, CircleDot, ExternalLink, LoaderCircle, Lock, MessageSquare, PauseCircle, Play, RotateCcw, X } from 'lucide-react'
 import { PRIORITY } from '../../lib/format'
-import { pendingDeps, taskKey, trackerDiffers, unusualTargets } from '../../lib/tasks'
+import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import type { AgentInfo, Priority, Session, Task, Workspace } from '../../types'
 import { StatusIcon, statusText } from '../bits'
-import type { batchOwners } from '../../lib/taskBatch'
-import { PLAN_STATE, dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
-import { useCurrentTool, useStateLine, useTurnStart } from '../../lib/live'
+import { Button } from '../ui'
+import { batchOwners } from '../../lib/taskBatch'
+import { dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import { taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
 import { useNow } from '../../lib/useNow'
-import { ago, normPath, plural } from '../../lib/format'
-import { PrGlyph } from '../PrChip'
-import { openDialog, openSession, openTab, openWorktree, showPanel, useFeature, useStore, wtKey } from '../../store'
-import { HandoffPopover, ReworkPopover } from './Rework'
-import { agentChip, chipStates, type ChipChat } from '../../lib/agentChip'
-import { tryApi } from '../../api'
+import { getState, openSession, toast, useFeature, useStore } from '../../store'
+import { agentChip, type ChipChat } from '../../lib/agentChip'
+import { adoptSession } from '../../lib/actions'
+import { runAction, useActionJob } from '../../lib/jobs'
+import { api, tryApi } from '../../api'
+import { materialUrl } from './taskMaterials'
 
 export interface BoardCtx {
   owners: ReturnType<typeof batchOwners>
@@ -23,103 +24,95 @@ export interface BoardCtx {
   workspaces: Map<string, Workspace>
   agents: Map<string, AgentInfo>
   onOpen: (id: string) => void
+  openTracker?: (id: string) => void
   showRepo: boolean // only when the board mixes repositories; one repo on every card is noise
   trackerSync: Record<string, { text: string }> // «трекер: перевод…» after a move with tracker sync
 }
 
 const stop = (e: MouseEvent | KeyboardEvent | PointerEvent) => e.stopPropagation()
 
+export function TrackerStatusLink({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+  const status = task.externalStatus?.trim() || 'Неизвестен'
+  if (!isImported(task)) return <span className="muted">Локальная</span>
+  if (!task.externalId || !ctx.openTracker) return <span className="ellipsis" data-tip="Последний известный статус в трекере">{status}</span>
+  return <button type="button" className="task-tracker-status" aria-label={`Изменить статус в трекере · ${task.externalId} · ${status}`}
+    data-tip={`Выбрать переход в трекере · ${status}`} onPointerDown={stop} onKeyDown={stop}
+    onClick={e => { stop(e); ctx.openTracker?.(task.id) }}>
+    <span className="ellipsis">{status}</span><ChevronRight aria-hidden />
+  </button>
+}
+
+/** Shared with the task page: the same job key locks all launch buttons for this task. */
+export function TaskQuickAction({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+  const actionKey = `start:${task.id}`
+  const job = useActionJob(actionKey)
+  const connected = useStore(st => st.conn === 'open')
+  const attention = taskAttentionChat(task, ctx.sessions)
+  const target = attention ?? ctx.owners.get(task.id)?.session ?? (task.assigneeSessionId ? ctx.sessions.get(task.assigneeSessionId) : undefined)
+  const key = task.externalId ?? task.id
+  if (target) {
+    const label = attention ? taskAttentionLabel(attention) : 'Открыть чат'
+    return <Button size="sm" variant={attention ? 'primary' : 'ghost'} icon={<StatusIcon session={target} />}
+      aria-label={`${label} · ${key}`} tip={`${target.title} · ${statusText(target)}`} onPointerDown={stop} onKeyDown={stop}
+      onClick={e => { stop(e); openSession(target.id) }}>{label}</Button>
+  }
+  if (task.status === 'done' || task.hidden) return null
+  const blocked = pendingDeps(task, ctx.byId)
+  if (blocked.length) return <span className="task-locked muted" data-tip={blocked.join(', ')}><Lock aria-hidden />Ждёт зависимостей</span>
+  const start = () => runAction(actionKey, 'Передаём задачу агенту', async jobId => {
+    const st = getState()
+    const current = st.tasks.find(t => t.id === task.id)
+    if (!current || current.hidden || current.status === 'done') return
+    const assigned = current.assigneeSessionId ? st.sessions.find(s => s.id === current.assigneeSessionId) : undefined
+    const active = assigned ?? batchOwners(st.sessions).get(current.id)?.session
+    if (active) { openSession(active.id); return }
+    const root = st.workspaces.some(w => w.kind === 'root')
+    const ref = current.externalId
+    if (ref && /^[A-Z][A-Z0-9_]*-\d+$/.test(ref) && st.features.includes('handoff') && !st.tasks.some(t => t.id === ref && t.id !== current.id)) {
+      const result = await api<{ session: Session; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
+        { input: ref, requestId: jobId, workspaceId: root ? undefined : current.workspaceId ?? undefined }, { jobId })
+      if (result.trackerError) toast(`Трекер не ответил: ${result.trackerError}`, 'info')
+      if (result.releaseWarning) toast(result.releaseWarning, 'info')
+      adoptSession(result.session, getState().view === st.view)
+    } else {
+      const result = await api<Session & { releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(current.id)}/start`,
+        { agent: st.defaultAgent ?? undefined, location: root ? 'root' : undefined }, { jobId })
+      if (result.releaseWarning) toast(result.releaseWarning, 'info')
+      adoptSession(result, getState().view === st.view)
+    }
+  }, { confirmOutcome: true })
+  return <Button size="sm" variant="ghost" icon={<Play />} busy={!!job && !job.error}
+    aria-label={`Передать агенту ${key}`} disabled={!connected || !!job}
+    tip={job?.error || (!connected ? 'Нет связи с Harness' : 'Запустить задачу с агентом по умолчанию')}
+    onPointerDown={stop} onKeyDown={stop} onClick={e => { stop(e); void start() }}>
+    {job?.error ? 'Проверьте запуск' : job ? 'Запуск…' : 'Передать агенту'}
+  </Button>
+}
+
 export const TaskCard = memo(function TaskCard({ task, ctx, handle }: { task: Task; ctx: BoardCtx; handle?: ReactNode }) {
-  const key = taskKey(task, ctx.byId)
+  const key = task.externalId ?? task.id
   const parent = task.parentId ? ctx.byId.get(task.parentId) : undefined
   const ws = task.workspaceId ? ctx.workspaces.get(task.workspaceId) : undefined
-  const session = task.assigneeSessionId ? ctx.sessions.get(task.assigneeSessionId) : undefined
-  const waiting = pendingDeps(task, ctx.byId)
-  const kids = ctx.kids.get(task.id) ?? []
-  const kidsDone = kids.filter((k) => k.status === 'done').length
-  // a blocked task gets no hand-off button: its «блок: …» chip already says why
-  const owner = ctx.owners.get(task.id)
-  const canStart = !owner && (task.status === 'backlog' || task.status === 'todo') && session?.status !== 'running' && !waiting.length
-  const startRef = useRef<HTMLButtonElement>(null)
-  const [starting, setStarting] = useState(false) // the same «Передать агенту» popover as in the task drawer
-
-  return (
-    <>
-      <div className="card-top">
-        {handle}
-        <span className="card-id mono">{task.parentId ? task.id : key}</span>
-        {/* the tracker link sits by the key: a footer row of its own made every imported card a line taller */}
-        {task.externalUrl && (
-          <a className="card-link" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере" onClick={stop} onKeyDown={stop} onPointerDown={stop}>
-            <ExternalLink />
-          </a>
-        )}
-        {parent && <span className="card-parent mono" data-tip={`Подзадача ${parent.id}: ${parent.title}`}>↳ {taskKey(parent, ctx.byId)}</span>}
-        <span className="grow" />
-        {task.hidden && <span className="chip">скрыта</span>}
-        {task.priority && <PriorityMark p={task.priority} />}
-      </div>
-      <button type="button" className="card-title" onKeyDown={stop}>{task.title}</button>
-      <div className="card-meta">
-        {trackerDiffers(task) && <span className="card-ext" data-tip={`Статус в трекере: ${task.externalStatus}`}>Трекер · {task.externalStatus}</span>}
-        {task.pr && <span className="card-pr-ref" data-tip={`Пулл-реквест #${task.pr.index}`}><PrGlyph pr={task.pr} />#{task.pr.index}</span>}
-        {ws && ctx.showRepo && (
-          <span className="chip" data-tip={task.branch ? `${ws.name} · ${task.branch}` : ws.name}>
-            <FolderGit2 aria-hidden />
-            <span className="ellipsis">{ws.name}</span>
-          </span>
-        )}
-        {unusualTargets(task) && task.targets.map((t, i) => (
-          <span key={t} className="chip chip-mono" data-tip={i === 0 ? 'Основная целевая ветка' : 'Портирование'}>
-            {i > 0 && <GitMerge aria-hidden />}
-            {t}
-          </span>
-        ))}
-        {task.labels.map((l) => <span key={l} className="chip">{l}</span>)}
-        {waiting.length > 0 ? (
-          <span className="chip chip-fail" data-tip={`Ждёт: ${waiting.join(', ')}`}><Lock aria-hidden />блок: {waiting.join(', ')}</span>
-        ) : task.deps.length > 0 && (
-          <span className="chip" data-tip={`Зависит от: ${task.deps.join(', ')} — выполнены`}><Link2 aria-hidden />{task.deps.length}</span>
-        )}
-        {kids.length > 0 && (
-          <span className={kidsDone === kids.length ? 'chip chip-done' : 'chip'} data-tip="Подзадачи: готово / всего">
-            <ListChecks aria-hidden />
-            <span className="num">{kidsDone}/{kids.length}</span>
-          </span>
-        )}
-      </div>
-      {owner && <button type="button" className="btn btn-sm card-start" onPointerDown={stop} onKeyDown={stop}
-        onClick={e => { e.stopPropagation(); openSession(owner.session.id) }}>{PLAN_STATE[owner.state]} · К координатору</button>}
-      {canStart && (
-        <button
-          type="button"
-          className="btn btn-sm card-start"
-          aria-label={`Передать агенту ${task.externalId ?? task.id}`}
-          onPointerDown={stop}
-          onKeyDown={stop}
-          ref={startRef}
-          aria-expanded={starting}
-          onClick={(e) => { e.stopPropagation(); setStarting(true) }}
-        >
-          <Play />
-          Передать агенту
-        </button>
-      )}
-      {/* the popover lives in <body>, but its events still bubble here in React: keep them off the card (open, drag) */}
-      {starting && (
-        <span className="contents" onPointerDown={stop} onKeyDown={stop} onClick={stop}>
-          <HandoffPopover task={task} anchor={startRef} open onClose={() => setStarting(false)} />
-        </span>
-      )}
-      {ctx.trackerSync[task.id] && <span className="card-sync" role="status">{ctx.trackerSync[task.id].text}</span>}
-      {(session || task.assigneeSessionId || goneOf(task)) && (
-        <div className="card-foot">
-          {!session && <AgentGone task={task} ctx={ctx} />}
-          {session && (chipStates(task) ? <AgentBadge task={task} session={session} ctx={ctx} /> : <CardLive task={task} session={session} />)}
-        </div>
-      )}
-    </>
-  )
+  const url = materialUrl(task.externalUrl)
+  return <>
+    <div className="card-top">
+      {handle}
+      <span className="card-id mono">{key}</span>
+      {url && <a className="card-link" href={url} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере"
+        data-tip="Открыть в трекере" onClick={stop} onKeyDown={stop} onPointerDown={stop}><ExternalLink /></a>}
+      {parent && <span className="card-parent mono" data-tip={parent.title}>↳ {taskKey(parent, ctx.byId)}</span>}
+      <span className="grow" />
+      {task.hidden && <span className="chip">скрыта</span>}
+      {task.priority && <PriorityMark p={task.priority} />}
+    </div>
+    <button type="button" className="card-title" onKeyDown={stop}>{task.title}</button>
+    {ws && ctx.showRepo && <span className="ellipsis muted task-project">{ws.name}</span>}
+    <div className="task-card-actions">
+      <TrackerStatusLink task={task} ctx={ctx} />
+      <TaskQuickAction task={task} ctx={ctx} />
+    </div>
+    {ctx.trackerSync[task.id] && <span className="card-sync" role="status">{ctx.trackerSync[task.id].text}</span>}
+  </>
 })
 
 function PriorityMark({ p }: { p: Priority }) {
@@ -131,85 +124,6 @@ function PriorityMark({ p }: { p: Priority }) {
         <rect key={i} x={1 + i * 4} y={8 - i * 3} width="2.5" height={3 + i * 3} rx="0.6" opacity={i < level ? 1 : 0.25} />
       ))}
     </svg>
-  )
-}
-
-/** The task's agent went away (task log agent_gone) and no agent took the task since. */
-function goneOf(task: Task): { how: string; sessionId?: string } | null {
-  for (let i = task.log.length - 1; i >= 0; i--) {
-    const e = task.log[i]
-    if (e.type === 'agent_gone') return { how: String(e.data?.how ?? 'removed'), sessionId: e.data?.sessionId as string | undefined }
-    if (e.type === 'started' || e.type === 'rework') return null
-  }
-  return null
-}
-
-/** «агент удалён» / «агент в архиве» (+ «Открыть из архива»: the chat opens read-only, with «Вернуть»). */
-function AgentGone({ task, ctx }: { task: Task; ctx: BoardCtx }) {
-  const gone = goneOf(task)
-  if (!gone) return task.assigneeSessionId ? <span className="card-agent muted">агент удалён</span> : null // older servers: a dangling assignee
-  const archived = gone.how !== 'removed' && !!gone.sessionId && ctx.sessions.has(gone.sessionId)
-  return (
-    <span className="card-agent muted">
-      {archived ? 'агент в архиве' : 'агент удалён'}
-      {archived && (
-        <button type="button" className="btn btn-ghost btn-xs" onPointerDown={stop} onKeyDown={stop}
-          onClick={(e) => { e.stopPropagation(); openSession(gone.sessionId!) }}>Открыть из архива</button>
-      )}
-    </span>
-  )
-}
-const WAITS = new Set(['waiting_answer', 'waiting_permission', 'auth', 'stalled'])
-
-/**
- * The card's live line: what its agent does now («Выполняет: Edit sum.js · 2 мин», «ждёт разрешения 3 мин»,
- * «агент закончил»), the worktree's uncommitted changes, one click into the chat; once it finished, what to do next.
- */
-function CardLive({ task, session }: { task: Task; session: Session }) {
-  const v = sessionVisualState(session)
-  const tool = useCurrentTool(session)
-  const line = useStateLine(session)
-  const start = useTurnStart(session)
-  const now = useNow()
-  const reworkOn = useFeature('rework')
-  const [reworking, setReworking] = useState(false)
-  const reworkRef = useRef<HTMLButtonElement>(null)
-  const cwd = session.worktreePath ?? session.cwd
-  const changed = useStore((st) => st.git[wtKey(cwd)]?.status?.files.filter((f) => !f.service).length
-    ?? Object.values(st.worktrees).flat().find((w) => normPath(w.path) === normPath(cwd))?.dirty
-    ?? task.worktrees?.find((w) => normPath(w.path) === normPath(cwd))?.dirty ?? 0)
-  // its turn is over on a task still open: the next step is the person's (look at the diff, commit, PR, rework)
-  const finished = task.agentState === 'done' || v === 'done' || (v === 'idle' && (task.status === 'review' || task.status === 'in_progress'))
-  const since = session.lastEventAt ?? session.lastActivityAt
-  const text = v === 'running' && tool ? `Выполняет: ${tool}`
-    : WAITS.has(v) ? `${STATE_LABEL[v]} ${dur(now - since)}`
-      : finished ? `агент закончил ${ago(session.lastActivityAt, now)}`
-        : line || statusText(session)
-  const go = (fn: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn() }
-  return (
-    <div className="card-live" data-s={v}>
-      <div className="card-live-row">
-        <button type="button" className="card-live-line" data-tip={`${session.title}: открыть чат`} onPointerDown={stop} onKeyDown={stop} onClick={go(() => openSession(session.id))}>
-          <StatusIcon session={session} />
-          <span className="ellipsis">{text}</span>
-          {v === 'running' && tool && start && <span className="muted num">{dur(now - start)}</span>}
-        </button>
-        {changed > 0 && <span className="card-changes num" data-tip={`${changed} ${plural(changed, 'незакоммиченный файл', 'незакоммиченных файла', 'незакоммиченных файлов')}`}>±{changed}</span>}
-      </div>
-      {finished && (
-        <div className="card-actions" onPointerDown={stop} onKeyDown={stop}>
-          <button type="button" className="btn btn-ghost btn-xs" onClick={go(() => openTab({ kind: 'diff', cwd, path: null }))}><GitCompare />Дифф</button>
-          {changed > 0 && <button type="button" className="btn btn-ghost btn-xs" onClick={go(() => { openWorktree(cwd); showPanel('changes') })}><GitCommitHorizontal />Коммит</button>}
-          {!task.pr && <button type="button" className="btn btn-ghost btn-xs" onClick={go(() => openDialog({ kind: 'pr', cwd }))}><GitPullRequest />PR</button>}
-          {reworkOn && (
-            <>
-              <button ref={reworkRef} type="button" className="btn btn-ghost btn-xs" aria-expanded={reworking} onClick={go(() => setReworking(true))}><Wrench />Доработать</button>
-              {reworking && <span className="contents" onClick={stop}><ReworkPopover task={task} anchor={reworkRef} open onClose={() => setReworking(false)} /></span>}
-            </>
-          )}
-        </div>
-      )}
-    </div>
   )
 }
 

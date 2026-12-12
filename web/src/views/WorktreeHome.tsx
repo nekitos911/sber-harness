@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import { ScrollList } from '../components/ScrollList'
+import { useHistoryCutoff } from '../components/WorkspaceParams'
 import { HistoryList } from '../components/HistoryList'
 import { Copy, FolderOpen, FolderTree, GitBranch, GitCompareArrows, MessageSquarePlus, SquareTerminal } from 'lucide-react'
 import { openSession, openTask, sessionWorktree, showPanel, useFeature, useStore, wtKey } from '../store'
@@ -82,6 +83,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
       .sort((a, b) => a.rank - b.rank || b.s.lastActivityAt - a.s.lastActivityAt)
   }, [here, elsewhere, linked, agents])
   const visibleIds = useMemo(() => new Set(rows.map(({ s }) => s.id)), [rows])
+  const cutoff = useHistoryCutoff()
   const origin = !main && !wt?.orphan && createdFrom
   const name = ws?.name ?? basename(cwd)
 
@@ -117,7 +119,9 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
 
       <section className="wt-home-section">
         <h2>Чаты и терминалы <span className="num">{rows.length}</span></h2>
-        {rows.length ? <ScrollList items={rows}
+        {rows.length ? <ScrollList items={rows} older={({ rank, s, terminal }) => rank === 2 && s.lastActivityAt < cutoff &&
+          !s.waitingFor && !s.pinnedAt && !s.interrupted && !s.openQuestionCount && !s.queued &&
+          (terminal ? s.status === 'exited' : s.status === 'done' || s.status === 'idle' || s.status === 'stopped')}
           search={rows.length > 12 ? { label: 'Поиск по чатам и терминалам', text: r => `${r.title} ${r.status} ${r.s.cwd}` } : undefined}
           render={({ s, title, terminal, outside, status }) => (
             <button type="button" key={s.id} className="wt-home-row" onClick={() => openSession(s.id)}
@@ -135,7 +139,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
 
       {linked.length > 0 && <section className="wt-home-section">
         <h2>Задачи <span className="num">{linked.length}</span></h2>
-        <ScrollList items={linked}
+        <ScrollList items={linked} older={t => t.status === 'done' && t.updatedAt < cutoff}
           search={linked.length > 12 ? { label: 'Поиск по задачам', text: t => `${t.externalId ?? t.id} ${t.title}` } : undefined}
           render={t => (
             <button type="button" key={t.id} className="wt-home-row wt-home-task" onClick={() => openTask(t.id)}

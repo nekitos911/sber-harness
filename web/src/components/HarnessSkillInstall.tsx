@@ -23,15 +23,24 @@ export function HarnessSkillInstall({ id }: { id: string }) {
     loadAgentMeta(id, true)
   }, { inline: true, onError: message => { setError(message); loadAgentMeta(id, true) } })
   return <section className="install-cmd" aria-label="Навык Harness">
-    <strong data-tip="harness-orchestration">Оркестрация Harness</strong>
-    <span role="status">{state === 'installed' ? <><CircleCheck className="ok" aria-hidden /> Установлен</>
-      : state === 'different' ? <><TriangleAlert aria-hidden /> Установлена другая версия</>
-      : state === 'missing' ? 'Не установлен. Агенту недоступна инструкция по координации исполнителей.' : meta === undefined ? 'Проверяем…' : 'Статус недоступен'}</span>
-    {supported && state === 'missing' && <Button size="sm" busy={busy} onClick={() => void install()}>Установить harness-orchestration</Button>}
+    <div className="skill-heading">
+      <strong data-tip="harness-orchestration">Оркестрация Harness</strong>
+      <span className="skill-state" role="status" data-state={state}>
+        {state === 'installed' ? <><CircleCheck aria-hidden />Установлен</>
+          : state === 'different' ? <><TriangleAlert aria-hidden />Другая версия</>
+          : state === 'missing' ? 'Не установлен' : meta === undefined ? 'Проверяем…' : 'Нет данных'}
+      </span>
+    </div>
+    {state === 'different'
+      ? <p className="skill-explanation">Локальный файл отличается от версии Harness. При замене ваши правки в нём пропадут.</p>
+      : state === 'missing' || state === 'installed'
+        ? <p className="skill-explanation">Навык объясняет агенту, как распределять задачи между исполнителями и собирать результаты.</p>
+        : meta !== undefined && <p className="skill-explanation">Не удалось проверить навык в профиле агента.</p>}
+    {supported && state === 'missing' && <Button size="sm" busy={busy} onClick={() => void install()}>Установить навык</Button>}
     {supported && state === 'different' && (!confirm
       ? <Button size="sm" onClick={() => setConfirm(true)}>Обновить навык</Button>
       : <div className="install-confirm" role="alertdialog" aria-label="Замена навыка Harness">
-        <span>Заменить существующий файл <code>{meta?.orchestrationSkillPath}</code> версией Harness?</span>
+        <span>Заменить файл версией Harness?{meta?.orchestrationSkillPath && <code>{meta.orchestrationSkillPath}</code>}</span>
         <Button size="sm" variant="danger" busy={busy} onClick={() => void install(true)}>Заменить файл</Button>
         <Button size="sm" disabled={busy} onClick={() => setConfirm(false)}>Отмена</Button>
       </div>)}

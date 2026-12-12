@@ -81,6 +81,7 @@ export interface State extends Prefs {
   closedTabs: Record<string, Tab>
   defaultProjectsDir?: string
   conn: 'connecting' | 'open' | 'closed'
+  connectionAttempt?: number
   loaded: boolean
   authExpired: boolean // server restarted with a new token: only a reload helps
   scheme: Theme
@@ -356,7 +357,8 @@ systemScheme?.addEventListener?.('change', () => {
 
 // ---------- server features (client/server version skew) ----------
 
-export type Feature = 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
+export type Feature = 'memory-reclaim' | 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
+  | 'launch-autonomy'
   | 'agent-info' | 'models-refresh' | 'tracker-links' | 'worktree-meta' | 'open' | 'board-columns' | 'review-loop' | 'skills-install' | 'demo'
   | 'assistant-reply' | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
 

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { memo, useState, useEffect } from 'react'
 import { Bot, SquareTerminal } from 'lucide-react'
 import { useStore } from '../store'
 import type { Session } from '../types'
@@ -37,11 +37,11 @@ export function TerminalIcon({ session }: { session: Session }) {
   return src ? <img src={src} width={14} height={14} alt="" /> : <SquareTerminal />
 }
 
-export function SessionTabIcon({ session }: { session: Session }) {
+export const SessionTabIcon = memo(function SessionTabIcon({ session }: { session: Session }) {
   if (session.kind === 'terminal') return <TerminalIcon session={session} />
   return <span className="session-tab-icon">
     {(session.status !== 'idle' || session.executionQueued || session.waitingFor || !!session.bgShells?.length) && <StatusIcon session={session} />}
     {session.launcherId === 'gigacode' || session.agent === 'gigacode'
       ? <img src={gigacode} width={14} height={14} alt="" /> : <Bot size={14} aria-hidden />}
   </span>
-}
+})

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
-import { CircleAlert, RotateCcw } from 'lucide-react'
+import { CircleAlert, LoaderCircle, RotateCcw } from 'lucide-react'
 import { api, ApiError, errorText } from '../../api'
-import { openScreen, openSession, setState, showPanel, toast, upsertSession } from '../../store'
+import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
 import { continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
 import type { Message, Session } from '../../types'
@@ -31,6 +31,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const submitting = useRef(false)
   const retryAt = session.startRetryAt ?? session.revive?.due
   const retryIn = useCountdown(retryAt)
+  const reviveLimit = useStore(state => state.settings?.session?.revive?.attempts)
   const providerDelay = useCountdown(session.startRetryNotBefore)
   const [log, setLog] = useState<string | null>(null)
   const [loadingLog, setLoadingLog] = useState(false)
@@ -107,6 +108,27 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
     }
   }
 
+  if (retryAt && !recovery && !sandbox && !transferred && !interrupted && !reconciliation && !hook) {
+    const count = session.startRetryAt ? session.startRetryCount : session.revive?.count
+    const limit = session.startRetryAt ? (session.startRetryLimit ?? 1) - 1 : reviveLimit
+    const status = providerDelay ? 'Сервер занят' : session.startRetryReason === 'settings_busy' ? 'Настройки заняты' : 'Повтор запуска'
+    return <section className="chat-retry" aria-label="Автоматический повтор">
+      <div className="row">
+        <LoaderCircle className="spinner" aria-hidden />
+        <span role="status">{status}{count ? ` · ${count}${limit && limit >= count ? '/' + limit : ''}` : ''}</span>
+        <span className="num">{retryIn > 0 ? `через ${retryIn} с` : 'запускаем…'}</span>
+        <Button size="sm" variant="ghost" busy={busy} onClick={() => void run('cancel-retry')}>Отменить повтор</Button>
+      </div>
+      {feedback && <span role="alert">{feedback}</span>}
+      <details>
+        <summary>Подробности</summary>
+        <p>{technical?.summary ?? diagnosticText(summary)}</p>
+        {reviveOn && !providerDelay && <Button size="sm" disabled={busy} onClick={() => void run('revive')}>Повторить сейчас</Button>}
+        <Button size="sm" variant="ghost" busy={loadingLog} onClick={() => void loadLog()}>Загрузить лог агента</Button>
+        {log && <pre tabIndex={0}>{diagnosticText(log)}</pre>}
+      </details>
+    </section>
+  }
   let title = retryAt ? session.startRetryReason === 'settings_busy' ? 'Временная блокировка настроек' : 'Ожидается повтор запуска' : session.revive?.gaveUp ? 'Попытки запуска исчерпаны' : 'Ход прервался'
   const attempt = session.startRetryCount !== undefined && session.startRetryLimit
     ? `${session.startRetryCount + 1}/${session.startRetryLimit}` : null

@@ -27,7 +27,10 @@ after(async () => {
 const state = async () => (await h.api('GET', '/api/state')).body;
 const session = async (id) => (await state()).sessions.find((s) => s.id === id);
 const messages = async (id) => (await h.api('GET', `/api/sessions/${id}/messages`)).body;
-const settled = (id) => waitFor(async () => { const s = await session(id); return !s.pid && !s.turnClosing && s.status !== 'running' && s; }, { what: `${id} settled` });
+const settled = (id) => waitFor(async () => {
+  const s = await session(id);
+  return !s.pid && !s.queued && !s.executionQueued && !s.turnClosing && s.status !== 'running' && s;
+}, { what: `${id} settled` });
 const runsOf = (sid) => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.env.HARNESS_SESSION_ID === sid);
 const allowedIn = (argv) => argv.flatMap((a, i) => (a === '--allowed-tools' ? [argv[i + 1]] : []));
 
@@ -163,6 +166,9 @@ test('automatic placement isolates workers in the same repository and in another
   assert.equal(child.placement, 'new-child');
   assert.notEqual(path.resolve(child.cwd), path.resolve(w.cwd));
   assert.notEqual(path.resolve(child.cwd), path.resolve(repo));
+  // The child's report can wake the owner again after the initial turn went idle.
+  await waitFor(async () => (await messages(w.id)).some(m => m.from === child.id && m.kind === 'user'),
+    { what: 'the owner received the child report' });
   await settled(child.id);
   await settled(w.id);
 

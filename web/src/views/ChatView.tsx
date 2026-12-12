@@ -61,9 +61,9 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
 }
 
 function LogicalChatView({ id, active }: { id: string; active: boolean }) {
-  const outbox = useOutbox()
+  const outbox = useOutbox(id)
   // Keep reconciling pending deliveries even when their tab is hidden.
-  const listen = active || outbox.some(o => outboxSessionId(o) === id)
+  const listen = active || outbox.length > 0
   const session = useStore((s) => s.sessions.find((x) => x.id === id), listen)
   const conn = useStore((s) => s.conn)
   const compressCommand = useStore((s) => s.agents.find((agent) => agent.id === session?.agent)?.compressCommand) ?? '/compress'
@@ -377,11 +377,20 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     setPaging(false)
   }, [active, history, id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !messages || !initialScroll.current) return
     const saved = initialScroll.current
     initialScroll.current = null
-    if (typeof saved.id === 'string') void jumpRef.current(saved.id, saved.offset)
+    if (typeof saved.id !== 'string') return
+    // On return the anchor is usually already on the page. Restore it before paint without
+    // rebuilding the transcript for a jump or marking the last message as read.
+    const row = transcript.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(saved.id)}"]`)
+    if (row && !row.closest('[inert]')) {
+      restored.current = true
+      stick.current = false
+      showMsg(saved.id, saved.offset)
+      viewportAnchor.current = saved
+    } else void jumpRef.current(saved.id, saved.offset)
   }, [active, messages])
 
   const persistScroll = (el: HTMLDivElement) => {

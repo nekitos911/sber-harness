@@ -28,13 +28,14 @@ function probeFailure(probe: AgentVersionProbe | null | undefined) {
     ? 'Проверка запуска не ответила за 8 секунд' : 'Проверка запуска завершилась ошибкой')
 }
 
-export function AgentStatus({ id, searching }: { id: string; searching?: boolean }) {
+export function AgentStatus({ id, searching, transport }: { id: string; searching?: boolean; transport?: 'headless' | 'acp' }) {
   const meta = useAgentMeta(id)
   const now = useNow()
   const [checking, setChecking] = useState(false)
   const [checkError, setCheckError] = useState<string | null>(null)
   const agent = useStore((s) => s.agents.find((entry) => entry.id === id))
-  const mode = useStore((s) => s.settings?.agents[id]?.transport) ?? 'headless'
+  const configured = useStore((s) => s.settings?.agents[id]?.transport)
+  const mode = transport ?? configured ?? 'headless'
   const login = async () => {
     try {
       adoptSession(await api<Session>('POST', '/sessions', { kind: 'terminal', agent: id, title: 'Вход в ' + (agent?.label ?? id) }))

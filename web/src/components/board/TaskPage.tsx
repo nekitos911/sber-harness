@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Copy, Ellipsis, GitBranch, ExternalLink, EyeOff, GitMerge, History, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
+import { Bot, Copy, Ellipsis, FileText, GitBranch, ExternalLink, EyeOff, GitMerge, History, Link2, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
-import { closeDetail, getState, openDialog, openPr, openSession, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
+import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
 import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
@@ -19,15 +19,17 @@ import { TaskReport } from './TaskReport'
 import { reportGitRoot, taskReports } from './taskReportData'
 import { branchPrIdentity, prIdentity } from '../../lib/prStateModel'
 import { openPrSettings, usePr } from '../../lib/pr'
-import { AgentBadge, chipChat, type BoardCtx } from './TaskCard'
+import { AgentBadge, chipChat, TaskQuickAction, type BoardCtx } from './TaskCard'
+import { Modal } from '../ui/Dialog'
 import { agentChip, chipStates } from '../../lib/agentChip'
 import { batchTargets } from '../../lib/taskBatch'
 import { PLAN_STATE, dur, sessionVisualState } from '../../lib/sessionState'
 import { runAction, useActionJob } from '../../lib/jobs'
 import { deliver } from '../../lib/outbox'
 import { copy } from '../WorktreeMenu'
-import { listedChat, taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
-import { DetailBar, Meta } from '../DetailPage'
+import { listedChat, taskAttentionChat } from '../../lib/pending'
+import { DetailBar } from '../DetailPage'
+import { materialUrl, taskMaterials, type TrackerCard } from './taskMaterials'
 
 /** Optimistic: the change shows at once; the server's answer settles it, a failure rolls back (with a toast). */
 async function patchTask(id: string, fields: Partial<Task> & { comment?: string }) {
@@ -60,8 +62,8 @@ function useDraft(value: string, key: string) {
   return [draft, set] as const
 }
 
-/** One task as a page over «Задачи»: title and status, a meta row (column, agent, targets, worktrees), the work, the journal. */
-export function TaskPage({ task, ctx }: { task: Task | undefined; ctx: BoardCtx }) {
+/** The tracker's status and the local board column have separate actions. */
+export function TaskPage({ task, ctx, openTracker }: { task: Task | undefined; ctx: BoardCtx; openTracker?: boolean }) {
   if (!task) {
     return (
       <div className="detail-page" tabIndex={-1}>
@@ -74,17 +76,17 @@ export function TaskPage({ task, ctx }: { task: Task | undefined; ctx: BoardCtx 
       </div>
     )
   }
-  return <TaskBody task={task} ctx={ctx} />
+  return <TaskBody key={task.id} task={task} ctx={ctx} openTracker={openTracker} />
 }
 
-function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCtx; openTracker?: boolean }) {
   const titleId = useId()
   const now = useNow()
   const board = useStore(s => s.settings?.board)
   const trackerOn = useStore((s) => s.integrations.tasks)
   const connected = useStore((s) => s.conn === 'open')
   const [panel, setPanel] = useState<'assign' | 'send' | 'link' | 'remove' | null>(null)
-  const [trackerOpen, setTrackerOpen] = useState(false)
+  const [trackerOpen, setTrackerOpen] = useState(openTracker)
   const closePanel = () => {
     panelRef.current?.closest('.detail-page')?.querySelector<HTMLButtonElement>('.task-menu')?.focus()
     setPanel(null)
@@ -103,8 +105,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const attention = taskAttentionChat(task, ctx.sessions)
   const owner = ctx.owners.get(task.id)
   const chatTarget = attention ?? owner?.session ?? session
-  const chatAction = attention ? taskAttentionLabel(attention) : chatTarget?.role === 'coordinator' ? 'Открыть чат координатора' : 'Открыть чат'
-  const root = useStore((s) => s.workspaces.find(w => w.kind === 'root')?.path)
+  const handoffRef = useRef<HTMLButtonElement>(null)
   const reworkOn = useFeature('rework')
   const gitRoot = useStore(s => reportGitRoot(task, session, s.workspaces))
   const hasReport = !!taskReports(task, session).current
@@ -119,9 +120,12 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
     const saved = await api<Task>('PATCH', `/tasks/${encodeURIComponent(task.id)}`, { status })
     setState((s) => ({ tasks: upsert(s.tasks, saved) }))
   })
-  const hasKids = (ctx.kids.get(task.id)?.length ?? 0) > 0
 
   const imported = isImported(task)
+  const trackerUrl = materialUrl(task.externalUrl)
+  const column = <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob}
+    value={task.status} display={statusJob ? 'Меняем…' : <><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status, board)}</>}
+    onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
   // Imported tasks are only hidden by DELETE (re-import keeps them hidden); local ones are deleted.
   const removeKey = `remove-task:${task.id}`
   const removeJob = useActionJob(removeKey)
@@ -134,22 +138,22 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
 
 
   return (
-    <div className="detail-page" role="region" aria-label={`${key} · ${task.title}`} tabIndex={-1}>
+    <div className="detail-page task-detail" role="region" aria-label={`${key} · ${task.title}`} tabIndex={-1}>
       <DetailBar back="Задачи" crumbs={<>
         {parent && <><button type="button" className="dp-crumb" onClick={() => ctx.onOpen(parent.id)} data-tip={`Родительская задача: ${parent.title}`}>{taskKey(parent, ctx.byId)}</button><span aria-hidden>/</span></>}
         <span className="mono" data-tip={task.id}>{key}</span>
       </>}>
-        {task.externalUrl && (
+        {trackerUrl && (
           <>
-            <a className="icon-btn" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере">
+            <a className="icon-btn" href={trackerUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере">
               <ExternalLink />
             </a>
-            <IconButton label="Скопировать ссылку на задачу" icon={<Copy />} onClick={() => copy(task.externalUrl!, 'ссылка на задачу')} />
+            <IconButton label="Скопировать ссылку на задачу" icon={<Copy />} onClick={() => copy(trackerUrl, 'ссылка на задачу')} />
           </>
         )}
         <MenuButton className="task-menu" label="Ещё действия" icon={<Ellipsis />} align="right" items={[
           { label: 'Назначить агенту…', icon: <UserPlus />, disabled: !!owner, onSelect: () => setPanel('assign') },
-          ...(task.externalUrl ? [
+          ...(trackerUrl ? [
             { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
           ] : []),
           { label: 'Передать задачу в существующий чат…', icon: <Send />, disabled: !!owner, onSelect: () => setPanel('send') },
@@ -160,26 +164,21 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
       <div className="dp-scroll">
         <header className="dp-head">
           <div className="dp-title">
-            <TitleField id={titleId} task={task} />
+            <h1 className="dp-title-text">{task.title}</h1>
           </div>
           <div className="dp-primary">
-            {chatTarget ? (
-              <Button variant="primary" icon={<StatusIcon session={chatTarget} />} onClick={() => openSession(chatTarget.id)}>{chatAction}</Button>
-            ) : (
-              <Button ref={primaryRef} variant="primary" icon={<Play />} disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}
-                data-tip={root ? 'Рабочая папка · ' + root : undefined}>
-                {root ? 'Начать чат по задаче' : 'Передать агенту'}
-              </Button>
-            )}
+            <TaskQuickAction task={task} ctx={ctx} />
             {reworkable && !attention && <Button ref={primaryRef} size="sm" variant="ghost" icon={<Wrench />} onClick={() => setPop('rework')}>Доработать</Button>}
-            {!chatTarget && <HandoffPopover task={task} anchor={primaryRef} open={pop === 'handoff'} onClose={() => setPop(null)} />}
             {reworkable && !attention && <ReworkPopover task={task} anchor={primaryRef} open={pop === 'rework'} onClose={() => setPop(null)} />}
           </div>
           <div className="dp-sub">
-            <span className="dp-sub-key mono">{key}</span>
-            <span className="dp-status" data-s={task.status}><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status, board)}</span>
-            {task.externalStatus && <span className="chip" data-tip="Статус в трекере">трекер: {task.externalStatus}</span>}
-            {owner && <span className="chip">Координатор · {PLAN_STATE[owner.state]}</span>}
+            {imported && (trackerOn && task.externalId ?
+              <Button size="sm" className="task-status-trigger" onClick={() => setTrackerOpen((open) => !open)}
+                aria-haspopup="dialog" aria-label={`Изменить статус в трекере · ${task.externalStatus ?? 'Неизвестен'}`}>
+                Статус в трекере <strong>{task.externalStatus || 'Неизвестен'}</strong> <Pencil aria-hidden />
+              </Button>
+              : <span className="muted">Трекер не подключён{task.externalStatus && ` · Последний статус — ${task.externalStatus}`}</span>)}
+            {!imported && column}
             {task.hidden && <span className="chip">скрыта с доски</span>}
             <span className="muted" data-tip={`обновлено ${fullTime(task.updatedAt)}`}>
               {task.takenAt ? `в работе с ${relTime(task.takenAt, now)}` : `обновлено ${relTime(task.updatedAt, now)}`}
@@ -202,26 +201,8 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             </div>}
           </div>
         )}
-        <div className="dp-meta">
-          <Meta label="Колонка на доске">
-            <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob} value={task.status} display={statusJob ? "Меняем…" : undefined} onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
-          </Meta>
-          {trackerOn && task.externalId && <Meta label="Статус в трекере">
-            <Button size="sm" variant="ghost" onClick={() => setTrackerOpen((open) => !open)} aria-expanded={trackerOpen} aria-controls={`${titleId}-tracker`}>
-              {task.externalStatus ?? 'Неизвестен'} · Изменить
-            </Button>
-          </Meta>}
-          <Meta label="Агент">
-            {session ? <TaskAgent task={task} session={session} ctx={ctx} /> : <span className="muted">{owner ? 'Исполнитель ожидает назначения' : 'Не назначен'}</span>}
-            {session && <span className="dp-agent-meta muted" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>}
-          </Meta>
-          <Meta label="Целевые ветки">
-            <TargetsLine targets={task.targets} workspaceId={task.workspaceId} onChange={(targets) => void patch({ targets })} />
-          </Meta>
-          <Meta label="Рабочие деревья"><TaskWorktrees task={task} /></Meta>
-        </div>
-
         <div className="dp-body">
+          {trackerOpen && trackerOn && task.externalId && <TrackerStatus task={task} onClose={() => setTrackerOpen(false)} />}
           <TaskReport task={task} session={session} rework={!attention} />
           {owner && <Disclosure className="batch-plan drawer-more dp-fold" summary={<h3>Задачи координатора</h3>}>
             {batchTargets(owner.session).map(target => {
@@ -264,45 +245,43 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             {!owner && panel === 'assign' && <AssignForm task={task} onDone={closePanel} />}
             {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={closePanel} />}
           </div>}
-          {trackerOn && task.externalId && <div id={`${titleId}-tracker`} hidden={!trackerOpen}>{trackerOpen && <TrackerStatus task={task} />}</div>}
-
-          <section className="dp-card">
-            <h3 className="dp-card-head">Описание{imported && <span className="muted">из трекера</span>}</h3>
-            {imported ? (task.description.trim() ? <div className="md-preview drawer-desc"><Markdown text={task.description} /></div> : <ExternalCard task={task} full />) : <DescriptionField task={task} />}
-            {(task.externalLinks?.length ?? 0) > 0 && (
-              <ul className="drawer-links" aria-label="Ссылки из полей задачи">
-                {task.externalLinks!.map((l) => <li key={l.url}><span className="muted">{l.name}: </span><a href={l.url} target="_blank" rel="noreferrer noopener">{l.url}</a></li>)}
-              </ul>
-            )}
-          </section>
-          {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
-          {(task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
-          {hasKids && <Subtasks task={task} ctx={ctx} />}
-
-          <Disclosure className="drawer-more dp-fold" summary={<h3>Настроить запуск</h3>}>
-            <WorkSummary task={task} />
-            {!session && !owner && (
-              <div className="row">
-                <button ref={startRef} type="button" className="btn btn-sm" disabled={blocked.length > 0} onClick={() => setPop('start')}><Play />Взять в работу в репозитории…</button>
-                <StartPopover task={task} anchor={startRef} open={pop === 'start'} onClose={() => setPop(null)} />
-              </div>
-            )}
-          </Disclosure>
-          {trackerOn && task.externalId && imported && task.description.trim() && (
-            <Disclosure className="drawer-more dp-fold" summary={<h3>Данные из трекера</h3>}>
-              <ExternalCard task={task} full={false} />
+          <TaskDescription task={task} enabled={trackerOn && !!task.externalId} />
+          <Disclosure className="task-more" summary="Дополнительно">
+            {imported && <div className="task-local-column"><span>На доске</span>{column}</div>}
+            {session && <div className="row"><TaskAgent task={task} session={session} ctx={ctx} />
+              <span className="muted" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>
+            </div>}
+            {owner && <span className="chip">Координатор · {PLAN_STATE[owner.state]}</span>}
+            {!!task.worktrees?.length && <TaskWorktrees task={task} />}
+            {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
+            {(task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
+            <Disclosure className="drawer-more" summary="Ветки и запуск">
+              <WorkSummary task={task} />
+              <TargetsLine targets={task.targets} workspaceId={task.workspaceId} onChange={(targets) => void patch({ targets })} />
+              {!session && !owner && (
+                <div className="row">
+                  {!chatTarget && <>
+                    <Button ref={handoffRef} size="sm" disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}>Передать с уточнениями…</Button>
+                    <HandoffPopover task={task} anchor={handoffRef} open={pop === 'handoff'} onClose={() => setPop(null)} />
+                  </>}
+                  <button ref={startRef} type="button" className="btn btn-sm" disabled={blocked.length > 0} onClick={() => setPop('start')}><Play />Взять в работу в репозитории…</button>
+                  <StartPopover task={task} anchor={startRef} open={pop === 'start'} onClose={() => setPop(null)} />
+                </div>
+              )}
             </Disclosure>
-          )}
-          <Disclosure className="drawer-more dp-fold" summary={<h3>Ещё: приоритет, зависимости, метки</h3>}>
-            <div className="props">
-              <Prop label="Приоритет"><Select size="sm" label="Приоритет" value={task.priority ?? ''} onChange={(v) => void patch({ priority: (v || null) as Task['priority'] })}
-                options={[{ value: '', label: 'Без приоритета' }, ...(['high', 'medium', 'low'] as const).map((p) => ({ value: p, label: PRIORITY[p] }))]} /></Prop>
-              <Prop label="Зависимости"><DepsField task={task} ctx={ctx} onChange={(deps) => void patch({ deps })} /></Prop>
-              <Prop label="Метки"><ChipsInput values={task.labels} label="метку" onChange={(labels) => void patch({ labels })} /></Prop>
-            </div>
-            {!hasKids && <Subtasks task={task} ctx={ctx} />}
+            <Disclosure className="drawer-more" summary="Изменить задачу">
+              <TitleField id={titleId} task={task} />
+              {!imported && <DescriptionField task={task} />}
+              <div className="props">
+                <Prop label="Приоритет"><Select size="sm" label="Приоритет" value={task.priority ?? ''} onChange={(v) => void patch({ priority: (v || null) as Task['priority'] })}
+                  options={[{ value: '', label: 'Без приоритета' }, ...(['high', 'medium', 'low'] as const).map((p) => ({ value: p, label: PRIORITY[p] }))]} /></Prop>
+                <Prop label="Зависимости"><DepsField task={task} ctx={ctx} onChange={(deps) => void patch({ deps })} /></Prop>
+                <Prop label="Метки"><ChipsInput values={task.labels} label="метку" onChange={(labels) => void patch({ labels })} /></Prop>
+              </div>
+            </Disclosure>
+            <Subtasks task={task} ctx={ctx} />
+            <Activity task={task} sessions={ctx.sessions} />
           </Disclosure>
-          <Activity task={task} sessions={ctx.sessions} />
         </div>
       </div>
     </div>
@@ -419,7 +398,7 @@ function WorkSummary({ task }: { task: Task }) {
   return (
     <div className="work-summary">
       <div className="work-line">
-        <span>{repo ? repo.name : <span className="muted">{task.worktrees?.length ? 'по рабочим деревьям ниже' : 'не выбран (агент решит)'}</span>}</span>
+        <span>{repo ? repo.name : <span className="muted">{task.worktrees?.length ? 'По рабочим деревьям' : 'Репозиторий выберет агент'}</span>}</span>
         <span className="muted">·</span>
         <span className="mono" data-tip={task.branch ? undefined : 'создастся при запуске'}>{branch}</span>
         {agent && <><span className="muted">·</span><span>{agent}</span></>}
@@ -527,102 +506,164 @@ interface Transitions { current: string; transitions: { id: string; label: strin
  * Changing the tracker status is explicit; moving the card never touches the tracker.
  * Newer servers list the allowed transitions; older ones take a free-text status.
  */
-function TrackerStatus({ task }: { task: Task }) {
+function TrackerStatus({ task, onClose }: { task: Task; onClose: () => void }) {
   const connected = useStore((s) => s.conn === 'open')
   const tasks = useStore((s) => s.tasks)
   const known = useMemo(() => [...new Set(tasks.map((t) => t.externalStatus).filter((x): x is string => !!x))], [tasks])
   const [list, setList] = useState<Transitions | null | 'loading'>('loading')
   const [status, setStatus] = useState('')
   const [comment, setComment] = useState('')
+  const [withComment, setWithComment] = useState(false)
+  const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [why, setWhy] = useState<string | null>(null) // the tracker did not give the list (not: an older server)
 
   useEffect(() => {
-    let live = true
-    api<Transitions>('GET', `/tasks/${encodeURIComponent(task.id)}/transitions`).then(
-      (r) => { if (live) { setList(r?.transitions ? r : null); setWhy(null) } },
-      (e) => { if (live) { setList(null); setWhy(e instanceof ApiError && e.status !== 404 && e.status !== 501 ? e.message : null) } }, // free-text status below
-    )
-    return () => { live = false }
+    const controller = new AbortController()
+    setList('loading')
+    setStatus('')
+    setError('')
+    setWhy(null)
+    queueMicrotask(async () => {
+      if (controller.signal.aborted) return
+      try {
+        const r = await api<Transitions>('GET', `/tasks/${encodeURIComponent(task.id)}/transitions`, undefined, { signal: controller.signal })
+        if (!controller.signal.aborted) setList(Array.isArray(r?.transitions) ? r : null)
+      } catch (e) {
+        if (controller.signal.aborted) return
+        setList(null)
+        if (e instanceof ApiError && e.status !== 404 && e.status !== 501) setWhy(e.message)
+      }
+    })
+    return () => controller.abort()
   }, [task.id, task.externalStatus])
 
   const transitions = list && list !== 'loading' ? list.transitions : null
-  const label = transitions?.find((t) => t.id === status)?.label ?? status.trim()
+  const label = transitions ? transitions.find((t) => t.id === status)?.label : status.trim()
+  const canSubmit = connected && list !== 'loading' && !!label && !!status.trim()
   const submit = async () => {
+    if (!canSubmit || busy) return
     setBusy(true)
-    const body = transitions ? { transition: status, comment: comment.trim() || undefined } : { status: status.trim(), comment: comment.trim() || undefined }
-    const res = await tryApi<Task | { ok: true }>('POST', `/tasks/${encodeURIComponent(task.id)}/tracker-status`, body)
-    setBusy(false)
-    if (res === undefined) return
-    if (res && 'id' in res) setState((s) => ({ tasks: upsert(s.tasks, res) }))
-    toast(`Статус в трекере: ${label}`, 'ok')
-    setStatus('')
-    setComment('')
+    setError('')
+    const body = transitions ? { transition: status } : { status: status.trim() }
+    try {
+      const res = await api<Task | { ok: true }>('POST', `/tasks/${encodeURIComponent(task.id)}/tracker-status`, {
+        ...body, comment: withComment && comment.trim() || undefined,
+      })
+      if (res && 'id' in res) setState((s) => ({ tasks: upsert(s.tasks, res) }))
+      toast(res && 'externalStatus' in res && res.externalStatus ? `Статус в трекере · ${res.externalStatus}` : 'Переход отправлен в трекер', 'ok')
+      onClose()
+    } catch (e) { setError(errorText(e)) }
+    finally { setBusy(false) }
   }
   const current = (list && list !== 'loading' ? list.current : null) ?? task.externalStatus ?? 'неизвестен'
   return (
-    <section className="drawer-section">
-      <h3>Статус в трекере <span className="chip chip-mono">{current}</span></h3>
-      <p className="field-hint">Перемещение карточки по доске не меняет статус в трекере, только эта форма.</p>
-      <div className="tracker-form">
+    <Modal title={`Статус ${task.externalId} в трекере`} submitLabel="Изменить в трекере"
+      busy={busy} lockWhileBusy disabled={!canSubmit} onSubmit={() => void submit()} onClose={onClose}>
+      <div className="task-transition">
+        <p>Сейчас <strong>{current}</strong></p>
         {list === 'loading' ? (
           <Skeleton rows={1} label="Загрузка переходов…" />
         ) : transitions ? (
-          <Select label="Переход в трекере" value={status} onChange={setStatus} disabled={!transitions.length}
+          <Select label="Переход в трекере" value={status} onChange={setStatus} disabled={!transitions.length || busy}
             placeholder={transitions.length ? 'Выберите переход…' : 'Нет доступных переходов'}
             options={transitions.map((t) => ({ value: t.id, label: t.label }))} />
         ) : (
           <>
             <SuggestInput label="Новый статус в трекере" placeholder="Новый статус" value={status} onChange={setStatus} suggestions={known} />
-            {why && <p className="field-hint">Список переходов из трекера не загрузился ({why}). Напишите статус, как он называется в трекере: переход в него найдётся по названию.</p>}
+            {why && <p className="field-hint">Не удалось загрузить переходы. Введите точное название статуса. {why}</p>}
           </>
         )}
-        <button type="button" className="btn" disabled={!connected || !status.trim() || busy} onClick={() => void submit()}>{busy ? 'Меняем…' : 'Изменить в трекере'}</button>
-        <textarea className="textarea" rows={2} placeholder="Комментарий (необязательно)" aria-label="Комментарий к смене статуса" value={comment} onChange={(e) => setComment(e.target.value)} />
+        {list !== 'loading' && (!transitions || transitions.length > 0) && <Disclosure summary="Добавить комментарий" open={withComment} onToggle={setWithComment}>
+          <textarea className="textarea" rows={2} disabled={busy} aria-label="Комментарий к смене статуса" value={comment} onChange={(e) => setComment(e.target.value)} />
+        </Disclosure>}
+        {error && <p className="field-error" role="alert">{error}</p>}
       </div>
-    </section>
+    </Modal>
   )
 }
 
-interface External { fields: Record<string, unknown>; description: string; links?: { type: string; from: string; to: string }[] }
+function TaskReference({ task, code, title }: { task?: Task; code: string; title?: string }) {
+  const template = useStore(s => s.settings?.integrations?.tasks?.urlTemplate)
+  const text = [code, title || task?.title].filter(Boolean).join(' · ')
+  if (task) return <button type="button" className="link" onClick={() => openTask(task.id)}>{text}</button>
+  const href = template?.includes('{key}') && /^[A-Z][A-Z0-9_]*-\d+$/i.test(code)
+    ? materialUrl(template.replaceAll('{key}', encodeURIComponent(code))) : null
+  return href ? <a href={href} target="_blank" rel="noopener noreferrer">{text} <ExternalLink aria-hidden /></a> : <strong>{text}</strong>
+}
 
-/** An imported task without a description: read the card from the tracker on open (newer servers). */
-function ExternalCard({ task, full }: { task: Task; full: boolean }) {
-  const [card, setCard] = useState<External | 'loading' | { error: string }>('loading')
+function TaskDescription({ task, enabled }: { task: Task; enabled: boolean }) {
+  const [card, setCard] = useState<TrackerCard>()
+  const [failure, setFailure] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  const tasks = useStore(st => st.tasks)
   useEffect(() => {
-    let live = true
-    api<External>('GET', `/tasks/${encodeURIComponent(task.id)}/external`).then(
-      (r) => { if (live) setCard(r) },
-      (e) => { if (live) setCard(e instanceof ApiError && e.status === 404 ? { error: '' } : { error: errorText(e) }) },
-    )
-    return () => { live = false }
-  }, [task.id])
-  if (card !== 'loading' && 'error' in card && !card.error) return null // endpoint absent on this server
-  // With a description already on the card only the links matter; fetch quietly and show nothing until they come.
-  if (!full) return card !== 'loading' && !('error' in card) && card.links?.length ? <section className="drawer-section"><TrackerLinks task={task} links={card.links} /></section> : null
-  const show = (v: unknown) => (Array.isArray(v) ? v.join(', ') : v === null || v === undefined || v === '' ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))
-  return (
-    <section className="drawer-section">
-      <h3>Из трекера</h3>
-      {card === 'loading' ? <Skeleton rows={4} label="Загрузка карточки из трекера…" /> : 'error' in card ? (
-        <p className="field-error">Не удалось загрузить карточку: {card.error}</p>
-      ) : (
-        <>
-          <div className="props">
-            {Object.entries(card.fields).filter(([, v]) => show(v)).map(([k, v]) => (
-              <Prop key={k} label={k}><span className="prop-text">{show(v)}</span></Prop>
-            ))}
+    if (!enabled) return
+    const controller = new AbortController()
+    setFailure('')
+    // Skip a card that unmounted before the tracker request could start.
+    queueMicrotask(async () => {
+      if (controller.signal.aborted) return
+      try {
+        const result = await api<TrackerCard>('GET', `/tasks/${encodeURIComponent(task.id)}/external`, undefined, { signal: controller.signal })
+        if (controller.signal.aborted) return
+        if (result && typeof result === 'object' && !Array.isArray(result)) setCard(result)
+        else setFailure('Трекер не вернул карточку.')
+      } catch (e) { if (!controller.signal.aborted) setFailure(errorText(e)) }
+    })
+    return () => controller.abort()
+  }, [task.id, enabled, attempt])
+  const { docs, related, links } = taskMaterials(task, card)
+  const trackerDescription = typeof card?.description === 'string' && card.description.trim()
+  const description = trackerDescription || task.description?.trim()
+  const fields = card?.fields && typeof card.fields === 'object' ? Object.entries(card.fields).filter(([, v]) => v != null && v !== '') : []
+  const loading = enabled && !card && !failure
+  return <section className="dp-card task-description">
+    <h3 className="dp-card-head">Описание{isImported(task) && description && <span className="muted">{trackerDescription ? 'Из трекера' : 'Сохранённая копия'}</span>}</h3>
+    {description ?
+      <div className="md-preview drawer-desc"><Markdown text={description} /></div>
+      : loading ? <Skeleton rows={2} label="Загрузка описания…" /> : <p className="muted">Описание недоступно.</p>}
+    {(docs.length > 0 || related.length > 0) && <section className="task-materials" aria-label="Материалы задачи">
+      <h4>Материалы <span className="num">{docs.length + related.length}</span></h4>
+      {docs.map(doc => {
+        const source = doc.ticket && doc.ticket !== task.externalId ? `Из задачи ${doc.ticket}`
+          : doc.href ? (isImported(task) ? 'Ссылка из трекера' : 'Ссылка из задачи') : 'Файл проекта'
+        return <div className="task-material" key={doc.href ?? doc.path}>
+          <FileText aria-hidden />
+          <div className="task-material-main">
+            {doc.href ? <a href={doc.href} target="_blank" rel="noreferrer noopener" data-tip={doc.path}>
+              {doc.label} <ExternalLink aria-hidden />
+            </a> : <strong>{doc.label}</strong>}
+            <small>{source} · {doc.href ? doc.path : <code>{doc.path}</code>}</small>
           </div>
-          {card.description.trim() && <div className="md-preview"><Markdown text={card.description} /></div>}
-          {!!card.links?.length && <TrackerLinks task={task} links={card.links} />}
-        </>
-      )}
-    </section>
-  )
+        </div>
+      })}
+      {related.map(item => {
+        const match = tasks.find(t => t.externalId === item.key)
+        return <div key={item.key} className="task-material">
+          <Link2 aria-hidden />
+          <div className="task-material-main">
+            <TaskReference task={match} code={item.key} title={item.title} />
+            <small>{item.label && `${item.label} · `}Связь в трекере{item.unavailable && ' · Данные недоступны'}</small>
+          </div>
+        </div>
+      })}
+    </section>}
+    {(failure || card?.linksStatus === 'unavailable') && <div className="task-source-error" role="status">
+      <span>{failure ? 'Не удалось обновить материалы.' : 'Не удалось загрузить связи.'}</span>
+      <button type="button" className="link" onClick={() => setAttempt(n => n + 1)}>Повторить</button>
+      {failure && <details><summary>Подробности</summary>{failure}</details>}
+    </div>}
+    {links.length > 0 && <TrackerLinks task={task} links={links} />}
+    {fields.length > 0 && <Disclosure summary="Данные из трекера">
+      <div className="props">{fields.map(([k, v]) =>
+        <Prop key={k} label={k}><span className="prop-text">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span></Prop>)}</div>
+    </Disclosure>}
+  </section>
 }
 
 /** «Связи» from the tracker: decomposition children first (with titles when they are on the board), then the rest. */
-function TrackerLinks({ task, links }: { task: Task; links: NonNullable<External['links']> }) {
+function TrackerLinks({ task, links }: { task: Task; links: NonNullable<TrackerCard['links']> }) {
   const tasks = useStore((s) => s.tasks)
   const linksOn = useFeature('tracker-links')
   const [busy, setBusy] = useState(false)
@@ -639,26 +680,17 @@ function TrackerLinks({ task, links }: { task: Task; links: NonNullable<External
   }
   return (
     <div className="tracker-links">
-      <h4>Связи</h4>
-      {kids.map((k) => {
-        const t = onBoard(k)
-        return (
-          <div key={k} className="link-row">
-            <span className="chip chip-mono">{k}</span>
-            <span className={t ? 'ellipsis' : 'muted'}>{t ? t.title : 'ещё не на доске'}</span>
-            <span className="muted">подзадача</span>
-          </div>
-        )
-      })}
-      {other.map((l, i) => (
-        <div key={`${l.type}-${i}`} className="link-row">
-          <span className="chip chip-mono">{l.from === me ? l.to : l.from}</span>
-          <span className="ellipsis">{onBoard(l.from === me ? l.to : l.from)?.title ?? ''}</span>
-          <span className="muted">{l.type}</span>
+      <h4>Связи <span className="num">{links.length}</span></h4>
+      {[...kids.map(code => ({ code, type: 'Подзадача' })), ...other.map(l => ({ code: l.from === me ? l.to : l.from, type: l.type }))].map(({ code, type }, i) => (
+        <div key={`${code}-${i}`} className="link-row">
+          <TaskReference code={code} task={onBoard(code)} />
+          <span className="muted">{type}</span>
         </div>
       ))}
       {missing.length > 0 && linksOn && (
-        <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void importKids()}>{busy ? 'Добавляем…' : `Добавить подзадачи на доску (${missing.length})`}</button>
+        <Disclosure summary="Импорт подзадач">
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void importKids()}>{busy ? 'Добавляем…' : `Добавить подзадачи на доску (${missing.length})`}</button>
+        </Disclosure>
       )}
     </div>
   )
@@ -817,7 +849,7 @@ function Activity({ task, sessions }: { task: Task; sessions: Map<string, Sessio
         {log.map((l, i) => {
           const chat = sessions.get(l.by)
           const Icon = l.by === 'user' ? User : l.by === 'harness' ? Settings2 : Bot
-          const url = typeof l.data?.url === 'string' ? l.data.url : null
+          const url = materialUrl(l.data?.url)
           return (
             <li key={i}>
               <span className="timeline-dot" aria-hidden><Icon /></span>

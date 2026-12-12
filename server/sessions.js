@@ -54,6 +54,13 @@ const ARGV_PROMPT_MAX = 24000;
 export const newId = (prefix, bytes = 4) => `${prefix}_${randomBytes(bytes).toString('hex')}`;
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 
+// Check before routing: a rejected launch must not bind a task or deliver to a saved chat.
+export function checkLaunchAutonomy(value, kind = 'chat') {
+  if (value === undefined) return;
+  if (!autonomyModes.has(value)) fail(400, 'autonomy: consult, independent или no_questions');
+  if (kind !== 'chat') fail(400, 'autonomy доступна только для чата');
+}
+
 
 
 /**
@@ -239,7 +246,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     createSessionContext({ config, store, catalog, followupScope });
   store.keepLoaded = (sid) => !!rt.get(sid)?.running; // a streaming turn keeps its transcript in memory
   // agents.<id>.transport "acp": long-lived agent processes; session.warm = its process is loaded
-  const memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB);
+  const hostPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB);
+  const memoryPressure = (demand = false) => hostPressure() || !!hooks.budgetPressure?.(demand);
   const acp = createAcp({
     settings: agent => config.agents[agent] ?? {},
     memoryPressure,
@@ -387,7 +395,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     runtime(s.id).waitingForConnection = !allowed;
     if (!allowed && acp.waitingReason(s.id) === 'memory') return 'memory';
     return allowed;
-  }, memoryPressure, config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
+  }, memoryPressure: () => memoryPressure(true), config, taskKey: executionTask, running: () => db.sessions.flatMap((s) => {
     const r = rt.get(s.id);
     if (!r?.running || r.closedEarly || r.executionSuspended) return [];
     const scope = executionTask(s);
@@ -606,7 +614,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.cwd, s.worktreePath, s.branch, s.plan?.attemptId, s.externalSessionId, s.queue.map(item => [item.id, item.text, item.cut, item.deliveryMode])])).digest('hex');
   }
 
-  function sessionView(s) {
+  function sessionView(s, batch) {
     if (s.kind !== 'chat' || s.virtual) return s;
     const openQuestionRefs = s.openQuestionRefs ?? (s.openQuestionCount
       ? questionRefs(store.messages(s.id).filter(m => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer)) : []);
@@ -614,7 +622,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       provider: s.launcherId ?? s.agent, externalSessionId: s.externalSessionId ?? null,
       workspaceId: s.workspaceId ?? null, cwd: s.cwd, lastSyncAt: s.cliSyncedAt ?? null };
     const wait = admission.waitReason(s.id);
-    return { ...s, ownership, ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s),
+    return { ...s, ownership, ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
       openQuestionRefs, autonomy: autonomy(s), approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
       ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
         ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
@@ -1631,6 +1639,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             hooks.confirmWorktreeCreation?.(s, creation)?.catch(() => {});
           }
           updateMessage(s, m);
+          if (wasRunning && s.parentId && r.running && !r.stopRequested && !r.handle?.reattached && !r.compressing && !r.recoveringAcp) {
+            hooks.workerProgress?.(s, 'step');
+          }
           if (wasRunning && r.running && !r.handle?.reattached && !r.stopRequested && !s.waitingFor && !r.compressing && !r.recoveringAcp && (c.guard || m.tool.status === 'error' || m.tool.exitCode || successfulQuery(m.tool))) {
             const state = c.guard ??= {};
             const revision = behaviorRevision(s, db);
@@ -1639,6 +1650,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
                   !s.waitingFor && find(s.id) === s && behaviorRevision(s, db) === revision) {
                 suggestion.note = addMessage(s, { kind: 'system', systemInfo: 'behavior-guard',
                   text: suggestion.text + '\nДоставка не подтверждена.' });
+                hooks.workerProgress?.(s, 'repeat');
               }
             }).catch(() => resetBehavior(state)); // An unavailable diagnostic cannot fail the agent turn.
           }
@@ -4306,6 +4318,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const wake = reviveCfg().stallWakeMin;
       if (stalled && wake && r?.running && r.stallNotifiedTurn !== r.turn && quietMs >= wake * 60000) {
         r.stallNotifiedTurn = r.turn;
+        hooks.workerProgress?.(s, 'stall');
         hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null,
           text: 'Агент давно не присылал событий. Откройте чат, чтобы проверить ход.', actions: ['open'] });
       }
@@ -4525,7 +4538,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
 
     children: (sid) => db.sessions.filter((s) => s.parentId === sid),
-    view: sessionView,
+    view: s => sessionView(s),
+    views() {
+      // Share model discovery only within this synchronous state snapshot.
+      const byAgent = new Map();
+      return db.sessions.map(s => {
+        if (!byAgent.has(s.agent)) byAgent.set(s.agent, {});
+        return sessionView(s, byAgent.get(s.agent));
+      });
+    },
     resourceState() {
       const loaded = acp.processes();
       const roots = [...loaded];
@@ -4557,6 +4578,21 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         checks: { used: budget.activeBuilds, limit: limits.checks }, executionQueued: budget.executionQueued };
     },
     executionStats: admission.stats,
+    hasResourceChildren() {
+      if (admission.activeChecks() || acp.processes().length) return true;
+      for (const r of rt.values()) if (r.pty || r.handle?.pid || r.bgHosts?.size) return true;
+      return false;
+    },
+    reclaimMemory() {
+      const protectedIds = new Set(api.activeRuntimeSessions({ includeObservers: true }));
+      for (const s of db.sessions) {
+        if (s.queue?.length || s.stopping || s.waitingFor || s.openQuestionCount || s.pendingQuestion ||
+            s.status === 'running' || admission.waiting(s.id)) protectedIds.add(s.id);
+      }
+      const releasedConnections = acp.reclaimIdle(protectedIds);
+      for (const c of acp.processes()) protectedIds.add(c.sid);
+      return { releasedConnections, releasedTranscripts: store.reclaimTranscripts(protectedIds) };
+    },
     wakeExecution: admission.wake,
     refreshAcpPool: acp.changed,
     holdsChildConnection(parent, child) {
@@ -4720,6 +4756,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (cwd && !isDir(cwd)) fail(400, `cwd — не папка: ${cwd}`);
 
       const dormant = o.deferSetup === true && kind === 'chat' && role === 'solo' && !o.prompt;
+      const initialAutonomy = o.autonomy ?? config.orchestration?.defaultAutonomy;
       let agent = o.agent || null;
       let agentCfg = null;
       if (kind === 'chat' || (agent && agent !== 'shell')) {
@@ -4757,8 +4794,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         branch: o.branch ?? place.branch ?? null,
         role,
         parentId: o.parentId ?? null,
-        ...(kind === 'chat' && !o.parentId && autonomyModes.has(config.orchestration?.defaultAutonomy)
-          && { autonomy: config.orchestration.defaultAutonomy }),
+        ...(kind === 'chat' && !o.parentId && autonomyModes.has(initialAutonomy) && { autonomy: initialAutonomy }),
         ...(typeof o.profile === 'string' && o.profile ? { profile: o.profile } : {}), // its agent type (~/.gigacode/agents/<profile>.md)
         taskId: o.taskId ?? null,
         status: 'idle',

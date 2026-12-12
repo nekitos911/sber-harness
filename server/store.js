@@ -307,14 +307,15 @@ function openStore(dataDir, release) {
   }
 
   /** At most MAX_LOADED transcripts stay in memory: the least recently used, saved and idle ones go. */
-  function evict() {
-    let over = transcripts.size - MAX_LOADED;
+  function evict(limit = MAX_LOADED, protectedIds) {
+    const before = transcripts.size;
     for (const sid of transcripts.keys()) {
-      if (over <= 0) break;
-      if (dirty.has(`t:${sid}`) || keepLoaded(sid)) continue;
+      if (transcripts.size <= limit) break;
+      if (dirty.has(`t:${sid}`) || keepLoaded(sid) || protectedIds?.has(sid)) continue;
       transcripts.delete(sid);
-      over--;
+      if (protectedIds) resumeIndex.delete(sid);
     }
+    return before - transcripts.size;
   }
 
   const onExit = () => { flush(true); closed = true; release(); };
@@ -354,6 +355,7 @@ function openStore(dataDir, release) {
     set onNotice(fn) { onNotice = fn; },
     set keepLoaded(fn) { keepLoaded = fn; },
     loadedTranscripts: () => transcripts.size,
+    reclaimTranscripts: protectedIds => evict(0, protectedIds),
     flush: () => flush(true),
     checkpoint,
     discard,

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useMemo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
 import { ArrowUp, FileText, Plus, ShieldCheck, Square, X } from 'lucide-react'
 import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
@@ -58,7 +58,7 @@ function readDeliveryMode(): DeliveryMode {
 }
 
 /** `force`: the person took over a chat GigaCode writes in a terminal — its messages go even so. */
-export function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
+export const Composer = memo(function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const settings = useSettings()
   const agentSettings = settings?.agents[session.agent]
@@ -269,41 +269,87 @@ export function Composer({ session, active, force = false, reply, onReply }: { r
     ref.current?.focus()
   }
 
-  const setModel = async (model: string | null) => {
-    const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model })
-    if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
-  }
   const [modePending, setModePending] = useState(false)
   const [modeError, setModeError] = useState<string | null>(null)
-  const setMode = async (approvalMode: string) => {
-    setModePending(true)
-    setModeError(null)
-    try {
-      const saved = await api<Session>('PATCH', `/sessions/${session.id}`, { approvalMode })
-      setState((st) => ({ sessions: upsertSession(st.sessions, saved) }))
-    } catch (error) { setModeError(errorText(error)) }
-    finally { setModePending(false) }
-  }
+  const lastLaunch = useStore((s) => s.messages[session.id]?.findLast((message) => message.kind === 'user' && !!message.runInfo), active)
+  // Typing and moving the caret do not change the model, approval or context controls.
+  const controls = useMemo(() => {
+    const setModel = async (model: string | null) => {
+      const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model })
+      if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+    }
+    const setMode = async (approvalMode: string) => {
+      setModePending(true)
+      setModeError(null)
+      try {
+        const saved = await api<Session>('PATCH', `/sessions/${session.id}`, { approvalMode })
+        setState((st) => ({ sessions: upsertSession(st.sessions, saved) }))
+      } catch (error) { setModeError(errorText(error)) }
+      finally { setModePending(false) }
+    }
 
-  const policy = session.approvalPolicy
-  const mode = (policy?.scope === 'restricted' ? policy.mode : policy?.requested) ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
-  const lastLaunch = useStore((s) => s.messages[session.id]?.findLast((message) => message.kind === 'user' && !!message.runInfo))
-  const cliMode = lastLaunch?.runInfo?.cliMode ?? session.effectiveApprovalMode
-  const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
-  const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
-    : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
-  const questionMode = session.autonomy ? questionModes[session.autonomy] : null
-  const autonomy = questionMode?.label
-  const AutonomyIcon = questionMode?.Icon ?? ShieldCheck
-  const modeDescription = [
-    session.readOnly && 'Доступ к рабочей области: только чтение.',
-    autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
-    policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
-    cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
-    lastLaunch?.runInfo ? `Песочница этого запуска: ${lastLaunch.runInfo.sandbox ?? 'выключена'}.` : null,
-  ].filter(Boolean).join(' ')
-  const modeLabels = { ...agentSettings?.approvalModeLabels, ...agent?.approvalModeLabels }
-  const modes = agentSettings?.approvalModes ?? agent?.approvalModes ?? (mode ? [mode] : [])
+    const policy = session.approvalPolicy
+    const mode = (policy?.scope === 'restricted' ? policy.mode : policy?.requested) ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
+    const cliMode = lastLaunch?.runInfo?.cliMode ?? session.effectiveApprovalMode
+    const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
+    const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
+      : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
+    const questionMode = session.autonomy ? questionModes[session.autonomy] : null
+    const autonomy = questionMode?.label
+    const AutonomyIcon = questionMode?.Icon ?? ShieldCheck
+    const modeDescription = [
+      session.readOnly && 'Доступ к рабочей области: только чтение.',
+      autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
+      policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
+      cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
+      lastLaunch?.runInfo ? `Песочница этого запуска: ${lastLaunch.runInfo.sandbox ?? 'выключена'}.` : null,
+    ].filter(Boolean).join(' ')
+    const modeLabels = { ...agentSettings?.approvalModeLabels, ...agent?.approvalModeLabels }
+    const modes = agentSettings?.approvalModes ?? agent?.approvalModes ?? (mode ? [mode] : [])
+    return <>
+      {modes.length > 0 && (
+        <Select
+          size="sm"
+          label={policy?.scope === 'delegated' ? 'Подтверждения исполнителей' : 'Режим подтверждений'}
+          description={modeDescription}
+          compactHints
+          className={'composer-mode-icon' + (FULL_ACCESS.has(mode) ? ' mode-access' : '')}
+          triggerIcon={<ShieldCheck aria-hidden />}
+          placement="top-start"
+          value={mode}
+          busy={modePending}
+          invalid={!!modeError}
+          onChange={(m) => void setMode(m)}
+          display={session.readOnly ? 'Только чтение · ' + modeShort(mode) : modeShort(mode)}
+          options={modes.map((m) => {
+            const option = approvalOption(m, modeLabels)
+            const disabled = !!policy && !policy.options.includes(m)
+            const hint = disabled ? policy.scope === 'delegated' ? 'Профиль не поддерживает ограниченный режим координатора.' :
+              'Режим ограничен ролью или профилем этого агента.' : option.hint
+            return { ...option, hint, disabled }
+          })}
+        />
+      )}
+      {autonomy && (session.parentId || session.virtual
+        ? <span className={'composer-mode-icon inherited' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} role="img" tabIndex={0} aria-label={'Самостоятельность координатора · ' + autonomy} data-tip={'Самостоятельность координатора. ' + questionMode?.hint}><AutonomyIcon aria-hidden /></span>
+        : <Select size="sm" label="Самостоятельность" className={'composer-mode-icon' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} placement="top-start"
+            compactHints description={'Когда агент задаёт вопросы. ' + questionMode?.hint} triggerIcon={<AutonomyIcon aria-hidden />}
+            value={session.autonomy!} options={questionOptions} onChange={async value => {
+              const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
+              if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
+            }} />)}
+      <span className="grow" />
+      <ModelPicker
+        agentId={session.agent}
+        openKey={session.id}
+        label="Модель"
+        value={session.model}
+        current={session.cliModel}
+        onChange={(model) => void setModel(model)}
+      />
+      <ContextRing session={session} running={running} />
+    </>
+  }, [session, agentSettings, agent, lastLaunch, running, modePending, modeError])
 
   return (
     <>
@@ -437,47 +483,7 @@ export function Composer({ session, active, force = false, reply, onReply }: { r
       <div className="composer-bar">
         <IconButton label="Приложить файл" icon={<Plus />} onClick={() => { discardFollowup(); fileInput.current?.click() }} />
         <input ref={fileInput} type="file" multiple hidden onChange={(e) => { void attach([...(e.target.files ?? [])]); e.target.value = '' }} />
-        {modes.length > 0 && (
-          <Select
-            size="sm"
-            label={policy?.scope === 'delegated' ? 'Подтверждения исполнителей' : 'Режим подтверждений'}
-            description={modeDescription}
-            compactHints
-            className={'composer-mode-icon' + (FULL_ACCESS.has(mode) ? ' mode-access' : '')}
-            triggerIcon={<ShieldCheck aria-hidden />}
-            placement="top-start"
-            value={mode}
-            busy={modePending}
-            invalid={!!modeError}
-            onChange={(m) => void setMode(m)}
-            display={session.readOnly ? 'Только чтение · ' + modeShort(mode) : modeShort(mode)}
-            options={modes.map((m) => {
-              const option = approvalOption(m, modeLabels)
-              const disabled = !!policy && !policy.options.includes(m)
-              const hint = disabled ? policy.scope === 'delegated' ? 'Профиль не поддерживает ограниченный режим координатора.' :
-                'Режим ограничен ролью или профилем этого агента.' : option.hint
-              return { ...option, hint, disabled }
-            })}
-          />
-        )}
-        {autonomy && (session.parentId || session.virtual
-          ? <span className={'composer-mode-icon inherited' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} role="img" tabIndex={0} aria-label={'Самостоятельность координатора · ' + autonomy} data-tip={'Самостоятельность координатора. ' + questionMode?.hint}><AutonomyIcon aria-hidden /></span>
-          : <Select size="sm" label="Самостоятельность" className={'composer-mode-icon' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} placement="top-start"
-              compactHints description={'Когда агент задаёт вопросы. ' + questionMode?.hint} triggerIcon={<AutonomyIcon aria-hidden />}
-              value={session.autonomy!} options={questionOptions} onChange={async value => {
-                const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
-                if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
-              }} />)}
-        <span className="grow" />
-        <ModelPicker
-          agentId={session.agent}
-          openKey={session.id}
-          label="Модель"
-          value={session.model}
-          current={session.cliModel}
-          onChange={(model) => void setModel(model)}
-        />
-        <ContextRing session={session} running={running} />
+        {controls}
         <div className="composer-actions" data-split={hasDraft && (running || !!session.plan) || undefined}>
           {showStop ? (
             <button type="button" className="composer-stop" disabled={stopPending} onClick={() => void stopSession(session)}
@@ -508,4 +514,4 @@ export function Composer({ session, active, force = false, reply, onReply }: { r
     </div>
     </>
   )
-}
+})

@@ -2,6 +2,14 @@ import os from 'node:os';
 
 const MiB = 1024 ** 2;
 const memoryCapacity = () => Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
+export const validMemoryBudget = value => value === 0 || Number.isInteger(value) && value >= 512 && value <= 262144;
+
+export function memoryBudgetBytes(value) {
+  if (value && validMemoryBudget(value)) return value * MiB;
+  const capacityMiB = Math.floor(memoryCapacity() / (3 * 256 * MiB)) * 256;
+  return Math.max(512, Math.min(8192, 1024 + os.availableParallelism() * 512, capacityMiB)) * MiB;
+}
+
 const positiveLimit = value => Number.isInteger(value) && value >= 1 && value <= 50 ? value : undefined;
 const scopeOf = (scope) => typeof scope === 'function' ? scope() : scope;
 
@@ -59,13 +67,13 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       waitingForMemory: waiting.filter(r => r.reason === 'memory').length,
       waitReasons: Object.fromEntries(waiting.filter(r => r.ownerId && r.reason).map(r => [r.ownerId, r.reason])) };
   }
-  function reason(request) {
+  function reason(request, pass = {}) {
     if (paused && !request.resuming) return 'paused';
     const scope = scopeOf(request.scope);
     const limits = executionLimits(config.orchestration);
     if (request.heavy && heavyCount() >= limits.checks) return 'build';
     if (scope || request.heavy !== undefined) {
-      const active = [...running(), ...[...checks.values()].map(check => scopeOf(check.scope))];
+      const active = pass.active ??= [...running(), ...[...checks.values()].map(check => scopeOf(check.scope))];
       if (active.length >= limits.global || scope && active.filter(key => key === scope).length >= limits.task) return 'slot';
     }
     if (!request.resuming && memoryPressure()) return 'memory';
@@ -82,19 +90,21 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
     queueMicrotask(() => {
       scheduled = false;
       let waitingMemory = false;
+      const pass = {};
       for (const [id, request] of pending) {
         if (!request.valid()) {
           pending.delete(id);
           request.cancel?.();
           continue;
         }
-        request.reason = reason(request);
+        request.reason = reason(request, pass);
         if (request.reason) {
           if (request.reason === 'memory') waitingMemory = true;
           continue;
         }
         pending.delete(id);
         request.start();
+        pass.active = null; // a synchronous start can consume a slot or move its scope
       }
       // Free host memory can recover without a harness event. Sample only while this gate is blocking a start.
       if (waitingMemory && !memoryTimer) {

@@ -1011,6 +1011,13 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       const c = conns.get(sid);
       return !!c && !hold(c) && evict(c, 'mcp_assignment');
     },
+    reclaimIdle(protectedIds) {
+      let released = 0;
+      for (const c of conns.values()) {
+        if (!protectedIds.has(c.sid) && !hold(c) && evict(c, 'memory')) released++;
+      }
+      return released;
+    },
     /** The user's answer to a held session/request_permission; false when nothing waits for it any more. */
     answer(sid, permissionId, optionId) {
       const c = conns.get(sid);

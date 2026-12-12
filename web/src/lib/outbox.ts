@@ -81,8 +81,12 @@ const patch = (id: string, fields: Partial<Outgoing>) => put(list.map((o) => o.i
 const drop = (id: string) => put(list.filter((o) => o.id !== id))
 export const dismissOutgoing = (id: string) => { if (!active.has(id)) drop(id) }
 
-export function useOutbox(): Outgoing[] {
-  return useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => list)
+const empty: Outgoing[] = []
+const subscribeOutbox = (f: () => void) => { subs.add(f); return () => { subs.delete(f) } }
+
+export function useOutbox(sessionId: string): Outgoing[] {
+  // Keep the snapshot stable for tabs which have no pending deliveries.
+  return useSyncExternalStore(subscribeOutbox, () => list.some(o => outboxSessionId(o) === sessionId) ? list : empty)
 }
 
 export const outboxSessionId = (o: Outgoing) => sessionContinuityId(getState().sessions, o.sessionId)

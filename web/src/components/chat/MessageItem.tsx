@@ -170,6 +170,11 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
   const clipOnly = pasted.refs.length === 1 && raw.trim() === '«Вставленный текст»'
   const text = clipOnly ? '' : fromHarness ? raw.replace(/^\s*\[harness\]\s*/, '').replace(/(\r?\n)\s*\[harness\]\s*/g, '$1') : raw
   if (fromOther && !fromHarness) {
+    if (m.agentMessage?.subtype === 'worker_checkpoint') {
+      const reason = m.agentMessage.status === 'repeat' ? 'Повторяются действия с одинаковым результатом.'
+        : m.agentMessage.status === 'stall' ? 'Давно нет новых событий.' : 'Пора сверить промежуточный результат с заданием.'
+      return <ChatMail incoming text={reason} targets={[m.from!]} label="Проверка хода работы" />
+    }
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
     const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
     const label = notice ? notice.label : m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :

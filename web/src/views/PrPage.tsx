@@ -2,7 +2,8 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { ArrowRight, Bot, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
 import { api, errorText, qs } from '../api'
 import { parseDiff, type DiffFile } from '../lib/diff'
-import { FileDiff } from './DiffView'
+import { PrChanges, type PrTarget } from './PrChanges'
+import { PrCommentAction } from '../components/PrCommentAction'
 import { Markdown } from '../components/Markdown'
 import { openDialog, openSession, openTask, openWorktree, useFeature, useStore, type Detail } from '../store'
 import { changePrState, loadPrExact, prActionBlock, reloadPrsMine, type PrItem } from '../lib/prsMine'
@@ -25,12 +26,6 @@ const discussionPositions = new WeakMap<Detail, number>()
 function commentFile(files: Map<string, DiffFile>, path: string) {
   const clean = path.replaceAll('\\', '/').replace(/^\.\//, '')
   return files.get(clean) ?? (/^[ab]\//.test(clean) ? files.get(clean.slice(2)) : undefined)
-}
-
-function commentRow(file: DiffFile, line: number) {
-  // Сервис не передаёт сторону диффа. Сначала ищем строку новой версии.
-  const index = file.lines.findIndex(row => row.new === line)
-  return index < 0 ? file.lines.findIndex(row => row.old === line) : index
 }
 
 export const REVIEW_ICON = { approved: Check, changes: X, pending: Clock }
@@ -94,8 +89,8 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const scroll = useRef<HTMLDivElement>(null)
   const restore = useRef(entry && discussionPositions.get(entry))
   const [tab, setTab] = useState<'talk' | 'files'>(() => entry && discussionPositions.has(entry) ? 'talk' : 'files')
-  const [target, setTarget] = useState<{ file: DiffFile; row: number } | null>(null)
-  const destination = useRef<HTMLDivElement>(null)
+  const [target, setTarget] = useState<PrTarget | null>(null)
+  const [split, setSplit] = useState(false)
   const cwd = useStore((s) => s.workspaces.find((w) => w.id === it.workspaceId)?.path ?? '')
   const headCwd = useStore((s) => it.workspaceId && it.head
     ? s.worktrees[it.workspaceId]?.find((w) => w.branch === it.head)?.path : undefined)
@@ -140,28 +135,13 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   }, [d, tab])
 
   const selectTab = (next: 'files' | 'talk') => {
-    if (next !== tab) setTarget(null)
+    if (tab !== next && scroll.current) scroll.current.scrollTop = 0
     setTab(next)
   }
   const goToFile = (file: DiffFile, line?: number | null) => {
-    setTarget({ file, row: line ? commentRow(file, line) : -1 })
+    setTarget({ path: file.path, line: line ?? null })
     setTab('files')
   }
-  useLayoutEffect(() => {
-    const root = destination.current
-    if (!target || !root || tab !== 'files') return
-    // FileDiff использует defaultOpen. Повторный выбор раскрывает и вручную свёрнутый файл,
-    // не пересоздавая его и не теряя черновик комментария к коду.
-    const toggle = root.querySelector<HTMLButtonElement>('.diff-file > .disclosure-head > .disclosure-toggle')
-    if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click()
-    // Из обсуждения открывается новый несвёрнутый unified diff: одна строка на DiffLine.
-    const row = target.row < 0 ? null : root.querySelectorAll<HTMLElement>('.diff-table .dr')[target.row]
-    if (row) row.tabIndex = -1
-    const focus = row ?? toggle
-    const anchor = row ?? root
-    focus?.focus({ preventScroll: true })
-    anchor.scrollIntoView({ block: row ? 'center' : 'start', inline: 'nearest' })
-  }, [tab, target])
   const problem = tab === 'files' ? d?.diff.error : d?.comments.error
   const hasContent = tab === 'files' ? d?.diff.text !== undefined : d?.comments.items !== undefined
   const browse = () => window.open(it.url, '_blank', 'noopener,noreferrer')
@@ -231,29 +211,9 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
               )}
             {ok && (!problem || hasContent) && (tab === 'files' ? (
                 <>
-                  {files.length > 1 && (
-                    <nav className="dp-files" aria-label="Изменённые файлы">
-                      <ul>
-                        {files.map((f, i) => (
-                          <li key={`${f.path}:${i}`}>
-                            <button type="button" className="dp-file" data-tip={f.path} data-tip-trunc
-                              aria-current={target?.file === f ? 'location' : undefined}
-                              onClick={() => goToFile(f)}>
-                              <span className="ellipsis mono">{f.path}</span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    </nav>
-                  )}
-                  {files.map((f, i) => {
-                    const selected = target?.file === f
-                    return <div key={`${f.path}:${i}`} id={`prf-${i}`} className="dp-file-diff" ref={selected ? destination : null}>
-                      <FileDiff cwd={headCwd ?? cwd} openSource={!!headCwd} f={f} open={i < 10 || selected}
-                        limit={selected && target.row >= 1500 ? target.row + 20 : undefined} hideZeroCounts />
-                    </div>
-                  })}
-                  {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Источник: локальные ветки' : 'Источник: сервис кода'}</p>}
+                  {files.length > 0 && <PrChanges files={files} cwd={headCwd ?? cwd} openSource={!!headCwd}
+                    target={target} onTarget={setTarget} split={split} onSplit={setSplit} />}
+                  {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Сравнение локальных веток' : 'Изменения из пулл-реквеста'}</p>}
                   {files.length === 0 && <p className="muted pr-drawer-note">Изменений нет.</p>}
                 </>
               ) : (
@@ -270,6 +230,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                           {file ? <button type="button" className="pr-comment-location mono" onClick={() => goToFile(file, c.line)}
                             aria-label={`Перейти к изменению ${location}`}>{location}</button>
                             : location && <span className="mono muted">{location}</span>}
+                          <PrCommentAction pr={it} comment={c} />
                         </div>
                         <div className="md-preview"><Markdown text={c.text} /></div>
                       </li>
@@ -289,7 +250,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
               {actionsOn ? (
                 <>
                   {it.mergeable !== false && st.k === 'changes' && <p className="muted">Ревьюеры запросили изменения.</p>}
-                  {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Возможность вливания проверит сервис кода.</p>}
+                  {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Перед слиянием сервер проверит правила репозитория.</p>}
                   <div className="dp-side-actions">
                     {forYou ? <Button icon={<ExternalLink />} onClick={browse}>Открыть PR для ревью в браузере</Button>
                       : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}

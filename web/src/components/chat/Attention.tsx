@@ -26,7 +26,7 @@ function useAnswer(key: string, server?: string | null) {
   return [server ?? local, set] as const
 }
 
-function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
+function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => void; compact?: boolean }) {
   const q = m.question!
   const address = questionAddress(m)
   const draftKey = questionDraftKey(address)
@@ -52,7 +52,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
     part.options.every((option) => !option.description && option.label.length <= 18)
   const [customOpen, setCustomOpen] = useState(false)
   const [details, setDetails] = useState(false)
-  const written = !routing || customOpen || !!current.text
+  const written = (!routing && (!compact || !part.options.length)) || customOpen || !!current.text
   const last = step === parts.length - 1
   const responses = draft.answers.map(questionAnswerText)
   const missing = responses.filter((response) => !response).length
@@ -170,7 +170,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
             <button type="button" className="icon-btn icon-btn-sm" aria-label="Предыдущий вопрос" disabled={step === 0 || busy} onClick={() => go(step - 1)}><ChevronLeft aria-hidden /></button>
             <button type="button" className="icon-btn icon-btn-sm" aria-label="Следующий вопрос" disabled={last || busy} onClick={() => go(step + 1)}><ChevronRight aria-hidden /></button>
           </>}
-          <button type="button" className="icon-btn icon-btn-sm" aria-label="Свернуть вопрос" aria-expanded={true} disabled={busy} onClick={collapse}><ChevronDown aria-hidden /></button>
+          {!compact && <button type="button" className="icon-btn icon-btn-sm" aria-label="Свернуть вопрос" aria-expanded={true} disabled={busy} onClick={collapse}><ChevronDown aria-hidden /></button>}
         </div>
       </header>
       {batch && <span className="sr-only" aria-live="polite" aria-atomic="true">Вопрос {step + 1} из {parts.length}. {part.text}</span>}
@@ -249,7 +249,7 @@ function QuestionCard({ m, collapse }: { m: Message; collapse: () => void }) {
   )
 }
 
-export function QuestionDock({ sessionId, questions, ref }: { sessionId: string; questions: Message[]; ref?: Ref<(messageId: string) => void> }) {
+export function QuestionDock({ sessionId, questions, ref, compact }: { sessionId: string; questions: Message[]; ref?: Ref<(messageId: string) => void>; compact?: boolean }) {
   const [folded, setFolded] = useState(() => loadDraft<boolean>('questions-folded:' + sessionId) === true)
   const [selected, setSelected] = useState(() => loadDraft<string>('question-selected:' + sessionId))
   const toggle = useRef<HTMLButtonElement>(null)
@@ -280,7 +280,7 @@ export function QuestionDock({ sessionId, questions, ref }: { sessionId: string;
     setFolded(value)
   }
   return <section className="ask-dock" aria-label="Вопросы к вам">
-    {folded ? <button className="btn ask-dock-restore" type="button" ref={toggle} aria-expanded={false} onClick={() => fold(false)}>
+    {folded && !compact ? <button className="btn ask-dock-restore" type="button" ref={toggle} aria-expanded={false} onClick={() => fold(false)}>
       <CircleHelp aria-hidden /><span className="sr-only">Развернуть вопрос. </span>
       <span className="ellipsis">{questions.length === 1 ? (current.question?.parts?.[0]?.text || current.question?.text) : 'Открытые вопросы · ' + questions.length}</span><ChevronDown aria-hidden />
     </button> : <div ref={root}>
@@ -290,7 +290,7 @@ export function QuestionDock({ sessionId, questions, ref }: { sessionId: string;
           {questions.map((m) => <option key={m.id} value={m.id}>{(m.question?.parts?.[0]?.text || m.question?.text || '').split('\n')[0]}</option>)}
         </select>
       </label>}
-      <QuestionCard key={questionDraftKey(questionAddress(current))} m={current} collapse={() => fold(true)} />
+      <QuestionCard key={questionDraftKey(questionAddress(current))} m={current} compact={compact} collapse={() => fold(true)} />
     </div>}
   </section>
 }

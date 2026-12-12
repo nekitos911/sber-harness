@@ -10,6 +10,7 @@ import { activePrFilters, filterPrs, NO_PR_FILTERS, prFilterOptions, type PrFilt
 import { openPrSettings } from '../lib/pr'
 import { prIdentity } from '../lib/prStateModel'
 import { ago, plural, reviewKind } from '../lib/format'
+import { useHistoryCutoff } from '../components/WorkspaceParams'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { useNow } from '../lib/useNow'
 import { loadWorktreesOf } from '../ws'
@@ -70,7 +71,13 @@ export function MinePrs() {
   const warnings = list?.errors.filter(e => !e.repo) ?? []
   const incomplete = !!list?.refreshError || !!repoErrors.length || !!warnings.length
   const all = useMemo(() => [...(list?.items ?? [])].sort((a, b) => b.updatedAt - a.updatedAt), [list])
-  const rows = useMemo(() => filterPrs(all, query, filters), [all, query, filters])
+  const cutoff = useHistoryCutoff()
+  const [showEarlier, setShowEarlier] = useState(false)
+  const matched = useMemo(() => filterPrs(all, query, filters), [all, query, filters])
+  const recent = useMemo(() => !cutoff || query.trim() ? matched : matched.filter(p =>
+    !['merged', 'declined', 'closed'].includes(p.state) || !p.updatedAt || p.updatedAt >= cutoff), [matched, cutoff, query])
+  const rows = showEarlier ? matched : recent
+  const hidden = matched.length - recent.length
   const options = useMemo(() => prFilterOptions(all), [all])
   const nFilters = activePrFilters(filters)
   const narrowed = nFilters > 0 || !!query.trim()
@@ -115,16 +122,16 @@ export function MinePrs() {
       {repoErrors.length > 0 && all.length > 0 && <p className="banner" role="status">Часть репозиториев не ответила. Их данные могут быть устаревшими.</p>}
       {data !== 'off' && (
         <div className="prs-toolbar">
-          {filtersOn && <Segmented size="sm" label="Статус PR" value={state} onChange={setPrState} options={STATES} />}
-          <Segmented size="sm" label="Какие PR" value={scope} onChange={setScope} options={scopes} />
-          <button ref={filtersRef} type="button" className="btn btn-ghost btn-sm" aria-haspopup="menu" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
-            <ListFilter />Фильтры{nFilters > 0 && <span className="count">{nFilters}</span>}
-          </button>
-          <Menu anchor={filtersRef} open={filtersOpen} onClose={() => setFiltersOpen(false)} items={filterItems} label="Фильтр пулл-реквестов" />
           <div className="search prs-search">
             <Search aria-hidden />
             <input className="input" type="search" placeholder="Поиск PR" data-tip="Название, номер, ветка, автор или задача" aria-label="Поиск PR" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
+          <button ref={filtersRef} type="button" className="btn btn-ghost btn-sm" aria-haspopup="menu" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
+            <ListFilter />Фильтры{nFilters > 0 && <span className="count">{nFilters}</span>}
+          </button>
+          <Menu anchor={filtersRef} open={filtersOpen} onClose={() => setFiltersOpen(false)} items={filterItems} label="Фильтр пулл-реквестов" />
+          {filtersOn && <Segmented size="sm" label="Статус PR" value={state} onChange={setPrState} options={STATES} />}
+          <Segmented size="sm" label="Какие PR" value={scope} onChange={setScope} options={scopes} />
         </div>
       )}
       {data === undefined || data === null ? (
@@ -156,7 +163,7 @@ export function MinePrs() {
                 : <p>{whose} появятся здесь.</p>}
             </div>
           )}
-          {all.length > 0 && rows.length === 0 && (
+          {all.length > 0 && matched.length === 0 && (
             <div className="empty">
               <Search className="empty-icon" aria-hidden />
               <h2>Ничего не найдено</h2>
@@ -177,6 +184,8 @@ export function MinePrs() {
               {rows.map((it) => <PrRow key={it.url ?? `${it.repo}#${it.index}`} it={it} now={now} viewer={list?.me} />)}
             </div>
           )}
+          {hidden > 0 && <button type="button" className="btn btn-ghost btn-sm scroll-more" aria-expanded={showEarlier}
+            onClick={() => setShowEarlier(!showEarlier)}>{showEarlier ? 'Свернуть историю' : `Показать более ранние · ${hidden}`}</button>}
           {repoErrors.length > 0 && (
             <Disclosure className="prs-errors" summary={<span className="muted">Не ответили {repoErrors.length} {plural(repoErrors.length, 'репозиторий', 'репозитория', 'репозиториев')}</span>}>
               <ul>{repoErrors.map((e) => <li key={e.repo}><strong>{e.repo}</strong> <span className="muted mono">{e.error}</span></li>)}</ul>

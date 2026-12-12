@@ -1,6 +1,6 @@
 import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
-import { titleFrom } from './sessions.js';
+import { checkLaunchAutonomy, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey, exactTaskIntent, nativeTemplate } from './task-intent.js';
 import { fullTaskCommand } from './work-routing.js';
@@ -36,6 +36,8 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
   async function handoff({ body, initial, confirmed }) {
     check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?' });
     notGarbled(body.input, body.notes);
+    checkLaunchAutonomy(body.autonomy);
+    const launch = pick(body, ['agent', 'model', 'approvalMode', 'autonomy']);
     if (body.requestId != null && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(body.requestId))) {
       fail(400, 'Некорректный идентификатор запроса');
     }
@@ -54,7 +56,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       if (selected.some(task => task.hidden || !workspaces.has(task.workspaceId))) fail(409, 'Каждой карточке нужен доступный Git-репозиторий в выбранной области');
       const where = requested || db.workspaces.find(w => w.kind === 'root') || db.workspaces.find(w => selected.some(task => task.workspaceId === w.id));
       return { ...(await routing.open(where, [body.input, body.notes].filter(Boolean).join('\n\n'),
-        { ...pick(body, ['agent', 'model', 'approvalMode']), userRequest: true },
+        { ...launch, userRequest: true },
         { taskIds: ids, workspaceIds: [...new Set(selected.map(t => t.workspaceId))] })), task: null };
     }
     // where the agent starts: the projects folder; without one, the project picked (or the only one) — not everyone keeps
@@ -91,10 +93,10 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         return { prompt: original, agent, taskKey: null, location };
       }
       if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, userRequest: true }, workScope(body))), task: null };
+        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body))), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
-      const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model,
+      const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model, autonomy: body.autonomy,
         ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
         ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
@@ -118,12 +120,12 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       const { taskId } = workScope(body);
       const task = existingTask(taskId) || fail(404, 'Сохранённая задача не найдена');
       if (task.workspaceId && task.workspaceId !== root.id) fail(409, 'Задача относится к другому проекту');
-      const session = await sessions.create({ kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model, ...pick(body, ['model', 'approvalMode']) });
+      const session = await sessions.create({ ...launch, kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model });
       sessions.deliver(session.id, { from: 'user', text: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
       return { session, task: null };
     }
     if (!releaseRequested && atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
-      return { ...(await routing.open(root, original, { ...pick(body, ['agent', 'model', 'approvalMode']), userRequest: true }, scope)), task: null };
+      return { ...(await routing.open(root, original, { ...launch, userRequest: true }, scope)), task: null };
     }
     let trackerError = null;
     let task = known || null;
@@ -151,7 +153,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     if (plan?.targets) return startReleaseTask(plan, input, notes, body, { task: linked, initial });
     if (task) {
       if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
-      const s = await orch.start(task.id, { agent, notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), approvalMode: body.approvalMode, model: body.model, initial, nativeStart: !fullTaskCommand(input) });
+      const s = await orch.start(task.id, { ...launch, agent, notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), initial, nativeStart: !fullTaskCommand(input) });
       if (!s.jumped) await trackerOnStart(tasks.get(task.id));
       return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
     }
@@ -160,12 +162,12 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
     if (atRoot && !fullTaskCommand(input)) {
       return { ...(await routing.open(root, original,
-        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope)),
+        { ...launch, agent, title: titleFrom(input) || 'Задача', repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope)),
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
       kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id, promptUserText: original }),
-      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints,
+      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
@@ -176,7 +178,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     return key ? db.tasks.find((task) => task.id === key || task.externalId === key || task.externalUrl === key) || null : null;
   }
   function openTaskInput(where, text, opts, target, initialSession, delivery) {
-    const startOptions = pick(opts, initialSession ? ['agent', 'approvalMode'] : ['agent', 'approvalMode', 'model']);
+    const startOptions = pick(opts, initialSession ? ['agent', 'approvalMode'] : ['agent', 'approvalMode', 'model', 'autonomy']);
     return routing.open(where, text, {
       ...startOptions,
       originalText: text,
@@ -204,7 +206,8 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     }
     if (plan.releaseWarning) fail(409, plan.releaseWarning);
     if (plan.targets) tasks.update(task.id, releasePatch(plan), 'harness');
-    const s = await orch.start(params.id, plan.targets ? { ...body, notes: targetNotes(notes, plan), workspaceId: plan.workspaceId, location: undefined } : body);
+    const s = await orch.start(params.id, { ...body, autonomy: undefined,
+      ...(plan.targets ? { notes: targetNotes(notes, plan), workspaceId: plan.workspaceId, location: undefined } : {}) });
     if (!s.jumped) await trackerOnStart(tasks.get(params.id));
     return s;
   }

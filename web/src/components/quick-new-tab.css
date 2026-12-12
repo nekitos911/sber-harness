@@ -60,6 +60,18 @@
 .quick-tool-setting button[draggable] { cursor: grab; }
 .quick-tool-setting > svg { width: 15px; height: 15px; }
 .quick-tab-agent > button:first-child { text-align: left; }
+.quick-tab .quick-tab-agent > .quick-agent-options {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  color: var(--ink-2);
+  border-radius: var(--r-2);
+}
+.quick-tab-agent > .quick-agent-options:is(:hover, [aria-expanded="true"]) {
+  background: var(--deck-3);
+  color: var(--ink);
+}
+.quick-tab-agent > .quick-agent-options svg { width: 15px; height: 15px; }
 .popover.quick-agent-panel {
   display: grid;
   gap: 10px;

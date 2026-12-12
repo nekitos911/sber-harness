@@ -1,4 +1,5 @@
-import { useEffect, useState, useRef } from 'react'
+import { TabVisible } from '../../lib/live'
+import { useContext, useEffect, useState, useRef } from 'react'
 import { api, errorText } from '../../api'
 import { useStore, useFeature } from '../../store'
 import { ConnectionState } from '../ConnectionState'
@@ -97,9 +98,10 @@ function ServerList({ servers }: { servers: Server[] }) {
 }
 
 export function McpChip({ sessionId, reconnect }: { sessionId: string; reconnect?: () => void }) {
+  const visible = useContext(TabVisible)
   const parentId = useStore((s) => { const x = s.sessions.find((y) => y.id === sessionId); return x?.virtual ? x.parentId ?? null : null })
   const ownId = parentId ?? sessionId
-  const session = useStore((s) => s.sessions.find((x) => x.id === ownId))
+  const session = useStore((s) => s.sessions.find((x) => x.id === ownId), visible)
   const line = useStore((s) => {
     const list = s.messages[ownId] ?? []
     const turn = list.at(-1)?.turn
@@ -107,7 +109,7 @@ export function McpChip({ sessionId, reconnect }: { sessionId: string; reconnect
       if (list[i].kind === 'system' && isMcpStatus(list[i].text)) return list[i]
     }
     return null
-  })
+  }, visible)
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const latestLine = line && (session?.turnCount === undefined || line.turn === session.turnCount) ? line : null

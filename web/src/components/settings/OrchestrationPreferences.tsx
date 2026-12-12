@@ -1,6 +1,7 @@
 ﻿import type { Settings } from '../../types'
 import { Select } from '../ui'
 import { questionOptions } from '../AgentModes'
+import { MemoryBudgetPicker, budgetHint } from '../MemoryBudgetPicker'
 import { Row } from './Row'
 
 type Preferences = NonNullable<Settings['orchestration']>
@@ -46,7 +47,10 @@ export function OrchestrationPreferences({ form, update }: Props) {
         <Select label="Параллельные проверки" value={String(value.maxConcurrentChecks ?? 1)} options={choices(value.maxConcurrentChecks ?? 1)}
           onChange={n => set({ maxConcurrentChecks: Number(n) })} />
       </Row>
-      <Row label="Дополнительный резерв памяти" hint="Системный минимум действует всегда. После нехватки памяти новые запуски ждут запас 128 МиБ сверх порога.">
+      {value.memoryBudgetMiB != null && <Row label="Бюджет памяти Harness" hint={budgetHint}>
+        <MemoryBudgetPicker value={value.memoryBudgetMiB} onChange={memoryBudgetMiB => set({ memoryBudgetMiB })} />
+      </Row>}
+      <Row label="Резерв для остальных программ" hint="Сколько памяти оставить свободной на компьютере. Если её меньше, новые запуски ждут.">
         <Select label="Дополнительный резерв памяти" value={String(value.minFreeMemoryMiB ?? 0)}
           options={[...new Set([0, 512, 1024, 2048, 4096, value.minFreeMemoryMiB ?? 0])].sort((a, b) => a - b)
             .map(n => ({ value: String(n), label: n ? `${n} МиБ` : 'Только системный минимум' }))}

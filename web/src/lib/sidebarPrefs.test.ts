@@ -111,7 +111,10 @@ test('«Скрывать чаты старше N дней»: by last activity; a
   const hourly = { ...DEFAULT_PREFS, chatsMaxAgeDays: 1 / 24 }
   assert.equal(staleChat(hourly, { ...old, lastActivityAt: now - 3600000 }, now), false)
   assert.equal(staleChat(hourly, { ...old, lastActivityAt: now - 3600001 }, now), true)
-  assert.equal(staleChat(DEFAULT_PREFS, old, now), false)
+  assert.equal(staleChat(DEFAULT_PREFS, old, now), true)
+  assert.equal(staleChat(loadPrefs({ chatsMaxAgeDays: 0 }), old, now), false)
+  for (const active of [{ queued: 1 }, { pinnedAt: 1 }, { bgShells: ['id'] }, { deferredQuestionCount: 1 }, { interrupted: {} }])
+    assert.equal(staleChat(DEFAULT_PREFS, { ...old, ...active }, now), false)
   const p = { ...DEFAULT_PREFS, chatsMaxAgeDays: 3 }
   assert.equal(staleChat(p, old, now), true)
   assert.equal(staleChat(p, { ...old, lastActivityAt: now - 2 * 86400000 }, now), false)

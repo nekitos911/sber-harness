@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, FileText } from 'lucide-react'
 import { api, errorText, qs } from '../api'
 import { activeTabOfView, getState, openTab, tabKey, useStore, wtKey, type Tab } from '../store'
@@ -132,7 +132,8 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
             {pr && typeof pr === 'object' && 'url' in pr && <p>PR текущей ветки: <a href={pr.url} target="_blank" rel="noreferrer noopener">PR #{pr.index}</a> · {PR_STATE[pr.state]}.</p>}
           </div>
         ) : shown.length === 0 ? <p className="muted">Файлы не найдены.</p> : (
-          shown.map((f, i) => <FileDiff key={`${fileIndex >= 0 ? 'selected' : 'all'}:${keys.get(f)}`} cwd={cwd} f={f} open={i < OPEN_FILES} split={split} limit={path ? FIRST_FILE_LINES : FILE_LINES} />)
+          shown.map((f, i) => <FileDiff key={`${fileIndex >= 0 ? 'selected' : 'all'}:${keys.get(f)}`} cwd={cwd} f={f}
+            open={i < OPEN_FILES} defer={i > 0 && i < OPEN_FILES} split={split} limit={path ? FIRST_FILE_LINES : FILE_LINES} />)
         )}
       </div>
     </div>
@@ -196,10 +197,36 @@ export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'r
   </div>
 }
 
-export const FileDiff = memo(function FileDiff({ cwd, f, open, hideZeroCounts = false, split = false, openSource = true, limit = FILE_LINES }: {
-  cwd: string; f: DiffFile; open: boolean; hideZeroCounts?: boolean; split?: boolean; openSource?: boolean; limit?: number
+// Leave offscreen file headers in the tab order and keep mounted comments when scrolling back.
+function DeferredLines({ rows, children }: { rows: number; children: ReactNode }) {
+  const [ready, setReady] = useState(typeof IntersectionObserver === 'undefined')
+  const space = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = space.current
+    if (!el) return
+    const show = () => setReady(true)
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) show()
+    }, { rootMargin: '600px 0px' })
+    observer.observe(el)
+    const file = el.closest('.diff-file')
+    file?.addEventListener('focusin', show)
+    return () => {
+      observer.disconnect()
+      file?.removeEventListener('focusin', show)
+    }
+  }, [ready])
+  // Estimate with .diff-table's line height until wrapping and hunk controls are measured.
+  return ready ? children : <div ref={space} aria-hidden style={{ height: 36 + rows * 20 }} />
+}
+
+export const FileDiff = memo(function FileDiff({ cwd, f, open, defer = false, hideZeroCounts = false, split = false, openSource = true, limit = FILE_LINES }: {
+  cwd: string; f: DiffFile; open: boolean; defer?: boolean; hideZeroCounts?: boolean; split?: boolean; openSource?: boolean; limit?: number
 }) {
   const { dir, name } = splitPath(f.path)
+  // Filtering can move a file to index zero without discarding its line selection.
+  const [lazy] = useState(defer)
+  const lines = <DiffLines lines={f.lines} limit={limit} label={`Изменения ${f.path}`} comment={!cwd || f.status === 'deleted' ? undefined : { cwd, path: f.path }} review split={split} />
   return (
     <Disclosure
       className="diff-file"
@@ -221,7 +248,7 @@ export const FileDiff = memo(function FileDiff({ cwd, f, open, hideZeroCounts = 
     >
       {f.status === 'binary'
         ? <p className="muted diff-note">Двоичный файл, содержимое не показывается.</p>
-        : <DiffLines lines={f.lines} limit={limit} label={`Изменения ${f.path}`} comment={!cwd || f.status === 'deleted' ? undefined : { cwd, path: f.path }} review split={split} />}
+        : lazy ? <DeferredLines rows={Math.min(f.lines.length, limit)}>{lines}</DeferredLines> : lines}
     </Disclosure>
   )
 })

@@ -133,7 +133,9 @@ export function createWorkRouting({ store, sessions, config }) {
     }
     const add = (owner, run, plan) => {
       if (!owner || owner.archived || owner.virtual || owner.continuityRootId || owner.kind !== 'chat' || run?.state === 'selection_required') return;
-      if (thematic && (!owner.turnCount || owner.ephemeral || owner.role === 'reviewer' || owner.parentId || owner.system || run && run.state !== 'ready')) return;
+      // An admitted first request is a possible match even while waiting for memory or a worker slot.
+      const pending = thematic && !owner.turnCount && run?.state === 'ready' && owner.queue?.some(item => item.from === 'user');
+      if (thematic && ((!owner.turnCount && !pending) || owner.ephemeral || owner.role === 'reviewer' || owner.parentId || owner.system || run && run.state !== 'ready')) return;
       const taskId = run?.taskId ?? owner.taskId ?? null;
       if (ref.runId && run?.id !== ref.runId && plan?.id !== ref.runId) return;
       if (ref.sessionId && owner.id !== ref.sessionId && !plan?.nodes.some((node) => node.sessionId === ref.sessionId)) return;
@@ -144,7 +146,7 @@ export function createWorkRouting({ store, sessions, config }) {
       if (!ref.workspaceIds.every((id) => ids.includes(id))) return;
       if (thematic && !ids.length) return;
       const activity = thematic ? related.reduce((latest, s) => s.turnCount && !s.ephemeral && !s.virtual
-        ? Math.max(latest, s.lastActivityAt ?? 0, s.lastEventAt ?? 0, s.finishedAt ?? 0) : latest, 0) : 0;
+        ? Math.max(latest, s.lastActivityAt ?? 0, s.lastEventAt ?? 0, s.finishedAt ?? 0) : latest, pending ? owner.lastActivityAt : 0) : 0;
       grouped.set(owner.id, { owner, run, plan, taskId, ids, trees, activity, title: owner.title });
     };
     for (const run of Object.values(records)) if (run.owner) add(sessions.find(run.owner), run, byOwner.get(run.owner));
@@ -273,10 +275,10 @@ export function createWorkRouting({ store, sessions, config }) {
     if (fileMatches.length === 1) first = fileMatches[0];
     const exactContext = fileMatches.length === 1 || querySize >= 2 && first?.exact === querySize &&
       ranked.filter((row) => row.candidate !== first.candidate).every((row) => row.exact < first.exact && row.fuzzy + row.exact < querySize);
-    let chosen = complete && (ranked.length === 1 || exactContext) && first?.strong && first.confirmed && !sessions.cliLive(first.candidate.owner.id)
+    let chosen = complete && (ranked.length === 1 || exactContext) && first?.strong && first.confirmed && first.candidate.owner.turnCount && !sessions.cliLive(first.candidate.owner.id)
       ? first.candidate : null;
     if (chosen && ranked.some(({ candidate }) => candidate !== chosen && candidate.ids.some((id) => chosen.ids.includes(id)) &&
-      (sessions.isRunning(candidate.owner.id) || candidate.plan?.nodes.some((node) => node.access === 'write' &&
+      (!candidate.owner.turnCount || sessions.isRunning(candidate.owner.id) || candidate.plan?.nodes.some((node) => node.access === 'write' &&
         ['running', 'dispatching', 'verifying'].includes(node.state))))) chosen = null;
     if (chosen) {
       const writers = (chosen.plan?.nodes ?? []).filter(node => node.state === 'accepted' && node.access === 'write');
@@ -382,8 +384,11 @@ export function createWorkRouting({ store, sessions, config }) {
   function open(root, input, options = {}, scope = {}, current = null, delivery = {}) {
     const message = messageRequest(input, scope, delivery);
     const keyScope = scope.taskIds ? { ...scope, taskIds: [...scope.taskIds].sort(), workspaceIds: [...scope.workspaceIds].sort() } : scope;
+    // A retry or an addressed continuation keeps its identity. Distinguish unkeyed new launches.
+    const launchMode = options.autonomy && !options.requestId && !options.startTask && !scope.taskId && !scope.worktree && !selectsContinuation(input, scope)
+      ? ['autonomy', options.autonomy] : [];
     const key = message ? digest([message.sourceId, message.clientMessageId])
-      : digest([root.id, ...(options.requestId ? ['submission', options.requestId] : []), input.trim(), ...(!scope.taskIds && config.orchestration?.strategy && config.orchestration.strategy !== 'adaptive' ? [config.orchestration.strategy] : []), options.agent ?? current?.agent ?? null, options.model ?? null, options.approvalMode ?? null, keyScope, ...(options.startTask ? ['task-intent'] : options.workflow ? [options.workflow.hash] : [])]);
+      : digest([root.id, ...(options.requestId ? ['submission', options.requestId] : []), input.trim(), ...(!scope.taskIds && config.orchestration?.strategy && config.orchestration.strategy !== 'adaptive' ? [config.orchestration.strategy] : []), options.agent ?? current?.agent ?? null, options.model ?? null, options.approvalMode ?? null, ...launchMode, keyScope, ...(options.startTask ? ['task-intent'] : options.workflow ? [options.workflow.hash] : [])]);
     const inFlight = pending.get(key);
     if (inFlight) {
       if (message && inFlight.hash !== message.hash) fail(409, 'Сообщение с этим clientMessageId уже принято с другим содержимым');

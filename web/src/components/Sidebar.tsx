@@ -1,7 +1,7 @@
 import { worktreeCaption } from '../lib/workContext'
 import { hiddenProjectIds } from '../lib/sidebarPrefs'
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowUp, CornerLeftUp, Bot, Check, CircleHelp, ChevronDown, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, MessageCircle, MessageSquarePlus, Moon, Play, Search, Settings, SquareKanban, SquareTerminal, Sun } from 'lucide-react'
+import { ArrowUp, CornerLeftUp, Bot, Check, CircleHelp, ChevronDown, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, MessageCircle, MessageSquarePlus, Moon, Play, Plus, Search, Settings, SquareKanban, SquareTerminal, Sun } from 'lucide-react'
 import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, openWorktreeOverview, setState, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
 import { archiveSession, renameSession, sessionMenu, unseenDone, unseenReply } from '../lib/sessionActions'
 import { loadWorktrees, sameJson } from '../ws'
@@ -72,7 +72,10 @@ export function Sidebar() {
   const waiting = agents.filter((s) => { const v = sessionVisualState(s); return v !== 'stalled' && (!!WAITS[v] || review.has(s.id)) && needsYou(s, now, review) }).length
   const allWorktrees = useStore((s) => s.worktrees)
   const leaving = useLeaving(sessions)
-  const sbp = useSbPrefs() // «Чаты из CLI», «Скрывать чаты старше» in the workspace parameters
+  const savedPrefs = useSbPrefs()
+  const [revealedFor, setRevealedFor] = useState<typeof savedPrefs | null>(null)
+  const sbp = useMemo(() => revealedFor === savedPrefs
+    ? { ...savedPrefs, showCli: true, chatsMaxAgeDays: 0, runningOnly: false } : savedPrefs, [revealedFor, savedPrefs])
   const placeNames = useMemo(() => {
     const names = new Map<string, string>()
     for (const ws of workspaces) {
@@ -267,9 +270,11 @@ export function Sidebar() {
           </div>
         )}
         {hiddenChats > 0 && <button type="button" className="tree-row tree-more" style={depth(0)}
-          onClick={() => setSbPrefs({ showCli: true, chatsMaxAgeDays: 0, runningOnly: false })}>
+          onClick={() => setRevealedFor(savedPrefs)}>
           <Ellipsis aria-hidden /><span>Показать скрытые чаты ({hiddenChats})</span>
         </button>}
+        {revealedFor === savedPrefs && <button type="button" className="tree-row tree-more" style={depth(0)}
+          onClick={() => setRevealedFor(null)}>Свернуть историю</button>}
       </div>
       </SelectedPlaces.Provider></PlaceNames.Provider></MadeBy.Provider></HoldOrder.Provider>
       </SidebarSearch.Provider>
@@ -533,13 +538,14 @@ function PinnedSection({ sessions, workspaces, worktrees, tree }: {
       if (wt.meta?.pinned && !wt.orphan) trees.set(wtKey(wt.path), { ws, wt })
     }
   }
-  const expansion = useTreeExpansion('sb:pins-open', true)
-  if (!list.length && !trees.size) return null
+  const count = list.length + trees.size
+  const expansion = useTreeExpansion('sb:pins-open', count > 0)
   return (
     <section className="attention attention-pin" aria-label="Закреплённые">
-      <div className="tree-row sb-head"><SectionToggle label="Закреплённые" icon={<Pin />} count={list.length + trees.size}
+      <div className="tree-row sb-head"><SectionToggle label="Закреплённые" icon={<Pin />} count={count}
         open={expansion.open} controls="sidebar-pins" toggle={expansion.toggle} /></div>
       <div id="sidebar-pins" hidden={!expansion.open}>
+      {!count && <p className="pins-empty">В меню чата выберите «Закрепить вверху».</p>}
       {list.map((s) => <SessionRow key={s.id} s={s} nested={false} level={1} />)}
       {[...trees].map(([key, { ws, wt }]) => {
         const here = tree.roots.filter(s => !s.pinnedAt && tree.owner(s) === ws.id && worktreeOf(s, [key]) === key)
@@ -851,7 +857,9 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
     setSbPrefs({ projectNames: names })
     editAlias(null)
   }
-  const chatLabel = isRoot ? 'Новый чат в общей папке' : `Новый чат в проекте «${name}»`
+  const projectTree = !plain && worktrees?.find(w => wtKey(w.path) === wtKey(ws.path))
+  const chatLabel = isRoot ? 'Новый чат в общей папке' : plain ? `Новый чат в папке «${name}»`
+    : `Новый чат в проекте «${name}»${projectTree && projectTree.branch ? ' · ' + projectTree.branch : ' · текущая ветка'}`
   const linked = visible.filter(r => !r.wt.main)
   const [linkedLimit, setLinkedLimit] = useState(10)
   const shownLinked = linked.filter((r, i) => filtering || i < linkedLimit || r.active || r.wt.meta?.lastError || r.here.some(c => c.waitingFor || c.openQuestionCount))
@@ -925,7 +933,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
           <GripVertical aria-hidden />
         </button>}
         <span className="actions">
-          <RowAction label={chatLabel} tip={`${chatLabel}\n${ws.path}`} icon={<MessageSquarePlus />}
+          <RowAction label={chatLabel} tip={`${chatLabel}\n${ws.path}`} icon={<Plus />}
             onClick={() => void newChat({ cwd: ws.path, workspaceId: ws.id })} />
           <RowAction label={`Действия с проектом «${name}»`} icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
         </span>
@@ -1094,7 +1102,7 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
           {terminals.length > 0 && <TerminalCount terminals={terminals} />}
         </span>
         <span className="actions">
-          <RowAction label={chatLabel} tip={`${chatLabel}\n${wt.path}`} icon={<MessageSquarePlus />} onClick={() => void newChat(where)} />
+          <RowAction label={chatLabel} tip={`${chatLabel}\n${wt.path}`} icon={<Plus />} onClick={() => void newChat(where)} />
           <RowAction label="Действия с деревом" icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
         </span>
       </div>

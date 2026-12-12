@@ -13,6 +13,24 @@ type Props = {
 const mine = (m: Message) => m.kind === 'user' && (!m.from || m.from === 'user')
 const clock = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const rowHeight = 32
+const previewLimit = 12
+
+// Используем только уже показанный фрагмент, номера до него сообщает user-nav.
+function previewPair(list: Message[], index: number) {
+  let request: Message | undefined
+  let answer: Message | undefined
+  for (const message of list) {
+    if (mine(message)) {
+      if (request) break
+      if (index-- === 0) request = message
+    } else if (request && message.kind === 'assistant' && message.text?.trim()) {
+      answer = message
+    }
+  }
+  if (!request) return null
+  const excerpt = (m: Message) => (m.displayText ?? m.text).slice(0, 480).replace(/\s+/gu, ' ').trim()
+  return { id: request.id, text: excerpt(request) || 'Вложения', answer: answer && excerpt(answer) }
+}
 const load = (id: string, params: Record<string, string>, signal: AbortSignal) =>
   api<Page>('GET', '/sessions/' + encodeURIComponent(id) + '/messages?' + new URLSearchParams({ view: 'user-nav', ...params }),
     undefined, { signal })
@@ -143,6 +161,9 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
   const marks = Math.min(count, 19, Math.floor((box.height - 12) / 11))
   const selected = Math.round((current - 1) * (marks - 1) / (count - 1))
   const positions = Array.from({ length: marks }, (_, i) => 1 + Math.round(i * (count - 1) / (marks - 1)))
+  const pair = open === 'hover' && preview && count <= previewLimit && count === marks && preview > before
+    ? previewPair(list, preview - before - 1) : null
+  const previewTop = preview ? (positions.indexOf(preview) - (marks - 1) / 2) * 11 : 0
   return <div className="msg-nav" ref={root} style={{ top: box.top }}
     onMouseEnter={() => clearTimeout(hover.current)}
     onMouseLeave={() => {
@@ -158,14 +179,14 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
       }}>
       {positions.map((n, i) => <button key={n} type="button" className="msg-nav-mark"
         ref={i === selected ? trigger : undefined} tabIndex={i === selected ? 0 : -1}
-        aria-label={`Перейти к сообщению №${n}`} aria-current={i === selected || undefined}
+        aria-label={`Перейти к сообщению №${n}`} aria-current={i === selected || undefined} data-tip-off
         aria-keyshortcuts="ArrowLeft Space" data-number={n}
         onMouseEnter={() => {
           setPreview(n)
           clearTimeout(hover.current)
           if (!open) hover.current = window.setTimeout(() => setOpen('hover'), 130)
         }}
-        onClick={() => void jumpMark(n)}
+        onClick={() => pair && preview === n ? choose(pair.id) : void jumpMark(n)}
         onKeyDown={e => {
           if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
           const next = e.key === 'ArrowUp' ? i - 1 : e.key === 'ArrowDown' ? i + 1 :
@@ -186,7 +207,12 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
         }} />)}
     </div>
     {failed && !open && <span className="msg-nav-error" role="status">Не удалось перейти. Повторите выбор.</span>}
-    {open && <NavigatorPanel id={id} count={count} current={current} preview={preview} height={box.height}
+    {pair ? <button type="button" className="msg-nav-preview" tabIndex={-1} data-tip-off
+      style={{ top: `calc(50% + ${previewTop}px)`, maxHeight: Math.max(40, box.height - 12) }}
+      onClick={() => choose(pair.id)}>
+      <strong>{pair.text}</strong>
+      {pair.answer && <span>{pair.answer}</span>}
+    </button> : open && <NavigatorPanel id={id} count={count} current={current} preview={preview} height={box.height}
       input={input} pin={() => { cancel(); setOpen('pinned') }} choose={choose} />}
   </div>
 }

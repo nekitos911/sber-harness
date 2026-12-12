@@ -1,0 +1,31 @@
+.task-tracker-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-1);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.task-tracker-status:is(:hover, :focus-visible) { border-color: var(--signal); }
+.task-tracker-status svg, .task-locked svg { flex: none; width: 13px; height: 13px; }
+.task-tracker-status svg { color: var(--ink-3); }
+.task-row-local, .task-locked { display: inline-flex; min-width: 0; gap: 6px; align-items: center; font-size: var(--fs-sm); }
+.task-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.task-card-actions > .btn, .task-card-actions .task-locked { margin-left: auto; }
+.task-card-actions .task-tracker-status { font-size: var(--fs-sm); }
+.task-project { font-size: var(--fs-sm); }
+.task-row-actions .btn, .task-card-actions .btn { max-width: 100%; }
+@container tasklist (max-width: 660px) {
+  .task-row-local { order: 2; max-width: 100%; }
+  .task-row-local::before { content: 'На доске'; flex: none; }
+}
+@media (pointer: coarse) {
+  .task-tracker-status, .task-card-actions .btn { min-height: 44px; }
+}

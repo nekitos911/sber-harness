@@ -80,7 +80,7 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
     return v.map((b) => b.trim());
   };
 
-  const releaseOptions = (opts) => pick(opts, ['agent', 'approvalMode', 'model', 'includeDirs', 'title']);
+  const releaseOptions = (opts) => pick(opts, ['agent', 'approvalMode', 'autonomy', 'model', 'includeDirs', 'title']);
   const releasePatch = (plan) => ({ targets: plan.targets, workspaceId: plan.workspaceId,
     ...(plan.publishTargets !== undefined ? { publishTargets: plan.publishTargets } : {}),
     ...(plan.publishExclusions !== undefined ? { publishExclusions: plan.publishExclusions } : {}) });
@@ -310,6 +310,7 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
         ...(plan.publishExclusions ? { publishExclusions: plan.publishExclusions } : {}) }, 'harness');
     }
     const s = current || await sessions.create({ ...releaseOptions(pending.body), userModelOverride: pending.body.model, kind: 'chat', cwd: where.path, workspaceId: where.id,
+      autonomy: pending.kind === 'handoff' || pending.kind === 'message' ? pending.body.autonomy : undefined,
       title: titleFrom(pending.text), deferSetup: true });
     if (s.releaseIntake) return { session: s, releaseWarning: plan.releaseWarning };
     const msg = sessions.openQuestion(s.id, plan.releaseWarning, plan.choices.map(({ label }) => ({ label })), { source: 'routing', optional: true });
@@ -347,7 +348,7 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
   }
   function openReleaseInput(where, text, opts, plan, current, scope, delivery) {
     const task = releaseScopeTask(delivery?.displayText ?? text, scope, current);
-    const startOptions = releaseOptions(current ? { ...opts, model: undefined } : opts);
+    const startOptions = releaseOptions(current ? { ...opts, model: undefined, autonomy: undefined } : opts);
     return routing.open(where, text, {
       ...startOptions, originalText: text, userRequest: true,
       startTask: ({ cancelled, send }) => {

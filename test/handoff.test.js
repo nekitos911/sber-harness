@@ -129,6 +129,27 @@ test('integrations check: the tracker\'s server answers with the tools the harne
   await h.api('PUT', '/api/settings', { integrations: { pr: { server: 'sourcecontrol' } } });
 });
 
+test('checking an alternative MCP reads its catalogue without changing either binding or invoking a business operation', async t => {
+  const app = await startTestServer({ mcpServers: { 'tasks-copy': stub('onework'), repo: stub('sourcecontrol') } });
+  t.after(() => app.close());
+  const operations = () => fs.existsSync(trackerLog) ? fs.readFileSync(trackerLog, 'utf8') : '';
+  const before = operations();
+  const probe = q => app.api('GET', '/api/integrations/check?' + q);
+  const tasks = await probe('kind=tasks&candidate=tasks-copy');
+  assert.equal(tasks.body.candidate.server, 'tasks-copy');
+  assert.equal(tasks.body.candidate.ok, true);
+  const pr = await probe('kind=pr&candidate=tasks-copy');
+  assert.equal(pr.body.candidate.ok, false);
+  assert.deepEqual(pr.body.candidate.missing, ['git_create_pull_request', 'git_list_pull_requests']);
+  assert.equal((await probe('kind=pr&candidate=repo')).body.candidate.ok, true);
+  const snapshot = (await probe('passive=1')).body;
+  assert.deepEqual([snapshot.tasks.server, snapshot.pr.server], ['onework', 'sourcecontrol']);
+  for (const q of ['kind=tasks&candidate=missing', 'kind=pr&candidate=harness', 'candidate=tasks-copy', 'kind=tasks&candidate=tasks-copy&passive=1']) {
+    assert.equal((await probe(q)).status, 400);
+  }
+  assert.equal(operations(), before);
+});
+
 test('dryRun previews tracked task targets and the agent prompt without importing or creating work', async () => {
   const before = (await h.api('GET', '/api/state')).body;
   const link = 'https://tracker.example/swtr/units/all/unit/PROJ-15430';

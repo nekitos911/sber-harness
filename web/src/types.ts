@@ -549,6 +549,9 @@ export interface Integrations {
 export interface ResourceUsage { cpu: number | null; bytes: number | null }
 export interface ResourceProcess { pid: number; startedAt: number }
 export interface RuntimeResources {
+  memoryBudgetBytes?: number
+  memoryUsedBytes?: number | null
+  memoryBudgetExceeded?: boolean
   totalBytes: number
   freeBytes: number
   harness: ResourceUsage
@@ -732,7 +735,7 @@ export interface Settings {
   }
   tasks: { refreshSec: number }
   orchestration?: { defaultAutonomy?: NonNullable<Session['autonomy']>; strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
-    reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
+    reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; memoryBudgetMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings
   integrations?: {
     tasks?: { enabled?: boolean; space?: string | string[]; urlTemplate?: string; statusMap?: Record<string, string>; closedStatuses?: string[]; includeClosed?: boolean; onStartTransition?: string | null }

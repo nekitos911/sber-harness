@@ -7,6 +7,7 @@ import { cliLive } from '../lib/sessionState'
 import { historyTitle } from '../lib/historyTitle'
 import { Skeleton } from './bits'
 import { ScrollList } from './ScrollList'
+import { useHistoryCutoff } from './WorkspaceParams'
 import '../styles/worktree-home.css'
 
 export const HistoryLoading = Skeleton
@@ -14,6 +15,7 @@ export const HistoryLoading = Skeleton
 export function HistoryList({ cwd, excludeSessions }: { cwd: string; excludeSessions?: ReadonlySet<string> }) {
   const sessions = useStore(s => s.sessions)
   const list = useHistory(cwd)
+  const cutoff = useHistoryCutoff()
   const error = useStore(s => s.historyErrors[wtKey(cwd)])
   const warning = error && <div className="wpanel-empty" role="alert">
     <strong>История не обновилась</strong><p>{error}</p>
@@ -30,7 +32,11 @@ export function HistoryList({ cwd, excludeSessions }: { cwd: string; excludeSess
   return (
     <div className="history-list" key={cwd}>
       {warning}
-      <ScrollList items={items} search={items.length > 5 ? {
+      <ScrollList items={items} older={h => {
+        const chat = h.linkedSessionId && linked.get(h.linkedSessionId)
+        const date = h.updatedAt ?? h.startedAt
+        return !!date && date < cutoff && !(chat && (chat.status === 'running' || chat.waitingFor || chat.queued || chat.pinnedAt || cliLive(chat)))
+      }} search={items.length > 5 ? {
         label: 'Поиск по истории',
         text: h => `${historyTitle(h.title, h.id, h.file)} ${h.cwd} ${h.id} ${h.model ?? ''}`,
       } : undefined} render={h => {

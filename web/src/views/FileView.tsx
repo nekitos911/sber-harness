@@ -16,7 +16,7 @@ import { Markdown } from '../components/Markdown'
 import { IconButton, MenuButton, RefreshButton, Segmented } from '../components/ui'
 import { copy, openFile, REVEAL } from '../components/WorktreeMenu'
 import { MarkdownToolbar } from './MarkdownToolbar'
-import { splitPath } from '../lib/git'
+import { refreshGit, splitPath } from '../lib/git'
 import './FileView.css'
 
 const fileModes = [
@@ -86,17 +86,20 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   useEffect(() => {
     let live = true
     const controller = new AbortController()
-    api<FsFile>('GET', endpoint, undefined, { signal: controller.signal }).then(
-      (f) => {
-        if (!live) return
-        if (isMarkdown && !f.binary && !f.content) {
-          focusSource.current = true
-          setMode('source')
-        }
-        setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', file: f })
-      },
-      (e) => { if (live) setLoad({ state: 'error', error: errorText(e) }) },
-    )
+    queueMicrotask(() => {
+      if (!live) return
+      api<FsFile>('GET', endpoint, undefined, { signal: controller.signal }).then(
+        (f) => {
+          if (!live) return
+          if (isMarkdown && !f.binary && !f.content) {
+            focusSource.current = true
+            setMode('source')
+          }
+          setLoad(f.binary ? { state: 'binary', size: f.size } : { state: 'ready', file: f })
+        },
+        (e) => { if (live) setLoad({ state: 'error', error: errorText(e) }) },
+      )
+    })
     return () => { live = false; controller.abort() }
   }, [endpoint, isMarkdown, readRetry])
 
@@ -175,6 +178,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
     setSaving(true)
     try {
       const res = await api<{ version: string }>('PUT', '/fs/file', { cwd, path, content: editorText(doc), version: expected })
+      void refreshGit(cwd)
       if (view.current !== v) return false
       savedDoc.current = doc
       version.current = res.version
@@ -198,10 +202,14 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   }
   saveRef.current = () => { if (!conflict) void save() }
 
+  const opened = useRef(false)
   useEffect(() => {
-    if (!active || load.state !== 'ready' || clipboardFile) return
+    if (load.state !== 'ready' || clipboardFile) return
+    const reactivated = opened.current
+    opened.current = true
+    if (!active) return
     const check = () => checkRef.current()
-    check()
+    if (reactivated) check()
     window.addEventListener('focus', check)
     return () => window.removeEventListener('focus', check)
   }, [active, clipboardFile, load.state])

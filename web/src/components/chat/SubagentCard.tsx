@@ -15,13 +15,7 @@ import { summarizeInput } from '../../lib/toolcall'
 type Obj = Record<string, unknown>
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
-/** GigaCode's built-in `agent`/`fork` tool (a Task-style tool in another CLI): a sub-agent run inside this call. Harness's own
- *  managed calls carry their child chat in the receipt. */
-export function isSubagentTool(tool: ToolCall) {
-  const input = (tool.input ?? {}) as Obj
-  // by name first: ACP sends the arguments late (or never), and a call must not switch from a step line to a card midway
-  return /^(agent|fork|task)$/i.test(tool.name) || /^(mcp__harness__|harness\.)(agent|worker_run)$/.test(tool.name) || typeof input.subagent_type === 'string'
-}
+export { isSubagentTool } from '../../lib/toolRun'
 
 /**
  * A built-in sub-agent (e.g. /full-task's reviewer): who it is, what it was asked, its live activity
