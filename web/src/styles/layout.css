@@ -536,7 +536,7 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .wt-error[data-protected] { color: var(--lamp-run); }
 .wt-error-pop { max-height: min(390px, 70vh); overflow: auto; overflow-wrap: anywhere; }
 
-.tree-project .project-target > svg:first-child { color: light-dark(#486c91, #90a9c5); }
+.tree-project .project-target > svg:first-child:not(.sb-section-chevron) { color: light-dark(#486c91, #90a9c5); }
 .tree-project .project-target .label { font-weight: 500; }
 
 @media (max-width: 1150px) { .sb-setup > span { display: none; } }

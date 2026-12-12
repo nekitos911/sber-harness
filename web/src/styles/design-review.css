@@ -668,3 +668,58 @@
     }
   }
 }
+
+/* Поля форм. Терминал, редактор и прозрачный ввод поверх подсветки @ остаются отдельными. */
+:root {
+  --form-fill: color-mix(in srgb, var(--canvas) 78%, var(--deck-2));
+  --form-edge: color-mix(in srgb, var(--rule-strong) 72%, var(--rule));
+}
+:is(input.input:not([type="search"], .palette-input, .input-inline),
+    textarea.textarea, .agent-comment textarea, select.input, select.select,
+    :is(.settings-body, .dialog-fields, .setup-view, .filters-body) .select-trigger) {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--form-edge);
+  border-radius: var(--r-2);
+  background-color: var(--form-fill);
+  color: var(--ink);
+  font-size: var(--fs-md);
+}
+:is(.settings-body, .dialog-fields, .setup-view, .filters-body) .select-trigger {
+  min-height: var(--h-ctl);
+  padding-inline: 10px 8px;
+}
+:is(.settings-body, .dialog-fields, .setup-view, .filters-body) .select-trigger .select-chev {
+  color: var(--ink-2);
+}
+textarea.textarea, .agent-comment textarea, .quick-agent-panel > textarea.textarea {
+  resize: none;
+  appearance: none;
+  line-height: 1.5;
+  padding: 8px 10px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.agent-comment textarea { height: auto; min-height: 56px; }
+.popover.quick-agent-panel > textarea.textarea {
+  min-height: 72px;
+  max-height: clamp(72px, 24dvh, 176px);
+  field-sizing: content;
+  border-radius: 8px;
+  font-size: var(--fs-md);
+}
+:is(input.input:not(.palette-input), textarea.textarea, .agent-comment textarea, select.input, select.select,
+    .settings-body .select-trigger, .dialog-fields .select-trigger, .filters-body .select-trigger):enabled:not([aria-invalid="true"]):hover {
+  border-color: var(--ink-4);
+}
+:is(input.input:not(.palette-input), textarea.textarea, .agent-comment textarea, select.input, select.select,
+    .settings-body .select-trigger, .dialog-fields .select-trigger, .filters-body .select-trigger):focus,
+:is(.settings-body, .dialog-fields, .filters-body) .select-trigger[aria-expanded="true"] {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+:is(input.input, textarea.textarea, select.input, .select-trigger)[aria-invalid="true"] {
+  border-color: var(--lamp-fail);
+  outline-color: var(--lamp-fail);
+}

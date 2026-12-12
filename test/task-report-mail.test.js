@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStore } from '../server/store.js';
 import { createTasks } from '../server/tasks.js';
+import { registerTaskRoutes } from '../server/task-routes.js';
 import { createSessions } from '../server/sessions.js';
 import { createOrchestration } from '../server/orchestration.js';
 import { tmpDir, rmrf } from './helpers.js';
@@ -30,8 +31,41 @@ function fixture(t) {
   const done = (summary, status = 'done') => orch.call('worker_done', { status, summary }, worker.id);
   const send = (to, body, client_op_id) => orch.call('send_message', { to, body, client_op_id }, worker.id);
   const outgoing = () => store.messages(worker.id).filter(m => m.outgoingMessage);
-  return { store, sessions, orch, task, worker, done, send, outgoing, add, frames };
+  return { store, sessions, orch, tasks, task, worker, done, send, outgoing, add, frames };
 }
+
+test('accepting a report is conditional on the displayed iteration, including during delivery verification', async t => {
+  const { store, task, tasks, worker, done } = fixture(t);
+  let accept, duringCheck;
+  registerTaskRoutes({ store, tasks, config: {}, orch: { delivery: { canMarkDone: async () => duringCheck?.() } },
+    route(method, path, handler) { if (method === 'POST' && path.endsWith('/accept-report')) accept = handler; } });
+  await done('Первый отчёт');
+  const rendered = () => {
+    const report = task.log.findLast(e => e.type === 'agent_done');
+    return { params: { id: task.id }, body: { updatedAt: task.updatedAt, logLength: task.log.length,
+      sessionId: worker.id, at: report.at, summary: report.data.summary } };
+  };
+  const first = rendered();
+  const replace = () => tasks.addLog(task.id, worker.id, 'Агент закончил', 'agent_done', { sessionId: worker.id, summary: 'Новый отчёт' });
+  replace();
+  await assert.rejects(accept(first), { status: 409 });
+  assert.notEqual(task.status, 'done');
+  worker.queued = 1;
+  await assert.rejects(accept(rendered()), { status: 409 });
+  worker.queued = 0;
+  task.targets = ['develop', 'release'];
+  duringCheck = replace;
+  await assert.rejects(accept(rendered()), { status: 409 });
+  assert.notEqual(task.status, 'done');
+  duringCheck = () => { task.checks = { state: 'failed' }; };
+  await assert.rejects(accept(rendered()), { status: 409 });
+  assert.notEqual(task.status, 'done');
+  task.checks = { state: 'passed' };
+  duringCheck = () => { task.updatedAt++; };
+  const version = rendered();
+  assert.equal((await accept(version)).status, 'done');
+  await assert.rejects(accept(version), { status: 409 });
+});
 
 test('ordinary reports survive rework, redact secrets and stay bounded before acceptance', async t => {
   const { task, worker, done, orch, sessions } = fixture(t);

@@ -54,11 +54,13 @@ export function TaskReport({ task, session, rework = true }: { task: Task; sessi
       const state = getState()
       const latest = state.tasks.find(t => t.id === task.id)
       const fresh = latest && taskReports(latest, state.sessions.find(s => s.id === latest.assigneeSessionId))
-      if (!fresh?.canAccept || fresh.current?.at !== current?.at || fresh.current?.summary !== current?.summary ||
+      if (!current?.sessionId || !fresh?.canAccept || fresh.current?.at !== current.at || fresh.current?.summary !== current.summary ||
           fresh.current?.sessionId !== current?.sessionId || state.jobs.some(j => j.actionKey === 'rework:' + task.id)) {
         throw new Error('Результат изменился. Проверьте последний отчёт.')
       }
-      const saved = await api<Task>('PATCH', '/tasks/' + encodeURIComponent(task.id), { status: 'done' })
+      const saved = await api<Task>('POST', '/tasks/' + encodeURIComponent(task.id) + '/accept-report', {
+        updatedAt: task.updatedAt, logLength: task.log.length, sessionId: current.sessionId, at: current.at, summary: current.summary,
+      })
       setState(s => ({ tasks: upsert(s.tasks, saved) }))
       toast('Результат принят · ' + (task.externalId ?? task.id), 'ok')
     }, { confirmOutcome: true }),

@@ -77,6 +77,35 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
     if (body.status === 'done' && managedDelivery(body)) fail(409, 'Сначала проверьте целевые ветки');
     return tasks.create(pick(body, ['title', 'description', 'status', 'priority', 'deps', 'labels', 'workspaceId', 'parentId', 'targets']));
   });
+  route('POST', '/api/tasks/:id/accept-report', async ({ params, body }) => {
+    check(body, { updatedAt: 'number', logLength: 'number', sessionId: 'string', at: 'number', summary: 'string' });
+    const task = tasks.get(params.id);
+    const status = task.status;
+    const verify = (afterRefresh = false) => {
+      const current = tasks.get(params.id);
+      const worker = db.sessions.find(s => s.id === current.assigneeSessionId);
+      const last = current.log.findLast(e => ['started', 'rework', 'agent_done', 'agent_failed'].includes(e.type));
+      const report = last?.type === 'agent_done'
+        ? { sessionId: last.data?.sessionId ?? last.by, at: last.at, summary: last.data?.summary ?? '' }
+        : last?.type !== 'agent_failed' && worker?.report?.status === 'done' && worker.report.at > (last?.at ?? -1)
+          ? { ...worker.report, sessionId: worker.id } : null;
+      // Refreshing PR evidence can advance updatedAt on its own. Always recheck the actual report and gates.
+      if (current !== task || current.status !== status || (!afterRefresh && body.updatedAt !== current.updatedAt) || body.logLength !== current.log.length ||
+          body.sessionId !== current.assigneeSessionId || body.sessionId !== report?.sessionId ||
+          body.at !== report.at || body.summary !== report.summary || current.status === 'done' ||
+          !['done', 'approved'].includes(current.agentState) || (current.checks && current.checks.state !== 'passed') ||
+          (current.review && current.review.state !== 'approved') || worker?.status === 'running' ||
+          worker?.stopping || worker?.waitingFor || worker?.queued || worker?.queue?.length) {
+        fail(409, 'Результат изменился. Проверьте последний отчёт.');
+      }
+    };
+    verify();
+    if (managedDelivery(task)) {
+      await orch.delivery.canMarkDone(task);
+      verify(true);
+    }
+    return tasks.update(task.id, { status: 'done', statusManual: true });
+  });
   // a human editing the status pins the column: tracker sync no longer moves the card
   route('PATCH', '/api/tasks/:id', async ({ params, body }) => {
     const task = tasks.get(params.id);
