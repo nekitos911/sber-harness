@@ -40,7 +40,7 @@ async function until(fn, what) {
     const w = windows()[0];
     return w && await w.webContents.executeJavaScript('!!window.harnessDesktop && !!document.querySelector(".app")').catch(() => false) && w;
   }, 'ready renderer');
-  const win = await ready();
+  let win = await ready();
   const js = code => win.webContents.executeJavaScript(code);
   const metrics = () => app.getAppMetrics().filter(p => p.type === 'Tab');
   const totalKiB = () => app.getAppMetrics().reduce((sum, p) => sum + p.memory.workingSetSize, 0);
@@ -67,7 +67,16 @@ async function until(fn, what) {
     await last.webContents.executeJavaScript(`document.querySelector('${modal} button[type=submit]').click()`).catch(() => {});
   } else if (phase === 'reopen') {
     const prefs = mode => js('window.harnessDesktop.preferences({close:' + JSON.stringify(mode) + '})');
-    await prefs('tray');
+    await prefs('ask');
+    win.close();
+    await until(() => js('!!document.querySelector("dialog[open] input[value=tray]")'), 'tray choice');
+    await js('document.querySelector("dialog[open] input[value=tray]").click()');
+    await js('document.querySelector("dialog[open] input[type=checkbox]").click()');
+    await js('document.querySelector("dialog[open] button[type=submit]").click()').catch(() => {});
+    await until(() => !windows().length && menu, 'remembered tray');
+    menu.items.find(i => i.label?.includes('Агенты')).click();
+    win = await ready();
+    assert.equal((await js('window.harnessDesktop.preferences()')).close, 'tray');
     const before = await idleKiB();
     win.close();
     await until(() => !windows().length && !metrics().length && menu, 'native tray with zero renderers');

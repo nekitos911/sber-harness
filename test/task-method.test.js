@@ -88,7 +88,7 @@ test('SDD implementation preserves final verify and requires an audit, documenta
   assert.equal(sdd.reviewCount, 1);
   assert.deepEqual(sdd.skillsByPhase.requirements, ['task-requirements-audit']);
   assert.equal(sdd.skillsByPhase.implementation.includes('writing-plans'), false);
-  assert.equal(sdd.checks.at(-1).name, 'sdd-verify');
+  assert.deepEqual(sdd.checks.slice(-2).map(check => check.name), ['sdd-validate', 'sdd-verify']);
   assert.equal(method({ request: { mode: 'follow-up', changeId: 'calc' } }).guidance.sddVerify, true);
   const docs = method({ paths: ['src/calc.ts'], request: { documentationOnly: true, changeId: 'calc' } });
   assert.equal(docs.domain, 'docs');

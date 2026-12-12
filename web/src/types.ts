@@ -183,7 +183,7 @@ export interface Session {
     externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
   routingId?: string | null
   transport?: 'headless' | 'acp'
-  workRoute?: { workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
+  workRoute?: { strategy?: 'direct' | 'inspect' | 'delegate' | 'reuse'; workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
     profile: 'FAST' | 'STANDARD' | 'STRICT'
@@ -196,7 +196,8 @@ export interface Session {
     trust?: string
     reason?: string
     documentationAlternative?: { kind: 'markdown'; prompt: string; example: string }
-    missingResource?: 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
+    warning?: string
+    missingResource?: 'validate' | 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
   }
   planTitleAuto?: boolean
   orchestrationPlan?: SessionPlan

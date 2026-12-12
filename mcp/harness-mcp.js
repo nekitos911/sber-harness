@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readRpcFrames, rpcWrite, validRpcMessage } from '../server/rpc-frames.js';
+import { checkArgs } from '../server/tool-arguments.js';
 import { fileURLToPath } from 'node:url';
 
 const PROTOCOL = '2025-06-18';
@@ -91,14 +92,18 @@ export async function api(method, route, body, { idempotent = false, until = Dat
       if (res.ok) throw failure('Ответ Harness не удалось прочитать.', 'TRANSPORT_ERROR', 'unknown', 'after_connection', 'Проверьте соединение.');
       data = { error: `HTTP ${res.status}` };
     }
-    if (!signal?.aborted && res.status === 503 && data?.retryable === true && (replayable || data.execution === 'not_executed') && Date.now() + delay < until) {
-      await sleep(delay);
-      continue;
+    if (res.status === 503 && data?.retryable === true) {
+      if (method === 'GET' && !signal?.aborted && Date.now() + delay < until) {
+        await sleep(delay);
+        continue;
+      }
+      if (data.execution === 'not_executed') throw failure('Harness ещё не готов.', 'TEMPORARY_FAILURE',
+        'not_executed', 'after_connection', 'Дождитесь подключения к Runtime.');
     }
     if (!res.ok) {
       if (['INVALID_ARGUMENTS', 'UNKNOWN_TOOL', 'ACCESS_DENIED', 'ADMISSION_REJECTED'].includes(data?.code) && data.execution === 'not_executed') {
         const { code, tool, execution, missing, invalid, retry, hint } = data;
-        throw Object.assign(new Error(data.error), { details: { code, tool, execution, missing, invalid, retry, hint } });
+        throw Object.assign(new Error(code === 'INVALID_ARGUMENTS' ? 'Неверные аргументы' : data.error), { details: { code, tool, execution, missing, invalid, retry, hint } });
       }
       if (res.status === 401 || res.status === 403) throw failure('Недостаточно полномочий для вызова.', 'ACCESS_DENIED', 'unconfirmed', 'no',
         'Проверьте доступ текущей роли и попытки.');
@@ -181,15 +186,26 @@ export async function askAndWait(args, progressToken, notify = () => {}, scope =
   return { delivered: sent.delivered, questionId: sent.questionId, note: sent.note };
 }
 
+let schemas = new Map();
+let lastInvalid;
+const fingerprint = args => createHash('sha256').update(JSON.stringify(args)).digest('base64url');
+const toolError = (error, details) => ({ content: [{ type: 'text', text: JSON.stringify({ error, ...details }) }], isError: true });
+
 async function handle(msg, notify = () => {}) {
   switch (msg.method) {
     case 'initialize':
       return { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'harness', version: '0.1.0' } };
     case 'ping':
       return {};
-    case 'tools/list':
-      return { tools: await api('GET', '/api/agent/tools') };
+    case 'tools/list': {
+      const tools = await api('GET', '/api/agent/tools');
+      schemas = new Map(tools.filter(tool => tool.inputSchema).map(tool => [tool.name, tool.inputSchema]));
+      lastInvalid = undefined;
+      return { tools };
+    }
     case 'tools/call': {
+      let args;
+      const name = msg.params?.name;
       try {
         const params = msg.params;
         const envelopeError = message => failure(message, 'INVALID_ENVELOPE', 'not_executed', 'after_correction',
@@ -208,9 +224,9 @@ async function handle(msg, notify = () => {}) {
             Object.hasOwn(params._meta, 'progressToken') && !['string', 'number'].includes(typeof params._meta.progressToken))) {
           throw envelopeError('Некорректный объект tools/call.params._meta');
         }
-        const name = params.name;
-        let args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
+        args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
         if (typeof args === 'string') {
+          if (!args.trim()) throw envelopeError('Пустая строка вместо arguments. Для вызова без параметров передайте {}.');
           const source = args;
           try { args = JSON.parse(source); } catch { throw envelopeError('Некорректный JSON в arguments'); }
           // A lossless round trip excludes duplicate keys and numbers rounded by JSON.parse.
@@ -218,13 +234,19 @@ async function handle(msg, notify = () => {}) {
           if (JSON.stringify(args) !== compact) throw envelopeError('Передайте arguments как объект без неоднозначного преобразования');
         }
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw envelopeError('tools/call.params.arguments должен быть JSON-объектом');
+        // Only deterministic schema rejections can be reused. Never retain the arguments or a tool result.
+        if (lastInvalid?.name === name && lastInvalid.key === fingerprint(args)) {
+          return toolError('Не повторяйте без изменений.', lastInvalid.details);
+        }
+        lastInvalid = undefined;
+        if (schemas.has(name)) checkArgs(name, schemas.get(name), args);
         const scope = {};
         const result = SYNC_RUN_TOOLS.has(name)
           ? await runAndWait(name, args, msg.params?._meta?.progressToken, notify, scope)
           : name === 'ask'
             ? await askAndWait(args, msg.params?._meta?.progressToken, notify, scope)
             : await callTool(name, args, scope, msg.id);
-        const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+        const content = [{ type: 'text', text: JSON.stringify(result) }];
         if (process.env.HARNESS_SESSION_ID && name !== 'ask') {
           // A bounded probe can append a block to this final response without replacing the tool result.
           const steer = await api('POST', '/api/agent/steer_response', {
@@ -235,7 +257,11 @@ async function handle(msg, notify = () => {}) {
         }
         return { content, isError: false };
       } catch (e) {
-        return { content: [{ type: 'text', text: JSON.stringify({ error: e.message, ...e.details }) }], isError: true };
+        const details = e.details;
+        if (details?.code === 'INVALID_ARGUMENTS' && details.tool === name && details.execution === 'not_executed') {
+          lastInvalid = { name, key: fingerprint(args), details };
+        }
+        return toolError(e.message, details);
       }
     }
     default:
@@ -244,7 +270,7 @@ async function handle(msg, notify = () => {}) {
 }
 
 function serveStdio() {
-  let active = 0;
+  const active = new Set();
   let closed = false;
   const stop = () => { closed = true; process.stdin.destroy(); };
   const write = (obj) => { if (!closed) rpcWrite(process.stdout, obj, (error) => { if (error) stop(); }); };
@@ -254,13 +280,14 @@ function serveStdio() {
     try { msg = JSON.parse(line); } catch { reject(null, -32700, 'Parse error'); return; }
     if (!validRpcMessage(msg) || typeof msg.method !== 'string') { reject(null, -32600, 'Invalid request'); return; }
     if (msg.id == null) return;
-    if (active >= 64) { reject(msg.id, -32000, 'MCP request queue is full'); return; }
-    active++;
+    if (active.has(msg.id)) return;
+    if (active.size >= 64) { reject(msg.id, -32000, 'MCP request queue is full'); return; }
+    active.add(msg.id);
     try {
       write({ jsonrpc: '2.0', id: msg.id, result: await handle(msg, (n) => write({ jsonrpc: '2.0', ...n })) });
     } catch (e) {
       reject(msg.id, e.code || -32603, e.message);
-    } finally { active--; }
+    } finally { active.delete(msg.id); }
   }, stop);
   process.stdout.on('error', stop);
 }
@@ -273,7 +300,7 @@ if (!isMain) {
 } else if (cmd === 'call') {
   try {
     if (!tool) throw new Error("usage: harness-mcp.js call <tool> '<json-args>'");
-    const args = json ? JSON.parse(json) : {};
+    const args = json === undefined ? {} : JSON.parse(json);
     const result = SYNC_RUN_TOOLS.has(tool) ? await runAndWait(tool, args, undefined, () => {}) : tool === 'ask' ? await askAndWait(args) : await callTool(tool, args);
     console.log(JSON.stringify(result, null, 2));
   } catch (e) {

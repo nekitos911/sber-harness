@@ -1,4 +1,4 @@
-import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
+import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
 import { Check, CircleDot, LoaderCircle, MessageSquare, PauseCircle, RotateCcw, X, ExternalLink, FolderGit2, GitCommitHorizontal, GitCompare, GitMerge, GitPullRequest, Link2, ListChecks, Lock, Play, Wrench } from 'lucide-react'
 import { PRIORITY } from '../../lib/format'
 import { pendingDeps, taskKey, trackerDiffers, unusualTargets } from '../../lib/tasks'
@@ -29,7 +29,7 @@ export interface BoardCtx {
 
 const stop = (e: MouseEvent | KeyboardEvent | PointerEvent) => e.stopPropagation()
 
-export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+export const TaskCard = memo(function TaskCard({ task, ctx, handle }: { task: Task; ctx: BoardCtx; handle?: ReactNode }) {
   const key = taskKey(task, ctx.byId)
   const parent = task.parentId ? ctx.byId.get(task.parentId) : undefined
   const ws = task.workspaceId ? ctx.workspaces.get(task.workspaceId) : undefined
@@ -46,6 +46,7 @@ export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx:
   return (
     <>
       <div className="card-top">
+        {handle}
         <span className="card-id mono">{task.parentId ? task.id : key}</span>
         {/* the tracker link sits by the key: a footer row of its own made every imported card a line taller */}
         {task.externalUrl && (
@@ -93,7 +94,7 @@ export const TaskCard = memo(function TaskCard({ task, ctx }: { task: Task; ctx:
         <button
           type="button"
           className="btn btn-sm card-start"
-          aria-label={`Передать агенту ${task.id}`}
+          aria-label={`Передать агенту ${task.externalId ?? task.id}`}
           onPointerDown={stop}
           onKeyDown={stop}
           ref={startRef}

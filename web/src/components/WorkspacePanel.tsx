@@ -1,3 +1,4 @@
+import { useCompact } from '../lib/useMedia'
 import { useId, useState, type CSSProperties } from 'react'
 import { loadWorktreesOf } from '../ws'
 import { ownerWorkspace } from '../lib/actions'
@@ -7,7 +8,7 @@ import { failCount, useSdd } from '../lib/sdd'
 import { VerdictsTab } from './panel/VerdictsTab'
 import { ErrorBoundary } from './ErrorBoundary'
 import { openFolder } from './WorktreeMenu'
-import { panelChatId, panelContext, panelOverviewDefault, panelPreference, selectPanelTab, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
+import { togglePanel, panelChatId, panelContext, panelOverviewDefault, panelPreference, selectPanelTab, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
 import { basename } from '../lib/format'
 import { refreshGit, useGit } from '../lib/git'
 import { Branch } from './bits'
@@ -26,6 +27,7 @@ export function WorkspacePanel() {
   const cwd = useActiveCwd()
   const [refreshing, setRefreshing] = useState(false)
   const [refreshId, setRefreshId] = useState(0)
+  const compact = useCompact()
   const tab = useStore(panelPreference)
   const panelId = useId()
   const panelWidth = useStore((s) => s.panelWidth)
@@ -94,7 +96,7 @@ export function WorkspacePanel() {
               } else await refreshGit(cwd)
             } finally { setRefreshing(false) }
           }} />
-          <IconButton label="Скрыть панель" icon={<X />} onClick={() => setState({ panel: false, panelOverlay: false })} />
+          <IconButton label="Скрыть панель" icon={<X />} onClick={() => togglePanel(compact, false)} />
         </div>
       </div>
       <div className="wpanel-head" role="tablist" aria-label="Раздел панели" onKeyDown={(e) => {

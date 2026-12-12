@@ -98,7 +98,7 @@ function EscalationItem({ n }: { n: Notification }) {
           </>
         )}
         {actions.includes('accept') && cwd && <button type="button" className="btn btn-sm" onClick={review} data-tip="Рабочее дерево задачи с изменениями и готовым коммитом"><GitCompare />Проверить изменения</button>}
-        <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>Прочитано</button>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>Отметить прочитанным</button>
       </span>
     </InboxRow>
   )
@@ -243,7 +243,9 @@ export function InboxView() {
       {!loaded ? <Loading label="Загружаем уведомления…" /> : !hasContent ? (
         <div className="empty">
           <Inbox className="empty-icon" aria-hidden />
-          <h2>{filter === 'all' ? 'Новых уведомлений нет' : 'В этом разделе пока пусто'}</h2>
+          <h2>{{ all: 'Новых уведомлений нет', decision: 'Решений не требуется', result: 'Пока нет результатов', error: 'Ошибок нет' }[filter]}</h2>
+          {filter === 'all' ? <p>Здесь появятся вопросы агентов и результаты работы.</p> :
+            <button type="button" className="btn btn-sm" onClick={() => setFilter('all')}>Все уведомления</button>}
         </div>
       ) : feedGroups.map(group => group.items.length > 0 && (
         <section key={group.title} className="inbox-feed"><h2>{group.title} <span className="count">{group.items.length}</span></h2><ul className="inbox-list">
@@ -331,7 +333,7 @@ function Item({ n }: { n: Notification }) {
           {change && modelAgent && affectedModels &&
             <button type="button" className="btn btn-sm" onClick={setupModels}>Настроить модели</button>}
           {live && <button type="button" className="btn btn-sm" onClick={open}>К вопросу в чате</button>}
-          {!n.read && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void read()}>Прочитано</button>}
+          {!n.read && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void read()}>Отметить прочитанным</button>}
         </div>
       </div>
     </li>

@@ -28,9 +28,11 @@
 
   --primary: #e8e8e8;     /* primary button: light on dark */
   --primary-ink: #161616;
-  --signal: #6aa7f5;      /* links, focus, "waiting for you" */
-  --signal-soft: rgba(106, 167, 245, 0.14);
-  --focus: var(--signal);
+  --signal: #d3d3d3;      /* links, focus, "waiting for you" */
+  --signal-soft: rgb(255 255 255 / 8%);
+  --focus: #969696;
+  --active: var(--deck-3);
+  --active-ink: var(--ink);
 
   --lamp-run: #f0a33a;    /* working */
   --lamp-wait: #6aa7f5;   /* waiting for input */
@@ -67,11 +69,11 @@
 
   --term-bg: #141414;
   --term-fg: #dadada;
-  --term-cursor: #e8e8e8;
+  --term-cursor: #edf0f3;
   --term-sel: rgba(106, 167, 245, 0.3);
 
   --shadow-pop: 0 0 0 1px #333, 0 12px 32px rgba(0, 0, 0, 0.5);
-  --shadow-lift: 0 0 0 1px #3a3a3a, 0 10px 24px rgba(0, 0, 0, 0.45);
+  --shadow-lift: 0 0 0 1px #41484f, 0 10px 24px rgba(0, 0, 0, 0.45);
   --scrim: rgba(0, 0, 0, 0.55);
 
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Inter", "Ubuntu", "Cantarell", "Noto Sans", system-ui, sans-serif;
@@ -125,27 +127,29 @@
   color-scheme: light;
 
   --canvas: #ffffff;
-  --ground: #f5f5f4;
+  --ground: #f5f7fa;
   --lane: #f3f3f2;
   --deck: #ffffff;
-  --deck-2: #efefee;
-  --deck-3: #e5e5e4;
-  --well: #f7f7f6;
+  --deck-2: #edf1f6;
+  --deck-3: #e2e8f0;
+  --well: #f8f9fb;
 
-  --rule: #e0e0de;
-  --rule-soft: #ececea;
-  --rule-strong: #cbcbc9;
+  --rule: #dce1e7;
+  --rule-soft: #e9edf2;
+  --rule-strong: #c7cfd9;
 
-  --ink: #1b1b1b;
-  --ink-2: #444444;
-  --ink-3: #636363;      /* 6.0:1 on white, 4.7:1 on deck-3 */
-  --ink-4: #8a8a8a;      /* icons only: 3.4:1 */
+  --ink: #19232f;
+  --ink-2: #3e4a59;
+  --ink-3: #586576;      /* 6.0:1 on white, 4.7:1 on deck-3 */
+  --ink-4: #788492;      /* icons only: 3.4:1 */
 
   --primary: #1c1c1c;
   --primary-ink: #ffffff;
   --signal: #2a64c0;      /* 5.7:1 on white, 5.0:1 on signal-soft */
   --signal-soft: rgba(42, 100, 192, 0.1);
   --focus: var(--signal);
+  --active: var(--signal-soft);
+  --active-ink: var(--signal);
 
   --lamp-run: #9a5a00;    /* amber dark enough for text: 5.5:1 */
   --lamp-wait: #2a64c0;
@@ -177,7 +181,7 @@
   --syn-comment: var(--ink-3);
   --syn-fn: #2559c7;
   --syn-type: #0b7d73;
-  --syn-prop: #2a2a2a;
+  --syn-prop: #30353a;
   --syn-meta: #b8326a;
 
   --term-bg: #fbfbfb;

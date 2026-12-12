@@ -1,3 +1,4 @@
+import { admissionLabel } from '../../lib/admission'
 import { memo, useContext, useMemo, useRef, useState } from 'react'
 import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
@@ -15,7 +16,7 @@ import { DiffLines } from '../DiffLines'
 import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
 import { isSubagentTool } from './SubagentCard'
 import { BackgroundShellStep, ChatModeContext, type ChatMode, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { isChatTechnicalNote, missingToolResult, safeToolText, shellOnly, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { isChatTechnicalNote, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { compactionModelNote, isContextCompacting, type quietCompactionTurns } from './contextCompaction'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
@@ -169,7 +170,9 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const active = verified + liveCalls
   const running = active > 0
   const unknown = uncertain + pendingShells.length - verified
-  const Icon = shellOnly(tools) ? SquareTerminal : Wrench
+  const commands = shellOnly(tools)
+  const Icon = commands ? SquareTerminal : Wrench
+  const preview = commands && shellPreview((foregroundLive[0] ?? tools.at(-1))?.tool?.input)
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
   return (
@@ -183,8 +186,9 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
           <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
           <span className="tool-run-overview">
             <span className="tool-run-text" data-live={running || undefined} title={doing || undefined}>
-              {tools.length} {plural(tools.length, 'операция', 'операции', 'операций')}{doing && ` · ${doing}`}
+              {commands ? toolRunSummary(tools, running, cwd) : doing || summary}
             </span>
+            {preview && <span className="tool-run-preview step-command">{preview}</span>}
           </span>
           <span className="step-meta">
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
@@ -195,7 +199,7 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
           </span>
         </>}
       >
-        <small className="tool-run-breakdown muted">{summary}</small>
+        {!commands && doing && <small className="tool-run-breakdown muted">{summary}</small>}
         <StepList msgs={msgs} live={live} firstOpen={firstOpen.current} reveal={reveal?.id} />
       </Disclosure>}
       <RunImages msgs={tools} cwd={cwd} />
@@ -351,11 +355,13 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
   const waiting = session.waitingFor === 'answer' || session.waitingFor === 'permission'
   const unverified = !connected || session.workerLiveness?.state === 'unverifiable' || session.workerLiveness?.state === 'lost'
   const starting = session.phase === 'starting'
+  const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const queued = session.executionQueued || session.startWait
   const pastText = quiet > 3
   const activity = useMemo(() => activityOf(list, session.lastEventKind, pastText ? 4000 : 0), [list, session.lastEventKind, pastText])
   const text = passive && idleLabel ? idleLabel : session.stopping ? 'Останавливается'
-    : queued ? 'Ждёт запуска'
+    : session.executionQueued ? admissionLabel(reason, session.acpConnection?.waitReason)
+      : queued ? 'Ждёт запуска'
       : session.waitingFor === 'auth' || session.phase === 'auth' ? 'Ждёт входа в CLI'
         : waiting ? session.waitingFor === 'answer' ? 'Ждёт ответа' : 'Ждёт разрешения'
           : isContextCompacting(session) ? 'Сжимает контекст'
@@ -364,7 +370,7 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
                 : session.turnClosing ? 'Завершает ход' : session.stalled && !activity.tool ? 'Нет нового вывода'
                   : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты' : activity.text
   const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle
-  const showQuiet = running && !starting && quiet > 20
+  const showQuiet = running && !waiting && !session.waitingFor && !starting && quiet > 20
   return <div className="chat-working chat-current-activity">
     <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
     <span className="ellipsis" role="status">{text}</span>

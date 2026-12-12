@@ -79,8 +79,8 @@ export function RecoveryDialog() {
 
   return (
     <Modal
-      title="Вернуться к работе"
-      submitLabel={checksOnly ? 'Запросить проверку без записи' : left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
+      title={checksOnly ? 'Что успел сделать агент?' : 'Вернуться к работе'}
+      submitLabel={checksOnly ? 'Проверить результат' : left.length > 1 ? `Продолжить выбранные (${chosen.length})` : left.length ? 'Продолжить работу' : 'Готово'}
       cancelLabel="Позже"
       focusSubmit
       busy={busy}
@@ -89,7 +89,8 @@ export function RecoveryDialog() {
       onClose={closeDialog}
       onSubmit={() => (left.length ? void resume(chosen) : closeDialog())}
     >
-      <p className="muted">{reasons ? `${reasons}. ` : ''}В этих чатах осталась незавершённая работа. История и рабочие деревья сохранены.</p>
+      {checksOnly ? <p>Связь прервалась до ответа инструмента. Агент проверит, что уже сделано, без правок файлов и повторного запуска операции.</p> :
+        <p className="muted">{reasons ? `${reasons}. ` : ''}Выберите чаты для продолжения. История сохранена.</p>}
       {feedback && <p className="field-error" role="status">{feedback}</p>}
       {left.length > 1 && <Checkbox checked={chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map((it) => it.id) : []))}>Выбрать все</Checkbox>}
       <ul className="recovery-list">
@@ -109,7 +110,7 @@ export function RecoveryDialog() {
               <span className="recovery-meta">
                 <span className="mono ellipsis" data-tip={it.cwd}>{basename(s?.worktreePath || it.cwd)}{s?.branch ? ` · ${s.branch}` : ''}</span>
                 {it.interrupted === false ? <span className="ellipsis">сам не прерван</span>
-                  : it.lastActivity && <span className="ellipsis">прервано на: <span className="mono">{it.lastActivity}</span></span>}
+                  : it.lastActivity && <span className="ellipsis">{/^harness\.ask\b/i.test(it.lastActivity) ? 'Агент ждал ответа' : it.lastActivity}</span>}
                 <span className="num">{ago(it.at)}</span>
               </span>
               {!!it.subagents?.length && (

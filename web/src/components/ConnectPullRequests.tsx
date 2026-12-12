@@ -7,8 +7,8 @@ export function ConnectPullRequests() {
     <section className="pr-connect">
       <GitPullRequest aria-hidden />
       <h2>Подключите пулл-реквесты</h2>
-      <p>Следите за ревью и вливанием веток ваших задач в одном списке.</p>
-      <Button variant="primary" onClick={openPrSettings}>Открыть настройки</Button>
+      <p>Укажите сервис Git в настройках, чтобы видеть свои PR и запросы на ревью.</p>
+      <Button variant="primary" onClick={openPrSettings}>Настроить подключение</Button>
     </section>
   )
 }

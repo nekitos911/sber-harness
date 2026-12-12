@@ -88,75 +88,110 @@ export function planMcp(value, field = 'requiredMcp') {
     a.server.localeCompare(b.server) || (a.tool ?? '').localeCompare(b.tool ?? ''));
 }
 
-function parseJson(value) {
-  if (typeof value !== 'string') return value;
-  if (value.length > 32768) return undefined;
-  try { return JSON.parse(value); } catch { return undefined; }
+const rejected = /^(?:error|fail(?:ed|ure)?|invalid|reject(?:ed)?|denied|changes_requested|not_passed|negative|false|partial_failure)$/i;
+const accepted = /^(?:pass(?:ed)?|valid|accepted|approved|success(?:ful)?|ok|true)$/i;
+const hasErrors = (value) => Array.isArray(value) ? value.length > 0 :
+  value && typeof value === 'object' ? Object.keys(value).length > 0 : !!value && value !== '0';
+const badStatus = (body) => [body.statusCode, body.httpStatus, body.httpStatusCode, typeof body.status === 'number' ? body.status : undefined]
+  .some((code) => code !== undefined && (!Number.isInteger(code) || code < 200 || code >= 300));
+const textBlocks = (items) => Array.isArray(items) && items.some(item => item?.type === 'text' || item?.type === 'content');
+
+function negative(body) {
+  return body.isError === true || body.hasErrors === true || body.failed === true ||
+    [body.errorCount, body.failedCount, body.failed].some(value => typeof value === 'number' && value > 0) ||
+    [body.error, body.errors, body.failures].some(hasErrors) || badStatus(body) ||
+    [body.ok, body.valid, body.isValid, body.passed, body.success, body.verdict, body.status]
+      .some(value => value === false || typeof value === 'string' && rejected.test(value.trim())) ||
+    typeof body.status === 'string' && /^[45]\d\d$/.test(body.status.trim()) ||
+    typeof body.severity === 'string' && /^(error|fatal)$/i.test(body.severity);
 }
 
-const negative = (body) => body?.isError === true || !!body?.error || body?.ok === false || body?.valid === false ||
-  body?.passed === false || body?.verdict === false || typeof body?.verdict === 'string' &&
-    /^(?:fail(?:ed|ure)?|invalid|reject(?:ed)?|denied|changes_requested|not_passed|negative|false)$/i.test(body.verdict.trim());
-const positiveVerdict = (value) => value === true || typeof value === 'string' &&
-  /^(?:pass(?:ed)?|valid|accepted|approved|success(?:ful)?|ok|true)$/i.test(value.trim());
-const badStatus = (body) => [body.statusCode, body.httpStatus, typeof body.status === 'number' ? body.status : undefined]
-  .some((code) => code !== undefined && (!Number.isInteger(code) || code < 200 || code >= 300));
+function indeterminate(body) {
+  return [body.ok, body.valid, body.isValid, body.passed, body.success, body.verdict].some(value =>
+    value !== undefined && value !== true && !(typeof value === 'string' && accepted.test(value.trim()))) ||
+    typeof body.status === 'string' && /^(unknown|pending|skipped|not_evaluated|partial)$/i.test(body.status.trim()) ||
+    body.truncated === true;
+}
+
+// Only result roots supply selectors. Any nested error, including a sibling batch item, can veto them.
+export function inspectToolResult({ observation, resultBlocks, output }) {
+  const bodies = [];
+  let failed = false, incomplete = false, warnings = false, count = 0;
+  function collect(raw, depth = 0, role = 'root') {
+    if (depth > 12 || ++count > 128) { incomplete = true; return; }
+    let body = raw;
+    if (typeof raw === 'string') {
+      if (raw.length > 32768) { incomplete = true; return; }
+      // Prose, including a description of a failure, has no machine-readable verdict.
+      if (!/^\s*[\[{]/.test(raw)) return;
+      try { body = JSON.parse(raw); } catch { incomplete = true; return; }
+    }
+    if (!body || typeof body !== 'object') return;
+    if (Array.isArray(body)) {
+      if (role === 'root') bodies.push(body);
+      for (const item of body) {
+        if (count >= 128) { incomplete = true; break; }
+        collect(item, depth + 1, role === 'nested' ? 'nested' : 'block');
+      }
+      return;
+    }
+    warnings ||= [body.warning, body.warnings, body.warningCount].some(hasErrors) ||
+      [body.level, body.severity, body.status, body.verdict].some(v => typeof v === 'string' && /^warn(?:ing|ings)?$/i.test(v));
+    failed ||= negative(body);
+    incomplete ||= indeterminate(body);
+    const root = role === 'root';
+    if (root) bodies.push(body);
+    for (const [field, value] of Object.entries(body)) {
+      if (count > 128) break;
+      // Values inside inputs, example payloads or schemas describe the subject of the call.
+      if (['input', 'request', 'example', 'examples', 'schema', 'description', 'warning', 'warnings'].includes(field)) continue;
+      if (field === 'structuredContent') collect(value, depth + 1, role);
+      else if (field === 'text' && body.type === 'text') collect(value, depth + 1, role === 'block' ? 'root' : 'nested');
+      else if (root && body.structuredContent === undefined && ['content', 'result'].includes(field) && Array.isArray(value) ||
+               role === 'block' && body.type === 'content' && field === 'content') {
+        collect(value, depth + 1, 'block');
+      } else if (value && typeof value === 'object' || typeof value === 'string' && ['body', 'result', 'data'].includes(field)) {
+        collect(value, depth + 1, 'nested');
+      }
+    }
+  }
+  if (observation != null) collect(observation);
+  if (resultBlocks != null || output != null) collect(resultBlocks ?? output, 0, observation?.structuredContent === undefined ? 'root' : 'nested');
+  return { bodies, warnings, state: failed ? 'failed' : incomplete ? 'unknown' : 'passed' };
+}
 
 // Store only assertion outcomes, never the payload of an authenticated external tool.
 export function mcpResultReceipt(requirements, call, event, transportState, bindings = []) {
   const relevant = requirements.filter((row) => row.tool ? call === 'mcp__' + row.server + '__' + row.tool : call.startsWith('mcp__' + row.server + '__'));
   if (!relevant.length) return null;
-  const bodies = [];
-  let incomplete = false;
-  function collect(raw, depth = 0) {
-    if (depth > 4 || bodies.length >= 32) { incomplete = true; return; }
-    const body = parseJson(raw);
-    if (!body || typeof body !== 'object') { if (typeof raw === 'string' && raw.length > 32768) incomplete = true; return; }
-    bodies.push(body);
-    if (body.structuredContent !== undefined) collect(body.structuredContent, depth + 1);
-    const blocks = Array.isArray(body) ? body : body.content ?? body.result;
-    if (Array.isArray(blocks)) {
-      if (blocks.length > 32) incomplete = true;
-      for (const block of blocks.slice(0, 32)) {
-        if (block?.type === 'text') collect(block.text, depth + 1);
-        else if (block?.type === 'content' && block.content?.type === 'text') collect(block.content.text, depth + 1);
-      }
-    }
-  }
-  collect(event.observation);
-  collect(event.resultBlocks ?? event.output);
-  const indeterminate = incomplete || bodies.some((body) => Object.hasOwn(body, 'verdict') && !positiveVerdict(body.verdict));
-  const state = bodies.some(negative) ? 'failed' : indeterminate && transportState === 'passed' ? 'unknown' : transportState;
+  const { bodies, warnings, state: domain } = inspectToolResult(event);
+  const state = domain === 'failed' || transportState === 'passed' ? domain : transportState;
+  const select = (path) => bodies.map((body) => {
+    // Transport flags on an MCP envelope cannot stand in for the payload's verdict.
+    if (body.structuredContent !== undefined && path[0] !== 'structuredContent') return undefined;
+    if ((textBlocks(body.content) || textBlocks(body.result)) && !['structuredContent', 'content', 'result'].includes(path[0])) return undefined;
+    return path.reduce((obj, part) =>
+      obj != null && typeof obj === 'object' && Object.hasOwn(obj, part) ? obj[part] : undefined, body);
+  }).filter((value) => value !== undefined);
   const assertions = {};
   for (const { expect } of relevant) {
     if (!expect) continue;
-    const values = bodies.map((body) => expect.path.reduce((obj, key) =>
-      obj != null && typeof obj === 'object' && Object.hasOwn(obj, key) ? obj[key] : undefined, body)).filter((value) => value !== undefined);
+    const values = select(expect.path);
     assertions[JSON.stringify(expect)] = !values.length ? 'unknown' : values.every((value) => value === expect.value) ? 'passed' : 'failed';
   }
   const bound = {};
-  const verdicts = bindings.length ? [...bodies] : [];
-  for (const body of verdicts) {
-    if (verdicts.length > 128) break;
-    for (const [field, value] of Object.entries(body)) {
-      if (field !== 'structuredContent' && !(['content', 'result'].includes(field) && Array.isArray(value)) &&
-          value && typeof value === 'object') verdicts.push(value);
-      if (verdicts.length > 128) break;
-    }
-  }
-  // A positive selector cannot override another explicit verdict in the same response.
-  const failed = verdicts.some((body) => negative(body) || badStatus(body));
-  const unknown = verdicts.length > 128 || verdicts.some((body) => Object.hasOwn(body, 'verdict') && !positiveVerdict(body.verdict));
   for (const { key, proof, resultPath } of bindings) {
-    const values = bodies.map((body) => resultPath.reduce((obj, part) =>
-      obj != null && typeof obj === 'object' && Object.hasOwn(obj, part) ? obj[part] : undefined, body)).filter((value) => value !== undefined);
-    bound[key] = { proof, state: failed || values.includes(false) ? 'failed' : state === 'passed' && !unknown && values.length &&
-      values.every((value) => value === true) ? 'passed' : state === 'failed' ? 'failed' : 'unknown' };
+    const req = relevant.find(row => row.artifactPath && evidenceDigest(row) === key);
+    if (!req || req.expect && (req.expect.value !== true || !isDeepStrictEqual(req.expect.path, resultPath))) continue;
+    const values = select(resultPath);
+    const matches = bodies.every(body => !Object.hasOwn(body, 'artifactPath') || body.artifactPath === req.artifactPath);
+    bound[key] = { proof, state: state === 'failed' || values.includes(false) ? 'failed' :
+      state === 'passed' && matches && values.length && values.every(value => value === true) ? 'passed' : 'unknown' };
   }
   const states = Object.values(bound).map(row => row.state);
   const receiptState = relevant.some(req => !req.artifactPath) ? state :
     states.includes('failed') ? 'failed' : states.length && states.every(value => value === 'passed') ? 'passed' : 'unknown';
-  return { call, state: receiptState, ...(Object.keys(assertions).length && { assertions }), ...(states.length && { bound }) };
+  return { call, state: receiptState, ...(warnings && { warnings: true }), ...(Object.keys(assertions).length && { assertions }), ...(states.length && { bound }) };
 }
 
 export function requiredMcpFacts(requirements, permission, worker, messages = [], currentProof = () => null, scopedAvailable = () => false) {
@@ -165,7 +200,7 @@ export function requiredMcpFacts(requirements, permission, worker, messages = []
     const receipt = msg.tool?.mcpReceipt;
     if (!receipt || !worker || msg.kind !== 'tool' || !msg.id || !msg.turn || !msg.tool.evidenceLease ||
       msg.sessionId !== worker.id || receipt.attemptId !== (worker.plan?.attemptId ?? worker.mcpAttemptId) || receipt.revision !== (worker.plan?.revision ?? 1)) continue;
-    const observation = { state: receipt.state, assertions: receipt.assertions, observation: msg.id, turn: msg.turn, attemptId: receipt.attemptId };
+    const observation = { state: receipt.state, ...(receipt.warnings && { warnings: true }), assertions: receipt.assertions, observation: msg.id, turn: msg.turn, attemptId: receipt.attemptId };
     if (receipt.source !== 'mediated') calls.set(receipt.call, observation);
     for (const [key, bound] of Object.entries(receipt.bound ?? {})) {
       calls.set(key, { ...observation, call: receipt.call, source: receipt.source ?? 'native', ...bound });
@@ -177,9 +212,10 @@ export function requiredMcpFacts(requirements, permission, worker, messages = []
     const prefix = 'mcp__' + req.server + '__';
     if (req.artifactPath) {
       const observed = calls.get(evidenceDigest(req));
+      if (observed && observed.call !== prefix + req.tool) return { ...req, state: 'unknown' };
       const proof = observed && currentProof(req, observed.source);
       if (proof && proof === observed.proof) {
-        return { ...req, state: observed.state, observation: observed.observation, turn: observed.turn,
+        return { ...req, state: observed.state, ...(observed.warnings && { warnings: true }), observation: observed.observation, turn: observed.turn,
           attemptId: observed.attemptId, calledTool: req.tool, source: observed.source };
       }
       const blocked = !scopedAvailable(req);

@@ -48,17 +48,17 @@ export function ChatMcpPolicy({ session }: { session: Session }) {
         value: n.id, label: [n.workspace, n.goal.split('\n')[0]].filter(Boolean).join(' · '),
       }))]} />}
     {current?.error ? <p role="alert">{current.error}</p> : !p ? <p role="status">Загружаем права…</p> : <>
-      <p>{p.preview ? 'Предпросмотр' : 'Текущий доступ'} · {roles[p.role] || p.role}{p.profile && ' · ' + p.profile}{p.readOnly && ' · только чтение'}</p>
+      <p>{p.preview ? 'Перед запуском' : 'Этот чат'} · {roles[p.role] || p.role}{p.profile && ' · ' + p.profile}{p.readOnly && ' · только чтение'}</p>
       {!p.mcp.length && !p.scopedOperations.length && <p>Доступные подключения не обнаружены.</p>}
       {p.mcp.map((row, i) => {
         const usage = !p.preview && row.direct ? subject?.mcpStatus?.find(m => m.name === row.name) : undefined
         return <details key={row.source + ':' + row.name + ':' + i}>
-        <summary><span className="mono">{row.name}</span> · {row.direct ? 'Разрешён напрямую' : row.deferred ? 'Отложен до запроса' : row.mediated.length ? 'Только через Harness' : 'Прямой доступ закрыт'}</summary>
+        <summary><span className="mono">{row.name}</span> · {row.direct ? 'Напрямую' : row.deferred ? 'По запросу' : row.mediated.length ? 'Только через Harness' : 'Нет доступа'}</summary>
         {row.reason && <p>{row.reason}</p>}
         {!!row.mediated.length && <p>Разрешённые операции: {row.mediated.map(op => op.id).join(', ')}</p>}
-        <p>{p.preview ? 'Наблюдений будущего процесса пока нет.' : observed(row)}</p>
+        <p>{p.preview ? 'Статус появится после запуска.' : observed(row)}</p>
         {!!usage?.listed?.length && <p>CLI объявил инструментов: {usage.listed.length}</p>}
-        {!!usage?.used?.length && <p>Наблюдались успешные вызовы · {usage.used.length}</p>}
+        {!!usage?.used?.length && <p>Успешных вызовов · {usage.used.length}</p>}
       </details>})}
       {!!p.scopedOperations.length && <details><summary>Операции через Harness · {p.scopedOperations.length}</summary>
         {p.scopedOperations.map(op => <p key={op.id}><span className="mono">{op.id}</span> · {op.connectionRef}</p>)}

@@ -5,7 +5,7 @@ export const TEMP_FILES = 'Временные логи, архивы и резу
 const COMMON = 'Сохрани исходную цель и ограничения пользователя. Сначала сверь факты, правила проекта и уже выполненную работу. Выбери минимальное достаточное изменение в существующей архитектуре. Береги чужие правки. Свяжи фактическое поведение с требованиями. При расхождении установи причину, исправь её и повтори затронутую проверку. При блокировке укажи причину и сохрани результат.';
 const SEARCH = 'Инструменты Harness ищи через tool_search «harness».';
 const DISCOVERY = SEARCH + ' Проверь inspect_context(include_facilities:true) для нужного workspace_id. Профиль выбирай по точному имени. Если tool_search пуст, передай в mcp_query имя сервера или инструмента. Для observedTools запроси схему по точному имени. Разрешённый маршрут и состояние подключения доступны в facilities без чтения личных конфигов. При известном отказе сохрани factId: повторная диагностика нужна только после изменения прав, назначения или состояния подключения. Для исправленной схемы вызова проверь arguments; неизвестный результат сначала сверь.';
-const PREVIEW = 'Перед назначением исполнителя проверь facilities в целевом workspace_id с role, profile при наличии и read_only. Отдельно сверь права текущего чата и допущенного исполнителя. Разрешённую операцию вызывай сразу. Для чтения или валидации используй mcp_search → mcp_describe → mcp_call. Для отложенного нативного подключения укажи requiredMcp в плане либо запроси mcp_enable. Обращайся за расширением прав только при подтверждённом запрете и отсутствии разрешённого маршрута.';
+const PREVIEW = 'Перед назначением исполнителя проверь facilities в целевом workspace_id с role, profile при наличии и read_only. Отдельно сверь права текущего чата и допущенного исполнителя. Сверь аргументы со схемой. Для MCP и REST сверь ответ с требованиями, включая предупреждения и ошибки каждого элемента. Разбери их влияние в отчёте. Для обязательного результата укажи requiredMcp с точным инструментом и expect по схеме ответа. Для чтения или валидации используй mcp_search → mcp_describe → mcp_call. Для отложенного нативного подключения укажи requiredMcp в плане либо запроси mcp_enable. Обращайся за расширением прав только при подтверждённом запрете и отсутствии разрешённого маршрута.';
 const TEAM = 'В начале задания проверь inspect_context.team и адресованные contracts. Для точного снимка соседа вызови worktree_peers(scope="team", session_id). planned — назначенные пути, granted — выданная резервация, git — наблюдение дерева, accepted — принятый результат. Передай вопрос о совместимости через send_message(subtype="contract_proposal", to="parent") с ревизией, видом вопроса, свидетельством и ID производителей и потребителей. Подтверждает координатор через contract_confirmation. Для чтения у соседа используй read_request с его ID и plan_revision. На адресный вопрос отвечай через answer_question.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
@@ -31,8 +31,8 @@ export function nativeStageInstructions(phase = 'preparing', result = {}) {
   if (phase === 'verifying') return 'Проверяй каждый пункт актуальной попытки. Заранее укажи ожидаемое наблюдение через workflow_expect, затем привяжи фактический результат к пункту. Если назначен verifierSessionId, отчёт сдаёт этот проверяющий.';
   if (phase === 'verified') return 'Сверь замечания и передай проверенный результат через worker_done. Запрошенные переносы, проверки целевых веток и разрешённые PR выполняет Harness.';
   if (phase === 'blocked' || phase === 'failed') return 'Проверь причину блокировки. Уточнения и исправления направляй владельцу затронутого пункта. Не перезапускай уже принятую работу.';
-  if (phase === 'preparing') return 'До правок сопоставь постановку, доступные СА и SDD с кодом. Вызови workflow_prepare с источниками, критериями и областью. Противоречие сохрани через conflict. Для обычной задачи достаточно её описания.';
-  return 'Выполни допущенные пункты в своём дереве. Для OpenSpec загрузи доступную процедуру apply через workflow_skill. После изменений вызови workflow_begin_verify и следуй следующему шагу в ответе.';
+  if (phase === 'preparing') return 'До правок сопоставь описание, бизнес-требования, СА и SDD с кодом. Для OpenSpec установи change по источникам, сверь его со спецификациями проекта. Вызови workflow_prepare с источниками, критериями и областью. Противоречие сохрани через conflict. Для обычной задачи достаточно её описания.';
+  return 'Выполни допущенные пункты в своём дереве. Для OpenSpec загрузи доступную процедуру apply через workflow_skill. После изменений вызови workflow_begin_verify. Сообщи о недоступных проверках в итогах.';
 }
 
 const executionPreference = {
@@ -79,4 +79,12 @@ export function buildAgentInstructions(s, ctx) {
   return [protocol, preference, autonomy, autonomy && ctx.autonomyProposal && AUTONOMY_SOURCE,
     ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
     ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
+}
+
+/** A resumed attempt has pinned identities and digests, without the original CLI text. */
+export function verificationInstructions({ procedures, resource, change }) {
+  return (procedures ?? (resource ? [resource] : [])).map(procedure => procedure.kind === 'cli'
+    ? 'Выполни команду валидации спецификации: ' + (procedure.text ?? 'openspec validate ' + change + ' --strict')
+    : 'Прочитай через workflow_skill с phase="completion", name="' + procedure.name + '" и выполни процедуру.'
+  ).join('\n');
 }

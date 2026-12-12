@@ -70,7 +70,7 @@ test('workflow tools expose metadata in the chosen scope, with local worktree va
       assert.deepEqual(unscoped.body.resources, {
         explore: { kind: 'skill', name: 'openspec-explore', file: global },
         propose: { kind: 'command', name: 'opsx-propose', file: configured },
-        update: null, continue: null, apply: null, verify: null,
+        update: null, continue: null, apply: null, validate: null, verify: null,
       });
       const ws = await get(['workspaceId', bWs.id]);
       assert.equal(ws.status, 200);

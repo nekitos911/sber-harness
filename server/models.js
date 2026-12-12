@@ -28,10 +28,14 @@ function catalogueMetrics(rows, ids) {
   const readings = new Map();
   if (!Array.isArray(rows) || rows.length > 256) return readings;
   const listed = new Set(ids);
+  const conflicts = new Set();
   for (const row of rows) {
-    if (!row || typeof row.id !== 'string' || row.status != null && typeof row.status !== 'string') return new Map();
-    if (!listed.has(row.id)) continue;
-    if (readings.has(row.id)) return new Map();
+    if (!listed.has(row?.id) || conflicts.has(row.id)) continue;
+    if (readings.has(row.id) || typeof row.status !== 'string') {
+      readings.delete(row.id);
+      conflicts.add(row.id);
+      continue;
+    }
     readings.set(row.id, METRIC_LEVELS.get(row.status) ?? 'unknown');
   }
   return readings;
@@ -322,15 +326,17 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
   }
 
   function refreshLoadIdentity(agent, discard = false) {
-    const readings = Object.entries(meta(agent).catalog?.loads ?? {});
-    if (!readings.length) {
-      if (discard && inflight.has(agent)) applied.set(agent, ++sequence);
-      return;
-    }
-    const profile = discard ? null : windowProfile(agent, true);
+    const catalog = meta(agent).catalog;
+    const readings = Object.entries(catalog?.loads ?? {});
+    const ticket = discard ? ++sequence : applied.get(agent) ?? 0;
+    if (discard) applied.set(agent, ticket);
+    const profile = !discard && readings.length ? windowProfile(agent, true) : null;
     const retained = discard ? [] : readings.filter(([, entry]) => entry.profile === profile);
-    if (retained.length !== readings.length) {
-      save(agent, discard ? ++sequence : applied.get(agent) ?? 0, current => ({ ...current, loads: retained.length ? Object.fromEntries(retained) : undefined }));
+    // Clients keep the first model list for a revision, including its availability flags.
+    const expired = !!catalog?.at && !isFresh(agent);
+    if (retained.length !== readings.length || expired !== !!catalog?.availabilityExpired) {
+      save(agent, ticket, current => ({ ...current, availabilityExpired: expired,
+        loads: retained.length ? Object.fromEntries(retained) : undefined }));
     }
   }
 
@@ -406,9 +412,10 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
 
   function observe(agent, source) {
     const ticket = ++sequence;
+    const profile = windowProfile(agent, true);
     return (catalogue) => {
       const observed = acpModelCatalogue(catalogue);
-      return !!observed && accept(agent, ticket, observed, source);
+      return !!observed && accept(agent, ticket, observed, source, profile);
     };
   }
 
@@ -480,7 +487,8 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
 
   const isFresh = (agent) => {
     const c = meta(agent).catalog;
-    return !!c?.at && Date.now() - c.at < maxAgeMs(agent);
+    const now = Date.now();
+    return c?.at > 0 && c.at <= now && now - c.at < maxAgeMs(agent);
   };
 
   /** Lazy refresh: starts a background discovery when the catalogue is missing/stale (failures wait maxAge too). */
@@ -492,9 +500,10 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
     if (process.env.HARNESS_TEST_NO_REAL_CLI && a.launcher !== 'mock') return;
     if (inflight.has(agent)) return inflight.get(agent).promise.catch(() => {});
     const c = meta(agent).catalog;
-    const last = Math.max(c?.at || 0, c?.errorAt || 0);
+    const now = Date.now();
+    const last = Math.max(c?.at <= now ? c.at : 0, c?.errorAt <= now ? c.errorAt : 0);
     const wait = c?.error ? Math.min(maxAgeMs(agent), RETRY_MS) : maxAgeMs(agent); // «повторю позже»
-    if (!c || Date.now() - last > wait) return discover(agent).catch(() => {});
+    if (!last || now - last >= wait) return discover(agent).catch(() => {});
   }
 
   /** Config entries (order, labels) + discovered + seen, deduped; available = in a successful discovery (null = unknown). */
@@ -634,4 +643,17 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       clearTimeout(timer);
     },
   };
+}
+
+// Use an existing catalogue only. An explicit chat model, a worker profile and a
+// manual execution strategy take priority over automatic coordinator selection.
+export function coordinatorGrade(session, cfg, known) {
+  const route = session.workRoute;
+  if (!route || route.preference !== 'adaptive' || route.state !== 'ready' || route.assessmentPending ||
+      session.parentId || session.model || session.userModelOverride || session.modelGrade || !known?.size ||
+      route.executionMode === 'plan') return null;
+  const order = route.strategy === 'direct' ? ['fast'] : session.investigationOnly ? ['explore', 'fast']
+    : route.executionMode === 'team' ? ['strong', 'senior'] : [];
+  const allowed = gradeChoices(cfg, known);
+  return order.find(key => allowed.get(key)?.length) ?? null;
 }

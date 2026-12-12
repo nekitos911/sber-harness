@@ -1,6 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { Search } from 'lucide-react'
-import { useListNav } from './listNav'
+import { useActiveRow, useListNav } from './listNav'
 
 export interface ComboItem {
   key: string
@@ -28,7 +28,6 @@ interface Props {
 export function ComboList({ items, placeholder, label, extra, empty = 'Ничего не найдено', footer, notice }: Props) {
   const [q, setQ] = useState('')
   const id = useId()
-  const listRef = useRef<HTMLDivElement>(null)
   const shown = useMemo(() => {
     const n = q.trim().toLowerCase()
     const matched = n ? items.filter((i) => i.text.toLowerCase().includes(n)) : items
@@ -38,9 +37,7 @@ export function ComboList({ items, placeholder, label, extra, empty = 'Ниче�
   const nav = useListNav(shown.map((i) => i.text), (i) => !!shown[i]?.disabled, (i) => shown[i]?.onSelect(), firstEnabled)
 
   useEffect(() => { nav.setActive(firstEnabled) }, [q]) // the best match leads after every keystroke
-  useEffect(() => {
-    listRef.current?.querySelector<HTMLElement>(`[data-i="${nav.active}"]`)?.scrollIntoView({ block: 'nearest' })
-  }, [nav.active])
+  useActiveRow(id, nav.active)
 
   let lastGroup: string | undefined
   return (
@@ -52,7 +49,8 @@ export function ComboList({ items, placeholder, label, extra, empty = 'Ниче�
           role="combobox"
           aria-expanded
           aria-controls={id}
-          aria-activedescendant={shown.length ? `${id}-${nav.active}` : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={nav.active >= 0 ? `${id}-${nav.active}` : undefined}
           aria-label={label}
           placeholder={placeholder}
           value={q}
@@ -61,7 +59,7 @@ export function ComboList({ items, placeholder, label, extra, empty = 'Ниче�
         />
       </div>
       {notice}
-      <div className="combo-list" role="listbox" id={id} aria-label={label} ref={listRef}>
+      <div className="combo-list" role="listbox" id={id} aria-label={label} tabIndex={-1}>
         {shown.map((it, i) => {
           const head = it.group && it.group !== lastGroup ? it.group : null
           lastGroup = it.group

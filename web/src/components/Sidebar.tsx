@@ -373,7 +373,7 @@ function SidebarNewChat({ root }: { root?: Workspace }) {
     }}>
     <MessageSquarePlus aria-hidden />
     <span className="sb-new-chat-label">{label}</span>
-    {root && <span className="sb-new-chat-place ellipsis">Общая папка</span>}
+    {root && <span className="sb-new-chat-place ellipsis">Все проекты</span>}
   </button>
 }
 

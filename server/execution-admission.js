@@ -98,6 +98,12 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
     });
   }
   function defer(id, request) {
+    // A turn can finish and enqueue its successor before wake() drops its stale resume.
+    const previous = pending.get(id);
+    if (previous && !previous.valid()) {
+      pending.delete(id);
+      previous.cancel?.();
+    }
     if (!pending.has(id)) pending.set(id, request);
     wake();
   }

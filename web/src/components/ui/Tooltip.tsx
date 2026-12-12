@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 // Prefer the control's own description over a tooltip belonging to its parent row.
 const TARGET = '[data-tip], button, [role="button"], [role="tab"], [role="combobox"]'
@@ -21,11 +22,12 @@ export function TooltipLayer() {
       if (!text) return
       const trunc = el.hasAttribute('data-tip-trunc')
       if (trunc) {
-        const label = el.matches('.label, .ellipsis, .tab-title') ? el : el.querySelector<HTMLElement>('.label, .ellipsis, .tab-title')
+        const selector = '.label, .ellipsis, .tab-title, .option-label'
+        const label = el.matches(selector) ? el : el.querySelector<HTMLElement>(selector)
         if (!label || label.scrollWidth <= label.clientWidth) return
       }
       current = el
-      timer = window.setTimeout(() => { if (el.isConnected) setTip({ text, el }) }, pointer ? 800 : 350)
+      timer = window.setTimeout(() => { if (el.isConnected) setTip({ text, el }) }, pointer ? 550 : 350)
     }
     const hide = () => {
       window.clearTimeout(timer)
@@ -52,7 +54,9 @@ export function TooltipLayer() {
     document.addEventListener('pointerdown', down, true)
     document.addEventListener('focusin', focus)
     document.addEventListener('focusout', hide)
-    document.addEventListener('keydown', key)
+    document.addEventListener('keydown', key, true)
+    window.addEventListener('resize', hide)
+    window.addEventListener('blur', hide)
     window.addEventListener('scroll', hide, true)
     return () => {
       window.clearTimeout(timer)
@@ -61,12 +65,14 @@ export function TooltipLayer() {
       document.removeEventListener('pointerdown', down, true)
       document.removeEventListener('focusin', focus)
       document.removeEventListener('focusout', hide)
-      document.removeEventListener('keydown', key)
+      document.removeEventListener('keydown', key, true)
+      window.removeEventListener('resize', hide)
+      window.removeEventListener('blur', hide)
       window.removeEventListener('scroll', hide, true)
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current
     if (!tip || !el) return
     if (!tip.el.isConnected) { setTip(null); return }
@@ -77,11 +83,15 @@ export function TooltipLayer() {
     const r = owner.getBoundingClientRect()
     const w = el.offsetWidth
     const h = el.offsetHeight
-    const above = r.top - h - 6 >= 4
-    el.style.top = `${above ? r.top - h - 6 : r.bottom + 6}px`
-    el.style.left = `${Math.min(Math.max(4, r.left + r.width / 2 - w / 2), window.innerWidth - w - 4)}px`
+    const above = r.top >= h + 14 || r.top > innerHeight - r.bottom
+    const y = above ? r.top - h - 6 : r.bottom + 6
+    el.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`
+    el.style.left = `${Math.max(8, Math.min(r.left + (r.width - w) / 2, innerWidth - w - 8))}px`
     el.dataset.side = above ? 'top' : 'bottom'
+    const observer = new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) setTip(null) })
+    observer.observe(owner)
     return () => {
+      observer.disconnect()
       const remaining = (owner.getAttribute('aria-describedby') ?? '').split(/\s+/).filter((id) => id && id !== el.id)
       if (remaining.length) owner.setAttribute('aria-describedby', remaining.join(' '))
       else owner.removeAttribute('aria-describedby')
@@ -90,5 +100,8 @@ export function TooltipLayer() {
   }, [tip])
 
   if (!tip) return null
-  return <div ref={ref} id="harness-tooltip" popover="manual" role="tooltip" className="tooltip">{tip.text}</div>
+  return createPortal(
+    <div ref={ref} id="harness-tooltip" popover="manual" role="tooltip" className="tooltip">{tip.text}</div>,
+    tip.el.closest('dialog') ?? document.body,
+  )
 }

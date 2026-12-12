@@ -1,8 +1,8 @@
-import { useId, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { useStore } from '../../store'
 import { Popover, type Placement } from './Popover'
-import { useListNav } from './listNav'
+import { useActiveRow, useListNav } from './listNav'
 
 export interface MenuItem {
   label: string
@@ -25,15 +25,19 @@ export interface MenuItem {
 export const isMenuKey = (e: { key: string; shiftKey: boolean }) => e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')
 
 /** Controlled dropdown/context menu: arrows/typeahead/Enter, → opens a submenu, ← or Esc closes it. */
-export function Menu({ anchor, open, onClose, items: entries, label, placement = 'bottom-start' }: {
+interface MenuProps {
   anchor: RefObject<HTMLElement | null>
   open: boolean
   onClose: () => void
   items: MenuItem[]
   label: string
   placement?: Placement
-}) {
+  fromEnd?: boolean
+}
+
+export function Menu({ open, items: entries, ...props }: MenuProps) {
   const jobs = useStore((s) => open ? s.jobs : null)
+  if (!open) return null
   const pending = (item: MenuItem): MenuItem => {
     const job = item.actionKey && jobs?.find((j) => j.actionKey === item.actionKey)
     if (item.children) return { ...item, children: item.children.map(pending) }
@@ -41,6 +45,14 @@ export function Menu({ anchor, open, onClose, items: entries, label, placement =
     return { ...item, disabled: true, busy: !job.error, hint: job.error ? 'Проверьте результат' : `${job.step || job.label}…` }
   }
   const items = jobs?.length ? entries.map(pending) : entries
+  return <MenuLevel {...props} items={items} onDone={() => {
+    props.anchor.current?.focus({ preventScroll: true })
+    props.onClose()
+  }} />
+}
+
+function MenuLevel({ anchor, items, label, placement = 'bottom-start', fromEnd, onClose, onDone }:
+  Omit<MenuProps, 'open'> & { onDone: () => void }) {
   const list = useRef<HTMLDivElement>(null)
   const id = useId()
   const [sub, setSub] = useState<number | null>(null)
@@ -49,30 +61,34 @@ export function Menu({ anchor, open, onClose, items: entries, label, placement =
     const it = items[i]
     if (!it || it.disabled) return
     if (it.children) { setSub(i); return }
-    onClose()
+    onDone()
     it.onSelect?.()
   }
-  const nav = useListNav(items.map((i) => i.label), (i) => !!items[i]?.disabled, pick)
-  const subAnchor = { current: sub === null ? null : rows.current[sub] } as RefObject<HTMLElement | null>
-  // closed: nothing to build (Popover draws nothing then) — every row of the sidebar has a menu, and they re-render often
-  if (!open) return null
+  const nav = useListNav(items.map((i) => i.label), (i) => !!items[i]?.disabled, pick,
+    fromEnd ? items.findLastIndex(i => !i.disabled) : 0)
+  useActiveRow(id, nav.active)
+  const subAnchor = useMemo(() => ({ current: sub === null ? null : rows.current[sub] }), [sub])
+  const closeSub = () => { setSub(null); list.current?.focus({ preventScroll: true }) }
   return (
-    <Popover anchor={anchor} open={open} onClose={() => { setSub(null); onClose() }} placement={placement} role="presentation" initialFocus={list}>
+    <Popover anchor={anchor} open onClose={onClose} placement={placement} role="presentation" initialFocus={list}>
       <div
         ref={list}
+        id={id}
         className="menu-list"
         role="menu"
         aria-label={label}
         tabIndex={-1}
-        aria-activedescendant={`${id}-${nav.active}`}
+        aria-activedescendant={nav.active >= 0 ? `${id}-${nav.active}` : undefined}
         onKeyDown={(e) => {
-          if (e.key === 'Tab') { onClose(); return }
+          e.stopPropagation()
+          if (e.key === 'Tab') { onDone(); return }
+          if (e.key === 'ArrowLeft' && placement === 'right-start') { e.preventDefault(); onClose(); return }
           if (e.key === 'ArrowRight' && items[nav.active]?.children) { e.preventDefault(); setSub(nav.active); return }
           nav.onKeyDown(e)
         }}
       >
         {items.map((it, i) => (
-          <div key={it.label} role="presentation">
+          <div key={`${i}-${it.label}`} role="presentation">
             {it.divider && <div className="menu-divider" role="separator" />}
             <div
               ref={(el) => { rows.current[i] = el }}
@@ -84,44 +100,31 @@ export function Menu({ anchor, open, onClose, items: entries, label, placement =
               aria-busy={it.busy || undefined}
               className="option"
               data-danger={it.danger || undefined}
-              data-tip={it.tip}
+              data-tip={it.tip ?? it.label}
+              data-tip-trunc={it.tip ? undefined : true}
               data-active={i === nav.active || undefined}
-              onPointerMove={() => { if (nav.active !== i) nav.setActive(i); setSub(it.children ? i : null) }}
+              onPointerMove={(e) => {
+                if (e.pointerType === 'touch') return
+                if (sub !== null && sub !== i) closeSub()
+                if (it.disabled) return
+                if (nav.active !== i) nav.setActive(i)
+                if (it.children) setSub(i)
+              }}
+              onMouseDown={e => e.preventDefault()}
               onClick={() => pick(i)}
             >
               {it.icon}
               <span className="option-main"><span className="option-label">{it.label}</span></span>
-              {it.hint && <kbd>{it.hint}</kbd>}
+              {it.hint && <span className="menu-hint">{it.hint}</span>}
               {it.children && <ChevronRight className="submenu-chev" aria-hidden />}
             </div>
           </div>
         ))}
       </div>
       {sub !== null && items[sub]?.children && (
-        <SubMenu anchor={subAnchor} items={items[sub].children!} label={items[sub].label}
-          onClose={() => { setSub(null); list.current?.focus() }} onDone={() => { setSub(null); onClose() }} />
+        <MenuLevel key={sub} placement="right-start" anchor={subAnchor} items={items[sub].children!}
+          label={items[sub].label} onClose={closeSub} onDone={onDone} />
       )}
-    </Popover>
-  )
-}
-
-function SubMenu({ anchor, items, label, onClose, onDone }: { anchor: RefObject<HTMLElement | null>; items: MenuItem[]; label: string; onClose: () => void; onDone: () => void }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const pick = (i: number) => { const it = items[i]; if (!it || it.disabled) return; onDone(); it.onSelect?.() }
-  const nav = useListNav(items.map((i) => i.label), (i) => !!items[i]?.disabled, pick)
-  return (
-    <Popover anchor={anchor} open onClose={onClose} placement="right-start" role="presentation" initialFocus={ref}>
-      <div ref={ref} className="menu-list" role="menu" aria-label={label} tabIndex={-1}
-        onKeyDown={(e) => { if (e.key === 'ArrowLeft') { e.preventDefault(); onClose() } else nav.onKeyDown(e) }}>
-        {items.map((it, i) => (
-          <div key={it.label} role="menuitem" aria-disabled={it.disabled || undefined} aria-busy={it.busy || undefined} className="option"
-            data-active={i === nav.active || undefined} onPointerMove={() => { if (nav.active !== i) nav.setActive(i) }} onClick={() => pick(i)}>
-            {it.icon}
-            <span className="option-main"><span className="option-label">{it.label}</span></span>
-            {it.hint && <kbd>{it.hint}</kbd>}
-          </div>
-        ))}
-      </div>
     </Popover>
   )
 }
@@ -129,15 +132,23 @@ function SubMenu({ anchor, items, label, onClose, onDone }: { anchor: RefObject<
 /** Icon trigger with a dropdown menu. */
 export function MenuButton({ label, icon, items, placement = 'bottom-start', up = false, align, className }: { label: string; icon: ReactNode; items: MenuItem[]; placement?: Placement; up?: boolean; align?: 'left' | 'right'; className?: string }) {
   const [open, setOpen] = useState(false)
+  const [fromEnd, setFromEnd] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const place: Placement = align || up ? `${up ? 'top' : 'bottom'}-${align === 'right' ? 'end' : 'start'}` : placement
   return (
     <>
       <button ref={btn} type="button" className={`icon-btn ${className ?? ''}`} aria-haspopup="menu" aria-expanded={open} aria-label={label} data-tip={open ? undefined : label}
-        onClick={(e) => { e.stopPropagation(); setOpen(!open) }}>
+        onKeyDown={e => {
+          if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+          e.preventDefault()
+          e.stopPropagation()
+          setFromEnd(e.key === 'ArrowUp')
+          setOpen(true)
+        }}
+        onClick={(e) => { e.stopPropagation(); setFromEnd(false); setOpen(!open) }}>
         {icon}
       </button>
-      <Menu anchor={btn} open={open} onClose={() => setOpen(false)} items={items} label={label} placement={place} />
+      <Menu fromEnd={fromEnd} anchor={btn} open={open} onClose={() => setOpen(false)} items={items} label={label} placement={place} />
     </>
   )
 }

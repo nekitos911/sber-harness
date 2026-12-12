@@ -1,32 +1,30 @@
+// Agent-facing orchestration API (tools for coordinator/worker agents), worker start (shared with the UI's
+// assign/start), ports into extra target branches, preambles, escalation, notifications, commit/PR prefill.
 import { checkArgs } from './tool-arguments.js';
 import { executionLimits, limiter } from './execution-admission.js';
 import { insidePath, samePath } from './workspace-paths.js';
-import { buildAgentInstructions, nativeStageInstructions, NO_SUBAGENTS, WORKTREE_RULE } from './agent-instructions.js';
+import { verificationInstructions, buildAgentInstructions, nativeStageInstructions, NO_SUBAGENTS, WORKTREE_RULE } from './agent-instructions.js';
 import { taskSkillCatalog } from './sdd-workflows.js';
-export { NO_SUBAGENTS, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from './agent-instructions.js';
-// Agent-facing orchestration API (tools for coordinator/worker agents), worker start (shared with the UI's
-// assign/start), ports into extra target branches, preambles, escalation, notifications, commit/PR prefill.
 import { pageChatHistory, redactHistory } from './acp-recovery.js';
 import fs from 'node:fs';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { CODE_ROOT } from './config.js';
-import { resolveInside } from './fs.js';
 import { claimPath, overlaps, pathRelation, portableKey, sameTarget, uniqueClaimPaths } from './write-scope.js';
 import * as git from './git.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, subagentTitle } from './sessions.js';
-import { agentProfileText, canRequestMcp, launchers, mcpSessionRole, resolveMcpAccess, restrictedMcp, routedCoordinator } from './launchers.js';
+import { canRequestMcp, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
-import { GRADES, catalogueHit, constrainedModels, gradeChoices, isModelGrade, profileGrade, resolveSubagentModel } from './models.js';
+import { GRADES, catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
 import { runCheck } from './checks.js';
 import { createWorkspaceOperations } from './workspace-operations.js';
 import { createTaskDelivery } from './task-delivery.js';
 import { managedDelivery } from './tasks.js';
 import { candidateEvidence, incompatibleIntegrationAssertions, parentBaseline, reviewVerdict } from './orchestration-evidence.js';
-import { configuredTaskKey, nativeTemplate } from './task-intent.js';
+import { configuredTaskKey } from './task-intent.js';
 import { createNativeWorkflow, nativeLead, nativeWork } from './native-workflow.js';
 import { documentationOnly, workflowContext, writeSddDocument } from './workflow-intent.js';
 import { createSddCycle, documentCycle } from './sdd-cycle.js';
@@ -35,70 +33,28 @@ import { gitIdentity } from './work-routing.js';
 import { assertGoalResults, bindBrief, explicitGoalConditions, goalCriteria, guardGoalRevision, inspectBrief, workerBrief } from './work-brief.js';
 import { applyIntegration, assertTransferablePaths, collectIntegration, completedRepair, integrationManifest, reconcileIntegration, recoverPreparedIntegration, sealIntegration, verifyIntegrationSources } from './work-integration.js';
 import { createScheduler, validatePlan } from './orchestration-plan.js';
-import { evidenceDigest, mcpResultReceipt, planMcp, requiredMcpFacts, requiredMcpSchema, validationArtifact } from './required-mcp.js';
-import { credentialScope, loadSecrets, sameMcpConnection, serverDefs } from './mcp-client.js';
-import { ACP_RECOVERY_TOOLS, approvalOption, canCallTool, isScopedGateway, executionPolicy, nativeWorkerGrade, reviewModelFamily, reviewModels } from './orchestration-policy.js';
+import { evidenceDigest, mcpResultReceipt, planMcp, requiredMcpFacts, requiredMcpSchema } from './required-mcp.js';
+import { createValidationEvidence, mcpAttemptOf, mcpRequirementsOf } from './validation-evidence.js';
+import { ACP_RECOVERY_TOOLS, canCallTool, isScopedGateway, executionPolicy, nativeWorkerGrade, reviewModelFamily, reviewModels } from './orchestration-policy.js';
 import { codeHints, hintsLine, localCopyOf } from './hints.js';
-import { artifactValidationOperation, readBoundSource, scopedGateway, scopedOperationCatalog, validationArguments, validationOperation } from './integrations/bound-source.js';
-import { extensionCatalog, installedProfiles } from './extension-catalog.js';
+import { readBoundSource, scopedGateway, scopedOperationCatalog, validationArguments, validationOperation } from './integrations/bound-source.js';
+import { installedProfiles } from './extension-catalog.js';
+import { fail, truncateBytes, render, obj, str, strArr, treeOf } from './orchestration-common.js';
+import { createTaskTemplates } from './orchestration-templates.js';
+import { createWorkerProfiles } from './orchestration-profiles.js';
+import { createDelegatedApprovals } from './orchestration-approvals.js';
+import { createTaskPorts, portDigest } from './orchestration-ports.js';
+import { createAgentMail, clipResult, mailId, mailClosed } from './orchestration-mail.js';
+import { createContextInspection } from './orchestration-context.js';
 
-const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // agents without a task command (/full-task)
+export { NO_SUBAGENTS, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from './agent-instructions.js';
+export { render, truncateBytes } from './orchestration-common.js';
+export { parseProfile } from './orchestration-profiles.js';
+export { teamClaimEvidence, teamIntegrationEvidence } from './orchestration-mail.js';
 
-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const HARNESS_CLI = path.join(CODE_ROOT, 'mcp', 'harness-mcp.js');
-const REPORT_RE = /^Worker report \((?:done|failed)\): ([\s\S]*)$/;
-const TASK_VARS = ['{taskUrl}', '{key}', '{id}', '{description}'];
-
-/** Longest prefix of `text` within `max` UTF-8 bytes, cut on a code point boundary (an ellipsis marks the cut). */
-export function truncateBytes(text, max) {
-  if (!max || Buffer.byteLength(text) <= max) return text;
-  let out = '';
-  let used = Buffer.byteLength('…');
-  for (const ch of text) {
-    const n = Buffer.byteLength(ch);
-    if (used + n > max) break;
-    out += ch;
-    used += n;
-  }
-  return `${out}…`;
-}
-
-/**
- * Single pass with a replacer function: values are inserted literally ($&, $' stay as typed) and never
- * expanded again; unknown {placeholders} are left as they are.
- */
-/** Agent profile (~/.gigacode/agents/<name>.md): YAML frontmatter with scalar keys and a `tools` list, then the role prompt. */
-export function parseProfile(text) {
-  const m = String(text).replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  if (!m) return { meta: {}, body: String(text).trim() };
-  const meta = {};
-  let list = null;
-  for (const line of m[1].split(/\r?\n/)) {
-    const item = line.match(/^\s+-\s+(.*)$/);
-    if (item && list) {
-      meta[list].push(item[1].trim().replace(/^["']|["']$/g, ''));
-      continue;
-    }
-    const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
-    if (!kv) continue;
-    const [, key, raw] = kv;
-    list = null;
-    if (raw === '') {
-      meta[key] = [];
-      list = key;
-    } else if (/^\[.*\]$/.test(raw)) meta[key] = raw.slice(1, -1).split(',').map((x) => x.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
-    else meta[key] = raw.trim().replace(/^["']|["']$/g, '');
-  }
-  return { meta, body: m[2].trim() };
-}
-
 const CONTEXT_LAUNCHERS = new Set(['gigacode', 'qwen', 'gemini', 'mock']);
 
-export const render = (tpl, vars) => String(tpl).replace(/\{(\w+)\}/g, (m, k) => (Object.hasOwn(vars, k) ? String(vars[k] ?? '') : m));
-
-const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
-const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
-const strArr = (description) => ({ type: 'array', items: { type: 'string' }, description });
 const planNodes = { type: 'array', minItems: 1, items: obj({
   id: str('unique node ID', { pattern: '^[a-zA-Z0-9_-]{1,48}$' }), goal: str('assignment', { maxLength: 12000 }),
   workspaceId: str('admitted workspace ID'), access: str('node access', { enum: ['read', 'write'] }),
@@ -113,33 +69,8 @@ const planNodes = { type: 'array', minItems: 1, items: obj({
 }, ['id', 'goal', 'workspaceId', 'access', 'acceptance']) };
 const verificationItems = { type: 'array', items: obj({
   id: str('current requirement ID'), evidence: strArr('fresh observation IDs'), projectCheck: { type: 'boolean' },
-  note: str('optional explanatory note; never counts as evidence'),
+  note: str('explain any warnings and their impact; never counts as evidence'),
 }, ['id']) };
-
-// Project only the reservation held by this exact assignment. A background reservation can outlive a turn.
-export function teamClaimEvidence(claim, session, plan, node) {
-  if (!claim?.tree || !Array.isArray(claim.paths) || !node || claim.planId !== plan.id || claim.nodeId !== node.id ||
-      claim.attemptId !== node.attemptId || claim.workspaceId !== session.workspaceId ||
-      !samePath(claim.tree, session.worktreePath || session.cwd)) return null;
-  return { paths: claim.paths.slice(0, 8), total: claim.paths.length, base: claim.base ?? null, targets: claim.targets?.slice(0, 8) ?? null };
-}
-
-export function teamIntegrationEvidence(node) {
-  const evidence = node.integration?.outcome;
-  if (!evidence) return null;
-  const kinds = ['merged', 'identical_edits', 'text_conflict', 'checks_failed', 'requirement_conflict'];
-  return { nodeId: node.id, workspaceId: node.workspaceId, revision: node.attemptRevision, state: node.state,
-    kind: kinds.includes(evidence.kind) ? evidence.kind : 'unknown', accepted: node.state === 'accepted' && !!node.evidence,
-    base: evidence.base ?? null, head: evidence.head ?? null, paths: evidence.paths?.slice(0, 12) ?? [],
-    conflicts: evidence.conflicts?.slice(0, 12) ?? [], identicalPaths: evidence.identicalPaths?.slice(0, 12) ?? [],
-    contributors: (evidence.contributors ?? []).slice(0, 8).map(({ nodeId, head, snapshot }) => ({ nodeId, head, snapshot })),
-    hunks: (evidence.hunks ?? []).slice(0, 8).map(({ nodeId, path, ranges }) => ({
-      nodeId, path, ranges: (ranges ?? []).slice(0, 4).map(({ start, count }) => ({ start, count })) })),
-    hunksTruncated: !!evidence.hunksTruncated || (evidence.hunks?.length ?? 0) > 8 || !!evidence.hunks?.some(h => h.ranges?.length > 4),
-    failedCheck: evidence.failedCheck ? { head: evidence.failedCheck.head, commandDigest: evidence.failedCheck.commandDigest,
-      code: evidence.failedCheck.code, state: evidence.failedCheck.state } : null,
-    assertions: (evidence.assertions ?? []).slice(0, 8).map(({ nodeId, requirementId }) => ({ nodeId, requirementId })) };
-}
 
 /** Deepest common parent folder of paths (never a drive/filesystem root), or null. */
 export function commonDir(paths) {
@@ -173,6 +104,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const writeClaims = db.writeClaims ||= {};
   const dispatching = new Map();
   const reviewStarts = new Map();
+
+  const { loadProfile, profileChoices, assignmentActor, permittedAlternative, planProfileIssue,
+    profileRoleGrade, pickModel, loadKnown, modelNote } = createWorkerProfiles({ config, routing, mcp, sessions, tasks, findWs });
 
   // orphan locks: assignees whose session no longer exists
   for (const t of db.tasks) if (t.assigneeSessionId && !sessions.find(t.assigneeSessionId)) t.assigneeSessionId = null;
@@ -246,80 +180,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return n;
   }
 
-  const lastSummary = (task) => {
-    for (let i = task.log.length - 1; i >= 0; i--) {
-      const e = task.log[i];
-      if ((e.type === 'agent_done' || e.type === 'agent_failed') && e.data?.summary) return e.data.summary;
-      const m = !e.type && e.text.match(REPORT_RE); // entries written before typed logs
-      if (m) return m[1];
-    }
-    return null;
-  };
-
-  function savePort(task, rec) {
-    const current = tasks.get(task.id);
-    const index = current.ports.findIndex((p) => p.target === rec.target && p.repoId === rec.repoId && p.fingerprint === rec.fingerprint);
-    const list = [...current.ports];
-    if (index < 0) {
-      const legacy = rec.manifest ? list.findIndex((p) => !p.repoId && p.target === rec.target && p.branch === rec.branch && p.cwd === rec.cwd) : -1;
-      if (legacy >= 0) list.splice(legacy, 1);
-      list.push(rec);
-    }
-    else list[index] = { ...list[index], ...rec };
-    tasks.update(task.id, { ports: list }, 'harness');
-    store.commitDb();
-    return index < 0 ? rec : list[index];
-  }
-
-  function promptTemplate(agent) {
-    const cfg = config.agents[agent];
-    const tpl = nativeTemplate(cfg?.taskPromptTemplate ?? config.tasks?.promptTemplate) || '{key}: {title}\n\n{description}\n\nСсылка: {taskUrl}{notes}';
-    if (!TASK_VARS.some((v) => tpl.includes(v))) {
-      fail(400, `ошибка настроек: в шаблоне промпта задачи для «${agent}» нет ни одной из переменных ${TASK_VARS.join(' ')} — агент начал бы без задачи`);
-    }
-    return tpl;
-  }
-
-  function taskPrompt(task, s, { notes = '', exactRef } = {}) {
-    const vars = promptVars(task, s, notes.trim() ? ` ${notes.trim()}` : '');
-    if (exactRef) vars.taskUrl = vars.url = exactRef;
-    return render(promptTemplate(s.agent), vars);
-  }
-
-  /** «Доработка» prompt: agents.<id>.reworkPromptTemplate ({notes} = the user's text as is). */
-  function reworkPrompt(task, s, notes) {
-    return render(reworkTemplate(s.agent), promptVars(task, s, notes.trim()));
-  }
-
-  /** The agent's effective «Доработка» template: its config (e.g. a person's /full-task), its launcher's default, generic. */
-  function reworkTemplate(agent) {
-    const a = config.agents[agent];
-    return nativeTemplate(a?.reworkPromptTemplate) || launchers[a?.launcher]?.defaults.reworkPromptTemplate || GENERIC_REWORK;
-  }
-
-  /** Presets for the «Доработка» popover: the effective default first. */
-  const reworkPresets = (agent) => [...new Set([reworkTemplate(agent), ...(config.agents[agent]?.reworkPromptPresets || []), GENERIC_REWORK])];
-
-  function promptVars(task, s, notes) {
-    const agentCfg = config.agents[s.agent] || {};
-    const ws = findWs(s.workspaceId);
-    return {
-      key: tasks.key(task),
-      id: task.id,
-      title: task.title,
-      description: task.description,
-      url: task.externalUrl || '',
-      taskUrl: task.externalUrl || tasks.key(task), // local tasks have no URL; the key still identifies them
-      targets: task.targets.join(', '),
-      branch: s.branch || task.branch || '',
-      repo: ws?.name || path.basename(s.cwd),
-      notes,
-      runId: s.id,
-      registryDir: sessions.registryDir(s.id),
-      settingsPath: s.settingsPath || '',
-      approvalMode: s.approvalMode || agentCfg.approvalMode || '',
-    };
-  }
+  const { promptTemplate, taskPrompt, reworkPrompt, reworkTemplate, reworkPresets, gitSuggest } = createTaskTemplates({
+    config, tasks, sessions, db, projectSettings, gitCfg, findWs,
+  });
 
   /** Worktree + branch for a task: branchTemplate with the task key, started from targets[0]; reused if present. */
   const wtKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
@@ -405,11 +268,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const wt = await git.addWorktree(cwd, { branch, start, worktreeRoot: config.worktreeRoot, dirName: name || tasks.key(task), requireNew: !!base });
     if (newBranch && anchor && wt.head === anchor) {
       const { repo, tree } = await gitIdentity(wt.path);
-      const key = portSourceKey(task, repo);
-      if (!portSources[key]) {
-        portSources[key] = { branch, primary, cwd: tree, anchor };
-        store.commitDb();
-      }
+      rememberPortSource(task, repo, { branch, primary, cwd: tree, anchor });
     }
     return { wt, created: !existed, repo: cwd };
   }
@@ -762,8 +621,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const actor = { agent, cwd, kind: 'chat', role: 'worker', parentId: caller?.id, workspaceId: ws?.id,
         plan: o.plan, approvalMode: policy.mode, readOnly: policy.readOnly };
       const mcpInclude = requestedMcpInclude(actor, declarations);
-      const { permission } = resolveMcpAccess(config, { session: { ...actor, mcpInclude }, cwd, agentCfg: config.agents[agent] });
-      const facts = requiredMcpFacts(declarations.requiredMcp ?? [], permission, null, [], undefined,
+      const access = resolveMcpAccess(config, { session: { ...actor, mcpInclude }, cwd, agentCfg: config.agents[agent] });
+      const facts = requiredMcpFacts(declarations.requiredMcp ?? [], access.permission, null, [], undefined,
         (req) => !!validationOperation(config, mcp, actor, req));
       const denied = facts.find((row) => row.state === 'denied');
       if (denied) fail(409, 'Обязательный MCP недоступен исполнителю: ' + denied.server + ' (' + denied.permissionReason + ')');
@@ -916,400 +775,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return { wt, created: !existed, repo: cwd };
   }
 
-  const portSources = db.taskPortSources ||= {};
-  const portLocks = new Map();
-  const portSourceKey = (task, repoId) => JSON.stringify([task.id, repoId]);
-  const sourceHelp = 'Сверьте патчи и укажите полные SHA в source {anchor, head, commits} через POST /api/tasks/:id/port.';
-  const portDigest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-  const portError = (reason) => fail(409, `${reason} ${sourceHelp}`);
-
-  function portLocked(key, fn) {
-    const queued = (portLocks.get(key) || Promise.resolve()).then(fn);
-    const tail = queued.catch(() => {});
-    portLocks.set(key, tail);
-    return queued.finally(() => { if (portLocks.get(key) === tail) portLocks.delete(key); });
-  }
-  const portTargetKey = (task, repoId, target) => JSON.stringify([task.id, repoId, target]);
-
-  async function portSource(task, { workspaceId = task.workspaceId, cwd, source } = {}) {
-    const ws = findWs(workspaceId);
-    if (!ws?.isGit) fail(409, 'Укажите репозиторий задачи (workspaceId)');
-    const { repo: repoId } = await gitIdentity(ws.path);
-    const memberTrees = (task.worktrees || []).filter((entry) => entry.workspaceId === ws.id);
-    const worker = sessions.find(task.assigneeSessionId);
-    const registered = await git.worktrees(ws.path);
-    const pinned = portSources[portSourceKey(task, repoId)];
-    const savedHead = pinned?.manifest?.head;
-    const recovery = savedHead && typeof source?.branch === 'string' && source.branch !== pinned.branch;
-    if (savedHead) {
-      const current = registered.find((w) => w.branch === pinned.branch)?.head ||
-        await git.resolveCommit(ws.path, `refs/heads/${pinned.branch}`);
-      if ((!current || current !== savedHead && !await git.isAncestor(ws.path, savedHead, current))) {
-        const reason = `Исходный HEAD переписан после ${savedHead}. Создайте новую исходную ветку от сохранённого HEAD в том же дереве, внесите нужные правки новым коммитом и передайте source.branch вместе с проверенными SHA.`;
-        for (const row of task.ports.filter((p) => p.repoId === repoId && !p.sourceStale &&
-          (p.manifest?.branch === pinned.branch || p.primary && p.branch === pinned.branch))) {
-          savePort(task, { ...row, status: 'blocked', sourceStale: true, reason,
-            ...(row.check && { check: { ...row.check, state: 'stale', reason } }) });
-        }
-        if (!recovery) portError(reason);
-      }
-    }
-    const allowed = registered.filter((entry) => entry.branch && !task.targets.includes(entry.branch) &&
-      !task.ports.some((p) => !p.primary && p.cwd && samePath(p.cwd, entry.path)) &&
-      (recovery && source.branch === entry.branch && samePath(pinned.cwd, entry.path) &&
-          !db.tasks.some((other) => other.id !== task.id &&
-            (portSources[portSourceKey(other, repoId)]?.branch === entry.branch ||
-              other.worktrees?.some((w) => w.branch === entry.branch && samePath(w.path, entry.path)))) ||
-        pinned?.branch === entry.branch && samePath(pinned.cwd, entry.path) ||
-        memberTrees.some((w) => samePath(w.path, entry.path) && w.branch === entry.branch) ||
-        ws.id === task.workspaceId && entry.branch === task.branch &&
-        (worker?.cwd && samePath(worker.cwd, entry.path) || !worker && samePath(ws.path, entry.path))));
-    const choices = recovery ? allowed.filter((w) => w.branch === source.branch && samePath(w.path, pinned.cwd))
-      : cwd ? allowed.filter((w) => samePath(w.path, cwd))
-      : pinned ? allowed.filter((w) => samePath(w.path, pinned.cwd) && w.branch === pinned.branch) : allowed;
-    if (choices.length !== 1) portError('Не подтверждено единственное исходное дерево основной ветки задачи.');
-    const tree = choices[0];
-    if ((await gitIdentity(tree.path)).repo !== repoId) portError('Исходное дерево относится к другому репозиторию.');
-    if (recovery && worker?.cwd && samePath(worker.cwd, tree.path) && sessions.isRunning(worker.id)) {
-      fail(409, 'Дождитесь окончания хода агента в исходном дереве перед подтверждением новой ветки.');
-    }
-    return { ws, repoId, cwd: tree.path, branch: tree.branch, recovery };
-  }
-
-  async function recordPortCommit(cwd, { before, branch, hash }) {
-    const matches = db.tasks.filter((task) => {
-      const worker = sessions.find(task.assigneeSessionId);
-      return !task.targets.includes(branch) &&
-        !task.ports.some((p) => !p.primary && p.cwd && samePath(p.cwd, cwd)) &&
-        (task.branch === branch && worker?.cwd && samePath(worker.cwd, cwd) ||
-          (task.worktrees || []).some((w) => w.branch === branch && samePath(w.path, cwd)));
-    });
-    if (matches.length !== 1) return;
-    const task = matches[0];
-    const identity = await gitIdentity(cwd);
-    const parents = await git.commitParents(cwd, hash);
-    if (parents.length !== 1 || parents[0] !== before || await git.currentBranch(cwd) !== branch) return;
-    const key = portSourceKey(task, identity.repo);
-    const saved = portSources[key];
-    if (saved && (saved.branch !== branch || saved.primary !== task.targets[0] || !samePath(saved.cwd, identity.tree))) return;
-    portSources[key] = { ...saved, branch, primary: task.targets[0], cwd: identity.tree,
-      owned: { ...saved?.owned, [hash]: before } };
-    store.commitDb();
-  }
-
-  function capturePortManifest(task, options) {
-    return portLocked(task.id, () => readPortManifest(tasks.get(task.id), options));
-  }
-
-  async function readPortManifest(task, options = {}) {
-    const { ws, repoId, cwd, branch, recovery } = await portSource(task, options);
-    const { evidence, source } = options;
-    const snapshot = await candidateEvidence(cwd, gitCfg().excludeFromCommit);
-    const head = await parentBaseline(cwd, gitCfg().excludeFromCommit);
-    if (head !== snapshot.head || head !== await git.resolveCommit(cwd, `refs/heads/${branch}`) ||
-      evidence && (evidence.head !== head || evidence.fingerprint !== snapshot.fingerprint)) {
-      portError('Исходная ветка или проверенный снимок изменились.');
-    }
-    const primary = task.targets[0];
-    const key = portSourceKey(task, repoId);
-    const saved = portSources[key];
-    if (saved && (!recovery && saved.branch !== branch || saved.primary !== primary || !samePath(saved.cwd, cwd))) {
-      portError('Исходная ветка, цель или рабочее дерево изменились после фиксации манифеста.');
-    }
-    if (source && (source.branch !== undefined && source.branch !== branch || !git.isCommitId(source.anchor) || source.head !== head || !Array.isArray(source.commits) ||
-      !source.commits.length || source.commits.length > 1024 || !source.commits.every(git.isCommitId) ||
-      new Set(source.commits).size !== source.commits.length)) portError(`Некорректный список SHA или исходный HEAD изменился (${head}).`);
-    const baseRef = await git.startPoint(ws.path, primary, true);
-    const base = baseRef && await git.resolveCommit(ws.path, baseRef);
-    if (!base) portError(`Основная целевая ветка ${primary} недоступна.`);
-    const anchor = saved?.anchor || source?.anchor;
-    if (!anchor) {
-      if (await git.isAncestor(cwd, head, base)) fail(409, `Пока нечего переносить: в ${branch} нет коммитов сверх ${primary}.`);
-      const fork = (await git.git(cwd, ['merge-base', base, head], { ok: [0, 1] })).stdout.trim();
-      const first = fork && (await git.git(cwd, ['rev-list', '--first-parent', '--reverse', `${fork}..${head}`])).stdout.trim().split(/\r?\n/, 1)[0];
-      portError(`Нет закреплённого основания и подтверждения происхождения коммита ${first || head}.`);
-    }
-    if (source && source.anchor !== anchor) portError(`Исходное основание уже закреплено на ${anchor}.`);
-    if (!await git.isAncestor(cwd, anchor, base) || !await git.isAncestor(cwd, anchor, head)) {
-      portError(`Исходная история разошлась с основной веткой или переписана относительно ${anchor}.`);
-    }
-    if (saved?.manifest && !await git.isAncestor(cwd, saved.manifest.head, head)) {
-      portError(`Новая исходная ветка должна сохранять проверенную историю до ${saved.manifest.head}.`);
-    }
-    const lineage = [];
-    for (let sha = head; sha !== anchor;) {
-      if (lineage.length >= 1024) portError('Между исходным основанием и HEAD более 1024 коммитов.');
-      const parents = await git.commitParents(cwd, sha);
-      if (parents.length !== 1) portError(`Коммит ${sha} содержит merge или не ведёт к закреплённому основанию.`);
-      lineage.unshift(sha);
-      sha = parents[0];
-    }
-    const previous = saved?.manifest?.commits || [];
-    const known = new Set(saved?.manifest?.lineage || []);
-    const commits = source?.commits ?? [...previous];
-    if (source) {
-      const selected = new Set(commits);
-      if (JSON.stringify(lineage.filter((sha) => selected.has(sha))) !== JSON.stringify(commits)) {
-        portError('Указанный список содержит чужой SHA или нарушает порядок исходных коммитов.');
-      }
-      if (previous.some((sha, i) => commits[i] !== sha)) portError('Новый список должен сохранять ранее подтверждённые SHA и их порядок.');
-    } else {
-      for (let i = 0; i < lineage.length; i++) {
-        const sha = lineage[i];
-        if (known.has(sha)) continue;
-        if (saved?.owned?.[sha] !== (lineage[i - 1] || anchor)) portError(`Не подтверждено происхождение коммита ${sha} в ${branch}.`);
-        commits.push(sha);
-      }
-    }
-    if (!commits.length) fail(409, `Пока нечего переносить: в ${branch} нет ${lineage.length ? 'подтверждённых ' : ''}коммитов сверх ${primary}.`);
-    if (await parentBaseline(cwd, gitCfg().excludeFromCommit) !== head ||
-      await git.currentBranch(cwd) !== branch) portError('Исходный снимок изменился при проверке.');
-    const manifest = { workspaceId: ws.id, repoId, cwd, branch, primary, anchor, head, snapshot: snapshot.fingerprint, commits, lineage };
-    manifest.fingerprint = portDigest([repoId, branch, primary, anchor, head, snapshot.fingerprint, commits]);
-    portSources[key] = { ...portSources[key], branch, primary, cwd, anchor, manifest };
-    if (recovery) {
-      const worktrees = (task.worktrees || []).map((w) => samePath(w.path, cwd) ? { ...w, branch } : w);
-      const patch = task.workspaceId === ws.id && task.branch === saved.branch ? { branch, worktrees } : { worktrees };
-      tasks.update(task.id, patch, 'harness');
-      const worker = sessions.find(task.assigneeSessionId);
-      if (worker?.cwd && samePath(worker.cwd, cwd)) sessions.update(worker.id, { branch });
-    }
-    store.commitDb();
-    return manifest;
-  }
-
-  async function assertPortSource(task, manifest) {
-    const pinned = portSources[portSourceKey(task, manifest.repoId)]?.manifest;
-    const { branch, cwd, repoId } = await portSource(task, manifest);
-    if (pinned?.fingerprint !== manifest.fingerprint || repoId !== manifest.repoId || branch !== manifest.branch ||
-      await parentBaseline(cwd, gitCfg().excludeFromCommit) !== manifest.head ||
-      await git.resolveCommit(cwd, `refs/heads/${branch}`) !== manifest.head) {
-      portError('Исходный HEAD, снимок или список коммитов изменились после постановки переноса.');
-    }
-  }
-
-  async function portCheckout(rec) {
-    const { repo, tree } = await gitIdentity(rec.cwd);
-    const head = await git.resolveCommit(rec.cwd, 'HEAD');
-    if (repo !== rec.repoId || !samePath(tree, fs.realpathSync(rec.cwd)) || await git.currentBranch(rec.cwd) !== rec.branch ||
-      head !== await git.resolveCommit(rec.cwd, `refs/heads/${rec.branch}`)) {
-      fail(409, `Подменено рабочее дерево переноса ${rec.cwd} или ветка ${rec.branch}.`);
-    }
-    return head;
-  }
-
-  function assertTarget(task, rec) {
-    if (!task.targets.slice(1).includes(rec.target)) fail(409, `Цель ${rec.target} удалена из задачи.`);
-    return git.resolveCommit(rec.cwd, rec.baseRef).then((head) => {
-      if (head !== rec.base) fail(409, `Цель ${rec.target} изменилась после ${rec.base}. Сверьте целевую ветку и перенесённые коммиты.`);
-    });
-  }
-
-  async function finishPortPick(rec, head, { audit = false } = {}) {
-    const { source, expectedTree } = rec.pending;
-    if (!expectedTree || (await git.commitParents(rec.cwd, head)).join() !== rec.head ||
-      await git.commitTree(rec.cwd, head) !== expectedTree ||
-      !(await git.commitMessage(rec.cwd, head)).endsWith(`(cherry picked from commit ${source})`) ||
-      !audit && await parentBaseline(rec.cwd) !== head) {
-      fail(409, `Не подтверждён результат cherry-pick ${source}: ожидался потомок ${rec.head}, получен ${head}. Проверьте ${rec.cwd}.`);
-    }
-    return { ...rec, head, pending: null, mapping: [...rec.mapping, { source, picked: head }] };
-  }
-
-  async function continueTransfer(task, rec, caller, { resolve = false, agent } = {}) {
-    const { cwd, manifest } = rec;
-    await assertTarget(task, rec);
-    await assertPortSource(task, manifest);
-    let head = await portCheckout(rec);
-    if (head !== rec.head) {
-      if (!rec.pending || await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD')) fail(409, `HEAD ветки ${rec.branch} изменился: ${rec.head} → ${head}.`);
-      rec = savePort(task, await finishPortPick(rec, head));
-    }
-    while (rec.mapping.length < manifest.commits.length) {
-      const source = manifest.commits[rec.mapping.length];
-      if (await git.resolveCommit(manifest.cwd, `refs/heads/${manifest.branch}`) !== manifest.head) portError('Исходная ветка изменилась во время переноса.');
-      await assertTarget(task, rec);
-      jobStep('cherry-pick', { done: rec.mapping.length, total: manifest.commits.length });
-      if (!rec.pending) {
-        await git.assertPortIdle(cwd);
-        await parentBaseline(cwd);
-        const expectedTree = await git.previewPortPick(cwd, rec.head, source);
-        if (expectedTree && expectedTree === await git.commitTree(cwd, rec.head)) {
-          rec = savePort(task, { ...rec, mapping: [...rec.mapping, { source, picked: null }] });
-          continue;
-        }
-        rec = savePort(task, { ...rec, pending: { source, expectedTree }, status: 'applying' });
-      }
-      if (rec.pending.source !== source) fail(409, 'Журнал переноса расходится с манифестом.');
-      let cherryHead = await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD');
-      if (!cherryHead) {
-        if (rec.pending.conflicts) fail(409, `Операция cherry-pick ${source} отменена или завершена вне Harness. Проверьте ${cwd}.`);
-        await git.portPick(cwd, source, rec.head);
-        head = await portCheckout(rec);
-        cherryHead = await git.resolveCommit(cwd, 'CHERRY_PICK_HEAD');
-        if (!cherryHead) {
-          rec = savePort(task, await finishPortPick(rec, head));
-          continue;
-        }
-      }
-      if (cherryHead !== source || head !== rec.head) fail(409, `В дереве ${cwd} найдена посторонняя Git-операция (${cherryHead}).`);
-      const index = await git.portIndex(cwd);
-      if (!rec.pending.conflicts) {
-        if (rec.pending.expectedTree || !index.conflicts.length) fail(409, `Не подтверждён конфликт ${source}. Проверьте ${cwd}.`);
-        rec = savePort(task, { ...rec, status: 'conflict',
-          pending: { ...rec.pending, conflicts: index.conflicts, protectedIndex: index.digest(index.conflicts) } });
-      }
-      if (resolve || rec.pending.expectedTree) {
-        if (index.conflicts.length) fail(409, `Остались неразрешённые пути: ${index.conflicts.join(', ')}.`);
-        if (index.digest(rec.pending.conflicts) !== rec.pending.protectedIndex) fail(409, 'Индекс изменён вне конфликтных путей.');
-        const expectedTree = await git.stagedPortTree(cwd);
-        if (rec.pending.expectedTree && rec.pending.expectedTree !== expectedTree) fail(409, 'Разрешение конфликта изменилось после проверки индекса.');
-        rec = savePort(task, { ...rec, status: 'applying', sessionId: null, pending: { ...rec.pending, expectedTree } });
-        const message = await git.commitMessage(cwd, source);
-        await git.continuePortPick(cwd, { head: rec.head, source, expectedTree, message: `${message}\n\n(cherry picked from commit ${source})` });
-        rec = savePort(task, await finishPortPick(rec, await portCheckout(rec)));
-        resolve = false;
-        continue;
-      }
-      const dispatch = (sid) => sessions.deliver(sid, {
-        from: 'harness', internalDeliveryId: `port-resolve-${sid}`,
-        text: `Разреши конфликт коммита ${source} в ветке ${rec.branch} для цели ${rec.target}. Отредактируй только конфликтные пути, добавь их в индекс и вызови worker_done. Git завершит Harness.`,
-      });
-      if (rec.sessionId && isActive(sessions.find(rec.sessionId))) {
-        if (sessions.readDelivery(rec.sessionId, `port-resolve-${rec.sessionId}`)) fail(409, `Конфликт уже разбирается (${rec.sessionId}).`);
-        dispatch(rec.sessionId);
-        return rec;
-      }
-      const conflictAgent = agent || rec.agent || (caller?.kind === 'chat' ? caller.agent : null) || config.defaultAgent;
-      sessions.resolveAgent(conflictAgent);
-      const s = await sessions.create({
-        kind: 'chat', agent: conflictAgent, cwd, workspaceId: manifest.workspaceId, title: `${tasks.key(task)}: port to ${rec.target}`,
-        role: 'worker', parentId: rec.owner ?? null, taskId: task.id, branch: rec.branch,
-      });
-      rec = savePort(task, { ...rec, status: 'conflict', sessionId: s.id, portWorkerId: s.id });
-      tasks.addLog(task.id, caller?.id || 'harness', `Перенос в ${rec.target}: конфликт ${source}`, 'port',
-        { target: rec.target, branch: rec.branch, status: 'conflict', source });
-      dispatch(s.id);
-      return rec;
-    }
-    await assertPortSource(task, manifest);
-    await assertTarget(task, rec);
-    await git.assertPortIdle(cwd);
-    if (await portCheckout(rec) !== rec.head || await parentBaseline(cwd) !== rec.head) fail(409, `Результат изменился в ${cwd}.`);
-    jobStep('cherry-pick', { done: rec.mapping.length, total: rec.mapping.length });
-    const clean = savePort(task, { ...rec, status: 'clean', reason: null, sourceStale: false, alreadyPresent: rec.head === rec.base });
-    tasks.addLog(task.id, caller?.id || 'harness', `Перенос в ${rec.target}: подтверждён HEAD ${rec.head}`, 'port',
-      { target: rec.target, branch: rec.branch, status: 'clean', head: rec.head });
-    return clean;
-  }
-
-  async function verifyPortResult(task, rec) {
-    return portLocked(portTargetKey(task, rec.repoId, rec.target), async () => {
-      const active = tasks.get(task.id).ports.find((p) => p.fingerprint === rec.fingerprint && p.repoId === rec.repoId && p.target === rec.target);
-      if (!active?.manifest || active.sessionId !== rec.sessionId || !active.pending?.conflicts) fail(409, 'Нет подтверждённой операции разрешения конфликта.');
-      return continueTransfer(tasks.get(task.id), active, null, { resolve: true });
-    });
-  }
-
-  async function auditLegacyPort(rec, legacy) {
-    const reject = () => fail(409, `Старый перенос в ${legacy.cwd || rec.target} не подтверждён: сверка с точным манифестом и актуальной базой не прошла. Сохраните дерево, проверьте его Git-историю и завершите перенос вручную.`);
-    if (!legacy.cwd || !legacy.branch || !fs.existsSync(legacy.cwd) || legacy.branch === rec.manifest.branch ||
-      legacy.branch === rec.target || legacy.branch === rec.manifest.primary || isActive(sessions.find(legacy.sessionId))) reject();
-    const actual = await portCheckout(rec);
-    try { await git.assertPortIdle(rec.cwd); } catch { reject(); }
-    if (await parentBaseline(rec.cwd) !== actual || !await git.isAncestor(rec.cwd, rec.base, actual)) reject();
-    const history = (await git.revList(rec.cwd, `${rec.base}..${actual}`)) || [];
-    for (const source of rec.manifest.commits) {
-      const expectedTree = await git.previewPortPick(rec.cwd, rec.head, source);
-      if (expectedTree && expectedTree === await git.commitTree(rec.cwd, rec.head)) {
-        rec.mapping.push({ source, picked: null });
-      } else {
-        if (!history.length) break;
-        if (!expectedTree) reject();
-        try { rec = await finishPortPick({ ...rec, pending: { source, expectedTree } }, history.shift(), { audit: true }); }
-        catch { reject(); }
-      }
-    }
-    if (history.length || rec.head !== actual) reject();
-    return rec;
-  }
-
-  async function port(task, target, { agent, workspaceId, source, manifest } = {}, caller = null) {
-    if (!task.targets.slice(1).includes(target)) fail(400, `${target} не входит в дополнительные целевые ветки задачи`);
-    manifest ||= await capturePortManifest(task, { workspaceId: workspaceId ?? task.workspaceId ?? caller?.workspaceId, source });
-    return portLocked(portTargetKey(task, manifest.repoId, target), async () => {
-      task = tasks.get(task.id);
-      await assertPortSource(task, manifest);
-      const repo = findWs(manifest.workspaceId).path;
-      const { head: base, ref: baseRef } = await git.portTarget(repo, target, config.git.networkTimeoutSec);
-      if (!base) fail(400, `Целевая ветка ${target} недоступна.`);
-      const rows = task.ports.filter((p) => p.target === target && !p.primary);
-      const exact = rows.find((p) => p.manifest && p.repoId === manifest.repoId && p.fingerprint === manifest.fingerprint);
-      const prior = rows.findLast((p) => p.manifest && p.repoId === manifest.repoId);
-      const legacy = !prior && rows.find((p) => !p.repoId);
-      let rec = exact;
-      if (exact && prior !== exact) fail(409, `Рабочее дерево ${target} уже относится к более новому переносу.`);
-      if (rec && rec.base !== base) {
-        if (!rec.pending && rec.mapping.length === manifest.commits.length && await git.isAncestor(repo, rec.head, base)) return rec;
-        fail(409, `Цель ${target} сместилась с ${rec.base} на ${base}. Сверьте актуальный перенос.`);
-      }
-      if (rec && !rec.sourceStale && !rec.pending && rec.mapping.length === manifest.commits.length && !['applying', 'conflict'].includes(rec.status)) {
-        await git.assertPortIdle(rec.cwd);
-        if (await portCheckout(rec) !== rec.head || await parentBaseline(rec.cwd) !== rec.head) fail(409, `Результат изменился в ${rec.cwd}.`);
-        return rec;
-      }
-      await portLocked(JSON.stringify(['port-worktree', manifest.repoId]), async () => {
-        if (!rec) {
-          const reuse = prior?.base === base;
-          const partial = prior && (prior.pending || prior.mapping.length !== prior.manifest.commits.length);
-          if (partial && (!reuse || isActive(sessions.find(prior.sessionId)))) {
-            fail(409, `Сначала завершите предыдущий перенос в ${prior.cwd}.`);
-          }
-          if (prior && !reuse && !await git.isAncestor(repo, prior.head, base)) {
-            fail(409, `Цель ${target} изменилась, предыдущий HEAD ${prior.head} в неё не вошёл. Сверьте ветки.`);
-          }
-          if (reuse && !partial && (await portCheckout(prior) !== prior.head || await parentBaseline(prior.cwd) !== prior.head)) {
-            fail(409, `Изменён предыдущий результат переноса ${prior.cwd}.`);
-          }
-          const wanted = git.sanitizeBranch(render(gitCfg().portBranchTemplate,
-            { branch: manifest.branch, target, targetSlug: git.targetSlug(target), key: tasks.key(task) }));
-          const reserved = db.tasks.flatMap((item) => item.ports).filter((p) => p.repoId === manifest.repoId && p.manifest);
-          let branch = reuse ? prior.branch : legacy?.branch;
-          if (!branch) {
-            branch = wanted;
-            for (let n = 2; reserved.some((p) => p.branch === branch) || await git.branchExists(repo, branch); n++) branch = `${wanted}-${n}`;
-          }
-          const main = (await git.worktrees(repo))[0].path;
-          const root = git.worktreeRootFor(main, config.worktreeRoot);
-          const leaf = branch.split('/').at(-1);
-          let cwd = reuse ? prior.cwd : legacy?.cwd || path.join(root, leaf);
-          if (!reuse && !legacy && (fs.existsSync(cwd) || reserved.some((p) => p.cwd && samePath(p.cwd, cwd)))) {
-            cwd = path.join(root, `${leaf}-${portDigest([manifest.repoId, target]).slice(0, 12)}`);
-            if (fs.existsSync(cwd) || reserved.some((p) => p.cwd && samePath(p.cwd, cwd))) fail(409, `Папка переноса занята: ${cwd}.`);
-          }
-          rec = { target, repoId: manifest.repoId, workspaceId: manifest.workspaceId, fingerprint: manifest.fingerprint,
-            sourceHead: manifest.head, manifest, base, baseRef, branch, cwd, head: reuse ? prior.head : base,
-            mapping: prior?.mapping || [], status: 'applying', sessionId: null, pending: prior?.pending ?? null,
-            portWorkerId: reuse ? prior?.repair?.worker ?? prior?.portWorkerId : null, owner: caller?.id ?? null };
-          if (legacy) rec = await auditLegacyPort(rec, legacy);
-          savePort(task, rec);
-        }
-        if (!fs.existsSync(rec.cwd)) {
-          if (rec.head !== rec.base || rec.pending || rec.mapping.some((entry) => entry.picked)) fail(409, `Пропало рабочее дерево ${rec.cwd}.`);
-          jobStep('Создание worktree');
-          await git.addPortWorktree(repo, rec);
-          markWorktree(rec.cwd, madeBy(caller));
-        }
-      });
-      try {
-        return await continueTransfer(task, rec, caller, { agent });
-      } catch (error) {
-        const latest = tasks.get(task.id).ports.find((p) => p.repoId === rec.repoId && p.target === target && p.fingerprint === rec.fingerprint);
-        if (latest?.status !== 'conflict') savePort(task, { ...(latest || rec), status: 'blocked', reason: error.message });
-        throw error;
-      }
-    });
-  }
+  const { port, savePort, capturePortManifest, verifyPortResult, resumePorts, recordPortCommit,
+    portCheckout, assertTarget, portSource, savedPortSource, rememberPortSource } = createTaskPorts({
+    config, store, tasks, sessions, gitCfg, isActive, findWs, markWorktree, madeBy,
+  });
 
   /** Plan of a parent task for its coordinator: the subtasks (one per repository) and how to run them. */
   const scheduler = createScheduler({
@@ -1383,87 +852,15 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       .filter((name) => permission(name).permissionReason === 'on_request' && permission(name, { request: true }).available);
   }
 
-  const mcpRequirementsOf = (actor) => actor.plan?.requiredMcp ?? actor.requiredMcp ?? [];
-  const mcpAttemptOf = (actor) => actor.plan?.attemptId ?? actor.mcpAttemptId;
 
-  function mcpRequirementLabel({ server, tool, artifactPath, operation }) {
+  function mcpRequirementLabel(req) {
+    const { server, tool, artifactPath, operation } = req;
     return server + '/' + (tool ?? 'доступный инструмент') +
       (artifactPath ? ` для ${artifactPath} (${operation ? `mcp_call с operation="${operation}"` : 'найди операцию через mcp_search'})` : '');
   }
 
-  function validationContext(actor, req, source, { launchedAccess, routeOnly = false, standaloneOperation } = {}) {
-    const attempt = mcpAttemptOf(actor);
-    if (actor.stopping || actor.status === 'stopped' ||
-        !standaloneOperation && (!attempt || !mcpRequirementsOf(actor).some(row => isDeepStrictEqual(row, req)))) return null;
-    const secrets = loadSecrets(config);
-    const definitions = serverDefs(config, undefined, secrets);
-    const op = standaloneOperation ? artifactValidationOperation(config, mcp, actor, standaloneOperation, req.artifactPath, definitions) :
-      validationOperation(config, mcp, actor, req, definitions);
-    if (!op) return null;
-    const def = definitions[op.server];
-    const scope = credentialScope(def);
-    const fields = config.mcpCredentialFields?.[scope];
-    const scopedSecrets = [...secrets.values()].filter(({ name }) => name.toLowerCase().startsWith(scope.toLowerCase() + '/') ||
-      name.toLowerCase().startsWith(scope.toLowerCase() + '_'));
-    const envFields = [...JSON.stringify([fields, def.headers, def.env]).matchAll(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g)]
-      .map(([, name]) => process.env[name]);
-    let nativeDef;
-    if (source === 'native') {
-      const access = launchedAccess ?? resolveMcpAccess(config, { session: actor, agentCfg: config.agents[actor.agent], cwd: actor.cwd, definitions });
-      nativeDef = access.definitionOf(req.server);
-      const sameConnection = def.transport === 'http' && nativeDef
-        ? sameMcpConnection({ ...nativeDef, headers: {} }, { ...def, headers: {} }) : sameMcpConnection(nativeDef, def);
-      if (!access.permission(req.server).available || !sameConnection ||
-          /\$\{(?:env|secret):|\$secret:/.test(JSON.stringify(nativeDef))) return null;
-      const pin = op.connection;
-      const credentialOverride = !!fields || !!scopedSecrets.length;
-      if (def.transport === 'http') {
-        const headers = Object.entries(nativeDef.headers ?? {});
-        if (pin.authorizationSha256) {
-          if (headers.length !== 1 || headers[0][0].toLowerCase() !== 'authorization' || typeof headers[0][1] !== 'string' ||
-              createHash('sha256').update(headers[0][1]).digest('hex') !== pin.authorizationSha256) return null;
-        } else if (headers.length || credentialOverride) return null;
-        if ((nativeDef.rejectUnauthorized ?? true) !== (def.rejectUnauthorized ?? true)) return null;
-      } else if (!path.isAbsolute(def.command) || (nativeDef.cwd ?? null) !== (pin.cwd ?? null) ||
-        Object.keys(nativeDef.env ?? {}).length || credentialOverride) return null;
-    }
-    const route = createHmac('sha256', store.token).update(JSON.stringify([actor.id, attempt, actor.plan?.planId, actor.plan?.nodeId, actor.plan?.revision ?? 1,
-      actor.workspaceId, actor.agent, actor.profile, mcpSessionRole(actor), actor.readOnly, actor.approvalMode,
-      req, op, def, nativeDef, source, fields, scopedSecrets, envFields])).digest('hex');
-    if (routeOnly) return route;
-    const artifact = validationArtifact(actor.cwd, req.artifactPath);
-    const knownSecrets = [...secrets.values()].map(({ value }) => value).concat(envFields);
-    if (!artifact || knownSecrets.some(value => typeof value === 'string' && value.length && artifact.content.includes(value))) return null;
-    return { op, artifact, route, proof: evidenceDigest([route, artifact.stamp]) };
-  }
-
-  sessions.hooks.nativeMcpRoutes = (actor, launchedAccess) => {
-    const routes = new Map();
-    for (const req of mcpRequirementsOf(actor)) {
-      if (!req.artifactPath) continue;
-      const route = validationContext(actor, req, 'native', { launchedAccess, routeOnly: true });
-      if (route) routes.set(evidenceDigest(req), route);
-    }
-    return routes;
-  };
-
-  sessions.hooks.nativeMcpBindings = (actor, call, input, routes) => {
-    if (!routes?.size) return [];
-    if (!gatewayActorActive(actor)) return [];
-    return mcpRequirementsOf(actor).filter(req => req.artifactPath && call === `mcp__${req.server}__${req.tool}`).flatMap(req => {
-      const key = evidenceDigest(req);
-      const ctx = validationContext(actor, req, 'native');
-      if (!ctx || routes.get(key) !== ctx.route || !isDeepStrictEqual(validationArguments(ctx.op, req, ctx.artifact), input)) return [];
-      return [{ key, proof: ctx.proof, resultPath: ctx.op.resultPath.split('.') }];
-    });
-  };
-
-  function readMcpFacts(node, actor, observed) {
-    const { permission } = resolveMcpAccess(config, { session: actor, agentCfg: config.agents[actor.agent], cwd: actor.cwd });
-    return requiredMcpFacts(node.requiredMcp, permission, actor, observed ? sessions.messages(actor.id) : [],
-      (req, source) => validationContext(actor, req, source)?.proof,
-      (req) => !!validationOperation(config, mcp, actor, req));
-  }
+  const { validationContext, readMcpFacts } =
+    createValidationEvidence({ config, mcp, sessions, store, gatewayActorActive });
 
   function recordMcpFacts(node, actor, observed = false) {
     const facts = readMcpFacts(node, actor, observed);
@@ -1500,6 +897,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
       throw error;
     }
+  }
+
+  async function reviewedMcpReport(worker, node, report) {
+    const facts = await checkMcpReport(worker, node);
+    const cautions = facts?.filter(f => f.warnings);
+    if (!cautions?.length) return report;
+    const explanation = report.warningReview?.trim();
+    if (!explanation) fail(409, 'Предупреждения MCP (' + cautions.map(f => f.server + '/' + f.calledTool).join(', ') +
+      '). Сверь их с требованиями. При нарушении исправь причину и проверь заново. Иначе поясни влияние в warningReview, не повторяя сам вызов.');
+    return { ...report, summary: report.summary + '\nПредупреждения MCP: ' + redactHistory(explanation) };
   }
 
   function requireMcpEvidence(worker, node) {
@@ -2187,11 +1594,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     let subject = node.attemptId;
     let text;
     if (chat.workflowVerifier) {
-      const { id, resource, candidate } = workflow.verification;
+      const { id, candidate } = workflow.verification;
       subject = id;
       text = [head, `Продолжи назначенную проверку ${id} только чтением. HEAD ${candidate.head}, снимок ${candidate.fingerprint}.`,
-        resource?.kind === 'cli' ? `Запусти локальную валидацию openspec validate ${workflow.change} --strict и отдельно подтверди реализацию.`
-          : resource && `Прочитай процедуру ${resource.name} через workflow_skill с phase="completion".`,
+        verificationInstructions({ ...workflow.verification, change: workflow.change }),
         checked, 'Используй только свежие наблюдения этого хода и workflow_verify_report.'].filter(Boolean).join('\n');
     } else if (chat !== worker) {
       const review = task.review;
@@ -2269,25 +1675,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     for (const worker of db.sessions.filter(nativeWork)) {
       if (!worker.plan || config.recovery?.autoResume && recoveredChats.has(worker.id)) deliverWorkflowRepair(worker);
     }
-    if (config.recovery?.autoResume) for (const task of db.tasks) {
-      for (const port of task.ports ?? []) {
-        if (port.status !== 'applying' || !port.pending?.expectedTree || !port.manifest || port.sourceStale || port.sessionId ||
-            sessions.find(port.owner)?.status === 'stopped') continue;
-        await portLocked(portTargetKey(task, port.repoId, port.target), async () => {
-          const current = tasks.get(task.id);
-          if (current.ports.filter((row) => row.repoId === port.repoId && row.target === port.target).at(-1) !== port) return;
-          await assertTarget(current, port);
-          await assertPortSource(current, port.manifest);
-          const head = await portCheckout(port);
-          if (head === port.head || await git.resolveCommit(port.cwd, 'CHERRY_PICK_HEAD')) {
-            savePort(current, { ...port, reason: 'Исход незавершённого переноса не подтверждён; сохранены журнал и рабочее дерево.' });
-            return;
-          }
-          await finishPortPick(port, head);
-          await continueTransfer(current, port, null);
-        }).catch(() => { /* Keep the uncertain port and its worktree for an addressed reconciliation. */ });
-      }
-    }
+    if (config.recovery?.autoResume) await resumePorts();
   }
   let planRecovery;
   sessions.hooks.reconcilePlanRecovery = () => planRecovery ??= resumePlans();
@@ -2338,273 +1726,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       key: authority.key, sources: evidence.sources };
   };
 
-  async function inspectContext(caller, taskId, teamOffset) {
-    const membership = teamMembership(caller);
-    if (caller && taskId && !membership && taskId !== caller.taskId &&
-        !descendants(caller).some(child => child.taskId === taskId && !child.blindReview)) fail(403, 'Задача вне области чата');
-    if (caller?.plan && !membership) fail(403, 'Попытка больше не входит в план');
-    if (membership && taskId && taskId !== caller.taskId &&
-        (membership.node || !membership.plan.nodes.some(n => n.taskId === taskId))) fail(403, 'Задача вне области плана');
-    const task = taskId ? tasks.get(taskId) : caller?.taskId ? tasks.find(caller.taskId) : null;
-    if (task && caller?.parentId && caller.taskId !== task.id) fail(403, 'чужая задача вне области исполнителя');
-    const ws = task && findWs(task.workspaceId);
-    const entries = task ? (task.worktrees || []).slice(0, 16) : [];
-    if (ws?.isGit && task.branch && !entries.length) {
-      const match = (await git.worktrees(ws.path)).find((tree) => tree.branch === task.branch);
-      if (match) entries.push({ workspaceId: ws.id, ...match });
-    }
-    const candidates = membership ? [membership.plan.owner, ...membership.plan.nodes.map(n => n.sessionId)].filter(Boolean)
-      .map(id => sessions.find(id)).filter(s => teamMembership(s)?.plan === membership.plan) : db.sessions;
-    const related = candidates.filter((session) => !session.virtual && (!caller || !session.blindReview) &&
-      (session.id === caller?.id || (task && session.taskId === task.id))).slice(-12);
-    const treeInfo = await Promise.all(entries.map(async (tree) => {
-      const snapshot = await candidateEvidence(tree.path, gitCfg().excludeFromCommit).catch(() => null);
-      const owners = candidates.filter((session) => !session.archived && (!caller || !session.blindReview) &&
-        (isActive(session) || sessions.cliLive?.(session.id)) &&
-        (session.worktreePath || session.cwd) && samePath(session.worktreePath || session.cwd, tree.path)).map((session) => session.id);
-      return { workspaceId: tree.workspaceId, branch: tree.branch, path: tree.path, snapshot, owners };
-    }));
-    const workOwner = conflictOwner(caller);
-    return {
-      task: task ? { id: task.id, title: task.title, description: task.description, assigned: task.assigneeSessionId, branch: task.branch } : null,
-      workRevision: workOwner ? native.state(workOwner).revision : null,
-      plan: planView(membership && !membership.node ? membership.plan : null),
-      ...(caller && { team: planTeam(caller, { offset: teamOffset }) }),
-      ...(caller?.routingId && !caller.parentId ? { workRun: routing.inspect(caller.routingId) } : {}),
-      sessions: related.map((session) => ({ id: session.id, role: session.role, status: session.status, archived: session.archived, branch: session.branch,
-        report: session.report ? { status: session.report.status, summary: truncateBytes(session.report.summary, 1800) } : null })),
-      worktrees: treeInfo,
-    };
-  }
+  const { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
+    deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
+    mailMetadata, countMail, queueAgentMail, relatedMail, reportMail, saveRunReport, reportToAsker, sendMessageTool } = createAgentMail({
+    config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
+    notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants,
+  });
 
-  const discoveryFacts = new WeakMap();
-  function inspectFacilities(caller, { workspace_id, agent, role, profile, read_only, mcp_query, team_offset, known_fact }, remember = false) {
-    if (team_offset !== undefined && (!Number.isSafeInteger(team_offset) || team_offset < 0)) fail(400, 'Неверное смещение');
-    if (known_fact !== undefined && !/^[a-f0-9]{64}$/.test(known_fact)) fail(400, 'Неверная версия сведений о MCP');
-    if (mcp_query?.length > 96) fail(400, 'Запрос MCP не должен превышать 96 символов');
-    const workspace = workspace_id && findWs(workspace_id);
-    if (workspace_id && (!workspace?.isGit || ['folder', 'root'].includes(workspace.kind))) fail(404, 'Репозиторий не найден');
-    const member = teamMembership(caller);
-    if (caller.plan && !member) fail(403, 'Попытка больше не входит в план');
-    const routeScope = caller.workRoute?.workspaceIds ?? [];
-    const admitted = nativeWork(caller) ? native.state(caller).workspaceIds ?? [] : [];
-    const targets = new Set([caller.workspaceId, ...routeScope, ...admitted,
-      ...(member?.plan.nodes.map((node) => node.workspaceId) ?? [])].filter(Boolean));
-    if (workspace && !targets.has(workspace.id) && !samePath(caller.cwd, workspace.path) &&
-        !(routedCoordinator(caller) && !routeScope.length && !admitted.length && insidePath(caller.cwd, workspace.path))) {
-      fail(403, 'Репозиторий вне области текущей работы');
-    }
-    const agentId = agent ?? caller.agent;
-    if (agentId !== caller.agent && !routedCoordinator(caller)) fail(403, 'Профиль другого агента вне области текущего чата');
-    if (!Object.hasOwn(config.agents, agentId)) fail(404, 'Агент не настроен');
-    const agentCfg = config.agents[agentId];
-    const cwd = workspace?.path ?? caller.cwd;
-    const workspaceId = workspace?.id ?? caller.workspaceId;
-    const current = role === undefined && profile === undefined && read_only === undefined &&
-      agentId === caller.agent && samePath(cwd, caller.cwd) && workspaceId === caller.workspaceId;
-    if (!current && (caller.parentId || caller.virtual || caller.blindReview || caller.workflowVerifier || caller.sddParticipant ||
-        (!toolAllowed('submit_plan', caller) && !toolAllowed('worker_start', caller) && !toolAllowed('worker_run', caller)))) {
-      fail(403, 'Предпросмотр исполнителя доступен ведущему чату в области работы');
-    }
-    const selectedRole = role ?? 'worker';
-    if (!['worker','reviewer','researcher'].includes(selectedRole)) fail(400, 'Неизвестная роль исполнителя');
-    const selected = !current && profile !== undefined ? loadProfile(agentCfg, cwd, profile) : null;
-    if (!current && profile !== undefined && !selected) fail(409, 'Профиль не найден в выбранном рабочем пространстве');
-    const needsRead = selectedRole !== 'worker' || selected?.meta.approvalMode === 'plan' || config.orchestration?.strategy === 'plan';
-    if (!current && read_only === false && needsRead) fail(409, 'Для этой роли или профиля доступна только работа на чтение');
-    const readOnly = read_only ?? needsRead;
-    const routedWriter = !current && !readOnly && routedCoordinator(caller);
-    const approved = routedWriter ? routing?.writerApproval(caller, workspaceId) : null;
-    if (routedWriter && read_only === false && !approved) fail(409, 'Запись в этот репозиторий не подтверждена маршрутом');
-    const mode = current ? null : executionPolicy(config, { caller, agent: agentId, profile: !!selected,
-      readOnly, requested: selected?.meta.approvalMode, delegatedMode: approved && (agentId === caller.agent ? approved : caller.approvalMode || 'default') });
-    if (!current && read_only === false && mode.readOnly) fail(409, 'Политика ведущего чата допускает только чтение');
-    const projectDirs = [current && caller.worktreePath || workspace?.path || findWs(workspaceId)?.path || cwd];
-    const actor = current ? caller : { kind: 'chat', agent: agentId, parentId: caller.id,
-      cwd, workspaceId, role: selectedRole === 'researcher' ? 'worker' : selectedRole, investigationOnly: selectedRole === 'researcher',
-      profile: profile ?? null, readOnly: mode.readOnly, approvalMode: mode.mode, plan: { access: mode.readOnly ? 'read' : 'write' } };
-    const catalog = extensionCatalog({ config, mcp, agentId, agentCfg, session: actor, workerSession: current ? undefined : actor,
-      cwd, projectDirs, workspaceId, tools: {} });
-    const operations = toolAllowed('workflow_read_source', actor)
-      ? scopedOperationCatalog(config, actor, undefined, { unbound: !boundTask(actor) }).filter(op => op.available) : [];
-    const catalogMatch = (name) => !mcp_query || name.toLowerCase().includes(mcp_query.trim().toLowerCase());
-    const team = current && mcp_query && toolAllowed('send_message', caller) ? planTeam(caller, { offset: team_offset })?.members ?? [] : [];
-    const connections = new Map();
-    const peerReads = [];
-    for (const candidate of team.filter((item) => item.canMessage)) {
-      const peer = sessions.find(candidate.sessionId);
-      if (peer && toolAllowed('workflow_read_source', peer)) {
-        const reads = scopedOperationCatalog(config, peer, undefined, { unbound: !boundTask(peer) })
-          .filter(op => op.available && ['read', 'resource'].includes(op.mode) && (catalogMatch(op.id) || catalogMatch(op.connectionRef)));
-        for (const { id, mode } of reads.slice(0, 8)) peerReads.push({ sessionId: peer.id, workspaceId: peer.workspaceId, id, mode });
-      }
-      if (!peer) continue;
-      const peerCatalog = extensionCatalog({ config, mcp, agentId: peer.agent, agentCfg: config.agents[peer.agent],
-        session: peer, cwd: peer.cwd, projectDirs: [peer.cwd], workspaceId: peer.workspaceId, tools: {} });
-      for (const row of peerCatalog.mcp) {
-        if (row.connectionRef && row.available && catalogMatch(row.name)) {
-          const ids = connections.get(row.connectionRef) ?? [];
-          connections.set(row.connectionRef, [...new Set([...ids, peer.id])]);
-        }
-      }
-    }
-    const observed = new Map(current ? (caller.mcpStatus ?? []).map(row => [row.name, row]) : []);
-    function observedNames(row) {
-      if (row.catalogScope !== 'agent' || !row.available) return [];
-      const observation = observed.get(row.name);
-      return [...new Set([...(observation?.listed ?? []), ...(observation?.used ?? [])])]
-        .filter(tool => typeof tool === 'string' && /^[\w.-]{1,128}$/.test(tool))
-        .map(tool => `mcp__${row.name}__${tool}`);
-    }
-    const rows = catalog.mcp.filter(row => row.catalogScope !== 'overridden').filter(row => catalogMatch(row.name) ||
-      observedNames(row).some(catalogMatch) || operations.some(op =>
-      op.connectionRef === row.connectionRef && catalogMatch(op.id))).slice(0, 40).map((row) => {
-      const { name, enabled, source, catalogScope, reported, verified, reason } = row;
-      const mediated = operations.filter((op) => op.connectionRef === row.connectionRef).map(({ id, mode }) => ({ id, mode }));
-      const delegated = row.connectionRef && enabled && catalogScope !== 'overridden' ? connections.get(row.connectionRef) ?? [] : [];
-      const access = current ? null : row.scopes?.worker;
-      const direct = (access?.available ?? row.available) === true;
-      const permissionReason = access?.permissionReason ?? row.permissionReason ?? null;
-      const deferred = catalogScope === 'agent' && permissionReason === 'on_request' && canRequestMcp(config, actor, name);
-      const canEnable = deferred && current && toolAllowed('mcp_enable', caller);
-      return { name, source, enabled: enabled ?? null, configured: source !== 'provider',
-        ...(current && mcp_query && { observedTools: observedNames(row).filter(tool => catalogMatch(name) || catalogMatch(tool)).slice(0, 12) }),
-        permitted: direct || deferred || mediated.length > 0,
-        reported: current ? reported ?? null : null, verified: current && verified ? { state: verified.state, checkedAt: verified.checkedAt } : null,
-        connectionState: current ? row.connectionState ?? 'unknown' : 'unknown', connectionReason: current ? row.connectionReason ?? 'connection_unknown' : 'connection_unknown',
-        connectionSource: current ? row.connectionSource ?? 'not_checked' : 'not_checked',
-        direct, deferred, canEnable, ...(canEnable && { enableRequest: {
-          action: 'enable', server: name, expected_revision: caller.mcpAssignmentRevision ?? 0,
-          ...(member && { plan_revision: member.plan.revision }),
-        } }), mediated, delegated, reason: direct ? null : reason ?? null, permissionReason };
-    });
-    const profiles = agentCfg.launcher === 'gigacode' ? catalog.profiles : installedProfiles({ agentCfg, cwd, projectDirs });
-    const hooks = catalog.hooks?.map(({ source, event, identity, state }) => ({ source, event, identity, state }));
-    const commands = current && actor.providerCommands ? { turn: actor.providerCommands.turn,
-      names: (actor.providerCommands.names ?? []).filter(n => typeof n === 'string' && /^\/?[\w.:-]{1,96}$/.test(n)).slice(0, 40) } : null;
-    const result = { commands: current ? commands ?? null : null, hooks: hooks ?? [], agent: agentId, workspaceId, preview: !current,
-      role: mcpSessionRole(actor), profile: actor.profile ?? null, readOnly: !!actor.readOnly || actor.plan?.access === 'read' || actor.approvalMode === 'plan' || actor.role === 'reviewer',
-      profiles: profiles.map(({ name, source, observed, description, model, role, approvalMode }) =>
-        ({ name, source, observed, description, model, role, approvalMode })),
-      mcp: rows, harness: { ...catalog.system, ...(current && caller.harnessLink ? caller.harnessLink : {}) },
-      peerReads: peerReads.slice(0, 24), scopedOperations: operations.filter((op) => catalogMatch(op.id) || catalogMatch(op.connectionRef))
-        .slice(0, 24).map(({ id, mode, connectionRef }) => ({ id, mode, connectionRef })) };
-    const failed = row => row.connectionState === 'failed' || row.connectionState === 'disconnected';
-    const catalogMiss = !!mcp_query?.trim() && !rows.length && !result.scopedOperations.length && !result.peerReads.length;
-    const unavailableHere = !!mcp_query?.trim() && !catalogMiss && !result.peerReads.length && !result.scopedOperations.length &&
-      !rows.some(row => row.direct && !failed(row) || row.deferred || row.mediated.length || row.delegated.length);
-    if (unavailableHere && current && caller.role === 'coordinator' && !caller.parentId &&
-        rows.some(row => row.permissionReason === 'session_restricted') && toolAllowed('submit_plan', caller)) {
-      // Use the ordinary prospective-worker policy, including workspace-specific writer approval.
-      for (const target of workspace_id ? [workspace_id] : targets) {
-        const ws = findWs(target);
-        if (!ws?.isGit || ['folder', 'root'].includes(ws.kind) || routedCoordinator(caller) && !routing?.writerApproval(caller, target)) continue;
-        const preview = inspectFacilities(caller, { workspace_id: target, role: 'worker', mcp_query });
-        const servers = preview.mcp.filter(row => row.permitted).map(row => row.name);
-        if (servers.length) {
-          result.workerRoute = { workspaceId: target, role: 'worker', readOnly: preview.readOnly, servers };
-          break;
-        }
-      }
-    }
-    const blocked = unavailableHere && !result.workerRoute;
-    const reason = !blocked ? null : rows.find(row => row.direct && failed(row)) ? 'connection_failed' :
-      rows.find(row => !row.direct && row.permissionReason)?.permissionReason || 'no_matching_route';
-    const alternatives = blocked || catalogMiss ? {
-      operations: operations.slice(0, 8).map(({ id, mode, connectionRef }) => ({ id, mode, connectionRef })),
-      profiles: !catalogMiss && !current && !caller.parentId && toolAllowed('submit_plan', caller) && selectedRole === 'worker' &&
-        (!member || member.plan.nodes.some(n => n.workspaceId === workspaceId && n.access === (readOnly ? 'read' : 'write')))
-        ? profileChoices(caller, { workspaceId, access: readOnly ? 'read' : 'write', requiredMcp: [{ server: mcp_query.trim() }] },
-          cwd, agentId, result.profiles) : [],
-    } : undefined;
-    const next = catalogMiss
-      ? 'Совпадений в доступных сведениях нет. Проверьте каталог без mcp_query, затем имя сервера и возможности исполнителя в целевой рабочей области.'
-      : result.workerRoute ? 'Назначьте этап исполнителю в рабочей области из workerRoute.'
-      : blocked ? alternatives.operations.length ? 'Проверьте назначение разрешённой операции через workflow_read_source(kind="operations").'
-      : alternatives.profiles.length ? 'Сверьте профиль для нужного шага через inspect_context с workspace_id, profile, role и read_only.'
-      : 'Сохраните причину блокировки. Повторите после изменения доступа, назначения исполнителя или наблюдения CLI.'
-      : rows.some(row => row.observedTools?.length) ? 'Для нативного вызова запросите схему через tool_search по точному имени из observedTools.'
-      : result.peerReads.length ? 'Отправьте read_request точному участнику с текущей ревизией плана.'
-      : result.scopedOperations.length ? 'Для операции используйте workflow_read_source(kind="operation", operation=ID).'
-      : rows.some(row => row.canEnable) ? 'Передайте enableRequest в mcp_enable. После применения на границе хода проверьте состояние подключения.' : undefined;
-    // Opaque revision of the visible facts only. Never hash secrets, paths or an attempted global configuration dump.
-    const factId = createHash('sha256').update(JSON.stringify([caller.id, caller.mcpLease?.id, member?.plan.revision, mcp_query?.trim().toLowerCase() ?? '', team_offset ?? 0, result, alternatives])).digest('hex');
-    const repeated = remember && blocked && discoveryFacts.get(caller) === factId;
-    if (remember) discoveryFacts.set(caller, factId);
-    if (known_fact === factId || repeated) return { agent: agentId, workspaceId, preview: !current, role: result.role,
-      profile: result.profile, readOnly: result.readOnly, factId, unchanged: true, blocked: !!blocked, reason,
-      ...(catalogMiss && { catalogMatch: false, next }), ...(result.workerRoute && { workerRoute: result.workerRoute, next }),
-      ...(blocked && { next: 'Факт уже проверен; дождитесь изменения указанной причины.' }) };
-    return { ...result, factId, blocked, reason, ...(catalogMiss && { catalogMatch: false }), alternatives, next };
-  }
+  const { inspectContext, inspectFacilities } = createContextInspection({
+    config, sessions, tasks, routing, mcp, native, db, findWs, gitCfg, isActive,
+    conflictOwner, boundTask, planView, loadProfile, profileChoices, teamMembership, planTeam, descendants, toolAllowed,
+  });
 
-  const delegatedApprovals = db.orchestrationApprovals ||= {};
-
-  sessions.hooks.permissionSettled = (session, id, providerChoice) => {
-    const approval = delegatedApprovals[id];
-    if (!approval || approval.sessionId !== session.id || !['pending', 'recorded', 'owner_required'].includes(approval.state)) return;
-    if (approval.state !== 'recorded') {
-      approval.decision = providerChoice;
-      approval.by = providerChoice === 'cancelled' ? 'harness' : 'user';
-      approval.decidedAt = Date.now();
-    }
-    approval.state = providerChoice === 'cancelled' ? 'cancelled' : 'selected';
-    approval.providerChoice = providerChoice;
-    store.save();
-  };
-
-  sessions.hooks.managedApproval = (session, permission) => {
-    if (!session.plan || permission.transport !== 'acp') return null;
-    const { plan, node } = scheduler.assert({ ...session.plan, sessionId: session.id });
-    const coordinator = sessions.find(plan.owner);
-    if (!coordinator?.delegateReadApprovals || coordinator.archived || node.state !== 'running') return null;
-    if (!['read_file', 'Read', 'read_text_file'].includes(permission.name)) return null;
-    const file = permission.input?.file_path ?? permission.input?.path;
-    if (typeof file !== 'string' || !approvalOption(permission.options)) return null;
-    try {
-      const resolved = resolveInside(session.worktreePath || session.cwd, file);
-      if (/(^|[\\/])(?:\.git|\.env(?:\.[^\\/]+)?|secrets?)(?:[\\/]|$)/i.test(path.relative(resolved.root, resolved.real))) return null;
-    } catch { return null; }
-    const id = permission.id;
-    const approval = { id, planId: plan.id, attemptId: node.attemptId, revision: node.attemptRevision, sessionId: session.id, target: coordinator.id, turn: session.turnCount,
-      scope: path.basename(file), state: 'pending', at: Date.now() };
-    delegatedApprovals[id] = approval;
-    try { store.commitDb?.(); } catch { delete delegatedApprovals[id]; return null; }
-    sessions.deliver(coordinator.id, { from: `approval:${id}`, report: true, text: `Разрешение ${id}: чтение «${approval.scope}» в узле ${node.id}. Ответь resolve_approval с этим ID.` });
-    return id;
-  };
-
-  function resolveApproval(id, decision, actor) {
-    const approval = delegatedApprovals[id];
-    if (!approval) fail(404, 'запрос разрешения не найден');
-    if (actor && actor.id !== approval.target) fail(403, 'решение принадлежит координатору плана');
-    if (!['allow_once', 'reject'].includes(decision)) fail(400, 'разрешены allow_once и reject');
-    if (approval.state !== 'pending') {
-      if (approval.decision !== decision) fail(409, 'у разрешения уже есть другое решение');
-      return { id, state: approval.state, duplicate: true };
-    }
-    const session = sessions.find(approval.sessionId);
-    if (!sessions.find(approval.target)?.delegateReadApprovals || !session?.plan || session.archived || !sessions.isRunning(session.id) ||
-        session.plan.attemptId !== approval.attemptId || session.plan.revision !== approval.revision || session.turnCount !== approval.turn ||
-        scheduler.assert({ ...session.plan, sessionId: session.id }).node.state !== 'running') fail(409, 'разрешение устарело');
-    const permission = sessions.messages(session.id).find((message) => message.permission?.id === id)?.permission;
-    if (!permission || permission.resolved) fail(409, 'провайдер больше не ожидает решения');
-    const option = decision === 'allow_once' ? approvalOption(permission.options) : permission.options.find((item) => item.kind === 'reject_once' || item.id === 'reject');
-    if (!option) fail(409, 'провайдер не предложил запрошенный вариант');
-    Object.assign(approval, { state: 'recorded', decision, by: actor?.id ?? 'user', decidedAt: Date.now() });
-    store.commitDb?.();
-    try {
-      sessions.permission(session.id, { permissionId: id, optionId: option.id });
-      approval.state = 'selected';
-    } catch (error) {
-      approval.state = 'unknown';
-      store.save();
-      throw error;
-    }
-    store.save();
-    store.commitDb?.();
-    return { id, state: approval.state };
-  }
+  const { approvalTools, setApprovalDelegation } = createDelegatedApprovals({ store, sessions, scheduler });
 
   function planView(plan, forChat = false) {
     if (!plan) return null;
@@ -2704,79 +1838,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const questionTimers = new Map();
   const QUESTION_PICKUP_MS = 60000; // a waiting parent polls every ≤25 s (harness-mcp WAIT_SLICE_MS)
 
-  function loadProfile(agentCfg, cwd, name) {
-    const text = agentProfileText(agentCfg, cwd, name);
-    if (text == null) return null;
-    const profile = parseProfile(text);
-    return { ...profile, meta: { name, ...profile.meta } };
-  }
-
-  function profileChoices(owner, node, cwd, agent, profiles) {
-    const ws = findWs(node.workspaceId);
-    if (!ws?.isGit) return [];
-    const write = node.access === 'write';
-    if (write && (config.orchestration?.strategy === 'plan' || routedCoordinator(owner) && !routing?.writerApproval(owner, ws.id))) return [];
-    return profiles.filter(p => {
-      if (p.source === 'provider' || p.role && p.role !== 'worker' || write && p.approvalMode === 'plan') return false;
-      const selected = loadProfile(config.agents[agent], cwd, p.name);
-      if (!selected) return false;
-      let actor;
-      try { actor = assignmentActor(owner, { ...node, profile: p.name }, cwd, agent, selected); }
-      catch { return false; }
-      if (write && actor.readOnly) return false;
-      return (node.requiredMcp ?? []).every(req => {
-        const { server, tool } = req;
-        if (req.artifactPath) return !!validationOperation(config, mcp, actor, req);
-        return canRequestMcp(config, actor, server) &&
-          (!p.tools?.length || p.tools.some(t => t === 'mcp__' + server || (tool ? t === 'mcp__' + server + '__' + tool : t.startsWith('mcp__' + server + '__'))));
-      });
-    }).slice(0, 12).map(p => p.name);
-  }
-
-  function assignmentActor(owner, node, cwd, agent, profile = node.profile && loadProfile(config.agents[agent], cwd, node.profile)) {
-    const write = node.access === 'write';
-    const delegated = write && routedCoordinator(owner) && routing?.writerApproval(owner, node.workspaceId);
-    const policy = executionPolicy(config, { caller: owner, agent, requested: write ? profile?.meta.approvalMode : 'default',
-      readOnly: !write, delegatedMode: delegated && (agent === owner.agent ? delegated : owner.approvalMode || 'default') || null });
-    return { agent, role: 'worker', kind: 'chat', parentId: owner.id, cwd, workspaceId: node.workspaceId, profile: node.profile,
-      approvalMode: policy.mode, readOnly: policy.readOnly, plan: { access: node.access } };
-  }
-
-  function permittedAlternative(owner, node, cwd, agent) {
-    if (!routedCoordinator(owner) || !node.requiredMcp?.length || !Object.hasOwn(config.agents, agent) ||
-        config.agents[agent].enabled === false || !routing?.writerApproval(owner, node.workspaceId) || node.access !== 'write') return false;
-    let target, primaryActor;
-    try {
-      sessions.resolveAgent(agent);
-      primaryActor = assignmentActor(owner, node, cwd, owner.agent);
-      target = assignmentActor(owner, node, cwd, agent);
-    } catch { return false; }
-    const primary = resolveMcpAccess(config, { session: primaryActor, agentCfg: config.agents[owner.agent], cwd });
-    if (target.readOnly || node.profile && !profileChoices(owner, node, cwd, agent,
-        installedProfiles({ agentCfg: config.agents[agent], cwd, projectDirs: [cwd] }).filter(p => p.name === node.profile)).length) return false;
-    const candidate = resolveMcpAccess(config, { session: target, agentCfg: config.agents[agent], cwd });
-    return node.requiredMcp.every(req => {
-      if (req.artifactPath) return !!validationOperation(config, mcp, target, req);
-      const { server } = req;
-      const def = primary.definitionOf(server);
-      return def && typeof def === 'object' && isDeepStrictEqual(def, candidate.definitionOf(server)) &&
-        ['available', 'profile_excluded'].includes(primary.permission(server, { request: true }).permissionReason) &&
-        candidate.permission(server, { request: true }).available;
-    });
-  }
-
-  function planProfileIssue(owner, node, cwd = findWs(node.workspaceId)?.path) {
-    if (!node.profile || !owner || !cwd) return null;
-    const agent = node.agent ?? owner.agent;
-    const agentCfg = config.agents[agent];
-    const profile = loadProfile(agentCfg, cwd, node.profile);
-    if (profile && (node.access !== 'write' || profile.meta.approvalMode !== 'plan')) return null;
-    const alternatives = profileChoices(owner, node, cwd, agent, installedProfiles({ agentCfg, cwd, projectDirs: [cwd] }));
-    const reason = profile ? `Профиль ${node.profile} подходит только для чтения` : `Профиль ${node.profile} не найден в выбранном репозитории`;
-    return { profile: node.profile, alternatives,
-      reason: `${reason}. ${alternatives.length ? 'Доступны: ' + alternatives.join(', ') + '. ' : ''}Уточните профиль в revise_plan или опустите его, если он необязателен.` };
-  }
-
   /** Result of an ephemeral run: worker_done, or its turn ended without one (no_report). Wakes worker_wait callers. */
   function settleRun(s, result) {
     if (!s.report) saveRunReport(s, result);
@@ -2795,41 +1856,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return d;
   }
   const atDepthLimit = (s) => !!s && subagentDepth(s) >= Number(config.orchestration?.maxSubagentDepth ?? 1);
-
-  /** Refreshes the catalogue of an agent before a sub-agent gets a model by grade (fresh = no extra CLI run). */
-  async function freshKnown(agent) {
-    const catalog = sessions.modelsFor(agent);
-    try {
-      await Promise.race([catalog.ensureFresh(agent), new Promise((r) => setTimeout(r, 5000))]);
-    } catch {}
-    return catalog.known(agent);
-  }
-
-  /** The grade of a sub-agent type: reviewers `review`, explorers `explore`, file workers `fast` (null = no role). */
-  const profileRoleGrade = (profile) => profileGrade(profile?.meta || {});
-
-  /**
-   * The model a sub-agent runs with (models.js resolveSubagentModel): `wanted` is empty, a grade or an id; empty takes
-   * the role grade, else `fallback` — the session's own model, i.e. the orchestrator's.
-   * `known` empty = no fresh catalogue: nothing is checked, grades resolve by their config.
-   */
-  function pickModel(agent, { wanted = null, grade = null, fallback = null, profileModel = null } = {}) {
-    const cfg = config.agents[agent] || {};
-    return resolveSubagentModel({ agentCfg: cfg, wanted, grade, known: knownCache.get(agent) ?? new Set(), fallback, profileModel });
-  }
-  /** worker_run / worker_start talk to the server synchronously: the freshest catalogue a previous run already fetched. */
-  const knownCache = new Map();
-  async function loadKnown(agent) {
-    const known = await freshKnown(agent);
-    knownCache.set(agent, known);
-    return known;
-  }
-  /** «Модель уровня «review» (X) не найдена в каталоге — запуск с моделью по умолчанию»: chat note and, with a task, its log. */
-  function modelNote(sessionId, task, note, grade) {
-    if (!note) return;
-    if (sessionId) sessions.note(sessionId, note);
-    if (task) tasks.addLog(task.id, 'harness', note, 'model', { grade, warning: true });
-  }
 
   async function workerRun(a, caller, dispatchKey = null) {
     if (!caller) fail(400, 'worker_run вызывается только из сессии harness (заголовок x-harness-session)');
@@ -3034,370 +2060,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     for (const resolve of runWaiters.get(sid) || []) resolve();
     runWaiters.delete(sid);
   }
-  /** What reaches the caller's context of a helper's report: ~4000 characters; the rest stays in the helper's chat. */
-  const RESULT_MAX = 4000;
-  const clipResult = (text, sid) => (String(text ?? '').length > RESULT_MAX ? `${String(text).slice(0, RESULT_MAX)}\n… (обрезано: полный отчёт — worker_inspect ${sid} или чат субагента)` : String(text ?? ''));
 
-  const mailId = (...parts) => 'agent-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 40);
-  const mailSubtypes = ['info', 'dependency_result', 'blocking_finding', 'requirements_clarification', 'proposed_change', 'critical_error',
-    'read_request', 'contract_proposal', 'contract_confirmation'];
-  const recentMail = new Map();
-
-  function countMail(sender) {
-    const now = Date.now();
-    for (const [id, value] of recentMail) if (value.until <= now) recentMail.delete(id);
-    const slot = recentMail.get(sender) ?? { count: 0, until: now + 60000 };
-    if (slot.count >= 30) fail(429, 'Слишком много сообщений от этой сессии за минуту');
-    slot.count++;
-    recentMail.set(sender, slot);
-  }
-
-  function mailMetadata(sender, kind, subtype, extra = {}) {
-    const plan = sender.plan && scheduler.get(sender.plan.planId, sender.plan.nodeId);
-    const revision = plan?.node.sessionId === sender.id && plan.node.attemptId === sender.plan.attemptId
-      ? plan.node.attemptRevision : nativeWork(sender) ? native.state(sender).revision : scheduler.ownerPlan(sender.id)?.revision ?? null;
-    return { kind, subtype, priority: subtype === 'info' || subtype === 'ordinary_report' || subtype === 'optional_question' ? 'normal' : 'important',
-      senderSessionId: sender.id, senderRole: sender.role, taskId: sender.taskId ?? null, revision, ...extra };
-  }
-
-  const mailClosed = (target) => !target || target.kind !== 'chat' || target.virtual || target.archived ||
-    target.continuedTo || target.continuityRootId || target.stopping || target.status === 'stopped';
-  const blindRoundOpen = (session) => session?.blindReview && tasks.find(session.taskId)?.review?.state === 'reviewing';
-
-  function teamMembership(session) {
-    if (!session || session.blindReview || session.role === 'reviewer' || session.workflowVerifier || session.sddParticipant) return null;
-    if (!session.plan) {
-      const plan = db.orchestrationPlans?.[session.orchestrationPlan?.id];
-      return plan?.owner === session.id ? { plan, node: null } : null;
-    }
-    const entry = scheduler.get(session.plan.planId, session.plan.nodeId);
-    if (!entry || entry.plan.owner !== session.parentId || entry.node.sessionId !== session.id || entry.node.agent && entry.node.agent !== session.agent ||
-        entry.node.attemptId !== session.plan.attemptId || entry.node.attemptRevision !== session.plan.revision ||
-        entry.node.workspaceId !== session.workspaceId || (entry.node.taskId && entry.node.taskId !== session.taskId)) return null;
-    return entry;
-  }
-
-  function teamMayMessage(session, membership) {
-    return !mailClosed(session) && !session.report && !session.acpRecovery && session.interrupted?.reason !== 'unknown_result' &&
-      (!membership.node || !membership.node.unknown && ['running', 'verifying'].includes(membership.node.state));
-  }
-
-  function workerMcpScope(owner, worker, revision) {
-    if (!worker || mailClosed(worker) || worker.report || worker.acpRecovery || worker.interrupted ||
-        restrictedMcp(worker, config.agents[worker.agent])) fail(403, 'Исполнитель вне текущего назначения');
-    const member = teamMembership(worker);
-    const lead = teamMembership(owner);
-    if (owner !== worker && (!member?.node || !lead || lead.node || lead.plan !== member.plan || worker.parentId !== owner?.id ||
-        !teamMayMessage(owner, lead))) fail(403, 'Исполнитель вне текущего назначения');
-    if (worker.plan && !member || member && !teamMayMessage(worker, member)) fail(403, 'Попытка исполнителя больше не действует');
-    if (member?.plan.revision !== revision) fail(409, 'Обновите ревизию плана');
-    return member?.node?.attemptId ?? worker.mcpAttemptId ?? worker.id;
-  }
-  sessions.hooks.workerMcpCurrent = (worker, request) => {
-    const owner = sessions.find(request.owner);
-    return workerMcpScope(owner, worker, request.revision) === request.attempt &&
-      teamMembership(worker)?.plan.id === request.planId && worker.cwd === request.cwd && sessions.autonomy(owner) !== 'consult' &&
-      (request.expectedRevision == null || request.expectedRevision === (worker.mcpAssignmentRevision ?? 0));
-  };
-
-  const integrationParty = (member, integration) => !member || member === integration ||
-    integration.dependencies.includes(member.id) || member.dependencies.includes(integration.id);
-
-  function deliverIntegrationNotices(plan, selected = null) {
-    for (const integration of plan.nodes) {
-      if (!integration.integration?.outcome || integration.attemptRevision !== plan.revision) continue;
-      const evidence = teamIntegrationEvidence(integration);
-      if (evidence.kind === 'unknown' || ['merged', 'identical_edits'].includes(evidence.kind) && !evidence.accepted) continue;
-      const { state: _state, ...fact } = evidence;
-      const targets = selected ? [selected.id] : [plan.owner, ...plan.nodes.filter(n => n.sessionId && integrationParty(n, integration)).map(n => n.sessionId)];
-      const text = JSON.stringify({ subtype: 'integration_result', planId: plan.id, revision: plan.revision, evidence });
-      for (const id of targets) {
-        const target = sessions.find(id);
-        const entry = teamMembership(target);
-        if (entry?.plan !== plan || !teamMayMessage(target, entry) || !integrationParty(entry.node, integration)) continue;
-        const receipt = mailId('integration_result', plan.id, plan.revision, fact, id);
-        if (sessions.readDelivery(id, receipt)) continue;
-        try { sessions.deliver(id, { from: 'harness', text, deliveryMode: 'queue', internalDeliveryId: receipt }); }
-        catch (error) { sessions.note(id, 'Результат интеграции доступен в inspect_context.team.integrations. ' + error.message); }
-      }
-    }
-  }
-
-  function planTeam(caller, { scope, session_id, offset = 0 } = {}) {
-    const membership = teamMembership(caller);
-    if (!membership || !teamMayMessage(caller, membership)) return null;
-    const { plan } = membership;
-    if (!Number.isSafeInteger(offset) || offset < 0) fail(400, 'Неверное смещение');
-    const contracts = (plan.contracts ?? []).filter(f => f.revision === plan.revision &&
-      (!membership.node || f.proposer === caller.id || f.confirmedAt && [...f.producerIds, ...f.consumerIds].includes(membership.node.id)));
-    const integratedWith = new Set(membership.node ? plan.nodes.filter(n => n.kind === 'integration' &&
-      n.dependencies.includes(membership.node.id)).flatMap(n => n.dependencies) : []);
-    const linked = (node) => !membership.node || !node || membership.node === node ||
-      integratedWith.has(node.id) || node.dependencies.includes(membership.node.id) || membership.node.dependencies.includes(node.id) ||
-      contracts.some(f => [...f.producerIds, ...f.consumerIds].includes(node.id));
-    const nodes = scope === 'related' ? plan.nodes.filter(linked) : plan.nodes;
-    const paths = values => values ? { paths: values.slice(0, 8), total: values.length } : null;
-    const unassigned = session_id ? [] : nodes.filter(n => !n.sessionId && n.state === 'pending');
-    const visible = [];
-    for (const id of [plan.owner, ...nodes.map(n => n.sessionId)]) {
-      if (!id || session_id && id !== session_id) continue;
-      const session = sessions.find(id);
-      const entry = teamMembership(session);
-      if (entry?.plan === plan && !session.virtual && !session.continuedTo && !session.continuityRootId) visible.push({ session, entry });
-      if (visible.length > offset + 12) break;
-    }
-    const members = visible.slice(offset, offset + 12).map(({ session, entry }) => {
-      const { node } = entry;
-      const canMessage = caller.id !== session.id && teamMayMessage(session, entry);
-      const task = session.taskId && tasks.find(session.taskId);
-      return { sessionId: session.id, role: session.role, model: session.cliModel ?? null,
-        nodeId: node?.id ?? null, attemptId: node?.attemptId ?? null, taskId: session.taskId ?? null,
-        goal: node ? truncateBytes(redactHistory(node.goal), 320) : null, dependencies: node?.dependencies.slice(0, 24) ?? [],
-        attemptRevision: node?.attemptRevision ?? null, planned: paths(node?.writePaths),
-        ...(session.id === caller.id || !membership.node ? { mcpAssignmentRevision: session.mcpAssignmentRevision ?? 0,
-          mcpAssignmentState: session.workerMcpRequest ? 'pending' : session.workerMcpResult?.state ?? null } : {}),
-        granted: teamClaimEvidence(db.writeClaims?.[session.id], session, plan, node),
-        base: node?.writerBase ?? null, targets: task?.targets?.slice(0, 8) ?? null,
-        explicitTargets: task?.targets?.length ? !task.targetsAuto : null,
-        integrationNodes: node ? plan.nodes.filter(n => n.kind === 'integration' && n.dependencies.includes(node.id)).slice(0, 12).map(n => n.id) : [],
-        accepted: node?.state === 'accepted' ? { revision: node.attemptRevision, attemptId: node.attemptId,
-          snapshots: (node.evidence?.candidates ?? []).slice(0, 4).map(({ head, fingerprint }) => ({ head, fingerprint })) } : null,
-        workspaceId: session.workspaceId, branch: session.branch, worktree: session.worktreePath ?? session.cwd,
-        state: node?.state ?? session.status, canMessage,
-        ...(!canMessage && caller.id !== session.id ? { reason: 'Попытка не принимает сообщения' } : {}),
-        ...(node?.state === 'accepted' && node.evidence?.summary ? { result: truncateBytes(redactHistory(node.evidence.summary), 900) } : {}) };
-    });
-    return { planId: plan.id, revision: plan.revision, observedAt: Date.now(), members, contracts,
-      integrations: plan.nodes.filter(n => n.integration?.outcome && integrationParty(membership.node, n))
-        .slice(0, 8).map(teamIntegrationEvidence),
-      pending: unassigned.slice(offset, offset + 12).map(n => ({ nodeId: n.id, workspaceId: n.workspaceId,
-        access: n.access, planned: paths(n.writePaths), dependencies: n.dependencies.slice(0, 24) })),
-      nextOffset: offset + 12 < Math.max(visible.length, unassigned.length) ? offset + 12 : null };
-  }
-
-  async function scopedPeers(caller, args) {
-    const team = planTeam(caller, args);
-    if (!team || args.session_id && !team.members.length) fail(403, 'Адресат вне области команды');
-    if (args.session_id) {
-      const peer = team.members[0];
-      peer.git = null;
-      try {
-        const [own, actual, registered] = await Promise.all([gitIdentity(treeOf(caller)).catch(() => null),
-          gitIdentity(peer.worktree), gitIdentity(findWs(peer.workspaceId)?.path)]);
-        if (actual.repo === registered.repo && samePath(actual.tree, fs.realpathSync(peer.worktree))) {
-          const [status, head] = await Promise.all([git.status(actual.tree, gitCfg().excludeFromCommit),
-            git.git(actual.tree, ['rev-parse', '--verify', 'HEAD'])]);
-          const changed = status.files.filter(f => !f.service);
-          const ownTask = caller.taskId && tasks.find(caller.taskId);
-          const peerTask = peer.taskId && tasks.find(peer.taskId);
-          const targetRelation = own && own.repo !== actual.repo ? 'different_repository' :
-            !own || !ownTask?.targets?.length || !peerTask?.targets?.length ? 'unknown' :
-            ownTask.targets.some(t => peerTask.targets.includes(t)) ? 'common_target' :
-            !ownTask.targetsAuto && !peerTask.targetsAuto ? 'independent_targets' : 'unknown';
-          const commonIntegration = teamMembership(caller)?.plan.nodes.filter(n => n.kind === 'integration' &&
-            n.dependencies.includes(caller.plan?.nodeId) && n.dependencies.includes(peer.nodeId)).slice(0, 12)
-            .map(n => ({ nodeId: n.id, state: n.state, accepted: n.state === 'accepted' && !!n.evidence })) ?? [];
-          peer.git = { head: head.stdout.trim(), branch: status.branch, observedAt: Date.now(),
-            targetRelation, commonIntegration,
-            sameRepository: own ? actual.repo === own.repo : null, sameWorktree: own ? actual.tree === own.tree : null,
-            changes: changed.slice(0, 24).map(({ path, x, y }) => ({ path, x, y })), total: changed.length,
-            committed: null };
-          if (peer.base) {
-            const diff = await git.git(actual.tree, ['diff', '--name-only', '-z', '--no-renames', peer.base, peer.git.head, '--']);
-            const paths = diff.stdout.split('\0').filter(p => p && !git.isService(p, gitCfg().excludeFromCommit));
-            peer.git.committed = { from: peer.base, to: peer.git.head, paths: paths.slice(0, 24), total: paths.length };
-          }
-        }
-      } catch { /* Missing or inaccessible Git evidence stays unknown. */ }
-      if (teamMembership(caller)?.plan.revision !== team.revision ||
-          !planTeam(caller, args)?.members.some(m => m.sessionId === peer.sessionId && m.attemptId === peer.attemptId)) fail(409, 'Обновите состав команды');
-    }
-    return team;
-  }
-
-  function relatedMail(sender, target) {
-    const sourceTeam = teamMembership(sender);
-    const targetTeam = teamMembership(target);
-    if (sourceTeam || targetTeam || sender?.plan || target?.plan) {
-      return !!(sourceTeam && targetTeam && sourceTeam.plan === targetTeam.plan);
-    }
-    return !!(sender && target && (sender.parentId === target.id || target.parentId === sender.id ||
-      sender.plan && sender.plan.planId === target.plan?.planId ||
-      sender.taskId && sender.taskId === target.taskId));
-  }
-
-  function queueAgentMail(target, sender, text, metadata, id, fields = {}) {
-    return sessions.deliver(target.id, { from: sender?.id ?? 'user', text, agentMessage: metadata,
-      internalDeliveryId: id, ...fields });
-  }
-
-  function notifyClaimOverlap(sender, entry, claim, warning) {
-    const peer = sessions.find(warning.owner);
-    const peerEntry = teamMembership(peer);
-    const other = writeClaims[warning.owner];
-    if (!entry || teamMembership(sender)?.plan !== entry.plan || !peerEntry || entry.plan !== peerEntry.plan || entry.plan.settledAt ||
-        !teamMayMessage(sender, entry) || !teamMayMessage(peer, peerEntry) ||
-        !teamClaimEvidence(other, peer, entry.plan, peerEntry.node)) return;
-    const { plan } = entry;
-    const participants = [claim, other].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
-    const pair = participants.map(c => [c.nodeId, c.attemptId, c.targets.map(t => t.normalize('NFC').toLowerCase()).sort()]);
-    const file = portableKey(warning.file);
-    for (const p of other.paths) {
-      const reserved = portableKey(p);
-      if (!overlaps(reserved, file)) continue;
-      const overlap = reserved.length > file.length ? p : warning.file;
-      const id = mailId('path_overlap', plan.id, plan.revision, pair, portableKey(overlap), warning.relation);
-      const text = JSON.stringify({ kind: 'path_overlap', relation: warning.relation, file: overlap,
-        nodes: participants.map(({ nodeId, targets }) => ({ nodeId, targets: warning.relation === 'unknown' ? null : targets.slice(0, 4) })), revision: plan.revision });
-      for (const target of [peer, sessions.find(plan.owner)]) {
-        const member = teamMembership(target);
-        if (member?.plan !== plan || !teamMayMessage(target, member) || ['done', 'failed', 'error'].includes(target.status)) continue;
-        // The claimant sees the warning in its response. A reverse retry already has the peer's receipt.
-        if (sessions.readDelivery(target.id, id) || target === peer && sessions.readDelivery(sender.id, id)) continue;
-        const metadata = mailMetadata(sender, 'message', 'path_overlap', { priority: 'normal', planRevision: plan.revision });
-        try { queueAgentMail(target, sender, text, metadata, id); }
-        catch { warning.noticePending = true; } // The reservation is committed. A retry reconciles missing receipts.
-      }
-    }
-  }
-
-  function deliverContract(plan, target, sender, subtype, fact) {
-    const id = mailId(plan.id, plan.revision, fact.id, subtype, target.id);
-    const previous = sessions.readDelivery(target.id, id);
-    if (previous) return { target: target.id, receipt: previous.receipt };
-    const meta = mailMetadata(sender, 'message', subtype, { planRevision: plan.revision });
-    const result = queueAgentMail(target, sender, JSON.stringify(fact), meta, id);
-    return { target: target.id, receipt: result.receipt };
-  }
-
-  function deliverAddressedContracts(target) {
-    const member = teamMembership(target);
-    if (!member || !teamMayMessage(target, member)) return;
-    const { plan, node } = member;
-    deliverIntegrationNotices(plan, target);
-    for (const fact of plan.contracts ?? []) {
-      if (fact.revision !== plan.revision) continue;
-      const addressed = node ? fact.confirmedAt && [...fact.producerIds, ...fact.consumerIds].includes(node.id) : !fact.confirmedAt;
-      if (!addressed) continue;
-      const sender = sessions.find(node ? plan.owner : fact.proposer);
-      if (teamMembership(sender)?.plan !== plan) continue;
-      deliverContract(plan, target, sender, node ? 'contract_confirmation' : 'contract_proposal', fact);
-    }
-  }
-
-  function contractMail(a, caller, member) {
-    if (!member || !teamMayMessage(caller, member)) fail(403, 'Нужна действующая попытка в плане');
-    const { plan, node } = member;
-    if (a.plan_revision !== plan.revision) fail(409, 'Нужна текущая ревизия плана');
-    const facts = (plan.contracts ?? []).filter(f => f.revision === plan.revision);
-    const persist = rows => {
-      const before = plan.contracts;
-      plan.contracts = [...(before ?? []).filter(f => f.revision !== plan.revision), ...rows];
-      try { store.commitDb(); } catch { plan.contracts = before; fail(503, 'Не удалось сохранить решение'); }
-    };
-    if (a.subtype === 'contract_proposal') {
-      if (!node || !['parent', plan.owner].includes(a.to)) fail(403, 'Предложение направляется координатору');
-      const owner = sessions.find(plan.owner);
-      if (!teamMayMessage(owner, { plan, node: null })) fail(409, 'Координатор недоступен');
-      const parties = values => {
-        if (!Array.isArray(values) || !values.length || values.length > 8 || values.some(id => !plan.nodes.some(n => n.id === id && !n.kind))) {
-          fail(400, 'Нужны ID затронутых узлов этого плана');
-        }
-        return [...new Set(values)].sort();
-      };
-      const producerIds = parties(a.producer_ids), consumerIds = parties(a.consumer_ids);
-      if (![...producerIds, ...consumerIds].includes(node.id)) fail(403, 'Отправитель должен участвовать в контракте');
-      if (!a.issue_kind || !a.evidence?.trim() || Buffer.byteLength(a.evidence) > 800 || Buffer.byteLength(a.body) > 800) fail(400, 'Укажите вид вопроса, решение и свидетельство до 800 байт каждое');
-      const proposal = { revision: plan.revision, proposer: caller.id, attemptId: node.attemptId, issueKind: a.issue_kind,
-        body: redactHistory(a.body.trim()), evidence: redactHistory(a.evidence.trim()), producerIds, consumerIds };
-      const id = mailId(plan.id, proposal);
-      let fact = facts.find(f => f.id === id);
-      if (!fact) {
-        if (facts.length >= 16) fail(409, 'В ревизии уже 16 предложений');
-        countMail(caller.id);
-        fact = { id, ...proposal, observedAt: Date.now() };
-        persist([...facts, fact]);
-      }
-      return { accepted: true, proposalId: id, ...deliverContract(plan, owner, caller, a.subtype, fact) };
-    }
-    if (node || caller.id !== plan.owner || a.to !== 'affected') fail(403, 'Решение подтверждает координатор для затронутых узлов');
-    if (Buffer.byteLength(a.body) > 800 || a.evidence != null || a.issue_kind != null || a.producer_ids || a.consumer_ids) {
-      fail(400, 'Подтверждение содержит ID исходного предложения и решение до 800 байт');
-    }
-    let fact = facts.find(f => f.id === a.proposal_id);
-    if (!fact) fail(409, 'Предложение отсутствует в текущей ревизии');
-    if (!fact.confirmedAt) {
-      const origin = teamMembership(sessions.find(fact.proposer));
-      if (origin?.plan !== plan || origin.node?.attemptId !== fact.attemptId) fail(409, 'Попытка автора изменилась');
-      countMail(caller.id);
-      fact = { ...fact, confirmedBy: caller.id, confirmedAt: Date.now(), confirmation: redactHistory(a.body) };
-      persist(facts.map(f => f.id === fact.id ? fact : f));
-    } else if (fact.confirmation !== redactHistory(a.body)) fail(409, 'Предложение уже подтверждено с другим решением');
-    const targets = [];
-    for (const id of new Set([...fact.producerIds, ...fact.consumerIds])) {
-      const target = sessions.find(plan.nodes.find(n => n.id === id)?.sessionId);
-      const entry = teamMembership(target);
-      if (entry?.plan === plan && teamMayMessage(target, entry)) targets.push(deliverContract(plan, target, caller, a.subtype, fact));
-    }
-    return { accepted: true, proposalId: fact.id, targets };
-  }
-
-  function reportMail(sender, target, text, { subtype = 'ordinary_report', event = 'report', status, report = true, deliveryId, routeKey } = {}) {
-    if (!target || target.kind !== 'chat' || target.virtual || target.continuedTo || target.continuityRootId ||
-        blindRoundOpen(sender) || target.blindReview) return;
-    if (!report && (mailClosed(target) || target.report)) return;
-    const kind = report ? 'report' : 'escalation';
-    const id = deliveryId ?? mailId(sender.id, sender.turnCount, event, target.id);
-    try {
-      return queueAgentMail(target, sender, clipResult(text, sender.id), mailMetadata(sender, kind, subtype, status ? { status } : {}), id, { report, routeKey });
-    } catch (error) {
-      sessions.note(sender.id, `Сообщение координатору не принято. Результат сохранён: ${error.message}`);
-    }
-  }
-
-  function reportScope(sender, target) {
-    const stamp = (s) => [s.id, s.parentId, s.role, s.taskId, s.workspaceId, s.cwd, s.worktreePath, s.branch,
-      s.taskId && tasks.find(s.taskId)?.assigneeSessionId, s.workRoute?.id, s.workRoute?.revision,
-      s.plan?.attemptId, s.plan?.revision, scheduler.ownerPlan(s.id)?.revision,
-      nativeWork(s) ? native.state(s).revision : null];
-    return mailId(stamp(sender), stamp(target));
-  }
-
-  function saveRunReport(s, result, askedParent = s.askedParent) {
-    const target = askedParent && s.parentId && sessions.find(s.parentId);
-    const at = Date.now();
-    const turn = s.turnCount;
-    const handoff = target && { target: target.id, scope: reportScope(s, target),
-      id: mailId(s.id, target.id, 'helper-report', turn, at) };
-    const previous = { report: s.report, askedParent: s.askedParent };
-    sessions.update(s.id, { report: { ...result, turn, at, ...(handoff ? { handoff } : {}) }, askedParent });
-    try { store.commitDb(); }
-    catch {
-      sessions.update(s.id, previous);
-      fail(503, 'Не удалось сохранить итог исполнителя');
-    }
-  }
-
-  /** Queue a saved result after the original wait was released. The queue's receipt closes the handoff. */
-  function reportToAsker(s) {
-    if (!s?.askedParent || !s.report || !s.ephemeral || s.plan || s.blindReview || s.continuedTo || s.continuityRootId) return;
-    const target = s.parentId && sessions.find(s.parentId);
-    if (!target || target.kind !== 'chat' || target.virtual || target.continuedTo || target.continuityRootId || target.blindReview) return;
-    const { handoff, status, summary, turn } = s.report;
-    if (handoff && (handoff.target !== target.id || handoff.scope !== reportScope(s, target))) return;
-    if (!handoff && (s.taskId || target.taskId || target.routingId || nativeWork(target) || scheduler.ownerPlan(target.id))) return;
-    const id = handoff?.id ?? mailId(s.id, turn ?? s.turnCount, 'report', target.id);
-    const routeKey = handoff && mailId('helper-report-receipt', handoff.scope, id);
-    const persisted = sessions.readDelivery(target.id, id, routeKey);
-    const needsReconciliation = (session) => session.acpRecovery || session.interrupted?.reason === 'unknown_result' ||
-      session.startBlocked === 'reconciliation';
-    const blockedTarget = openWorkConflict(target) || nativeWork(target) && ['blocked', 'failed'].includes(native.state(target).phase);
-    if (!persisted && (s.stopping || s.status === 'stopped' || needsReconciliation(s) ||
-        target.stopping || needsReconciliation(target) || blockedTarget)) return;
-    const receipt = persisted || reportMail(s, target, summary || 'Ход завершён без отчёта', { status, deliveryId: id, routeKey });
-    if (receipt?.receipt || receipt?.recorded) sessions.update(s.id, { askedParent: false });
-    return receipt;
-  }
   // ---- harness review loop (orchestration.reviewMode "harness") ----
 
   const reviewCfg = () => (config.orchestration?.review ?? { grade: 'review', maxRounds: 2, agent: null });
@@ -3469,7 +2132,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const { cwd, head, fingerprint } = candidate;
       const workspaceId = candidate.workspaceId ?? task.worktrees?.find((tree) => samePath(tree.path, cwd))?.workspaceId ?? worker.workspaceId ?? task.workspaceId;
       const { repoId, branch } = await portSource(task, { workspaceId, cwd });
-      const saved = portSources[portSourceKey(task, repoId)];
+      const saved = savedPortSource(task, repoId);
       const verify = async () => {
         const current = await candidateEvidence(cwd, exclude);
         if (task.assigneeSessionId !== worker.id || current.head !== head || current.fingerprint !== fingerprint ||
@@ -3506,7 +2169,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return items;
   }
   const delivery = createTaskDelivery({ config, mcp, store, tasks, sessions, checkFor: checkOf, recordCheck: projectSettings?.recordCheck,
-    capture: (...args) => capturePortManifest(...args), port, savePort, prefill: gitSuggest,
+    capture: capturePortManifest, port, savePort, prefill: gitSuggest,
     verificationPolicy: targetVerificationPolicy, dispatchRepair: dispatchTargetRepair, dispatchVerifier: dispatchTargetVerifier,
     commitRepair: commitTargetRepair, reportSourceRepair,
     approved(task, run) {
@@ -4037,7 +2700,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (task.agentState !== state) tasks.update(task.id, { agentState: state }, 'harness');
   }
 
-  const treeOf = (s) => s.worktreePath || s.cwd;
 
   async function verifiedTargets(task, workspaceId, tree) {
     if (!task || !workspaceId || task.workspaceId !== workspaceId || task.targetsAuto || !task.targets?.length) return [];
@@ -4767,7 +3429,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   const sessionInfo = (s) => ({ id: s.id, title: s.title, role: s.role, status: s.status, agent: s.agent, taskId: s.taskId, parentId: s.parentId, liveness: s.workerLiveness ?? null, cwd: s.cwd, branch: s.branch, worktreePath: s.worktreePath ?? null, persistent: !!s.persistent, queued: s.queued, preview: s.preview });
 
-  const descendants = (c) => {
+  function descendants(c) {
     const out = [];
     const walk = (id) => {
       for (const s of db.sessions.filter((x) => x.parentId === id && !x.virtual)) {
@@ -4777,32 +3439,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     };
     if (c) walk(c.id);
     return out;
-  };
+  }
   /** a session the caller started (directly or through its workers); 403 otherwise */
   function ownDescendant(c, id) {
     const s = sessions.get(id);
     if (c && !descendants(c).some((d) => d.id === s.id)) fail(403, `${id} — не ваш агент`);
     return s;
   }
-  /** @all = live (not archived) descendants, @idle = those not running, @worktree:<path> = every session there (coordinators too) */
-  function groupTargets(to, c) {
-    const member = teamMembership(c);
-    if (member) {
-      const actors = member.plan.nodes.map(n => n.sessionId && sessions.find(n.sessionId)).filter(s => s &&
-        s.id !== c.id && teamMembership(s)?.plan === member.plan && !s.archived);
-      if (to === '@all') return actors;
-      if (to === '@idle') return actors.filter(s => s.status !== 'running');
-      if (to.startsWith('@worktree:') && to.length > 10) return actors.filter(s => samePath(treeOf(s), to.slice(10)));
-      fail(400, 'Неизвестная группа');
-    }
-    const live = (s) => !s.archived && s.kind === 'chat';
-    if (to === '@all') return descendants(c).filter(live);
-    if (to === '@idle') return descendants(c).filter((s) => live(s) && s.status !== 'running'); // waiting for instructions
-    const wt = to.match(/^@worktree:(.+)$/)?.[1];
-    if (wt) return db.sessions.filter((s) => s.id !== c?.id && !s.archived && !s.virtual && s.kind === 'chat' && samePath(s.worktreePath || s.cwd, wt));
-    fail(400, `неизвестная группа ${to}: @all, @idle или @worktree:<путь>`);
-  }
-
   async function inspectWorker(w) {
     await sessions.workerLiveness(w.id);
     const task = w.taskId && tasks.find(w.taskId);
@@ -4976,7 +3619,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       name: 'workflow_prepare',
       description: 'Record authority and checked sources before writing. Select workspaceIds for a projects-folder workflow.',
       inputSchema: obj({ sources: { type: 'array', items: { type: 'object' } }, criteria: strArr('itemized requirements'), paths: strArr('actual files in scope'), risks: strArr('confirmed risk factors'), obvious: { type: 'boolean' }, estimatedLines: { type: 'number' }, coverage: { type: 'object', description: 'Complex native work: requirements [{id,criterion,sourceRefs}], context [{ref,reason}], retire [{id,messageId}], compatibility {mode,reason,workspaceId?,comparisons:[{requirementId,left:{workspaceId,path},right:{workspaceId,path}}]}' }, audit: { type: 'array', items: { type: 'object' }, description: 'For SA+SDD: {id,code,decision,reason} per requirement' }, workspaceIds: strArr('canonical repository ids'),
-        profile: str('FAST, STANDARD or STRICT', { enum: ['FAST', 'STANDARD', 'STRICT'] }), conflict: str('unresolved discrepancy'), change: str('confirmed OpenSpec change ID for the selected SDD'), verifyRequired: { type: 'boolean' }, verifyProcedure: str('exact required procedure name, e.g. opsx:verify'), reviewRequired: { type: 'boolean', description: 'Require one independent review when required by the task' }, independentModel: { type: 'boolean', description: 'Requires two distinct reviewer families, both different from the observed implementer family' } }, ['sources', 'criteria']),
+        profile: str('FAST, STANDARD or STRICT', { enum: ['FAST', 'STANDARD', 'STRICT'] }), conflict: str('unresolved discrepancy'), change: str('confirmed OpenSpec change ID for the selected SDD'), validateRequired: { type: 'boolean' }, validateProcedure: str('exact required validation command, e.g. opsx-validate'), verifyRequired: { type: 'boolean' }, verifyProcedure: str('exact required procedure name, e.g. opsx:verify'), reviewRequired: { type: 'boolean', description: 'Require one independent review when required by the task' }, independentModel: { type: 'boolean', description: 'Requires two distinct reviewer families, both different from the observed implementer family' } }, ['sources', 'criteria']),
       run: async (args, caller) => {
         const result = await native.prepare(caller, args);
         const { phase } = native.state(caller);
@@ -5176,7 +3819,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'submit_plan',
-      description: 'Submit one DAG for complex work before dispatch. Nodes: id, goal, acceptance[], dependencies[], workspaceId, access read|write, optional profile and taskId. A kind: integration node uses access: write and at least two accepted writer dependencies in the same workspace. The scheduler assembles and checks the result. For prepared managed coverage, assign requirementIds to the relevant nodes and include those exact criteria in acceptance. Optional requiredMcp: [{server,tool?}] requires an observed successful MCP call by that worker in this attempt; server alone permits any tool of that server. optionalMcp uses the same shape and never gates completion. Put generation in its own node and external validation in a dependent requiredMcp node so its generated snapshot remains available. Optional writePaths lists exact repository-relative files. Isolated scoped writers can run in parallel when they feed one checked integration node, including when paths overlap. Tasks with explicitly disjoint verified release targets can run independently. A dependent writer can declare checkpointPaths as the exact files allowed from its one same-repository prerequisite. For a multi-node WorkRun with briefSources, add sourceRefs: [{messageId, fromLine, toLine}] per worker node and optional hypotheses: [string]. Lines are one-based and inclusive.',
+      description: 'Submit one DAG for complex work before dispatch. Nodes: id, goal, acceptance[], dependencies[], workspaceId, access read|write, optional profile and taskId. A kind: integration node uses access: write and at least two accepted writer dependencies in the same workspace. The scheduler assembles and checks the result. For prepared managed coverage, assign requirementIds to the relevant nodes and include those exact criteria in acceptance. Optional requiredMcp: [{server,tool?}] requires an observed successful MCP call by that worker in this attempt; server alone permits any tool of that server. For a required structured result, use expect with the exact field path, op equals and expected value. optionalMcp uses the same shape and never gates completion. Put generation in its own node and external validation in a dependent requiredMcp node so its generated snapshot remains available. Optional writePaths lists exact repository-relative files. Isolated scoped writers can run in parallel when they feed one checked integration node, including when paths overlap. Tasks with explicitly disjoint verified release targets can run independently. A dependent writer can declare checkpointPaths as the exact files allowed from its one same-repository prerequisite. For a multi-node WorkRun with briefSources, add sourceRefs: [{messageId, fromLine, toLine}] per worker node and optional hypotheses: [string]. Lines are one-based and inclusive.',
       inputSchema: obj({ nodes: planNodes }, ['nodes']),
       run: async (a, c) => {
         if (!c || c.parentId || c.readOnly && !routedCoordinator(c) || c.virtual || !['solo', 'coordinator', 'worker'].includes(c.role)) fail(403, 'план принимает только ведущий чат');
@@ -5471,121 +4114,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       inputSchema: obj({}),
       run: (_, c) => (c ? sessions.children(c.id).filter((child) => !blindRoundOpen(child)) : sessions.list().filter((s) => s.role === 'worker')).map(sessionInfo),
     },
-    {
-      name: 'send_message',
-      description: 'Queue an agent message or publish to the user inbox. Returns acceptance and current receipts, one per broadcast target. Informational messages follow FIFO. Structured findings, dependencies and proposals in the same work can reach the next safe boundary. This does not grant write or decision authority. To answer a question use answer_question with its origin session, question and turn.',
-      inputSchema: { ...obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
-        subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
-        plan_revision: { type: 'number', description: 'current plan revision from inspect_context.team' },
-        issue_kind: str('contract issue', { enum: ['functional', 'api', 'semantic'] }), evidence: str('short observed evidence'),
-        producer_ids: strArr('affected producer node IDs'), consumer_ids: strArr('affected consumer node IDs'),
-        proposal_id: str('proposal ID for coordinator confirmation to affected') }, ['to', 'body']),
-        additionalProperties: false },
-      run: (a, c, scoped) => {
-        const member = teamMembership(c);
-        if (c?.plan && (!member || !teamMayMessage(c, member))) fail(409, 'Попытка отправителя в плане больше не действует');
-        if (a.plan_revision != null && a.plan_revision !== member?.plan.revision) fail(409, 'План уже изменился. Обновите состав команды');
-        if (!a.body.trim() || Buffer.byteLength(a.body) > 16000) fail(400, 'Нужен текст сообщения до 16000 байт');
-        if (a.client_op_id != null && !/^[\w.:-]{1,100}$/.test(a.client_op_id)) fail(400, 'Некорректный client_op_id');
-        if (c && (mailClosed(c) || c.interrupted?.reason === 'unknown_result')) fail(409, 'Попытка отправителя закрыта или требует сверки');
-        const subtype = a.subtype ?? 'info';
-        if (['contract_proposal', 'contract_confirmation'].includes(subtype)) return contractMail(a, c, member);
-        if (a.proposal_id || a.evidence || a.issue_kind || a.producer_ids || a.consumer_ids) fail(400, 'Для контракта укажите служебный тип предложения или подтверждения');
-        if (subtype === 'read_request' && (!member || a.plan_revision !== member.plan.revision || !relatedMail(c, sessions.find(a.to)))) {
-          fail(403, 'Запрос чтения требует точного адресата и ревизии общего плана');
-        }
-        if (member?.node && ['blocking_finding', 'requirements_clarification', 'proposed_change'].includes(subtype) &&
-            !['parent', member.plan.owner].includes(a.to)) fail(403, 'Вопрос о требованиях или изменении направляется координатору');
-        if (!c && subtype !== 'info') fail(403, 'Для служебного типа сообщения нужна сессия агента');
-        if (subtype !== 'info' && c.plan) {
-          const { node } = scheduler.assert({ ...c.plan, sessionId: c.id });
-          if (node.unknown || !['running', 'verifying', 'accepted'].includes(node.state)) fail(409, 'Попытка узла плана не допускает служебную доставку');
-        }
-        const sender = c?.id ?? 'user';
-        const attempt = scoped ? sessions.mcpAttempt(c.id)?.id : null;
-        const metadata = c && mailMetadata(c, 'message', subtype, member ? { planRevision: member.plan.revision } : {});
-        const op = a.client_op_id ?? newId('m');
-        const idFor = (target) => attempt ? mailId(sender, attempt, op, target) : mailId(sender, op, target);
-        const routeKey = mailId('payload', subtype, a.body);
-        const parent = a.to === 'parent' && c?.parentId ? sessions.find(c.parentId) : null;
-        if (a.to === 'user' || (a.to === 'parent' && !parent)) {
-          if (a.to === 'parent' && c?.parentId) fail(409, 'Чат координатора закрыт');
-          const id = idFor('user');
-          let entry = db.notifications.find((item) => item.id === id);
-          if (entry && (entry.text !== a.body || (entry.agentMessage?.subtype ?? 'info') !== subtype)) fail(409, 'client_op_id уже занят другим сообщением');
-          if (!entry) {
-            if (c) countMail(sender);
-            entry = notify({ id, kind: subtype === 'critical_error' ? 'error' : 'info', sessionId: c?.id ?? null,
-              taskId: c?.taskId ?? null, text: a.body, agentMessage: metadata, durable: true });
-          }
-          if (c) sessions.flag(c.id, 'communicated');
-          return { accepted: true, target: 'user', receipt: { id: entry.id, state: 'published', at: entry.at } };
-        }
-        const send = (target, group = false) => {
-          if (target.id === c?.id) fail(400, 'нельзя написать самому себе');
-          if (target.blindReview || blindRoundOpen(c)) fail(403, 'Обмен с независимым ревьюером закрыт');
-          const recipient = teamMembership(target);
-          if (c && (member || recipient || target.plan) && (!member || !recipient || member.plan !== recipient.plan)) {
-            fail(403, 'Адресат вне действующего плана');
-          }
-          if (!member && (c?.role === 'reviewer' || c?.readOnly) && target.id !== c.parentId) fail(403, 'адресат вне области текущей работы');
-          if (subtype !== 'info' && !relatedMail(c, target)) fail(403, 'Служебное сообщение должно относиться к общей работе');
-          const id = idFor(target.id);
-          const previous = sessions.readDelivery(target.id, id);
-          if (previous) {
-            if (!sessions.readDelivery(target.id, id, routeKey)) fail(409, 'client_op_id уже занят другим сообщением');
-            return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued };
-          }
-          const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
-          if (recipient && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует');
-          if (mailClosed(target) || target.report && !retask) fail(409, 'Адресат завершил работу или чат закрыт');
-          if (retask && target.askedParent && target.report.handoff?.scope === reportScope(target, c) && !reportToAsker(target)) {
-            fail(409, 'Сначала нужна квитанция сохранённого итога исполнителя');
-          }
-          if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
-          if (c) countMail(sender);
-          const result = c ? queueAgentMail(target, c, a.body, metadata, id, { routeKey })
-            : sessions.deliver(target.id, { from: 'user', text: a.body, clientMessageId: id, routeKey, deliveryMode: 'queue' });
-          if (retask) sessions.update(target.id, { report: null, askedParent: true, ...freshMcpAttempt(target) });
-          if (metadata?.priority === 'important' && target.awaitedBy === c?.id) releaseCall(c, target.id);
-          return { accepted: true, target: target.id, receipt: result.receipt, queued: result.queued };
-        };
-        if (a.to.startsWith('@')) {
-          if (c?.plan || c?.role === 'reviewer' || c?.readOnly && !member) fail(403, 'групповые сообщения запрещены в этой роли');
-          const team = scoped && !member ? new Set(descendants(c).map((session) => session.id)) : null;
-          const current = groupTargets(a.to, c).filter((target) => {
-            if (c && target.blindReview) return false;
-            if (!member) return !team || team.has(target.id);
-            const recipient = teamMembership(target);
-            return recipient?.plan === member.plan && teamMayMessage(target, recipient);
-          });
-          const id = idFor(a.to);
-          const batches = db.agentMailBatches ||= {};
-          let batch = batches[id];
-          if (batch && batch.routeKey !== routeKey) fail(409, 'client_op_id уже занят другим сообщением');
-          if (!batch) {
-            batch = { routeKey, targets: current.map((target) => target.id) };
-            batches[id] = batch;
-            try { store.commitDb(); }
-            catch { delete batches[id]; fail(503, 'Не удалось сохранить адресатов сообщения'); }
-          }
-          const targets = batch.targets.map((targetId) => {
-            try {
-              const target = sessions.find(targetId);
-              if (!target || (!current.includes(target) && !sessions.readDelivery(targetId, idFor(targetId), routeKey))) {
-                fail(409, 'Адресат больше не входит в эту группу');
-              }
-              return send(target, true);
-            } catch (error) { return { accepted: false, target: targetId, state: 'rejected', code: error.status ?? 500, reason: error.status ? error.message : 'Не удалось сохранить сообщение' }; }
-          });
-          if (targets.some((target) => target.accepted) && c) sessions.flag(c.id, 'communicated');
-          return { accepted: targets.some((target) => target.accepted), target: a.to, targets };
-        }
-        const result = send(parent || sessions.find(a.to) || fail(404, `сессия ${a.to} не найдена`));
-        if (c) sessions.flag(c.id, 'communicated');
-        return result;
-      },
-    },
+    sendMessageTool,
     {
       name: 'worker_inspect',
       description: 'State of one of your workers without waiting: status, activity, branch, dirty files, commits ahead, diff stat vs its base, last answer, worker_done report. Use it instead of polling worker_list.',
@@ -5613,18 +4142,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       inputSchema: obj({ session_id: str('worker session id'), worktree: str('placement for the retry', { enum: ['current', 'new', 'new-child', 'new-top-level'] }) }, ['session_id']),
       run: (a, c) => retryWorker(ownDescendant(c, a.session_id), a.worktree, c),
     },
-    {
-      name: 'approval_list',
-      description: 'List single-use read permissions explicitly delegated to the coordinator.',
-      inputSchema: obj({}),
-      run: (_, c) => Object.values(delegatedApprovals).filter((entry) => !c || entry.target === c.id),
-    },
-    {
-      name: 'resolve_approval',
-      description: 'Accept once or reject a delegated read permission by exact approval ID.',
-      inputSchema: obj({ approval_id: str('approval ID'), decision: str('allow_once | reject', { enum: ['allow_once', 'reject'] }) }, ['approval_id', 'decision']),
-      run: (a, c) => resolveApproval(a.approval_id, a.decision, c),
-    },
+    ...approvalTools,
     {
       name: 'question_list',
       description: 'List addressed questions and reusable technical decisions in your current plan and workspace.',
@@ -5768,7 +4286,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'worker_done',
       description: 'Finish your task: summary (what changed, evidence, blockers) and status done | failed.',
-      inputSchema: obj({ summary: str('what changed, evidence, open blockers'), status: str('done | failed', { enum: ['done', 'failed'] }), attemptId: str('assigned plan attempt'), criteria: strArr('completed acceptance criteria'), reviewAttempt: str('assigned review round'), verdict: str('review verdict'), findings: { type: 'array', items: { type: 'object' } },
+      inputSchema: obj({ summary: str('what changed, evidence, open blockers'), warningReview: str('impact of warnings from required MCP calls', { maxLength: 1200 }), status: str('done | failed', { enum: ['done', 'failed'] }), attemptId: str('assigned plan attempt'), criteria: strArr('completed acceptance criteria'), reviewAttempt: str('assigned review round'), verdict: str('review verdict'), findings: { type: 'array', items: { type: 'object' } },
         repairId: str('assigned target repair'), repairScope: str('target compatibility, common source defect, or infrastructure failure', { enum: ['target', 'source', 'infrastructure'] }) }, ['summary', 'status']),
       run: async (a, c) => {
         if (!c) fail(400, 'worker_done вызывается только из сессии harness (заголовок x-harness-session)');
@@ -5777,7 +4295,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         if (a.status === 'done') {
           assertWorkUnblocked(c);
-          if (c.requiredMcp && !c.plan) await checkMcpReport(c, c);
+          if (c.requiredMcp && !c.plan) a = await reviewedMcpReport(c, c, a);
         }
         if (!sessions.isRunning(c.id) && (sessions.executionQueued(c.id) || c.status === 'stopped' && !c.turnCount && c.queue?.length)) {
           fail(409, 'Исполнитель ещё не начал рабочий ход');
@@ -5843,7 +4361,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           if (duplicate) return { ok: true, duplicate: true };
           if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) return { ok: true, duplicate: true, state: node.state };
           if (a.status === 'done' && !node.acceptance.every((rule) => a.criteria?.includes(rule))) fail(409, 'в отчёте отсутствуют обязательные критерии');
-          if (a.status === 'done') await checkMcpReport(c, node);
+          if (a.status === 'done') a = await reviewedMcpReport(c, node, a);
           if (a.status === 'failed') settlePlan(c, 'failed', null, a.summary);
           else if (node.access === 'read') {
             const current = await candidateEvidence(c.cwd, gitCfg().excludeFromCommit).catch(() => null);
@@ -6035,15 +4553,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         ].join('\n\n') });
         return { id: prepared.id, method: 'compatibility', verifierSessionId: verifier.id };
       }
-      const { resource, candidate } = prepared;
-      const invocation = resource.kind === 'cli'
-        ? 'Выполни указанную команду валидации артефактов. Её код завершения не подтверждает реализацию.'
-        : `Сначала прочитай назначенную процедуру через workflow_skill с phase="completion", name="${resource.name}". Затем выполни её требования.`;
+      const { candidate } = prepared;
+      const invocation = verificationInstructions(prepared);
       const items = prepared.requirements.map((item) => `- ${item.id}: ${item.text}`).join('\n');
       sessions.deliver(verifier.id, { from: 'harness', text: [
         `Проверка только чтением. Change: ${prepared.change}. Дерево: ${candidate.cwd}. HEAD: ${candidate.head}. Снимок: ${candidate.fingerprint}.`,
         `Попытка verify ${prepared.id}. ${invocation} Не меняй файлы, не публикуй, не архивируй.`,
-        ...(resource.kind === 'cli' ? [resource.text] : []), `Для каждого пункта зарегистрируй и выполни фактическую проверку реализации:\n${items}`,
+        `Для каждого пункта зарегистрируй и выполни фактическую проверку реализации:\n${items}`,
         ...(contractFiles ? [`Для проверки совместимости прочитай оба файла каждой пары по полному пути и привяжи к указанному критерию:\n${contractFiles}`] : []),
         'Передай workflow_verify_report с ID попытки и свежими наблюдениями.',
       ].join('\n\n') });
@@ -6069,7 +4585,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       settlePlan(worker, 'failed', null, args.summary);
       return afterDone(worker, task, { status: 'failed', summary: args.summary, report: args.summary });
     }
-    await checkMcpReport(worker, node);
+    args = await reviewedMcpReport(worker, node, args);
     const recordedCandidate = record.verification?.passed && record.verification.candidate;
     if (recordedCandidate) await scopedCandidate(worker, node, recordedCandidate);
     const confirmed = await native.readyToFinish(worker);
@@ -6160,69 +4676,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
   }
 
-  // ---- commit / PR prefill ----
-
-  async function gitSuggest(cwd) {
-    if (typeof cwd !== 'string' || !cwd) fail(400, 'нужен cwd');
-    const dir = path.resolve(cwd);
-    const st = await git.status(dir, config.git.excludeFromCommit);
-    const work = st.files.filter((f) => !f.service); // git.excludeFromCommit: never suggested
-    const g = gitCfg();
-    let task = null;
-    let portRec = null;
-    for (const t of db.tasks) {
-      portRec = t.ports.findLast((p) => p.cwd && samePath(p.cwd, dir));
-      if (portRec) {
-        task = t;
-        break;
-      }
-    }
-    task ||= db.sessions
-      .filter((s) => s.taskId && samePath(s.cwd, dir))
-      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
-      .map((s) => tasks.find(s.taskId))
-      .find(Boolean) || null;
-    task ||= db.tasks.find((t) => (t.worktrees || []).some((w) => samePath(w.path, dir))) || null;
-    const mainPath = !task && (await git.worktrees(dir).catch(() => []))[0]?.path;
-    if (!task && st.branch) {
-      const inRepo = (t) => !!mainPath && !!findWs(t.workspaceId) && samePath(findWs(t.workspaceId).path, mainPath);
-      const hasKey = (t) => new RegExp(`(^|[^A-Za-z0-9])${tasks.key(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9])`, 'i').test(st.branch);
-      const cands = db.tasks.filter((t) => t.branch === st.branch || hasKey(t));
-      task = cands.find((t) => inRepo(t) && t.branch === st.branch) ?? cands.find(inRepo) ?? cands.find((t) => t.branch === st.branch) ?? cands[0] ?? null;
-    }
-    const workspace = mainPath && db.workspaces.find((item) => item.isGit && samePath(item.path, mainPath));
-    const base = portRec?.target ?? task?.targets[0] ?? projectSettings?.baseFor(workspace?.id) ?? g.defaultBase;
-    const key = task ? tasks.key(task) : null;
-    const fallback = st.branch && st.branch !== base ? st.branch : work[0] ? `Update ${work[0].path}` : 'Update';
-    const title = (tpl) => (task ? render(tpl, { key, id: task.id, title: task.title, branch: st.branch || '', target: base }) : fallback);
-    const summary = task ? lastSummary(task) : null;
-    const files = work.map((f) => `- ${f.path}`).join('\n');
-    const baseRef = (await git.refExists(dir, base)) ? base : `origin/${base}`;
-    const commits = await git.onelines(dir, `${baseRef}..HEAD`);
-    const desc = task?.description?.trim();
-    const limits = config.integrations?.pr?.limits || {}; // the code host's byte limits (sourcecontrol: 100 / 512)
-    return {
-      taskId: task?.id ?? null,
-      key,
-      branch: st.branch,
-      ...(task && managedDelivery(task) ? { head: await git.resolveCommit(dir, 'HEAD') } : {}),
-      base,
-      // no task key: empty (the agent writes the message, /api/git/generate) — never the branch name and a file list
-      commit: task ? { title: title(g.commitTitleTemplate), body: [summary, files].filter(Boolean).join('\n\n') } : { title: '', body: '' },
-      pr: {
-        title: truncateBytes(title(g.prTitleTemplate), limits.titleBytes),
-        body: truncateBytes([
-          desc && (desc.length > 600 ? `${desc.slice(0, 600)}...` : desc),
-          task?.externalUrl,
-          `Target: ${base}`,
-          summary && `Summary: ${summary}`,
-          commits.length && `Commits:\n${commits.map((l) => `- ${l}`).join('\n')}`,
-        ].filter(Boolean).join('\n\n'), limits.bodyBytes),
-        base,
-      },
-    };
-  }
-
   return {
     nativeWorkflowDetail(id) {
       const session = sessions.find(id);
@@ -6253,16 +4706,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     wakePlans: () => scheduler.wake(),
     resumePlans: () => sessions.hooks.reconcilePlanRecovery(),
-    setApprovalDelegation(id, enabled) {
-      const s = sessions.get(id);
-      if (s.parentId || s.kind !== 'chat' || s.archived) fail(400, 'делегирование доступно в ведущем чате');
-      if (!enabled) for (const approval of Object.values(delegatedApprovals)) {
-        if (approval.target !== id || approval.state !== 'pending') continue;
-        approval.state = 'owner_required';
-        if (sessions.find(approval.sessionId)?.delegatedPermissionId === approval.id) sessions.update(approval.sessionId, { delegatedPermissionId: null });
-      }
-      return sessions.update(id, { delegateReadApprovals: enabled });
-    },
+    setApprovalDelegation,
     gitSuggest,
     promptTemplate,
     reworkTemplate,

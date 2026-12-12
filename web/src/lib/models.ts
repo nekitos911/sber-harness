@@ -21,6 +21,11 @@ export function catalogModel(id: string | null | undefined, catalog: readonly Mo
   return exact
 }
 
+export function pickerSelection(catalog: readonly ModelEntry[], reported: string | null | undefined, requested: string | null, fallback?: string | null) {
+  const id = reported?.trim() || requested || fallback || null
+  return { id, entry: catalogModel(id, catalog) }
+}
+
 /**
  * Every model of the agent's catalogue (/api/state agents[].models, availability included), with the labels the user
  * set in settings; entries only the settings know are kept too. Nothing is filtered: unavailable ones (available ===
@@ -35,7 +40,11 @@ export function pickerModels(catalogue: (ModelEntry | string)[] | null | undefin
     const listed = catalogModel(m.id, fromState)
     if (listed) {
       if (m.label && (!labels.has(listed.id) || m.id === listed.id)) labels.set(listed.id, m.label)
-    } else if (!extras.some(x => x.id === m.id)) extras.push(m)
+    } else if (!extras.some(x => x.id.toLowerCase() === m.id.toLowerCase())) {
+      // Settings snapshots can include old observations. Only the live catalogue owns those.
+      const { load: _load, available: _available, contextWindow: _window, ...manual } = m
+      extras.push(manual)
+    }
   }
   const out = [...fromState.map(m => labels.has(m.id) ? { ...m, label: labels.get(m.id) } : m), ...extras]
   return out

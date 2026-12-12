@@ -4,6 +4,7 @@ import { pendingWorktreeCreation } from './worktree-creation.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
 // terminal sessions (PTY), statuses, transcripts. Orchestration plugs in through hooks (preamble, turnEnded).
 import { samePath, insidePath } from './workspace-paths.js';
+import { createSessionPlacement } from './session-placement.js';
 import fs from 'node:fs';
 import { structuredObservation } from './orchestration-evidence.js';
 import os from 'node:os';
@@ -20,8 +21,9 @@ import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
 import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
-import { catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
+import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
 import { mcpChildEnv } from './mcp-client.js';
+import { createTerminals, loadPty, killPty, closeTerminal } from './session-terminals.js';
 import { mcpResultReceipt } from './required-mcp.js';
 import { makeMcpLease, validMcpLease } from './mcp-lease.js';
 import { readRegistry } from './registry.js';
@@ -31,7 +33,7 @@ import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
 import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
-import { parseContextUsage, contextBreakdown, contextGauge } from './context-usage.js';
+import { createSessionContext } from './session-context.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
 import { autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
@@ -190,30 +192,11 @@ export function defaultCwd({ kind, agentTerminal, dataDir, id, root }) {
   return agentTerminal ? path.join(dataDir, 'chats', 'login') : root;
 }
 
-let ptyModule; // undefined = not tried, null = failed
-let ptyError = '';
-async function loadPty() {
-  if (ptyModule === undefined) {
-    try {
-      const m = await import('@lydell/node-pty');
-      ptyModule = m.default ?? m;
-    } catch (e) {
-      ptyModule = null;
-      ptyError = e.message;
-    }
-  }
-  if (!ptyModule) fail(501, `Терминалы недоступны: не загружается @lydell/node-pty (${ptyError})`);
-  return ptyModule;
-}
-
 /** Why a running turn could not be continued: the machine rebooted after it started, the harness crashed, or a restart. */
 export function interruptReason({ startedAt, bootTime, crashed }) {
   if (startedAt && bootTime > startedAt) return 'reboot';
   return crashed ? 'crash' : 'harness_restart';
 }
-
-/** POSIX terminals: a UTF-8 locale when the harness itself runs without one (Cyrillic output). */
-const utf8Locale = () => (process.platform !== 'win32' && !process.env.LANG && !process.env.LC_ALL ? { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } : {});
 
 /**
  * What a CLI turn gets beyond the harness's own env: the launcher's choice (settings file, the agent's data folder) wins
@@ -236,18 +219,6 @@ export function sessionEnv(ctx, launcher = launchers[ctx.agentCfg.launcher] || {
   return { ...env, ...(ctx.harnessMcp?.env || {}), ...own };
 }
 
-/**
- * node-pty's Windows kill() asks a forked helper for the console's processes and, when that fails because the shell is
- * already gone, process.kill()s the shell's pid ~5 s later - a pid Windows may have given to another process by then
- * (it killed agents and git runs of other sessions). Closing the pseudoconsole ends the attached processes anyway.
- */
-function killPty(p) {
-  if (!p) return;
-  // shortcut: patches a private node-pty field (WindowsPtyAgent._getConsoleProcessList); re-check on a node-pty upgrade
-  if (process.platform === 'win32' && p._agent) p._agent._getConsoleProcessList = () => Promise.resolve([]);
-  try { p.kill(); } catch {}
-}
-
 const brief = (input) => {
   if (input == null) return '';
   const text = String(typeof input === 'string' ? input : input.command ?? input.file_path ?? input.path ?? JSON.stringify(input));
@@ -257,9 +228,9 @@ const brief = (input) => {
 export function createSessions({ config, store, bus, getUrl, catalog = null, crashed = false, issueAgentToken }) {
   const db = store.db;
   const rt = new Map(); // sid -> runtime state (not persisted)
-  const contextReports = new Map();
   const contextProbes = new Map();
-  const contextReportMaxAge = 5 * 60000;
+  const { contextView, contextReport, contextLimit, compactionContext, captureNativeContext, prepareMeasurement } =
+    createSessionContext({ config, store, catalog, followupScope });
   store.keepLoaded = (sid) => !!rt.get(sid)?.running; // a streaming turn keeps its transcript in memory
   // agents.<id>.transport "acp": long-lived agent processes; session.warm = its process is loaded
   const memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB);
@@ -331,10 +302,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const continuityId = (sid) => {
     const seen = new Set([sid]);
     let root = find(sid)?.continuityRootId;
-    while (root && !seen.has(root) && find(root)) {
+    while (root && !seen.has(root)) {
+      const parent = find(root);
+      if (!parent) break;
       seen.add(root);
       sid = root;
-      root = find(root)?.continuityRootId;
+      root = parent.continuityRootId;
     }
     return sid;
   };
@@ -390,14 +363,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function executionTask(s) {
     if (s.kind !== 'chat' || s.virtual || !(s.parentId || s.role === 'worker' && !s.atRoot ||
         s.workflow?.harness && !nativeLead(s) || documentationOnly(s))) return null;
-    let root = s;
-    const seen = new Set([s.id]);
-    while (root.parentId && !seen.has(root.parentId)) {
-      const parent = find(root.parentId);
-      if (!parent) break;
-      seen.add(parent.id);
-      root = parent;
-    }
+    const root = leadOf(s, { includeArchived: true });
     if (root.workRoute?.targets?.length) return 'chat:' + root.id;
     let taskId = root.taskId ?? s.taskId;
     const tasks = new Set();
@@ -632,17 +598,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.kind !== 'chat' || s.virtual) return s;
     const openQuestionRefs = s.openQuestionRefs ?? (s.openQuestionCount
       ? questionRefs(store.messages(s.id).filter(m => m.kind === 'question' && m.question && !m.question.answered && !m.question.answer)) : []);
-    const window = contextWindow(s);
-    const snapshot = cachedContextReport(s);
-    const policy = contextPolicy(s, snapshot);
-    const { profile: _profile, ...usage } = s.context ?? {};
     const ownership = { state: rt.get(s.id)?.cliHandoff ? 'handoff' : s.origin === 'cli' ? 'unknown' : 'harness',
       provider: s.launcherId ?? s.agent, externalSessionId: s.externalSessionId ?? null,
       workspaceId: s.workspaceId ?? null, cwd: s.cwd, lastSyncAt: s.cliSyncedAt ?? null };
     const wait = admission.waitReason(s.id);
-    return { ...s, ownership, ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), contextWindow: window && { ...window, nominal: window.limit, ...policy }, contextLimit: compatibleContextLimit(window),
-      ...(s.context ? { context: usage } : {}), contextMatchesWindow: matchingContextUsage(s),
-      contextGauge: sessionContextGauge(s, policy, snapshot),
+    return { ...s, ownership, ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s),
       openQuestionRefs, autonomy: autonomy(s), approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
       ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
         ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
@@ -689,10 +649,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return { wanted: s.model, model: null, required: true, missing: true, candidates: [], grade: 'review' };
     }
     const hasAssignments = Object.values(grades).some(Boolean) || Object.values(cfg.settings?.agents?.modelGradeFallbacks ?? {}).some(list => list?.length);
-    if (!explicit && constrainedModels(cfg) && (managed || grade || cfg.launcher === 'gigacode' && hasAssignments ||
+    // Routing the user's own chat through the projects folder does not make
+    // it a delegated worker. A fresh installation can use the CLI default here.
+    const useChatDefault = s.routingId && !s.parentId && s.role === 'coordinator' && !s.plan &&
+      !s.workflowVerifier && !s.targetRepair && !hasAssignments && !s.modelGrade && !s.model;
+    if (!explicit && constrainedModels(cfg) && (managed && !useChatDefault || grade || cfg.launcher === 'gigacode' && hasAssignments ||
         !s.model && cfg.settings?.agents?.modelGradeFallbacks?.default?.length)) {
       const byGrade = gradeChoices(cfg);
-      const key = s.modelGrade || (grade ? s.model : [...byGrade].find(([, list]) => catalogueHit(list, s.model))?.[0])
+      const key = s.modelGrade || coordinatorGrade(s, cfg, known) || (grade ? s.model : [...byGrade].find(([, list]) => catalogueHit(list, s.model))?.[0])
         || (s.role === 'reviewer' ? 'review' : 'default');
       const configured = byGrade.get(key) ?? [];
       const selected = s.model && !grade && catalogueHit(configured, s.model);
@@ -2708,12 +2672,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const compress = compressionCommand(s);
     const manual = compress ? s.queue.findIndex((it) => it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
     if (compressionPaused(s) && manual < 0 && !r.recoveringAcp && !recoveryReadOnly) return;
-    const window = contextWindow(s);
-    s.contextLimit = compatibleContextLimit(window);
-    const high = window?.precision === 'exact' && !window.stale && ['catalogue', 'context-command'].includes(window.source) && matchingContextUsage(s) &&
+    const { window, limit, matches, nativeAuto } = compactionContext(s);
+    s.contextLimit = limit;
+    const high = window?.precision === 'exact' && !window.stale && ['catalogue', 'context-command'].includes(window.source) && matches &&
       (!s.model || catalogueHit([s.cliModel], s.model)) &&
       s.context.tokens >= 0.85 * window.limit;
-    const nativeAuto = nativeContextPolicy(s)?.nativeAuto === true;
     const proactive = compress && high && !nativeAuto && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
     const previousQueue = s.queue.slice();
     const previousInvestigation = s.investigationOnly;
@@ -3408,162 +3371,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!res.detached) finishTurn(s, res);
   }
 
-  /** The model's context size: the model the CLI reported runs the chat; else, before the first word from the agent,
-   *  the one it starts on (the chat's choice or the configured default). */
-  function contextModel(s) { return s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null; }
-  function contextWindow(s) {
-    const model = contextModel(s);
-    if (!model) return null;
-    const models = catalog?.merged(s.agent) ?? [];
-    const ids = models.filter(e => e.available === true).map(e => e.id);
-    const actual = catalogueHit(ids, model) || model;
-    const match = catalogueHit(models.filter(e => e.available !== false).map(e => e.id), actual);
-    const listed = models.find(e => e.id === match);
-    const window = listed?.contextWindow ?? catalog?.fallbackWindow(s.agent);
-    return window ? { ...window, model: listed?.id ?? model } : null;
-  }
-  function compatibleContextLimit(window) {
-    return window && !window.stale && (window.precision === 'exact' || window.source === 'configured') ? window.limit : null;
-  }
-  function contextLimit(s) { return compatibleContextLimit(contextWindow(s)); }
-  function matchingContextUsage(s) {
-    return !!s.cliModel && s.context?.model === s.cliModel && !!s.context.profile && s.context.profile === catalog?.windowProfile(s.agent);
-  }
-
-  function contextReportScope(s, model, profile) {
-    const actor = config.agents[s.agent];
-    return {
-      identity: JSON.stringify([model, profile]),
-      state: JSON.stringify([followupScope(s), s.turnCount, s.context?.at, s.status, s.compression?.turn, s.compression?.state,
-        s.mcpStatus, s.mcpInclude, s.providerTools, s.allowedTools, s.grantsOnce, s.includeDirs, s.readOnly,
-        s.investigationOnly, s.workflow?.intent, s.role, s.acpRecovery?.state, s.interrupted?.reason,
-        actor?.mcpExclude, actor?.settings?.tools, actor?.settings?.mcpServers, config.agentMcpServers,
-        db.prefs?.allowedToolsByWorkspace?.[s.workspaceId], actor?.contextCommand]),
-    };
-  }
-
-  function cachedContextReport(s, detail) {
-    const records = contextReports.get(s.id);
-    if (!records) return { cached: null, stale: false };
-    const scope = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent));
-    const candidates = detail === undefined ? [...records.values()] : [records.get(detail)];
-    const sameModel = candidates.filter(item => item?.identity === scope.identity);
-    const cached = sameModel.filter(item => item.state === scope.state).sort((a, b) => b.at - a.at)[0] ?? null;
-    return { cached, stale: !!sameModel.length && (!cached || Date.now() - cached.at >= contextReportMaxAge) };
-  }
-
-  function nativePolicyKey(s) {
-    const profile = s.cliModel && catalog?.windowProfile(s.agent);
-    return profile ? JSON.stringify([s.cliModel.toLowerCase(), profile]) : null;
-  }
-
-  function nativeContextPolicy(s) {
-    const key = nativePolicyKey(s);
-    return key ? db.agentMeta[s.agent]?.nativeContextPolicies?.[key] ?? null : null;
-  }
-
-  function rememberNativeContextPolicy(s, report) {
-    const { effective, reserve, thresholds, nativeAuto, nativeAutoReported, displays, policyPrecision } = report;
-    if (effective == null && !nativeAutoReported && !Object.values(thresholds).some(value => value != null)) return;
-    const key = nativePolicyKey(s);
-    if (!key) return;
-    const actor = db.agentMeta[s.agent] ??= {};
-    const policies = new Map(Object.entries(actor.nativeContextPolicies ?? {}));
-    const previous = policies.get(key);
-    const effectiveChanged = effective != null && previous?.effective != null && effective !== previous.effective;
-    const next = {
-      effective: effective ?? previous?.effective ?? null,
-      reserve: reserve ?? (effectiveChanged ? null : previous?.reserve) ?? null,
-      thresholds: {
-        warn: thresholds.warn ?? (effectiveChanged ? null : previous?.thresholds?.warn) ?? null,
-        auto: thresholds.auto ?? (effectiveChanged || nativeAutoReported ? null : previous?.thresholds?.auto) ?? null,
-        hard: thresholds.hard ?? (effectiveChanged ? null : previous?.thresholds?.hard) ?? null,
-      },
-      nativeAuto: nativeAutoReported ? nativeAuto : previous?.nativeAuto ?? null,
-      displays: { ...(effectiveChanged ? {} : previous?.displays), ...displays },
-      policyScope: 'active', policyAt: Date.now(), policyStale: false, policyPrecision: policyPrecision ?? previous?.policyPrecision ?? null,
-    };
-    for (const [field, value] of Object.entries({ effective: next.effective, reserve: next.reserve, ...next.thresholds })) {
-      if (value == null || !displays[field] && value !== (previous?.thresholds?.[field] ?? previous?.[field])) delete next.displays[field];
-    }
-    policies.delete(key);
-    policies.set(key, next);
-    actor.nativeContextPolicies = Object.fromEntries([...policies].slice(-64));
-    store.save();
-  }
-
-  function contextPolicy(s, snapshot = cachedContextReport(s)) {
-    const native = nativeContextPolicy(s);
-    const report = !snapshot.stale ? snapshot.cached?.report : null;
-    if (native) return { ...native, tier: snapshot.cached?.source === 'cli-session' ? report?.tier ?? null : null };
-    if (!report) return {};
-    const { effective, reserve, thresholds, tier, policyPrecision, nativeAuto, displays } = report;
-    return { effective, reserve, thresholds, tier, policyScope: 'estimate', policyAt: snapshot.cached.at,
-      policyPrecision, policyStale: false, nativeAuto, displays };
-  }
-
-  function sessionContextGauge(s, policy = contextPolicy(s), snapshot = cachedContextReport(s)) {
-    const report = !snapshot.stale ? snapshot.cached?.report : null;
-    const active = snapshot.cached?.source === 'cli-session' && report && !report.startup;
-    const used = matchingContextUsage(s) ? s.context.tokens : active ? report.used : null;
-    const estimatedUsed = !active && report ? contextBreakdown(report, null).estimatedUsed : null;
-    return contextGauge({ used, estimatedUsed, policy });
-  }
-
-  function contextReport(s, detail) {
-    const model = contextModel(s);
-    const window = contextWindow(s);
-    const live = matchingContextUsage(s) ? s.context : null;
-    const { cached, stale } = cachedContextReport(s, detail);
-    const report = cached?.report;
-    const active = cached?.source === 'cli-session' && !report.startup;
-    const snapshot = cachedContextReport(s);
-    const policy = contextPolicy(s, snapshot);
-    const breakdown = report ? contextBreakdown(report, live?.tokens ?? (active ? report.used : null))
-      : { limit: window?.limit ?? null, used: live?.tokens ?? null, free: null, estimatedUsed: null, estimatedFree: null, items: [], partial: true, unaccounted: null };
-    if (active) Object.assign(breakdown, { estimatedUsed: null, estimatedFree: null, free: report.effective != null ? report.free : null });
-    return {
-      model, detail, source: cached?.source ?? (window ? 'catalogue' : null),
-      at: cached?.at ?? window?.at ?? null, stale: !!stale || !cached && !!window?.stale,
-      scope: active ? 'active' : report ? 'estimate' : 'unknown', precision: report?.precision ?? window?.precision ?? null,
-      nominal: report ? report.nominal : window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
-      nominalPrecision: report?.nominalPrecision ?? window?.precision ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
-      reserve: report?.reserve ?? policy.reserve ?? null, thresholds: report?.thresholds ?? policy.thresholds ?? { warn: null, auto: null, hard: null },
-      displays: report?.displays ?? policy.displays ?? {},
-      gauge: sessionContextGauge(s, policy, snapshot),
-      tier: report?.tier ?? null, usageAt: live?.at ?? (active && report.used != null ? cached.at : null),
-      ...breakdown,
-    };
-  }
-
-  function rememberContextReport(s, detail, scope, report, source) {
-    const records = contextReports.get(s.id) ?? new Map();
-    records.set(detail, { ...scope, at: Date.now(), report, source });
-    contextReports.delete(s.id);
-    contextReports.set(s.id, records);
-    while (contextReports.size > 128) contextReports.delete(contextReports.keys().next().value);
-  }
-
-  function captureNativeContext(s, r, res) {
-    const command = config.agents[s.agent]?.contextCommand ?? launchers[s.launcherId]?.defaults.contextCommand;
-    const item = r.lastItems?.length === 1 && r.lastItems[0];
-    const text = item?.text?.trim();
-    if (!command || item?.from !== 'user' || text !== command && text !== `${command} detail` ||
-        !s.cliModel || r.compressing || r.recoveringAcp || res.error || res.stopped || !res.sawResult ||
-        s.context?.turn === r.turn || r.cur?.tools?.size) return;
-    const textOutput = r.cur?.assistant?.text ?? store.messages(s.id).findLast(m => m.kind === 'assistant' && m.turn === r.turn)?.text;
-    const report = parseContextUsage(textOutput);
-    if (report?.model?.toLowerCase() !== s.cliModel.toLowerCase()) return;
-    const profile = catalog?.windowProfile(s.agent);
-    const detail = text === `${command} detail`;
-    rememberContextReport(s, detail, contextReportScope(s, s.cliModel, profile), report, 'cli-session');
-    if (command === '/context') rememberNativeContextPolicy(s, report);
-    if (report.nominal) catalog?.rememberWindow(s.agent, s.cliModel, {
-      limit: report.nominal, precision: report.nominalPrecision, detail,
-      effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
-    }, profile);
-  }
-
   async function measureContext(s, { refresh = false, detail = false } = {}) {
     if (s.kind !== 'chat' || s.virtual) fail(400, 'Окно контекста доступно только для обычного чата');
     if (!refresh) return contextReport(s, detail);
@@ -3575,18 +3382,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.running || r.closedEarly || s.turnClosing || s.stopping || s.waitingFor || s.acpRecovery || s.queue?.length || s.bgShells?.length ||
         liveBackgrounds(s.id).length || db.sessions.some(chat => chat.agent === s.agent && rt.get(chat.id)?.running))
       fail(409, 'Дождитесь завершения активного хода');
-    const model = contextModel(s);
-    if (!model) fail(409, 'CLI ещё не подтвердил модель чата');
-    const profile = catalog?.windowProfile(s.agent, true);
-    const ids = catalog?.known(s.agent);
-    const actual = ids?.size ? catalogueHit(ids, model) : s.cliModel;
-    if (!actual) fail(409, 'Модель не определена однозначно в каталоге');
-    const prompt = detail ? `${command.trim()} detail` : command;
-    const capability = JSON.stringify([profile, db.agentMeta[s.agent]?.version ?? null, prompt]);
-    const unavailable = 'Headless-команда подтверждает выполнение, но не возвращает чисел. Разбивку можно получить командой /context detail в CLI.';
-    if (db.contextProbeUnsupported?.[capability] > Date.now()) fail(502, unavailable);
-    const scope = contextReportScope(s, model, profile);
-    const key = JSON.stringify([s.id, scope.identity, scope.state, detail]);
+    const { key, prompt, actual, accept } = prepareMeasurement(s, detail, command);
     let active = contextProbes.get(s.agent);
     if (active && active.key !== key) fail(409, 'Замер для этого профиля уже выполняется');
     if (!active) {
@@ -3594,25 +3390,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       contextProbes.set(s.agent, active);
       active.task = (async () => {
         const output = await printPrompt(s, agentCfg, prompt, actual, active);
-        const report = parseContextUsage(output);
-        if (!report && /^Command executed successfully\.$/u.test(output.trim())) {
-          const current = Object.entries(db.contextProbeUnsupported ?? {}).filter(([, until]) => until > Date.now());
-          db.contextProbeUnsupported = Object.fromEntries([...current.slice(-127), [capability, Date.now() + 3600000]]);
-          store.save();
-          fail(502, unavailable);
-        }
-        if (!report?.model) fail(502, 'CLI не сообщил окно с именем модели');
-        const observed = ids?.size ? catalogueHit(ids, report.model) : report.model;
-        if (observed?.toLowerCase() !== actual.toLowerCase()) fail(409, 'CLI сообщил окно другой модели');
-        const latest = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent, true));
-        if (find(s.id) !== s || latest.identity !== scope.identity || latest.state !== scope.state)
-          fail(409, 'Модель, инструменты или контекст чата изменились во время замера');
-        if (report.nominal && !catalog?.rememberWindow(s.agent, actual, {
-          limit: report.nominal, precision: report.nominalPrecision, detail,
-          effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
-        }, profile)) fail(409, 'Профиль CLI изменился во время проверки окна');
-        rememberContextReport(s, detail, scope, report, 'cli-helper');
-        s.contextLimit = contextLimit(s);
+        accept(output);
         emit(s);
         return contextReport(s, detail);
       })().finally(() => {
@@ -4192,97 +3970,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.queue.length && (s.status !== 'stopped' || resumeAfterStop)) startTurn(s);
   }
 
-  // ---- terminals ----
-
-  /** Env an agent's interactive CLI needs (e.g. GigaCode's package identity); {} for plain shells. */
-  function agentEnv(s) {
-    const agentCfg = s.agent !== 'shell' && config.agents[s.agent];
-    if (!agentCfg) return {};
-    try {
-      return launchers[agentCfg.launcher]?.resolve(agentCfg).env || {};
-    } catch {
-      return {};
-    }
-  }
-
-  function spawnPty(s, pty, command = s.command) {
-    const r = runtime(s.id);
-    beginMcpAttempt(s, 'terminal');
-    const p = pty.spawn(config.shell.command, config.shell.args, {
-      name: 'xterm-256color',
-      cols: r.cols || 120,
-      rows: r.rows || 30,
-      cwd: s.cwd,
-      env: { ...mcpChildEnv(config, { ...process.env, ...utf8Locale(), ...agentEnv(s) }), ...harnessEnv(s) },
-    });
-    r.pty = p;
-    p.onData((data) => {
-      if (r.pty !== p) return; // killed or replaced
-      store.appendTermLog(s.id, data);
-      bus.send({ t: 'term', id: s.id, data });
-    });
-    p.onExit(({ exitCode }) => {
-      if (r.pty !== p) return;
-      r.pty = null;
-      revokeMcpAttempt(s, r);
-      const data = `\r\n[process exited with code ${exitCode}]\r\n`;
-      store.appendTermLog(s.id, data);
-      bus.send({ t: 'term', id: s.id, data });
-      if (find(s.id)) {
-        Object.assign(s, { status: 'exited', pid: null, lastActivityAt: Date.now() });
-        emit(s);
-      }
-    });
-    Object.assign(s, { status: 'idle', pid: p.pid, lastActivityAt: Date.now() });
-    emit(s);
-    if (command) p.write(`${command}\r`);
-  }
-
-  /** After a restart: a fresh shell in the same cwd; an agent CLI terminal resumes its conversation (continueArgs). */
-  async function respawnTerminal(s) {
-    try {
-      const pty = await loadPty();
-      const agentCfg = s.agent !== 'shell' && config.agents[s.agent];
-      const cont = agentCfg && (agentCfg.continueArgs ?? launchers[agentCfg.launcher]?.defaults.continueArgs);
-      let command = null; // a plain shell's initial command is not re-run (it may have side effects)
-      if (agentCfg) {
-        const exe = launchers[agentCfg.launcher]?.resolve(agentCfg);
-        command = exe ? shellLine([exe.file, ...exe.args, ...(cont || [])]) : null;
-      }
-      store.appendTermLog(s.id, '\r\n— перезапуск harness: новая сессия терминала —\r\n');
-      spawnPty(s, pty, command);
-    } catch (e) {
-      Object.assign(s, { status: 'exited', pid: null });
-      store.appendTermLog(s.id, `\r\n[harness restarted; the terminal could not be restarted: ${e.message}]\r\n`);
-      emit(s);
-    }
-  }
-
-  /** argv -> a command line for the configured shell (PowerShell needs `&` before a quoted path). */
-  function shellLine(argv) {
-    const shell = path.basename(config.shell.command).toLowerCase();
-    if (/^(pwsh|powershell)/.test(shell)) return `& ${argv.map((a) => `'${a.replace(/'/g, "''")}'`).join(' ')}`;
-    if (/^cmd(\.exe)?$/.test(shell)) return argv.map((a) => (/[\s&()^|<>]/.test(a) ? `"${a}"` : a)).join(' ');
-    return argv.map((a) => (/^[\w./=:-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(' ');
-  }
-
-  /** Interactive CLI of an agent (no -p): the launcher's resolved executable + identity env. */
-  function interactive(agentCfg, includeDirs = []) {
-    let exe;
-    try {
-      exe = launchers[agentCfg.launcher]?.resolve(agentCfg);
-    } catch (e) {
-      fail(400, e.message);
-    }
-    if (!exe) return { command: null, env: {} };
-    const flag = launchers[agentCfg.launcher]?.dirFlag;
-    return { command: shellLine([exe.file, ...exe.args, ...(flag ? includeDirs.flatMap((d) => [flag, d]) : [])]), env: exe.env || {} };
-  }
+  const { spawnPty, respawnTerminal, interactive } = createTerminals({
+    config, store, bus, runtime, emit,
+    openEnv(s) {
+      beginMcpAttempt(s, 'terminal');
+      return harnessEnv(s);
+    },
+    onExit: revokeMcpAttempt,
+  });
 
   /** The top-most ancestor still in the harness (not archived): the one that decides about a cut sub-agent. */
   function leadOf(s, { includeArchived = false } = {}) {
+    if (!s.parentId) return s;
+    const seen = new Set([s.id]);
     let x = s;
-    for (let p = x.parentId && find(x.parentId); p && (includeArchived || !p.archived); p = p.parentId && find(p.parentId)) x = p;
+    while (x.parentId && !seen.has(x.parentId)) {
+      const parent = find(x.parentId);
+      if (!parent || (!includeArchived && parent.archived)) break;
+      seen.add(parent.id);
+      x = parent;
+    }
     return x;
   }
   /** Interrupted sessions grouped under their leads: { lead, subs } (subs: interrupted descendants of the lead). */
@@ -4499,95 +4206,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return String(text).length > 300 ? `${String(text).slice(0, 300)}…` : String(text);
   };
 
-  const wtLists = new Map(); // repo path -> { at, list } (git worktree list, 30 s)
-  async function worktreesOf(repo, fresh = false) {
-    const hit = wtLists.get(repo);
-    if (!fresh && hit && Date.now() - hit.at < 30000) return hit.list;
-    const list = await git.worktrees(repo).catch(() => []);
-    wtLists.set(repo, { at: Date.now(), list });
-    return list;
-  }
-
-  /**
-   * The workspace a cwd belongs to: the git repository one of whose worktrees contains it (worktrees usually live
-   * outside the repo folder), else the deepest registered folder containing it (a projects folder is the last resort).
-   */
-  async function workspaceFor(cwd, fresh = false, retry = true) {
-    return (await placeFor(cwd, fresh, retry)).workspaceId;
-  }
-
-  /**
-   * Where a session lives for grouping: { workspaceId, worktreePath, system }. Anything under the harness's own data
-   * folder (login terminal, model discovery, default chat folders) is `system` and belongs to no project; otherwise the
-   * worktree whose root contains the cwd (longest prefix, a sub-folder included) and its repository; otherwise the
-   * deepest registered folder.
-   */
-  function sharedFolderPlacement(cwd) {
-    const root = db.workspaces.find(w => w.kind === 'root' && samePath(w.path, cwd));
-    return root && { workspaceId: root.id, worktreePath: null, system: false, branch: null };
-  }
-
-  function idlePlacement(cwd, selected) {
-    const system = ['chats', 'terms', 'runs'].some((d) => insidePath(path.join(store.dataDir, d), cwd));
-    if (system) return { workspaceId: null, worktreePath: null, system, branch: null };
-    const shared = sharedFolderPlacement(cwd);
-    if (shared) return shared;
-    const tree = git.localWorktree(cwd);
-    const folders = db.workspaces.filter((w) => !w.isGit && insidePath(w.path, cwd));
-    const folder = folders.sort((a, b) => b.path.length - a.path.length)[0];
-    if (!tree) return { workspaceId: folder?.id ?? null, worktreePath: null, system, branch: null };
-
-    const placement = { worktreePath: tree.root, worktreeKind: tree.linked ? 'linked' : 'main', system, branch: tree.branch };
-    const exact = db.workspaces.find((w) => w.isGit && samePath(w.path, tree.root));
-    if (exact && !tree.linked) return { workspaceId: exact.id, ...placement };
-
-    const mainPath = tree.linked && path.basename(tree.commonDir) === '.git' ? path.dirname(tree.commonDir) : null;
-    const mayOwnTree = (w) => {
-      if (!w?.isGit) return false;
-      const owner = git.localWorktree(w.path);
-      return owner && !owner.linked && samePath(owner.commonDir, tree.commonDir);
-    };
-    const main = mainPath && db.workspaces.find((w) => w.isGit && samePath(w.path, mainPath));
-    const cached = !main && tree.linked && db.workspaces.find((w) => wtLists.get(w.path)?.list.some((t) => samePath(t.path, tree.root)));
-    const owner = [selected, main, cached].find(mayOwnTree);
-    return { workspaceId: owner?.id ?? exact?.id ?? null, ...placement };
-  }
-
-  async function placeFor(cwd, fresh = false, retry = true, selected = null) {
-    // the harness's own folders (default chat folders, login terminal, model discovery, run files); a projects
-    // folder inside the data dir (the demo's <dataDir>/projects) is an ordinary place
-    if (['chats', 'terms', 'runs'].some((d) => insidePath(path.join(store.dataDir, d), cwd))) return { workspaceId: null, worktreePath: null, system: true };
-    const shared = sharedFolderPlacement(cwd);
-    if (shared) return shared;
-    // A chat opened from the sidebar already names its workspace. Confirm its location before scanning unrelated repos.
-    if (selected?.isGit) {
-      const exact = (await worktreesOf(selected.path)).find((wt) => samePath(wt.path, cwd));
-      if (exact) return { workspaceId: selected.id, worktreePath: exact.path, worktreeKind: exact.main ? 'main' : 'linked', system: false };
-    } else if (selected && samePath(selected.path, cwd)) {
-      // A normal projects folder has no enclosing .git directory (or .git file for a linked worktree).
-      let dir = cwd;
-      while (!fs.existsSync(path.join(dir, '.git'))) {
-        const parent = path.dirname(dir);
-        if (parent === dir) return { workspaceId: selected.id, worktreePath: null, system: false };
-        dir = parent;
-      }
-    }
-    let best = null;
-    // all repos at once: one git process each, never one after another (17 repos × a slow git on Windows = seconds)
-    const lists = await Promise.all(db.workspaces.filter((x) => x.isGit).map(async (w) => [w, await worktreesOf(w.path, fresh)]));
-    for (const [w, list] of lists) {
-      for (const t of list) {
-        if (insidePath(t.path, cwd) && (!best || t.path.length > best.path.length)) best = { id: w.id, path: t.path, main: t.main };
-      }
-    }
-    // a worktree created in the last 30 s is not in the cache yet — but a registered non-git folder (the projects folder,
-    // a plain folder) is never inside a worktree, so a chat there never pays for a fresh scan of every repo
-    const knownFolder = db.workspaces.some((w) => !w.isGit && samePath(w.path, cwd));
-    if (!best && !fresh && retry && !knownFolder) return placeFor(cwd, true);
-    if (best) return { workspaceId: best.id, worktreePath: best.path, worktreeKind: best.main ? 'main' : 'linked', system: false };
-    const folder = db.workspaces.filter((w) => insidePath(w.path, cwd)).sort((a, b) => b.path.length - a.path.length)[0];
-    return { workspaceId: folder?.id ?? null, worktreePath: null, system: false };
-  }
+  const { idlePlacement, placeFor, reresolveWorkspaces } = createSessionPlacement(store);
 
   const archiveTimer = setInterval(() => { api.autoArchive(); api.purge(); }, 3600000); // hourly; also once on startup (index.js)
   archiveTimer.unref?.();
@@ -4848,7 +4467,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const now = Date.now();
       const includeDirs = normalizeIncludeDirs(o.includeDirs, cwd, o.autoIncludeDirs !== true);
       const command = kind === 'terminal' ? o.command ?? (agentCfg ? interactive(agentCfg, includeDirs).command : null) : null;
-      const place = dormant ? idlePlacement(cwd, ws) : await placeFor(cwd, false, true, ws);
+      const place = dormant ? idlePlacement(cwd, ws) : await placeFor(cwd, { selected: ws });
       const s = {
         id,
         kind,
@@ -5995,34 +5614,7 @@ ${note.trim()}` : text });
       } finally { r.cliHandoff = false; r.continuing = false; emit(s); }
     },
 
-    /**
-     * Startup, one pass over the cached worktree lists: sessions saved before the repo-first rule that sit in a
-     * repository's worktree but are attached to a folder workspace merely containing it move to that repository.
-     */
-    async reresolveWorkspaces() {
-      let moved = 0;
-      for (const s of db.sessions.filter((x) => !x.virtual && x.cwd)) {
-        const cur = db.workspaces.find((w) => w.id === s.workspaceId);
-        const dormant = s.kind === 'chat' && s.role === 'solo' && s.status === 'idle' && !s.externalSessionId &&
-          s.settingsPath && !fs.existsSync(s.settingsPath);
-        const place = dormant ? idlePlacement(s.cwd, cur) : await placeFor(s.cwd, false, false);
-        // a repository found for the worktree wins; a session outside any worktree keeps the folder it had
-        const workspaceId = place.system ? null : place.worktreePath ? place.workspaceId : cur ? s.workspaceId : place.workspaceId;
-        if (s.workspaceId !== workspaceId || (s.worktreePath ?? null) !== place.worktreePath || (s.worktreeKind ?? null) !== (place.worktreeKind ?? null) || !!s.system !== place.system) {
-          Object.assign(s, { workspaceId, worktreePath: place.worktreePath, worktreeKind: place.worktreeKind ?? null, system: place.system });
-          moved++;
-        }
-      }
-      for (const v of db.sessions.filter((x) => x.virtual)) {
-        const p = find(v.parentId);
-        if (p) Object.assign(v, { workspaceId: p.workspaceId, worktreePath: p.worktreePath ?? null, worktreeKind: p.worktreeKind ?? null, system: !!p.system });
-      }
-      if (moved) {
-        store.save();
-        console.log(`[harness] ${moved} session(s) re-grouped (worktree / repository / harness system folder)`);
-      }
-      return moved;
-    },
+    reresolveWorkspaces,
 
     // ---- recovery after a restart ----
     /**
@@ -6207,10 +5799,6 @@ ${note.trim()}` : text });
     },
 
     /** Harness shutdown: agent turns keep running (re-attached on the next start); terminals are closed. */
-    /**
-     * Resolves once every killed terminal has really exited (at most 3 s): a process that exits while Windows is still
-     * closing a pseudo console hangs in its exit for good (ConPTY waits for its output to be read by nobody).
-     */
     async close() {
       closed = true; // nothing starts after this: a woken slot waiter or a retry timer would spawn an agent nobody follows
       for (const probe of contextProbes.values()) probe.cancel?.();
@@ -6229,16 +5817,7 @@ ${note.trim()}` : text });
         r.slotWake?.();
         r.handle?.detach();
         for (const h of r.bgHosts || []) h.detach?.(); // kept for background sub-agents: left running, like the turn's
-        const p = r.pty;
-        r.pty = null;
-        if (p) {
-          gone.push(new Promise((done) => {
-            const t = setTimeout(done, 3000);
-            t.unref?.();
-            try { p.onExit(() => { clearTimeout(t); done(); }); } catch { done(); }
-          }));
-        }
-        killPty(p);
+        if (r.pty) gone.push(closeTerminal(r));
       }
       await Promise.all(gone);
     },

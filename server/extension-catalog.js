@@ -3,28 +3,27 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
-import { cliReadsMcpFile, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { cliReadsMcpFile, describeSkillSources, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { credentialScope, loadSecrets, mcpConnectionState, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
 import { executionPolicy } from './orchestration-policy.js';
-import { samePath } from './workspace-paths.js';
+import { insidePath, samePath } from './workspace-paths.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
 import { locate } from './runner.js';
 import { taskSkillCatalog } from './sdd-workflows.js';
 
-const label = (value) => typeof value === 'string' ? redactHistory(value).replace(/\s+/g, ' ').trim().slice(0, 180) : undefined;
+const label = (value) => typeof value === 'string' ? redactHistory(value).replace(/https?:\/\/\S+/gi, '[ссылка]')
+  .replace(/\s+/g, ' ').trim().slice(0, 180) : undefined;
 const keyword = (value) => typeof value === 'string' && /^[\w.:\-]{1,100}$/.test(value) ? value : undefined;
-const within = (root, file) => {
-  const relative = path.relative(root, file);
-  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-};
 
 function sourceOf(file, configured, cwd, projectDirs) {
-  if (projectDirs.some((root) => within(root, file))) return 'project';
+  if (projectDirs.some((root) => insidePath(root, file) &&
+      /(?:^|[\\/])\.(?:gigacode|agents)[\\/](?:commands|skills)[\\/]/.test(path.relative(root, file)))) return 'project';
   if (typeof configured === 'string') {
-    try { if (within(fs.realpathSync(path.resolve(cwd ?? '.', expandHome(configured))), file)) return 'configured'; } catch {}
+    try { if ((cwd || path.isAbsolute(expandHome(configured))) &&
+      insidePath(fs.realpathSync(path.resolve(cwd ?? '.', expandHome(configured))), file)) return 'configured'; } catch {}
   }
-  if (within(os.homedir(), file)) return 'user';
+  if (insidePath(os.homedir(), file)) return 'user';
   return undefined;
 }
 
@@ -47,14 +46,18 @@ export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
   return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(profileMetadata);
 }
 
-export function extensionCatalog({ config, mcp, agentId, agentCfg, session, workerSession, cwd, projectDirs, workspaceId, tools }) {
+export function extensionCatalog({ config, mcp, agentId, agentCfg, session, workerSession, cwd, projectDirs = [], workspaceId, tools }) {
   const facilities = agentCfg.launcher === 'gigacode'
     ? gigacodeFacilities({ agentCfg, session, cwd, projectDirs, extensions: true }) : null;
-  const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs }).map(({ resource, metadata }) => ({
-    name: resource.name, file: resource.file, description: label(metadata?.description),
-    source: sourceOf(resource.file, agentCfg.skillsDir, cwd, projectDirs),
-    enabled: metadata?.enabled !== 'false' && metadata?.disabled !== 'true',
-  }));
+  const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs }, { refresh: !!tools.catalog }).map(({ resource, metadata }) => {
+    const alias = keyword(metadata?.name);
+    const off = Array.isArray(agentCfg.disabledSkills) && agentCfg.disabledSkills.some(name => name === resource.name || name === alias);
+    const disabled = metadata?.enabled?.toLowerCase() === 'false' || metadata?.disabled?.toLowerCase() === 'true';
+    return { name: resource.name, file: resource.file, description: label(metadata?.description),
+      source: sourceOf(resource.file, agentCfg.skillsDir, cwd, projectDirs),
+      enabled: !off && !disabled, reason: off ? 'Выключен в профиле CLI' : disabled ? 'Выключен в SKILL.md' : null };
+  });
+  if (facilities && tools.catalog && skills.length) describeSkillSources(skills, agentCfg, cwd, projectDirs);
   const cliCommands = facilities?.localCommands ?? [];
   const commands = [...cliCommands, ...(tools.catalog ?? []).filter(({ kind, name }) => kind === 'command' &&
     !cliCommands.some((item) => item.name === name)).map((item) => ({ ...item, source: sourceOf(item.file, agentCfg.commandsDir, cwd, projectDirs) }))];
@@ -161,7 +164,8 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, work
     const overridden = effective.has(name);
     const policy = scopePolicy(name, overridden ? 'overridden' : null);
     const matched = Object.values(defs).find((candidate) => candidate.agentName === name && identityMatches(candidate, def));
-    rows.push({ id: 'managed-agent:' + name, name, catalogScope: overridden ? 'overridden' : 'agent', source: 'managed-agent', enabled: def.enabled !== false,
+    rows.push({ id: 'managed-agent:' + name, name, catalogScope: overridden ? 'overridden' : 'agent',
+      source: Object.hasOwn(agentCfg.settings?.mcpServers ?? {}, name) ? 'agent' : 'managed-agent', enabled: def.enabled !== false,
       transport: def.url || def.httpUrl || /^(?:http|streamable-http|sse)$/i.test(def.transport ?? def.type) ? 'http' : def.command ? 'stdio' : null,
       ...policy, reason: explanation[policy.permissionReason] ?? null,
       ...(matched ? backend(matched) : {}) });

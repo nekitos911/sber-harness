@@ -80,15 +80,15 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
       </p>}
       <div className="wt-home-actions">
         <Button variant="primary" icon={next ? <MessageSquare /> : <MessageSquarePlus />} onClick={() => next ? openSession(next.id) : void newChat(where)}>
-          {next && waitsForMe(next) ? taskAttentionLabel(next) : next ? 'Продолжить работу' : 'Начать работу'}
+          {next && waitsForMe(next) ? taskAttentionLabel(next) : next ? 'Продолжить работу' : 'Новый чат'}
         </Button>
         <Button variant="ghost" icon={<GitCompareArrows />} onClick={() => showPanel('changes')}>
           Изменения{changed > 0 && <span className="count num">{changed}</span>}
         </Button>
+        <Button variant="ghost" icon={<FolderTree />} onClick={() => showPanel('files')}>Файлы</Button>
+        <Button variant="ghost" icon={<SquareTerminal />} onClick={() => void newTerminal(where)}>Терминал</Button>
         <MenuButton label="Действия с рабочей папкой" icon={<Ellipsis />} align="right" items={[
           ...(next ? [{ label: 'Начать новый чат', icon: <MessageSquarePlus />, onSelect: () => void newChat(where) }] : []),
-          { label: 'Показать файлы', icon: <FolderTree />, onSelect: () => showPanel('files') },
-          { label: 'Открыть терминал', icon: <SquareTerminal />, onSelect: () => void newTerminal(where) },
           ...(openOn ? [{ label: 'Открыть в проводнике', icon: <FolderOpen />, onSelect: () => openFolder(cwd) }] : []),
           { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(cwd, 'путь') },
         ]} />
@@ -114,7 +114,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
 
       {here.length > 0 && (
         <section className="wt-home-section">
-          <Disclosure summary={<h2>Сессии в дереве <span className="num">{here.length}</span></h2>}>
+          <Disclosure defaultOpen={here.length <= 5} summary={<h2>Чаты и терминалы <span className="num">{here.length}</span></h2>}>
             <ul>
               {here.map((s) => (
                 <li key={s.id}>
@@ -165,7 +165,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
       </section>
 
       {here.length === 0 && linked.length === 0 && elsewhere.length === 0 && (
-        <p className="muted wt-home-note">Здесь пока нет чатов и задач.</p>
+        <p className="muted wt-home-note">В этой ветке пока нет переписки.</p>
       )}
     </div>
   )

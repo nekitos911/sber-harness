@@ -1,10 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowUp, ChevronDown, ChevronUp, Clock, Compass, FileText, Hand, ListChecks, MessageCircleOff, MessagesSquare, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
-import { api, ApiError, apiBlobUrl, errorText, qs, tryApi } from '../../api'
+import { ArrowUp, Compass, FileText, Hand, ListChecks, MessageCircleOff, MessagesSquare, Pencil, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { openFile } from '../WorktreeMenu'
 import { PastedTextChip } from './PastedTextChip'
-import { clearDraftPastes, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, restorePasteDraft, saveDraftPaste, showPastes, uploadPaste, type PasteRef } from '../../lib/pastedText'
+import { clearDraftPastes, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, saveDraftPaste, uploadPaste, type PasteRef } from '../../lib/pastedText'
 import type { Session } from '../../types'
 import { IconButton, Select } from '../ui'
 import { isContextCompacting } from './contextCompaction'
@@ -13,14 +13,14 @@ import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeHint, modeShort, useSettings } from '../../lib/agents'
 import { attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
-import { deliver, deliveryCancelled, deliveryWaitLabel, readDelivery, type DeliveryMode } from '../../lib/outbox'
+import { deliver, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { basename } from '../../lib/format'
-import { useCountdown, useElapsed } from '../../lib/live'
 import { stopSession } from '../../lib/sessionActions'
 import { useActionJob } from '../../lib/jobs'
+import { QueueList } from './QueueList'
 
 /** A file attached to the message being written: its copy at the harness, and a preview for an image. */
 interface Att { path: string; name: string; image: boolean }
@@ -300,10 +300,11 @@ export function Composer({ session, active, force = false }: { session: Session;
   const modes = agentSettings?.approvalModes ?? agent?.approvalModes ?? (mode ? [mode] : [])
 
   return (
+    <>
+    <QueueList session={session} restore={restoreQueued} />
     <div className="composer"
       onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
       onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); void attach([...e.dataTransfer.files]) }}>
-      <QueueList session={session} restore={restoreQueued} />
       {(atts.length > 0 || pastes.length > 0) && (
         <div className="composer-atts" role="list" aria-label="Вложения">
           {pastes.map((clip) => (
@@ -338,7 +339,7 @@ export function Composer({ session, active, force = false }: { session: Session;
         data-followup={!!followup || undefined}
         aria-describedby={followup ? descriptionId : undefined}
         aria-keyshortcuts={followup ? 'Tab ArrowRight Escape' : undefined}
-        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : session.orchestrationPlan || session.role === 'coordinator' ? 'Уточнить общую задачу…' : session.plan || session.parentId ? 'Уточнить задачу исполнителя…' : running && !session.turnClosing ? 'Сообщение к текущей работе' : 'Задайте вопрос. @ добавит файл, / вызовет команду')}
+        placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : 'Задайте вопрос. @ — файлы, / — команды')}
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}
@@ -483,125 +484,6 @@ export function Composer({ session, active, force = false }: { session: Session;
       </div>
       {modeError && <div className="composer-policy" role="alert">{modeError}</div>}
     </div>
-  )
-}
-
-/** A message from another agent in the queue, in a line: who, and what (a report: «закончил — done»). */
-function agentLine(text: string, from: string) {
-  const m = /^\[harness\] Message from (.+?) \([^)]*\):\s*([\s\S]*)$/.exec(text)
-  if (!m) return <><span className="muted">{from === 'harness' ? 'от харнесса: ' : 'от агента: '}</span>{text.replace(/^\[harness\]\s*/, '')}</>
-  const first = m[2].trim().split('\n').find((l) => l.trim()) ?? ''
-  const done = /finished.*with status: (\w+)/.exec(first) || /^(?:Updated result|Result) \((\w+)\)/.exec(first)
-  const what = done ? `закончил: ${done[1]}` : first.replace(/^Question:\s*/, 'вопрос: ')
-  return <><strong>{m[1]}</strong><span className="muted">: {what}</span></>
-}
-
-/**
- * What waits for the agent, above the input: each queued message with «×» to take it back. When nothing runs (the
- * last turn failed before its process started) the queue would wait for the next message — «Отправить сейчас» sends it.
- */
-function QueueList({ session, restore }: { session: Session; restore: (body: string) => void }) {
-  const queue = session.queue ?? []
-  // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
-  const [open, setOpen] = useState<boolean | null>(null)
-  const resuming = useRef(false)
-  const [resumingUi, setResumingUi] = useState(false)
-  const [feedback, setFeedback] = useState('')
-  const cancelling = useRef(new Set<string>())
-  const oldest = queue.reduce((at, item) => Math.min(at, item.at), Infinity)
-  const age = useElapsed(oldest, Number.isFinite(oldest))
-  const retry = useCountdown(session.startRetryAt)
-  if (!queue.length) return null
-  const shown = open ?? queue.length <= 3
-  const running = session.status === 'running'
-  const interruptPending = queue.some(item => item.interruptTurn != null && item.interruptTurn === session.turnCount)
-  const compacting = isContextCompacting(session)
-  const wait = session.origin === 'cli' && session.externalSessionId ? 'cli_ownership' : session.acpRecovery ? 'recovery' : (session.interrupted?.reason === 'unknown_result' || session.startBlocked === 'reconciliation') ? 'review' : session.stopping ? 'stop' : session.waitingFor ??
-    (session.sandboxBlocked ? 'sandbox' : retry > 0 ? 'retry' : session.executionQueued ? 'admission' : session.startWait ? 'slot' :
-      compacting ? 'compression' : session.phase === 'starting' ? 'start' : running || session.turnClosing ? 'turn' : 'paused')
-  const waitLabel =
-    deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
-  const resume = async (interrupt = false, targetId?: string) => {
-    if (resuming.current) return
-    resuming.current = true
-    setResumingUi(true)
-    setFeedback('')
-    try {
-      const current = await api<Session>('POST', `/sessions/${session.id}/queue/send`,
-        { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
-      if (!current?.id) throw new Error('Состояние очереди не подтверждено.')
-      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
-      setFeedback(interrupt ? 'Запрос прерывания принят.' : 'Запрос возобновления принят.')
-    } catch (e) {
-      setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
-    } finally { resuming.current = false; setResumingUi(false) }
-  }
-  const take = async (id: string) => {
-    if (cancelling.current.has(id)) return false
-    cancelling.current.add(id)
-    const clientId = queue.find((item) => item.id === id)?.clientMessageId
-    setFeedback('')
-    try {
-      const current = await api<Session>('DELETE', `/sessions/${session.id}/queue/${id}`, undefined, { timeoutMs: 5000, allowDisconnected: true })
-      if (!current?.id) throw new Error('Отмена не подтверждена.')
-      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
-      return true
-    } catch (e) {
-      const observed = clientId ? await readDelivery(session.id, clientId).catch(() => null) : null
-      if (deliveryCancelled(observed)) return true
-      setFeedback(observed?.receipt?.state === 'completed' || observed?.receipt?.state === 'cli_activity'
-        ? 'Агент уже получил сообщение.' : errorText(e))
-      return false
-    } finally { cancelling.current.delete(id) }
-  }
-  // «Изменить»: out of the queue, back into the input (after what is typed there) to fix and send again
-  const edit = async (q: { id: string; text: string; displayText?: string }) => {
-    const draft = q.displayText ? await restorePasteDraft(session.id, q.displayText) : q.text
-    if (draft === undefined) { toast('Не удалось вернуть вставленный текст в черновик. Сообщение осталось в очереди', 'error'); return }
-    if (!(await take(q.id))) return
-    restore(draft)
-  }
-  return (
-    <section className="composer-queue" aria-label="Очередь сообщений">
-      <div className="cq-head">
-        <button type="button" className="cq-toggle" aria-expanded={shown} onClick={() => setOpen(!shown)}>
-          {shown ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
-          <span>В очереди: {queue.length} · {waitLabel}</span>
-        </button>
-        <span className="cq-age num" data-tip="Время ожидания самого раннего сообщения">{age < 60 ? `${age} с` : `${Math.floor(age / 60)} мин`}</span>
-        {wait === 'paused' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}>Возобновить очередь</button>}
-        {wait === 'sandbox' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}
-          data-tip="Передать после проверки настроек и результата предыдущего хода">Передать ожидающие сообщения</button>}
-        {wait === 'turn' && running && !session.turnClosing && !interruptPending && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume(true)}
-          data-tip="Завершить ход на безопасной границе и передать сообщения в новый ход с контекстом остановки">Прервать ход и передать очередь</button>}
-      </div>
-      {feedback && <p className="cq-feedback" role="status">{feedback}</p>}
-      {shown && <div className="cq-items" role="list">{queue.map((q) => (
-        <div key={q.id} className="cq-item" role="listitem">
-          <Clock aria-hidden />
-          <div className="cq-body">
-            <span className="cq-text" data-tip={q.from !== 'user' ? q.text.slice(0, 600) : undefined}>{q.from !== 'user' ? agentLine(q.text, q.from) : splitAttachments(q.displayText ? showPastes(q.displayText).text : q.text).text || 'Вложения'}</span>
-            {(q.cut || q.deliveryMode === 'steer') && <span className="cq-steer muted">{q.cut ?
-              wait === 'turn' ? 'Запрошена передача на безопасной границе' : 'Запрошено прерывание хода'
-                : wait === 'turn' && q.inBandTurn === session.turnCount ? 'Нет готового ответа инструмента Harness'
-                  : 'Приоритетное уточнение'}</span>}
-            {q.agentMessage?.priority === 'important' && <span className="cq-steer muted">Важное сообщение агента</span>}
-            {q.from === 'user' && q.deliveryMode === 'steer' && !q.cut && wait === 'turn' && running && !session.turnClosing &&
-              !interruptPending &&
-              <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume(true, q.id)}
-                aria-label={`Передать на безопасной границе «${(q.displayText ?? q.text).trim().split(/\r?\n/, 1)[0].slice(0, 100)}»`}
-                data-tip="Передать это уточнение вместе с ответом Harness или прервать ход после завершения текущего действия">
-                Передать на безопасной границе
-              </button>}
-          </div>
-          <span className="cq-actions">
-            {q.from === 'user' && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
-            <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Отменить до передачи" onClick={() => void take(q.id).then((cancelled) => {
-              if (cancelled) toast('Сообщение отменено до передачи', 'ok')
-            })}><X /></button>
-          </span>
-        </div>
-      ))}</div>}
-    </section>
+    </>
   )
 }

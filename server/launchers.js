@@ -49,10 +49,11 @@ import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
-import { CODE_ROOT } from './config.js';
+import { CODE_ROOT, expandHome } from './config.js';
 import { serverDefs, serversFromFile } from './mcp-client.js';
 import { atomicContentChanged, writeAtomic } from './store.js';
 import { locate, resolveCommand } from './runner.js';
+import { insidePath, samePath } from './workspace-paths.js';
 
 // ---------------------------------------------------------------------------------------------
 // Tolerant stream-json normalizer: the system/init · assistant · user · result style (GigaCode) and Gemini-CLI style.
@@ -249,32 +250,28 @@ function readSettings(file) {
     return {};
   }
 }
-const workspaceSettings = (cwd) => (cwd ? readSettings(path.join(cwd, '.gigacode', 'settings.json')) : {});
+function workspaceSettings(cwd) {
+  if (!cwd) return {};
+  try {
+    const file = fs.realpathSync.native(path.join(cwd, '.gigacode', 'settings.json'));
+    if (insidePath(fs.realpathSync.native(cwd), file) && fs.statSync(file).isFile()) return readSettings(file);
+  } catch { /* missing or inaccessible */ }
+  return {};
+}
 
 /** Describe optional facilities without starting a provider or disclosing hook commands, MCP URLs or credentials. */
 export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, projectDirs, extensions = false }) {
-  const project = projectSettingRoots(cwd).filter((dir) => !extensions || (projectDirs ?? []).some((scope) => {
-    const relative = path.relative(scope, dir);
-    return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-  }));
-  const projectLayer = (dir) => {
-    if (!extensions) return workspaceSettings(dir);
-    try {
-      const file = fs.realpathSync(path.join(dir, '.gigacode', 'settings.json'));
-      const relative = path.relative(dir, file);
-      if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return readSettings(file);
-    } catch {}
-    return {};
-  };
+  const project = projectSettingRoots(cwd).filter(dir => !extensions || !projectDirs ||
+    projectDirs.some(scope => insidePath(scope, dir)));
   const layers = [
     ['user', readSettings(agentCfg.userSettingsPath || userSettingsFile())],
-    ...[...project].reverse().map(dir => ['project', projectLayer(dir), dir]),
+    ...[...project].reverse().map(dir => ['project', workspaceSettings(dir), dir]),
     ['agent', agentCfg.settings ?? {}],
   ];
   const hooks = new Map();
-  let disabled = false;
+  let disabledBy = null;
   for (const [source, settings, scope] of layers) {
-    if (typeof settings.disableAllHooks === 'boolean') disabled = settings.disableAllHooks;
+    if (typeof settings.disableAllHooks === 'boolean') disabledBy = settings.disableAllHooks ? { source, scope } : null;
     for (const [event, handlers] of Object.entries(settings.hooks ?? {})) {
       if (/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(event) && Array.isArray(handlers) && handlers.length) {
         const id = (extensions && scope ? scope : source) + '/' + event;
@@ -282,13 +279,15 @@ export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, proj
       }
     }
   }
+  if (agentCfg.userHooks === false) disabledBy = { source: 'agent' };
   const observedCommands = session?.providerCommands;
   const commandNames = (observedCommands?.names ?? []).filter(name => typeof name === 'string' && /^\/?[\w.:-]{1,96}$/.test(name));
   return {
-    hooks: [...hooks.values()].map(hook => ({ ...hook, identity: 'unknown', state: disabled || agentCfg.userHooks === false ? 'disabled' : 'configured' })),
+    hooks: [...hooks.values()].map(hook => ({ ...hook, identity: 'unknown', state: disabledBy ? 'disabled' : 'configured',
+      ...(extensions && disabledBy && { disabledBy }) })),
     commands: observedCommands ? { turn: observedCommands.turn, names: commandNames } : null,
     localCommands: facilityNames(facilityDirs(agentCfg, cwd, 'commands', extensions ? project : undefined),
-      { nested: true, observed: commandNames, includeObservedOnly: false, includePath: extensions }),
+      { nested: true, observed: commandNames.map(name => name.replace(/^\//, '')), includeObservedOnly: false, includePath: extensions }),
     profiles: facilityNames(facilityDirs(agentCfg, cwd, 'agents', extensions ? project : undefined),
       { observed: session?.providerProfiles ?? [], includePath: extensions }),
     ...(extensions ? { mcpLayers: layers.filter(([source]) => source !== 'agent').map(([, settings]) => settings),
@@ -335,11 +334,11 @@ export function cliReadsMcpFile(config, agentCfg) {
 export function runMcpNames({ settingsPath, cwd, userSettingsPath } = {}) {
   const run = settingsPath ? readSettings(settingsPath) : {};
   const user = readSettings(userSettingsPath || userSettingsFile());
-  const project = projectSettingRoots(cwd).map(workspaceSettings);
-  const excluded = new Set([...(run.mcp?.excluded ?? [...listAt(user, 'mcp.excluded'), ...listAt(user, 'excludeMCPServers')]),
-    ...project.flatMap(settings => [...listAt(settings, 'mcp.excluded'), ...listAt(settings, 'excludeMCPServers')])]);
-  return [...new Set([...settingsMcpNames(user), ...project.flatMap(settingsMcpNames), ...settingsMcpNames(run)])]
-    .filter((n) => n === 'harness' || !excluded.has(n));
+  const layers = [user, ...projectSettingRoots(cwd).reverse().map(workspaceSettings), run];
+  const excluded = new Set([...(Array.isArray(run.mcp?.excluded) ? [] : mcpSettingExclusions(user)),
+    ...layers.slice(1).flatMap(mcpSettingExclusions)]);
+  return [...nativeMcpDefinitions(layers)].filter(([name, def]) => name === 'harness' ||
+    (def !== false && !excluded.has(name))).map(([name]) => name);
 }
 
 /** The person's own mcp.excluded (and the legacy top-level excludeMCPServers the CLI migrates into it). */
@@ -477,11 +476,7 @@ export function publicAgentMcp(def) {
   return { name: def.agentName, command: def.command, ...(def.args?.length ? { args: def.args } : {}) };
 }
 
-/** Resolve one actor, using only eligible provider declarations and public/explicit agent definitions.
- * Keep inherited CLI connections in their own settings layer; only injected definitions enter runServers. */
-export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile = false, definitions, inheritedSettings } = {}) {
-  const defs = definitions ?? serverDefs(config);
-  const layers = inheritedSettings ?? (agentCfg ? inheritedMcpSettings({ agentCfg, cwd }) : []);
+function nativeMcpDefinitions(layers) {
   const native = new Map();
   for (const settings of layers) {
     for (const name of settingsMcpNames(settings)) {
@@ -489,6 +484,14 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd, cliReadsFile 
       native.set(name, entry?.enabled === false ? false : entry ?? true);
     }
   }
+  return native;
+}
+
+/** Keep inherited CLI connections in their own settings layer; only injected definitions enter runServers. */
+export function resolveMcpAccess(config, { session, agentCfg, cwd = session?.cwd, cliReadsFile = false, definitions, inheritedSettings } = {}) {
+  const defs = definitions ?? serverDefs(config);
+  const layers = inheritedSettings ?? (agentCfg ? inheritedMcpSettings({ agentCfg, cwd }) : []);
+  const native = nativeMcpDefinitions(layers);
   if (cliReadsFile && !agentCfg) for (const name of Object.keys(serversFromFile(config).servers)) native.set(name, true);
   const hardDeny = new Set(managedMcpDeny(config, defs));
   const userDeny = new Set(mcpSettingExclusions(layers[0]));
@@ -756,13 +759,14 @@ const cliModel = (defaults, model) => (model && defaults.stripModelSuffix ? Stri
  * The walk above cwd stops at the repository root (the CLI's limit) and, outside a repository, at the user's home.
  */
 export function commandDirs(cwd, home = null, commandsDir = null) {
-  const explicit = commandsDir?.replace(/^~(?=[\\/]|$)/, os.homedir());
+  const explicit = commandsDir && (path.isAbsolute(expandHome(commandsDir)) ? expandHome(commandsDir)
+    : cwd && path.resolve(cwd, commandsDir));
   if (!home) return explicit ? [explicit] : [];
   const nested = [];
   // the CLI looks for a project's commands by an absolute cwd; a relative one keeps its own folder only
   for (let d = path.resolve(cwd); d && path.isAbsolute(cwd); d = path.dirname(d) === d ? null : path.dirname(d)) {
     nested.push(path.join(d, home, 'commands'));
-    if (home.startsWith('.') ? isGitRoot(d) : d === os.homedir()) break;
+    if (isGitRoot(d) || samePath(d, os.homedir())) break;
   }
   return [...nested, explicit, path.join(os.homedir(), home, 'commands')].filter(Boolean);
 }
@@ -782,19 +786,51 @@ function projectSettingRoots(cwd) {
 function facilityDirs(agentCfg, cwd, kind, roots) {
   const giga = agentCfg?.launcher === 'gigacode';
   const project = giga ? roots ?? projectSettingRoots(cwd) : [];
-  const custom = agentCfg?.[kind + 'Dir']?.replace(/^~(?=[\\/]|$)/, os.homedir());
+  const custom = expandHome(agentCfg?.[kind + 'Dir']);
+  const configured = !custom ? null : path.isAbsolute(custom) ? { dir: custom }
+    : cwd && { dir: path.resolve(cwd, custom), scope: project.at(-1) ?? cwd };
   return [
     ...project.map(scope => ({ source: 'project', scope, dir: path.join(scope, '.gigacode', kind) })),
-    ...(custom ? [{ source: 'configured', dir: custom }] : []),
+    ...(configured ? [{ source: 'configured', ...configured }] : []),
     ...(giga || !custom ? [{ source: 'user', dir: path.join(os.homedir(), '.gigacode', kind) }] : []),
   ];
 }
 
 function facilityDirectory({ dir, scope }) {
-  const real = fs.realpathSync(dir);
+  const real = fs.realpathSync.native(dir);
   if (!scope) return real;
-  const relative = path.relative(fs.realpathSync(scope), real);
-  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) ? real : null;
+  return insidePath(fs.realpathSync.native(scope), real) ? real : null;
+}
+
+/** Lower-priority copies for the settings screen. Selection stays with taskSkillCatalog. */
+export function describeSkillSources(skills, agentCfg, cwd, projectDirs) {
+  const project = projectSettingRoots(cwd).filter(dir => projectDirs.some(root => insidePath(root, dir)));
+  const locations = facilityDirs(agentCfg, cwd, 'skills', project).flatMap(location =>
+    location.source === 'configured' ? [location] : [location,
+      { ...location, dir: path.join(location.scope ?? os.homedir(), '.agents', 'skills') }]);
+  const byName = new Map(skills.map(skill => [skill.name, skill]));
+  const selected = new Set();
+  for (const location of locations) {
+    let dir, entries;
+    try {
+      dir = facilityDirectory(location);
+      if (!dir) continue;
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch { continue; }
+    for (const entry of entries) {
+      const skill = byName.get(entry.name);
+      if (!skill || !entry.isDirectory()) continue;
+      const file = path.join(dir, entry.name, 'SKILL.md');
+      if (samePath(skill.file, file)) {
+        if (!selected.has(skill)) Object.assign(skill, { source: location.source, scope: location.scope });
+        selected.add(skill);
+      } else if (selected.has(skill) && !skill.shadowed?.some(item => samePath(item.file, file))) {
+        try {
+          if (fs.lstatSync(file).isFile()) (skill.shadowed ??= []).push({ source: location.source, file });
+        } catch { /* not a skill */ }
+      }
+    }
+  }
 }
 
 function facilityNames(locations, { nested = false, observed = [], includeObservedOnly = true, includePath = false } = {}) {
@@ -818,8 +854,13 @@ function facilityNames(locations, { nested = false, observed = [], includeObserv
         const match = /^([\w.-]{1,64})\.md$/i.exec(entry.name);
         if (!entry.isFile() || !match) continue;
         const name = current.prefix + match[1];
-        if (!found.has(name)) found.set(name, { name, source: location.source, observed: observedNames.has(name),
-          ...(includePath ? { file: path.join(current.dir, entry.name) } : {}) });
+        const file = path.join(current.dir, entry.name);
+        const previous = found.get(name);
+        if (!previous) found.set(name, { name, source: location.source, observed: observedNames.has(name),
+          ...(includePath ? { file, scope: location.scope } : {}) });
+        else if (includePath && !samePath(previous.file, file) && !previous.shadowed?.some(item => samePath(item.file, file))) {
+          (previous.shadowed ??= []).push({ source: location.source, file });
+        }
       }
     }
   }
@@ -837,9 +878,8 @@ export function agentProfileText(agentCfg, cwd, name) {
     try {
       const root = facilityDirectory(location);
       if (!root) continue;
-      const file = fs.realpathSync(path.join(root, `${name}.md`));
-      if (path.dirname(file) !== root) continue;
-      if (fs.statSync(file).isFile()) return fs.readFileSync(file, 'utf8');
+      const file = path.join(root, `${name}.md`);
+      if (fs.lstatSync(file).isFile()) return fs.readFileSync(file, 'utf8');
     } catch { /* try the next scope */ }
   }
   return null;
@@ -911,7 +951,8 @@ function geminiFamily(id, defaults, resolve) {
     allowed: (ctx) => allowedList(defaults, ctx),
     /** what the CLI actually runs with this turn (session.effectiveApprovalMode) */
     effectiveMode: ({ session, agentCfg }) => cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode) || null,
-    expandCommand: (prompt, { cwd, agentCfg }) => expandCommand(prompt, { cwd, home: defaults.commandsHome ?? null, commandsDir: agentCfg.commandsDir ?? null }),
+    expandCommand: (prompt, { cwd, agentCfg }) => expandCommand(prompt, { cwd, home: defaults.commandsHome ?? null,
+      commandsDir: agentCfg.commandsDir ?? null, locations: id === 'gigacode' ? facilityDirs(agentCfg, cwd, 'commands') : undefined }),
     resolve: resolve || ((agentCfg) => ({ ...resolveCommand(agentCfg.command || defaults.command), env: {} })),
     buildArgs({ prompt, session, agentCfg, extraArgs = [] }) {
       const args = [...extraArgs]; // a one-off helper run's quickArgs (e.g. --safe-mode)
@@ -1012,16 +1053,23 @@ const claude = {
  * (!{…}, @{…}) the harness does not run.
  * → { name, file, text }
  */
-export function expandCommand(prompt, { cwd, home = null, commandsDir = null }) {
+export function expandCommand(prompt, { cwd, home = null, commandsDir = null, locations }) {
   const m = /^\/([\w.:-]+)(?=\s|$)/.exec(prompt);
   if (!m) return null;
   const name = m[1];
   const args = prompt.slice(m[0].length).trim();
-  const rel = `${name.split(':').join(path.sep)}.md`;
-  // the project's own command first, then the agent's folder: a commandsDir set in the settings must not hide it
-  const file = commandDirs(cwd, home, commandsDir).map((d) => path.join(d, rel)).find((f) => fs.existsSync(f));
-  if (!file) return null;
-  return expandCommandBody(name, file, fs.readFileSync(file, 'utf8'), args, prompt);
+  const parts = name.split(':');
+  if (parts.some(part => !part || part === '.' || part === '..')) return null;
+  for (const location of locations ?? commandDirs(cwd, home, commandsDir).map(dir => ({ dir }))) {
+    try {
+      const root = facilityDirectory(location);
+      if (!root) continue;
+      const file = path.join(root, parts.join(path.sep) + '.md');
+      if (!fs.lstatSync(file).isFile() || !samePath(file, fs.realpathSync.native(file))) continue;
+      return expandCommandBody(name, file, fs.readFileSync(file, 'utf8'), args, prompt);
+    } catch { /* try the next scope */ }
+  }
+  return null;
 }
 
 function expandCommandBody(name, file, contents, args, prompt) {
@@ -1099,7 +1147,7 @@ const gigacodeLauncher = () => {
     commandsHome: '.gigacode',
   }, (cfg) => resolveGigacode(cfg));
   // a family launcher already has env/envKeys of its own: these replace them
-  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpFollowupMinTurns: 2,
+  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup,
     acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
   const mcpRevision = base.mcpRevision;
   own.mcpRevision = (ctx) => JSON.stringify([mcpRevision(ctx), !!ctx.nativeHookScope]);

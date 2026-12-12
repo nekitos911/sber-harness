@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useLayoutEffect, useId, useRef, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 import { Button, IconButton } from './controls'
 
@@ -29,11 +29,12 @@ export function Modal({ title, submitLabel, cancelLabel = 'Отмена', extraA
   const titleId = useId()
   const locked = busy && lockWhileBusy
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const d = ref.current
     d?.showModal()
     if (focusSubmit) d?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
-    else d?.querySelector<HTMLElement>('[data-initial-focus]')?.focus()
+    else (d?.querySelector<HTMLElement>('[data-initial-focus]:enabled')
+      ?? d?.querySelector<HTMLElement>('input:enabled:not([type="hidden"]), textarea:enabled, select:enabled, button[role="combobox"]:enabled'))?.focus()
     return () => d?.close()
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 

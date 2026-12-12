@@ -40,39 +40,39 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
     try { el.showPopover() } catch { /* already shown or unsupported: stays inline */ }
     const place = () => {
       const r = a.getBoundingClientRect()
-      if (matchWidth) el.style.minWidth = `${r.width}px`
-      const w = el.offsetWidth
-      const h = el.offsetHeight
       const vw = window.innerWidth
       const vh = window.innerHeight
-      if (placement === 'right-start') { // submenus: beside the item, flipped left when there is no room
-        const left = r.right + w + MARGIN <= vw ? r.right - 2 : Math.max(MARGIN, r.left - w + 2)
-        el.style.left = `${left}px`
-        el.style.top = `${Math.max(MARGIN, Math.min(r.top - 4, vh - h - MARGIN))}px`
-        return
-      }
-      // The wanted side when the content fits there, else the roomier one; never over the trigger: too tall → scrolls.
-      const full = Math.max(h, el.scrollHeight)
+      if (matchWidth) el.style.minWidth = `${Math.min(r.width, vw - 2 * MARGIN)}px`
+      const beside = placement === 'right-start'
       const above = r.top - GAP - MARGIN
       const below = vh - r.bottom - GAP - MARGIN
       const wantTop = placement.startsWith('top')
-      const side = wantTop ? (full <= above || above >= below ? 'top' : 'bottom') : (full <= below || below >= above ? 'bottom' : 'top')
-      const room = Math.max(0, side === 'top' ? above : below)
-      const tall = full > room
-      el.style.maxHeight = tall ? `${room}px` : ''
-      el.style.overflowY = tall ? 'auto' : ''
-      const hh = Math.min(full, room)
-      let left = placement.endsWith('end') ? r.right - w : r.left
-      left = Math.min(Math.max(MARGIN, left), vw - w - MARGIN)
-      el.style.top = `${side === 'top' ? r.top - GAP - hh : r.bottom + GAP}px`
-      el.style.left = `${left}px`
-      el.dataset.side = side
+      const preferred = wantTop ? above : below
+      const other = wantTop ? below : above
+      const full = Math.max(el.offsetHeight, el.scrollHeight)
+      const flipped = preferred < full && preferred < other
+      const top = flipped ? !wantTop : wantTop
+      const room = beside ? vh - 2 * MARGIN : Math.max(0, top ? above : below)
+      el.style.maxHeight = `${room}px`
+      el.style.setProperty('--list-room', `${Math.max(0, room - 8)}px`)
+      const w = el.offsetWidth
+      const h = el.offsetHeight
+      let x = placement.endsWith('end') ? r.right - w : r.left
+      let y = top ? r.top - GAP - h : r.bottom + GAP
+      if (beside) {
+        x = r.right + w - 2 <= vw - MARGIN ? r.right - 2 : r.left - w + 2
+        y = r.top - 4
+      }
+      el.style.left = `${Math.max(MARGIN, Math.min(x, vw - w - MARGIN))}px`
+      el.style.top = `${Math.max(MARGIN, Math.min(y, vh - h - MARGIN))}px`
+      el.dataset.side = beside ? (x < r.left ? 'left' : 'right') : top ? 'top' : 'bottom'
     }
     place()
-    const target = initialFocus?.current ?? el.querySelector<HTMLElement>('input, [role="option"], [role="menuitem"], button, [tabindex="0"]')
+    const target = initialFocus?.current ?? el.querySelector<HTMLElement>('input:enabled, button:enabled, [tabindex="0"]')
     target?.focus({ preventScroll: true })
     const ro = new ResizeObserver(place)
     ro.observe(el)
+    ro.observe(a)
     window.addEventListener('resize', place)
     window.addEventListener('scroll', place, true)
     return () => {
@@ -88,12 +88,13 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node
       if (ref.current?.contains(t) || anchor.current?.contains(t)) return
-      if ((t as Element).closest?.('.popover')) return // a nested popover (submenu, select inside a popover)
       close.current()
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      const all = document.querySelectorAll('.popover')
+      const modal = (e.target as Element).closest?.('dialog')
+      if (modal !== ref.current?.closest('dialog')) return
+      const all = (modal ?? document).querySelectorAll('.popover')
       if (all.length && all[all.length - 1] !== ref.current) return // only the innermost popover closes
       e.preventDefault()
       e.stopPropagation() // an Esc for the popover must not also close the dialog or drawer under it
@@ -117,7 +118,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', mat
       <div ref={ref} popover="manual" role={role} aria-label={label} className={`popover ${className ?? ''}`} style={style} data-placement={placement} onClick={(e) => e.stopPropagation()}>
         <ErrorBoundary area="это меню">{children}</ErrorBoundary>
       </div>,
-      anchor.current?.closest('dialog') ?? document.body,
+      anchor.current?.closest('.popover, dialog') ?? document.body,
     )
   )
 }

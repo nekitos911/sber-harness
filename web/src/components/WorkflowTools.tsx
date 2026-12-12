@@ -10,12 +10,12 @@ import { IconButton, Popover } from './ui'
 type Stage = NonNullable<NonNullable<Session['nativeWorkflow']>['missingResource']>
 const names: Record<Stage, string> = {
   explore: 'Исследование', propose: 'Новая спецификация', continue: 'Следующий артефакт', update: 'Обновление SDD',
-  apply: 'Реализация', verify: 'Проверка реализации',
+  apply: 'Реализация', validate: 'Валидация спецификации', verify: 'Проверка реализации',
 }
 type Resource = { kind: 'skill' | 'command'; name: string; file: string; stage?: string }
 const operations: Record<string, string> = {
   explore: 'Исследование', propose: 'Предложение', new: 'Новое изменение', continue: 'Следующий артефакт',
-  ff: 'Подготовка комплекта', update: 'Обновление', apply: 'Реализация', verify: 'Проверка', sync: 'Синхронизация',
+  ff: 'Подготовка комплекта', update: 'Обновление', apply: 'Реализация', validate: 'Валидация спецификации', verify: 'Проверка реализации', sync: 'Синхронизация',
   archive: 'Архивация', 'bulk-archive': 'Групповая архивация', onboard: 'Знакомство с OpenSpec',
 }
 const order = Object.keys(operations)
@@ -105,9 +105,11 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
   const catalog = result?.catalog ?? []
   const reported = result?.facilities?.commands?.names.filter(name => /^\/?(?:opsx|openspec)[:-]/i.test(name)) ?? []
   const stages = Object.keys(names) as Stage[]
+  const suffix: Record<Stage, string> = { explore: 'explore', propose: 'propose', continue: 'continue-change', update: 'update-change',
+    apply: 'apply-change', validate: 'validate-change', verify: 'verify-change' }
   const found = stages.filter(stage => result?.resources?.[stage]).length
   const loaded = useStore(st => st.loaded)
-  const harnessLabel = skill === 'installed' ? 'установлен' : skill === 'missing' ? 'нет навыка' : skill === 'different' ? 'другая версия' : 'нет данных'
+  const harnessLabel = skill === 'installed' ? 'установлен' : skill === 'missing' ? 'нет навыка оркестрации' : skill === 'different' ? 'другая версия' : 'нет данных'
   const opsxLabel = result ? catalog.length ? found + '/' + stages.length : reported.length ? 'сообщено CLI' : 'не найден'
     : error ? 'ошибка проверки' : canCheck ? 'проверяем…' : 'нет данных'
   const pending = connected && (!loaded || (agent && !skill && !result && canCheck && !error && meta === undefined))
@@ -117,7 +119,7 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
   const warning = connected && (skill === 'missing' || skill === 'different' || result && !catalog.length && !reported.length)
   return <>
     <button type="button" ref={anchor} className="sb-mcp sb-skills" data-bad={warning || undefined}
-      aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки Harness и OPSX: ' + description}
+      aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки и команды: ' + description}
       title={description}
       onClick={() => setOpen(v => !v)}>
       {common ? <>
@@ -129,19 +131,24 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
         <span className="sb-skills-detail">OPSX {opsxLabel}</span>
       </>}
     </button>
-    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки Harness и OPSX" className="sb-mcp-pop sb-skills-pop">
-      <div className="sb-mcp-head"><strong>Навыки Harness и OPSX</strong>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-start" label="Навыки и команды" className="sb-mcp-pop sb-skills-pop">
+      <div className="sb-mcp-head"><strong>Навыки и команды</strong>
         <IconButton label="Закрыть" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} /></div>
       {!connected ? <p role="status">Нет связи с Harness.</p> : !agent ? <p role="status">В этой области нет профиля GigaCode.</p> : <>
         <HarnessSkillInstall id={agent} />
         <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
           <div className="sb-workflow-tools-head"><strong>OpenSpec (OPSX)</strong>
             <IconButton label="Проверить навыки и команды снова" icon={<RefreshCw />} onClick={refresh} /></div>
-          {result && <p className="spec-catalog-scope">{result.scopeLabel} · этапов с найденными файлами: {found} из {stages.length}</p>}
+          {result && <p className="spec-catalog-scope">{result.scopeLabel}</p>}
           {!canCheck ? <p role="status">Проверка OPSX недоступна на этом сервере.</p>
             : error ? <p role="alert">{error}</p> : !result ? <p role="status">Проверяем файлы…</p>
-            : catalog.length ? <Catalog catalog={catalog} /> : <p>Файлы навыков и команд OPSX не найдены.</p>}
-          {result && found < stages.length && <p className="muted">Нет файлов для этапов: {stages.filter(stage => !result.resources[stage]).map(stage => names[stage]).join(', ')}.</p>}
+            : catalog.length ? <Catalog catalog={catalog} /> : !reported.length && <p>OPSX не найден.</p>}
+          {result && found < stages.length && <details className="missing-opsx">
+            <summary>Не найдены · {stages.length - found}</summary>
+            {stages.filter(stage => !result.resources[stage]).map(stage => <div key={stage}>
+              <span>{names[stage]}</span><code>/opsx-{stage}</code><code>openspec-{suffix[stage]}</code>
+            </div>)}
+          </details>}
           {missing && result && !result.resources[missing] && <p className="field-warn">Для текущей задачи требуется «{names[missing]}».</p>}
           {reported.length > 0 && <details><summary>Команды, о которых сообщил CLI ({reported.length})</summary>
             <ul className="workflow-catalog">{reported.map(name => <li key={name}><code>/{name.replace(/^\//, '')}</code></li>)}</ul></details>}

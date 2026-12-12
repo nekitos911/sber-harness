@@ -9,7 +9,7 @@ import {
 } from '@dnd-kit/core'
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { CloudOff, Columns3, Eye, EyeOff, ListFilter, Plus, RefreshCw, Search } from 'lucide-react'
+import { CloudOff, Columns3, GripVertical, ListFilter, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { api, errorText } from '../api'
 import { getState, openTask, setState, toast, upsert, useFeature, useStore } from '../store'
 import { COLUMNS, statusLabel } from '../lib/format'
@@ -19,7 +19,7 @@ import { TaskCard, type BoardCtx } from '../components/board/TaskCard'
 import { batchOwners } from '../lib/taskBatch'
 import { BatchHandoff } from '../components/board/BatchHandoff'
 import { TaskPage } from '../components/board/TaskPage'
-import { Button, Popover, RefreshButton, Segmented, Select } from '../components/ui'
+import { Button, Checkbox, Popover, RefreshButton, Segmented, Select } from '../components/ui'
 import { TaskList } from '../components/board/TaskList'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { useVisibleRefresh } from '../lib/useVisibleRefresh'
@@ -66,7 +66,8 @@ export function BoardView() {
   // «Список · Доска»: the list by default (hand tasks to the agent), the kanban for those who want it
   const [layout, setLayoutState] = useState<'list' | 'board'>(() => loadDraft<'list' | 'board'>('board:layout') ?? 'list')
   const setLayout = (v: 'list' | 'board') => { setLayoutState(v); saveDraft('board:layout', v === 'list' ? null : v) }
-  const [repo, setRepoState] = useState(() => loadDraft<string>('board:repo') ?? '')
+  const [savedRepo, setRepoState] = useState(() => loadDraft<string>('board:repo') ?? '')
+  const repo = workspaces.some(w => w.id === savedRepo) ? savedRepo : ''
   const setRepo = (value: string) => { setRepoState(value); saveDraft('board:repo', value || null) }
   const [showHidden, setShowHiddenState] = useState(() => !!loadDraft<boolean>('board:showHidden'))
   const setShowHidden = (value: boolean) => { setShowHiddenState(value); saveDraft('board:showHidden', value || null) }
@@ -79,7 +80,20 @@ export function BoardView() {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const filtersRef = useRef<HTMLButtonElement>(null)
   const importRef = useRef<HTMLButtonElement>(null)
-  const [creating, setCreating] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const createRef = useRef<HTMLButtonElement>(null)
+  const returnTo = useRef<HTMLElement | null>(null)
+  const wasOpen = useRef(!!openId)
+  useEffect(() => {
+    if (wasOpen.current && !openId) {
+      const target = returnTo.current
+      if (target?.isConnected) target.focus()
+      else searchRef.current?.focus()
+      returnTo.current = null
+    }
+    wasOpen.current = !!openId
+  }, [openId])
+  const [creating, setCreating] = useState<TaskStatus | null>(null)
   const [reworkDrop, setReworkDrop] = useState<{ id: string; beforeId: string | null; afterId: string | null } | null>(null)
   const dropAnchor = useRef<HTMLElement | null>(null)
   const [manualSync, setSyncing] = useState(false)
@@ -241,25 +255,24 @@ export function BoardView() {
 
   if (!loaded) return <div className="board-view"><div className="board-loading"><Skeleton rows={8} label="Загрузка задач…" /></div></div>
 
-  // Below 1280 px the filters fold into one «Фильтры» menu.
+  const resetFilters = () => {
+    setQuery('')
+    setRepo('')
+    setShowHidden(false)
+    setAllStatuses(false)
+    filterMine(false)
+  }
+  const activeFilters = Number(!!repo) + Number(hiddenStatuses && allStatuses) + Number(showHidden)
   const filters = (
     <>
-      {workspaces.length > 1 && (
+      {(workspaces.length > 1 || repo) && (
         <Select label="Фильтр по репозиторию" value={repo} onChange={setRepo} options={[{ value: '', label: 'Все репозитории' }, ...workspaces.map((w) => ({ value: w.id, label: w.name }))]} />
       )}
-      {hiddenStatuses && (
-        <button type="button" className="btn btn-ghost" aria-pressed={allStatuses} onClick={() => setAllStatuses(!allStatuses)} data-tip="Показать статусы вне рабочего процесса (бэклог, готово)">
-          <Columns3 />
-          Все статусы
-        </button>
-      )}
-      <button type="button" className="btn btn-ghost" aria-pressed={showHidden} onClick={() => setShowHidden(!showHidden)} data-tip="Скрытые с доски задачи">
-        {showHidden ? <Eye /> : <EyeOff />}
-        Скрытые
-      </button>
+      {hiddenStatuses && <Checkbox checked={allStatuses} onChange={setAllStatuses}>Все статусы</Checkbox>}
+      <Checkbox checked={showHidden} onChange={setShowHidden}>Показать скрытые задачи</Checkbox>
+      <Button size="sm" variant="ghost" disabled={!activeFilters && !query && !onlyMine} onClick={resetFilters}>Сбросить фильтры и поиск</Button>
     </>
   )
-  const activeFilters = Number(!!repo) + Number(!!hiddenStatuses && allStatuses) + Number(showHidden)
   const listIds = lanes.flatMap((c) => shown[c.status] ?? [])
   if (sort === 'priority') {
     const rank = { high: 0, medium: 1, low: 2 }
@@ -272,35 +285,38 @@ export function BoardView() {
 
   return (
     <>
-    <div className="board-view" inert={!!openId}>
+    <div className="board-view" inert={!!openId} onClickCapture={e => {
+      const row = (e.target as Element).closest('.card, .task-row')
+      if (row) returnTo.current = row.querySelector('.card-title, .task-row-main')
+    }}>
       <header className="view-head board-head">
         <h1>Задачи</h1>
-        <span className="count">{onlyMine ? mine : tasks.length}</span>
+        <span className="count" role="status" aria-atomic="true"><span className="sr-only">Показано задач </span>{listIds.length === tasks.length ? tasks.length : `${listIds.length} из ${tasks.length}`}</span>
         <div className="board-head-actions">
           {batchOn && <Button size="sm" disabled={!listIds.length} onClick={() => setBatchOpen(true)}>Выбрать задачи</Button>}
-          <Button size="sm" variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>
-        {importOn && (
-          <>
-            <button ref={importRef} type="button" className="btn" aria-expanded={importOpen} onClick={() => setImportOpen(!importOpen)} data-tip="Добавить задачу из трекера по ключу или ссылке">
-              <Plus />
-              По ключу
-            </button>
-            <ImportPopover anchor={importRef} open={importOpen} onClose={() => setImportOpen(false)} onImported={openTask} />
-          </>
-        )}
-          <div className="board-refresh">
-            {syncEnabled && !!tracker.tasksCheckedAt && <span className="muted num">проверено {ago(tracker.tasksCheckedAt, now)}</span>}
-            {syncEnabled && <RefreshButton compact busy={syncing} onClick={sync} tip="Синхронизировать задачи с трекером" />}
-          </div>
+          <Button ref={createRef} size="sm" variant="primary" icon={<Plus />} aria-expanded={!!creating} onClick={() => setCreating(layout === 'board' ? lanes[0].status : 'todo')}>Новая задача</Button>
+          {importOn && (
+            <>
+              <button ref={importRef} type="button" className="btn btn-sm" aria-expanded={importOpen} onClick={() => setImportOpen(!importOpen)} data-tip="Добавить задачу из трекера по ключу или ссылке">
+                <Plus />
+                По ключу
+              </button>
+              <ImportPopover anchor={importRef} open={importOpen} onClose={() => setImportOpen(false)} onImported={id => { returnTo.current = importRef.current; openTask(id) }} />
+            </>
+          )}
+          {syncEnabled && <div className="board-refresh">
+            {!!tracker.tasksCheckedAt && <span className="muted num">проверено {ago(tracker.tasksCheckedAt, now)}</span>}
+            <RefreshButton compact busy={syncing} onClick={sync} tip="Синхронизировать задачи с трекером" />
+          </div>}
         </div>
       </header>
       <div className="task-scope-bar">
         <div className="search task-board-search">
           <Search aria-hidden />
-          <input className="input" type="search" placeholder="Поиск задач" aria-label="Поиск задач" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input ref={searchRef} className="input" type="search" placeholder="Поиск задач" aria-label="Поиск задач" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <>
-            <button ref={filtersRef} type="button" className="btn btn-ghost" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
+            <button ref={filtersRef} type="button" className="btn btn-sm btn-ghost" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
               <ListFilter />
               Фильтры{activeFilters > 0 && <span className="count">{activeFilters}</span>}
             </button>
@@ -310,8 +326,8 @@ export function BoardView() {
         </>
         <Segmented size="sm" label="Вид" value={layout} onChange={setLayout}
           options={[{ value: 'list', label: 'Список' }, { value: 'board', label: 'Доска' }]} />
-        <Segmented size="sm" label="Назначение в трекере" value={onlyMine ? 'mine' : 'all'} onChange={(v) => filterMine(v === 'mine')}
-          options={[{ value: 'all', label: 'Все задачи' }, { value: 'mine', label: 'На мне в трекере' }]} />
+        {(syncEnabled || mine > 0 || onlyMine) && <Segmented size="sm" label="Назначение в трекере" value={onlyMine ? 'mine' : 'all'} onChange={(v) => filterMine(v === 'mine')}
+          options={[{ value: 'all', label: 'Все задачи' }, { value: 'mine', label: 'На мне в трекере' }]} />}
         {layout === 'list' && <Select size="sm" label="Порядок задач" value={sort} onChange={(value) => { setSort(value); saveDraft('board:sort', value === 'order' ? null : value) }}
           options={[{ value: 'order', label: 'В порядке доски' }, { value: 'priority', label: 'По приоритету' }]} />}
       </div>
@@ -327,37 +343,28 @@ export function BoardView() {
       )}
 
       <div className="board-area">
-      {(tasks.length === 0 || (onlyMine && mine === 0)) && creating ? (
-        <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />
-      ) : onlyMine && mine === 0 ? (
-        <div className="board-empty">
-          <Columns3 aria-hidden />
-          <h2>Нет подтверждённых назначений</h2>
-          <p>Показаны только задачи, которые трекер подтвердил как назначенные вам.</p>
-          {syncEnabled && <Button variant="primary" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
-        </div>
-      ) : tasks.length === 0 && (
-        <div className="board-empty">
+      {creating && <QuickAdd status={creating} repo={repo} onDone={() => { setCreating(null); createRef.current?.focus() }} />}
+      {!tasks.length ? (
+        !creating && <div className="board-empty">
           <Columns3 aria-hidden />
           <h2>Задач пока нет</h2>
           <p>{syncEnabled ? 'Загрузите задачи, назначенные вам в трекере.' : 'Создайте задачу, чтобы передать её агенту.'}</p>
           {syncEnabled
             ? <Button variant="primary" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Синхронизировать с трекером</Button>
-            : <Button variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>Новая задача</Button>}
+            : <Button variant="primary" icon={<Plus />} onClick={() => setCreating(layout === 'board' ? lanes[0].status : 'todo')}>Новая задача</Button>}
         </div>
-      )}
-      {!tasks.length || (onlyMine && mine === 0) ? null : layout === 'list' ? (
-        <>
-          {creating && <QuickAdd status="todo" repo={repo} onDone={() => setCreating(false)} />}
-          {listIds.length > 0 ? <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} owners={ctx.owners} onOpen={openTask} /> : (
-            <div className="board-empty">
-              <Search aria-hidden />
-              <h2>Ничего не найдено</h2>
-              <p>{query.trim() ? `Нет задач по запросу «${query.trim()}».` : 'Текущие фильтры скрывают все задачи.'}</p>
-              <Button size="sm" onClick={() => { setQuery(''); setRepo(''); setShowHidden(false); setAllStatuses(true); filterMine(false) }}>Показать все задачи</Button>
-            </div>
-          )}
-        </>
+      ) : !listIds.length ? (
+        <div className="board-empty">
+          <Search aria-hidden />
+          <h2>{onlyMine && !mine ? 'Нет назначенных вам задач' : 'Ничего не найдено'}</h2>
+          <p>{query.trim() ? `Нет задач по запросу «${query.trim()}» с текущими фильтрами.` : 'Текущие фильтры скрывают все задачи.'}</p>
+          {query.trim() || repo || onlyMine
+            ? <Button size="sm" onClick={() => { resetFilters(); searchRef.current?.focus() }}>Сбросить фильтры и поиск</Button>
+            : <Button size="sm" onClick={() => { setShowHidden(true); setAllStatuses(hiddenStatuses); searchRef.current?.focus() }}>Показать все задачи</Button>}
+          {onlyMine && !mine && syncEnabled && <Button size="sm" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
+        </div>
+      ) : layout === 'list' ? (
+        <TaskList ids={listIds} byId={byId} sessions={ctx.sessions} owners={ctx.owners} onOpen={openTask} />
       ) : (
       <DndContext
         sensors={sensors}
@@ -372,8 +379,8 @@ export function BoardView() {
         }}
       >
         <div className="board">
-          {lanes.map((c, i) => (
-            <Column key={c.status} create={creating && i === 0} onCreateShown={() => setCreating(false)} status={c.status} label={c.label} ids={shown[c.status]} ctx={ctx} repo={repo} dragging={!!drag} muted={c.muted}
+          {lanes.map((c) => (
+            <Column key={c.status} status={c.status} label={c.label} ids={shown[c.status]} ctx={ctx} repo={repo} dragging={!!drag} muted={c.muted}
               tip={columnTip(c.trackerStatuses.length ? c.trackerStatuses : Object.entries(settings?.integrations?.tasks?.statusMap ?? {}).filter(([, v]) => v === c.status).map(([k]) => k), !!board?.moveSyncsTracker)} />
           ))}
         </div>
@@ -425,7 +432,7 @@ function ImportPopover({ anchor, open, onClose, onImported }: { anchor: RefObjec
           onChange={(e) => { setRef(e.target.value); setError(null) }} aria-invalid={!!error} />
         <Button type="submit" variant="primary" size="sm" busy={busy} disabled={!ref.trim()}>Добавить</Button>
       </form>
-      {error && <p className="field-error">{error}</p>}
+      {error && <p className="field-error" role="alert">{error}</p>}
     </Popover>
   )
 }
@@ -435,10 +442,10 @@ function columnTip(from: string[], syncs: boolean) {
   return `Колонка доски.${from.length ? ` Статусы трекера: ${from.join(', ')}.` : ''}\n${syncs ? 'Перенос карточки переводит задачу и в трекере.' : 'Перенос карточки не меняет статус в трекере.'}`
 }
 
-function Column({ status, label, ids, ctx, repo, dragging, tip, muted, create, onCreateShown }: { status: TaskStatus; label: string; ids: string[]; ctx: BoardCtx; repo: string; dragging: boolean; tip: string; muted?: boolean; create?: boolean; onCreateShown?: () => void }) {
+function Column({ status, label, ids, ctx, repo, dragging, tip, muted }: { status: TaskStatus; label: string; ids: string[]; ctx: BoardCtx; repo: string; dragging: boolean; tip: string; muted?: boolean }) {
   const { setNodeRef, isOver } = useDroppable({ id: COL_PREFIX + status })
   const [adding, setAdding] = useState(false)
-  useEffect(() => { if (create) { setAdding(true); onCreateShown?.() } }, [create, onCreateShown])
+  const addRef = useRef<HTMLButtonElement>(null)
 
   return (
     <section className="col" aria-labelledby={`col-${status}`} data-over={isOver} data-muted={muted || undefined}>
@@ -446,11 +453,11 @@ function Column({ status, label, ids, ctx, repo, dragging, tip, muted, create, o
         <span className="col-mark" data-s={status} aria-hidden />
         <h2 id={`col-${status}`} data-tip={tip}>{label}</h2>
         <span className="col-count num">{ids.length}</span>
-        <button type="button" className="icon-btn icon-btn-sm" aria-label={`Добавить задачу в «${label}»`} data-tip="Добавить задачу" onClick={() => setAdding(true)}>
+        <button ref={addRef} type="button" aria-expanded={adding} className="icon-btn icon-btn-sm" aria-label={`Добавить задачу в «${label}»`} data-tip="Добавить задачу" onClick={() => setAdding(true)}>
           <Plus />
         </button>
       </header>
-      {adding && <QuickAdd status={status} repo={repo} onDone={() => setAdding(false)} />}
+      {adding && <QuickAdd status={status} repo={repo} onDone={() => { setAdding(false); addRef.current?.focus() }} />}
       <SortableContext id={status} items={ids} strategy={verticalListSortingStrategy}>
         <div ref={setNodeRef} className="col-body">
           {ids.map((id) => {
@@ -465,7 +472,7 @@ function Column({ status, label, ids, ctx, repo, dragging, tip, muted, create, o
 }
 
 const SortableCard = memo(function SortableCard({ task, ctx }: { task: Task; ctx: BoardCtx }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: task.id })
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: task.id })
   const style: CSSProperties = { transform: CSS.Translate.toString(transform), transition }
   return (
     <article
@@ -476,13 +483,21 @@ const SortableCard = memo(function SortableCard({ task, ctx }: { task: Task; ctx
       data-placeholder={isDragging}
       data-status={task.status}
       data-hidden={task.hidden}
-      {...attributes}
-      aria-roledescription="задача"
+      onPointerDown={e => {
+        if (e.pointerType !== 'touch') listeners?.onPointerDown?.(e)
+      }}
       aria-label={`${task.id}: ${task.title}`}
-      {...listeners}
       onClick={() => ctx.onOpen(task.id)}
     >
-      <TaskCard task={task} ctx={ctx} />
+      <TaskCard task={task} ctx={ctx} handle={
+        <button ref={setActivatorNodeRef} type="button" className="icon-btn icon-btn-sm card-grip"
+          {...attributes} {...listeners} aria-label={`Переместить задачу ${task.externalId ?? task.id}`}
+          data-tip="Переместить задачу (пробел, затем стрелки)"
+          onPointerDown={e => { e.stopPropagation(); listeners?.onPointerDown?.(e) }}
+          onClick={e => e.stopPropagation()}>
+          <GripVertical aria-hidden />
+        </button>
+      } />
     </article>
   )
 })
@@ -494,7 +509,7 @@ function QuickAdd({ status, repo, onDone }: { status: TaskStatus; repo: string; 
   const busy = !!job && !job.error
   const composing = useRef(false)
   const submit = () => {
-    if (!title.trim() || composing.current) return
+    if (job || !title.trim() || composing.current) return
     return runAction(actionKey, 'Создаём задачу', async () => {
       const t = await api<Task>('POST', '/tasks', { title: title.trim(), status, workspaceId: repo || undefined }, { timeoutMs: 30000 })
       setState((s) => ({ tasks: upsert(s.tasks, t) }))
@@ -503,7 +518,9 @@ function QuickAdd({ status, repo, onDone }: { status: TaskStatus; repo: string; 
     }, { inline: true, confirmOutcome: true })
   }
   return (
-    <form className="quick-add" onSubmit={(e) => { e.preventDefault(); void submit() }}>
+    <form className="quick-add" onKeyDown={(e) => {
+      if (e.key === 'Escape' && !busy && !e.nativeEvent.isComposing) { e.stopPropagation(); onDone() }
+    }} onSubmit={(e) => { e.preventDefault(); void submit() }}>
       <input
         className="input"
         autoFocus
@@ -514,13 +531,12 @@ function QuickAdd({ status, repo, onDone }: { status: TaskStatus; repo: string; 
         onChange={(e) => setTitle(e.target.value)}
         onCompositionStart={() => { composing.current = true }}
         onCompositionEnd={() => { composing.current = false }}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape' && !busy && !e.nativeEvent.isComposing) onDone()
-        }}
       />
       <Button type="submit" size="sm" busy={busy} disabled={!title.trim() || !!job?.error}>
         {busy ? 'Создаём…' : job?.error ? 'Проверьте результат' : 'Создать задачу'}
       </Button>
+      {job?.error && <span role="alert" className="field-error">{job.error}</span>}
+      <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить создание задачи" disabled={busy} onClick={onDone}><X /></button>
     </form>
   )
 }

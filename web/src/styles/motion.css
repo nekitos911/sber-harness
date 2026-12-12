@@ -1,0 +1,13 @@
+/* Explicit user choice applies to portals, overlays, SVG and the main window. */
+:root[data-motion="smooth"] :is(.spinner, .st[data-s="running"]) { animation-timing-function: linear; }
+:root[data-motion="economy"] :is(.dialog, .popover, .drawer, .toast, .tooltip, .chat [data-enter]) { animation-timing-function: steps(4, end); }
+:root[data-motion="economy"] :is(.skeleton span, .st[data-s="starting"]) { animation-timing-function: steps(6, end); }
+:root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after, :root[data-motion="off"] *::backdrop {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+:root[data-motion="off"] :is(.step-text, .tool-run-text) {
+  background-image: none !important;
+  -webkit-text-fill-color: currentColor !important;
+}

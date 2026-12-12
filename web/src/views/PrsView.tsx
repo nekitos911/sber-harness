@@ -107,7 +107,7 @@ function WorktreePrs() {
         <div className="empty">
           <GitPullRequest className="empty-icon" aria-hidden />
           <h2>PR пока нет</h2>
-          <p>PR появляется здесь, когда вы создаёте его из панели «Изменения» рабочего дерева или из карточки задачи, либо когда он уже открыт для ветки задачи.</p>
+          <p>Откройте проект и создайте PR на вкладке Git или в карточке задачи.</p>
         </div>
       ) : (
         <div className="prs-list">

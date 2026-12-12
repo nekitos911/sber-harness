@@ -1,0 +1,41 @@
+.statusbar .token-trigger { flex: none; gap: 4px; min-width: var(--h-ctl-sm); min-height: var(--h-ctl-sm); justify-content: center; }
+.token-trigger svg { width: 14px; height: 14px; }
+.token-trigger strong { font-weight: 500; }
+.statusbar .token-trigger[data-warning] { color: var(--ink); font-weight: 600; }
+.token-trigger[data-warning] svg, .token-pop [data-warning] { color: var(--full-access); font-weight: 600; }
+@media (max-width: 860px) { .token-trigger span { display: none; } }
+@media (max-width: 540px) { .token-trigger strong { display: none; } }
+
+.popover.sb-mcp-pop.token-pop {
+  --output: var(--ink-4);
+  width: min(342px, calc(100vw - 20px)); max-height: min(680px, calc(100vh - 60px));
+  padding: 14px 16px; border-radius: 9px; gap: 0; font-size: 13px;
+}
+
+.token-pop .sb-mcp-head { padding: 0; font-size: 14px; }
+.token-pop small { display: block; font-size: 12px; color: var(--ink-3); line-height: 1.45; }
+.token-total { padding-block: 10px 6px; }
+.token-number { display: flex; justify-content: space-between; align-items: baseline; color: var(--ink-2); }
+.token-total p { color: var(--ink-2); max-width: 35ch; }
+.token-total strong { color: var(--ink); font-size: 21px; letter-spacing: -.025em; font-weight: 600; line-height: 1.15; }
+.token-track { display: block; height: 6px; background: var(--rule-strong); border-radius: 8px; overflow: hidden; }
+.token-track i { display: block; height: 100%; background: var(--signal); border-radius: inherit; }
+.token-split { margin-block: 8px; height: 4px; background: var(--output); }
+.token-legend, .token-legend span { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: var(--ink-2); }
+.token-legend { justify-content: space-between; margin-block: 8px; }
+.token-legend b { color: var(--ink); font-weight: 550; }
+.token-legend span::before { content: ''; width: 7px; height: 7px; background: var(--signal); border-radius: 3px; }
+.token-legend span + span::before { background: var(--output); }
+.token-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 12px; padding-block: 6px; }
+.token-pop summary svg { width: 16px; height: 16px; color: var(--ink-3); }
+.token-row .num { text-align: end; }
+.token-pop summary { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; cursor: pointer; min-height: 32px; }
+.token-pop summary::-webkit-details-marker { display: none; }
+.token-pop summary:hover { color: var(--signal); }
+.token-pop summary span { margin-inline-start: auto; }
+.token-pop details:not([open]) summary svg:last-of-type { transform: rotate(-90deg); }
+.token-projects, .token-settings { border-top: 1px solid var(--rule-strong); margin-top: 6px; padding-top: 6px; }
+.token-settings { margin-bottom: -6px; }
+.token-limit { display: flex; gap: 6px; flex-wrap: wrap; padding-block: 8px; align-items: center; }
+.token-limit label { flex-basis: 100%; }
+.token-limit input { flex: 1 1 96px; min-width: 90px; }

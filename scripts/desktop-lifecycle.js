@@ -177,7 +177,11 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     handle('cancel-drain', () => command('cancel-drain'));
     let outcome, approved, pending, timeout, sequence = 0;
     const clearPrompt = () => { clearTimeout(timeout); pending = undefined; };
-    const closeWith = action => {
+    const closeWith = (action, remember = false) => {
+      if (remember === true) {
+        try { save({ ...prefs, close: action }); }
+        catch (e) { clearPrompt(); error(e); return; }
+      }
       clearPrompt();
       approved = action;
       win.close();
@@ -206,9 +210,9 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
       if (reply.action === 'cancel') { clearPrompt(); return; }
       if (pending.phase === 'stop') {
         if (reply.action === 'options') prompt('ask');
-        else if (reply.action === 'confirm-stop') closeWith('stop');
+        else if (reply.action === 'confirm-stop') closeWith('stop', reply.remember);
       } else if (reply.action === 'stop') prompt('stop');
-      else if (['background', 'tray', 'drain'].includes(reply.action)) closeWith(reply.action);
+      else if (['background', 'tray', 'drain'].includes(reply.action)) closeWith(reply.action, reply.remember);
     });
     contents.on('render-process-gone', clearPrompt);
     contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) clearPrompt(); });

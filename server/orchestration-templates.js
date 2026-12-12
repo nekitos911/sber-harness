@@ -1,0 +1,139 @@
+import { samePath } from './workspace-paths.js';
+import path from 'node:path';
+import * as git from './git.js';
+import { launchers } from './launchers.js';
+import { managedDelivery } from './tasks.js';
+import { nativeTemplate } from './task-intent.js';
+import { fail, truncateBytes, render } from './orchestration-common.js';
+
+const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // agents without a task command (/full-task)
+
+const REPORT_RE = /^Worker report \((?:done|failed)\): ([\s\S]*)$/;
+const TASK_VARS = ['{taskUrl}', '{key}', '{id}', '{description}'];
+
+export function createTaskTemplates({ config, tasks, sessions, db, projectSettings, gitCfg, findWs }) {
+  const lastSummary = (task) => {
+    for (let i = task.log.length - 1; i >= 0; i--) {
+      const e = task.log[i];
+      if ((e.type === 'agent_done' || e.type === 'agent_failed') && e.data?.summary) return e.data.summary;
+      const m = !e.type && e.text.match(REPORT_RE); // entries written before typed logs
+      if (m) return m[1];
+    }
+    return null;
+  };
+
+  function promptTemplate(agent) {
+    const cfg = config.agents[agent];
+    const tpl = nativeTemplate(cfg?.taskPromptTemplate ?? config.tasks?.promptTemplate) || '{key}: {title}\n\n{description}\n\nСсылка: {taskUrl}{notes}';
+    if (!TASK_VARS.some((v) => tpl.includes(v))) {
+      fail(400, `ошибка настроек: в шаблоне промпта задачи для «${agent}» нет ни одной из переменных ${TASK_VARS.join(' ')} — агент начал бы без задачи`);
+    }
+    return tpl;
+  }
+
+  function taskPrompt(task, s, { notes = '', exactRef } = {}) {
+    const vars = promptVars(task, s, notes.trim() ? ` ${notes.trim()}` : '');
+    if (exactRef) vars.taskUrl = vars.url = exactRef;
+    return render(promptTemplate(s.agent), vars);
+  }
+
+  /** «Доработка» prompt: agents.<id>.reworkPromptTemplate ({notes} = the user's text as is). */
+  function reworkPrompt(task, s, notes) {
+    return render(reworkTemplate(s.agent), promptVars(task, s, notes.trim()));
+  }
+
+  /** The agent's effective «Доработка» template: its config (e.g. a person's /full-task), its launcher's default, generic. */
+  function reworkTemplate(agent) {
+    const a = config.agents[agent];
+    return nativeTemplate(a?.reworkPromptTemplate) || launchers[a?.launcher]?.defaults.reworkPromptTemplate || GENERIC_REWORK;
+  }
+
+  /** Presets for the «Доработка» popover: the effective default first. */
+  const reworkPresets = (agent) => [...new Set([reworkTemplate(agent), ...(config.agents[agent]?.reworkPromptPresets || []), GENERIC_REWORK])];
+
+  function promptVars(task, s, notes) {
+    const agentCfg = config.agents[s.agent] || {};
+    const ws = findWs(s.workspaceId);
+    return {
+      key: tasks.key(task),
+      id: task.id,
+      title: task.title,
+      description: task.description,
+      url: task.externalUrl || '',
+      taskUrl: task.externalUrl || tasks.key(task), // local tasks have no URL; the key still identifies them
+      targets: task.targets.join(', '),
+      branch: s.branch || task.branch || '',
+      repo: ws?.name || path.basename(s.cwd),
+      notes,
+      runId: s.id,
+      registryDir: sessions.registryDir(s.id),
+      settingsPath: s.settingsPath || '',
+      approvalMode: s.approvalMode || agentCfg.approvalMode || '',
+    };
+  }
+
+  // ---- commit / PR prefill ----
+
+  async function gitSuggest(cwd) {
+    if (typeof cwd !== 'string' || !cwd) fail(400, 'нужен cwd');
+    const dir = path.resolve(cwd);
+    const st = await git.status(dir, config.git.excludeFromCommit);
+    const work = st.files.filter((f) => !f.service); // git.excludeFromCommit: never suggested
+    const g = gitCfg();
+    let task = null;
+    let portRec = null;
+    for (const t of db.tasks) {
+      portRec = t.ports.findLast((p) => p.cwd && samePath(p.cwd, dir));
+      if (portRec) {
+        task = t;
+        break;
+      }
+    }
+    task ||= db.sessions
+      .filter((s) => s.taskId && samePath(s.cwd, dir))
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .map((s) => tasks.find(s.taskId))
+      .find(Boolean) || null;
+    task ||= db.tasks.find((t) => (t.worktrees || []).some((w) => samePath(w.path, dir))) || null;
+    const mainPath = !task && (await git.worktrees(dir).catch(() => []))[0]?.path;
+    if (!task && st.branch) {
+      const inRepo = (t) => !!mainPath && !!findWs(t.workspaceId) && samePath(findWs(t.workspaceId).path, mainPath);
+      const hasKey = (t) => new RegExp(`(^|[^A-Za-z0-9])${tasks.key(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9])`, 'i').test(st.branch);
+      const cands = db.tasks.filter((t) => t.branch === st.branch || hasKey(t));
+      task = cands.find((t) => inRepo(t) && t.branch === st.branch) ?? cands.find(inRepo) ?? cands.find((t) => t.branch === st.branch) ?? cands[0] ?? null;
+    }
+    const workspace = mainPath && db.workspaces.find((item) => item.isGit && samePath(item.path, mainPath));
+    const base = portRec?.target ?? task?.targets[0] ?? projectSettings?.baseFor(workspace?.id) ?? g.defaultBase;
+    const key = task ? tasks.key(task) : null;
+    const fallback = st.branch && st.branch !== base ? st.branch : work[0] ? `Update ${work[0].path}` : 'Update';
+    const title = (tpl) => (task ? render(tpl, { key, id: task.id, title: task.title, branch: st.branch || '', target: base }) : fallback);
+    const summary = task ? lastSummary(task) : null;
+    const files = work.map((f) => `- ${f.path}`).join('\n');
+    const baseRef = (await git.refExists(dir, base)) ? base : `origin/${base}`;
+    const commits = await git.onelines(dir, `${baseRef}..HEAD`);
+    const desc = task?.description?.trim();
+    const limits = config.integrations?.pr?.limits || {}; // the code host's byte limits (sourcecontrol: 100 / 512)
+    return {
+      taskId: task?.id ?? null,
+      key,
+      branch: st.branch,
+      ...(task && managedDelivery(task) ? { head: await git.resolveCommit(dir, 'HEAD') } : {}),
+      base,
+      // no task key: empty (the agent writes the message, /api/git/generate) — never the branch name and a file list
+      commit: task ? { title: title(g.commitTitleTemplate), body: [summary, files].filter(Boolean).join('\n\n') } : { title: '', body: '' },
+      pr: {
+        title: truncateBytes(title(g.prTitleTemplate), limits.titleBytes),
+        body: truncateBytes([
+          desc && (desc.length > 600 ? `${desc.slice(0, 600)}...` : desc),
+          task?.externalUrl,
+          `Target: ${base}`,
+          summary && `Summary: ${summary}`,
+          commits.length && `Commits:\n${commits.map((l) => `- ${l}`).join('\n')}`,
+        ].filter(Boolean).join('\n\n'), limits.bodyBytes),
+        base,
+      },
+    };
+  }
+
+  return { promptTemplate, taskPrompt, reworkPrompt, reworkTemplate, reworkPresets, gitSuggest };
+}

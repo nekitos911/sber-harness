@@ -4,11 +4,13 @@ import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
 import { GRADES, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
-import { catalogModel, compactModelName, pickerModels } from '../../lib/models'
+import { catalogModel, compactModelName, pickerModels, pickerSelection } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
 import { ModelLoadDot } from './ModelLoadDot'
 import { modelLoad } from '../../lib/modelLoad'
+import { useNow } from '../../lib/useNow'
+import '../model-context.css'
 
 interface Props {
   agentId: string
@@ -37,6 +39,7 @@ interface Props {
  */
 export function ModelPicker({ agentId, value, current: live, onChange, variant = 'inline', label, placement = 'top-end', allowDefault = true, emptyText = 'Модель не определена', disabled, openKey }: Props) {
   const [open, setOpen] = useState(false)
+  const now = useNow()
   useEffect(() => {
     if (!openKey) return
     const on = (e: Event) => { if ((e as CustomEvent<string>).detail === openKey) setOpen(true) }
@@ -58,7 +61,6 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   // what the chat really runs: the CLI reported it. Guessing from the settings would name a model the chat may not run.
   const providerDefault = agent?.defaultModel?.trim()
   const nextDefault = providerDefault && catalogModel(providerDefault, catalog)?.available !== false ? providerDefault : fallback
-  const defaultModel = live?.trim() && catalogModel(live, catalog)?.available !== false ? live.trim() : nextDefault
 
   const pick = (id: string | null) => {
     setOpen(false)
@@ -67,6 +69,8 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   }
 
   const items = useMemo<ComboItem[]>(() => {
+    if (!open) return []
+    const observedAt = Math.max(now, Date.now())
     const gradeOf = (id: string) => GRADES.filter((g) => catalogModel(grades[g], catalog)?.id === id)
     const row = (title: string, sub: string, selected: boolean, mono = false) => (
       <>
@@ -74,7 +78,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
           <span className="option-label model-name" data-mono={mono || undefined}>{title}</span>
           {sub && <span className="option-hint">{sub}</span>}
         </span>
-        {selected && <Check className="option-check" aria-hidden />}
+        {selected && <><span className="sr-only">Выбрано</span><Check className="option-check" aria-hidden /></>}
       </>
     )
     const out: ComboItem[] = []
@@ -89,9 +93,24 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
     for (const m of catalog) {
       const g = gradeOf(m.id)
       const off = m.available === false
-      const sub = [off ? 'нет в последнем списке CLI' : m.available == null && 'не проверено', m.context && `контекст ${m.context}`, g.length && `уровень: ${g.join(', ')}`, m.description].filter(Boolean).join(' · ')
+      const window = m.contextWindow
+      const size = window ? window.displays?.nominal ?? window.limit.toLocaleString('ru-RU') : m.context
+      const sub = [
+        m.label && m.label !== m.id && m.id,
+        off ? 'нет в последнем списке CLI' : m.available == null && 'доступность не проверена',
+        size && `окно ${window?.precision === 'approximate' ? '≈' : ''}${size}${window?.stale ? ' (устарело)' : ''}`,
+        g.length && `уровень: ${g.join(', ')}`, m.description,
+      ].filter(Boolean).join(' · ')
+      const load = modelLoad(m, observedAt)
+      const expired = m.load?.expiresAt != null && m.load.expiresAt <= observedAt
       out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
-        node: <span className="model-row" data-off={off || undefined}><ModelLoadDot entry={m} showLabel />{row(m.label ?? m.id, sub || m.id, selected?.id === m.id)}</span>, onSelect: () => pick(m.id) })
+        node: <span className="model-row" data-off={off || undefined}>
+          <span className="model-load-status">
+            <ModelLoadDot entry={m} showLabel />
+            {load.level === 'unknown' && (expired ? 'Устарело' : 'Нет данных')}
+          </span>
+          {row(m.label ?? m.id, sub, selected?.id === m.id)}
+        </span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
       if (catalogModel(id, catalog)) continue
@@ -101,7 +120,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, selected, allowDefault, nextDefault])
+  }, [catalog, conf, meta, value, selected, allowDefault, nextDefault, now, open])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
     q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
@@ -109,12 +128,12 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       : []
 
   // a chat on the agent's default names the model that really runs, and says it is the default
-  const reported = variant !== 'field' && live ? catalogModel(live, catalog) : null
-  const actual = variant !== 'field' ? live : null
-  const current = actual ? reported?.label ?? actual : value ? selected?.label ?? value : allowDefault && defaultModel ? modelLabel(defaultModel, catalog) : emptyText
-  const shownEntry = actual ? reported : selected ?? catalogModel(defaultModel, catalog)
-  const choiceHint = actual && value && selected?.id !== reported?.id ? `Запрошена: ${value}. CLI: ${actual}.` : ''
+  const actual = variant !== 'field' ? live?.trim() : null
+  const { id, entry: shownEntry } = pickerSelection(catalog, actual, value, allowDefault ? nextDefault : null)
+  const current = shownEntry?.label ?? id ?? emptyText
+  const choiceHint = actual && value && (selected?.id ?? value) !== (shownEntry?.id ?? actual) ? `Запрошена: ${value}. CLI: ${actual}.` : ''
   const isDefault = !value
+  const details = [choiceHint || (id && id !== current && id), id && modelLoad(shownEntry, Math.max(now, Date.now())).text].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -125,25 +144,28 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`${label}: ${current}`}
-        aria-description={[choiceHint, modelLoad(shownEntry, Date.now()).text].filter(Boolean).join(' ')}
-        data-tip={open || variant === 'field' ? undefined : choiceHint || `${label}: ${current}${isDefault && defaultModel ? (live ? ' · сообщила CLI' : ' · из настроек CLI') : ''}`}
+        aria-description={details}
+        data-tip={open || variant === 'field' ? undefined : [`${label}: ${current}`, isDefault && id && (actual ? 'сообщила CLI' : 'по умолчанию'), details].filter(Boolean).join(' · ')}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
-        {(value || defaultModel || actual) && <ModelLoadDot entry={shownEntry} />}
+        {id && <ModelLoadDot entry={shownEntry} />}
         <span className="select-value" data-default={isDefault || undefined}>
-          {variant !== 'field' && !shownEntry?.label && (actual || value || defaultModel) ? compactModelName(current, catalog) : current}
+          {variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current}
         </span>
         <ChevronDown className="select-chev" aria-hidden />
       </button>
-      <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} className="picker" role="presentation">
+      <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} className="picker model-picker" role="presentation">
         <ComboList
           items={items}
           extra={extra}
           placeholder="Найти модель…"
           label="Модели"
           empty="Нет моделей в каталоге агента"
-          footer={<><small className="muted">Загрузка моделей: серая точка — нет свежих данных.</small><CatalogRefresh agentId={agentId} /></>}
+          notice={<div className="model-load-heading">{meta?.catalog?.at && !catalog.some(m => m.available !== false && m.load?.source)
+            ? 'Список моделей получен. В каталоге нет данных об их загрузке.'
+            : 'Загрузка модели · серая точка означает, что свежих данных нет.'}</div>}
+          footer={<CatalogRefresh agentId={agentId} />}
         />
       </Popover>
     </>

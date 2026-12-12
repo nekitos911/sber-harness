@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { evidenceDigest, mcpResultReceipt, requiredMcpFacts } from '../server/required-mcp.js';
+import { makeEvidenceProbe, outcomeOfProbes, unboundNegativeResults } from '../server/orchestration-evidence.js';
+
+const call = 'mcp__fixture__validate';
+const expect = { path: ['valid'], op: 'equals', value: true };
+const req = { server: 'fixture', tool: 'validate', expect };
+const file = { ...req, artifactPath: 'api.yaml' };
+const key = evidenceDigest(file);
+const binding = { key, proof: 'snapshot', resultPath: expect.path };
+const receipt = (event) => mcpResultReceipt([req, file], call, event, 'passed', [binding]);
+const block = (text) => ({ type: 'text', text });
+
+test('transport success and a matching selector cannot hide business or batch failures', () => {
+  for (const error of [
+    { success: false }, { isValid: false }, { status: 'FAILED' }, { httpStatusCode: 422 },
+    { errors: ['Invalid YAML'] }, { errorCount: 1 }, { hasErrors: true }, { severity: 'error' },
+    { failedCount: 1 }, { status: '422' },
+  ]) {
+    for (const details of [
+      { response: { body: error } }, { result: [{ valid: true }, error] },
+      { results: [{ valid: true }, error] }, { content: [block(JSON.stringify(error))] },
+    ]) {
+      const event = { observation: { status: 200, valid: true, ...details } };
+      const result = receipt(event);
+      assert.equal(result.state, 'failed', JSON.stringify(event));
+      assert.equal(result.bound[key].state, 'failed');
+      assert.doesNotMatch(JSON.stringify(result), /Invalid YAML/);
+    }
+  }
+});
+
+test('raw batches and structured ACP blocks veto success even without an expectation', () => {
+  for (const event of [
+    { output: JSON.stringify([{ valid: true }, { valid: false }]) },
+    { resultBlocks: [block('{"valid":true}'), { type: 'content', content: block('{"success":false}') }] },
+    { observation: { structuredContent: { valid: true } }, output: '{"body":{"passed":false}}' },
+  ]) assert.equal(mcpResultReceipt([{ server: 'fixture' }], call, event, 'passed').state, 'failed');
+});
+
+test('only an explicit selector on the actual result can certify an artifact', () => {
+  for (const observation of [
+    { valid: true, structuredContent: { other: true } },
+    { structuredContent: { other: true }, content: [block('{"valid":true}')] },
+    { valid: true, content: [block('{"other":true}')] },
+    { input: { example: block('{"valid":true}') } },
+    { valid: true, results: [{ valid: true }, { valid: null }] },
+    { valid: true, results: [{ valid: true }, { verdict: 'NOT_EVALUATED' }] },
+    { valid: true, results: [{ valid: true }, { status: 'skipped' }] },
+    { valid: true, results: Array(150).fill({ valid: true }) },
+    { valid: true, artifactPath: 'different.yaml' },
+    { content: [block('{"valid":true}'), block('{"errors":[')] },
+    { results: [{ valid: true }] },
+  ]) assert.equal(receipt({ observation }).bound[key].state, 'unknown', JSON.stringify(observation));
+  for (const event of [
+    { observation: { structuredContent: { valid: true, errors: [], errorCount: 0, warnings: ['deprecated'] } } },
+    { output: { content: [block('No errors'), block('{"valid":true}')] } },
+    { output: { valid: true, results: [{ valid: true }, { success: true }] } },
+    { output: { valid: true, errors: {}, error: null, failedCount: 0, message: 'No errors' } },
+  ]) assert.equal(receipt(event).bound[key].state, 'passed');
+  const event = { observation: { structuredContent: { other: true } }, output: '{"valid":true}' };
+  assert.equal(receipt(event).bound[key].state, 'unknown');
+  const explicit = { ...expect, path: ['structuredContent', 'other'] };
+  const result = mcpResultReceipt([{ ...req, expect: explicit }], call, event, 'passed');
+  assert.equal(result.assertions[JSON.stringify(explicit)], 'passed');
+});
+
+test('artifact facts require the right tool, attempt, selector and current proof', () => {
+  const worker = { id: 'w', mcpAttemptId: 'attempt' };
+  const result = receipt({ output: { valid: true } });
+  const fact = (changes, proof = binding.proof) => requiredMcpFacts([file], () => ({ available: true }), worker,
+    [{ kind: 'tool', id: 'm', sessionId: 'w', turn: 1, tool: { evidenceLease: 'l',
+      mcpReceipt: { ...result, revision: 1, attemptId: 'attempt', ...changes } } }], () => proof, () => true)[0];
+  assert.equal(fact({}).state, 'passed');
+  assert.equal(fact({}, 'changed').state, 'stale');
+  assert.equal(fact({ call: call + '_other' }).state, 'unknown');
+  assert.equal(fact({ attemptId: 'old' }).state, 'unknown');
+  assert.equal(fact({ revision: 2 }).state, 'unknown');
+  const wrong = mcpResultReceipt([file], call, { output: { ok: true } }, 'passed', [{ ...binding, resultPath: ['ok'] }]);
+  assert.notEqual(wrong.state, 'passed');
+});
+
+const actor = { id: 'w', turnCount: 1, mcpLease: { id: 'l' } };
+const input = { file: 'api.yaml' };
+const probe = (condition) => makeEvidenceProbe({ requirementId: 'check', tool: call, input, expect: condition },
+  'key', actor, [], process.cwd());
+const message = (id, observation, args = input) => ({ id, kind: 'tool', at: 2, turn: 1, sessionId: 'w',
+  tool: { name: call, status: 'ok', evidenceLease: 'l', input: args, observation } });
+
+test('a successful field or another file cannot mask a failed batch in workflow evidence', () => {
+  const verification = { at: 1, probes: [probe(expect)] };
+  const bad = message('bad', { status: 200, valid: true, results: [{ valid: true }, { errors: ['broken'] }] });
+  const other = message('other', { valid: true }, { file: 'other.yaml' });
+  const [outcome] = outcomeOfProbes(verification, actor, [bad, other]);
+  assert.equal(outcome.state, 'failed');
+  assert.equal(outcome.observation, 'bad');
+  assert.deepEqual(unboundNegativeResults([bad, other], verification, actor, []), ['bad']);
+  const fixed = message('fixed', { valid: true, errors: [] });
+  assert.deepEqual(unboundNegativeResults([bad, fixed], verification, actor, []), []);
+  assert.equal(outcomeOfProbes(verification, actor, [bad, fixed])[0].state, 'passed');
+});
+
+test('an expected HTTP rejection permits its own reason only on the same observation', () => {
+  const status = probe({ ...expect, path: ['status'], value: 422 });
+  const reason = probe({ ...expect, path: ['error'], value: 'bad input' });
+  const rejected = message('rejected', { status: 422, error: 'bad input' });
+  const run = (probes) => outcomeOfProbes({ at: 1, probes }, actor, [rejected]).map(row => row.state);
+  assert.deepEqual(run([status, reason]), ['passed', 'passed']);
+  assert.deepEqual(run([reason]), ['failed']);
+  assert.deepEqual(run([status, { ...reason, requirementKey: 'other' }]), ['passed', 'failed']);
+});
+
+test('warnings survive as review signals, descriptions and documentation examples are not outcomes', () => {
+  for (const output of [
+    { valid: true, warning: 'Error: example only' },
+    { valid: true, warnings: [{ message: 'Ошибка в примере', code: 'example' }] },
+    { valid: true, results: [{ severity: 'WARNING', message: 'Deprecated' }] },
+  ]) {
+    const result = receipt({ output });
+    assert.equal(result.warnings, true);
+    assert.equal(result.bound[key].state, 'passed');
+    assert.doesNotMatch(JSON.stringify(result), /Deprecated|example only/);
+  }
+  assert.equal(receipt({ output: { status: 200, warnings: ['check'] } }).bound[key].state, 'unknown');
+  assert.equal(receipt({ output: { valid: true, examples: [{ status: 404, error: 'expected' }], message: 'Ошибка в описании' } }).state, 'passed');
+  assert.equal(receipt({ output: 'Error: example response' }).bound[key].state, 'unknown');
+  const result = outcomeOfProbes({ at: 1, probes: [probe(expect)] }, actor,
+    [message('rest', { status: 200, valid: true, warnings: ['review'] })])[0];
+  assert.equal(result.warnings, true);
+  assert.equal(result.state, 'passed');
+})

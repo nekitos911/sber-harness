@@ -31,7 +31,7 @@ export function ChatLocation({ session }: { session: Session }) {
   const detached = git && !branch && (tree?.detached || observed === null && !!tree?.head)
   const projectNames = useSbPrefs().projectNames
   const repo = workspace ? projectNames[workspace.id] || workspace.name : undefined
-  const location = kind === 'linked' && repo ? repo + (tree && worktreeCaption(tree) !== branch ? ' / ' + worktreeCaption(tree) : '')
+  const location = workspace?.kind === 'root' && wtKey(workspace.path) === wtKey(root) ? 'Все проекты' : kind === 'linked' && repo ? repo + (tree && worktreeCaption(tree) !== branch ? ' / ' + worktreeCaption(tree) : '')
     : workspace && wtKey(workspace.path) === wtKey(root) ? repo : basename(root)
   const role = session.virtual ? 'Внутренний субагент CLI' : session.system ? 'Служебный агент'
     : session.role !== 'solo' ? ROLE[session.role] : null

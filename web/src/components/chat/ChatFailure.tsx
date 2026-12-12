@@ -63,7 +63,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
         const response = await api<{ resumed?: string[]; dismissed?: string[] }>('POST', '/recovery/' + action, { sessionIds: [session.id] }, { timeoutMs: 12000 })
         const accepted = action === 'resume' ? response.resumed : response.dismissed
         if (!accepted?.length) throw new Error('Состояние изменилось или действие сейчас недоступно.')
-        if (action === 'resume') toast(unknown ? 'Запрос сверки принят' : 'Запрос продолжения принят', 'ok')
+        if (action === 'resume') toast(unknown ? 'Агент получил запрос на проверку' : 'Запрос продолжения принят', 'ok')
       } else if (action === 'revive') {
         const response = await api<{ queued?: boolean; attemptId?: string }>('POST', url + '/revive', expected, { timeoutMs: 12000 })
         if (response.queued === true) {
@@ -117,7 +117,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   }
   if (reconciliation && !recovery) {
     if (checking) {
-      title = 'Запрошена проверка без записи'
+      title = 'Агент проверит результат без изменения файлов'
       description = 'Отчёт появится в этом чате. Новые сообщения останутся в очереди.'
     } else if (inspectionQueued) {
       title = 'Проверка осталась в очереди'
@@ -168,7 +168,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
               : retryAt ? <Button busy={busy} onClick={() => void run('cancel-retry')}>Отменить повтор</Button>
                 : interrupted && (!reconciliation || unknown) ? <>
                   <Button variant="primary" busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
-                    onClick={() => void run('resume')}>{unknown ? 'Запросить проверку без записи' : 'Продолжить работу'}</Button>
+                    onClick={() => void run('resume')}>{unknown ? 'Проверить результат' : 'Продолжить работу'}</Button>
                   {!unknown && <Button disabled={busy} onClick={() => void run('dismiss')}>Скрыть уведомление</Button>}
                 </> : reconciliation ? <>
                   <Button onClick={() => showPanel('changes')}>Открыть изменения Git</Button>

@@ -1,0 +1,84 @@
+.extension-catalog {
+  container: extensions / inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.extension-catalog .extension-selected-path {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+}
+.extension-catalog :is(.extension-source-state, .extension-selected-path, .extension-catalog-details small) {
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.extension-catalog .extension-catalog-row {
+  min-height: 40px;
+  padding-inline: var(--sp-1);
+  flex-wrap: wrap;
+  row-gap: var(--sp-1);
+}
+.extension-catalog .extension-catalog-details {
+  padding: var(--sp-1) var(--sp-1) var(--sp-2) calc(14px + var(--sp-1) + var(--sp-2));
+}
+.extension-catalog .extension-catalog-query { margin-bottom: var(--sp-2); }
+.extension-catalog .extension-methods summary {
+  min-height: 32px;
+  padding: var(--sp-2) var(--sp-1);
+}
+.extension-catalog :is(.extension-catalog-name, .extension-catalog-description, .extension-catalog-source) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.extension-catalog .extension-catalog-description { flex-basis: 12rem; }
+.extension-catalog :is(button, summary, input) { scroll-margin-block: var(--sp-4); }
+.extension-catalog :is(button, summary):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.extension-catalog .mcp-cell-check input:focus-visible + span {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+.mcp-compact-label { display: none; }
+@container extensions (max-width: 530px) {
+  .extension-catalog-row {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+  }
+  .extension-catalog-row > :not(.extension-catalog-chevron) {
+    grid-column: 2;
+    margin-inline-start: 0;
+    max-width: none;
+  }
+  .extension-catalog-row .extension-catalog-name { font-weight: 500; }
+  .extension-tabs { column-gap: var(--sp-1); }
+  .extension-tabs button, .extension-catalog .mcp-cell-check, .mcp-table-more .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .mcp-access-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .mcp-access-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) 44px;
+    border-bottom: 1px solid var(--rule);
+    padding-block: var(--sp-2);
+  }
+  .mcp-access-table tbody td { border: 0; min-width: 0; }
+  .mcp-access-table td:first-child { grid-column: 1 / -1; }
+  .mcp-compact-label { display: block; font-size: var(--fs-sm); color: var(--ink-2); }
+  .mcp-table-more { align-self: center; }
+}
+@media (forced-colors: active) {
+  .extension-catalog .mcp-cell-check input:disabled + span { opacity: 1; border-color: GrayText; }
+}

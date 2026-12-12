@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { Popover, type Placement } from './Popover'
-import { useListNav } from './listNav'
+import { useActiveRow, useListNav } from './listNav'
 
 export interface Option<T extends string = string> {
   value: T
@@ -42,34 +42,49 @@ function OptionHint({ list, index, children }: { list: RefObject<HTMLDivElement 
     const tip = ref.current
     const row = list.current?.querySelector<HTMLElement>(`[data-i="${index}"]`)
     if (!tip || !row) return
-    tip.showPopover?.()
     const place = () => {
       const r = row.getBoundingClientRect()
       const menu = list.current!.getBoundingClientRect()
       const w = tip.offsetWidth, h = tip.offsetHeight
-      let x = menu.right + 10, y = r.top + (r.height - h) / 2
+      let x = menu.right + 10
+      const y = r.top + (r.height - h) / 2
       if (x + w > innerWidth - 8) x = menu.left - w - 10
-      if (x < 8) {
-        x = Math.max(8, Math.min(menu.left, innerWidth - w - 8))
-        y = menu.top - h - 10 >= 8 ? menu.top - h - 10 : menu.bottom + 10
-      }
+      tip.style.visibility = r.bottom <= menu.top || r.top >= menu.bottom || x < 8 ? 'hidden' : 'visible'
       tip.style.left = `${Math.round(x)}px`
       tip.style.top = `${Math.round(Math.max(8, Math.min(y, innerHeight - h - 8)))}px`
     }
-    place()
+    // The parent popover positions itself after child layout effects.
+    const frame = requestAnimationFrame(() => { tip.showPopover?.(); place() })
     window.addEventListener('resize', place)
     window.addEventListener('scroll', place, true)
-    return () => { window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true); tip.hidePopover?.() }
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+      tip.hidePopover?.()
+    }
   }, [list, index, children])
   return <div ref={ref} role="tooltip" popover="manual" className="tooltip select-option-tip">{children}</div>
 }
 
 /** Button + listbox popover: arrows, Home/End, typeahead, Enter/Space to pick, Esc to close. */
-export function Select<T extends string>({ value, options, onChange, label, description, compactHints, placeholder = 'Выберите…', size = 'md', mono, placement = 'bottom-start', className, disabled, busy, autoFocus, invalid, display, triggerIcon }: Props<T>) {
+export function Select<T extends string>({ value, options, onChange, label, description, compactHints: compact, placeholder = 'Выберите…', size = 'md', mono, placement = 'bottom-start', className, disabled, busy, autoFocus, invalid, display, triggerIcon }: Props<T>) {
   const [open, setOpen] = useState(false)
   const [hintSource, setHintSource] = useState<'keyboard' | 'pointer' | 'touch' | null>(null)
   const btn = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLDivElement>(null)
+  const [inline, setInline] = useState(false)
+  const compactHints = compact && !inline
+  useLayoutEffect(() => {
+    if (!open || !compact) return
+    const measure = () => {
+      const r = list.current?.getBoundingClientRect()
+      if (r) setInline(Math.max(r.left, innerWidth - r.right) < 230)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [open, compact])
   const hold = useRef(0)
   const held = useRef(false)
   useEffect(() => () => window.clearTimeout(hold.current), [open])
@@ -84,11 +99,8 @@ export function Select<T extends string>({ value, options, onChange, label, desc
   }
   const nav = useListNav(options.map(textOf), (i) => !!options[i]?.disabled, pick, Math.max(0, current))
 
-  useEffect(() => { if (open) nav.setActive(Math.max(0, current)) }, [open])
-  useEffect(() => {
-    if (!open) return
-    list.current?.querySelector<HTMLElement>(`[data-i="${nav.active}"]`)?.scrollIntoView({ block: 'nearest' })
-  }, [open, nav.active])
+  useLayoutEffect(() => { if (open) nav.setActive(Math.max(0, current)) }, [open, current])
+  useActiveRow(id, open ? nav.active : -1)
 
   const sel = options[current]
   const hint = hintSource && options[nav.active]?.hint
@@ -103,7 +115,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        data-tip={description ?? label}
+        data-tip={open ? undefined : description ?? label}
         aria-describedby={description ? `${id}-description` : undefined}
         aria-label={label}
         aria-invalid={invalid || undefined}
@@ -133,11 +145,11 @@ export function Select<T extends string>({ value, options, onChange, label, desc
           tabIndex={-1}
           className={compactHints ? 'listbox listbox-compact-hints' : 'listbox'}
           onPointerLeave={() => { if (compactHints && hintSource === 'pointer') setHintSource(null) }}
-          aria-activedescendant={`${id}-${nav.active}`}
+          aria-activedescendant={nav.active >= 0 ? `${id}-${nav.active}` : undefined}
           onKeyDown={(e) => {
-            if (e.key === 'Tab') { setOpen(false); return }
+            e.stopPropagation()
+            if (e.key === 'Tab') { btn.current?.focus({ preventScroll: true }); setOpen(false); return }
             if (compactHints) setHintSource('keyboard')
-            if (e.key === ' ') { e.preventDefault(); pick(nav.active); return }
             nav.onKeyDown(e)
           }}
         >
@@ -146,6 +158,8 @@ export function Select<T extends string>({ value, options, onChange, label, desc
               key={o.value}
               id={`${id}-${i}`}
               data-i={i}
+              data-tip={compactHints && o.hint ? undefined : textOf(o)}
+              data-tip-trunc
               role="option"
               aria-selected={o.value === value}
               aria-description={compactHints && typeof o.hint === 'string' ? o.hint : undefined}
@@ -157,6 +171,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
                 if (nav.active !== i) nav.setActive(i)
                 if (compactHints) setHintSource('pointer')
               }}
+              onMouseDown={e => e.preventDefault()}
               onPointerDown={(event) => {
                 held.current = false
                 window.clearTimeout(hold.current)

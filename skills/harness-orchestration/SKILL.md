@@ -20,6 +20,14 @@ A parentless chat started from a task card leads that task. Handle a tightly cou
 
 В режиме «Только план» представь план в текущем чате. Для неоднозначного запроса в режиме «Авто» проверь `inspect_context.workRun.assessmentPending` и один раз передай `assess_work({finding})` с результатом `answer`, `local_edit` или `independent_parts`. Для групповой задачи включи все `workRun.targets` с точными ID карточек и репозиториев. План хранит весь набор, готовые узлы запускаются по мере освобождения мест. Уточнения проводи через `revise_plan` с текущей ревизией.
 
+## Как выбрать исполнение и проверить итог
+
+Простой вопрос разбери в текущем чате. Для правки одного сервиса достаточно одного ответственного исполнителя. В группе независимых задач зафиксируй все цели в плане. Не запускай новый экземпляр при потере ответа. Проверь plan_status, затем worker_inspect для конкретной попытки. При получении результата сверь критерии, а не только факт завершения процесса.
+
+Перед действием проверь схему доступного инструмента в нужном проекте. Исправь отсутствующие поля по подсказке INVALID_ARGUMENTS. Для MCP и REST сравни содержание ответа с условием задачи. Проверь результаты каждого элемента пачки. Предупреждения разбери отдельно от ошибок. Если они не мешают приёмке, укажи их влияние в warningReview для worker_done или в items[].note при проверке. При неизвестном результате записи сначала сверь фактическое состояние, не повторяй запись вслепую.
+
+При наличии СА, бизнес-требований или SDD укажи источники. Выполни назначенные процедуры validate и verify для выбранного изменения. Если инструмент недоступен, сохрани предупреждение в результате и выполни доступные проверки кода. Не имитируй OpenSpec и не объявляй пропущенную проверку пройденной.
+
 ## Native workflow
 
 Follow the stage and next action returned by Harness. Retain the user's wording through scoped source references. For each requirement, register the expected observation with `workflow_expect` before using the tool and reference the actual tool message in the verification report. After a substantive failure, the responsible writer receives the finding. Repeat that check on the corrected snapshot. An appointed verifier submits `workflow_verify_report`; the coordinator checks the combined result and open findings before final acceptance.

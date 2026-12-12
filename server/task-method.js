@@ -307,7 +307,10 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
     checks.push(check('migration-validation', root, null, 'Используйте штатную проверку миграции и подтвердите обратимость или условия безопасного перехода.'));
   }
   const openSpec = details.openSpec ?? sdd;
-  if (openSpec) checks.push(check('sdd-verify', root, null, 'После кода и ревью сверьте итоговый диф с выбранным change через доступный OpenSpec Verify.'));
+  if (openSpec) {
+    checks.push(check('sdd-validate', root, null, 'После кода и ревью вызовите доступную opsx-validate для артефактов change. Сообщите о недоступных проверках.'));
+    checks.push(check('sdd-verify', root, null, 'Сверьте реализацию с change через доступную verify. Подтвердите каждый критерий отдельно. Обязательные процедуры нельзя пропускать.'));
+  }
 
   const express = profile === 'FAST' && mode === 'normal' && small && Number.isFinite(details.estimatedLines);
   const skillsByPhase = question ? { requirements: [], implementation: [], review: [], completion: [] }

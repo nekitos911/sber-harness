@@ -185,7 +185,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
       {onOpenGlobalMcp ? <div className="mcp-scope-note">
         <p>Доступ в выбранном проекте показан для справки. Переопределения для проекта здесь недоступны.</p>
         <Button size="sm" variant="ghost" onClick={onOpenGlobalMcp}>К глобальным настройкам MCP</Button>
-      </div> : <p className="set-note">Доступ для чатов действует на этот профиль во всех проектах. Доступ для команды задаётся для всей оркестрации. Снять свой запрет можно, снова включив сервер.</p>}
+      </div> : <p className="set-note">«Чаты» — доступ выбранного профиля во всех проектах. «Команда» — доступ исполнителей.</p>}
       {errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
         <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>}
       <McpAccessTable entries={entries ?? []} access={access} refreshing={!!refreshing || pending.has('list')}

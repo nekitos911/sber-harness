@@ -13,9 +13,9 @@ export function OrchestrationPreferences({ form, update }: Props) {
   const set = (patch: Partial<Preferences>) => update({ ...form, orchestration: { ...value, ...patch } })
   const solo = value.strategy === 'solo'
   return <section className="settings-section">
-    <h2>Оркестрация</h2>
+    <h2>Как выполнять задачи</h2>
     <div className="set-rows">
-      <Row label="Стратегия выполнения" hint="Один агент ограничивает параллельность задачи. Команда распределяет независимые узлы. В режиме планирования агент работает на чтение.">
+      <Row label="Стратегия выполнения" hint="В режиме «Авто» агент сам решает, когда разделить работу. «Только план» запрещает правки.">
         <Select label="Стратегия выполнения" value={value.strategy ?? 'adaptive'} onChange={(strategy) => set({ strategy })} options={[
           { value: 'adaptive', label: 'Авто' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Командная работа' }, { value: 'plan', label: 'Только план' },
         ]} />
@@ -30,11 +30,14 @@ export function OrchestrationPreferences({ form, update }: Props) {
           { value: 'auto', label: 'По сложности и риску' }, { value: 'substantial', label: 'Существенные изменения' }, { value: 'requested', label: 'По запросу, если допустимо' },
         ]} />
       </Row>
-      <Row label="Активных исполнителей одновременно" hint="Общий предел рабочих ходов Harness, включая проверяющих. Прогретые процессы в простое свободны.">
+    </div>
+    <h3>Нагрузка на компьютер</h3>
+    <div className="set-rows">
+      <Row label="Активных исполнителей одновременно" hint="Общий лимит для всех задач, включая проверки.">
         <Select label="Активных исполнителей одновременно" value={String(value.maxActiveWorkers ?? 4)} options={choices(value.maxActiveWorkers ?? 4)}
           onChange={(n) => set({ maxActiveWorkers: Number(n) })} />
       </Row>
-      <Row label="Параллельные проверки" hint="Проверки, запускаемые Harness, занимают также слот исполнения.">
+      <Row label="Параллельные проверки" hint="Сколько сборок и тестов можно запустить одновременно.">
         <Select label="Параллельные проверки" value={String(value.maxConcurrentChecks ?? 1)} options={choices(value.maxConcurrentChecks ?? 1)}
           onChange={n => set({ maxConcurrentChecks: Number(n) })} />
       </Row>
@@ -44,7 +47,7 @@ export function OrchestrationPreferences({ form, update }: Props) {
             .map(n => ({ value: String(n), label: n ? `${n} МиБ` : 'Только системный минимум' }))}
           onChange={n => set({ minFreeMemoryMiB: Number(n) })} />
       </Row>
-      <Row label="Исполнителей на одну задачу" hint={solo ? 'В режиме одного агента выполняется один рабочий ход задачи за раз.' : 'Общий предел также применяется.'}>
+      <Row label="Исполнителей на одну задачу" hint={solo ? 'В режиме одного агента выполняется один рабочий ход задачи за раз.' : 'Не больше общего лимита.'}>
         <Select label="Исполнителей на одну задачу" value={String(solo ? 1 : value.maxWorkersPerTask ?? 3)} options={choices(value.maxWorkersPerTask ?? 3)}
           onChange={(n) => set({ maxWorkersPerTask: Number(n) })} disabled={solo} />
       </Row>

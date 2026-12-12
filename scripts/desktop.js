@@ -8,7 +8,8 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, readJsonFile } from '../server/config.js';
+import { desktopConfig } from './desktop-config.js';
+export { desktopConfig };
 
 export const DESKTOP_FLAG = '--harness-desktop';
 const SELF = fileURLToPath(import.meta.url);
@@ -25,9 +26,10 @@ export function npmArgs(script, flag, argv, scripts = JSON.parse(readFileSync(jo
   // `npm run desktop` is `[node, scripts/ensure-bin.js, &&, node, scripts/desktop.js, --ui]`: start after its entry point
   const at = words.findIndex((w) => w.replace(/\\/g, '/').endsWith(entry));
   if (at < 0) return []; // another script runs another entry: neither the marker nor this script's flags belong to it
-  const flags = [...new Set([...words.slice(at + 1).filter((w) => w.startsWith('-')), ...argv.filter((a) => a !== flag)])].filter((a) => a !== '--ui');
+  const flags = words.slice(at + 1).filter(w => w.startsWith('-') && !argv.includes(w));
+  flags.push(...argv);
   // the marker leads the window's argv, and only once: Electron reads the rest as its own switches
-  return [flag, ...flags.filter((a) => a !== flag)];
+  return [flag, ...desktopArgv(flags).filter(a => a !== flag)];
 }
 
 /**
@@ -84,7 +86,7 @@ export function electronArgs(root = ROOT, argv = process.argv, scripts, electron
 
 /** The flags the window process keeps: the marker and Electron's own switches stay with the shell, `--ui` names this entry. */
 export function desktopArgv(argv) {
-  return argv.filter((a) => a !== '--ui' && a !== DESKTOP_FLAG);
+  return argv.filter((a) => a !== '--ui' && a !== '--console' && a !== DESKTOP_FLAG);
 }
 
 /** The Electron binary this repository installed; a string is the path, a module object means "already inside Electron". */
@@ -96,14 +98,6 @@ export function electronBinary(root = ROOT, requireFrom, inside = isElectron()) 
   const load = typeof requireFrom === 'function' ? requireFrom : createRequire(resolve(root, 'package.json'));
   const loaded = load(resolve(entry));
   return typeof loaded === 'string' ? loaded : join(dirname(entry), 'dist', readFileSync(join(dirname(entry), 'path.txt'), 'utf8'));
-}
-
-export function desktopConfig(root, argv, env) {
-  const at = argv.indexOf('--data-dir');
-  const demo = argv.includes('--demo');
-  const own = demo && env.HARNESS_CONFIG ? readJsonFile(resolve(root, env.HARNESS_CONFIG)) : {};
-  return loadConfig({ root, configFile: env.HARNESS_CONFIG, dataDir: at >= 0 ? argv[at + 1] : demo && (own.dataDir || 'data-demo'),
-    overrides: demo ? { port: own.port ?? 4778 } : {} });
 }
 
 export async function prepareDesktopRuntime(root, argv, env = process.env) {
@@ -125,33 +119,40 @@ export async function prepareDesktopRuntime(root, argv, env = process.env) {
   return ensureRuntime({ dataDir, root, argv, env, node: process.execPath });
 }
 
-export async function runDesktop(root = ROOT, argv = process.argv, spawnProcess = spawn, electronPath = electronBinary(root), prepare = prepareDesktopRuntime) {
+export async function runDesktop(root = ROOT, argv = process.argv, spawnProcess = spawn, electronPath, prepare = prepareDesktopRuntime) {
+  const args = desktopArgv(argv.slice(2));
+  const asked = args.find(a => INSPECT_FLAGS.includes(a));
+  if (asked) return inspect(asked, desktopConfig(root, args, process.env));
   if (argv.includes('--ui')) {
     // On Windows a long-lived descendant can hold Electron open even after its quit event.
-    await prepare(root, desktopArgv(argv.slice(2)));
     const window = electronArgs(root, argv, undefined, electronPath);
-    const child = spawnProcess(...window, { cwd: root, stdio: 'inherit', windowsHide: false });
+    await prepare(root, args);
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawnProcess(...window, { cwd: root, stdio: 'inherit', windowsHide: false, env });
     // Console interrupts close only the shell.
-    const exitWindows = () => (process.platform === 'win32' ? child.kill() : process.kill(child.pid, 'SIGTERM'));
-    process.on('SIGINT', exitWindows);
-    process.on('SIGTERM', exitWindows);
-    child.on('exit', (code) => process.exit(code ?? 1));
+    const stopWindow = () => { if (!child.killed && child.exitCode == null && !child.signalCode) child.kill(); };
+    const cleanup = () => {
+      process.off('SIGINT', stopWindow);
+      process.off('SIGTERM', stopWindow);
+    };
+    process.on('SIGINT', stopWindow);
+    process.on('SIGTERM', stopWindow);
+    child.on('error', error => { cleanup(); console.error('Electron:', error.message); process.exitCode = 1; });
+    child.on('exit', code => { cleanup(); process.exitCode = code ?? 1; });
     return;
   }
   // no window asked for: the server itself, with the same flags — or the same answers it gives without starting
-  const asked = argv.find((a) => INSPECT_FLAGS.includes(a));
-  if (asked) inspect(asked);
-  else runServer(argv);
+  return runServer(argv);
 }
 
 /** Flags that report on this machine instead of serving: they must not take the data directory a running harness holds. */
 export const INSPECT_FLAGS = ['--check', '--print-config'];
 
-async function inspect(flag) {
+async function inspect(flag, config) {
   const { checkSetup, describeConfig } = await import('../server/index.js');
-  const { loadConfig } = await import('../server/config.js');
-  if (flag === '--print-config') return console.log(JSON.stringify(describeConfig(loadConfig()), null, 2));
-  const result = checkSetup(loadConfig());
+  if (flag === '--print-config') return console.log(JSON.stringify(describeConfig(config), null, 2));
+  const result = checkSetup(config);
   for (const c of result.checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'}  ${c.name}: ${c.detail}`);
   console.log(result.ok ? 'Готово к запуску.' : 'Есть пункты, без которых харнес не запустится (см. FAIL выше).');
   process.exitCode = result.ok ? 0 : 1;
@@ -162,9 +163,13 @@ async function runServer(argv) {
   const { startServer } = await import('../server/index.js');
   const arg = (n) => { const i = argv.indexOf(n); return i > 0 ? argv[i + 1] : undefined; };
   const port = arg('--port') === undefined ? undefined : Number(arg('--port'));
-  const srv = await startServer({ dev: argv.includes('--dev'), demo: argv.includes('--demo'), port, dataDir: arg('--data-dir') });
+  const srv = await startServer({ dev: argv.includes('--dev'), demo: argv.includes('--demo'), port, dataDir: arg('--data-dir'),
+    onRuntimeShutdown: () => process.exit(0) });
   console.log(`Harness running at ${srv.url}`);
+  let stopping = false;
   const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
     srv.flush();
     srv.close().finally(() => process.exit(0));
   };

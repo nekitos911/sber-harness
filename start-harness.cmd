@@ -1,13 +1,13 @@
 @echo off
-rem Harness in its own window (Desktop shortcut). Close the window to stop what it started.
+rem Harness in its own window (Desktop shortcut). The last window applies the configured close policy.
 rem Nothing has to be installed by hand: a half-finished node_modules is put right, whatever is really missing is
 rem installed, and an unbuilt UI is built - all by itself. The starting console closes on its own, because the app
 rem itself is the window. Run without arguments to hide the console, or pass `--console` to watch what happens.
-setlocal
-cd /d "%~dp0"
+setlocal DisableDelayedExpansion
+cd /d "%~dp0" || exit /b 1
 
 if /i "%~1"=="--run" goto :run
-if /i "%~1"=="--console" goto :console
+if not "%~1"=="" goto :console
 rem relaunch hidden: the console a double-click opened goes away, and the app keeps running without one
 call "scripts\start-hidden.cmd"
 exit /b 0
@@ -28,11 +28,11 @@ exit /b 1
 :console
 set "HARNESS_CONSOLE=1"
 chcp 65001 >nul
-call :prepare
-exit /b %errorlevel%
+rem Keep the original argument list (CALL reparses quoted values).
+goto :prepare
 
 :prepare
-where node >nul 2>nul
+node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)" >nul 2>nul
 if errorlevel 1 goto :node-missing
 
 rem repairs what a killed install leaves behind: node_modules\.bin, the Electron package, a half-downloaded binary
@@ -66,7 +66,7 @@ call "node_modules\.bin\vite.cmd" build
 if errorlevel 1 goto :error
 
 :desktop
-node scripts\desktop.js --ui
+node scripts\desktop.js --ui %*
 exit /b %errorlevel%
 
 :node-missing

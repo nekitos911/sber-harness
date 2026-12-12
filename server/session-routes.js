@@ -1,0 +1,259 @@
+import { clipboardFile, expandClipboard } from './clipboard-attachments.js';
+import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
+import { settledTool } from './sessions.js';
+import { prepareTextWorkflow } from './workflow-intent.js';
+import { exactTaskIntent, hasTaskLink } from './task-intent.js';
+import { fullTaskCommand } from './work-routing.js';
+import { targetRequest, releaseContextReply } from './releases.js';
+import { importIssue } from './integrations/tasks.js';
+import { check, fail, pick, notGarbled } from './route-validation.js';
+
+const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
+
+export function registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake }) {
+  const {
+    existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
+    planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal,
+  } = intake;
+
+  // sessions
+  route('POST', '/api/sessions', async ({ body }) => {
+    notGarbled(body?.title, body?.prompt);
+    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs']);
+    if (opts.model) opts.userModelOverride = opts.model;
+    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string') {
+      const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
+      const root = where?.kind === 'root' ? where : null;
+      const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
+      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(opts.prompt, config.integrations.tasks?.urlTemplate, existingTask);
+      if (ref) return (await openTaskInput(where, opts.prompt, opts, ref)).session;
+      if (where && prepared?.workflow.intent !== 'draft-sdd' && targetRequest(opts.prompt)) {
+        const scope = workScope(body);
+        const task = releaseScopeTask(opts.prompt, scope);
+        const plan = await planReleases(opts.prompt, '', task, null, where.kind ? task?.workspaceId : where.id);
+        if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
+      }
+      if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']), userRequest: true }, workScope(body))).session;
+      if (prepared) return sessions.create({
+        ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
+        ...(prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
+        includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
+      });
+    }
+    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string' && opts.prompt.trim() && !fullTaskCommand(opts.prompt)) {
+      const root = routing.rootFor(opts.cwd, opts.workspaceId);
+      if (root) {
+        const scope = workScope(body);
+        const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask, userRequest: true }, scope)).session;
+      }
+    }
+    const s = await sessions.create({ ...opts, deferSetup: true,
+      ...(opts.prompt && (opts.kind === 'chat' || !opts.kind) ? { promptUserText: opts.prompt } : {}) });
+    if (typeof body.cwd === 'string') rememberFolder(s.cwd);
+    return s;
+  });
+  route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.view(sessions.patch(params.id, body)));
+  route('DELETE', '/api/sessions/:id', ({ params, query }) => {
+    if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
+    return sessions.remove(params.id, { force: query.force === '1' });
+  });
+  // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
+  const OUTPUT_MAX = 64 * 1024;
+  route('GET', '/api/sessions/:id/workflow', ({ params }) =>
+    orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
+  route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
+    const s = sessions.find(params.id);
+    const live = !!s && sessions.isRunning(s.virtual ? s.parentId : s.id); // a sub-agent lives while its parent runs
+    const list = sessions.messages(params.id);
+    if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512));
+    if (query.view === 'context') return { items: transcriptContext(list) };
+    const page = query.view === 'page';
+    const window = page ? transcriptPage(list, query, (id) => sessions.messageIndex(params.id, id)) : null;
+    if (page && !window) fail(404, 'Сообщение для перехода не найдено.');
+    if (query.stream) streams.watch(query.stream, params.id);
+    const present = (m) => {
+      if (m.kind !== 'tool' || !m.tool) return m;
+      // a call left «running» by a turn that is over (a restart, a lost result) shows as ended, not spinning forever
+      let tool = m.tool.status === 'running' && !live ? settledTool(m.tool) : m.tool;
+      if (typeof tool.output === 'string' && tool.output.length > OUTPUT_MAX) tool = { ...tool, output: tool.output.slice(0, OUTPUT_MAX), outputTruncated: true };
+      return tool === m.tool ? m : { ...m, tool };
+    };
+    const items = (window?.items ?? list).map(present);
+    if (window) {
+      const refs = query.before === undefined && query.after === undefined && query.around === undefined
+        ? transcriptRefs(list, s) : { first: null, refs: [] };
+      return { ...window, items, cursor: bus.cursor, first: refs.first, refs: refs.refs.map(present) };
+    }
+    return query.withCursor === '1' ? { items, cursor: bus.cursor } : items;
+  });
+  route('GET', '/api/sessions/:id/messages/:mid/output', ({ params }) => {
+    const m = sessions.messages(params.id).find((x) => x.id === params.mid) || fail(404, `сообщение ${params.mid} не найдено`);
+    return { output: m.tool?.output ?? null };
+  });
+  // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
+  route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
+    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent } = check(body, {
+      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?',
+    });
+    const session = sessions.get(params.id);
+    const restricted = sessions.userInputRestriction(session);
+    if (restricted) fail(409, restricted);
+    if (intent != null && (!session.plan || !['info', 'clarification'].includes(intent))) fail(400, 'Укажите вид сообщения узлу плана');
+    const { text, displayText } = expandClipboard(wireText, session.id, sessions.attachmentsDir(session.id));
+    if (displayText && !clientMessageId) fail(400, 'Для вставленного текста нужен clientMessageId');
+    notGarbled(wireText);
+    if (!text.trim()) fail(400, 'нужен текст сообщения');
+    const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
+    const scope = workScope(body);
+    const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
+    const deliverHere = () => session.plan
+      ? orch.userPlanMessage(session, { ...delivery, text, intent })
+      : sessions.deliver(params.id, { ...delivery, from: 'user', text, humanSteer: true });
+    if (clientMessageId != null) {
+      const prior = routing.replayMessage(text, scope, delivery);
+      if (prior) return prior;
+      const local = sessions.readDelivery(session.id, clientMessageId);
+      if (local?.receipt.state === 'cancelled') return local;
+      if (local) {
+        if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
+        return deliverHere();
+      }
+    }
+    if (sessions.cliLive(params.id)) {
+      if (force === true || cut === true || Object.keys(scope).length) fail(409, CLI_LIVE_TEXT);
+      return deliverHere();
+    }
+    if (session.plan) {
+      if (Object.keys(scope).length) fail(409, 'Сообщение узлу отправляется в текущий чат');
+      return deliverHere();
+    }
+    if (session.workflow?.intent === 'draft-sdd') {
+      if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
+      return deliverHere();
+    }
+    if (session.releaseIntake && !cut && !force) return answerRelease(session, { answer: displayText ?? text });
+    const first = !session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
+    const where = first && taskEntryWorkspace(session.cwd, session.workspaceId);
+    const prepared = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
+    if (prepared?.workflow.intent === 'draft-sdd') {
+      const withIssue = await attachDraftIssue(prepared, text);
+      if (clientMessageId != null) {
+        const prior = sessions.readDelivery(session.id, clientMessageId);
+        if (prior?.receipt.state === 'cancelled') return prior;
+      }
+      if (!session.workflow) sessions.update(session.id, { workflow: withIssue.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
+        readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
+      return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
+    }
+    if (!cut && !force && !fullTaskCommand(text)) {
+      const selected = routing.choose(session, { answer: text }, scope, delivery);
+      if (selected) return selected;
+    }
+    if (first && !cut && !force && !Object.keys(scope).length) {
+      const ref = where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
+      if (ref) {
+        const result = await openTaskInput(where, text, session, ref, session, delivery);
+        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+      }
+      if (where && targetRequest(displayText ?? text)) {
+        const plan = await planReleases(displayText ?? text, '', releaseScopeTask(displayText ?? text), null, where.id);
+        if (plan.targets || plan.releaseWarning) {
+          const result = await openReleaseInput(where, text, session, plan, session, scope, delivery);
+          return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+            : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+        }
+      }
+      if (root && prepared?.workflow.harness) {
+        const result = await routing.open(root, text, { ...prepared, model: session.model }, scope, session, delivery);
+        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+      }
+      if (prepared && !session.routingId) {
+        sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
+          ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
+        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, requestText: displayText ?? text });
+      }
+    }
+    if (!cut && !force && !session.parentId && session.kind === 'chat' && (targetRequest(displayText ?? text) || releaseContextReply(displayText ?? text))) {
+      const task = releaseScopeTask(displayText ?? text, scope, session);
+      const where = task && taskEntryWorkspace(session.cwd, session.workspaceId);
+      if (where) {
+        const plan = await planReleases(displayText ?? text, '', task, null, task.workspaceId ?? where.id);
+        if (plan.targets || plan.releaseWarning) {
+          const result = await openReleaseInput(where, text, session, plan, session, scope, delivery);
+          return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
+            : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+        }
+      }
+    }
+    if (session.workflow?.harness && session.turnCount && !Object.keys(scope).length) {
+      return deliverHere();
+    }
+    if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
+    const continuation = !cut && !force && (!sessions.isRunning(session.id) || Object.keys(scope).length > 0) &&
+      routing.selectsContinuation(displayText ?? text, scope);
+    if (root && !cut && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
+      const current = !session.turnCount ? session : null;
+      const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) }, scope, current ?? (continuation ? session : null), delivery);
+      if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
+      return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
+    }
+    return deliverHere();
+  });
+  // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
+  route('GET', '/api/sessions/:id/clipboard/:clip', ({ params, query }) =>
+    clipboardFile(sessions.attachmentsDir(params.id), params.clip, check(query, { sha: 'string' }).sha));
+  route('GET', '/api/sessions/:id/context', ({ params, query }) => {
+    for (const key of ['detail', 'refresh']) {
+      if (query[key] !== undefined && !['0', '1'].includes(query[key])) fail(400, `${key} должен быть 0 или 1`);
+    }
+    return sessions.contextUsage(params.id, { detail: query.detail === '1', refresh: query.refresh === '1' });
+  });
+  route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
+    const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
+    const s = sessions.get(params.id);
+    if (s.releaseProposal?.questionId === answer.questionId) return answerReleaseProposal(s, answer);
+    return answerRelease(s, answer) ?? routing.choose(s, answer) ?? sessions.answerQuestion(params.id, answer);
+  });
+  route('POST', '/api/sessions/:id/permission', ({ params, body }) => sessions.permission(params.id, check(body, { permissionId: 'string', optionId: 'string', note: 'string?' })));
+  route('POST', '/api/sessions/:id/approval-delegation', ({ params, body }) => orch.setApprovalDelegation(params.id, check(body, { enabled: 'boolean' }).enabled));
+  route('POST', '/api/sessions/:id/cancel-retry', ({ params }) => sessions.cancelRetry(params.id));
+  route('POST', '/api/sessions/:id/continue-in-new-chat', async ({ params, body }) => {
+    const session = sessions.get(params.id);
+    if (!session.routingId || session.acpRecovery || body?.branch === true) return sessions.continueInNewChat(params.id, { branch: body?.branch === true });
+    const root = routing.rootFor(session.cwd, session.workspaceId);
+    if (!root || session.workRoute?.state === 'selection_required') fail(409, 'Укажите точный WorkRun для продолжения');
+    return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
+  });
+  route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
+  route('POST', '/api/sessions/:id/revive', ({ params, body }) => sessions.revive(params.id, check(body || {}, { expectedAttemptId: 'string?' }))); // «Повторить»: continue a broken chat
+  // «Привязать задачу»: a tracker key or link (imported, else a local task with that key) bound to a chat that worked without one
+  route('POST', '/api/sessions/:id/task', async ({ params, body }) => {
+    check(body, { ref: 'string', rename: 'boolean?' });
+    const s = sessions.get(params.id);
+    if (s.kind !== 'chat' || s.virtual) fail(400, 'задачу можно привязать только к чату');
+    const ref = body.ref.trim();
+    const key = ref.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || fail(400, 'нужен ключ задачи (например PROJ-123) или ссылка на неё');
+    let task = db.tasks.find((t) => t.externalId === key) || null;
+    if (!task && config.integrations.tasks?.enabled) task = await importIssue({ config, mcp, tasks, ref }).catch(() => null);
+    task ||= tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user');
+    return orch.bindTask(task, s, { rename: body.rename !== false });
+  });
+  route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.view(sessions.unqueue(params.id, params.qid)));
+  route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.view(sessions.sendQueue(params.id,
+    check(body || {}, { interrupt: 'boolean?', targetId: 'string?', expectedTurn: 'number?' }))));
+  route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
+    sessions.get(params.id);
+    return routing.readMessage(params.id, params.clientMessageId) ?? sessions.deliveryStatus(params.id, params.clientMessageId);
+  });
+  route('DELETE', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
+    sessions.get(params.id);
+    return routing.cancelMessage(params.id, params.clientMessageId) ?? sessions.cancelDelivery(params.id, params.clientMessageId);
+  });
+  route('POST', '/api/sessions/:id/restart', ({ params, body }) => sessions.restart(params.id, { keepContext: body?.keepContext === true }));
+  route('GET', '/api/sessions/:id/log', ({ params }) => sessions.logTail(params.id));
+  route('GET', '/api/sessions/:id/subagents', ({ params }) => sessions.subagents(params.id));
+}

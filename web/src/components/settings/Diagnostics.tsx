@@ -41,19 +41,21 @@ export function Diagnostics() {
     } catch { setCopyStatus('Не удалось скопировать отчёт') }
   }
   return <section className="settings-section" id="set-diagnostics" aria-labelledby="diagnostics-title">
-    <h2 id="diagnostics-title">Диагностика</h2>
+    <h2 id="diagnostics-title">Состояние системы</h2>
     {status === 'loading' && <p className="set-note" role="status">Загружаем состояние…</p>}
     {status === 'error' && <p className="field-error" role="alert">Диагностика недоступна.</p>}
     {report && <dl className="status-grid">
       <dt>Harness</dt><dd>{report.version ?? 'Не определена'}</dd>
       <dt>GigaCode</dt><dd>{report.gigacode.version ?? 'Версия не определена'} · {transportLabel[report.gigacode.transport]}</dd>
       <dt>Авторизация</dt><dd>{authLabel[report.gigacode.auth]}</dd>
-      <dt>MCP</dt><dd>Интеграции доступны: {report.mcp.integrations.ready}. Недоступны: {report.mcp.integrations.unavailable}. Серверы агентов в конфигурации: {report.mcp.agentOnly}. Последнее наблюдение агента: подключены {report.mcp.agentObserved.ready}, недоступны {report.mcp.agentObserved.unavailable}.</dd>
+      <dt>Сервисы Harness</dt><dd>Доступно {report.mcp.integrations.ready} · недоступно {report.mcp.integrations.unavailable}</dd>
+      <dt>MCP агента</dt><dd>Настроено {report.mcp.agentOnly} · подключено {report.mcp.agentObserved.ready} · недоступно {report.mcp.agentObserved.unavailable}</dd>
       <dt>Расширения</dt><dd>Обнаружено профилей: {report.extensions.observedProfiles}. Команд: {report.extensions.observedCommands}. Тестовых профилей: {report.extensions.mockProfiles}.{report.extensions.demo && ' Деморежим.'}</dd>
       <dt>Источники настроек</dt><dd>{configLabels[report.sources.configuration]}. Ключи: {credentialLabels[report.sources.credentials]}.
         {report.sources.localOverrides && ' Есть локальные настройки.'}{report.sources.agentSettings && ' Используются настройки агента.'}
         {report.sources.projectPreferences && ' Есть настройки проектов.'}</dd>
-      <dt>Процессы и очередь</dt><dd>Процессов: {report.processes}. Сообщений: {report.queue.messages}. Ждут запуска: {report.queue.waitingForSlot}. Ждут ответа: {report.queue.waitingForAnswer}.</dd>
+      <dt>Процессы</dt><dd>{report.processes}</dd>
+      <dt>В очереди</dt><dd>Сообщений {report.queue.messages} · ждут запуска {report.queue.waitingForSlot} · ждут ответа {report.queue.waitingForAnswer}</dd>
       <dt>Ошибки запуска</dt><dd>Таймаут: {report.errors.startup.timeout}. Вход: {report.errors.startup.authorization}. Процесс: {report.errors.startup.process}.</dd>
       <dt>Восстановление</dt><dd>Прерванных чатов: {report.errors.interrupted}. Требуют восстановления: {report.errors.recoveryRequired}. Прерванных проверок: {report.errors.interruptedChecks}. Неизвестный исход внешних действий: {report.errors.unknownExternalResults ?? 'нет данных'}.</dd>
     </dl>}

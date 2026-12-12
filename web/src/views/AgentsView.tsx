@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, LayoutList, MessageSquarePlus, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
 import { getState, openDialog, openSession, openTask, openWorktree, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
@@ -23,9 +23,10 @@ import type { Session, Task, Worktree, Workspace } from '../types'
 
 const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Проект', none: 'Нет' }
 const FILTERS: Filter[] = ['all', 'run', 'you', 'review', 'blocked', 'fail', 'done', 'archive']
+const FILTER_LABEL: Record<Filter, string> = { ...CAT_LABEL, all: 'Все', archive: 'Архив', review: 'На проверку', blocked: 'Заблокированы' }
 const EMPTY: Record<Filter, string> = {
-  all: 'Пока нет работ', you: 'Никто не ждёт вас', run: 'Сейчас никто не работает', fail: 'Ошибок нет',
-  done: 'Нет работ без активности', review: 'Работ на проверку нет', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
+  all: 'Агенты ещё не запущены', you: 'Нет вопросов и запросов доступа', run: 'Нет активных запусков', fail: 'Ошибок нет',
+  done: 'Нет неактивных чатов', review: 'Нет результатов для проверки', blocked: 'Заблокированных работ нет', archive: 'Архив пуст',
 }
 const PAGE = 24
 const TEAM_PAGE = 12
@@ -67,6 +68,7 @@ export function AgentsView() {
   const notices = useStore((s) => s.notifications)
   const filter = useStore((s) => s.agentsMode)
   const loaded = useStore((s) => s.loaded)
+  const searchRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState(() => loadDraft<string>('agents:query') ?? '')
   const [group, setGroup] = useState<GroupBy>(() => {
     const saved = loadDraft<GroupBy>('agents:group')
@@ -109,17 +111,21 @@ export function AgentsView() {
   }), [doneNotices, taskOf, tasks])
   const active = useMemo(() => agentRows(sessions, sessionVisualState, false, options), [sessions, options])
   const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
-  const counts = countCats(active)
-  const awaitingReview = active.filter((r) => r.review).length
-  const blocked = active.filter(r => r.blocked).length
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
     return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []), project(s).name, s.cwd, s.worktreePath, s.branch,
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
   const showFinished = useStore(st => showFinishedSubagents(st.settings))
-  const visible = (archive ? archived : active).filter((r) => inFilter(r, filter) && rowMatches(r, query, fields) &&
-    (filter !== 'all' || query.trim() || showFinished || r.review || !isSettledSubagent(r.s)))
+  const matches = (r: Row) => rowMatches(r, query, fields)
+  const matching = active.filter(matches)
+  const matchingArchive = archived.filter(matches)
+  const all = matching.filter(r => query.trim() || showFinished || r.review || !isSettledSubagent(r.s))
+  const counts = countCats(matching)
+  const awaitingReview = matching.filter(r => r.review).length
+  const blocked = matching.filter(r => r.blocked).length
+  const totals = { ...counts, all: all.length, archive: matchingArchive.length, review: awaitingReview, blocked }
+  const visible = archive ? matchingArchive : filter === 'all' ? all : matching.filter(r => inFilter(r, filter))
   const groups = groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
   const showImportant = filter === 'all' && !query.trim()
   const offset = archive ? Math.min(more, Math.max(0, Math.ceil(visible.length / PAGE) - 1) * PAGE) : 0
@@ -177,7 +183,7 @@ export function AgentsView() {
       <header className="view-head ag-view-head">
         <h1>Агенты</h1>
         {policy?.maxActiveWorkers && <span className="ag-limits" data-tip="Максимальное число параллельных запусков">
-          Слоты {budget ? `${budget.usedSlots}/` : ''}{policy.maxActiveWorkers}{policy.maxWorkersPerTask && ` · на задачу ${policy.strategy === 'solo' ? 1 : policy.maxWorkersPerTask}`}{queuedExecutions > 0 && ` · в очереди ${queuedExecutions}`}
+          Занято мест {budget ? `${budget.usedSlots}/` : ''}{policy.maxActiveWorkers}{policy.maxWorkersPerTask && ` · на задачу ${policy.strategy === 'solo' ? 1 : policy.maxWorkersPerTask}`}{queuedExecutions > 0 && ` · в очереди ${queuedExecutions}`}
           {budget && ` · проверки ${budget.activeBuilds}/${policy.maxConcurrentChecks ?? 1}`}
           {!!budget?.waitingForBuild && ` · ждут проверки ${budget.waitingForBuild}`}
           {!!budget?.waitingForMemory && ` · ждут памяти ${budget.waitingForMemory}`}
@@ -186,7 +192,7 @@ export function AgentsView() {
         <span className="grow" />
         <div className="search ag-search">
           <Search aria-hidden />
-          <input className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
+          <input ref={searchRef} className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
             onChange={(e) => { setQuery(e.target.value); reset() }} />
         </div>
         <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
@@ -194,17 +200,18 @@ export function AgentsView() {
         <button type="button" className="btn ag-new" onClick={() => openDialog({ kind: 'chat' })}><MessageSquarePlus aria-hidden />Новый чат…</button>
       </header>
 
+      <span className="sr-only" role="status" aria-atomic="true">{loaded && `Работ в разделе «${FILTER_LABEL[filter]}» по текущему фильтру: ${visible.length}`}</span>
       <div className="ag-toolbar">
         <div className="ag-chips" role="group" aria-label="Фильтр работ">
-          {FILTERS.map((f) => {
-            const n = f === 'all' ? active.length : f === 'archive' ? archived.length : f === 'review' ? awaitingReview : f === 'blocked' ? blocked : counts[f]
-            return <Chip key={f} pressed={filter === f} onClick={() => updateFilter(f)}>
-              {f === 'all' ? 'Все' : f === 'archive' ? 'Архив' : f === 'review' ? 'На проверку' : f === 'blocked' ? 'Заблокированы' : CAT_LABEL[f]} <span className="ag-chip-n num">{n}</span>
+          {FILTERS.map(f => (
+            <Chip key={f} pressed={filter === f} onClick={() => updateFilter(f)}>
+              {FILTER_LABEL[f]} <span className="ag-chip-n num">{totals[f]}</span>
             </Chip>
-          })}
+          ))}
         </div>
-        <span className="grow" />
-        {visible.length > 0 && <button type="button" className="btn btn-sm btn-ghost" aria-pressed={selecting}
+        <Select size="sm" label="Фильтр работ" value={filter} onChange={updateFilter}
+          options={FILTERS.map(f => ({ value: f, label: `${FILTER_LABEL[f]} (${totals[f]})` }))} />
+        {(selecting || visible.length > 0) && <button type="button" className="btn btn-sm btn-ghost" aria-pressed={selecting}
           onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Закончить выбор' : 'Выбрать'}</button>}
       </div>
       {selecting && rendered.length > 0 && (
@@ -230,13 +237,14 @@ export function AgentsView() {
       )}
 
       {!loaded ? <Loading label="Загружаем работы…" /> : !visible.length ? (
-        <div className="empty">
+        <div className="empty ag-empty">
           <h2>{query.trim() ? 'Ничего не найдено' : EMPTY[filter]}</h2>
-          {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset() }}>Очистить поиск</button>
-            : filter === 'all' && <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}>Новый чат…</button>}
+          {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset(); searchRef.current?.focus() }}>Очистить поиск</button>
+            : filter !== 'all' ? <button type="button" className="btn" onClick={() => { updateFilter('all'); searchRef.current?.focus() }}>Все работы</button>
+            : <button type="button" className="btn" onClick={() => openDialog({ kind: 'chat' })}>Новый чат…</button>}
         </div>
       ) : (
-        <div className="ag-list">
+        <div key={JSON.stringify([filter, query, group])} className="ag-list">
           {renderedGroups.filter((g) => g.rows.length > 0).map((g) => (
             <section key={g.key} aria-label={g.label || (archive ? 'Архивные чаты' : 'Работы')}>
               {g.label && <h2 className="ag-group">{g.label} <span className="num muted">{g.total}</span></h2>}
@@ -398,7 +406,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
         </div>
         <time className="ag-time muted num" dateTime={new Date(who.lastActivityAt).toISOString()} data-tip={fullTime(who.lastActivityAt)}>{ago(who.lastActivityAt, now)}</time>
         <div className="ag-actions">
-          <button type="button" className={`btn btn-sm ${waiting ? 'btn-primary' : 'btn-ghost'}`} onClick={run}
+          <button type="button" className={`btn btn-sm ${waiting ? 'btn-primary' : 'btn-ghost'}`} onClick={run} aria-label={`${primary} · ${title}`}
             aria-expanded={waiting ? detail?.reply === who.id : undefined} aria-controls={waiting && detail?.reply === who.id ? detailId : undefined}>{primary}</button>
           <MenuButton label={`Действия: ${title}`} icon={<Ellipsis aria-hidden />} align="right" className="icon-btn-sm" items={menu} />
         </div>

@@ -1,7 +1,26 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogModel, compactModelName, pickerModels } from './models.ts'
+import { catalogModel, compactModelName, pickerModels, pickerSelection } from './models.ts'
+
+test('загрузка относится к показанной модели, неизвестный ID не наследует индикатор другой модели', () => {
+  const load = { level: 'low' as const, source: 'catalogue', at: 100, expiresAt: 200 }
+  const models = [{ id: 'Main', load }, { id: 'Other', load: { ...load, level: 'high' as const } }]
+  assert.equal(pickerSelection(models, null, null, 'Main').entry?.load, load)
+  assert.equal(pickerSelection(models, 'Other', 'Main', 'Main').entry?.load?.level, 'high')
+  assert.equal(pickerSelection(models, null, 'Manual', 'Main').entry, undefined)
+  assert.equal(pickerSelection(models, 'Unknown', 'Main', 'Main').entry, undefined)
+  assert.equal(pickerSelection(models, null, null, null).entry, undefined)
+})
+
+test('снимок настроек не переносит доступность или загрузку исчезнувших моделей в новый каталог', () => {
+  const load = { level: 'low' as const, source: 'catalogue', at: 100, expiresAt: 200 }
+  const models = pickerModels([{ id: 'Live', load, available: true }], [
+    { id: 'Old', label: 'Ручная', available: true, load }, 'OLD',
+    { id: 'Live', available: false, label: 'Текущая', load: null },
+  ])
+  assert.deepEqual(models, [{ id: 'Live', label: 'Текущая', load, available: true }, { id: 'Old', label: 'Ручная' }])
+})
 
 test('compact model captions preserve ambiguous provider versions', () => {
   const id = 'Example-V2-Flash-1017-262k'

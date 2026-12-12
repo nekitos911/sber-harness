@@ -2,57 +2,51 @@
 // Usage: node server/index.js [--dev] [--demo] [--print-config] [--check]
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
 import { diagnostics } from './diagnostics.js';
-import { samePath, insidePath } from './workspace-paths.js';
-import { clipboardFile, clipboardPreview, expandClipboard, storeClipboard, isClipboardPath, outsideClipboard } from './clipboard-attachments.js';
-import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
-import { createWorktreeCleanup } from './worktree-cleanup.js';
+import { samePath } from './workspace-paths.js';
+import { storeClipboard } from './clipboard-attachments.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { deriveMcpToken, validMcpLease } from './mcp-lease.js';
 import { fileURLToPath } from 'node:url';
-import { spawn as spawnProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { ACP_POOL_DEFAULTS, validAcpLimit, loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
 import { createRuntimeControl, localOrigin, runtimeProof } from './runtime-control.js';
 import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
-import { createProjectFolder } from './project-folder.js';
-import { createTasks, STATUSES, managedDelivery } from './tasks.js';
-import { createSessions, newId, settledTool, titleFrom } from './sessions.js';
-import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
+import { createTasks, STATUSES } from './tasks.js';
+import { createSessions } from './sessions.js';
 import { discoverSddWorkflows } from './sdd-workflows.js';
-import { configuredTaskKey, exactTaskIntent, hasTaskLink, nativeTemplate } from './task-intent.js';
-import { createWorkRouting, fullTaskCommand, gitIdentity } from './work-routing.js';
-import { createOrchestration, commonDir, render } from './orchestration.js';
+import { createWorkRouting } from './work-routing.js';
+import { createOrchestration } from './orchestration.js';
 import * as git from './git.js';
-import { createCommitScope, createAgentCandidate, recordGitWrite } from './commit-scope.js';
+import { createCommitScope } from './commit-scope.js';
 import * as wfs from './fs.js';
 import { createMcpManager, loadSecrets, secretsFile, serverDefs, serversFromFile } from './mcp-client.js';
 import { registerMcpSettings } from './mcp-settings.js';
 import { extensionCatalog } from './extension-catalog.js';
 import { launchers, gigacodeCommand } from './launchers.js';
-import { isAlive, locate, processStartTime, resolveCommand, spawnOptions } from './runner.js';
+import { isAlive, locate, processStartTime } from './runner.js';
 import { connectionKey, connectionView, versionProbe } from './agent-connection.js';
 import { createModelCatalog, scanModelRefs, GRADES } from './models.js';
-import { pickFolder } from './pick-folder.js';
-import { limiter } from './execution-admission.js';
-import { runCheck, suggestCheck } from './checks.js';
+import { suggestCheck } from './checks.js';
 import { createProjectSettings } from './project-settings.js';
-import { candidateEvidence } from './orchestration-evidence.js';
-import { codeHints, hintsLine } from './hints.js';
-import { readSdd } from './sdd.js';
-import { generateMessage } from './generate.js';
-import { resolveReleases, releasePlanLine, listReleases, targetRequest, resolveTargetPlan, releaseContextReply, blocksReleaseAuthority, targetBranchHeads, authorizesLocalTargetAdjustment } from './releases.js';
-import { createAdopter } from './adopt.js';
-import { createHistory, historyMessages } from './history.js';
-import { runJob, jobStep, JOB_ID_RE, holdJob } from './jobs.js';
+import { runJob, jobStep, JOB_ID_RE } from './jobs.js';
 import { DEMO_PORT, demoOverrides, seedDemoRepos, seedDemoTasks } from './demo.js';
-import { importTasks, importIssue, readIssueSnapshot, transitionTask, getExternal, getTransitions, importChildren, syncColumn, getPath, settleClosedTasks } from './integrations/tasks.js';
+import { getExternal, settleClosedTasks } from './integrations/tasks.js';
 import { pendingMutations, resolveMutation } from './integrations/mutations.js';
-import { fillTemplate, createPullRequest, findOpenPr, prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState } from './integrations/pr.js';
+import { prEnabled } from './integrations/pr.js';
+import { check, fail, pick } from './route-validation.js';
+import { registerWorkspaceRoutes } from './workspace-routes.js';
+import { registerTaskRoutes } from './task-routes.js';
+import { registerHandoffRoutes } from './handoff-routes.js';
+import { registerSessionRoutes } from './session-routes.js';
+import { registerGitRoutes } from './git-routes.js';
+import { registerPrRoutes } from './pr-routes.js';
+import { registerHistoryRoutes } from './history-routes.js';
+import { registerFileRoutes } from './file-routes.js';
 
 const MAX_BODY = 1024 * 1024;
 const MIME = {
@@ -84,39 +78,9 @@ const JOB_TITLES = {
 const GIT_KEYS = ['defaultBase', 'branchTemplate', 'portBranchTemplate', 'commitTitleTemplate', 'prTitleTemplate'];
 const TASK_VARS = ['{taskUrl}', '{key}', '{id}', '{description}'];
 const hasTaskVar = (tpl) => TASK_VARS.some((v) => tpl.includes(v));
-
-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
-const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
-
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-
-/**
- * Text whose letters were lost on the way: no letter at all, several «??» groups (Cyrillic sent by a non-UTF-8 client,
- * e.g. Windows PowerShell 5.1 Invoke-RestMethod). Refused so the caller fixes the encoding instead of making a «?????» chat.
- */
-export const garbled = (t) => typeof t === 'string' && !/\p{L}/u.test(t) && /\?{2,}[\s\p{P}]+\?{2,}/u.test(t);
-function notGarbled(...texts) {
-  if (texts.some(garbled)) fail(400, 'При передаче буквы заменились знаками «?». Отправьте тело запроса как байты UTF-8 с типом application/json; charset=utf-8.');
-}
-
-/** Validates `obj` against { field: 'string' | 'string?' | 'boolean?' | 'number?' | 'array?' }. */
-function check(obj, spec) {
-  for (const [k, t] of Object.entries(spec)) {
-    const optional = t.endsWith('?');
-    const type = optional ? t.slice(0, -1) : t;
-    const v = obj[k];
-    if (v === undefined || v === null) {
-      if (!optional) fail(400, `нужен параметр ${k}`);
-      continue;
-    }
-    const ok = type === 'array' ? Array.isArray(v) && v.every((x) => typeof x === 'string') : typeof v === type;
-    if (!ok) fail(400, `${k}: нужен ${type === 'array' ? 'массив строк' : `тип ${type}`}`);
-  }
-  return obj;
-}
-
-const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map((k) => [k, obj[k]]));
+export { garbled } from './route-validation.js';
 
 function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
@@ -238,7 +202,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   }
   const commitScope = createCommitScope({ store, sessions, config });
   const orch = createOrchestration({ config, store, bus, tasks, sessions, routing, projectSettings, mcp, commitScope,
-    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p), proposeTargets: (...args) => proposeReleaseTargets(...args) });
+    refreshTask: refreshTaskSources, addWorkspace: (p) => addWorkspace(p), proposeTargets: (...args) => intake.proposeReleaseTargets(...args) });
   const tokenBuf = Buffer.from(store.token);
   const sameToken = (token, expected) => {
     if (typeof token !== 'string' || token.length > expected.length) return false;
@@ -301,174 +265,6 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (db.sessions.some((s) => s.atRoot && s.status === 'running')) orch.linkAgentWorktrees().catch(() => {}); // tasks and chats
   }, 30000);
   linkTimer.unref?.();
-
-  // ---- tracker sync ----
-  let tasksProblem = null;
-  let syncing = null;
-  let syncTimer = null;
-  const syncStatus = () => ({
-    tasksCheckedAt: db.prefs?.tasksCheckedAt || 0, tasksProblem, tasksSyncing: !!syncing,
-  });
-  function runSync() {
-    if (syncing) return syncing;
-    syncing = importTasks({ config, mcp, tasks })
-      .then((r) => {
-        tasksProblem = null;
-        (db.prefs ??= {}).tasksCheckedAt = Date.now();
-        store.save();
-        return r;
-      }, (e) => {
-        if (e.status !== 501) tasksProblem = { error: e.message, at: Date.now() };
-        throw e;
-      })
-      .finally(() => { syncing = null; bus.send({ t: 'tracker.sync', status: syncStatus() }); });
-    bus.send({ t: 'tracker.sync', status: syncStatus() });
-    return syncing;
-  }
-  function scheduleSync() {
-    clearInterval(syncTimer);
-    const cfg = config.integrations.tasks;
-    const sec = Number(cfg?.refreshSec) || 0;
-    if (!cfg?.enabled || sec <= 0) return;
-    // only while a UI is connected; importTasks updates (and so broadcasts) changed tasks only
-    syncTimer = setInterval(() => { if (wss.clients.size > 0) runSync().catch(() => {}); }, Math.max(sec, 10) * 1000);
-    syncTimer.unref?.();
-  }
-
-  /** Tracker writes are explicit and never silent: a failure keeps the board as is, logs ⚠ on the task and notifies. */
-  async function trackerWrite(task, what, fn) {
-    try {
-      await fn();
-    } catch (e) {
-      tasks.addLog(task.id, 'harness', `⚠ Трекер: не удалось (${what}): ${e.message}`, 'tracker_transition', { error: e.message });
-      orch.notify({ kind: 'error', taskId: task.id, text: `${tasks.key(task)}: трекер — не удалось (${what}): ${e.message}` });
-    }
-  }
-
-  const tracksTracker = (task) => !!(config.integrations.tasks?.enabled && task?.externalId);
-
-  /** "Take into work": integrations.tasks.onStartTransition (explicit id) or, with board.moveSyncsTracker, the in_progress column. */
-  async function trackerOnStart(task) {
-    if (!tracksTracker(task)) return;
-    const transition = config.integrations.tasks.onStartTransition;
-    if (transition) {
-      return trackerWrite(task, `переход «${transition}»`, () => transitionTask({ config, mcp, tasks, task, transition, status: transition, comment: 'Взято в работу через harness' }));
-    }
-    if (config.board?.moveSyncsTracker) return trackerWrite(task, 'синхронизация в «in_progress»', () => syncColumn({ config, mcp, tasks, task, status: 'in_progress' }));
-  }
-
-  // ---- PR status of tasks (observe-only) ----
-  let prTimer = null;
-  let prRefreshing = false;
-  async function refreshPrs() {
-    if (prRefreshing) return;
-    prRefreshing = true;
-    for (const key of [...prsCache.keys()].filter((k) => k.endsWith('|open'))) collectPrs(...key.split('|'), true).catch(() => {}); // the «Пулл-реквесты» screen stays fresh (open PRs: merged/closed lists refresh on demand)
-    try {
-      for (const t of db.tasks) {
-        const ws = t.branch && db.workspaces.find((w) => w.id === t.workspaceId);
-        if (ws) await refreshTaskPr({ config, mcp, tasks, task: t, cwd: ws.path }).catch(() => {});
-      }
-    } finally {
-      prRefreshing = false;
-    }
-  }
-  /**
-   * GET /api/prs: open pull requests of every registered git repository with a parseable origin. mine = mine
-   * (the code host's login), tracked = those whose head is a task branch or a worktree of that repository. Linked to
-   * tasks (a task key in the head branch) and agents (an agent-made worktree / the task's assignee). Cached 3 min.
-   */
-  const prsCache = new Map(); // `${scope}|${state}` -> { at, data: Promise }
-  /** scope: mine (my PRs), review (where I am a reviewer), tracked (task branches / worktrees), all; state: open|merged|declined|all. */
-  function collectPrs(scope, state = 'open', fresh = false) {
-    if (!prEnabled(config, mcp)) fail(501, 'интеграция PR выключена (integrations.pr.enabled)');
-    if (!config.integrations.pr.listTool) fail(501, 'не настроен integrations.pr.listTool');
-    const cacheKey = `${scope}|${state}`;
-    const hit = prsCache.get(cacheKey);
-    if (!fresh && hit && Date.now() - hit.at < 180000) return hit.data;
-    const data = (async () => {
-      const errors = [];
-      let me = null;
-      let meSource = null;
-      if (scope === 'mine' || scope === 'review') {
-        const who = await prMe({ config, mcp });
-        ({ login: me, source: meSource } = who);
-        if (who.warning) errors.push({ repo: null, error: who.warning });
-      }
-      // a repository registered by several workspaces (main checkout + worktrees, other clones) is asked once: the first
-      // one that has an origin; the host's project keys ignore case (ssh …/PROJ/x and https …/scm/proj/x are one repository)
-      const first = new Map(); // lower-case repo -> workspace
-      for (const ws of db.workspaces.filter((w) => w.isGit && !w.kind)) {
-        const info = await git.remoteInfo(ws.path).catch(() => ({}));
-        const key = info.repo?.toLowerCase();
-        if (info.project && info.repository && !first.has(key)) first.set(key, { ws, ...info });
-      }
-      const slots = limiter(4);
-      const lists = await Promise.all([...first.values()].map(({ ws, project, repository, repo }) => slots(async () => {
-        try {
-          const author = scope === 'mine' ? me : null;
-          const [pulls, wts] = await Promise.all([repoPulls({ config, mcp, project, repository, author, state }), git.worktrees(ws.path).catch(() => [])]);
-          const mine = (n) => !!n && !!me && String(n).toLowerCase() === String(me).toLowerCase();
-          const keep = { mine: () => true, all: () => true, tracked: (it) => it.tracked, review: (it) => it.reviewers.some((r) => mine(r.name)) }[scope];
-          return pulls.map((p) => prItem(ws, { project, repo }, p, wts)).filter(keep).map(({ tracked, ...it }) => it);
-        } catch (e) {
-          errors.push({ repo, error: e.message });
-          return [];
-        }
-      })));
-      const items = dedupePrs(lists.flat()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      return { me, meSource, items, errors, at: Date.now() };
-    })();
-    prsCache.set(cacheKey, { at: Date.now(), data });
-    data.catch(() => { if (prsCache.get(cacheKey)?.data === data) prsCache.delete(cacheKey); });
-    return data;
-  }
-
-  /**
-   * One item per pull request, whichever registration (main checkout, worktree, another clone) or page of the host's
-   * list it came from: project/repository and number identify it even when the host changes the human link.
-   */
-  function dedupePrs(items) {
-    const seen = new Set();
-    return items.filter((it) => {
-      const key = `${it.repo}#${it.index}`.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  }
-
-  /** One pull request of `ws` as a /api/prs item; `tracked`: its head is a task branch or a worktree of the repo. */
-  function prItem(ws, { project, repo }, p, wts) {
-    const cfg = config.integrations.pr;
-    const head = p.head?.name ?? null;
-    const own = (t) => !t.workspaceId || t.workspaceId === ws.id;
-    const token = (k) => k && head && new RegExp(`(^|[^A-Za-z0-9])${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![0-9])`, 'i').test(head);
-    const task = db.tasks.find((t) => own(t) && head && (t.branch === head || (t.worktrees || []).some((w) => w.branch === head)))
-      || db.tasks.find((t) => own(t) && !t.hidden && (token(t.externalId) || token(t.id)));
-    const wt = head && wts.find((w) => !w.main && w.branch === head);
-    const meta = wt ? orch.worktreeMeta(wt.path) : null;
-    const agentWt = meta?.createdBy === 'agent';
-    const sessionId = (agentWt && meta.createdBySession) || task?.assigneeSessionId || null;
-    return {
-      workspaceId: ws.id, repo, project, index: Number(p.index), title: p.title ?? '', state: pullState(p),
-      url: getPath(p, cfg.urlPath ?? 'html_url') ?? null, head, base: p.base?.name ?? null, author: prAuthor(p),
-      reviewers: Array.isArray(p.reviewers) ? p.reviewers.map((r) => ({ name: r?.username ?? r?.name ?? r?.login ?? null, status: r?.status ?? null })) : [],
-      mergeable: typeof p.mergeable === 'boolean' ? p.mergeable : null,
-      updatedAt: Date.parse(p.updated_at) || null, createdAt: Date.parse(p.created_at) || null,
-      taskId: task?.id ?? null, taskKey: task ? tasks.key(task) : null, sessionId, byAgent: !!(agentWt || task?.assigneeSessionId),
-      tracked: !!(task?.branch === head || (task?.worktrees || []).some((w) => w.branch === head) || wt),
-    };
-  }
-
-  function schedulePrs() {
-    clearInterval(prTimer);
-    const cfg = config.integrations.pr;
-    const sec = Number(cfg?.refreshSec) || 0;
-    if (!prEnabled(config, mcp) || !cfg.listTool || sec <= 0) return;
-    prTimer = setInterval(() => { if (wss.clients.size > 0) refreshPrs(); }, Math.max(sec, 30) * 1000);
-    prTimer.unref?.();
-  }
 
   // ---- settings: GET/PUT /api/settings, saved into harness.config.local.json (never secrets) ----
   function settingsView() {
@@ -1124,15 +920,13 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if (settings.modelGrades || settings.modelGradeFallbacks || settings.allowedGrades) sessions.modelChoicesChanged(id);
     }
     if (mcpServers || disabledMcp || secretNames) mcp.invalidate();
-    if (patch.integrations?.tasks || mcpServers || disabledMcp) scheduleSync();
+    if (patch.integrations?.tasks || mcpServers || disabledMcp) tracker.scheduleSync();
     if (patch.integrations?.pr || mcpServers || disabledMcp) {
-      prsCache.clear();
-      schedulePrs();
+      prs.invalidate();
+      prs.schedulePrs();
     }
     if (patch.workspaces) {
-      await registerConfiguredWorkspaces();
-      syncRootWorkspace();
-      emitWorkspaces(); // the projects folder may have moved
+      await reloadWorkspaces();
     }
     if (patch.user && Object.hasOwn(patch.user, 'setupDone')) {
       bus.send({ t: 'setup.changed', done: !!config.user?.setupDone, defaultAgent: config.defaultAgent });
@@ -1234,150 +1028,6 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     return { resolved, probe, saved, ...((!edit || saved) && { info: agentInfo(id, false) }) };
   }
 
-  // ---- worktree management ----
-  // tests inject a stub instead of launching a file manager; a .cmd launcher (code.cmd) is resolved like the agent CLIs
-  const openSpawner = opts.openSpawner || ((command, args, o) => {
-    const { file, args: pre } = resolveCommand(command);
-    return spawnProcess(file, [...pre, ...args], o);
-  });
-  const wtCache = new Map(); // path -> { at, data: Promise } — the git-heavy fields (dirty, ahead)
-  const WT_CACHE_MS = 30000;
-  const gitSlots = limiter(4); // ~10 repos x 10-20 worktrees: at most 4 enrichment git runs at a time
-  const metaKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-  // sessions working in the worktree `root`, also from a subfolder of it (a known worktreePath is exact)
-  const sessionsIn = (root) => db.sessions.filter((s) => !s.virtual && (s.worktreePath ? samePath(s.worktreePath, root) : insidePath(root, s.cwd)));
-  const waitGone = async (pid) => {
-    for (let i = 0; i < 50; i++) {
-      try { process.kill(pid, 0); } catch { return; }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  };
-
-  function taskOf(ws, wt) {
-    return db.tasks.find(t => t.worktrees?.some(row => row.workspaceId === ws.id && samePath(row.path, wt.path)))
-      || sessionsIn(wt.path).map((s) => s.taskId && tasks.find(s.taskId)).find(Boolean)
-      || db.tasks.find(t => wt.branch && t.workspaceId === ws.id && t.branch === wt.branch &&
-        !t.unconfirmedWorktrees?.some(row => samePath(row.path, wt.path))) || null;
-  }
-
-  /** git-heavy fields of one worktree (status + ahead of its base), cached 30 s, at most 4 computations at a time. */
-  function worktreeGit(ws, wt, fresh = false) {
-    const hit = wtCache.get(wt.path);
-    if (!fresh && hit && Date.now() - hit.at < WT_CACHE_MS) return hit.data;
-    const data = gitSlots(async () => {
-      const task = taskOf(ws, wt);
-      const base = task?.targets?.[0] || projectSettings.baseFor(ws.id);
-      const [st, baseRef, ct] = await Promise.all([
-        git.status(wt.path).catch(() => null),
-        git.startPoint(ws.path, base).catch(() => null),
-        wt.head ? git.git(wt.path, ['log', '-1', '--format=%ct', 'HEAD']).then((r) => Number(r.stdout.trim()) * 1000 || 0, () => 0) : 0,
-      ]);
-      if (!st) throw new Error('Состояние Git в рабочем дереве недоступно');
-      const ahead = baseRef && wt.head ? (await git.revList(wt.path, `${baseRef}..HEAD`).catch(() => null))?.length ?? null : 0;
-      return { dirty: st.files.length, ahead, base, committedAt: ct || null };
-    });
-    wtCache.set(wt.path, { at: Date.now(), data });
-    data.catch(() => wtCache.delete(wt.path));
-    return data;
-  }
-
-  /**
-   * mtime of the worktree's HEAD reflog (logs/HEAD: commit, checkout, reset), else of HEAD: one cheap stat. Never the
-   * index - a read like `git status` could rewrite it without any activity.
-   */
-  function gitTouchedAt(wtPath) {
-    let gitDir = path.join(wtPath, '.git');
-    try {
-      // a linked worktree has a .git FILE: "gitdir: <repo>/.git/worktrees/<name>"
-      if (fs.statSync(gitDir).isFile()) gitDir = path.resolve(wtPath, fs.readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/m)[1].trim());
-    } catch {
-      return 0;
-    }
-    for (const f of [path.join('logs', 'HEAD'), 'HEAD']) {
-      try { return Math.floor(fs.statSync(path.join(gitDir, f)).mtimeMs); } catch {}
-    }
-    return 0;
-  }
-
-  /**
-   * One `git worktree list` + meta + sessions + stats by default; dirty/ahead (git per worktree) only with `enrich`
-   * (or from a fresh cache entry), so a repository with 20 worktrees lists instantly.
-   */
-  async function listWorktrees(ws, enrich = false) {
-    const list = await git.worktrees(ws.path);
-    await orch.linkAgentWorktrees([[ws, list]]).catch(() => {});
-    // meta remembers its repository: a leftover folder of it (below) is attributed even under a shared worktreeRoot
-    let tagged = false;
-    for (const wt of list.filter((w) => !w.main)) {
-      const m = db.worktreeMeta?.[metaKey(wt.path)];
-      if (m && !m.repo) {
-        m.repo = list[0].path;
-        tagged = true;
-      }
-    }
-    if (tagged) store.save();
-    return [...(await Promise.all(list.map((wt) => worktreeView(ws, wt, enrich)))), ...orphanWorktrees(list)];
-  }
-
-  /**
-   * Folders git no longer lists but the harness knows (a meta entry) under the worktree root: a removal that failed
-   * part-way (Windows: git unregistered it, a held file kept the folder). Listed so its lastError shows and
-   * «Удалить папку» (DELETE with orphan: true) can finish the job.
-   */
-  function orphanWorktrees(list) {
-    const main = list[0]?.path;
-    if (!main) return [];
-    const root = git.worktreeRootFor(main, config.worktreeRoot);
-    let dirs = [];
-    try {
-      dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && !/\.stale-\d+$/.test(d.name)).map((d) => path.join(root, d.name));
-    } catch {}
-    return dirs.filter((p) => {
-      const meta = orch.worktreeMeta(p);
-      if (!meta?.createdBy || list.some((w) => samePath(w.path, p))) return false;
-      return meta.repo ? samePath(meta.repo, main) : !config.worktreeRoot; // the default <repo>-worktrees is this repo's
-    }).map((p) => {
-      const meta = orch.worktreeMeta(p);
-      return {
-        path: p, branch: null, head: null, main: false, orphan: true, detached: false, enriched: true, dirty: null, ahead: null,
-        taskId: null, taskStatus: null, pr: null, sessions: 0, running: 0, lastActivityAt: meta.lastError?.at ?? null,
-        meta, createdBy: meta.createdBy || 'external',
-      };
-    });
-  }
-
-  async function worktreeView(ws, wt, enrich) {
-    const hit = wtCache.get(wt.path);
-    const cached = hit && Date.now() - hit.at < WT_CACHE_MS ? hit.data : null;
-    const probe = wt.available === false ? null : enrich ? worktreeGit(ws, wt) : cached;
-    const info = probe ? await probe.catch(() => null) : null;
-    const task = taskOf(ws, wt);
-    const placed = sessionsIn(wt.path);
-    const here = placed.filter(s => !s.archived);
-    const meta = orch.worktreeMeta(wt.path) || {};
-    const generatedLabel = meta.label && placed.some(s => s.plan && s.worktreeName === meta.label &&
-      meta.label === `plan-${s.plan.planId.slice(0, 6)}-${s.plan.nodeId}`) ? meta.label : undefined;
-    const last = Math.max(0, gitTouchedAt(wt.path), info?.committedAt || 0, ...here.map((s) => s.lastActivityAt || 0));
-    return {
-      ...wt,
-      ...(generatedLabel && { generatedLabel }),
-      ...(probe && !info ? { available: false } : {}),
-      enriched: !!info,
-      dirty: info?.dirty ?? null,
-      ahead: info?.ahead ?? null,
-      taskId: task?.id ?? null,
-      taskStatus: task?.status ?? null,
-      pr: task?.pr ? { state: task.pr.state, url: task.pr.url } : null,
-      sessions: here.length,
-      running: here.filter((s) => s.status === 'running').length,
-      lastActivityAt: last || null,
-      meta,
-      // who made it: the UI, an agent session, or not the harness (an existing CLI / full-task worktree)
-      createdBy: meta.createdBy || (wt.main ? 'user' : 'external'),
-      detached: !!wt.detached,
-    };
-  }
-
   function workflowDirectory(raw) {
     if (typeof raw !== 'string' || !path.isAbsolute(raw) || /^[\\/]{2}/u.test(raw)) {
       fail(400, 'Укажите абсолютный локальный путь рабочей папки');
@@ -1388,38 +1038,6 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     } catch { /* report the same error for unavailable directories */ }
     fail(400, 'Рабочая папка недоступна');
   }
-
-  /** A registered workspace or one of its worktrees (the only folders /api/open and worktree meta accept). */
-  async function registeredFolder(p) {
-    for (const ws of db.workspaces) {
-      if (samePath(ws.path, p)) return ws;
-      if (ws.isGit && (await git.worktrees(ws.path).catch(() => [])).some((w) => samePath(w.path, p))) return ws;
-    }
-    return null;
-  }
-
-  // ---- /full-task SDD artifacts: polled while a session in that folder runs, broadcast on change (per session) ----
-  const sddScope = (s) => {
-    const task = s.taskId && tasks.find(s.taskId);
-    return { key: task ? tasks.key(task) : null, since: s.createdAt || 0 };
-  };
-  const sddSeen = new Map(); // session id -> last JSON
-  let sddBusy = false;
-  const sddTimer = setInterval(async () => {
-    if (!wss.clients.size || sddBusy) return;
-    sddBusy = true;
-    try {
-      for (const s of db.sessions.filter((x) => x.status === 'running' && !x.virtual && x.cwd)) {
-        const data = await readSdd(s.cwd, sddScope(s));
-        const json = JSON.stringify(data);
-        if ((sddSeen.get(s.id) ?? '{"plans":[]}') !== json) bus.send({ t: 'sdd', cwd: s.cwd, sessionId: s.id, ...data });
-        sddSeen.set(s.id, json);
-      }
-    } finally {
-      sddBusy = false;
-    }
-  }, 3000);
-  sddTimer.unref?.();
 
   // ---- routes ----
   const routes = [];
@@ -1432,14 +1050,9 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   };
 
   const getWs = (id) => db.workspaces.find((w) => w.id === id) || fail(404, `рабочая папка ${id} не найдена`);
-  const emitWorkspaces = () => {
-    store.save();
-    bus.send({ t: 'workspaces', workspaces: db.workspaces });
+  const physicalPath = (p) => {
+    try { return fs.realpathSync.native(p); } catch { return p; }
   };
-  const cwdOf = (q) => check(q, { cwd: 'string' }).cwd;
-  function refreshBranch(cwd, branch) {
-    for (const s of db.sessions) if (samePath(s.cwd, cwd) && s.branch !== branch) sessions.update(s.id, { branch });
-  }
 
   runtimeControl.register(route);
   route('GET', '/api/diagnostics', () => diagnostics({ config, db, mcp, demo: opts.demo, connectionKeyFor: agentConnectionKey }));
@@ -1470,7 +1083,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     recentFolders: db.prefs?.recentFolders || [],
     demo: !!opts.demo,
     version: appVersion(),
-    integrations: { tasks: !!config.integrations.tasks?.enabled, pr: prEnabled(config, mcp), ...syncStatus() },
+    integrations: { tasks: !!config.integrations.tasks?.enabled, pr: prEnabled(config, mcp), ...tracker.syncStatus() },
   }));
   route('GET', '/api/settings', () => settingsView());
   route('GET', '/api/recovery', () => sessions.recoveryList());
@@ -1492,8 +1105,15 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     let cwd;
     let projectDirs;
     let activeSession;
+    let catalogWorkspaceId;
     let scopeLabel = 'Настройки агента и пользователя';
     const extensions = query.extensions === '1';
+    const ownsTree = (workspace, tree) => {
+      if (!workspace?.isGit || !tree?.linked) return false;
+      const repo = git.localWorktree(workspace.path);
+      return repo && !repo.linked && samePath(repo.root, physicalPath(workspace.path)) && samePath(repo.commonDir, tree.commonDir);
+    };
+    if (query.treePath !== undefined && (!extensions || !query.workspaceId)) fail(400, 'Выберите проект рабочего дерева');
     if (extensions && [query.sessionId, query.workspaceId, query.cwd].filter((value) => value !== undefined).length > 1) {
       fail(400, 'Укажите одну область каталога');
     }
@@ -1503,32 +1123,40 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       else if (extensions) fail(400, 'Агент каталога не совпадает с агентом чата');
       cwd = workflowDirectory(session.cwd);
       const workspace = db.workspaces.find((w) => w.id === session.workspaceId);
-      projectDirs = [session.worktreePath || workspace?.path].filter(Boolean);
+      catalogWorkspaceId = session.workspaceId;
+      projectDirs = extensions ? [git.localWorktree(cwd)?.root || cwd]
+        : [session.worktreePath || workspace?.path].filter(Boolean);
       scopeLabel = (workspace && samePath(cwd, physicalPath(workspace.path)) && workspace.name) || path.basename(cwd) || cwd;
     } else if (query.cwd !== undefined) {
       cwd = workflowDirectory(query.cwd);
-      const workspace = db.workspaces.find((w) => samePath(physicalPath(w.path), cwd));
+      let workspace = db.workspaces.find((w) => samePath(physicalPath(w.path), cwd));
+      projectDirs = [cwd];
       if (!workspace) {
         const tree = git.localWorktree(cwd);
-        const registered = tree?.linked && samePath(tree.root, cwd) && db.workspaces.some((w) => {
-          if (!w.isGit) return false;
-          const repo = git.localWorktree(w.path);
-          return repo && !repo.linked && samePath(repo.root, physicalPath(w.path)) && samePath(repo.commonDir, tree.commonDir);
-        });
-        if (!registered) fail(400, 'Укажите зарегистрированную папку или её рабочее дерево');
+        if (tree && (extensions || samePath(tree.root, cwd))) {
+          workspace = db.workspaces.find(w => ownsTree(w, tree) ||
+            (extensions && w.isGit && samePath(physicalPath(w.path), tree.root)));
+        }
+        if (!workspace) fail(400, 'Укажите зарегистрированную папку или её рабочее дерево');
+        projectDirs = [tree.root];
       }
-      projectDirs = [cwd];
-      scopeLabel = workspace?.name || path.basename(cwd) || cwd;
+      catalogWorkspaceId = workspace.id;
+      scopeLabel = (samePath(physicalPath(workspace.path), cwd) && workspace.name) || path.basename(cwd) || cwd;
     } else if (query.workspaceId !== undefined) {
       const workspace = getWs(query.workspaceId);
-      cwd = workflowDirectory(workspace.path);
+      catalogWorkspaceId = workspace.id;
+      cwd = workflowDirectory(query.treePath ?? workspace.path);
+      if (query.treePath !== undefined) {
+        const tree = git.localWorktree(cwd);
+        if (!ownsTree(workspace, tree) || !samePath(tree.root, cwd)) fail(400, 'Рабочее дерево не принадлежит проекту');
+      }
       projectDirs = [cwd];
-      scopeLabel = workspace.name || path.basename(cwd) || cwd;
+      scopeLabel = query.treePath ? path.basename(cwd) : workspace.name || path.basename(cwd) || cwd;
     }
     const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: extensions || query.catalog === '1' });
     if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
       session: activeSession, cwd, projectDirs: projectDirs ?? [],
-      workspaceId: query.workspaceId ?? (cwd && db.workspaces.find((w) => samePath(physicalPath(w.path), cwd))?.id), tools }) };
+      workspaceId: catalogWorkspaceId, tools }) };
     const facilities = query.catalog === '1' && activeSession
       ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession }) : null;
     return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };
@@ -1552,1531 +1180,29 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   route('PUT', '/api/settings', ({ body }) => saveSettings(body));
 
-  // workspaces
-  /** db.prefs.recentFolders: the last 10 folders a chat was started in or registered (newest first). */
-  function rememberFolder(p) {
-    db.prefs ||= {};
-    db.prefs.recentFolders = [p, ...(db.prefs.recentFolders || []).filter((x) => !samePath(x, p))].slice(0, 10);
-    store.save();
-  }
-
-  function defaultProjectsDir() {
-    return db.workspaces.find((w) => w.kind === 'root')?.path || path.resolve(expandHome(config.workspaces?.root || '~/Projects'));
-  }
-
-  async function addWorkspace(rawPath, name, kind, requireGitRoot = false) {
-    const p = path.resolve(rawPath);
-    if (!path.isAbsolute(rawPath) || !fs.existsSync(p) || !fs.statSync(p).isDirectory()) fail(400, `не существующая абсолютная папка: ${rawPath}`);
-    const existing = db.workspaces.find((w) => samePath(w.path, p));
-    const rootRepo = fs.existsSync(path.join(p, '.git'));
-    if (existing) {
-      if (!kind && existing.kind !== 'root' && (!existing.isGit || existing.kind === 'folder') && rootRepo && await git.isRepo(p)) {
-        existing.isGit = true;
-        delete existing.kind;
-        emitWorkspaces();
-        syncRootWorkspace();
-      }
-      return existing;
-    }
-    const isGit = (!requireGitRoot || rootRepo) && await git.isRepo(p);
-    const ws = { id: newId('w', 3), name: name?.trim() || path.basename(p), path: p, isGit, ...(kind ? { kind } : {}) };
-    db.workspaces.push(ws);
-    emitWorkspaces();
-    if (!kind) syncRootWorkspace();
-    return ws;
-  }
-
-  /**
-   * The projects folder as a folder workspace (kind 'root', listed first): workspaces.root, else the deepest common
-   * parent of >= 2 registered repositories. A chat there sees every project under it.
-   */
-  function syncRootWorkspace() {
-    const configured = config.workspaces?.root ? path.resolve(expandHome(config.workspaces.root)) : null;
-    const repos = db.workspaces.filter((w) => !w.kind).map((w) => w.path);
-    const rootPath = configured && fs.existsSync(configured) ? configured : repos.length >= 2 ? commonDir(repos) : null;
-    const cur = db.workspaces.find((w) => w.kind === 'root');
-    if (!rootPath) {
-      if (cur) {
-        db.workspaces = db.workspaces.filter((w) => w !== cur);
-        emitWorkspaces();
-      }
-      return;
-    }
-    if (cur && samePath(cur.path, rootPath) && db.workspaces[0] === cur) return;
-    const ws = cur ? Object.assign(cur, { path: rootPath, name: path.basename(rootPath) }) : { id: newId('w', 3), name: path.basename(rootPath), path: rootPath, isGit: false, kind: 'root' };
-    db.workspaces = [ws, ...db.workspaces.filter((w) => w !== ws && !samePath(w.path, rootPath))];
-    emitWorkspaces();
-  }
-
-  route('POST', '/api/workspaces', async ({ body }) => {
-    check(body, { path: 'string', name: 'string?', kind: 'string?' });
-    if (body.kind && body.kind !== 'folder') fail(400, 'kind: "folder" (или не указывать для репозитория)');
-    const ws = await addWorkspace(body.path, body.name, body.kind);
-    if (body.kind === 'folder') rememberFolder(ws.path);
-    return ws;
+  const { addWorkspace, reloadWorkspaces, defaultProjectsDir, rememberFolder, sessionsIn, openableRoot, reservedPath } =
+    await registerWorkspaceRoutes({ route, config, store, bus, tasks, sessions, orch, projectSettings, getWs, physicalPath, openSpawner: opts.openSpawner });
+  const tracker = registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch, wss });
+  const intake = registerHandoffRoutes({
+    route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, mcp, tracker, usesOneWork, refreshTaskSources,
   });
-  route('POST', '/api/workspaces/create', async ({ body }) => {
-    check(body, { parent: 'string?', name: 'string', initGit: 'boolean?' });
-    const dir = await createProjectFolder(body, defaultProjectsDir());
-    const workspace = await addWorkspace(dir, body.name.trim(), undefined, true);
-    rememberFolder(dir);
-    return workspace;
-  });
-  /** Clone a repository and register it: dest defaults to the projects folder, the folder name comes from the URL. */
-  route('POST', '/api/workspaces/clone', async ({ body }) => {
-    check(body, { url: 'string', dest: 'string?', name: 'string?' });
-    const folder = String(body.url).trim().replace(/\/+$/, '').replace(/\.git$/i, '').split(/[/\\:]/).pop();
-    if (!folder) fail(400, `не удалось понять имя папки из адреса: ${body.url}`);
-    const dest = path.resolve(expandHome(body.dest || config.workspaces?.root || '.'));
-    const dir = path.join(dest, folder);
-    const known = db.workspaces.find((w) => samePath(w.path, dir));
-    if (known) return known;
-    await git.clone(body.url, dir);
-    const ws = await addWorkspace(dir, body.name);
-    rememberFolder(dir);
-    return ws;
-  });
-  // config.workspaces: { root, repos } — repos are names under root (or absolute paths); empty repos = every git repo directly under root
-  async function registerConfiguredWorkspaces() {
-    const { repos = [] } = config.workspaces || {};
-    const root = expandHome(config.workspaces?.root ?? null);
-    const list = repos.length ? repos.map((r) => (path.isAbsolute(r) ? r : path.join(root || '', r)))
-      : root && fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, '.git'))).map((d) => path.join(root, d.name))
-        : [];
-    const stale = db.workspaces.filter((w) => !w.kind && !w.isGit && fs.existsSync(path.join(w.path, '.git')));
-    for (const p of new Set([...list, ...stale.map((w) => w.path)])) await addWorkspace(p).catch((e) => console.warn(`workspaces: skip ${p}: ${e.message}`));
-  }
-  await registerConfiguredWorkspaces();
-  syncRootWorkspace();
-  await sessions.reresolveWorkspaces(); // data saved before the repo-first rule
-  sessions.autoArchive();
-  sessions.purge();
-  route('DELETE', '/api/workspaces/:id', ({ params }) => {
-    getWs(params.id);
-    db.workspaces = db.workspaces.filter((w) => w.id !== params.id);
-    emitWorkspaces();
-    syncRootWorkspace();
-  });
-  route('GET', '/api/workspaces/:id/worktrees', ({ params, query }) => listWorktrees(getWs(params.id), query.enrich === '1'));
-  route('GET', '/api/worktrees/info', async ({ query }) => {
-    const p = check(query, { path: 'string' }).path;
-    const ws = (await registeredFolder(p)) || fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${p}`);
-    const wt = ws.isGit && (await git.worktrees(ws.path)).find((w) => samePath(w.path, p)) || fail(404, `не рабочее дерево ${ws.name}: ${p}`);
-    return worktreeView(ws, wt, true);
-  });
-  route('POST', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
-    const ws = getWs(params.id);
-    check(body, { name: 'string', base: 'string?' });
-    try {
-      const { createdFrom, ...wt } = await git.addWorktree(ws.path, {
-        branch: git.sanitizeBranch(body.name),
-        start: body.base?.trim() || null,
-        projectBase: projectSettings.baseFor(ws.id),
-        worktreeRoot: config.worktreeRoot,
-      });
-      const meta = createdFrom ? orch.markWorktree(wt.path, { createdBy: 'user', createdFrom }) : orch.worktreeMeta(wt.path);
-      orch.markWorktree(ws.path, { lastError: undefined });
-      return { ...wt, ...(meta ? { meta } : {}) };
-    } catch (e) {
-      orch.markWorktree(ws.path, { lastError: { text: `Не удалось создать рабочее дерево: ${e.message}`, at: Date.now() } });
-      throw e;
-    }
-  });
-  const physicalPath = (p) => {
-    try { return fs.realpathSync.native(p); } catch { return p; }
-  };
-  const cleanup = createWorktreeCleanup({
-    getWorkspace: getWs, samePath, keyOf: (p) => metaKey(physicalPath(p)),
-    isPrimary: (p) => db.workspaces.some((w) => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path))),
-    getMeta: (p) => orch.worktreeMeta(p) || {},
-    baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id),
-    activity: (p, ws, wt) => {
-      const here = sessionsIn(p);
-      const actual = physicalPath(p);
-      const uses = db.sessions.filter((s) => [s.cwd, ...(s.includeDirs || [])].some((dir) => insidePath(actual, physicalPath(dir))));
-      const active = (s) => sessions.isRunning(s.id) || s.status === 'running' || s.turnClosing || s.warm || sessions.cliLive(s.id) || !!s.bgShells?.length ||
-        (s.kind === 'terminal' && (!!s.pid || !['exited', 'stopped'].includes(s.status)));
-      return [
-        [...here, ...uses].some(active) && 'Работает агент, терминал или фоновый процесс',
-        here.some((s) => !s.archived && (s.waitingFor || s.awaitedBy || s.interrupted || s.startRetryAt || s.revive?.due || s.queue?.length)) &&
-          'Есть ожидание, незавершённый ход или сообщения в очереди',
-        here.some((s) => s.pinnedAt) && 'В дереве есть закреплённый чат',
-        ['in_progress', 'review'].includes(taskOf(ws, wt)?.status) && 'Рабочее дерево используется активной задачей',
-      ].filter(Boolean);
-    },
-    removed: (p) => {
-      for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
-      wtCache.delete(p);
-    },
-    sleep: (p) => orch.markWorktree(p, { sleeping: true }),
-  });
-  sessions.hooks.worktreeReserved = cleanup.reservedPath;
-  route('POST', '/api/worktrees/cleanup/preview', ({ body }) => cleanup.preview(body?.rows, body?.operation));
-  route('POST', '/api/worktrees/cleanup/apply', ({ body }) => cleanup.apply(check(body, { id: 'string' }).id));
-  route('DELETE', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
-    const ws = getWs(params.id);
-    check(body, { path: 'string', force: 'boolean?', deleteBranch: 'string?', orphan: 'boolean?' });
-    if (body.orphan) {
-      // «Удалить папку»: a leftover git no longer lists — only the folder goes (rename + rm), no git command on it
-      const list = await git.worktrees(ws.path);
-      const o = orphanWorktrees(list).find((x) => samePath(x.path, body.path)) || fail(404, `не оставшаяся папка рабочего дерева ${ws.name}: ${body.path}`);
-      for (const s of sessionsIn(o.path)) sessions.archive(s.id, true, { stop: true });
-      if (!(await git.removeDir(o.path))) {
-        orch.markWorktree(o.path, { lastError: { text: 'Не удалось удалить папку: файлы заняты другим процессом', at: Date.now() } });
-        fail(409, `не удалось удалить папку ${o.path}: файлы заняты другим процессом`);
-      }
-      delete db.worktreeMeta[metaKey(o.path)];
-      store.save();
-      bus.send({ t: 'worktree.meta', path: o.path, meta: {} });
-      await git.git(ws.path, ['worktree', 'prune', '--expire', 'now'], { ok: [0, 128] }).catch(() => {});
-      return { removed: true, orphan: true, branchDeleted: false, archivedSessions: 0 };
-    }
-    if (body.deleteBranch && !['no', 'safe', 'force'].includes(body.deleteBranch)) fail(400, 'deleteBranch: no, safe или force');
-    const wt = (await git.worktrees(ws.path)).find((w) => samePath(w.path, body.path)) || fail(404, `не рабочее дерево ${ws.name}: ${body.path}`);
-    if (wt.main) fail(400, 'основное рабочее дерево репозитория удалить нельзя');
-    const info = await worktreeGit(ws, wt, true).catch(() => null);
-    if (!info || info.ahead === null) fail(409, 'Не удалось проверить рабочее дерево перед удалением');
-    const here = sessionsIn(wt.path);
-    const running = here.filter((s) => s.status === 'running').length;
-    if ((info.dirty || info.ahead || running) && !body.force) {
-      throw Object.assign(new Error(`${wt.path}: незакоммиченных изменений — ${info.dirty}, коммитов не в ${info.base} — ${info.ahead}, идущих ходов — ${running}; передайте force, чтобы удалить всё равно`), { status: 409, details: { dirty: info.dirty, ahead: info.ahead, running } });
-    }
-    jobStep('Остановка сессий', { done: 0, total: here.length });
-    for (const [i, s] of here.entries()) {
-      jobStep('Остановка сессий', { done: i + 1, total: here.length });
-      if (s.status === 'running' || s.kind === 'terminal') {
-        try { sessions.stop(s.id); } catch {}
-      }
-      sessions.archive(s.id, true, { stop: true }); // hidden from the sidebar; transcripts kept
-    }
-    await Promise.all(here.filter((s) => s.pid).map((s) => waitGone(s.pid)));
-    jobStep('git worktree remove');
-    try {
-      await git.removeWorktree(ws.path, wt.path, { force: body.force === true });
-    } catch (e) {
-      orch.markWorktree(wt.path, { lastError: { text: `Не удалось удалить: ${e.message}`, at: Date.now() }, repo: ws.path }); // «Не удалось удалить» under it
-      throw e;
-    }
-    orch.markWorktree(wt.path, { lastError: undefined });
-    // parents that could read this worktree (a child's includeDirs) stop referring to it
-    for (const s of db.sessions.filter((x) => (x.includeDirs || []).some((d) => samePath(d, wt.path)))) {
-      sessions.patch(s.id, { includeDirs: s.includeDirs.filter((d) => !samePath(d, wt.path)) }, { strict: false });
-    }
-    let branchDeleted = false;
-    if (wt.branch && body.deleteBranch && body.deleteBranch !== 'no') {
-      const r = await git.git(ws.path, ['branch', body.deleteBranch === 'force' ? '-D' : '-d', wt.branch], { ok: [0, 1] });
-      branchDeleted = r.code === 0; // -d refuses an unmerged branch: kept
-    }
-    wtCache.delete(wt.path);
-    return { removed: true, branchDeleted, archivedSessions: here.length };
-  });
-  route('PATCH', '/api/worktrees/meta', async ({ body }) => {
-    check(body, { path: 'string', label: 'string?', note: 'string?', pinned: 'boolean?', sleeping: 'boolean?', force: 'boolean?' });
-    const p = path.resolve(body.path);
-    if (!(await registeredFolder(p))) fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${body.path}`);
-    if (cleanup.reservedPath(p)) fail(409, 'Рабочее дерево участвует в пакетной операции');
-    if (body.sleeping) {
-      const here = sessionsIn(p);
-      const running = here.filter((s) => s.kind === 'chat' && s.status === 'running');
-      if (running.length && !body.force) {
-        throw Object.assign(new Error(`в этом рабочем дереве идут ходы агентов (${running.length}); передайте force, чтобы остановить их`), { status: 409, details: { running: running.length } });
-      }
-      for (const s of here) if (s.kind === 'terminal' || s.status === 'running') try { sessions.stop(s.id); } catch {}
-    }
-    // stored and broadcast (`worktree.meta`) like every other meta change
-    return orch.markWorktree(p, Object.fromEntries(['label', 'note', 'pinned', 'sleeping'].filter((k) => k in body).map((k) => [k, body[k]])));
-  });
-  /** A file the person may open from the chat: in a registered folder or its worktree, or a chat's own attachments. */
-  async function openableRoot(f) {
-    const within = (dir, p) => { const r = path.relative(dir, p); return !!r && !r.startsWith('..') && !path.isAbsolute(r); };
-    const runs = path.join(store.dataDir, 'runs');
-    if (within(runs, f) && path.relative(runs, f).split(path.sep)[1] === 'attachments') return runs;
-    for (const ws of db.workspaces) {
-      if (within(ws.path, f)) return ws.path;
-      if (ws.isGit) {
-        const wt = (await git.worktrees(ws.path).catch(() => [])).find((w) => within(w.path, f));
-        if (wt) return wt.path;
-      }
-    }
-    return null;
-  }
-  // a program or a script is never started from a click: its folder is shown instead
-  const RUNNABLE = /\.(exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|wsf|wsh|msi|msp|scr|pif|lnk|url|hta|cpl|reg|jar|appref-ms|application|sh|command|app)$/i;
-
-  route('POST', '/api/open', async ({ body }) => {
-    check(body, { target: 'string' });
-    if (!['explorer', 'ide', 'file', 'reveal'].includes(body.target)) fail(400, 'target: "explorer", "ide", "file" или "reveal"');
-    const fm = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
-    let command;
-    let args;
-    let revealed;
-    // «file»: the default program for it; «reveal»: its folder, the file selected. `path` may be relative to `cwd`.
-    if (body.target === 'file' || body.target === 'reveal') {
-      check(body, { path: 'string' });
-      const f = path.resolve(typeof body.cwd === 'string' ? body.cwd : '', body.path);
-      if (!path.isAbsolute(body.path) && typeof body.cwd !== 'string') fail(400, 'path: абсолютный путь (или cwd)');
-      if (!(await openableRoot(f))) fail(400, `не в рабочей папке и не вложение чата: ${body.path}`);
-      if (!fs.existsSync(f)) fail(404, `файла больше нет: ${f}`);
-      revealed = body.target === 'reveal' || RUNNABLE.test(f);
-      command = fm;
-      args = !revealed ? [f] : process.platform === 'win32' ? ['/select,', f] : process.platform === 'darwin' ? ['-R', f] : [path.dirname(f)];
-    } else {
-      check(body, { cwd: 'string' });
-      const p = path.resolve(body.cwd);
-      if (!(await registeredFolder(p))) fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${body.cwd}`);
-      if (body.target === 'ide') {
-        if (!config.ide?.command) fail(400, 'IDE не настроена (config.ide)');
-        command = config.ide.command;
-        args = (config.ide.args || ['{path}']).map((a) => String(a).replace(/\{path\}/g, p));
-      } else {
-        command = fm;
-        args = [p];
-      }
-    }
-    const failOpen = (e) => fail(400, `Не удалось запустить «${[command].flat()[0]}»: ${e.message}`);
-    let child;
-    try {
-      const options = spawnOptions({ stdio: 'ignore' }, { group: true });
-      if (process.platform === 'win32' && command === fm) options.windowsHide = false;
-      child = openSpawner(command, args, options);
-    } catch (e) {
-      failOpen(e);
-    }
-    child.on('error', () => {});
-    if (!child.pid) await new Promise((resolve, reject) => child.once('error', reject)).catch(failOpen); // ENOENT etc. come async
-    child.unref?.();
-    return revealed === undefined ? { ok: true } : { ok: true, revealed };
-  });
-
-  // tasks
-  route('POST', '/api/tasks/sync', ({ query }) => {
-    if (query.ifStale === '1' && !syncing && !tasksProblem && Date.now() - (db.prefs?.tasksCheckedAt || 0) < 60_000) {
-      return { imported: 0, updated: 0 };
-    }
-    return runSync();
-  });
-  route('POST', '/api/tasks/import', ({ body }) => importIssue({ config, mcp, tasks, ref: check(body, { ref: 'string' }).ref }));
-  route('POST', '/api/tasks', ({ body }) => {
-    if (body.status === 'done' && managedDelivery(body)) fail(409, 'Сначала проверьте целевые ветки');
-    return tasks.create(pick(body, ['title', 'description', 'status', 'priority', 'deps', 'labels', 'workspaceId', 'parentId', 'targets']));
-  });
-  // a human editing the status pins the column: tracker sync no longer moves the card
-  route('PATCH', '/api/tasks/:id', async ({ params, body }) => {
-    const task = tasks.get(params.id);
-    if (managedDelivery(task) && ['ports', 'assigneeSessionId', 'worktrees', 'checks', 'review', 'agentState'].some((key) => key in body)) {
-      fail(403, 'Доказательства приёмки обновляет Harness');
-    }
-    if (body.status === 'done' && (managedDelivery(task) || managedDelivery({ ...task, ...body }))) {
-      if ('targets' in body || 'workspaceId' in body || 'branch' in body) fail(409, 'Сначала сохраните выбор проекта и целей');
-      await orch.delivery.canMarkDone(task);
-    }
-    if (Array.isArray(body.worktrees)) body.worktrees = body.worktrees.map(row => ({ ...row, confirmedByUser: true }));
-    return tasks.update(params.id, 'status' in body ? { ...body, statusManual: true } : body);
-  });
-  route('DELETE', '/api/tasks/:id', ({ params }) => tasks.remove(params.id));
-  route('POST', '/api/tasks/:id/move', async ({ params, body }) => {
-    check(body, { status: 'string', beforeId: 'string?' });
-    if (body.status === 'done' && managedDelivery(tasks.get(params.id))) await orch.delivery.canMarkDone(tasks.get(params.id));
-    const before = tasks.get(params.id).status;
-    const task = tasks.move(params.id, body.status, body.beforeId || null);
-    if (config.board?.moveSyncsTracker && before !== task.status && tracksTracker(task)) {
-      trackerWrite(task, `синхронизация в «${task.status}»`, () => syncColumn({ config, mcp, tasks, task, status: task.status })); // background: the card is already moved
-    }
-    return task;
-  });
-  route('POST', '/api/tasks/:id/assign', ({ params, body }) => {
-    check(body, { agent: 'string?', workspaceId: 'string?', cwd: 'string?', worktree: 'string?', sessionId: 'string?' });
-    return orch.assign(params.id, body);
-  });
-  /**
-   * «Передать агенту»: one input. A tracker key/link (and a working tracker) → that task, started at the projects root
-   * (jumped when its worker already runs); anything else → a chat at the projects root with freePromptTemplate.
-   */
-  // ---- release references in what the user writes («релиз 54», «1.54.1», «rel154», «только в релиз 54») ----
-  const gitRepos = (ws) => (ws && !ws.kind ? [ws] : db.workspaces).filter((w) => w.isGit && !w.kind);
-  // the «＋ релиз» picker: release branches of a workspace (or of every repo), newest first
-  route('GET', '/api/releases', ({ query }) => {
-    const limit = query.limit === undefined ? 10 : Number(query.limit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail(400, 'limit: целое число 1..100');
-    return listReleases(gitRepos(query.workspaceId ? getWs(query.workspaceId) : null), limit);
-  });
-  route('GET', '/api/releases/resolve', async ({ query }) => {
-    const ws = query.workspaceId ? getWs(query.workspaceId) : null;
-    if (query.preview === '1') {
-      const text = query.text || '';
-      const ref = exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask, true);
-      const task = query.taskId ? tasks.get(query.taskId) : existingTask(ref?.ref);
-      const { refs, targets, base, publishTargets, releaseWarning, choices, name } = await planReleases(
-        ref ? ref.notes : text, '', task, null, ws?.id ?? task?.workspaceId, { directive: query.directive === '1' || !!ref });
-      return { refs, targets, base, publishTargets, releaseWarning, choices, repository: name };
-    }
-    return resolveReleases(query.text || '', gitRepos(ws));
-  });
-  const releaseBase = (task, workspaceId) => !task?.targetsAuto && task?.targets?.[0] || projectSettings.baseFor(workspaceId);
-  const targetNotes = (notes, plan) => [notes, releasePlanLine(plan)].filter(Boolean).join('\n\n');
-  async function planReleases(text, notes, task, explicit = null, workspaceId = task?.workspaceId, { directive = false } = {}) {
-    const owner = releaseContextReply(text) && task?.assigneeSessionId && sessions.find(task.assigneeSessionId);
-    const prior = owner && latestReleaseUser(owner);
-    const previous = trustedReleaseUser(owner, prior) ? releaseUserText(prior) : undefined;
-    const request = targetRequest(text, { explicit, directive, previousText: previous });
-    const ws = workspaceId ? getWs(workspaceId) : null;
-    const bound = task?.workspaceId ? getWs(task.workspaceId) : null;
-    const base = releaseBase(task, (ws?.kind ? null : ws?.id) ?? bound?.id);
-    if (!request || !explicit && !request.refs.length && !request.transfer && !request.needsBase && (!task || task.targetsAuto) ||
-        request.contextual && (task?.targetsAuto || task?.targets?.length !== 2)) return { notes, base, refs: [], targets: null };
-
-    const repoName = /(?:^|[^\p{L}\p{N}_])(?:репозитор(?:ий|ия|ии|ию)|repo(?:sitory)?|project|проект(?:е|а)?)\s*[:=]?\s*(?:[`"«]([^`"»]+)[`"»]|([\p{L}\p{N}_.-]+))/iu.exec(text);
-    const namedRepo = (repoName?.[1] ?? repoName?.[2])?.replace(/\.$/, '');
-    const lockedBase = task?.branch || task?.worktrees?.length ? task.targets[0] : null;
-    const scoped = lockedBase && bound ? bound : ws && !ws.kind ? ws : bound;
-    const repos = gitRepos(scoped).filter((r) => !namedRepo || r.name === namedRepo || r.id === namedRepo);
-    const rows = await Promise.all(repos.map(async (repo) => {
-      const base = releaseBase(task, repo.id);
-      const plan = await resolveTargetPlan(request, repo, { base, previous: task?.targetsAuto ? [] : task?.targets,
-        priorPrs: task?.publishTargets, priorExclusions: task?.publishExclusions, lockedBase });
-      return { ...plan, base, workspaceId: repo.id, name: repo.name };
-    }));
-    const valid = rows.filter((row) => row.targets?.length && (!lockedBase || lockedBase === row.targets[0]));
-    if (valid.length === 1) return { ...valid[0], notes: targetNotes(notes, valid[0]) };
-
-    const refs = rows.length === 1 ? rows[0].refs : request.refs.map((ref) => ({ phrase: ref.phrase, branch: null,
-      candidates: [...new Set(rows.flatMap((row) => row.refs.filter((r) => r.phrase === ref.phrase).flatMap((r) => r.candidates)))] }));
-    const choices = valid.slice(0, 6).map((row) => {
-      const label = valid.filter((other) => row.name === other.name).length > 1 ? `${row.name} (${row.workspaceId})` : row.name;
-      return { label: `${label} · ${row.targets.join(' → ')}`, workspaceId: row.workspaceId, targets: row.targets, publishTargets: row.publishTargets };
-    });
-    const alternatives = [...new Set(refs.flatMap((ref) => ref.candidates))];
-    const releaseWarning = lockedBase && rows.some((row) => row.targets?.[0] !== lockedBase && row.targets?.length)
-      ? `Рабочее дерево задачи основано на ${lockedBase}. Какие целевые ветки использовать, начиная с ${lockedBase}?`
-      : choices.length ? 'В каком репозитории выполнить работу и перенос?' :
-        `Какой репозиторий и какие существующие ветки использовать${alternatives.length ? ` (${alternatives.join(', ')})` : ''}? Формат ответа: \`репозиторий: основная, перенос\`.`;
-    const withdrawTargets = [...new Set(rows.flatMap((row) => row.withdrawTargets))];
-    const publishExclusions = rows.length === 1 ? rows[0].publishExclusions : undefined;
-    return { notes, base, refs, targets: null, releaseWarning, choices, withdrawTargets, publishExclusions };
-  }
-  const targetsOf = (v) => {
-    if (v == null) return null;
-    if (!Array.isArray(v) || !v.length || v.some((b) => typeof b !== 'string' || !b.trim())) fail(400, 'targets: непустой массив веток');
-    return v.map((b) => b.trim());
-  };
-
-  const releaseOptions = (opts) => pick(opts, ['agent', 'approvalMode', 'model', 'includeDirs', 'title']);
-  const releasePatch = (plan) => ({ targets: plan.targets, workspaceId: plan.workspaceId,
-    ...(plan.publishTargets !== undefined ? { publishTargets: plan.publishTargets } : {}),
-    ...(plan.publishExclusions !== undefined ? { publishExclusions: plan.publishExclusions } : {}) });
-  const latestReleaseUser = (session) => sessions.messages(session.id).findLast((m) => m.kind === 'user' && m.from === 'user' && !m.answerTo);
-  const releaseUserText = (source) => outsideClipboard(source.requestText ?? source.displayText ?? source.text).trim();
-  function trustedReleaseUser(session, source) {
-    if (!source?.queueId) return false;
-    if (!source.clientMessageId) return typeof source.requestText === 'string';
-    const receipt = sessions.readDelivery(session.id, source.clientMessageId)?.receipt;
-    return receipt?.id === source.queueId && receipt.state !== 'cancelled';
-  }
-  const releaseProposalLocks = new Set();
-  const sameReleaseValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  const sameReleaseArgs = (a, b) => sameReleaseValue(Object.entries(a).sort(), Object.entries(b).sort());
-  const releaseProposalRevision = (task, actor) => task?.updatedAt ?? actor.turnCount;
-
-  function releaseProposalSource(args, actor) {
-    const task = args.task_id ? tasks.get(args.task_id) : null;
-    const root = actor?.atRoot && routing.rootFor(actor.cwd, actor.workspaceId);
-    const repo = getWs(args.workspace_id);
-    if (!actor || actor.archived || actor.virtual || actor.continuedTo || actor.investigationOnly || actor.readOnly && !root || actor.approvalMode === 'plan' ||
-        (actor.taskId ?? null) !== (task?.id ?? null) || task && (task.assigneeSessionId !== actor.id || task.workspaceId !== args.workspace_id) ||
-        !repo.isGit || (root ? task || !args.work_run_id || !insidePath(root.path, repo.path) : actor.workspaceId !== args.workspace_id) ||
-        !task && (actor.parentId || args.operation !== 'implement') ||
-        (actor.routingId ?? null) !== (args.work_run_id ?? null)) fail(403, 'Предложение вне текущей задачи, WorkRun или репозитория');
-    if (args.work_run_id) {
-      const run = routing.inspect(args.work_run_id);
-      if (!run || run.state !== 'ready' || run.strategy === 'direct' || (run.taskId ?? null) !== (task?.id ?? null) ||
-          run.workspaceIds?.length && !run.workspaceIds.includes(args.workspace_id)) fail(403, 'WorkRun не подтвердил задачу и репозиторий');
-    }
-    const source = latestReleaseUser(actor);
-    if (!source || source.turn !== actor.turnCount || source.id !== args.source_message_id || !trustedReleaseUser(actor, source) ||
-        actor.queue?.some((item) => item.from === 'user' && item.id !== source.queueId)) fail(409, 'Нужен последний реальный user message ID текущего чата');
-    return { task, source, text: releaseUserText(source) };
-  }
-
-  async function releaseProposalHeads(task, actor, args, targets) {
-    const ws = getWs(args.workspace_id);
-    const cwd = actor.atRoot ? ws.path : actor.cwd;
-    const [registered, worktree, head, branch, list] = await Promise.all([
-      gitIdentity(ws.path), gitIdentity(cwd), git.resolveCommit(cwd, 'HEAD'), git.currentBranch(cwd), git.worktrees(ws.path),
-    ]);
-    if (!head || head !== args.expected_head || worktree.repo !== registered.repo ||
-        task && (worktree.tree === registered.tree || branch !== task.branch) ||
-        !list.some((tree) => samePath(tree.path, worktree.tree) && tree.branch === branch)) fail(409, 'Исходный HEAD или рабочее дерево изменились');
-    const heads = await targetBranchHeads(ws.path);
-    return targets.map((target) => {
-      const local = 'refs/heads/' + target;
-      const ref = heads.has(local) ? local : 'refs/remotes/origin/' + target;
-      const sha = heads.get(ref);
-      if (!sha) fail(422, `Не найдена точная ветка ${target}`);
-      return [target, ref, sha];
-    });
-  }
-
-  async function applyReleaseProposal(actor, task, proposal) {
-    if (!task) {
-      const { text } = releaseProposalSource(proposal.args, actor);
-      const created = proposal.createdTaskId ? tasks.get(proposal.createdTaskId) : tasks.create({
-        title: titleFrom(text) || 'Задача', description: text, ...releasePatch(proposal.plan),
-      }, 'harness');
-      sessions.update(actor.id, { releaseProposal: { ...proposal, createdTaskId: created.id } });
-      store.flush();
-      const { session } = await startReleaseTask(proposal.plan, text, '', { ...actor, model: undefined }, { task: created });
-      const result = { status: 'applied', taskId: created.id, sessionId: session.id, targets: created.targets, publishTargets: created.publishTargets ?? [] };
-      sessions.update(actor.id, { continuedTo: session.id, releaseProposal: { ...proposal, state: 'applied', result } });
-      store.flush();
-      return result;
-    }
-    const fields = releasePatch(proposal.plan);
-    if (!sameReleaseValue(task.targets, fields.targets) || !sameReleaseValue(task.publishTargets ?? [], fields.publishTargets ?? []) ||
-        fields.publishExclusions && !sameReleaseValue(task.publishExclusions ?? [], fields.publishExclusions)) {
-      tasks.update(task.id, fields, 'harness');
-    }
-    const result = { status: 'applied', targets: task.targets, publishTargets: task.publishTargets ?? [], updateTargets: proposal.plan.updateTargets ?? [] };
-    sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'applied', result, revision: task.updatedAt } });
-    store.flush();
-    if (proposal.args.operation === 'port') {
-      result.delivery = await resumeReleaseDelivery(task, actor, proposal.plan);
-      sessions.update(actor.id, { releaseProposal: { ...actor.releaseProposal, result, revision: task.updatedAt } });
-      store.flush();
-    }
-    return result;
-  }
-
-  async function proposeReleaseTargets(args, actor) {
-    const { task, text } = releaseProposalSource(args, actor);
-    const lock = task?.id ?? actor.id;
-    if (releaseProposalLocks.has(lock)) fail(409, 'Предложение по целям уже проверяется');
-    releaseProposalLocks.add(lock);
-    try {
-      const previous = actor.releaseProposal;
-      if (previous?.args.source_message_id === args.source_message_id && !sameReleaseArgs(previous.args, args)) fail(409, 'Для этого сообщения уже принято другое предложение');
-      if (releaseProposalRevision(task, actor) !== (previous?.args.source_message_id === args.source_message_id ? previous.revision : args.expected_revision)) fail(409, 'Ревизия задачи изменилась');
-      if (blocksReleaseAuthority(text)) return { status: 'not_authorized' };
-      const primary = args.primary ?? task?.targets[0] ?? projectSettings.baseFor(args.workspace_id);
-      const currentTargets = task?.targets ?? [];
-      const remove = new Set(args.remove ?? []);
-      const targets = [...new Set([primary, ...currentTargets.filter((target) => !remove.has(target)), ...(args.add ?? [])])];
-      const requested = [...new Set(args.publish ?? [])];
-      if (task && primary !== task.targets[0] || remove.has(primary)) fail(409, 'Основная ветка существующего рабочего дерева зафиксирована');
-      if (targets.length > 16 || requested.some((target) => !targets.includes(target)) || [...remove].some((target) => !currentTargets.includes(target)) ||
-          !task && args.publication === 'update-only' ||
-          args.publication === 'prepare' && requested.length || args.publication !== 'prepare' && !requested.length ||
-          [...targets, ...remove].some((target) => !target || target !== target.trim() || /^(?:refs\/|origin\/)/u.test(target))) fail(400, 'Укажите точные имена веток и область PR');
-      const heads = await releaseProposalHeads(task, actor, args, [...new Set([...targets, ...remove])]);
-      const request = targetRequest(text);
-      const direct = request && await resolveTargetPlan(request, getWs(args.workspace_id), { base: primary, previous: currentTargets, priorExclusions: task?.publishExclusions });
-      if (releaseProposalRevision(releaseProposalSource(args, actor).task, actor) !== (previous?.args.source_message_id === args.source_message_id ? previous.revision : args.expected_revision)) fail(409, 'Ревизия задачи изменилась');
-      if (previous?.args.source_message_id === args.source_message_id) {
-        if (!sameReleaseValue(previous.heads, heads)) fail(409, 'Git refs предложения изменились');
-        return previous.result;
-      }
-      const targetMatch = sameReleaseValue(currentTargets, targets) || sameReleaseValue(direct?.targets, targets);
-      const granted = args.publication === 'prepare' || requested.every((target) =>
-        (args.publication === 'create' ? direct?.publishTargets : direct?.updateTargets)?.includes(target));
-      const publishTargets = targets.filter((target) => task?.publishTargets?.includes(target) || args.publication === 'create' && requested.includes(target));
-      const plan = { targets, workspaceId: args.workspace_id, publishTargets, updateTargets: args.publication === 'update-only' ? requested : [],
-        publishExclusions: args.publication === 'create' ? task?.publishExclusions?.filter((target) => !requested.includes(target)) : undefined };
-      const proposal = { args, plan, heads, revision: releaseProposalRevision(task, actor) };
-      const localAdjustment = task && !task.targetsAuto && args.publication === 'prepare' &&
-        targets.every((target) => currentTargets.includes(target)) && authorizesLocalTargetAdjustment(text);
-      if (task && (localAdjustment || targetMatch && granted && direct?.operation && (args.operation === 'port' || direct.operation === 'implement'))) {
-        return await applyReleaseProposal(actor, task, proposal);
-      }
-      if (previous?.state === 'pending') sessions.expireQuestion(actor.id, previous.questionId, 'superseded');
-      const action = { prepare: 'Подготовить цели', create: 'Создать PR', 'update-only': 'Обновить существующие PR' }[args.publication];
-      const verb = args.operation === 'port' ? 'Перенести готовые изменения' : 'Внести новую правку';
-      const prompt = `${verb} в ${getWs(args.workspace_id).name} по плану ${targets.join(' → ')}? ${action}${requested.length ? ` в ${requested.join(', ')}` : ''}.`;
-      const q = sessions.openQuestion(actor.id, prompt, [{ label: 'Подтвердить план', value: 'confirm-targets' }], { source: 'routing', optional: true });
-      const result = { status: 'needs_confirmation', questionId: q.id };
-      sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'pending', questionId: q.id, turn: q.turn, result } });
-      store.flush();
-      return result;
-    } finally { releaseProposalLocks.delete(lock); }
-  }
-
-  async function answerReleaseProposal(actor, answer) {
-    const proposal = actor.releaseProposal;
-    if (!proposal || proposal.questionId !== answer.questionId || proposal.turn !== answer.expectedTurn) fail(409, 'Вопрос о целях изменился');
-    if (proposal.state !== 'pending') return proposal.result;
-    if (answer.skip) {
-      sessions.expireQuestion(actor.id, proposal.questionId, 'skipped');
-      sessions.update(actor.id, { releaseProposal: { ...proposal, state: 'skipped', result: { status: 'skipped' } } });
-      store.flush();
-      return { status: 'skipped' };
-    }
-    if (!['confirm-targets', 'Подтвердить план'].includes(answer.answer)) fail(422, 'Выберите подтверждение плана или пропустите вопрос');
-    const { task } = releaseProposalSource(proposal.args, actor);
-    const lock = task?.id ?? actor.id;
-    if (releaseProposalRevision(task, actor) !== proposal.revision || releaseProposalLocks.has(lock)) fail(409, 'Ревизия задачи изменилась');
-    releaseProposalLocks.add(lock);
-    try {
-      const heads = await releaseProposalHeads(task, actor, proposal.args, proposal.heads.map(([target]) => target));
-      if (!sameReleaseValue(heads, proposal.heads) || releaseProposalRevision(task, actor) !== proposal.revision) fail(409, 'Git refs или ревизия задачи изменились');
-      releaseProposalSource(proposal.args, actor);
-      const result = await applyReleaseProposal(actor, task, proposal);
-      sessions.completeRouteQuestion(actor.id, proposal.questionId, answer.answer);
-      return result;
-    } finally { releaseProposalLocks.delete(lock); }
-  }
-
-  async function resumeReleaseDelivery(task, actor, plan = {}) {
-    const run = db.targetDeliveries?.[task.id];
-    if (!run || run.owner !== actor.id || run.sourceChanged || run.sourceRepair || !run.sources.length || run.targets[0] !== task.targets[0]) return 'awaiting_evidence';
-    const old = JSON.parse(run.selection);
-    if (old[0] !== task.workspaceId || old[1] !== task.branch || old[4] !== task.description || old[5] !== (task.sourceSnapshot?.digest ?? null)) return 'awaiting_evidence';
-    try {
-      if (plan.updateTargets?.length) {
-        await orch.delivery.updateExisting(task, plan.updateTargets);
-        return 'existing_updated';
-      }
-      const evidence = await Promise.all(run.sources.map(async (source) => {
-        const current = await candidateEvidence(source.cwd, config.git.excludeFromCommit);
-        if (current.head !== source.head || current.fingerprint !== source.evidence) fail(409, 'Проверенный исходный снимок изменился');
-        return { ...current, workspaceId: source.workspaceId };
-      }));
-      await orch.delivery.start(task, actor, evidence, run.completion);
-      return 'scheduled';
-    } catch (error) {
-      sessions.note(actor.id, `Перенос готовых изменений ожидает проверки: ${error.message}`);
-      return 'awaiting_evidence';
-    }
-  }
-
-  async function askRelease(where, pending, plan, current) {
-    const task = pending.taskId && tasks.get(pending.taskId);
-    if (task && plan.withdrawTargets?.length) {
-      tasks.update(task.id, { publishTargets: (task.publishTargets ?? []).filter((target) => !plan.withdrawTargets.includes(target)),
-        ...(plan.publishExclusions ? { publishExclusions: plan.publishExclusions } : {}) }, 'harness');
-    }
-    const s = current || await sessions.create({ ...releaseOptions(pending.body), userModelOverride: pending.body.model, kind: 'chat', cwd: where.path, workspaceId: where.id,
-      title: titleFrom(pending.text), deferSetup: true });
-    if (s.releaseIntake) return { session: s, releaseWarning: plan.releaseWarning };
-    const msg = sessions.openQuestion(s.id, plan.releaseWarning, plan.choices.map(({ label }) => ({ label })), { source: 'routing', optional: true });
-    sessions.update(s.id, { releaseIntake: { ...pending, whereId: where.id, questionId: msg.id, turn: msg.turn, choices: plan.choices } });
-    store.flush();
-    return { session: sessions.view(s), releaseWarning: plan.releaseWarning };
-  }
-
-  async function startReleaseTask(plan, input, notes, opts, { task, initial } = {}) {
-    if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
-    task = task ? tasks.update(task.id, releasePatch(plan), 'harness') : tasks.create({
-      title: titleFrom(input) || 'Задача', description: input, ...releasePatch(plan),
-    }, 'harness');
-    const owner = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
-    if (owner && ['port', 'publish', 'update'].includes(plan.operation) && orch.delivery.hasRun(task)) {
-      if (initial) initial.send(owner, undefined, true);
-      else sessions.recordUserRequest(owner.id, { text: input });
-      const delivery = plan.operation === 'update' && !plan.updateTargets?.length ? 'awaiting_existing_scope' : await resumeReleaseDelivery(task, owner, plan);
-      sessions.note(owner.id, delivery === 'awaiting_evidence' ? 'План сохранён. Нужна актуальная проверка исходных изменений или существующего PR.' : targetNotes(notes, plan));
-      return { session: owner, task: tasks.get(task.id), delivery };
-    }
-    const s = await orch.start(task.id, { ...releaseOptions(opts), workspaceId: plan.workspaceId, notes: targetNotes(notes, plan), initial,
-      nativeStart: !fullTaskCommand(input) });
-    if (!s.jumped) await trackerOnStart(tasks.get(task.id));
-    else if (initial) initial.send(s, [input, targetNotes(notes, plan)].filter(Boolean).join('\n\n'));
-    else if (!fullTaskCommand(input)) sessions.deliver(s.id, { from: 'user', text: input, executionText: [input, targetNotes(notes, plan)].filter(Boolean).join('\n\n') });
-    return { session: s, task: tasks.get(task.id) };
-  }
-
-  const workScope = (body) => {
-    const scope = pick(check(body, { workRunId: 'string?', taskId: 'string?', sessionId: 'string?', workspaceIds: 'array?', worktree: 'string?' }),
-      ['workRunId', 'taskId', 'sessionId', 'workspaceIds', 'worktree']);
-    if (scope.workspaceIds && (scope.workspaceIds.length > 16 || scope.workspaceIds.some((id) => typeof id !== 'string'))) fail(400, 'workspaceIds: нужен список ID репозиториев');
-    return scope;
-  };
-  function releaseScopeTask(text, scope, session) {
-    const mentioned = /^(?:продолжи(?:ть)?\s+(?:(?:работу\s+над\s+)?задач[уе]й?|работу)|(?:continue|resume)\s+(?:the\s+)?(?:task|work))\s+([A-Z][A-Z0-9_]*-\d+)(?![\w-])/iu.exec(text.trim());
-    return existingTask(session?.taskId ?? scope?.taskId)
-      ?? existingTask(scope?.sessionId ? sessions.find(scope.sessionId)?.taskId : null)
-      ?? existingTask(scope?.workRunId ? routing.inspect(scope.workRunId)?.taskId : null)
-      ?? existingTask(mentioned?.[1].toUpperCase());
-  }
-  route('GET', '/api/work-runs/:id', ({ params }) => routing.inspect(params.id) ?? fail(404, 'WorkRun не найден'));
-  async function handoff({ body, initial, confirmed }) {
-    check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?' });
-    notGarbled(body.input, body.notes);
-    const explicit = targetsOf(body.targets); // the UI's chips override what the text says
-    const input = body.input.trim() || fail(400, 'нужен текст или ссылка на задачу');
-    if ('taskIds' in body) {
-      const ids = body.taskIds;
-      if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !/^T-\d+$/.test(id)) ||
-          new Set(ids).size !== ids.length) fail(400, 'Нужны уникальные локальные ID карточек');
-      const scope = workScope(body);
-      if (initial || explicit?.length || body.dryRun || scope.workRunId || scope.sessionId || scope.taskId || scope.worktree) fail(400, 'Несовместимые параметры групповой передачи');
-      const selected = ids.map(id => tasks.get(id));
-      const requested = body.workspaceId && (db.workspaces.find(w => w.id === body.workspaceId) || fail(404, 'Проект не найден'));
-      const workspaces = new Set(db.workspaces.filter(w => w.isGit && !w.kind && (!scope.workspaceIds?.length || scope.workspaceIds.includes(w.id)) &&
-        (!requested || requested.kind === 'root' || requested.id === w.id)).map(w => w.id));
-      if (selected.some(task => task.hidden || !workspaces.has(task.workspaceId))) fail(409, 'Каждой карточке нужен доступный Git-репозиторий в выбранной области');
-      const where = requested || db.workspaces.find(w => w.kind === 'root') || db.workspaces.find(w => selected.some(task => task.workspaceId === w.id));
-      return { ...(await routing.open(where, [body.input, body.notes].filter(Boolean).join('\n\n'),
-        { ...pick(body, ['agent', 'model', 'approvalMode']), userRequest: true },
-        { taskIds: ids, workspaceIds: [...new Set(selected.map(t => t.workspaceId))] })), task: null };
-    }
-    // where the agent starts: the projects folder; without one, the project picked (or the only one) — not everyone keeps
-    // all projects in one folder
-    const repos = db.workspaces.filter((w) => !w.kind);
-    const root = (body.workspaceId && (db.workspaces.find((w) => w.id === body.workspaceId) || fail(404, `проект ${body.workspaceId} не найден`)))
-      || db.workspaces.find((w) => w.kind === 'root') || (repos.length === 1 ? repos[0] : null)
-      || fail(400, repos.length ? 'Выберите проект, в котором работать агенту' : 'Откройте проект или укажите папку с проектами');
-    const atRoot = root.kind === 'root';
-    const location = atRoot ? 'root' : 'repo';
-    const agent = body.agent || config.defaultAgent;
-    const agentCfg = config.agents[agent] || fail(400, `неизвестный агент «${agent}»`);
-    const original = [body.input, body.notes].filter((value) => value?.trim()).join('\n\n');
-    const prepared = initial ? null : prepareTextWorkflow({ config, opts: body, text: input, cwd: root.path,
-      root: atRoot ? root : null, workspaces: db.workspaces });
-    const taskRequest = initial?.target || (prepared?.workflow.intent !== 'draft-sdd' && exactTaskIntent(input, config.integrations.tasks?.urlTemplate, existingTask, true));
-    const ref = taskRequest?.ref;
-    const preserveOriginal = !ref && (workControlIntent(input) === 'status' || turnBriefIntent(input) === 'remaining');
-    const known = ref && (existingTask(ref) || existingTask(ref.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0]));
-    const readLink = !ref && /https?:\/\//i.test(input);
-    const notes = [taskRequest?.notes, body.notes?.trim()].filter(Boolean).join(' ');
-    const relText = `${input} ${body.notes || ''}`;
-    const releaseScope = workScope(body);
-    const scope = atRoot ? releaseScope : {};
-    const scopedTask = releaseScopeTask(relText, releaseScope);
-    const preliminary = prepared?.workflow.intent === 'draft-sdd' ? null : confirmed ?? await planReleases(
-      fullTaskCommand(input) ? notes : relText, ref ? notes : body.notes?.trim() || '', known ?? scopedTask, explicit,
-      atRoot ? known?.workspaceId ?? scopedTask?.workspaceId ?? (scope.workspaceIds?.length === 1 ? scope.workspaceIds[0] : null) : root.id,
-      { directive: !!ref || !!body.notes?.trim() });
-    const releaseRequested = preliminary?.targets || preliminary?.releaseWarning;
-    const freePrompt = (relNotes) => render((readLink ? null : nativeTemplate(agentCfg.freePromptTemplate ?? launchers[agentCfg.launcher]?.defaults.freePromptTemplate)) ?? '{text}{notes}', { text: input, notes: relNotes ? ` ${relNotes}` : '' });
-    if (!ref && prepared && !releaseRequested) {
-      if (body.dryRun) {
-        return { prompt: original, agent, taskKey: null, location };
-      }
-      if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, model: body.model, userRequest: true }, workScope(body))), task: null };
-      }
-      const withIssue = await attachDraftIssue(prepared, original);
-      const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model,
-        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
-        ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
-        includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
-      return { session, task: null };
-    }
-    if (body.dryRun) {
-      // the preview: the same templates, notes and release lines as below, nothing imported or created
-      const key = known?.externalId ?? known?.id ?? ref?.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0];
-      if (ref && key) {
-        const tc = config.integrations.tasks;
-        const stand = known || { id: key, externalId: key, title: '', description: '', parentId: null, branch: null,
-          targets: [projectSettings.baseFor(atRoot ? null : root.id)], externalUrl: tc.urlTemplate ? fillTemplate(tc.urlTemplate, { key }) : /^https?:\/\//.test(ref) ? ref : null };
-        const prompt = orch.previewTaskPrompt({ ...stand, ...(preliminary?.targets ? { targets: preliminary.targets } : {}) }, { agent, cwd: root.path, notes: preliminary?.notes ?? notes });
-        return { prompt, agent, taskKey: key, targets: preliminary?.targets, publishTargets: preliminary?.publishTargets,
-          releaseWarning: preliminary?.releaseWarning ?? null, location: preliminary?.workspaceId ? 'repo' : location };
-      }
-      return { prompt: preserveOriginal && !releaseRequested ? original : freePrompt(preliminary?.notes ?? ''), agent, taskKey: null, targets: preliminary?.targets,
-        publishTargets: preliminary?.publishTargets, releaseWarning: preliminary?.releaseWarning ?? null, location: preliminary?.workspaceId ? 'repo' : location };
-    }
-    if (!atRoot && !ref && investigationRequest(input) && body.taskId) {
-      const { taskId } = workScope(body);
-      const task = existingTask(taskId) || fail(404, 'Сохранённая задача не найдена');
-      if (task.workspaceId && task.workspaceId !== root.id) fail(409, 'Задача относится к другому проекту');
-      const session = await sessions.create({ kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model, ...pick(body, ['model', 'approvalMode']) });
-      sessions.deliver(session.id, { from: 'user', text: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
-      return { session, task: null };
-    }
-    if (!releaseRequested && atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
-      return { ...(await routing.open(root, original, { ...pick(body, ['agent', 'model', 'approvalMode']), userRequest: true }, scope)), task: null };
-    }
-    let trackerError = null;
-    let task = known || null;
-    if (!task && ref && config.integrations.tasks?.enabled) {
-      jobStep('Ищу задачу в трекере');
-      // not in the tracker / tracker down: the agent still gets the text as is (it can read the link itself)
-      task = await importIssue({ config, mcp, tasks, ref }).catch((e) => { trackerError = e.message; return null; });
-    }
-    if (task && ref && !fullTaskCommand(input) && usesOneWork(task)) {
-      jobStep('Сверяю источники задачи в OneWork');
-      task = await refreshTaskSources(task).catch((error) => { trackerError = error.message; return tasks.get(task.id); });
-    }
-    // the tracker did not answer (or is off): the task already on the board by that key is this task; with the tracker on,
-    // a local one keeps the key. Without a task the chat had a link for a title, no report, no notification — it got lost.
-    const key = ref?.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || null;
-    if (!task && key) {
-      task = db.tasks.find((t) => t.externalId === key)
-        || (taskRequest ? tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user') : null);
-    }
-    jobStep('Запускаю агента');
-    const linked = task ?? scopedTask;
-    const plan = confirmed ?? (linked && linked !== (known ?? scopedTask) ? await planReleases(fullTaskCommand(input) ? notes : relText, notes,
-      linked, explicit, atRoot ? linked.workspaceId : root.id, { directive: !!ref || !!body.notes?.trim() }) : preliminary);
-    if (plan?.releaseWarning) return { ...await askRelease(root, { kind: 'handoff', text: relText, body, taskId: linked?.id }, plan, initial?.current), task: linked || null };
-    if (plan?.targets) return startReleaseTask(plan, input, notes, body, { task: linked, initial });
-    if (task) {
-      if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
-      const s = await orch.start(task.id, { agent, notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), approvalMode: body.approvalMode, model: body.model, initial, nativeStart: !fullTaskCommand(input) });
-      if (!s.jumped) await trackerOnStart(tasks.get(task.id));
-      return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
-    }
-    const prompt = preserveOriginal ? original : freePrompt(body.notes?.trim() || '');
-    // the API paths it names, looked up in every repository: the agent (and the person) see where to start
-    const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
-    if (atRoot && !fullTaskCommand(input)) {
-      return { ...(await routing.open(root, original,
-        { agent, title: titleFrom(input) || 'Задача', model: body.model, approvalMode: body.approvalMode, repoHints, prompt, ignoreImplicitTask: readLink, userRequest: true }, scope)),
-        task: null, ...(trackerError ? { trackerError } : {}) };
-    }
-    const s = await sessions.create({
-      kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id, promptUserText: original }),
-      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints,
-      ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
-    });
-    if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
-    return { session: s, task: null, ...(trackerError ? { trackerError } : {}) };
-  }
-  route('POST', '/api/handoff', handoff);
-  function existingTask(key) {
-    return key ? db.tasks.find((task) => task.id === key || task.externalId === key || task.externalUrl === key) || null : null;
-  }
-  function openTaskInput(where, text, opts, target, initialSession, delivery) {
-    const startOptions = pick(opts, initialSession ? ['agent', 'approvalMode'] : ['agent', 'approvalMode', 'model']);
-    return routing.open(where, text, {
-      ...startOptions,
-      originalText: text,
-      userRequest: true,
-      startTask: ({ cancelled, send }) => handoff({
-        body: { input: text, ...(where.kind !== 'root' ? { workspaceId: where.id } : {}), ...startOptions },
-        initial: { target, current: initialSession, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
-          ...(initialSession && fs.existsSync(sessions.attachmentsDir(initialSession.id)) ? [sessions.attachmentsDir(initialSession.id)] : [])] },
-      }),
-    }, {}, initialSession, delivery);
-  }
-  const taskEntryWorkspace = (cwd, workspaceId) => routing.rootFor(cwd, workspaceId) ||
-    db.workspaces.find((w) => !w.kind && (workspaceId ? w.id === workspaceId : cwd && samePath(cwd, w.path))) ||
-    (!cwd && !workspaceId ? db.workspaces.find((w) => w.kind === 'root') ?? (db.workspaces.length === 1 ? db.workspaces[0] : null) : null);
-  async function startTaskRoute({ params, body, confirmed }) {
-    check(body, { agent: 'string?', notes: 'string?', workspaceId: 'string?', location: 'string?' });
-    if (body.location && body.location !== 'root') fail(400, 'location: "root" или не указывать');
-    const task = tasks.get(params.id);
-    const notes = body.notes?.trim() || '';
-    const where = taskEntryWorkspace(null, body.workspaceId ?? task.workspaceId);
-    const plan = confirmed ?? await planReleases(notes, notes, task, targetsOf(body.targets), body.workspaceId ?? task.workspaceId, { directive: true });
-    if (plan.releaseWarning && where) {
-      const { session, releaseWarning } = await askRelease(where, { kind: 'start', body, text: notes, taskId: task.id }, plan);
-      return { ...session, releaseWarning };
-    }
-    if (plan.releaseWarning) fail(409, plan.releaseWarning);
-    if (plan.targets) tasks.update(task.id, releasePatch(plan), 'harness');
-    const s = await orch.start(params.id, plan.targets ? { ...body, notes: targetNotes(notes, plan), workspaceId: plan.workspaceId, location: undefined } : body);
-    if (!s.jumped) await trackerOnStart(tasks.get(params.id));
-    return s;
-  }
-  route('POST', '/api/tasks/:id/start', startTaskRoute);
-  route('GET', '/api/tasks/:id/rework-preview', async ({ params, query }) => {
-    const notes = query.notes || '';
-    const plan = await planReleases(notes, notes, tasks.get(params.id), null, undefined, { directive: true });
-    return orch.reworkPreview(params.id, { notes: plan.notes, agent: query.agent || undefined });
-  });
-  async function reworkTaskRoute({ params, body, confirmed }) {
-    check(body, { notes: 'string', agent: 'string?' });
-    const previous = tasks.get(params.id);
-    const before = previous.status;
-    const notes = body.notes.trim();
-    const plan = confirmed ?? await planReleases(notes, notes, previous, targetsOf(body.targets), undefined, { directive: true });
-    if (plan.releaseWarning) {
-      const existing = sessions.find(previous.assigneeSessionId);
-      const where = taskEntryWorkspace(existing?.cwd, previous.workspaceId);
-      if (!where) fail(409, plan.releaseWarning);
-      const { session, releaseWarning } = await askRelease(where, { kind: 'rework', body, text: notes, taskId: previous.id }, plan);
-      return { ...session, releaseWarning };
-    }
-    if (plan.targets) tasks.update(previous.id, releasePatch(plan), 'harness');
-    const s = await orch.rework(params.id, plan.targets ? { ...body, notes: targetNotes(notes, plan) } : body);
-    const task = tasks.get(params.id);
-    if (config.board?.moveSyncsTracker && before !== task.status && tracksTracker(task)) {
-      trackerWrite(task, 'синхронизация в «in_progress»', () => syncColumn({ config, mcp, tasks, task, status: task.status })); // the normal move-sync
-    }
-    return s;
-  }
-  route('POST', '/api/tasks/:id/rework', reworkTaskRoute);
-  route('POST', '/api/tasks/:id/review', ({ params }) => orch.review(params.id));
-  route('POST', '/api/tasks/:id/target-checks', ({ params }) => orch.delivery.retry(tasks.get(params.id)));
-  route('POST', '/api/tasks/:id/port', ({ params, body }) => {
-    check(body, { target: 'string', agent: 'string?', workspaceId: 'string?' });
-    if (body.source !== undefined) check(body.source, { anchor: 'string', head: 'string', commits: 'array?', branch: 'string?' });
-    return orch.port(params.id, body.target, { agent: body.agent, workspaceId: body.workspaceId, source: body.source });
-  });
-  route('GET', '/api/tasks/:id/external', ({ params }) => getExternal({ config, mcp, tasks, task: tasks.get(params.id) }));
-  route('GET', '/api/tasks/:id/transitions', ({ params }) => getTransitions({ config, mcp, tasks, task: tasks.get(params.id) }));
-  route('POST', '/api/tasks/:id/import-children', ({ params }) => importChildren({ config, mcp, tasks, task: tasks.get(params.id) }));
-  route('POST', '/api/tasks/:id/tracker-status', ({ params, body }) => {
-    check(body, { transition: 'string?', status: 'string?', comment: 'string?' });
-    return transitionTask({ config, mcp, tasks, task: tasks.get(params.id), transition: body.transition, status: body.status, comment: body.comment || '' });
-  });
-
-  const draftLookups = new Map();
-  async function attachDraftIssue(prepared, text) {
-    if (prepared.workflow.intent !== 'draft-sdd') return prepared;
-    const template = config.integrations?.tasks?.urlTemplate;
-    const keys = new Map();
-    for (const [url] of text.matchAll(/https?:\/\/[^\s<>()"\x60]+/gi)) {
-      const ref = url.replace(/[.,;:!?»\]]+$/, '');
-      const key = configuredTaskKey(ref, template);
-      if (key) keys.set(key, fillTemplate(template, { key }));
-    }
-    if (!keys.size) return prepared;
-    if (keys.size > 1) fail(409, 'Для SDD укажите одну задачу OneWork');
-    const [[key, ref]] = keys;
-    if (!draftLookups.has(key)) {
-      const lookup = readIssueSnapshot({ config, mcp, ref: key }).catch(() => ({
-        key, status: 'unavailable', reason: 'OneWork не подтвердил данные задачи. Не заменяйте их предположениями.',
-      })).finally(() => draftLookups.delete(key));
-      draftLookups.set(key, lookup);
-    }
-    return { ...prepared, workflow: { ...prepared.workflow, taskSnapshot: { ...await draftLookups.get(key), ref } } };
-  }
-
-  function openReleaseInput(where, text, opts, plan, current, scope, delivery) {
-    const task = releaseScopeTask(delivery?.displayText ?? text, scope, current);
-    const startOptions = releaseOptions(current ? { ...opts, model: undefined } : opts);
-    return routing.open(where, text, {
-      ...startOptions, originalText: text, userRequest: true,
-      startTask: ({ cancelled, send }) => {
-        if (cancelled()) fail(409, 'Передача задачи отменена');
-        if (plan.releaseWarning) return askRelease(where, { kind: 'message', text, taskId: task?.id, body: startOptions }, plan, current);
-        return startReleaseTask(plan, text, '', startOptions, { task, initial: { cancelled, send, includeDirs: [...(opts.includeDirs || []),
-          ...(current && fs.existsSync(sessions.attachmentsDir(current.id)) ? [sessions.attachmentsDir(current.id)] : [])] } });
-      },
-    }, scope, current, delivery);
-  }
-
-  const releaseAnswers = new Map();
-  function answerRelease(session, { questionId, expectedTurn, answer, skip }) {
-    const pending = session.releaseIntake;
-    if (!pending || questionId && pending.questionId !== questionId) return null;
-    if (expectedTurn != null && pending.turn !== expectedTurn) fail(409, 'Вопрос относится к другому ходу');
-    if (releaseAnswers.has(session.id)) fail(409, 'Ответ о ветках уже обрабатывается');
-    if (skip) {
-      sessions.expireQuestion(session.id, pending.questionId, 'skipped');
-      sessions.update(session.id, { releaseIntake: null });
-      store.flush();
-      return { answered: true, questionId: pending.questionId };
-    }
-    const text = answer?.trim();
-    if (!text || text.length > 8000) fail(400, 'Укажите точные имена репозитория и веток');
-    const result = (async () => {
-      const where = getWs(pending.whereId);
-      const task = pending.taskId ? tasks.get(pending.taskId) : null;
-      const choice = pending.choices.find((item) => item.label === text);
-      const typed = text.match(/^([^:·]+)\s*[:·]\s*(.+)$/u);
-      const repo = typed?.[1].trim();
-      const selectedRepos = repo ? gitRepos(where).filter((ws) => ws.id === repo || ws.name === repo) : [];
-      if (repo && selectedRepos.length !== 1) fail(422, 'Укажите точное имя или ID одного репозитория');
-      const selected = choice?.workspaceId ?? selectedRepos[0]?.id ?? task?.workspaceId ?? where.id;
-      const targets = choice?.targets ?? (typed?.[2] ?? text).split(/\s*(?:→|,|\s)\s*/u)
-        .filter(Boolean).map((branch) => branch.replace(/^[`"«]|[`"»]$/gu, ''));
-      const request = targetRequest(pending.text, { explicit: targetsOf(pending.body.targets), directive: true });
-      if (request?.transfer && new Set(targets).size < 2) fail(422, 'Укажите основную ветку и каждую ветку переноса');
-      const plan = await planReleases('', '', task, targetsOf(targets), selected);
-      if (!plan.targets) fail(422, plan.releaseWarning);
-      const publication = await resolveTargetPlan(targetRequest(pending.text, { explicit: targets }), getWs(plan.workspaceId), {
-        base: plan.base, priorPrs: task?.publishTargets, priorExclusions: task?.publishExclusions,
-      });
-      plan.publishTargets = choice?.publishTargets ?? publication.publishTargets;
-      plan.publishExclusions = publication.publishExclusions;
-      plan.operation = request?.operation;
-      plan.updateTargets = publication.updateTargets;
-      let next;
-      if (pending.kind === 'start' || pending.kind === 'rework') {
-        next = await (pending.kind === 'start' ? startTaskRoute : reworkTaskRoute)({ params: { id: task.id }, body: pending.body, confirmed: plan });
-      } else if (pending.kind === 'handoff') {
-        next = (await handoff({ body: pending.body, confirmed: plan })).session;
-      } else if (session.taskId && session.taskId === task?.id) {
-        tasks.update(task.id, releasePatch(plan), 'harness');
-        next = session;
-      } else {
-        next = (await startReleaseTask(plan, pending.text, '', pending.body, { task })).session;
-      }
-      sessions.completeRouteQuestion(session.id, pending.questionId, text);
-      sessions.update(session.id, { releaseIntake: null, ...(next.id === session.id ? {} : { continuedTo: next.id }) });
-      store.flush();
-      if (next === session) sessions.deliver(session.id, { from: 'user', text: pending.text, executionText: targetNotes(pending.text, plan) });
-      return { answered: true, questionId: pending.questionId, sessionId: next.id };
-    })().finally(() => releaseAnswers.delete(session.id));
-    releaseAnswers.set(session.id, result);
-    return result;
-  }
-
-  // sessions
-  route('POST', '/api/sessions', async ({ body }) => {
-    notGarbled(body?.title, body?.prompt);
-    const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'model', 'command', 'includeDirs']);
-    if (opts.model) opts.userModelOverride = opts.model;
-    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string') {
-      const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
-      const root = where?.kind === 'root' ? where : null;
-      const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
-      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(opts.prompt, config.integrations.tasks?.urlTemplate, existingTask);
-      if (ref) return (await openTaskInput(where, opts.prompt, opts, ref)).session;
-      if (where && prepared?.workflow.intent !== 'draft-sdd' && targetRequest(opts.prompt)) {
-        const scope = workScope(body);
-        const task = releaseScopeTask(opts.prompt, scope);
-        const plan = await planReleases(opts.prompt, '', task, null, where.kind ? task?.workspaceId : where.id);
-        if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
-      }
-      if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
-        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs']), userRequest: true }, workScope(body))).session;
-      if (prepared) return sessions.create({
-        ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
-        ...(prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
-        includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
-      });
-    }
-    if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string' && opts.prompt.trim() && !fullTaskCommand(opts.prompt)) {
-      const root = routing.rootFor(opts.cwd, opts.workspaceId);
-      if (root) {
-        const scope = workScope(body);
-        const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode']), ignoreImplicitTask, userRequest: true }, scope)).session;
-      }
-    }
-    const s = await sessions.create({ ...opts, deferSetup: true,
-      ...(opts.prompt && (opts.kind === 'chat' || !opts.kind) ? { promptUserText: opts.prompt } : {}) });
-    if (typeof body.cwd === 'string') rememberFolder(s.cwd);
-    return s;
-  });
-  route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.view(sessions.patch(params.id, body)));
-  route('DELETE', '/api/sessions/:id', ({ params, query }) => {
-    if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    return sessions.remove(params.id, { force: query.force === '1' });
-  });
-  // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
-  const OUTPUT_MAX = 64 * 1024;
-  route('GET', '/api/sessions/:id/workflow', ({ params }) =>
-    orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
-  route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
-    const s = sessions.find(params.id);
-    const live = !!s && sessions.isRunning(s.virtual ? s.parentId : s.id); // a sub-agent lives while its parent runs
-    const list = sessions.messages(params.id);
-    if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512));
-    if (query.view === 'context') return { items: transcriptContext(list) };
-    const page = query.view === 'page';
-    const window = page ? transcriptPage(list, query, (id) => sessions.messageIndex(params.id, id)) : null;
-    if (page && !window) fail(404, 'Сообщение для перехода не найдено.');
-    if (query.stream) streams.watch(query.stream, params.id);
-    const present = (m) => {
-      if (m.kind !== 'tool' || !m.tool) return m;
-      // a call left «running» by a turn that is over (a restart, a lost result) shows as ended, not spinning forever
-      let tool = m.tool.status === 'running' && !live ? settledTool(m.tool) : m.tool;
-      if (typeof tool.output === 'string' && tool.output.length > OUTPUT_MAX) tool = { ...tool, output: tool.output.slice(0, OUTPUT_MAX), outputTruncated: true };
-      return tool === m.tool ? m : { ...m, tool };
-    };
-    const items = (window?.items ?? list).map(present);
-    if (window) {
-      const refs = query.before === undefined && query.after === undefined && query.around === undefined
-        ? transcriptRefs(list, s) : { first: null, refs: [] };
-      return { ...window, items, cursor: bus.cursor, first: refs.first, refs: refs.refs.map(present) };
-    }
-    return query.withCursor === '1' ? { items, cursor: bus.cursor } : items;
-  });
-  route('GET', '/api/sessions/:id/messages/:mid/output', ({ params }) => {
-    const m = sessions.messages(params.id).find((x) => x.id === params.mid) || fail(404, `сообщение ${params.mid} не найдено`);
-    return { output: m.tool?.output ?? null };
-  });
-  // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
-  route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
-    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent } = check(body, {
-      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?',
-    });
-    const session = sessions.get(params.id);
-    const restricted = sessions.userInputRestriction(session);
-    if (restricted) fail(409, restricted);
-    if (intent != null && (!session.plan || !['info', 'clarification'].includes(intent))) fail(400, 'Укажите вид сообщения узлу плана');
-    const { text, displayText } = expandClipboard(wireText, session.id, sessions.attachmentsDir(session.id));
-    if (displayText && !clientMessageId) fail(400, 'Для вставленного текста нужен clientMessageId');
-    notGarbled(wireText);
-    if (!text.trim()) fail(400, 'нужен текст сообщения');
-    const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
-    const scope = workScope(body);
-    const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
-    const deliverHere = () => session.plan
-      ? orch.userPlanMessage(session, { ...delivery, text, intent })
-      : sessions.deliver(params.id, { ...delivery, from: 'user', text, humanSteer: true });
-    if (clientMessageId != null) {
-      const prior = routing.replayMessage(text, scope, delivery);
-      if (prior) return prior;
-      const local = sessions.readDelivery(session.id, clientMessageId);
-      if (local?.receipt.state === 'cancelled') return local;
-      if (local) {
-        if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
-        return deliverHere();
-      }
-    }
-    if (sessions.cliLive(params.id)) {
-      if (force === true || cut === true || Object.keys(scope).length) fail(409, CLI_LIVE_TEXT);
-      return deliverHere();
-    }
-    if (session.plan) {
-      if (Object.keys(scope).length) fail(409, 'Сообщение узлу отправляется в текущий чат');
-      return deliverHere();
-    }
-    if (session.workflow?.intent === 'draft-sdd') {
-      if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
-      return deliverHere();
-    }
-    if (session.releaseIntake && !cut && !force) return answerRelease(session, { answer: displayText ?? text });
-    const first = !session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
-    const where = first && taskEntryWorkspace(session.cwd, session.workspaceId);
-    const prepared = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
-    if (prepared?.workflow.intent === 'draft-sdd') {
-      const withIssue = await attachDraftIssue(prepared, text);
-      if (clientMessageId != null) {
-        const prior = sessions.readDelivery(session.id, clientMessageId);
-        if (prior?.receipt.state === 'cancelled') return prior;
-      }
-      if (!session.workflow) sessions.update(session.id, { workflow: withIssue.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
-        readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-      return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
-    }
-    if (!cut && !force && !fullTaskCommand(text)) {
-      const selected = routing.choose(session, { answer: text }, scope, delivery);
-      if (selected) return selected;
-    }
-    if (first && !cut && !force && !Object.keys(scope).length) {
-      const ref = where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
-      if (ref) {
-        const result = await openTaskInput(where, text, session, ref, session, delivery);
-        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
-          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
-      }
-      if (where && targetRequest(displayText ?? text)) {
-        const plan = await planReleases(displayText ?? text, '', releaseScopeTask(displayText ?? text), null, where.id);
-        if (plan.targets || plan.releaseWarning) {
-          const result = await openReleaseInput(where, text, session, plan, session, scope, delivery);
-          return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
-            : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
-        }
-      }
-      if (root && prepared?.workflow.harness) {
-        const result = await routing.open(root, text, { ...prepared, model: session.model }, scope, session, delivery);
-        return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
-          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
-      }
-      if (prepared && !session.routingId) {
-        sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
-          ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, requestText: displayText ?? text });
-      }
-    }
-    if (!cut && !force && !session.parentId && session.kind === 'chat' && (targetRequest(displayText ?? text) || releaseContextReply(displayText ?? text))) {
-      const task = releaseScopeTask(displayText ?? text, scope, session);
-      const where = task && taskEntryWorkspace(session.cwd, session.workspaceId);
-      if (where) {
-        const plan = await planReleases(displayText ?? text, '', task, null, task.workspaceId ?? where.id);
-        if (plan.targets || plan.releaseWarning) {
-          const result = await openReleaseInput(where, text, session, plan, session, scope, delivery);
-          return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
-            : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
-        }
-      }
-    }
-    if (session.workflow?.harness && session.turnCount && !Object.keys(scope).length) {
-      return deliverHere();
-    }
-    if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
-    const continuation = !cut && !force && (!sessions.isRunning(session.id) || Object.keys(scope).length > 0) &&
-      routing.selectsContinuation(displayText ?? text, scope);
-    if (root && !cut && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
-      const current = !session.turnCount ? session : null;
-      const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) }, scope, current ?? (continuation ? session : null), delivery);
-      if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
-      return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
-    }
-    return deliverHere();
-  });
-  // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
-  route('GET', '/api/sessions/:id/clipboard/:clip', ({ params, query }) =>
-    clipboardFile(sessions.attachmentsDir(params.id), params.clip, check(query, { sha: 'string' }).sha));
-  route('GET', '/api/sessions/:id/context', ({ params, query }) => {
-    for (const key of ['detail', 'refresh']) {
-      if (query[key] !== undefined && !['0', '1'].includes(query[key])) fail(400, `${key} должен быть 0 или 1`);
-    }
-    return sessions.contextUsage(params.id, { detail: query.detail === '1', refresh: query.refresh === '1' });
-  });
-  route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
-    const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
-    const s = sessions.get(params.id);
-    if (s.releaseProposal?.questionId === answer.questionId) return answerReleaseProposal(s, answer);
-    return answerRelease(s, answer) ?? routing.choose(s, answer) ?? sessions.answerQuestion(params.id, answer);
-  });
-  route('POST', '/api/sessions/:id/permission', ({ params, body }) => sessions.permission(params.id, check(body, { permissionId: 'string', optionId: 'string', note: 'string?' })));
-  route('POST', '/api/sessions/:id/approval-delegation', ({ params, body }) => orch.setApprovalDelegation(params.id, check(body, { enabled: 'boolean' }).enabled));
-  route('POST', '/api/sessions/:id/cancel-retry', ({ params }) => sessions.cancelRetry(params.id));
-  route('POST', '/api/sessions/:id/continue-in-new-chat', async ({ params, body }) => {
-    const session = sessions.get(params.id);
-    if (!session.routingId || session.acpRecovery || body?.branch === true) return sessions.continueInNewChat(params.id, { branch: body?.branch === true });
-    const root = routing.rootFor(session.cwd, session.workspaceId);
-    if (!root || session.workRoute?.state === 'selection_required') fail(409, 'Укажите точный WorkRun для продолжения');
-    return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
-  });
-  route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
-  route('POST', '/api/sessions/:id/revive', ({ params, body }) => sessions.revive(params.id, check(body || {}, { expectedAttemptId: 'string?' }))); // «Повторить»: continue a broken chat
-  // «Привязать задачу»: a tracker key or link (imported, else a local task with that key) bound to a chat that worked without one
-  route('POST', '/api/sessions/:id/task', async ({ params, body }) => {
-    check(body, { ref: 'string', rename: 'boolean?' });
-    const s = sessions.get(params.id);
-    if (s.kind !== 'chat' || s.virtual) fail(400, 'задачу можно привязать только к чату');
-    const ref = body.ref.trim();
-    const key = ref.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || fail(400, 'нужен ключ задачи (например PROJ-123) или ссылка на неё');
-    let task = db.tasks.find((t) => t.externalId === key) || null;
-    if (!task && config.integrations.tasks?.enabled) task = await importIssue({ config, mcp, tasks, ref }).catch(() => null);
-    task ||= tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user');
-    return orch.bindTask(task, s, { rename: body.rename !== false });
-  });
-  route('DELETE', '/api/sessions/:id/queue/:qid', ({ params }) => sessions.view(sessions.unqueue(params.id, params.qid)));
-  route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.view(sessions.sendQueue(params.id,
-    check(body || {}, { interrupt: 'boolean?', targetId: 'string?', expectedTurn: 'number?' }))));
-  route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
-    sessions.get(params.id);
-    return routing.readMessage(params.id, params.clientMessageId) ?? sessions.deliveryStatus(params.id, params.clientMessageId);
-  });
-  route('DELETE', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
-    sessions.get(params.id);
-    return routing.cancelMessage(params.id, params.clientMessageId) ?? sessions.cancelDelivery(params.id, params.clientMessageId);
-  });
-  route('POST', '/api/sessions/:id/restart', ({ params, body }) => sessions.restart(params.id, { keepContext: body?.keepContext === true }));
-  route('GET', '/api/sessions/:id/log', ({ params }) => sessions.logTail(params.id));
-  route('GET', '/api/sessions/:id/subagents', ({ params }) => sessions.subagents(params.id));
-
-  // git
-  route('POST', '/api/git/commit-preview/diff', ({ body }) => commitScope.diff(check(body, { cwd: 'string', snapshot: 'string', path: 'string', staged: 'boolean' })));
-  route('POST', '/api/git/commit-preview', ({ body }) => commitScope.preview(check(body, { cwd: 'string' }).cwd));
-  // + per file added/removed, totals, webUrl (the repo page in the code host: integrations.pr.webUrlTemplate)
-  route('GET', '/api/git/status', async ({ query }) => {
-    const cwd = cwdOf(query);
-    const st = await git.workingChanges(cwd, config.git.excludeFromCommit);
-    refreshBranch(query.cwd, st.branch);
-    const tpl = config.integrations?.pr?.webUrlTemplate;
-    const origin = tpl ? (await git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] })).stdout.trim() : '';
-    // only a code host remote (scheme://host/… or user@host:…), never a local folder
-    const remote = /^(?!file:)[a-z][a-z0-9+.-]*:\/\/|^[^@/\\]+@[^:/\\]+:/i.test(origin) ? git.parseRemote(origin) : null;
-    const webUrl = tpl && remote?.repository ? fillTemplate(tpl, { project: remote.project ?? '', repository: remote.repository, branch: st.branch ?? '' }) : null;
-    return { ...st, webUrl };
-  });
-  /** paths relative to cwd, each inside it (no option-like or escaping paths reach git) */
-  const gitPaths = (cwd, paths) => {
-    if (!Array.isArray(paths) || !paths.length || paths.some((p) => typeof p !== 'string' || !p.trim())) fail(400, 'paths: нужен непустой массив путей');
-    for (const p of paths) wfs.resolveInside(cwd, p);
-    return paths;
-  };
-  route('POST', '/api/git/stage', async ({ body }) => {
-    check(body, { cwd: 'string', paths: 'array?', all: 'boolean?' });
-    return commitScope.indexPaths(body, true);
-  });
-  route('POST', '/api/git/unstage', async ({ body }) => {
-    check(body, { cwd: 'string', paths: 'array?', all: 'boolean?' });
-    return commitScope.indexPaths(body, false);
-  });
-  route('POST', '/api/git/discard', async ({ body }) => {
-    check(body, { cwd: 'string', paths: 'array', confirm: 'boolean?' });
-    if (body.confirm !== true) fail(400, 'отмена изменений необратима: передайте confirm: true');
-    const paths = gitPaths(body.cwd, body.paths);
-    const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
-    const checkWriter = () => {
-      const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
-      if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); дождитесь окончания хода, прежде чем отменять изменения.`);
-    };
-    checkWriter();
-    const st = await git.status(body.cwd);
-    // an untracked / just-added file is deleted: only a file, only inside cwd
-    await git.discard(body.cwd, paths, st.files, (p) => {
-      const { abs } = wfs.resolveInside(body.cwd, p);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) fs.rmSync(abs);
-    }, checkWriter);
-    return { ok: true };
-  });
-  route('GET', '/api/git/file-target', async ({ query }) => {
-    check(query, { cwd: 'string', path: 'string' });
-    const file = path.resolve(query.cwd, query.path);
-    const scope = insidePath(query.cwd, file) ? query.cwd : await openableRoot(file);
-    if (!scope) fail(400, 'Файл находится за пределами рабочих папок.');
-    const { abs } = wfs.resolveInside(scope, path.relative(scope, file));
-    // A deletion may have removed the file's parent directories as well.
-    let dir = path.dirname(abs);
-    while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
-    const result = await git.git(dir, ['rev-parse', '--show-toplevel'], { ok: [0, 128] });
-    if (result.code) fail(400, 'Файл вне рабочего дерева Git. Правку агента можно раскрыть в чате.');
-    const cwd = path.normalize(result.stdout.replace(/\r?\n$/, ''));
-    const realFile = path.resolve(fs.realpathSync(dir), path.relative(dir, abs));
-    return { cwd, path: path.relative(cwd, realFile).split(path.sep).join('/') };
-  });
-  // ?rev=<hash>: that commit's changes (the commits list of the changes panel); only a hash, never an option for git
-  route('GET', '/api/git/diff', async ({ query }) => {
-    if (query.rev === undefined) {
-      const cwd = cwdOf(query);
-      if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
-      if (query.scope === 'base') {
-        const { pr: { base } } = await orch.gitSuggest(cwd);
-        return git.branchDiff(cwd, base, query.path || undefined);
-      }
-      if (query.scope !== undefined) fail(400, 'scope: staged или base');
-      return git.diff(cwd, query.path || undefined);
-    }
-    if (!/^[0-9a-f]{7,40}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
-    return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
-  });
-  route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
-  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query)));
-  route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
-  route('GET', '/api/prs', async ({ query }) => {
-    if (!['mine', 'tracked', 'review', 'all', undefined].includes(query.scope)) fail(400, 'scope: mine, review, tracked или all');
-    if (!['open', 'merged', 'declined', 'all', undefined].includes(query.state)) fail(400, 'state: open, merged, declined или all');
-    const list = await collectPrs(query.scope || 'mine', query.state || 'open', query.refresh === '1');
-    const pending = new Map(pendingMutations(config).filter((r) =>
-      ['merge-pr', 'decline-pr'].includes(r.operation) && Array.isArray(r.target) && r.target.length === 3)
-      .map((r) => [`${r.target[0]}/${r.target[1]}#${r.target[2]}`.toLowerCase(), r.active ? 'pending' : 'unknown']));
-    if (!pending.size) return list;
-    return { ...list, items: list.items.map((it) => {
-      const mutation = pending.get(`${it.repo}#${it.index}`.toLowerCase());
-      return mutation ? { ...it, mutation } : it;
-    }) };
-  });
-  route('GET', '/api/git/pr-status', async ({ query }) => {
-    const cwd = cwdOf(query);
-    if (!prEnabled(config, mcp)) fail(501, 'интеграция PR выключена (integrations.pr.enabled)');
-    const branch = await git.currentBranch(cwd);
-    if (!branch) return { pr: null };
-    try {
-      return await prStatus({ config, mcp, branch, ...(await git.remoteInfo(cwd)) });
-    } catch (e) {
-      if (e.status === 501) throw e;
-      return { pr: null, error: e.message }; // observe-only: the code host being down is not an API error
-    }
-  });
-  route('POST', '/api/git/checkout', async ({ body }) => {
-    check(body, { cwd: 'string', branch: 'string', create: 'boolean?', from: 'string?' });
-    const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
-    const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
-    if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); остановите его или дождитесь окончания, прежде чем переключать ветку.`);
-    jobStep(`git checkout ${body.branch}`);
-    const r = await git.checkout(body.cwd, body);
-    refreshBranch(body.cwd, r.branch);
-    return r;
-  });
-  // the agent writes the commit / PR message (one-off helper run, no chat); x-job-id shows the steps
-  route('POST', '/api/git/generate', ({ body }) => {
-    check(body, { cwd: 'string', kind: 'string', base: 'string?' });
-    return generateMessage({ config, store, getUrl: () => url, tasks, suggest: orch.gitSuggest, cwd: path.resolve(body.cwd), kind: body.kind, base: body.base });
-  });
-  // via "agent" (git.via, the default): the agent runs it (its hooks and skills) and the harness checks the result
-  const viaOf = (body) => {
-    const via = body.via ?? config.git.via ?? 'agent';
-    if (!['agent', 'harness'].includes(via)) fail(400, 'via: agent или harness');
-    if (via === 'agent' && !(path.isAbsolute(body.cwd) && fs.existsSync(body.cwd))) fail(400, `cwd должен быть существующей абсолютной папкой: ${body.cwd}`);
-    return via;
-  };
-  route('POST', '/api/git/commit', async ({ body }) => {
-    check(body, { cwd: 'string', message: 'string', paths: 'array?', snapshot: 'string?', via: 'string?', staged: 'boolean?', push: 'boolean?' });
-    if (!body.message.trim()) fail(400, 'нужно сообщение коммита');
-    const via = viaOf(body);
-    const scope = await commitScope.approve(body);
-    if (body.push && !scope.approved.branch) fail(409, 'Для отправки коммита нужна выбранная ветка');
-    const publish = async () => {
-      const result = await git.commit(scope.cwd, body.message, scope.paths, config.git.excludeFromCommit, {
-        approved: scope.approved, onCommit: async (change) => {
-          await orch.recordPortCommit(scope.cwd, change);
-          orch.delivery.committed(scope.cwd, change.hash);
-        },
-      });
-      if (!body.push) return result;
-      jobStep('git push');
-      try {
-        return { ...result, push: await git.pushReviewed(scope.cwd, result.hash, scope.approved.branch, config.git.networkTimeoutSec) };
-      } catch (error) {
-        throw Object.assign(new Error('Коммит ' + result.hash + ' создан. Ошибка отправки: ' + error.message),
-          { status: error.status ?? 400, details: { hash: result.hash, commitCreated: true } });
-      }
-    };
-    if (via !== 'agent') return publish();
-    const candidate = await createAgentCandidate(scope);
-    try {
-      return await orch.gitViaAgent('commit', { cwd: scope.cwd, message: body.message, candidate, publish, head: scope.approved.head }, holdJob());
-    } catch (error) { await candidate.close(); throw error; }
-  });
-  route('POST', '/api/git/push', ({ body }) => {
-    check(body, { cwd: 'string', via: 'string?' });
-    if (viaOf(body) === 'agent') return orch.gitViaAgent('push', { cwd: body.cwd }, holdJob());
-    jobStep('git push');
-    return git.push(body.cwd, { timeoutSec: config.git.networkTimeoutSec });
-  });
-  route('POST', '/api/git/pr', async ({ body }) => {
-    check(body, { cwd: 'string', title: 'string', body: 'string?', base: 'string?', via: 'string?', expectedHead: 'string?' });
-    if (!prEnabled(config, mcp)) fail(501, 'создание PR выключено (integrations.pr.enabled)');
-    const managed = await orch.delivery.managedWorktree(body.cwd);
-    if (managed) return orch.delivery.pull(managed, body);
-    const branch = (await git.currentBranch(body.cwd)) || fail(400, 'в cwd не выбрана ветка');
-    const base = body.base || config.git.defaultBase;
-    const remote = await git.remoteInfo(body.cwd);
-    // the agent's own MCP call does not look for an open PR first: the harness does, as for a direct one
-    const open = viaOf(body) === 'agent' ? await findOpenPr({ config, mcp, branch, base, ...remote }) : null;
-    if (viaOf(body) === 'agent' && !open) {
-      const prLookup = (b) => findOpenPr({ config, mcp, branch: b, base, ...remote });
-      return orch.gitViaAgent('pr', { cwd: body.cwd, title: body.title, body: body.body || '', base, branch, prLookup }, holdJob());
-    }
-    const r = open ? { url: open, existing: true } : await createPullRequest({
-      config, mcp, cwd: body.cwd, branch, base,
-      title: body.title, body: body.body || '', ...remote,
-    });
-    const task = db.tasks.find((t) => t.branch === branch);
-    if (task) {
-      const n = String(r.url).match(/(\d+)\/?(?:overview)?$/)?.[1];
-      tasks.addLog(task.id, 'user', r.existing ? `PR${n ? ` #${n}` : ''} в ${base} уже открыт` : `PR${n ? ` #${n}` : ''} в ${base} создан`, 'pr_created', { url: r.url, base, existing: !!r.existing });
-    }
-    return r;
-  });
-  route('POST', '/api/tasks/:id/target-pr-status', ({ params, body }) => {
-    check(body, { cwd: 'string', base: 'string' });
-    return orch.delivery.pull(tasks.get(params.id), { ...body, observe: true });
-  });
-  // the PR list's own actions: a PR of a registered repository by its number — merged or closed, the list and the
-  // tasks' PR state re-read after
-  // one PR in detail (the PR list's drawer): the host's diff — else the local branches' (base...head, no fetch) — and
-  // its comments
-  route('GET', '/api/prs/status', async ({ query }) => {
-    check(query, { workspaceId: 'string', repo: 'string', index: 'string' });
-    const ws = db.workspaces.find((w) => w.id === query.workspaceId && w.isGit) || fail(404, 'Репозиторий не найден.');
-    const remote = await git.remoteInfo(ws.path);
-    if (!remote.project || query.repo.toLowerCase() !== remote.repo.toLowerCase()) fail(400, 'Репозиторий PR не совпадает с origin.');
-    const index = Number(query.index);
-    if (!Number.isInteger(index) || index <= 0) fail(400, 'Нужен положительный номер PR.');
-    const target = { ...remote, index };
-    try {
-      const raw = await readPullRequest({ config, mcp, ...target });
-      const { tracked, ...pr } = prItem(ws, remote, raw, await git.worktrees(ws.path).catch(() => []));
-      return { pr, mutation: prMutationState(config, target) };
-    } catch (e) {
-      return { pr: null, error: e.message, mutation: prMutationState(config, target) };
-    }
-  });
-  route('GET', '/api/prs/detail', async ({ query }) => {
-    check(query, { workspaceId: 'string', index: 'string' });
-    if ([query.head, query.base].some((b) => typeof b === 'string' && b.startsWith('-'))) fail(400, 'head/base: имя ветки');
-    const ws = db.workspaces.find((w) => w.id === query.workspaceId && w.isGit) || fail(404, `репозиторий ${query.workspaceId} не найден`);
-    const d = await pullRequestDetail({ config, mcp, cwd: ws.path, index: Number(query.index) });
-    if ((d.diff.error || !d.diff.text?.trim()) && query.head && query.base) {
-      const ref = async (b) => ((await git.refExists(ws.path, `origin/${b}`)) ? `origin/${b}` : (await git.refExists(ws.path, b)) ? b : null);
-      const [h, b] = await Promise.all([ref(query.head), ref(query.base)]);
-      if (h && b) {
-        const local = (await git.git(ws.path, ['diff', '--no-color', `${b}...${h}`], { ok: [0, 1, 128] })).stdout;
-        if (local.trim()) d.diff = { text: local, local: true, hostError: d.diff.error ?? null };
-      }
-    }
-    return d;
-  });
-  route('POST', '/api/prs/:action', async ({ params, body }) => {
-    if (!['merge', 'decline'].includes(params.action)) fail(404, 'действие: merge или decline');
-    check(body, { workspaceId: 'string', repo: 'string?' });
-    const ws = db.workspaces.find((w) => w.id === body.workspaceId && w.isGit) || fail(404, `репозиторий ${body.workspaceId} не найден`);
-    try {
-      return await (params.action === 'merge' ? mergePullRequest : declinePullRequest)({ config, mcp, cwd: ws.path, index: body.index, repo: body.repo });
-    } finally {
-      prsCache.clear();
-      refreshPrs().catch(() => {});
-    }
-  });
-  route('POST', '/api/git/pr/decline', async ({ body }) => {
-    check(body, { cwd: 'string' });
-    const r = await declinePullRequest({ config, mcp, cwd: body.cwd, index: body.index });
-    prsCache.clear();
-    await refreshPrs();
-    return r;
-  });
-
-  // ---- the agent CLI's own recorded chats (sessions started outside the harness) ----
-  const history = createHistory(config);
-  // CLI chats are ordinary chats: adopted on start, every 60 s while the UI is open, and on demand (`adoptDays` = the
-  // window, 0 = every record ever written; history keeps records older than `adoptDays` away from the default pass)
-  const adopter = createAdopter({ config, store, sessions, history });
-  route('POST', '/api/history/adopt', ({ body }) => {
-    const days = body?.adoptDays;
-    return adopter.adopt(days == null ? undefined : Number(days));
-  });
-  setImmediate(() => adopter.adopt().catch((e) => console.error('[adopt]', e.message)));
-  const adoptTimer = setInterval(() => { if (wss.clients.size > 0) adopter.adopt().catch(() => {}); }, 60000);
-  adoptTimer.unref?.();
-  const linkedFor = (agent, id) => db.sessions.find((s) => s.kind === 'chat' && !s.virtual && s.agent === agent && s.externalSessionId === id)?.id ?? null;
-  const historyPaths = async (cwd) => [path.resolve(cwd), (await git.worktrees(cwd).catch(() => []))[0]?.path ?? null];
-  route('GET', '/api/history', async ({ query }) => history.list(await historyPaths(cwdOf(query)), linkedFor));
-  route('GET', '/api/history/:agent/:id/messages', async ({ params, query }) => historyMessages(await history.get(params.agent, params.id, query.cwd), params.agent));
-  route('POST', '/api/history/:agent/:id/continue', async ({ params, body }) => {
-    const { cwd } = check(body, { cwd: 'string' });
-    const rec = await history.get(params.agent, params.id, cwd);
-    if (rec.raw) fail(409, 'Формат записи CLI поддерживает только просмотр');
-    if (!history.matches(rec, cwd)) fail(409, 'Запись CLI не относится к выбранному проекту');
-    const msgs = historyMessages(rec, params.agent);
-    const title = msgs.find((m) => m.kind === 'user')?.text.replace(/\s+/g, ' ').trim().slice(0, 80) || `История ${rec.id}`;
-    return (await sessions.importCliRecord(params.agent, cwd, rec, msgs, title)).session;
-  });
-  route('POST', '/api/sessions/:id/release-to-cli', ({ params }) => sessions.releaseToCli(params.id, async (session, nativeId) => {
-    const rec = await history.get(session.agent, nativeId).catch(() => null);
-    return rec && history.matches(rec, session.cwd) ? rec : null;
-  }));
-
-  // files
-  // sessionId: only that session's plans (its task key, or written since it started); without it every plan («показать все»)
-  route('GET', '/api/sdd', ({ query }) => readSdd(path.resolve(cwdOf(query)), query.sessionId ? sddScope(sessions.get(query.sessionId)) : null));
-  route('GET', '/api/fs/dirs', ({ query }) => wfs.listDirs(query.path || '', { hidden: query.hidden === '1' }));
-  // the system's own folder window on this machine (the browser never gives a folder's path) → { path } | { path: null } cancelled
-  route('POST', '/api/fs/pick-folder', async ({ body }) => {
-    check(body, { title: 'string?', initial: 'string?' });
-    return { path: await pickFolder({ title: body.title || 'Выбор папки', initial: body.initial || null }) };
-  });
-  route('GET', '/api/fs/list', ({ query }) => wfs.list(cwdOf(query), query.path || ''));
-  route('GET', '/api/fs/search', ({ query }) => wfs.searchFiles(cwdOf(query), query.q || '', query.limit));
-  route('GET', '/api/fs/file', ({ query }) => {
-    const cwd = cwdOf(query);
-    const rel = check(query, { path: 'string' }).path;
-    return clipboardPreview(path.join(store.dataDir, 'runs'), cwd, rel) ?? wfs.readFile(cwd, rel);
-  });
-  route('PUT', '/api/fs/file', ({ body }) => {
-    if (typeof body.path === 'string' && typeof body.cwd === 'string' && isClipboardPath(path.resolve(body.cwd, body.path))) fail(409, 'Вставленный текст доступен для чтения');
-    check(body, { cwd: 'string', path: 'string', content: 'string' });
-    if (cleanup.reservedPath(wfs.resolveInside(body.cwd, body.path).abs)) fail(409, 'Рабочее дерево участвует в пакетной операции');
-    const saved = wfs.writeFile(body.cwd, body.path, body.content, body.version);
-    recordGitWrite(store, path.resolve(body.cwd, body.path), saved.version);
-    return saved;
-  });
+  registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
+  registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl: () => url });
+  const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss });
+  const closeHistory = registerHistoryRoutes({ route, config, store, sessions, wss });
+  const closeFiles = registerFileRoutes({ route, config, store, sessions, tasks, bus, wss, projectSettings, reservedPath });
 
   // mcp, notifications
-  registerMcpSettings({ route, config, mcp, persistConfig, schedulePrs, check, fail });
-  /**
-   * «Проверить подключение» of the tracker and the code host: is their MCP server defined (the harness's config or the
-   * agent's ~/.gigacode/settings.json), does it answer, has it the tools the harness calls. → { tasks, pr, servers }
-   */
-  route('GET', '/api/projects/settings', async () => ({ projects: await projectSettings.summary() }));
-  route('POST', '/api/checks/run', async ({ body }) => {
-    check(body, { workspaceId: 'string', command: 'string?' });
-    const ws = db.workspaces.find((w) => w.id === body.workspaceId && !w.kind) || fail(404, `проект ${body.workspaceId} не найден`);
-    const configured = projectSettings.configuredCheck(ws.id);
-    const command = (body.command === undefined ? configured ?? suggestCheck(ws.path) : body.command.trim()) || fail(400, 'нужна команда проверки');
-    const snapshot = () => ws.isGit ? candidateEvidence(ws.path, config.git.excludeFromCommit).catch(() => null) : null;
-    const { before, r, after } = await sessions.integrationExecution({ kind: 'chat', id: ws.id }, newId('check'),
-      () => db.workspaces.includes(ws) && (body.command !== undefined || projectSettings.configuredCheck(ws.id) === configured), async () => {
-        const before = await snapshot();
-        const r = await runCheck({ cwd: ws.path, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
-        return { before, r, after: await snapshot() };
-      });
-    const stale = ws.isGit && (!before || before.fingerprint !== after?.fingerprint);
-    const result = { ...r, ok: r.ok && !stale, state: stale ? 'stale' : r.ok ? 'passed' : r.timedOut ? 'cancelled' : 'failed',
-      command, cwd: ws.path, scope: 'repository', at: Date.now(), head: before?.head ?? null, output: r.output.slice(-6000) };
-    projectSettings.recordCheck(ws.id, { ...result, output: undefined });
-    return result;
-  });
-
+  registerMcpSettings({ route, config, mcp, persistConfig, schedulePrs: prs.schedulePrs, check, fail });
   route('GET', '/api/integrations/mutations', () => ({ pending: pendingMutations(config) }));
   route('POST', '/api/integrations/mutations/:id/resolve', ({ params, body }) => {
     check(body, { revision: 'string', outcome: 'string', verified: 'boolean' });
     return resolveMutation(config, params.id, body);
   });
-
+  /**
+   * «Проверить подключение» of the tracker and the code host: is their MCP server defined (the harness's config or the
+   * agent's ~/.gigacode/settings.json), does it answer, has it the tools the harness calls. → { tasks, pr, servers }
+   */
   route('GET', '/api/integrations/check', async ({ query }) => {
     const defs = serverDefs(config);
     if (query.kind && !['tasks', 'pr'].includes(query.kind)) fail(400, 'Неизвестная интеграция');
@@ -3349,10 +1475,10 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   };
   async function closeService() {
     runtimeControl.close();
-    clearInterval(syncTimer);
-    clearInterval(prTimer);
-    clearInterval(sddTimer);
-    clearInterval(adoptTimer);
+    tracker.close();
+    prs.close();
+    closeFiles();
+    closeHistory();
     clearInterval(linkTimer);
     await catalog.close();
     orch.closeWaits();
@@ -3375,7 +1501,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   }
   try {
     writeAtomic(serverJson, JSON.stringify({ url, pid: process.pid }));
-    schedulePrs();
+    prs.schedulePrs();
     // turns that kept running while the harness was down (needs the URL for follow-up turns), queues, terminals, reviews
     await sessions.resumeRuns();
     orch.resumeWaits();
@@ -3384,7 +1510,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     orch.resumeChecks();
     orch.resumePlans();
     orch.resumeTargetDelivery();
-    scheduleSync();
+    tracker.scheduleSync();
     // best-effort: folders renamed to *.stale-<ts> by earlier deletions (files held by antivirus/indexer)
     for (const dir of [config.dataDir, path.join(config.dataDir, 'runs'), ...db.workspaces.map((w) => git.worktreeRootFor(w.path, config.worktreeRoot))]) {
       git.sweepStale(dir);

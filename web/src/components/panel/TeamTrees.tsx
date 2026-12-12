@@ -60,7 +60,7 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
     {current.map(render)}
     {!relevant.length && section === 'changes' && <Changes list={observed.messages} sessions={team} cwd={cwd} />}
     {!!selected.length && <><h3>Целевые репозитории</h3>{selected.map(render)}</>}
-    {!current.length && !selected.length && <p className="muted">{missing ? 'Уточняем рабочие окружения исполнителей…' : 'У этой работы пока нет связанных деревьев.'}</p>}
+    {!current.length && !selected.length && <p className="muted">{missing ? 'Уточняем рабочие окружения исполнителей…' : !onlyRelated && other.length ? 'Откройте рабочую копию из списка ниже.' : 'У чата нет связанных рабочих копий.'}</p>}
     {!!reference.length && <details><summary>Справочные папки · {reference.length}</summary>{reference.map(render)}</details>}
     {!onlyRelated && !!other.length && <details open={others} onToggle={(e) => setOthers(e.currentTarget.open)}><summary>Другие деревья · {other.length}</summary>{others && other.map(render)}</details>}
     {section === 'files' && <details open={full} onToggle={(e) => setFull(e.currentTarget.open)}><summary>Полное дерево папки</summary>{full && <FilesTab cwd={cwd} status={null} />}</details>}

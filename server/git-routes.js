@@ -1,0 +1,180 @@
+import { samePath, insidePath } from './workspace-paths.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as git from './git.js';
+import { createAgentCandidate } from './commit-scope.js';
+import * as wfs from './fs.js';
+import { generateMessage } from './generate.js';
+import { jobStep, holdJob } from './jobs.js';
+import { fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
+import { check, fail, cwdOf } from './route-validation.js';
+
+export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl }) {
+  const { db } = store;
+
+  function refreshBranch(cwd, branch) {
+    for (const s of db.sessions) if (samePath(s.cwd, cwd) && s.branch !== branch) sessions.update(s.id, { branch });
+  }
+  // git
+  route('POST', '/api/git/commit-preview/diff', ({ body }) => commitScope.diff(check(body, { cwd: 'string', snapshot: 'string', path: 'string', staged: 'boolean' })));
+  route('POST', '/api/git/commit-preview', ({ body }) => commitScope.preview(check(body, { cwd: 'string' }).cwd));
+  // + per file added/removed, totals, webUrl (the repo page in the code host: integrations.pr.webUrlTemplate)
+  route('GET', '/api/git/status', async ({ query }) => {
+    const cwd = cwdOf(query);
+    const st = await git.workingChanges(cwd, config.git.excludeFromCommit);
+    refreshBranch(query.cwd, st.branch);
+    const tpl = config.integrations?.pr?.webUrlTemplate;
+    const origin = tpl ? (await git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] })).stdout.trim() : '';
+    // only a code host remote (scheme://host/… or user@host:…), never a local folder
+    const remote = /^(?!file:)[a-z][a-z0-9+.-]*:\/\/|^[^@/\\]+@[^:/\\]+:/i.test(origin) ? git.parseRemote(origin) : null;
+    const webUrl = tpl && remote?.repository ? fillTemplate(tpl, { project: remote.project ?? '', repository: remote.repository, branch: st.branch ?? '' }) : null;
+    return { ...st, webUrl };
+  });
+  /** paths relative to cwd, each inside it (no option-like or escaping paths reach git) */
+  const gitPaths = (cwd, paths) => {
+    if (!Array.isArray(paths) || !paths.length || paths.some((p) => typeof p !== 'string' || !p.trim())) fail(400, 'paths: нужен непустой массив путей');
+    for (const p of paths) wfs.resolveInside(cwd, p);
+    return paths;
+  };
+  route('POST', '/api/git/stage', async ({ body }) => {
+    check(body, { cwd: 'string', paths: 'array?', all: 'boolean?' });
+    return commitScope.indexPaths(body, true);
+  });
+  route('POST', '/api/git/unstage', async ({ body }) => {
+    check(body, { cwd: 'string', paths: 'array?', all: 'boolean?' });
+    return commitScope.indexPaths(body, false);
+  });
+  route('POST', '/api/git/discard', async ({ body }) => {
+    check(body, { cwd: 'string', paths: 'array', confirm: 'boolean?' });
+    if (body.confirm !== true) fail(400, 'отмена изменений необратима: передайте confirm: true');
+    const paths = gitPaths(body.cwd, body.paths);
+    const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
+    const checkWriter = () => {
+      const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
+      if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); дождитесь окончания хода, прежде чем отменять изменения.`);
+    };
+    checkWriter();
+    const st = await git.status(body.cwd);
+    // an untracked / just-added file is deleted: only a file, only inside cwd
+    await git.discard(body.cwd, paths, st.files, (p) => {
+      const { abs } = wfs.resolveInside(body.cwd, p);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) fs.rmSync(abs);
+    }, checkWriter);
+    return { ok: true };
+  });
+  route('GET', '/api/git/file-target', async ({ query }) => {
+    check(query, { cwd: 'string', path: 'string' });
+    const file = path.resolve(query.cwd, query.path);
+    const scope = insidePath(query.cwd, file) ? query.cwd : await openableRoot(file);
+    if (!scope) fail(400, 'Файл находится за пределами рабочих папок.');
+    const { abs } = wfs.resolveInside(scope, path.relative(scope, file));
+    // A deletion may have removed the file's parent directories as well.
+    let dir = path.dirname(abs);
+    while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
+    const result = await git.git(dir, ['rev-parse', '--show-toplevel'], { ok: [0, 128] });
+    if (result.code) fail(400, 'Файл вне рабочего дерева Git. Правку агента можно раскрыть в чате.');
+    const cwd = path.normalize(result.stdout.replace(/\r?\n$/, ''));
+    const realFile = path.resolve(fs.realpathSync(dir), path.relative(dir, abs));
+    return { cwd, path: path.relative(cwd, realFile).split(path.sep).join('/') };
+  });
+  // ?rev=<hash>: that commit's changes (the commits list of the changes panel); only a hash, never an option for git
+  route('GET', '/api/git/diff', async ({ query }) => {
+    if (query.rev === undefined) {
+      const cwd = cwdOf(query);
+      if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
+      if (query.scope === 'base') {
+        const { pr: { base } } = await orch.gitSuggest(cwd);
+        return git.branchDiff(cwd, base, query.path || undefined);
+      }
+      if (query.scope !== undefined) fail(400, 'scope: staged или base');
+      return git.diff(cwd, query.path || undefined);
+    }
+    if (!/^[0-9a-f]{7,40}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
+    return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
+  });
+  route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
+  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query)));
+  route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
+  route('POST', '/api/git/checkout', async ({ body }) => {
+    check(body, { cwd: 'string', branch: 'string', create: 'boolean?', from: 'string?' });
+    const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
+    const busy = sessionsIn(top ? path.resolve(top) : body.cwd).find((s) => s.kind === 'chat' && s.status === 'running');
+    if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); остановите его или дождитесь окончания, прежде чем переключать ветку.`);
+    jobStep(`git checkout ${body.branch}`);
+    const r = await git.checkout(body.cwd, body);
+    refreshBranch(body.cwd, r.branch);
+    return r;
+  });
+  // the agent writes the commit / PR message (one-off helper run, no chat); x-job-id shows the steps
+  route('POST', '/api/git/generate', ({ body }) => {
+    check(body, { cwd: 'string', kind: 'string', base: 'string?' });
+    return generateMessage({ config, store, getUrl, tasks, suggest: orch.gitSuggest, cwd: path.resolve(body.cwd), kind: body.kind, base: body.base });
+  });
+  // via "agent" (git.via, the default): the agent runs it (its hooks and skills) and the harness checks the result
+  const viaOf = (body) => {
+    const via = body.via ?? config.git.via ?? 'agent';
+    if (!['agent', 'harness'].includes(via)) fail(400, 'via: agent или harness');
+    if (via === 'agent' && !(path.isAbsolute(body.cwd) && fs.existsSync(body.cwd))) fail(400, `cwd должен быть существующей абсолютной папкой: ${body.cwd}`);
+    return via;
+  };
+  route('POST', '/api/git/commit', async ({ body }) => {
+    check(body, { cwd: 'string', message: 'string', paths: 'array?', snapshot: 'string?', via: 'string?', staged: 'boolean?', push: 'boolean?' });
+    if (!body.message.trim()) fail(400, 'нужно сообщение коммита');
+    const via = viaOf(body);
+    const scope = await commitScope.approve(body);
+    if (body.push && !scope.approved.branch) fail(409, 'Для отправки коммита нужна выбранная ветка');
+    const publish = async () => {
+      const result = await git.commit(scope.cwd, body.message, scope.paths, config.git.excludeFromCommit, {
+        approved: scope.approved, onCommit: async (change) => {
+          await orch.recordPortCommit(scope.cwd, change);
+          orch.delivery.committed(scope.cwd, change.hash);
+        },
+      });
+      if (!body.push) return result;
+      jobStep('git push');
+      try {
+        return { ...result, push: await git.pushReviewed(scope.cwd, result.hash, scope.approved.branch, config.git.networkTimeoutSec) };
+      } catch (error) {
+        throw Object.assign(new Error('Коммит ' + result.hash + ' создан. Ошибка отправки: ' + error.message),
+          { status: error.status ?? 400, details: { hash: result.hash, commitCreated: true } });
+      }
+    };
+    if (via !== 'agent') return publish();
+    const candidate = await createAgentCandidate(scope);
+    try {
+      return await orch.gitViaAgent('commit', { cwd: scope.cwd, message: body.message, candidate, publish, head: scope.approved.head }, holdJob());
+    } catch (error) { await candidate.close(); throw error; }
+  });
+  route('POST', '/api/git/push', ({ body }) => {
+    check(body, { cwd: 'string', via: 'string?' });
+    if (viaOf(body) === 'agent') return orch.gitViaAgent('push', { cwd: body.cwd }, holdJob());
+    jobStep('git push');
+    return git.push(body.cwd, { timeoutSec: config.git.networkTimeoutSec });
+  });
+  route('POST', '/api/git/pr', async ({ body }) => {
+    check(body, { cwd: 'string', title: 'string', body: 'string?', base: 'string?', via: 'string?', expectedHead: 'string?' });
+    if (!prEnabled(config, mcp)) fail(501, 'создание PR выключено (integrations.pr.enabled)');
+    const managed = await orch.delivery.managedWorktree(body.cwd);
+    if (managed) return orch.delivery.pull(managed, body);
+    const branch = (await git.currentBranch(body.cwd)) || fail(400, 'в cwd не выбрана ветка');
+    const base = body.base || config.git.defaultBase;
+    const remote = await git.remoteInfo(body.cwd);
+    // the agent's own MCP call does not look for an open PR first: the harness does, as for a direct one
+    const via = viaOf(body);
+    const open = via === 'agent' ? await findOpenPr({ config, mcp, branch, base, ...remote }) : null;
+    if (via === 'agent' && !open) {
+      const prLookup = (b) => findOpenPr({ config, mcp, branch: b, base, ...remote });
+      return orch.gitViaAgent('pr', { cwd: body.cwd, title: body.title, body: body.body || '', base, branch, prLookup }, holdJob());
+    }
+    const r = open ? { url: open, existing: true } : await createPullRequest({
+      config, mcp, cwd: body.cwd, branch, base,
+      title: body.title, body: body.body || '', ...remote,
+    });
+    const task = db.tasks.find((t) => t.branch === branch);
+    if (task) {
+      const n = String(r.url).match(/(\d+)\/?(?:overview)?$/)?.[1];
+      tasks.addLog(task.id, 'user', r.existing ? `PR${n ? ` #${n}` : ''} в ${base} уже открыт` : `PR${n ? ` #${n}` : ''} в ${base} создан`, 'pr_created', { url: r.url, base, existing: !!r.existing });
+    }
+    return r;
+  });
+}

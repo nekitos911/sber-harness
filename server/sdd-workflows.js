@@ -9,6 +9,7 @@ const stages = {
   update: 'update-change',
   continue: 'continue-change',
   apply: 'apply-change',
+  validate: 'validate-change',
   verify: 'verify-change',
 };
 
@@ -60,7 +61,7 @@ function candidate(location, relative) {
 }
 
 function* resourcesIn(group, stage, suffix) {
-  const skills = ['openspec-' + suffix, 'opsx-' + stage];
+  const skills = stage === 'validate' ? ['opsx-validate', 'openspec-validate-change'] : ['openspec-' + suffix, 'opsx-' + stage];
   const commands = ['opsx-' + stage, 'opsx:' + stage, 'openspec-' + suffix, 'openspec:' + suffix];
   for (const [kind, locations, names] of [['skill', group.skills, skills], ['command', group.commands, commands]]) {
     for (const location of locations) {
@@ -117,7 +118,8 @@ export function discoverSddWorkflows(options) {
     if (Object.hasOwn(stages, stage)) resources[stage] = null;
     for (const group of groups) {
       for (const hit of resourcesIn(group, stage, suffix)) {
-        if (stage === 'verify' && options?.verifyName && hit.name !== options.verifyName) continue;
+        const required = stage === 'verify' ? options?.verifyName : stage === 'validate' ? options?.validateName : null;
+        if (required && hit.name !== required) continue;
         if (Object.hasOwn(stages, stage)) resources[stage] ??= hit;
         if (stage === 'ff') resources.propose ??= hit;
         if (!catalog) break;

@@ -252,3 +252,35 @@ test('recorded diff restores its worktree and source references across Back and 
   reloaded.navigate('forward')
   assert.deepEqual(reloaded.getState().view, { kind: 'wt', cwd: sibling })
 })
+
+test('the common chat and project remember independent panel choices', async () => {
+  const store = await boot()
+  const common = { id: 'general', kind: 'chat', cwd: 'D:/projects', workspaceId: 'ws' } as Session
+  store.setState({ sessions: [common], panel: true, sharedPanel: null, workspaces: [
+    { id: 'ws', name: 'projects', path: common.cwd, isGit: false, kind: 'root' },
+  ] })
+  store.openSession(common.id)
+  assert.equal(store.desktopPanel(store.getState()), false)
+  store.showPanel('files')
+  assert.equal(store.desktopPanel(store.getState()), true)
+  store.togglePanel(false, false)
+  store.openWorktreeOverview(root)
+  assert.equal(store.desktopPanel(store.getState()), true)
+  store.openSession(common.id)
+  assert.equal(store.desktopPanel(store.getState()), false)
+})
+
+test('motion respects the system in Auto and persists an explicit override', async () => {
+  const original = window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query.includes('reduced-motion') })) as typeof window.matchMedia
+  try {
+    const s = await boot()
+    s.setState({ motion: 'auto' })
+    assert.equal(document.documentElement.dataset.motion, 'economy')
+    s.setState({ motion: 'smooth' })
+    assert.equal(document.documentElement.dataset.motion, 'smooth')
+    s.setState({ motion: 'off' })
+    assert.equal((await boot()).getState().motion, 'off')
+    s.setState({ motion: 'auto' })
+  } finally { window.matchMedia = original }
+})

@@ -71,7 +71,7 @@ export function AgentStatus({ id }: { id: string }) {
         {r.ok && auth !== 'ok' && <Button size="sm" variant={auth === 'required' ? undefined : 'ghost'} icon={<LogIn />}
           onClick={() => void login()}>Войти в CLI</Button>}
       </div>
-      <dl className="status-grid" aria-live="polite">
+      {r.ok && <dl className="status-grid" aria-live="polite">
         <dt>Запуск CLI</dt><dd>{launch}</dd>
         <dt>Версия</dt><dd className={version ? 'mono' : undefined}>{version || 'Не обнаружена'}</dd>
         <dt>Авторизация</dt><dd>{auth === 'ok' ? 'Подтверждена ответом модели' : auth === 'required' ? 'CLI запросил вход' : 'Ещё не подтверждена'}</dd>
@@ -79,9 +79,9 @@ export function AgentStatus({ id }: { id: string }) {
         <dt>Headless</dt><dd>{observedTransport(transports.headless)}</dd>
         <dt>ACP</dt><dd>{observedTransport(transports.acp)}
           {transports.acp?.state === 'error' && <span> · Для нового чата можно выбрать Headless.</span>}</dd>
-      </dl>
+      </dl>}
       {checkError && <p className="field-error" role="status">{checkError}</p>}
-      <Disclosure summary="Подробнее">
+      <Disclosure summary={r.ok ? 'Подробнее' : 'Указать путь к CLI'} defaultOpen={!r.ok}>
         <CliPathFix key={r.command ?? id} id={id} error={r.error ?? ''} initial={r.command} onChecked={() => setCheckError(null)} />
         <dl className="status-grid">
           {r.node && <><dt>Node</dt><dd className="mono">{r.node}</dd></>}

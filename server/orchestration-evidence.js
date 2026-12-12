@@ -4,6 +4,7 @@ import path from 'node:path';
 import { git, isService } from './git.js';
 import { redactHistory } from './acp-recovery.js';
 import { resolveInside } from './fs.js';
+import { inspectToolResult } from './required-mcp.js';
 
 export function reviewVerdict({ status, summary, verdict, findings }) {
   if (status !== 'done') return 'INCONCLUSIVE';
@@ -151,6 +152,9 @@ function responseStatus(raw) {
   return [raw?.response, raw].flatMap((response) => httpStatusFields.map((key) => response?.[key])).find(httpStatus);
 }
 
+// File contents can themselves be examples of failed responses.
+const fileRead = (tool) => /(?:^|[_.])read_file$/i.test(tool.name);
+
 function evaluateProbe(probe, message, cwd, expectedRejection = false) {
   const { tool } = message;
   const raw = observedData(tool);
@@ -172,9 +176,12 @@ function evaluateProbe(probe, message, cwd, expectedRejection = false) {
   }
   const status = responseStatus(raw);
   if (temporarilyUnavailable.has(status) && !expectedRejection) return { state: 'unavailable', actual: status };
+  const inspection = !shell && !expectedRejection && !fileRead(tool) ? inspectToolResult(tool) : null;
+  if (inspection && inspection.state !== 'passed') return { state: inspection.state };
+  const caution = inspection?.warnings ? { warnings: true } : {};
   if ((tool.status !== 'ok' && !shell) || actual === undefined || !scalar(actual)) return { state: 'unknown' };
-  if (statusOnly && passed) return { state: 'supporting' };
-  return passed ? { state: 'passed' } : { state: 'failed', actual: typeof actual === 'string' ? redactHistory(actual).slice(0, 300) : actual };
+  if (statusOnly && passed) return { state: 'supporting', ...caution };
+  return passed ? { state: 'passed', ...caution } : { state: 'failed', actual: typeof actual === 'string' ? redactHistory(actual).slice(0, 300) : actual };
 }
 
 export function outcomeOfProbes(verification, actor, messages) {
@@ -295,12 +302,21 @@ export function unboundNegativeResults(messages, verification, actor, outcomes) 
   const bound = new Set(outcomes.map((item) => item.observation));
   const calls = new Map();
   for (const message of attemptToolMessages(messages, verification, actor)) {
+    const { tool, id } = message;
     const shell = observedShell(message);
-    if (shell && sameEvidenceTree(shell.directory, verification.candidate?.cwd ?? actor.cwd)) {
-      calls.set(digest([message.tool.name, canonical(message.tool.input)]), { id: message.id, code: shell.exitCode });
+    let failed;
+    if (shell) {
+      if (!sameEvidenceTree(shell.directory, verification.candidate?.cwd ?? actor.cwd)) continue;
+      failed = shell.exitCode !== 0;
+    } else {
+      if (tool.status !== 'ok' || fileRead(tool)) continue;
+      const { state, bodies } = inspectToolResult(tool);
+      if (state === 'unknown' || !bodies.length && (state !== 'failed' || !tool.name?.startsWith('mcp__'))) continue;
+      failed = state === 'failed';
     }
+    calls.set(digest([tool.name, canonical(tool.input ?? {})]), { id, failed });
   }
-  return [...calls.values()].filter(({ id, code }) => code !== 0 && !bound.has(id)).map(({ id }) => id);
+  return [...calls.values()].filter(({ id, failed }) => failed && !bound.has(id)).map(({ id }) => id);
 }
 
 // Compare only bound observations for the same requirement and exact probe. Text similarity is insufficient.

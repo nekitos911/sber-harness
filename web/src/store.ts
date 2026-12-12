@@ -69,7 +69,9 @@ interface Prefs {
   sidebarWidth: number
   panelWidth: number // the right panel, dragged by its left edge
   panel: boolean
+  sharedPanel: boolean | null
   panelTabs: Record<string, PanelTab>
+  motion: 'auto' | 'economy' | 'smooth' | 'off'
   theme: Theme | null // null follows the operating system
   drafts: Record<string, string> // unsent composer text per chat session
 }
@@ -137,7 +139,7 @@ export interface DesktopBridge {
   resourceMetrics?: (accounted: ResourceProcess[]) => Promise<ResourceUsage>
   cancelDrain?: () => Promise<void>
   onClosePrompt?: (callback: (prompt: { id: number; phase: 'ask' | 'stop' | 'dismiss' }) => void) => () => void
-  closeResponse?: (id: number, action: string) => Promise<void>
+  closeResponse?: (id: number, action: string, remember?: boolean) => Promise<void>
   onDestination?: (callback: (target: { sessionId?: string; taskId?: string; screen?: 'agents' | 'inbox' }) => void) => () => void
   pickFolder?: (initial?: string) => Promise<string | null>
   onMaximized: (fn: (value: boolean) => void) => (() => void) | void
@@ -166,7 +168,7 @@ const PREFS_KEY = 'harness.ui.v2'
 const TAB_NAV_KEY = 'harness.ui.navigation'
 const HISTORY_KEY = 'harness.navigation.v1'
 const defaultPrefs: Prefs = {
-  view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, panelTabs: {}, theme: null, drafts: {},
+  view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, sharedPanel: null, panelTabs: {}, theme: null, motion: 'auto', drafts: {},
 }
 
 const SCREENS = new Set<Screen>(['home', 'board', 'agents', 'prs', 'inbox', 'settings', 'setup'])
@@ -246,6 +248,12 @@ function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAge
 }
 
 const systemScheme = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
+function applyMotion() {
+  const value = state.motion
+  document.documentElement.dataset.motion = value === 'off' || value === 'smooth' || value === 'economy'
+    ? value : reducedMotion?.matches ? 'economy' : 'smooth'
+}
 const resolveScheme = (pref: Theme | null): Theme => pref ?? (systemScheme?.matches === false ? 'light' : 'dark')
 
 const prefs = readPrefs()
@@ -274,6 +282,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
     state = { ...state, ...reconcileTabs(state, state.sessions) }
   }
   if (state.theme !== prev.theme) state = { ...state, scheme: resolveScheme(state.theme) }
+  if (state.motion !== prev.motion) applyMotion()
   if (state.scheme !== prev.scheme) document.documentElement.dataset.theme = state.scheme
   savePrefs(prev)
   if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory || state.settingsModelAgent !== prev.settingsModelAgent) saveTabNavigation(state)
@@ -331,6 +340,8 @@ export function useThrottledStore<T>(selector: (s: State) => T, ms: number): T {
 }
 
 document.documentElement.dataset.theme = state.scheme
+applyMotion()
+reducedMotion?.addEventListener?.('change', applyMotion)
 systemScheme?.addEventListener?.('change', () => {
   if (state.theme === null) setState({ scheme: resolveScheme(null) })
 })
@@ -649,6 +660,26 @@ export function panelChatId(s: State) {
 
 export const panelContext = (cwd: string, chatId: string | null) => JSON.stringify([wtKey(cwd), chatId])
 
+// The root chat has no repository diff of its own. Show its team automatically
+// when work begins, unless the user already chose a layout for the shared folder.
+function sharedFolder(s: State) {
+  const view = s.view
+  return view.kind === 'wt' && s.workspaces.some(w => w.kind === 'root' && wtKey(w.path) === wtKey(view.cwd))
+}
+
+export function desktopPanel(s: State) {
+  return sharedFolder(s) ? s.sharedPanel ?? panelOverviewDefault(s) : s.panel
+}
+
+function panelState(s: State, open: boolean) {
+  return sharedFolder(s) ? { sharedPanel: open } : { panel: open }
+}
+
+export function togglePanel(compact: boolean, open?: boolean) {
+  setState(s => compact ? { panelOverlay: open ?? !s.panelOverlay, sbOverlay: false }
+    : { ...panelState(s, open ?? !desktopPanel(s)), panelOverlay: false })
+}
+
 export function panelPreference(s: State) {
   return s.view.kind === 'wt' ? s.panelTabs?.[panelContext(s.view.cwd, panelChatId(s))] : undefined
 }
@@ -669,7 +700,7 @@ export function selectPanelTab(tab: PanelTab) {
 }
 
 export function showPanel(tab: PanelTab) {
-  setState((s) => ({ ...choosePanelTab(s, tab), panel: true, panelOverlay: true }))
+  setState((s) => ({ ...choosePanelTab(s, tab), ...panelState(s, true), panelOverlay: true }))
 }
 
 export function setDraft(sessionId: string, text: string) {

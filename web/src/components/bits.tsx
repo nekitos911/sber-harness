@@ -12,7 +12,7 @@ function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   ].filter(Boolean).join(' · ') }
   if (state === 'error' && s.workerLiveness?.state === 'unverifiable') return { state: 'unknown' as const, label: 'Процесс не подтверждён' }
   if (state === 'interrupted' && s.workerLiveness?.state === 'lost') return { state, label: 'Попытка прервана' }
-  if (state === 'idle' && s.turnCount === 0 && !hasMessages && !s.queued && !s.origin && s.preview === '' && !s.finishedAt && !s.externalSessionId) {
+  if (state === 'idle' && s.turnCount === 0 && !hasMessages && !s.queued && s.origin !== 'cli' && !s.preview && !s.finishedAt && !s.externalSessionId) {
     return { state, label: 'Ждёт первого сообщения' }
   }
   return { state, label: STATE_LABEL[state] }

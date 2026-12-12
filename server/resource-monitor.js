@@ -19,11 +19,32 @@ foreach ($p in $rows) {
   if ($p.ProcessId -eq $PID -or !$p.CreationDate) { continue }
   $ms = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds()
   $ticks = if ($null -ne $p.UserModeTime -and $null -ne $p.KernelModeTime) { [uint64]$p.UserModeTime + [uint64]$p.KernelModeTime }
-  "$($p.ProcessId),$($p.ParentProcessId),$ms,$ticks,$($p.WorkingSetSize)"
+  [Console]::WriteLine("$($p.ProcessId),$($p.ParentProcessId),$ms,$ticks,$($p.WorkingSetSize)")
 }`;
+
+// Darwin ps reports CPU as total minutes:seconds.hundredths and RSS in KiB.
+// Force UTC and the C locale so the start stamp survives DST and locale changes.
+export function parseDarwinTable(stdout, collectorPid) {
+  const rows = [];
+  for (const line of stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+):(\d{2})\.(\d{2})\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, pid, parent, state, rss, minutes, seconds, hundredths, stamp] = match;
+    const startedAt = Date.parse(stamp + ' UTC');
+    if (!+pid || +pid === collectorPid || state.startsWith('Z') || !valid(startedAt)) continue;
+    rows.push({ pid: +pid, parent: +parent, startedAt, bytes: +rss * 1024,
+      cpuMs: +minutes * 60000 + +seconds * 1000 + +hundredths * 10 });
+  }
+  return rows;
+}
 
 let linuxUnits;
 export async function processTable() {
+  if (process.platform === 'darwin') {
+    const scan = exec('/bin/ps', ['-axo', 'pid=,ppid=,state=,rss=,time=,lstart='],
+      { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' }, timeout: 5000, maxBuffer: 8 * 1024 ** 2 });
+    return parseDarwinTable((await scan).stdout, scan.child.pid);
+  }
   if (process.platform === 'win32') {
     const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsScript],
       { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 ** 2 });
@@ -69,11 +90,16 @@ export function attributeProcesses(rows, roots, runtimePid) {
   }
   const assigned = [];
   for (const row of rows) {
+    if (owners.has(row.pid)) {
+      const owner = owners.get(row.pid);
+      if (owner) assigned.push({ row, owner });
+      continue;
+    }
     let p = row;
-    const visited = [];
+    const visited = new Set();
     while (p && !owners.has(p.pid)) {
-      if (visited.includes(p.pid)) { p = null; break; }
-      visited.push(p.pid);
+      if (visited.has(p.pid)) { p = null; break; }
+      visited.add(p.pid);
       const parent = byPid.get(p.parent);
       p = parent && parent.startedAt <= p.startedAt ? parent : null;
     }

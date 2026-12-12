@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
-import { batchTaskTargets } from '../server/task-intent.js';
+import { batchTaskTargets, exactTaskIntent } from '../server/task-intent.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 test('Auto evaluates ambiguous work once, RU and EN questions stay direct, Plan caps saved auto-edit', async t => {
@@ -151,4 +151,25 @@ test('seven repository cards retain tracker identities and pending work across t
   assert.equal((await state()).tasks.length, 7);
   assert.ok(restored.body.nodes.some(n => n.state === 'pending'));
   for (const n of original.nodes.filter(n => n.sessionId)) assert.equal(restored.body.nodes.find(row => row.id === n.id).sessionId, n.sessionId);
+});
+
+test('explicit batches bind all ten board identities, never a partial or incidental set', () => {
+  const tasks = Array.from({ length: 10 }, (_, n) => ({ id: 'T-' + n, externalId: 'DEMO-' + n, workspaceId: 'w_' + n }));
+  const template = 'https://tracker.example/{key}';
+  const lines = tasks.map(t => template.replace('{key}', t.externalId)).join('\n');
+  const batch = (s, scope = []) => batchTaskTargets(s, tasks, scope, template);
+  assert.equal(exactTaskIntent('Сделай задачи ' + lines, template), null);
+  assert.equal(exactTaskIntent('Поправь баг DEMO-3 проверь тесты', template, () => true).notes, 'проверь тесты');
+  assert.equal(exactTaskIntent('Объясни баг DEMO-3', template, () => true), null);
+  const request = 'Возьми пачку задач:\n' + lines;
+  const expected = tasks.map(({ id: taskId, ...task }) => ({ taskId, ...task }));
+  assert.deepEqual(batch(request), expected);
+  assert.deepEqual(batch('Выполни задачи T-2, T-1'), [expected[2], expected[1]]);
+  assert.equal(batch(request, ['w_1']), null);
+  assert.equal(batch(request.replace('tracker.example', 'other.example')), null);
+  assert.equal(batch('Сравни задачи T-1, T-2'), null);
+  assert.equal(batch('Сделай задачи T-1, T-2 кроме T-1'), null);
+  assert.equal(batch('Сделай задачи T-1, T-2, DEMO-99'), null);
+  tasks[4].hidden = true;
+  assert.equal(batch(request), null);
 });

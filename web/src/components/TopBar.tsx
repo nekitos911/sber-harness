@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, FolderOpen, History, GitCompare, List, MessageSquare, MessageSquarePlus, PanelLeft, PanelRight, Pencil, Pin, PinOff, Plus, Search, SquareTerminal, Undo2, X } from 'lucide-react'
-import { activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, openDialog, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
+import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, openDialog, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
 import { workerName, workerPlan } from '../lib/workerName'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
@@ -25,7 +25,7 @@ export function BrandMark() {
 
 export function TopBar({ onCommand }: { onCommand: () => void }) {
   const sidebar = useStore((s) => s.sidebar)
-  const panel = useStore((s) => s.panel)
+  const panel = useStore(desktopPanel)
   const sbOverlay = useStore((s) => s.sbOverlay)
   const panelOverlay = useStore((s) => s.panelOverlay)
   // narrow window: the buttons open the sidebar / panel over the content instead of resizing the layout
@@ -41,7 +41,7 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <BrandMark />
+        <BrandMark /><span className="topbar-brand">Harness</span>
         <button type="button" className="icon-btn" aria-pressed={sbOn} aria-label="Боковая панель" data-tip="Боковая панель" onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
           <PanelLeft />
         </button>
@@ -61,7 +61,7 @@ export function TopBar({ onCommand }: { onCommand: () => void }) {
           <kbd>{shortcut('K')}</kbd>
         </button>
         {cwd && (
-          <button type="button" className="icon-btn" aria-pressed={panelOn} aria-label="Панель файлов и изменений" data-tip="Панель файлов и изменений" onClick={() => setState(compact ? { panelOverlay: !panelOverlay, sbOverlay: false } : { panel: !panel })}>
+          <button type="button" className="icon-btn" aria-pressed={panelOn} aria-label="Панель файлов и изменений" data-tip="Панель файлов и изменений" onClick={() => togglePanel(compact)}>
             <PanelRight />
           </button>
         )}

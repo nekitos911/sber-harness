@@ -695,7 +695,6 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               c.models = loaded?.models ?? null;
               observe?.(c.models);
               c.sessionId = o.externalSessionId;
-              c.successfulPrompts = Math.max(0, (o.launcher.acpFollowupMinTurns || 1) - 1);
               break;
             } catch (e) {
               if (c.dead || e.rpcTimedOut || o.cancelled?.() || n >= LOAD_ATTEMPTS || acpFailureDisposition({ startFailure: e.rpcFailure })) throw e;
@@ -900,8 +899,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.sessionId = c.sessionId;
         const r = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] }, undefined, (result) => {
           if (result?.stopReason !== 'end_turn' || stop || c.dead || !o.launcher.acpFollowup) return;
-          c.successfulPrompts = (c.successfulPrompts || 0) + 1;
-          if (!o.onFollowup || !answered || c.held.size || c.successfulPrompts < (o.launcher.acpFollowupMinTurns || 1)) return;
+          if (!o.onFollowup || !answered || c.held.size) return;
           c.followup = { publish: o.onFollowup, promptId: o.launcher.acpFollowupPromptId?.(result),
             expiresAt: performance.now() + FOLLOWUP_WINDOW_MS, delivered: false };
         });

@@ -69,6 +69,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
     }
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
+      if (server === 'Harness' && tool === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
       if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
       const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined
       return { icon: <Plug />, text: <>{server && `${server} / `}{tool}{target && <span className="muted"> · {safeToolText(target)}</span>}</> }
@@ -119,9 +120,11 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
     finally { pending.current = false; setLoading(false) }
   }
   return <>
+    <div className="tool-output">
     <pre tabIndex={0} aria-label="Вывод" data-error={failed}>{expanded ? text : preview}</pre>
     <CopyTextButton text={expanded ? text : preview} what={long && !expanded ? 'видимая часть вывода' : 'вывод команды'}
       label={long && !expanded ? 'Скопировать видимую часть вывода' : 'Скопировать вывод'} />
+    </div>
     {long && <button type="button" className="step-link" aria-expanded={expanded} disabled={loading}
       onClick={() => expanded ? setExpanded(false) : void showAll()}>
       {loading ? 'Загрузка…' : expanded ? 'Свернуть вывод' : 'Показать весь вывод'}
@@ -132,6 +135,7 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
 
 function StepDetails({ message, output, status, streams }: { message: Message; output: string; status: ToolCall['status']; streams?: Pick<ReturnType<typeof shellDetails>, 'directory' | 'stdout' | 'stderr'> }) {
   const t = message.tool!
+  const diagnostic = useContext(ChatModeContext) === 'diagnostic'
   const e = toolKind(t.name) === 'edit' ? fileEdit(t.input) : null
   const input = obj(t.input)
   const command = toolKind(t.name) === 'shell' ? shellCommand(t.input) : ''
@@ -150,14 +154,14 @@ function StepDetails({ message, output, status, streams }: { message: Message; o
         </> : output || t.outputTruncated
         ? <ToolOutput message={message} output={output} failed={status === 'error'} />
         : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
-      <details><summary>Технические сведения</summary>
+      {diagnostic && <>
         <div className="step-detail-meta">{safeToolText(t.name)} · {fullTime(message.at)}
           {typeof directory === 'string' && <div className="mono">{safeToolText(directory)}</div>}
         </div>
         {command && <><pre tabIndex={0} aria-label="Команда">{command}</pre>
           <CopyTextButton text={command} what="команда" label="Скопировать команду" /></>}
         {!e && !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
-      </details>
+      </>}
     </div>
   )
 }
@@ -174,6 +178,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
   const mode = useContext(ChatModeContext)
   const mcp = toolKind(t.name) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
+  const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question
   const running = live && status === 'running'
   const unknown = missingToolResult(t, live)
   const elapsed = useElapsed(m.at, running)
@@ -191,7 +196,8 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
           <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>}
-            <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />
+            {(!shell || exitCode === undefined || status === 'error' || unknown) &&
+              <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
             {duration && <span className="num">{duration}</span>}
@@ -200,13 +206,18 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
         </>}
       >
         {mcp ? <div className="step-details">
-          {failure ? <strong>{failure.reason}</strong> : detail.output && <ToolOutput message={m} output={safeToolText(detail.output)} failed={false} />}
-          <details><summary>Технические сведения вызова</summary>
-            <div className="step-detail-meta mono">ID вызова · {safeToolText(t.id)} · {fullTime(m.at)}</div>
-            <div className="tool-label">Аргументы</div><pre tabIndex={0}>{safeToolInput(t.input, true)}</pre>
-            <CopyTextButton text={safeToolInput(t.input, true)} label="Скопировать аргументы" what="аргументы" />
-            {failure && <ToolOutput message={m} output={safeToolText(detail.output)} failed={false} />}
-          </details>
+          {typeof question === 'string' && <p className="step-question">{safeToolText(question)}</p>}
+          {failure && <strong>{failure.reason}</strong>}
+          {(detail.output || t.outputTruncated) && <ToolOutput message={m} output={safeToolText(detail.output)} failed={!!failure} />}
+          {!detail.output && !t.outputTruncated && !failure && typeof question !== 'string' && mode !== 'diagnostic' &&
+            <p className="muted">{running ? 'Ожидаем ответ инструмента…' : 'Нет вывода'}</p>}
+          {mode === 'diagnostic' && <>
+            <div className="step-detail-meta mono">{safeToolText(t.name)} · {safeToolText(t.id)} · {fullTime(m.at)}</div>
+            {!emptyInput(t.input) && <div className="tool-output">
+              <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(t.input, true)}</pre>
+              <CopyTextButton text={safeToolInput(t.input, true)} label="Скопировать аргументы" what="аргументы" />
+            </div>}
+          </>}
         </div> : <>
           {mode === 'diagnostic' && <p className="step-detail-meta mono">ID вызова · {safeToolText(t.id)}</p>}
           <StepDetails message={m} status={status} output={shell ? detail.output : safeToolText(detail.output)} streams={shellResult} />

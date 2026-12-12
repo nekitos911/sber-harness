@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useTextareaHeight } from '../lib/useTextareaHeight'
+import { RequestStarters } from '../components/RequestStarters'
 import { ArrowUp, FolderOpen, GitCompareArrows, Hand, ListChecks, LoaderCircle, MessageSquare, Pencil, ShieldCheck, SlidersHorizontal, Wrench } from 'lucide-react'
 import { api, errorText } from '../api'
 import { openDialog, openScreen, openSession, openWorktree, showPanel, toast, useFeature, useStore } from '../store'
@@ -76,13 +78,6 @@ export function HomeView() {
   )
 }
 
-const EXAMPLES = [
-  { label: 'Реализовать задачу', text: 'Реализуй ' },
-  { label: 'Подготовить SDD', text: 'Подготовь спецификацию по SDD к задаче ' },
-  { label: 'Провести ревью', text: 'Проведи ревью изменений ' },
-  { label: 'Продолжить работу', text: 'Продолжи работу над задачей ' },
-]
-
 type HomeMode = 'auto' | 'chat' | 'task'
 
 function Handoff() {
@@ -125,6 +120,7 @@ function Handoff() {
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
+  useTextareaHeight(box, input, 260)
   const [targets, setTargets] = useState<string[]>([]) // «Куда»: empty until the text or the person sets it (then sent as is)
   const preview = usePromptPreview(task && optionsOpen ? input : '', notes, agentId, targets, workspaceId)
   const [previewOpen, setPreviewOpen] = useState(false)
@@ -164,11 +160,11 @@ function Handoff() {
 
   return (
     <div className="handoff">
-      <h1>Над чем будем работать?</h1>
+      <h1>Новый запрос</h1>
       <div className="composer handoff-box" data-busy={!!job || undefined}>
         <div className="composer-field">
           <textarea ref={box} className="composer-input" rows={2} autoFocus value={input} disabled={!!job}
-            placeholder="Опишите задачу, задайте вопрос или вставьте ссылку OneWork" aria-label="Запрос агенту"
+            placeholder="Что нужно сделать? Можно вставить ссылки на задачи" aria-label="Запрос агенту"
             onChange={(e) => edit(e.target.value)} onKeyDown={onKey} />
         </div>
         <div className="composer-bar handoff-bar">
@@ -218,11 +214,13 @@ function Handoff() {
           </div>
         </div>
       </div>
-      {!input && !job && <div className="handoff-examples" role="group" aria-label="Примеры запросов">
-        {EXAMPLES.map((x) => <button key={x.label} type="button" className="btn btn-ghost btn-sm" onClick={() => {
-          setKind('auto'); saveDraft('home:mode', 'auto'); edit(x.text); box.current?.focus()
-        }}>{x.label}</button>)}
-      </div>}
+      {!input && !job && <RequestStarters choose={text => {
+        edit(text)
+        requestAnimationFrame(() => {
+          box.current?.focus()
+          box.current?.setSelectionRange(text.length, text.length)
+        })
+      }} />}
       {!agentId && <p className="handoff-note">Выберите доступного агента в настройках.
         <button type="button" className="link-btn" onClick={() => openScreen('settings')}>Настроить агента</button>
       </p>}

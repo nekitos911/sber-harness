@@ -20,7 +20,7 @@ export function HistoryList({ cwd }: { cwd: string }) {
     return (list ?? []).filter((h) => !t || `${h.title} ${basename(h.cwd)} ${h.id} ${h.model ?? ''}`.toLowerCase().includes(t))
   }, [list, q])
   if (list === undefined) return <Skeleton rows={3} label="Загрузка истории…" />
-  if (!list.length) return <p className="muted history-empty">Сессий CLI для этой папки не найдено.</p>
+  if (!list.length) return <p className="muted history-empty"><History aria-hidden />В этой папке пока нет сессий CLI.</p>
   return (
     <div className="history-list">
       {list.length > 5 && <input className="input" type="search" aria-label="Фильтр истории" placeholder="Фильтр" value={q} onChange={(e) => setQ(e.target.value)} />}

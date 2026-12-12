@@ -1,0 +1,232 @@
+import { launchers } from './launchers.js';
+import { catalogueHit } from './models.js';
+import { parseContextUsage, contextBreakdown, contextGauge } from './context-usage.js';
+
+const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+
+export function createSessionContext({ config, store, catalog, followupScope }) {
+  const db = store.db;
+  const contextReports = new Map();
+  const contextReportMaxAge = 5 * 60000;
+
+  /** The model's context size: the model the CLI reported runs the chat; else, before the first word from the agent,
+   *  the one it starts on (the chat's choice or the configured default). */
+  function contextModel(s) { return s.cliModel ?? s.model ?? catalog?.running(s.agent, null) ?? null; }
+  function contextWindow(s, model = contextModel(s)) {
+    if (!model) return null;
+    const models = catalog?.merged(s.agent) ?? [];
+    const ids = models.filter(e => e.available === true).map(e => e.id);
+    const actual = catalogueHit(ids, model) || model;
+    const match = catalogueHit(models.filter(e => e.available !== false).map(e => e.id), actual);
+    const listed = models.find(e => e.id === match);
+    const window = listed?.contextWindow ?? catalog?.fallbackWindow(s.agent);
+    return window ? { ...window, model: listed?.id ?? model } : null;
+  }
+  function compatibleContextLimit(window) {
+    return window && !window.stale && (window.precision === 'exact' || window.source === 'configured') ? window.limit : null;
+  }
+  function contextLimit(s) { return compatibleContextLimit(contextWindow(s)); }
+  function matchingContextUsage(s, profile) {
+    return !!s.cliModel && s.context?.model === s.cliModel && !!s.context.profile && s.context.profile === profile;
+  }
+
+  function contextReportScope(s, model, profile) {
+    const actor = config.agents[s.agent];
+    return {
+      identity: JSON.stringify([model, profile]),
+      state: JSON.stringify([followupScope(s), s.turnCount, s.context?.at, s.status, s.compression?.turn, s.compression?.state,
+        s.mcpStatus, s.mcpInclude, s.providerTools, s.allowedTools, s.grantsOnce, s.includeDirs, s.readOnly,
+        s.investigationOnly, s.workflow?.intent, s.role, s.acpRecovery?.state, s.interrupted?.reason,
+        actor?.mcpExclude, actor?.settings?.tools, actor?.settings?.mcpServers, config.agentMcpServers,
+        db.prefs?.allowedToolsByWorkspace?.[s.workspaceId], actor?.contextCommand]),
+    };
+  }
+
+  function cachedContextReport(records, scope, detail) {
+    if (!records) return { cached: null, stale: false };
+    const candidates = detail === undefined ? [...records.values()] : [records.get(detail)];
+    const sameModel = candidates.filter(item => item?.identity === scope.identity);
+    const cached = sameModel.filter(item => item.state === scope.state).sort((a, b) => b.at - a.at)[0] ?? null;
+    return { cached, stale: !!sameModel.length && (!cached || Date.now() - cached.at >= contextReportMaxAge) };
+  }
+
+  function nativePolicyKey(s, profile) {
+    return s.cliModel && profile ? JSON.stringify([s.cliModel.toLowerCase(), profile]) : null;
+  }
+
+  function nativeContextPolicy(s, profile) {
+    const key = nativePolicyKey(s, profile);
+    return key ? db.agentMeta[s.agent]?.nativeContextPolicies?.[key] ?? null : null;
+  }
+
+  function rememberNativeContextPolicy(s, report, profile) {
+    const { effective, reserve, thresholds, nativeAuto, nativeAutoReported, displays, policyPrecision } = report;
+    if (effective == null && !nativeAutoReported && !Object.values(thresholds).some(value => value != null)) return;
+    const key = nativePolicyKey(s, profile);
+    if (!key) return;
+    const actor = db.agentMeta[s.agent] ??= {};
+    const policies = new Map(Object.entries(actor.nativeContextPolicies ?? {}));
+    const previous = policies.get(key);
+    const effectiveChanged = effective != null && previous?.effective != null && effective !== previous.effective;
+    const next = {
+      effective: effective ?? previous?.effective ?? null,
+      reserve: reserve ?? (effectiveChanged ? null : previous?.reserve) ?? null,
+      thresholds: {
+        warn: thresholds.warn ?? (effectiveChanged ? null : previous?.thresholds?.warn) ?? null,
+        auto: thresholds.auto ?? (effectiveChanged || nativeAutoReported ? null : previous?.thresholds?.auto) ?? null,
+        hard: thresholds.hard ?? (effectiveChanged ? null : previous?.thresholds?.hard) ?? null,
+      },
+      nativeAuto: nativeAutoReported ? nativeAuto : previous?.nativeAuto ?? null,
+      displays: { ...(effectiveChanged ? {} : previous?.displays), ...displays },
+      policyScope: 'active', policyAt: Date.now(), policyStale: false, policyPrecision: policyPrecision ?? previous?.policyPrecision ?? null,
+    };
+    for (const [field, value] of Object.entries({ effective: next.effective, reserve: next.reserve, ...next.thresholds })) {
+      if (value == null || !displays[field] && value !== (previous?.thresholds?.[field] ?? previous?.[field])) delete next.displays[field];
+    }
+    policies.delete(key);
+    policies.set(key, next);
+    actor.nativeContextPolicies = Object.fromEntries([...policies].slice(-64));
+    store.save();
+  }
+
+  function contextPolicy(native, snapshot) {
+    const report = !snapshot.stale ? snapshot.cached?.report : null;
+    if (native) return { ...native, tier: snapshot.cached?.source === 'cli-session' ? report?.tier ?? null : null };
+    if (!report) return {};
+    const { effective, reserve, thresholds, tier, policyPrecision, nativeAuto, displays } = report;
+    return { effective, reserve, thresholds, tier, policyScope: 'estimate', policyAt: snapshot.cached.at,
+      policyPrecision, policyStale: false, nativeAuto, displays };
+  }
+
+  function sessionContextGauge(live, policy, snapshot) {
+    const report = !snapshot.stale ? snapshot.cached?.report : null;
+    const active = snapshot.cached?.source === 'cli-session' && report && !report.startup;
+    const used = live ? live.tokens : active ? report.used : null;
+    const estimatedUsed = !active && report ? snapshot.cached.breakdown.estimatedUsed : null;
+    return contextGauge({ used, estimatedUsed, policy });
+  }
+
+  // Один снимок на чтение. Между запросами профиль и состав инструментов могут измениться.
+  function snapshotFor(s) {
+    const model = contextModel(s);
+    const window = contextWindow(s, model);
+    const records = contextReports.get(s.id);
+    const profile = s.cliModel || records ? catalog?.windowProfile(s.agent) : null;
+    const live = matchingContextUsage(s, profile) ? s.context : null;
+    const scope = records && contextReportScope(s, model, profile);
+    const snapshot = cachedContextReport(records, scope);
+    const policy = contextPolicy(nativeContextPolicy(s, profile), snapshot);
+    const gauge = sessionContextGauge(live, policy, snapshot);
+    return { model, window, live, policy, gauge, records, scope };
+  }
+
+  function contextView(s) {
+    const { window, live, policy, gauge } = snapshotFor(s);
+    const { profile: _profile, ...usage } = s.context ?? {};
+    return {
+      contextWindow: window && { ...window, nominal: window.limit, ...policy },
+      contextLimit: compatibleContextLimit(window),
+      ...(s.context ? { context: usage } : {}),
+      contextMatchesWindow: !!live, contextGauge: gauge,
+    };
+  }
+
+  function contextReport(s, detail) {
+    const { model, window, live, policy, gauge, records, scope } = snapshotFor(s);
+    const { cached, stale } = cachedContextReport(records, scope, detail);
+    const report = cached?.report;
+    const active = cached?.source === 'cli-session' && !report.startup;
+    const breakdown = report ? { ...cached.breakdown, used: live?.tokens ?? (active ? report.used ?? null : null) }
+      : { limit: window?.limit ?? null, used: live?.tokens ?? null, free: null, estimatedUsed: null, estimatedFree: null, items: [], partial: true, unaccounted: null };
+    if (active) Object.assign(breakdown, { estimatedUsed: null, estimatedFree: null, free: report.effective != null ? report.free : null });
+    return {
+      model, detail, source: cached?.source ?? (window ? 'catalogue' : null),
+      at: cached?.at ?? window?.at ?? null, stale: !!stale || !cached && !!window?.stale,
+      scope: active ? 'active' : report ? 'estimate' : 'unknown', precision: report?.precision ?? window?.precision ?? null,
+      nominal: report ? report.nominal : window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
+      nominalPrecision: report?.nominalPrecision ?? window?.precision ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
+      reserve: report?.reserve ?? policy.reserve ?? null, thresholds: report?.thresholds ?? policy.thresholds ?? { warn: null, auto: null, hard: null },
+      displays: report?.displays ?? policy.displays ?? {},
+      gauge,
+      tier: report?.tier ?? null, usageAt: live?.at ?? (active && report.used != null ? cached.at : null),
+      ...breakdown,
+    };
+  }
+
+  function rememberContextReport(s, detail, scope, report, source) {
+    const records = contextReports.get(s.id) ?? new Map();
+    // Сумма по дереву элементов постоянна для отчёта, текущий расход берём при чтении.
+    records.set(detail, { ...scope, at: Date.now(), report, source, breakdown: contextBreakdown(report, null) });
+    contextReports.delete(s.id);
+    contextReports.set(s.id, records);
+    while (contextReports.size > 128) contextReports.delete(contextReports.keys().next().value);
+  }
+
+  function captureNativeContext(s, r, res) {
+    const command = config.agents[s.agent]?.contextCommand ?? launchers[s.launcherId]?.defaults.contextCommand;
+    const item = r.lastItems?.length === 1 && r.lastItems[0];
+    const text = item?.text?.trim();
+    if (!command || item?.from !== 'user' || text !== command && text !== `${command} detail` ||
+        !s.cliModel || r.compressing || r.recoveringAcp || res.error || res.stopped || !res.sawResult ||
+        s.context?.turn === r.turn || r.cur?.tools?.size) return;
+    const textOutput = r.cur?.assistant?.text ?? store.messages(s.id).findLast(m => m.kind === 'assistant' && m.turn === r.turn)?.text;
+    const report = parseContextUsage(textOutput);
+    if (report?.model?.toLowerCase() !== s.cliModel.toLowerCase()) return;
+    const profile = catalog?.windowProfile(s.agent);
+    const detail = text === `${command} detail`;
+    rememberContextReport(s, detail, contextReportScope(s, s.cliModel, profile), report, 'cli-session');
+    if (command === '/context') rememberNativeContextPolicy(s, report, profile);
+    if (report.nominal) catalog?.rememberWindow(s.agent, s.cliModel, {
+      limit: report.nominal, precision: report.nominalPrecision, detail,
+      effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
+    }, profile);
+  }
+
+  // Сохраняем результат только для того же чата, модели и набора инструментов.
+  function prepareMeasurement(s, detail, command) {
+    const model = contextModel(s);
+    if (!model) fail(409, 'CLI ещё не подтвердил модель чата');
+    const profile = catalog?.windowProfile(s.agent, true);
+    const ids = catalog?.known(s.agent);
+    const actual = ids?.size ? catalogueHit(ids, model) : s.cliModel;
+    if (!actual) fail(409, 'Модель не определена однозначно в каталоге');
+    const prompt = detail ? `${command.trim()} detail` : command;
+    const capability = JSON.stringify([profile, db.agentMeta[s.agent]?.version ?? null, prompt]);
+    const unavailable = 'Headless-команда подтверждает выполнение, но не возвращает чисел. Разбивку можно получить командой /context detail в CLI.';
+    if (db.contextProbeUnsupported?.[capability] > Date.now()) fail(502, unavailable);
+    const scope = contextReportScope(s, model, profile);
+    const key = JSON.stringify([s.id, scope.identity, scope.state, detail]);
+
+    function accept(output) {
+      const report = parseContextUsage(output);
+      if (!report && /^Command executed successfully\.$/u.test(output.trim())) {
+        const current = Object.entries(db.contextProbeUnsupported ?? {}).filter(([, until]) => until > Date.now());
+        db.contextProbeUnsupported = Object.fromEntries([...current.slice(-127), [capability, Date.now() + 3600000]]);
+        store.save();
+        fail(502, unavailable);
+      }
+      if (!report?.model) fail(502, 'CLI не сообщил окно с именем модели');
+      const observed = ids?.size ? catalogueHit(ids, report.model) : report.model;
+      if (observed?.toLowerCase() !== actual.toLowerCase()) fail(409, 'CLI сообщил окно другой модели');
+      const latest = contextReportScope(s, contextModel(s), catalog?.windowProfile(s.agent, true));
+      if (!db.sessions.includes(s) || latest.identity !== scope.identity || latest.state !== scope.state)
+        fail(409, 'Модель, инструменты или контекст чата изменились во время замера');
+      if (report.nominal && !catalog?.rememberWindow(s.agent, actual, {
+        limit: report.nominal, precision: report.nominalPrecision, detail,
+        effective: report.effective, reserve: report.reserve, thresholds: report.thresholds, tier: report.tier, policyPrecision: report.policyPrecision,
+      }, profile)) fail(409, 'Профиль CLI изменился во время проверки окна');
+      rememberContextReport(s, detail, scope, report, 'cli-helper');
+      s.contextLimit = contextLimit(s);
+    }
+    return { key, prompt, actual, accept };
+  }
+
+  function compactionContext(s) {
+    const profile = s.cliModel && catalog?.windowProfile(s.agent);
+    const window = contextWindow(s);
+    return { window, limit: compatibleContextLimit(window), matches: matchingContextUsage(s, profile), nativeAuto: nativeContextPolicy(s, profile)?.nativeAuto === true };
+  }
+
+  return { contextView, contextReport, contextLimit,
+    compactionContext, captureNativeContext, prepareMeasurement };
+}

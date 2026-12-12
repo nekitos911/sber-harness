@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, FileText, FolderOpen, GitPullRequest, FolderPlus, GitBranch, GitBranchPlus, Inbox, MessageSquare, Moon, PanelLeft, PanelRight, Settings, Slash, SquareKanban, SquareTerminal } from 'lucide-react'
-import { activeTabOfView, getState, hasFeature, openDialog, openScreen, openSession, openTab, openTask, openWorktreeOverview, setDraft, setState, useFeature, useStore, wtKey, type State } from '../store'
+import { Bot, FileText, FolderOpen, GitPullRequest, FolderPlus, GitBranch, GitBranchPlus, Inbox, MessageSquare, Moon, PanelLeft, PanelRight, Search, Settings, Slash, SquareKanban, SquareTerminal } from 'lucide-react'
+import { togglePanel, activeTabOfView, getState, hasFeature, openDialog, openScreen, openSession, openTab, openTask, openWorktreeOverview, setDraft, setState, useFeature, useStore, wtKey, type State } from '../store'
 import { api, qs } from '../api'
 import { useAgentMeta, useSettings } from '../lib/agents'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -106,7 +106,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     { id: 'prs', label: 'Пулл-реквесты', icon: <GitPullRequest />, run: () => openScreen('prs') },
     { id: 'inbox', label: 'Входящие', icon: <Inbox />, run: () => openScreen('inbox') },
     { id: 'sidebar', label: 'Показать/скрыть боковую панель', icon: <PanelLeft />, run: () => setState((s) => ({ sidebar: !s.sidebar })) },
-    { id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => setState((s) => ({ panel: !s.panel })) },
+    { id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => togglePanel(window.matchMedia('(max-width: 1199px)').matches) },
     { id: 'theme', label: 'Переключить тему', icon: <Moon />, run: () => setState({ theme: getState().scheme === 'dark' ? 'light' : 'dark' }) },
     ...sessions.filter(s => !s.system && !s.continuityRootId).map((s) => ({
       id: `s:${s.id}`, label: s.title || s.id, section: 'Чаты' as const, workspaceId: s.workspaceId,
@@ -173,9 +173,10 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     c.run()
   }
   const nav = useListNav(shown.map(entry => entry.c.label), i => !!jobFor(shown[i]?.c.id), i => run(shown[i]?.c))
-  const current = Math.min(nav.active, shown.length - 1)
+  const current = nav.active
   const row = useRef<HTMLDivElement>(null)
-  useEffect(() => { row.current?.scrollIntoView({ block: 'nearest' }) }, [current, needle])
+  const activeId = shown[current]?.c.id
+  useEffect(() => { row.current?.scrollIntoView({ block: 'nearest' }) }, [activeId, current, needle])
 
   return (
     <dialog
@@ -185,51 +186,62 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       onClose={(e) => { if (!e.currentTarget.open) onClose() }}
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
-      <input
-        className="input palette-input"
-        autoFocus
-        placeholder="Команда, чат, задача или файл…"
-        role="combobox"
-        aria-label="Поиск команд и рабочего контекста"
-        aria-expanded
-        aria-controls="palette-list"
-        aria-activedescendant={shown[current] ? `cmd-${current}` : undefined}
-        value={q}
-        onChange={(e) => { setQ(e.target.value); nav.setActive(0) }}
-        onKeyDown={(e) => nav.onKeyDown(e, { typeahead: false })}
-      />
-      <div className="palette-list" id="palette-list" role="listbox">
+      <div className="palette-search">
+        <Search aria-hidden />
+        <input
+          className="input palette-input"
+          autoFocus
+          placeholder="Команда, чат, задача, файл…"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-label="Поиск команд и рабочего контекста"
+          aria-expanded
+          aria-controls="palette-list"
+          aria-activedescendant={shown[current] ? `cmd-${current}` : undefined}
+          value={q}
+          onChange={(e) => { setQ(e.target.value); nav.setActive(0) }}
+          onKeyDown={(e) => nav.onKeyDown(e, { typeahead: false })}
+        />
+        <button className="palette-close" type="button" aria-label="Закрыть палитру команд" onClick={onClose}>Esc</button>
+      </div>
+      <div className="palette-list" id="palette-list" role="listbox" aria-label="Результаты поиска" tabIndex={-1}>
         {[...groups.entries()].map(([section, entries]) => <div key={section} role="group" aria-label={section}>
           <div className="palette-section" aria-hidden>{section}</div>
           {entries.map((entry) => {
-          const { c, offsets } = entry
-          const i = shown.indexOf(entry)
-          return (
-          <div
-            key={c.id}
-            id={`cmd-${i}`}
-            ref={i === current ? row : undefined}
-            role="option"
-            aria-selected={i === current}
-            aria-disabled={!!jobFor(c.id) || undefined}
-            aria-busy={!!jobFor(c.id) && !jobFor(c.id)?.error || undefined}
-            className="palette-item"
-            onMouseMove={() => nav.setActive(i)}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => run(c)}
-          >
-            {c.icon}
-            <span className="ellipsis grow">{highlight(c.label, offsets)}</span>
-            {jobFor(c.id) ? <span className="muted">{jobFor(c.id)?.error ? "Проверьте результат" : jobFor(c.id)?.label + "…"}</span>
-              : c.hint && <span className="palette-hint muted mono ellipsis" title={c.hint}>{c.hint}</span>}
-          </div>
-          )})}
+            const { c, offsets } = entry
+            const i = shown.indexOf(entry)
+            const job = jobFor(c.id)
+            return (
+              <div
+                key={c.id}
+                id={`cmd-${i}`}
+                ref={i === current ? row : undefined}
+                role="option"
+                aria-selected={i === current}
+                aria-disabled={!!job || undefined}
+                aria-busy={!!job && !job.error || undefined}
+                className="palette-item"
+                onMouseMove={() => { if (!job && current !== i) nav.setActive(i) }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => run(c)}
+              >
+                {c.icon}
+                <span className="ellipsis grow" data-tip={c.label} data-tip-trunc>{highlight(c.label, offsets)}</span>
+                {job ? <span className="palette-hint muted ellipsis">{job.error ? "Проверьте результат" : job.label + "…"}</span>
+                  : c.hint && <span className="palette-hint muted ellipsis" data-tip={c.hint} data-tip-trunc>{c.hint}</span>}
+              </div>
+            )
+          })}
         </div>)}
       </div>
       {(searching || !shown.length || fileKey === fileSearch?.key && fileSearch.error) &&
         <p className="palette-status muted" role="status">{searching ? 'Ищем файлы…'
           : fileKey === fileSearch?.key && fileSearch.error ? 'Поиск по файлам недоступен'
             : needle.startsWith('/') && !chat ? 'Откройте чат для поиска slash-команд' : 'Ничего не найдено'}</p>}
+      {shown.length > 0 && <div className="palette-keys" aria-hidden>
+        <span><kbd>↑</kbd> <kbd>↓</kbd> Выбрать</span>
+        <span><kbd>Enter</kbd> Выполнить</span>
+      </div>}
     </dialog>
   )
 }

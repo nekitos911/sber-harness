@@ -173,6 +173,53 @@ test('смена настроек профиля или версии публи�
   }
 });
 
+test('смена профиля и сброс кеша исключают запоздалый ACP session/new и session/load', () => {
+  const fixture = { launcher: 'mock' };
+  const catalog = createModelCatalog({ config: { agents: { fixture } }, store: { db: { agentMeta: {} }, save() {} } });
+  const snapshot = { currentModelId: 'Model-1', availableModels: [{ modelId: 'Model-1' }] };
+  const creating = catalog.observe('fixture', 'new');
+  fixture.env = { PROFILE: 'second' };
+  assert.equal(creating(snapshot), false);
+  const loading = catalog.observe('fixture', 'load');
+  catalog.refreshLoadIdentity('fixture', true);
+  assert.equal(loading(snapshot), false);
+  assert.equal(catalog.known('fixture').size, 0);
+  assert.equal(catalog.observe('fixture', 'new')(snapshot), true);
+});
+
+test('истечение доступности меняет ревизию один раз и разрешает обновление ровно на границе TTL', async t => {
+  const fixture = { launcher: 'mock', modelsDiscovery: { prompt: '/models', maxAgeHours: 1 } };
+  const catalog = createModelCatalog({ config: { agents: { fixture } }, store: { db: { agentMeta: {} }, save() {} } });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let probes = 0;
+  catalog.useAcp(async () => { probes++; return { current: 'Main', models: [{ id: 'Main' }] }; });
+  await catalog.discover('fixture');
+  const first = catalog.info('fixture').revision;
+  now += 3600000;
+  assert.equal(catalog.merged('fixture')[0].available, null);
+  const expired = catalog.info('fixture').revision;
+  assert.ok(expired > first);
+  assert.equal(catalog.info('fixture').revision, expired);
+  await catalog.ensureFresh('fixture');
+  assert.equal(probes, 2);
+  assert.equal(catalog.merged('fixture')[0].available, true);
+  now -= 1000;
+  assert.equal(catalog.known('fixture').size, 0);
+  await catalog.ensureFresh('fixture');
+  assert.equal(probes, 3);
+});
+
+test('ошибка одной метрики не скрывает корректные измерения других точных ID', async () => {
+  const fixture = { launcher: 'mock', modelsDiscovery: { prompt: '/models' } };
+  const catalog = createModelCatalog({ config: { agents: { fixture } }, store: { db: { agentMeta: {} }, save() {} } });
+  catalog.useAcp(async () => ({ current: 'Main', models: [{ id: 'Main' }, { id: 'Bad' }, { id: 'Main-128k' }],
+    metrics: [{ id: 'Main', status: 'GREEN' }, null, { id: 'Bad', status: 'RED' }, { id: 'Bad', status: 'GREEN' },
+      { id: 'Bad', status: 'RED' }, { id: 'Main-262k', status: 'RED' }] }));
+  await catalog.discover('fixture');
+  assert.deepEqual(catalog.merged('fixture').map(m => m.load.level), ['low', 'unknown', 'unknown']);
+});
+
 test('текстовая колонка загрузки и противоречивые метрики не создают наблюдение', async () => {
   assert.equal(parseCatalogue('Available models:\n| ID | Context | Load |\n|---|---|---|\n| Model-1 | 128k | GREEN |'), null);
   const config = { agents: { fixture: { launcher: 'mock', modelsDiscovery: { prompt: '/models' } } } };

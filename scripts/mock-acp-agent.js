@@ -124,8 +124,8 @@ async function prompt({ sessionId, prompt: parts }) {
   // the message itself, not the harness's record of the chat before it (that one repeats old directives)
   if (/#die\b/.test(text.split('\n\n').at(-1)) || st.dieAlways) process.exit(3);
   if (st.retryableModelError) throw Object.assign(new Error('Fixture model temporarily unavailable'), { code: -32000 });
-  if (/#mcp-(?:positive|negative|missing)\b/.test(text)) {
-    const value = text.includes('#mcp-negative') ? { valid: false } : text.includes('#mcp-missing') ? { other: true } : { valid: true };
+  if (/#mcp-(?:positive|negative|missing|warning)\b/.test(text)) {
+    const value = text.includes('#mcp-warning') ? { valid: true, warnings: ['deprecated'] } : text.includes('#mcp-negative') ? { valid: false } : text.includes('#mcp-missing') ? { other: true } : { valid: true };
     const meta = { toolName: 'mcp__fixture__validate', serverId: 'fixture', provenance: 'mcp' };
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'check_1', title: 'Validate', status: 'pending', _meta: meta });
     update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'check_1', status: 'completed', rawOutput: {

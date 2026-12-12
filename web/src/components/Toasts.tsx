@@ -9,12 +9,12 @@ export function Toasts() {
   const toasts = useStore((s) => s.toasts)
   const jobs = useStore((s) => s.jobs)
   return (
-    <div className="toasts" aria-live="polite">
+    <div className="toasts" role="region" aria-label="Уведомления" aria-live="polite">
       {jobs.filter((j) => !j.inline).map((j) => <JobToast key={j.id} job={j} />)}
       {toasts.map((t) => {
         const Icon = ICON[t.tone]
         return (
-          <div key={t.id} className="toast" data-tone={t.tone} data-leaving={t.leaving || undefined} role={t.tone === 'error' ? 'alert' : 'status'}>
+          <div key={t.id} className="toast" data-tone={t.tone} data-leaving={t.leaving || undefined} inert={t.leaving} role={t.tone === 'error' ? 'alert' : 'status'}>
             <Icon className="toast-icon" aria-hidden />
             <p>
               {t.text}
@@ -37,8 +37,10 @@ function JobToast({ job }: { job: Job }) {
     <div className="toast toast-job" data-tone={job.error ? 'error' : 'info'} role={job.error ? 'alert' : 'status'}>
       {job.error ? <CircleAlert className="toast-icon" aria-hidden /> : <LoaderCircle className="toast-icon spinner" aria-hidden />}
       <p>
-        {job.label}
-        {job.error ? <>: {job.error}</> : <span className="muted">{job.step && ` · ${job.step}`}{sec >= 1 && ` · ${sec} с`}</span>}
+        <strong>{job.label}</strong>
+        {job.error ? <span>{job.error}</span> : <span className="muted">{job.step}
+          {sec >= 1 && <span aria-hidden>{job.step && ' · '}{sec} с</span>}
+        </span>}
       </p>
       {job.acknowledge && <button type="button" className="btn btn-sm" onClick={job.acknowledge}>Проверил результат</button>}
       {job.error && !job.acknowledge && <button type="button" className="icon-btn icon-btn-sm" onClick={() => endJob(job.id)} aria-label="Закрыть уведомление"><X /></button>}

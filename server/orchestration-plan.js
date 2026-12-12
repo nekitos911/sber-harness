@@ -385,7 +385,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       }))) fail(409, 'Не подтверждены обязательные зависимости узла');
       if (meta.outcome === 'accepted' && node.requiredMcp && !node.requiredMcp.every((req) => meta.evidence?.requiredMcp?.some((fact) =>
         fact.state === 'passed' && fact.observation && fact.attemptId === node.attemptId && fact.server === req.server &&
-        fact.tool === req.tool && JSON.stringify(fact.expect) === JSON.stringify(req.expect)))) fail(409, 'Нет подтверждения requiredMcp этой попытки');
+        fact.tool === req.tool && fact.artifactPath === req.artifactPath && fact.operation === req.operation &&
+        JSON.stringify(fact.expect) === JSON.stringify(req.expect)))) fail(409, 'Нет подтверждения requiredMcp этой попытки');
       if (meta.outcome === 'cancelled' && node.recovery?.kind === 'unknown') node.unknown = true;
       Object.assign(node, { state: meta.outcome, evidence: meta.evidence ?? null, reason: meta.reason ?? null });
       delete node.recovery;

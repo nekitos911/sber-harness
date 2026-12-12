@@ -38,6 +38,7 @@ export function BatchHandoff({ ids, ctx, onClose }: { ids: string[]; ctx: BoardC
       <label><input type="checkbox" checked={all} disabled={!available.length}
         ref={el => { if (el) el.indeterminate = !all && selected.some(id => eligible.has(id)) }}
         onChange={() => setSelected(all ? [] : [...available])} /> Все доступные ({available.length})</label>
+      {!available.length && <p role="status">Нет свободных задач с привязанным репозиторием. Проверьте фильтры и проекты в карточках.</p>}
       <div className="batch-list">
         {[...available, ...lost].map(id => {
           const task = ctx.byId.get(id)
@@ -50,7 +51,7 @@ export function BatchHandoff({ ids, ctx, onClose }: { ids: string[]; ctx: BoardC
       </div>
       {lost.length > 0 && <p role="status">Снимите отметки с недоступных задач перед отправкой.</p>}
       <label htmlFor="batch-instruction">Поручение координатору · выбрано {selected.length}</label>
-      <Textarea id="batch-instruction" aria-label="Поручение координатору" value={input} rows={3}
+      <Textarea id="batch-instruction" aria-label="Поручение координатору" placeholder="Что сделать для каждой задачи и как проверить результат?" value={input} rows={input.length > 200 ? 7 : 3}
         onChange={e => setInput(e.target.value)} />
       {error && <p role="alert">{error}</p>}
     </fieldset>

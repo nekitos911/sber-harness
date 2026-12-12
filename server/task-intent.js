@@ -1,6 +1,36 @@
 const EXECUTE = ['сделай', 'реализуй', 'выполни'];
 // Bind bulk execution to board identities before any worker slots are allocated.
-export function batchTaskTargets(text, tasks, workspaceIds) {
+export function batchTaskTargets(text, tasks, workspaceIds, template) {
+  // Only a list explicitly addressed for execution. Never interpret incidental ticket
+  // references (comparisons, examples, dependencies) as a batch of assignments.
+  const list = /^(?:возьми(?: в работу)?|выполни|сделай|реализуй) (?:задачи|пачку задач):?\s+([\s\S]+)$/iu.exec(text.trim());
+  if (list) {
+    const ids = new Set();
+    for (const line of list[1].split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      for (const value of line.trim().replace(/^[-*]\s+/, '').split(/[,;\s]+/).filter(Boolean)) {
+        const key = /^[A-Z][A-Z0-9_]*-\d+$/.test(value) ? value : configuredTaskKey(value, template);
+        if (!key) return null;
+        ids.add(key);
+      }
+    }
+    if (ids.size < 2) return null;
+    const matches = new Map();
+    for (const task of tasks) {
+      if (task.hidden || task.status === 'done' || !task.workspaceId ||
+          workspaceIds.length && !workspaceIds.includes(task.workspaceId)) continue;
+      for (const key of new Set([task.id, task.externalId])) {
+        if (!ids.has(key)) continue;
+        if (matches.has(key)) return null;
+        matches.set(key, task);
+      }
+    }
+    if (ids.size !== matches.size || new Set(matches.values()).size !== ids.size) return null;
+    return [...ids].map(key => {
+      const { id: taskId, externalId, workspaceId } = matches.get(key);
+      return { taskId, externalId: externalId ?? null, workspaceId };
+    });
+  }
   const match = /^(?:(?:выполни|сделай|реализуй|возьми(?: в работу)?) все задачи (?:с (названием|меткой|припиской|признаком)|под названием)|(run|implement|complete) all tasks (named|titled|tagged|labelled|labeled))\s+[«"“]?([^«»"“”\r\n]+?)[»"”]?[.!]?$/iu.exec(text.trim());
   if (!match) return null;
   const field = (match[1] ?? match[3] ?? '').toLowerCase();
@@ -27,12 +57,15 @@ export function nearWord(word, expected) {
 
 export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
   const clean = text.trimStart();
+  // The plural is one edit away from «задачу», but must never launch only the first item.
+  if (/^(?:возьми(?: в работу)?|выполни|сделай|реализуй)\s+(?:задачи|пачку задач)(?=[:\s])/iu.test(clean)) return null;
+  const defect = /^(?:исправь|поправь|почини)\s+(?:баг|ошибку)\s+(?:по ссылке\s+)?/iu.exec(clean);
   const marker = /^([а-яё]+)\s+([а-яё]+)\s+(?:по\s+ссылке\s+)?/iu.exec(clean);
   const natural = marker && EXECUTE.some((word) => nearWord(marker[1].toLowerCase(), word)) && nearWord(marker[2].toLowerCase(), 'задачу');
   const take = /^возьми\s+в\s+работу\s+(?:задачу\s+)?/iu.exec(clean);
   const slash = allowExplicit && /^\/full-task(?:-harness)?\s+/.exec(clean);
-  if (!natural && !take && !allowExplicit) return null;
-  const rest = clean.slice(natural ? marker[0].length : take?.[0].length || slash?.[0].length || 0);
+  if (!defect && !natural && !take && !allowExplicit) return null;
+  const rest = clean.slice(natural ? marker[0].length : defect?.[0].length || take?.[0].length || slash?.[0].length || 0);
   const target = /^(?:\[[^\]\r\n]+\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>]+)|([A-Z][A-Z0-9_]*-\d+))(?=$|\s)/.exec(rest);
   if (!target) return null;
   const ref = target.slice(1).find(Boolean)?.replace(/[.,;]$/, '');

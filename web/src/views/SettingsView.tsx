@@ -13,9 +13,10 @@ import { Modal } from '../components/ui/Dialog'
 import { ChipsInput } from '../components/ChipsInput'
 import { DEFAULT_REWORK } from '../components/board/Rework'
 import { FolderPicker } from '../components/FolderPicker'
-import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, Check, ChevronRight, GitPullRequest, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, Check, Folder, GitPullRequest, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../api'
 import { leaveSettings, openScreen, setState, toast, useFeature, useStore } from '../store'
+import { loadWorktrees } from '../ws'
 import { AgentStatus } from '../components/AgentConnection'
 import { desktopNotifyOn, setDesktopNotify } from '../lib/notify'
 import { ago, COLUMNS, plural } from '../lib/format'
@@ -36,14 +37,14 @@ import { Button, Chip, Disclosure, IconButton, Input, Segmented, Select, Suggest
 const MAIN = 'gigacode'
 // `name` is the store id (StatusBar and lib/pr open «Подключения» by it); `label` is what the nav says
 const CATEGORIES = [
-  { name: 'Рабочее место', label: 'Рабочее пространство', Icon: PanelsTopLeft, desc: 'Оформление, папка проектов и история чатов.' },
-  { name: 'Агенты', label: 'GigaCode', Icon: Bot, desc: 'Подключение CLI и основная модель.' },
-  { name: 'Субагенты', label: 'Оркестрация', Icon: Workflow, desc: 'Исполнители, проверка результата и модели команды.' },
-  { name: 'MCP', label: 'Инструменты и расширения', Icon: Cable, desc: 'Навыки, команды, профили, hooks и MCP в рабочей папке.' },
-  { name: 'Задачи и Git', label: 'Проекты и Git', Icon: SquareKanban, desc: 'Рабочие деревья, ветки и проверки репозиториев.' },
-  { name: 'tasks-connection', label: 'Интеграции', Icon: GitPullRequest, desc: 'OneWork, SourceControl и статусы доски.' },
-  { name: 'Безопасность', label: 'Безопасность', Icon: ShieldCheck, desc: 'Полномочия агента и разрешения проектов.' },
-  { name: 'Диагностика', label: 'Диагностика', Icon: Activity, desc: 'Состояние процессов, очередь и восстановление.' },
+  { name: 'Рабочее место', label: 'Рабочее пространство', Icon: PanelsTopLeft },
+  { name: 'Агенты', label: 'GigaCode', Icon: Bot },
+  { name: 'Субагенты', label: 'Оркестрация', Icon: Workflow },
+  { name: 'MCP', label: 'Инструменты и расширения', Icon: Cable },
+  { name: 'Задачи и Git', label: 'Проекты и Git', Icon: SquareKanban },
+  { name: 'tasks-connection', label: 'Интеграции', Icon: GitPullRequest },
+  { name: 'Безопасность', label: 'Безопасность', Icon: ShieldCheck },
+  { name: 'Диагностика', label: 'Диагностика', Icon: Activity },
 ] as const
 const VARS = ['{taskUrl}', '{notes}', '{key}', '{title}', '{description}', '{targets}', '{branch}', '{repo}']
 const TIMEOUTS = [60, 120, 180, 300]
@@ -151,7 +152,6 @@ export function SettingsView() {
   const giga = form.agents[MAIN] ? MAIN : Object.keys(form.agents).find(id => form.agents[id].launcher === 'gigacode') || ''
   const others = Object.keys(form.agents).filter((id) => id !== giga)
   const page = CATEGORIES.find((c) => c.name === (category === 'pr-connection' ? 'tasks-connection' : category)) ?? CATEGORIES[0]
-  const servicePage = (name: string) => name === 'Безопасность' || name === 'Диагностика'
   const categoryLink = ({ name, label, Icon }: typeof CATEGORIES[number]) => (
     <button type="button" key={name} aria-label={label} aria-current={page.name === name ? 'page' : undefined}
       onClick={() => setState({ settingsCategory: name })}><Icon aria-hidden />{name === 'MCP' ? 'Инструменты' : label}</button>
@@ -163,7 +163,7 @@ export function SettingsView() {
       setShowFailures(!showFailures)
     }}>Не сохранено ({errors.length})</Button>
   return (
-    <Shell status={status} failures={failures} category={q ? 'Поиск' : page.label}>
+    <Shell status={status} failures={failures} category={q ? 'Результаты поиска' : page.label}>
       <SaveErrors.Provider value={errors}>
         <form className="settings" onSubmit={(e) => { e.preventDefault(); flushSettings() }}
           onChangeCapture={(e) => { input.current = { text: textControl(e.target), label: controlLabel(e.target) } }}
@@ -186,10 +186,7 @@ export function SettingsView() {
               {q ? (found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
                 : <p className="settings-nav-empty">Ничего не найдено</p>)
                 : <>
-                  {CATEGORIES.filter(c => !servicePage(c.name)).map(categoryLink)}
-                  <Disclosure key={String(servicePage(page.name))} defaultOpen={servicePage(page.name)} summary="Администрирование">
-                    {CATEGORIES.filter(c => servicePage(c.name)).map(categoryLink)}
-                  </Disclosure>
+                  {CATEGORIES.map(categoryLink)}
                 </>}
               </div>
               <div className="settings-mobile-menu"><Select label="Раздел настроек" value={page.name} onChange={(name) => { setQuery(''); setState({ settingsCategory: name }) }}
@@ -202,10 +199,7 @@ export function SettingsView() {
               </div>}
               <Searching.Provider value={!!q}>
               {q && !found && <div className="empty settings-empty"><h2>Ничего не нашлось</h2><p>Нет настроек со словами «{query.trim()}». Попробуйте другое слово или очистите поиск клавишей Esc.</p></div>}
-              {!q && <div className="settings-category">
-                <h2>{page.label}</h2>
-                <p>{page.desc}</p>
-              </div>}
+
               {(q || category === 'Рабочее место') && <>
                 <InterfaceSection />
                 <ChatsSection form={form} update={update} />
@@ -294,7 +288,7 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
     if (!heading) return
     heading.tabIndex = -1
     heading.focus({ preventScroll: true })
-    heading.closest('.settings-section')?.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+    heading.closest('.settings-section')?.scrollIntoView({ block: 'start', behavior: document.documentElement.dataset.motion === 'smooth' ? 'smooth' : 'auto' })
   }
   const goFirst = (query: string) => {
     const anchors: Record<string, string> = {
@@ -382,9 +376,9 @@ function Shell({ children, status, failures, category }: { children: ReactNode; 
   return (
     <div className="settings-view">
       <header className="settings-head">
-        <button type="button" className="settings-back" onClick={back}><ArrowLeft aria-hidden />Вернуться в приложение</button>
+        <button type="button" className="settings-back" aria-label="Вернуться в приложение" data-tip="Вернуться в приложение" onClick={back}><ArrowLeft aria-hidden /><span>Настройки</span></button>
         <div className="settings-head-main">
-          <h1>Настройки</h1>{category && <><ChevronRight aria-hidden /><span>{category}</span></>}
+          <h1>{category ?? 'Настройки'}</h1>
           <span className="grow" /><span className="settings-status" role="status">{status}</span>
           {failures}
           <button type="button" className="icon-btn" aria-label="Закрыть настройки" title="Закрыть настройки" onClick={back}><X /></button>
@@ -423,13 +417,23 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
   const profiles = gigaProfiles.length ? gigaProfiles : configured
   const [picked, setPicked] = useState(defaultId)
   const agentId = profiles.find(a => a.id === picked)?.id ?? profiles.find(a => a.id === defaultId)?.id ?? gigaProfiles[0]?.id ?? ''
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [selection, setSelection] = useState({ project: '', tree: '' })
+  const projects = workspaces.filter(w => w.kind !== 'root')
+  const project = projects.find(w => w.id === selection.project)
+  const workspaceId = project?.id ?? ''
+  const trees = useStore(s => s.worktrees[workspaceId])
+  const linked = (trees ?? []).filter(tree => !tree.main && !tree.orphan && tree.available !== false)
+  const treePath = linked.find(tree => tree.path === selection.tree)?.path
+  const selectProject = (id: string) => setSelection({ project: id, tree: '' })
+  useEffect(() => {
+    if (project?.isGit) void loadWorktrees(project.id)
+  }, [project?.id, project?.isGit])
   const policyRevision = useStore(s => JSON.stringify([
-    s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude,
+    s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude, s.settings?.agents[agentId]?.userHooks,
   ]))
   return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины openspec opsx sdd mcp расширения">
     <h2 className="sr-only">Каталог инструментов</h2>
-    <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId } : undefined} query={query} policyRevision={policyRevision}
+    <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId, treePath } : undefined} query={query} policyRevision={policyRevision}
       skillControls={gigaProfiles.some(a => a.id === agentId) && !workspaceId ? <details className="extension-methods">
         <summary>Навык оркестрации Harness</summary>
         <HarnessSkillInstall id={agentId} />
@@ -439,14 +443,20 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError }: Secti
       {(profiles.length > 1 || !agentId && profiles.length > 0) &&
         <Select label="Профиль каталога" placeholder="Выберите профиль" value={agentId} onChange={setPicked}
           options={profiles.map(a => ({ value: a.id, label: a.label }))} />}
-      {agentId && <Select label="Область поиска инструментов" value={workspaceId} onChange={setWorkspaceId}
-        options={[{ value: '', label: 'Глобальные настройки' }, ...workspaces.filter(w => !w.kind || w.kind === 'folder').map(w => ({ value: w.id, label: w.name }))]} />}
+      {agentId && <Select label="Проект" value={workspaceId} onChange={selectProject}
+        options={[{ value: '', label: 'Глобальные настройки' }, ...projects.map(w => ({ value: w.id,
+          label: projects.some(p => p.id !== w.id && p.name === w.name) ? w.name + ' · ' + w.path : w.name }))]} />}
+      {agentId && project?.isGit && <Select label="Рабочее дерево" value={treePath ?? ''}
+        onChange={tree => setSelection({ project: workspaceId, tree })}
+        options={[{ value: '', label: 'Основное дерево' }, ...linked.map(tree => ({ value: tree.path,
+          label: tree.branch ?? tree.path }))]} />}
+      {project && <small className="extension-selected-path mono">{treePath ?? project.path}</small>}
     </div>}
       mcpControls={(entries, refreshCatalog, refreshing) => <McpPage form={form} update={update} main={agentId} fieldError={fieldError}
         scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
-        onOpenGlobalMcp={workspaceId ? () => setWorkspaceId('') : undefined} />}
+        onOpenGlobalMcp={workspaceId ? () => selectProject('') : undefined} />}
       hookControls={form.agents[agentId]?.launcher === 'gigacode' && <div className="set-rows">
-        <Row label="Хуки GigaCode" hint="Настройки пользователя и проекта для запусков этого профиля в Harness.">
+        <Row label="Хуки GigaCode" hint="Изменение действует на все проекты этого профиля в Harness.">
           <Select label="Хуки GigaCode" value={form.agents[agentId].userHooks === false ? 'off' : 'inherit'}
             options={[{ value: 'inherit', label: 'Наследовать' }, { value: 'off', label: 'Отключить в Harness' }]}
             onChange={v => update({ ...form, agents: { ...form.agents, [agentId]: { ...form.agents[agentId], userHooks: v !== 'off' } } })} />
@@ -1209,12 +1219,13 @@ function ProjectsFolder({ value, onChange }: { value: string | null; onChange: (
   const auto = useStore((s) => s.workspaces.find((w) => w.kind === 'root')?.path ?? null)
   const [picking, setPicking] = useState(false)
   return (
-    <div className="auto-value">
+    <div className="projects-path">
+      <Folder aria-hidden />
       {value
         ? <span className="auto-text mono">{value}</span>
-        : <span className="auto-text"><span className="muted">Авто: </span><span className="mono">{auto ?? 'не определена (нужно ≥ 2 проектов)'}</span></span>}
+        : <span className="auto-text"><span className="muted">Авто: </span><span className="mono">{auto ?? 'Выберите папку или добавьте два проекта'}</span></span>}
       <Button size="sm" variant="ghost" icon={<Pencil />} onClick={() => setPicking(true)}>Изменить</Button>
-      {value && <Button size="sm" variant="ghost" onClick={() => onChange(null)}>Авто</Button>}
+      {value && <Button size="sm" variant="ghost" onClick={() => onChange(null)}>Определять автоматически</Button>}
       {picking && <FolderPicker title="Папка с проектами" initial={value ?? auto} onClose={() => setPicking(false)} onPick={(p) => { setPicking(false); onChange(p) }} />}
     </div>
   )
@@ -1231,12 +1242,12 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
       <h2>Папки и чаты</h2>
       <div className="set-rows">
         {foldersOn && form.workspaces !== undefined && (
-          <Row label="Папка с проектами" hint="Стартовая папка агента: её чаты видны над списком проектов. Подойдёт и обычная папка без Git.">
+          <Row wide label="Папка с проектами" hint="Здесь агент начинает работу в общих чатах.">
             <ProjectsFolder value={form.workspaces?.root ?? null} onChange={(root) => update({ ...form, workspaces: { ...form.workspaces, root } })} />
           </Row>
         )}
         {(form.orchestration?.showFinishedSubagents !== undefined || form.orchestration?.subagentRetention !== undefined) && (
-          <Row label="Показывать завершённых исполнителей" hint="Показывать их рядом с активными. Иначе чаты и отчёты доступны в группе «Завершённые» под родительским чатом.">
+          <Row label="Показывать завершённых исполнителей" hint="Если выключить, их чаты останутся в разделе «Завершённые».">
             <Switch label="Показывать завершённых исполнителей" checked={form.orchestration.showFinishedSubagents ?? (form.orchestration.subagentRetention === 'keep')}
               onChange={(v) => update({ ...form, orchestration: { ...form.orchestration, showFinishedSubagents: v } })} />
           </Row>
@@ -1244,7 +1255,7 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
       </div>
       {form.sessions !== undefined && <Advanced id="chat-retention" label="Хранение истории чатов">
         <div className="set-rows">
-          <Row label="Автоархив неактивных чатов через" hint="Чаты без активности дольше этого уходят в архив. История сохраняется, вернуть чат можно на экране «Агенты».">
+          <Row label="Архивировать неактивные чаты через" hint="Вернуть чат из архива можно на экране «Агенты».">
             <Select label="Автоархив неактивных чатов" value={!form.sessions.autoArchiveDays ? 'off' : String(form.sessions.autoArchiveDays)}
               onChange={(v) => update({ ...form, sessions: { ...form.sessions, autoArchiveDays: v === 'off' ? 0 : Number(v) } })}
               options={[{ value: 'off', label: 'выкл' }, { value: '1', label: '1 день' }, { value: '3', label: '3 дня' }, { value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }]} />
@@ -1312,6 +1323,7 @@ function RecoverySettings({ form, update }: Omit<SectionProps, 'fieldError'>) {
 
 function InterfaceSection() {
   const theme = useStore((s) => s.theme)
+  const motion = useStore(s => s.motion)
   const [on, setOn] = useState(desktopNotifyOn)
   const desktop = useStore(s => s.desktop)
   const [close, setClose] = useState('ask')
@@ -1325,18 +1337,31 @@ function InterfaceSection() {
   const denied = !desktop?.preferences && supported && Notification.permission === 'denied'
   return (
     <section className="settings-section" id="set-ui">
-      <h2>Оформление и уведомления</h2>
-      <p className="settings-section-note">Применяется сразу в этом окне.</p>
+      <h2>Тема</h2>
       <div className="set-rows">
-        <Row label="Тема">
-          <Segmented label="Тема" value={theme ?? 'system'} onChange={(v) => setState({ theme: v === 'system' ? null : v })} options={[{ value: 'system', label: 'Системная' }, { value: 'dark', label: 'Тёмная' }, { value: 'light', label: 'Светлая' }]} />
+        <div className="theme-choices" role="radiogroup" aria-label="Тема">
+          {(['system', 'light', 'dark'] as const).map(key => (
+            <label key={key} className="theme-choice" data-preview={key}>
+              <span className="theme-window" aria-hidden>
+                <span className="theme-nav"><i /><i /><i /><i /></span>
+                <span className="theme-code"><i /><i /><i /><i /><i /><i /></span>
+              </span>
+              <span><input type="radio" name="theme" value={key} checked={(theme ?? 'system') === key}
+                onChange={() => setState({ theme: key === 'system' ? null : key })} />
+                {{ system: 'Системная', light: 'Светлая', dark: 'Тёмная' }[key]}</span>
+            </label>
+          ))}
+        </div>
+        <Row label="Анимации" hint="Авто снижает частоту кадров, если в системе включено уменьшение движения.">
+          <Select label="Анимации" value={motion} onChange={(v: typeof motion) => setState({ motion: v })}
+            options={[{ value: 'auto', label: 'Авто' }, { value: 'economy', label: 'Экономный' }, { value: 'smooth', label: 'Плавный' }, { value: 'off', label: 'Без анимации' }]} />
         </Row>
-        {desktop?.preferences && <Row label="При закрытии последнего окна" hint="Чтобы вернуться к фоновой работе, откройте Harness снова.">
+        {desktop?.preferences && <Row label="При закрытии последнего окна" hint={close === 'stop' ? 'Перед остановкой агентов появится подтверждение.' : 'Сменить действие можно здесь в любой момент.'}>
           <Select label="При закрытии последнего окна" value={close} onChange={v => void desktop.preferences!({ close: v }).then(p => setClose(p.close)).catch(showError)}
-            options={[{ value: 'ask', label: 'Спрашивать каждый раз' }, { value: 'background', label: 'Продолжать в фоне' }, { value: 'tray', label: 'Оставлять значок в трее' }, { value: 'drain', label: 'Завершить очередь и выйти' }, { value: 'stop', label: 'Остановить работу и выйти' }]} />
+            options={[{ value: 'ask', label: 'Спрашивать каждый раз' }, { value: 'background', label: 'Продолжать в фоне' }, { value: 'tray', label: 'Сворачивать в трей' }, { value: 'drain', label: 'Завершить очередь и выйти' }, { value: 'stop', label: 'Остановить работу и выйти' }]} />
         </Row>}
         {draining && <Row label="Сервер завершает очередь"><Button onClick={() => void desktop?.cancelDrain?.().then(() => setDraining(false)).catch(showError)}>Отменить завершение</Button></Row>}
-        <Row label="Уведомления на рабочем столе" hint={denied ? 'Браузер запретил уведомления для этой страницы: разрешите их в настройках сайта.' : 'Вопросы агентов, готовые задачи и ошибки в фоне.'}>
+        <Row label="Уведомления на рабочем столе" hint={denied ? 'Браузер запретил уведомления для этой страницы: разрешите их в настройках сайта.' : 'Сообщать о вопросах, завершённых задачах и ошибках.'}>
           <Switch label="Уведомления на рабочем столе" checked={on} disabled={!supported || denied}
             onChange={(v) => desktop?.preferences ? void desktop.preferences({ notifications: v }).then(p => setOn(p.notifications)).catch(showError) : void setDesktopNotify(v).then((res) => { setOn(res); if (v && !res) toast('Браузер не разрешил уведомления', 'error') })} />
         </Row>

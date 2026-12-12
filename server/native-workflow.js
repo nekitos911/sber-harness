@@ -38,6 +38,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   const v = (s) => state[s.id];
   const references = (record) => ({
     revision: record.revision,
+    ...(record.warning ? { warning: record.warning } : {}),
     ...(record.sourceInventory ? { sources: record.sourceInventory } : {}),
     ...(record.coverage ? { coverage: record.coverage } : {}),
     issues: Object.values(record.issues ?? {}).map(({ key, state, kind, requirementId, revision, attemptId, observation, tool, probe, actual, resolution }) =>
@@ -104,12 +105,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   }
   function specificationOnly(verification, input) {
     if (isOpenSpecValidate(input?.command)) return true;
-    if (!verification.resource || !verification.candidate?.cwd) return false;
+    if (!verification.candidate?.cwd) return false;
     const filename = input?.path ?? input?.absolute_path ?? input?.file_path ?? input?.filePath;
     if (typeof filename !== 'string') return false;
     const resolved = path.resolve(verification.candidate.cwd, filename);
     const relative = path.relative(verification.candidate.cwd, resolved);
-    return !path.relative(verification.resource.file, resolved) || /^openspec[/\\](?:changes|specs)(?:[/\\]|$)/i.test(relative);
+    return verification.procedures?.some(({ file }) => !path.relative(file, resolved)) ||
+      /^openspec[/\\](?:changes|specs)(?:[/\\]|$)/i.test(relative);
   }
   function previousVerification(record) {
     if (!record?.verification?.passed || (record.verification.resource && !record.verification.openspecProof)) return record?.previousVerification;
@@ -132,7 +134,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       implementing: 'Этап реализации. Итоговая проверка ещё не пройдена.', preparing: 'Ожидается подготовка требований.',
       blocked: 'Работа приостановлена.', failed: 'Работа завершилась с ошибкой.',
     }[record.phase];
-    return [phase, progress, record.reason].filter(Boolean).join(' ');
+    return [phase, progress, record.reason, record.warning].filter(Boolean).join(' ');
   }
   const publish = (s, record) => {
     state[s.id] = record;
@@ -141,6 +143,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       methodRevision: record.methodRevision ?? 0,
       verified: record.verification?.passed ? record.verification.items.length : 0, openIssues: openVerificationIssues(record).length, reviewRequired: record.reviewRequired === true,
       ...(record.verification?.passed ? { trust: record.verification.trust } : {}),
+      ...(record.warning ? { warning: record.warning } : {}),
       ...(record.reason ? { reason: record.reason } : {}), ...(record.missingResource ? { missingResource: record.missingResource } : {}),
     };
     store.commitDb();
@@ -216,19 +219,56 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     const owner = ownerId ? sessions.find(ownerId) : s;
     return owner && v(owner) ? { owner, phase: workflowSkillPhase(v(owner), s, owner !== s) } : null;
   }
-  const resolved = (s, record, stage, targetCwd) => {
-    const ws = projects().find((w) => w.id === record.workspaceIds?.[0]);
-    const cwd = targetCwd ?? (stage === 'verify' ? record.verification?.candidate?.cwd : null) ?? (nativeLead(s) && ws ? ws.path : s.cwd);
-    const verifyName = stage === 'verify' ? record.verifyProcedure : undefined;
-    const { resources } = discoverSddWorkflows({ cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path), verifyName });
-    const resource = resources[stage];
-    if (resource) return { resource, read: readSddWorkflow(resource, { documentationOnly: s.workflow.intent === 'draft-sdd' }) };
-    const cli = !verifyName && record.change && ['apply', 'verify'].includes(stage) && s.workflow.intent !== 'draft-sdd' && locate('openspec');
-    if (!cli) return {};
-    const command = stage === 'verify' ? `openspec validate ${record.change} --strict` : `openspec instructions apply --change ${record.change} --json`;
-    const descriptor = { kind: 'cli', name: 'openspec', file: cli };
-    return { resource: descriptor, read: { ...descriptor, text: command, invocation: { command } } };
-  };
+  function resourcesFor(s, record, cwd) {
+    return discoverSddWorkflows({ cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
+      verifyName: record.verifyProcedure, validateName: record.validateProcedure }).resources;
+  }
+  function cliProcedure(command) {
+    const file = locate('openspec');
+    return file && { kind: 'cli', name: 'openspec', file, text: command, invocation: { command } };
+  }
+  function applyProcedure(s, record) {
+    if (s.workflow.intent === 'draft-sdd') return null;
+    const { apply } = resourcesFor(s, record, s.cwd);
+    return apply ? readSddWorkflow(apply) : cliProcedure('openspec instructions apply --change ' + record.change + ' --json');
+  }
+  function completionProcedures(s, record, cwd) {
+    if (!record.change || !cwd || s.workflow.intent === 'draft-sdd') return [];
+    const { validate, verify } = resourcesFor(s, record, cwd);
+    const procedures = [];
+    for (const [stage, resource] of Object.entries({ validate, verify })) {
+      if (!resource) continue;
+      const read = readSddWorkflow(resource, { strictUtf8: true });
+      if (!read?.text.trim()) fail(409, 'Ресурс ' + stage + ' изменился или недоступен');
+      procedures.push({ stage, ...read });
+    }
+    if (!validate && !record.validateProcedure && (!verify || record.validateRequired)) {
+      const cli = cliProcedure('openspec validate ' + record.change + ' --strict');
+      if (cli) procedures.unshift({ stage: 'validate', ...cli });
+    }
+    return procedures;
+  }
+  const pin = ({ stage, name, kind, file, text }) => ({ stage, name, kind, file, digest: sha(text) });
+  function currentProcedures(s, record) {
+    const attempt = record.verification;
+    try {
+      const live = completionProcedures(s, record, attempt.candidate?.cwd);
+      if (JSON.stringify(live.map(pin)) !== JSON.stringify(attempt.procedures ?? []) || (attempt.resource && !live.length)) {
+        fail(409, 'Обязательная проверка OpenSpec изменилась или требует повторного подтверждения');
+      }
+      return live;
+    } catch (error) {
+      if (v(s) === record) publish(s, { ...record, phase: 'blocked', reason: error.message, verification: null });
+      throw error;
+    }
+  }
+  function availability(record, procedures) {
+    if (!record.change) return record.sources.some(entry => entry.kind === 'sdd')
+      ? { warning: 'Нет подтверждённого change. Проверки OPSX не выполнены.' } : {};
+    const missing = ['validate', 'verify'].filter(stage => !procedures.some(p => p.stage === stage && p.kind !== 'cli'));
+    return { missingResource: missing[0], warning: missing.length
+      ? 'Недоступны процедуры OPSX: ' + missing.join(', ') + '. Их выполнение не подтверждено.' : undefined };
+  }
 
   function remoteObservation(s, address, record = v(s)) {
     const floor = Math.max(record?.sourceFloor ?? 0, runtimeSourceFloor);
@@ -549,6 +589,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         ...(previous?.goalConditions ? { goalConditions: previous.goalConditions } : {}),
         ...(previous?.coverage ? { coverage: previous.coverage } : {}),
         ...(previous?.verifyProcedure ? { verifyProcedure: previous.verifyProcedure } : {}),
+        ...(previous?.verifyRequired ? { verifyRequired: true } : {}),
+        ...(previous?.validateProcedure ? { validateProcedure: previous.validateProcedure } : {}),
+        ...(previous?.validateRequired ? { validateRequired: true } : {}),
         ...(previous?.issues ? { issues: previous.issues } : {}),
       };
       record.sourceFloor = sourceMessageFloor(s, { ...record, sourceFloor: previous?.sourceFloor });
@@ -702,17 +745,39 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       if (required.length > 120) fail(409, 'Разделите большую постановку на проверяемые узлы');
       const selectedNames = new Set([record.verifyProcedure, args.verifyProcedure].filter((value) => value != null));
+      const validations = new Set([record.validateProcedure, args.validateProcedure].filter((value) => value != null));
       for (const message of sessions.messages(s.id)) {
         if (message.kind !== 'user' || message.from !== 'user' || typeof message.text !== 'string' || message.answerTo) continue;
-        const named = /(?:^|[.!?;,\n]|\s(?:и|затем|потом)\s+)\s*(?:(?:обязательно\s+)?(?:выполни|запусти|используй|проверь\s+через)|обязательная\s+(?:проверка|процедура))\s+\/?(opsx[-:]verify|openspec[-:]verify(?:-change)?)(?=$|[\s.,!?])/iu.exec(message.text)?.[1];
-        if (named) selectedNames.add(named.toLowerCase());
+        const required = /(?:^|[.!?;,\n]|\s(?:и|затем|потом|and|then)\s+)\s*(?:(?:обязательно\s+)?(?:выполни|запусти|используй|проверь\s+через|run|require)|обязательно|обязательная\s+(?:проверка|процедура))\s+/giu;
+        for (const match of message.text.matchAll(required)) {
+          let rest = message.text.slice(match.index + match[0].length);
+          while (rest) {
+            const procedure = /^[\x60"«]?\/?((?:opsx|openspec)[-:](?:verify|validate)(?:-change)?)[\x60"»]?(?=$|[\s.,!?])/iu.exec(rest);
+            if (!procedure) break;
+            const name = procedure[1].toLowerCase();
+            rest = rest.slice(procedure[0].length);
+            if (!/^\s*,?\s*(?:если\s+(?:есть|доступн)|при наличии|if available)/iu.test(rest)) {
+              (name.includes('validate') ? validations : selectedNames).add(name);
+            }
+            const join = /^\s*(?:,|и|and)\s+/iu.exec(rest);
+            if (!join) break;
+            rest = rest.slice(join[0].length);
+          }
+        }
       }
       if ([...selectedNames].some((name) => typeof name !== 'string' || !/^(?:opsx[-:]verify|openspec[-:]verify(?:-change)?)$/.test(name))) {
         fail(400, 'Укажите точное имя процедуры OpenSpec verify');
       }
       if (selectedNames.size > 1) fail(409, 'Уточните, какая процедура OpenSpec verify обязательна');
       const [verifyProcedure] = selectedNames;
-      const openSpec = !!verifyProcedure || args.verifyRequired === true || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
+      if ([...validations].some(name => typeof name !== 'string' || !/^(?:opsx[-:]validate|openspec[-:]validate-change)$/.test(name))) {
+        fail(400, 'Укажите точное имя процедуры OpenSpec validate');
+      }
+      if (validations.size > 1) fail(409, 'Уточните, какая процедура OpenSpec validate обязательна');
+      const [validateProcedure] = validations;
+      const verifyRequired = !!verifyProcedure || record.verifyRequired === true || args.verifyRequired === true;
+      const validateRequired = !!validateProcedure || record.validateRequired === true || args.validateRequired === true;
+      const openSpec = verifyRequired || validateRequired || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
       const method = taskMethod({ cwd, paths: args.paths ?? [], risks: [...(record.risks ?? record.method?.guidance?.risks ?? []), ...(args.risks ?? [])],
         firstCritical: record.firstCritical === true,
         requestedCrossReview: args.independentModel === true, preferences: config.orchestration,
@@ -732,10 +797,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           (named.size && !named.has(args.change))) fail(409, 'Указанный change не совпадает с выбранным SDD');
         if (!change) ({ change, changeDirectory } = await source(s, { kind: 'sdd', path: `openspec/changes/${args.change}` }, cwd, { directory: true }));
       }
-      const verifyRequired = !!verifyProcedure || args.verifyRequired === true || Boolean(change) || named.size > 0;
       const provedAuthority = authorityProof(authority);
       const preparedScope = sha(JSON.stringify([sessionScope(s), [...ids].sort(), [...new Set((args.paths ?? []).filter((file) => typeof file === 'string' && file.trim()).map((file) => path.resolve(cwd, file)))].sort(),
-        provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, method.reviewCount]));
+        provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, validateRequired, validateProcedure, method.reviewCount]));
       const requirementKeys = Object.fromEntries(required.map((item, index) => [item.id,
         sha(JSON.stringify(item.source || item.sourceRefs ? [item.source ?? item.sourceRefs, item.text] : criteria[index]))]));
       const prior = record.previousVerification;
@@ -748,13 +812,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           prior.keys?.[id] && prior.keys[id] === requirementKeys[id]).map((item) => [item.id, item]));
       }
       const next = { ...record, goalConditions, ...(coverage ? { coverage } : {}), ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
-        change, changeDirectory, verifyRequired, verifyProcedure, phase: 'implementing', reason: undefined, profile, method,
+        change, changeDirectory, verifyRequired, verifyProcedure, validateRequired, validateProcedure, phase: 'implementing',
+        reason: undefined, warning: undefined, missingResource: undefined, profile, method,
         risks: method.guidance.risks,
         reviewRequested: record.reviewRequested || args.reviewRequired === true,
         reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1, workspaceIds: ids,
         requirements: required, sources: entries, sourceInventory, sourceFloor, authority: authority?.id ?? 'user', authorityProof: provedAuthority, verification: null, preparedScope, requirementKeys, carried,
         sessionScope: sessionScope(s) };
-      if (next.verifyRequired && !next.change) {
+      if ((verifyRequired || validateRequired || named.size) && !next.change) {
         publish(s, { ...next, phase: 'blocked', reason: 'Не подтверждён ID OpenSpec change для обязательной проверки' });
         return { ...this.detail(s), method, profile, needsChange: true };
       }
@@ -778,14 +843,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         next.audit = inventory;
       }
       if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
-      publish(s, next);
-      const apply = next.change && !nativeLead(s) && resolved(s, next, 'apply').resource;
-      return { ...this.detail(s), method, profile, ...(changeDirectory ? { changeDirectory } : {}), ...(next.verifyRequired && !next.change ? { needsChange: true } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
+      publish(s, { ...next, ...availability(next, completionProcedures(s, next, cwd)) });
+      const apply = next.change && !nativeLead(s) && applyProcedure(s, next);
+      return { ...this.detail(s), method, profile, ...(changeDirectory ? { changeDirectory } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
     },
     skill(s, args) {
       const record = v(s);
       if (record && args.name === 'apply' && args.phase === 'implementation' && record.phase === 'implementing' && record.change && nativeWork(s) && !nativeLead(s)) {
-        const { read } = resolved(s, record, 'apply');
+        const read = applyProcedure(s, record);
         if (!read) return { available: false, name: 'apply' };
         publish(s, { ...record, loadedSkills: [...new Set([...(record.loadedSkills ?? []), 'apply'])] });
         return { available: true, ...read };
@@ -946,6 +1011,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const attempt = record.verification;
         if (attempt.resource || attempt.compatibility?.comparisons) fail(409, 'Проверяющая попытка уже запускается');
         return { id: attempt.id, requirements: references(record).requirements, resource: null, candidate: attempt.candidate,
+          ...(record.warning ? { warning: record.warning } : {}),
           compatibility: attempt.compatibility, trees: attempt.trees, method: 'checklist' };
       }
       await unchanged(s, record, { refresh: true });
@@ -958,11 +1024,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, 'Финальную проверку нужно выполнить после независимого ревью этого снимка');
       }
       let verifyTree = candidate && { cwd: s.cwd, ...candidate };
-      if (record.verifyRequired && !record.change) {
+      if (!record.change && (record.verifyRequired || record.validateRequired || record.sources.some(entry => entry.mentionedChange))) {
         publish(s, { ...record, phase: 'blocked', missingResource: undefined, reason: 'Не подтверждён ID OpenSpec change для обязательной проверки' });
         fail(409, 'Сначала подтвердите ID OpenSpec change для обязательной проверки');
       }
-      if (record.change && record.verifyRequired) {
+      if (record.change) {
         const matching = [];
         for (const tree of trees ?? [verifyTree]) {
           const relative = 'openspec/changes/' + record.change;
@@ -989,11 +1055,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         }
         verifyTree = matching[0];
       }
-      const selected = record.change && verifyTree ? resolved(s, record, 'verify', verifyTree.cwd) : {};
-      if (selected.resource && !selected.read) fail(409, 'Ресурс verify изменился или недоступен');
-      if (record.verifyRequired && !selected.resource) {
-        const reason = record.verifyProcedure ? `Обязательная процедура /${record.verifyProcedure} недоступна` : 'Обязательная OpenSpec verify недоступна';
-        publish(s, { ...record, phase: 'blocked', missingResource: 'verify', reason });
+      const procedures = completionProcedures(s, record, verifyTree?.cwd);
+      const status = availability(record, procedures);
+      for (const stage of ['validate', 'verify']) {
+        if (!record[stage + 'Required'] || procedures.some(p => p.stage === stage)) continue;
+        const name = record[stage + 'Procedure'];
+        const reason = name ? 'Обязательная процедура /' + name + ' недоступна' : 'Обязательная OpenSpec ' + stage + ' недоступна';
+        publish(s, { ...record, ...status, phase: 'blocked', missingResource: stage, reason });
         fail(409, reason);
       }
       let compatibility;
@@ -1014,22 +1082,22 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         compatibility = { ...decision, cwd: owner[0].cwd, treesDigest: compatibilityTrees(trees), ...(comparisons?.length
           ? { comparisons: await contractFiles(comparisons, trees) } : { commandDigest: sha(command) }) };
       }
-      if (selected.resource && compatibility?.comparisons && path.relative(verifyTree.cwd, compatibility.cwd)) {
+      if (procedures.length && compatibility?.comparisons && path.relative(verifyTree.cwd, compatibility.cwd)) {
         fail(409, 'Проверка OpenSpec и сравнение контрактов должны относиться к одному ответственному дереву');
       }
       const configured = !nativeLead(s) && checkFor(s.workspaceId);
       const checkPolicy = configured ? sha(configured) : null;
-      const verification = { checkPolicy, goalDigest: sha(JSON.stringify(record.requirements)), id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees, resource: selected.resource ?? null,
-        resourceDigest: selected.read ? sha(selected.read.text) : null };
+      const pinned = procedures.map(pin);
+      const verification = { checkPolicy, goalDigest: sha(JSON.stringify(record.requirements)), id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees,
+        procedures: pinned, resource: pinned[0] ?? null };
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
-      publish(s, { ...record, phase: 'verifying', verification,
-        missingResource: record.change && !trees && !selected.resource ? 'verify' : undefined });
+      publish(s, { ...record, ...status, phase: 'verifying', reason: undefined, verification });
       const discovered = !configured && !nativeLead(s) && suggestCheck(s.cwd);
       const candidates = !configured && !nativeLead(s) ? (record.method?.checks ?? []).filter((check) => check.command) : [];
       return { id: verification.id, ...(discovered || candidates.length ? { suggestedChecks: {
         ...(discovered ? { project: discovered } : {}), candidates, execution: 'agent-permissions',
-      } } : {}), requirements: references(record).requirements, resource: selected.read ?? null, change: record.change,
-        candidate: verification.candidate, ...(compatibility ? { compatibility, trees } : {}), method: selected.resource ? 'installed' : compatibility?.comparisons ? 'compatibility' : 'checklist' };
+      } } : {}), requirements: references(record).requirements, ...status, procedures, resource: procedures[0] ?? null, change: record.change,
+        candidate: verification.candidate, ...(compatibility ? { compatibility, trees } : {}), method: procedures.length ? 'installed' : compatibility?.comparisons ? 'compatibility' : 'checklist' };
     },
     bindVerifier(s, id, verifier) {
       const record = current(s);
@@ -1042,19 +1110,24 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (record.phase !== 'verifying' || !attempt || attempt.id !== args.id || attempt.verifier !== actor.id ||
         actor.cwd !== attempt.candidate?.cwd || attempt.checking || attempt.stopped || !actor.mcpLease?.id ||
         args.phase !== 'completion') fail(409, 'Нужна точная процедура назначенной проверяющей попытки');
-      if (args.name !== attempt.resource?.name && !/^(?:opsx|openspec)[-:]/iu.test(args.name)) return this.skill(actor, args);
-      if (!attempt.resource || attempt.resource.kind === 'cli' || args.name !== attempt.resource.name) {
+      if (!/^(?:opsx|openspec)[-:]/iu.test(args.name)) return this.skill(actor, args);
+      const procedures = currentProcedures(s, record);
+      const live = procedures.find(p => p.name === args.name && p.kind !== 'cli');
+      if (!live) {
         fail(409, 'Нужна точная процедура назначенной проверяющей попытки');
       }
-      const live = resolved(s, record, 'verify').read;
-      if (!live || sha(live.text) !== attempt.resourceDigest || live.file !== attempt.resource.file || live.kind !== attempt.resource.kind) fail(409, 'Ресурс verify изменился');
       const procedure = { id: attempt.id, actor: actor.id, turn: actor.turnCount, lease: actor.mcpLease.id,
-        digest: attempt.resourceDigest, file: live.file, at: Date.now() };
-      const prior = attempt.procedure;
+        digest: sha(live.text), file: live.file, at: Date.now() };
+      const prior = attempt.deliveries?.[live.stage];
       if (!prior || prior.actor !== procedure.actor || prior.turn !== procedure.turn || prior.lease !== procedure.lease) {
-        publish(s, { ...record, verification: { ...attempt, procedure } });
+        publish(s, { ...record, verification: { ...attempt, deliveries: { ...attempt.deliveries, [live.stage]: procedure } } });
       }
-      return { found: true, ...live };
+      const next = procedures[procedures.indexOf(live) + 1];
+      const nextAction = live.stage === 'validate' && [
+        'Выполните валидацию для ' + record.change + '. Если точная команда не указана, запустите openspec validate ' + record.change + ' --strict.',
+        next && 'Затем загрузите через workflow_skill с phase="completion" и выполните ' + next.name,
+      ].filter(Boolean).join(' ');
+      return { found: true, ...live, ...(nextAction ? { nextAction } : {}) };
     },
     expect(s, args, actor = s) {
       const record = current(s);
@@ -1065,8 +1138,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if ((attempt.resource || contract) ? attempt.verifier !== actor.id || actor.cwd !== (contract ? attempt.compatibility.cwd : attempt.candidate?.cwd)
         : actor.id !== s.id) fail(403, 'Чужая проверка');
       if (specificationOnly(attempt, args.input)) fail(400, 'Чтение или валидация спецификации не подтверждает критерий реализации');
-      if (attempt.resource && attempt.resource.kind !== 'cli' &&
-        (attempt.procedure?.turn !== actor.turnCount || attempt.procedure?.lease !== actor.mcpLease?.id)) {
+      if (attempt.procedures?.some(({ stage, kind }) => kind !== 'cli' &&
+        (attempt.deliveries?.[stage]?.turn !== actor.turnCount || attempt.deliveries?.[stage]?.lease !== actor.mcpLease?.id))) {
         fail(409, 'Сначала прочитайте назначенную процедуру через workflow_skill');
       }
       const requirementKey = record.requirementKeys?.[args.requirementId];
@@ -1112,20 +1185,27 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       applyObservedResolutions(outcomes, record.issues, resolutions);
       const scope = verifyScope(s, record, verification, actor);
       let specificationValidation;
-      if (verification.resource) {
-        const live = resolved(s, record, 'verify').read;
-        if (!live || sha(live.text) !== verification.resourceDigest || live.file !== verification.resource.file || live.kind !== verification.resource.kind) {
-          const reason = 'Ресурс verify изменился';
-          publish(s, { ...record, phase: 'blocked', reason, verification: null });
-          fail(409, reason);
+      const validationObservations = new Set();
+      const procedures = currentProcedures(s, record);
+      for (const live of procedures) {
+        const bound = { ...verification, procedure: verification.deliveries?.[live.stage], resourceDigest: sha(live.text) };
+        let gate = installedVerificationOutcome(messages, bound, actor, live, record.change);
+        if (!gate.loaded) fail(409, 'Проверяющий не прочитал назначенную процедуру ' + live.name);
+        // Загрузка инструкции без наблюдаемого запуска не подтверждает валидацию.
+        if (live.stage === 'validate' && live.kind !== 'cli' && gate.passed &&
+            (!gate.outcomes.length || isOpenSpecValidate(live.text))) {
+          for (const item of gate.outcomes) validationObservations.add(item.observation);
+          outcomes.push(...gate.outcomes);
+          gate = installedVerificationOutcome(messages, bound, actor, { kind: 'cli', name: live.name }, record.change);
         }
-        const gate = installedVerificationOutcome(messages, verification, actor, live, record.change);
-        if (!gate.loaded) fail(409, 'Проверяющий не прочитал назначенную процедуру verify');
         outcomes.push(...gate.outcomes);
-        if (!gate.passed) return failure(s, record, verification, outcomes, actor, live.kind === 'cli'
+        if (!gate.passed) return failure(s, record, verification, outcomes, actor, live.stage === 'validate'
           ? 'Обязательная валидация спецификации OpenSpec не подтверждена'
           : 'Нет подтверждённого успешного выполнения обязательной процедуры verify', findings);
-        if (live.kind === 'cli') specificationValidation = gate.outcomes[0].observation;
+        if (live.stage === 'validate') {
+          for (const item of gate.outcomes) validationObservations.add(item.observation);
+          specificationValidation = gate.outcomes[0].observation;
+        }
       }
       const unbound = unboundNegativeResults(messages, verification, actor, outcomes);
       if (unbound.length) {
@@ -1158,8 +1238,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const ids = item.evidence ?? [];
         if (!Array.isArray(ids) || ids.some((ref) => typeof ref !== 'string')) fail(400, 'evidence: нужны ID наблюдений');
         const matched = outcomes.filter((entry) => entry.state === 'passed' && entry.requirementId === id && ids.includes(entry.observation) &&
-          !specificationOnly(verification, entry.input));
+          !validationObservations.has(entry.observation) && !specificationOnly(verification, entry.input));
         const supporting = outcomes.filter((entry) => entry.state === 'supporting' && entry.requirementId === id && ids.includes(entry.observation));
+        if ([...matched, ...supporting].some(entry => entry.warnings) && !item.note?.trim()) {
+          fail(409, 'В ответе есть предупреждения. Для ' + id + ' укажи в items[].note их влияние на требование. Если оно нарушено, исправь причину и проверь снова.');
+        }
         const reads = new Set();
         for (const pair of contract?.filter(({ requirementId }) => id === 'coverage:' + requirementId) ?? []) {
           for (const { file } of [pair.left, pair.right]) {
@@ -1242,7 +1325,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (result && !result.ok) return failure(s, record, verification, outcomes, actor, 'Настроенная проверка проекта не пройдена', findings);
       const issues = updateVerificationIssues(record.issues, outcomes, scope);
       if (openVerificationIssues({ issues }).length) return failure(s, record, verification, outcomes, actor, 'Для открытых замечаний нужна сопоставленная проверка после исправления', findings);
-      const trust = specificationValidation ? 'spec-validation-and-observed-tools' : verification.resource ? 'observed-verify' : verification.compatibility ? 'compatibility-check' : result ? 'local-check' : nativeLead(s) ? 'accepted-results' : 'observed-tools';
+      const trust = procedures.some(p => p.stage === 'verify') ? 'observed-verify' : specificationValidation ? 'spec-validation-and-observed-tools' : verification.compatibility ? 'compatibility-check' : result ? 'local-check' : nativeLead(s) ? 'accepted-results' : 'observed-tools';
       publish(s, { ...record, phase: 'verified', reason: undefined, issues, repair: null, lastVerification: { ...scope, outcome: 'passed' },
         verification: { ...verification, passed: true, trust, evidenceVersion: 1, items: evidence,
           ...(result && planNodeFor(s)?.integration?.outcome && { integrationCheck: {
@@ -1301,11 +1384,12 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (v(s) === record) publish(s, { ...record, phase: 'blocked', reason, previousVerification: previousVerification(record), verification: null });
         fail(409, reason);
       }
-      if (record.verifyRequired || record.verification.resource) {
+      if (record.change || record.verifyRequired || record.validateRequired || record.verification.resource) {
         const proof = record.verification;
-        const current = resolved(s, record, 'verify').read;
-        if (proof.openspecProof !== 1 || !current || current.kind !== proof.resource?.kind || current.file !== proof.resource.file ||
-          sha(current.text) !== proof.resourceDigest || (current.kind === 'cli' && !proof.specificationValidation)) {
+        const procedures = currentProcedures(s, record);
+        if ((proof.resource && (proof.openspecProof !== 1 || !procedures.length)) ||
+            (record.verifyRequired && !procedures.some(p => p.stage === 'verify')) ||
+            ((record.validateRequired || procedures.some(p => p.stage === 'validate')) && !proof.specificationValidation)) {
           const reason = 'Обязательная проверка OpenSpec изменилась или требует повторного подтверждения';
           if (v(s) === record) publish(s, { ...record, phase: 'blocked', reason, previousVerification: previousVerification(record), verification: null });
           fail(409, reason);

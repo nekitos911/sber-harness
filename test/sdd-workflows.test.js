@@ -22,7 +22,7 @@ function setup(t) {
     discoverSddWorkflows({ cwd, homeDir, agentCfg: { launcher: 'gigacode' }, ...overrides }).resources };
 }
 
-const empty = { explore: null, propose: null, update: null, continue: null, apply: null, verify: null };
+const empty = { explore: null, propose: null, update: null, continue: null, apply: null, validate: null, verify: null };
 
 test('stage advice reads only a requested skill from this project or the configured profile', (t) => {
   const { cwd, homeDir, write } = setup(t);
@@ -56,6 +56,9 @@ test('each stage resolves its own resource, with a namespace only for a matching
   const propose = write(homeDir, '.gigacode/commands/opsx/propose.md', 'Propose');
   const update = write(homeDir, '.agents/skills/openspec-update-change/SKILL.md', 'Update');
   const apply = write(homeDir, '.gigacode/commands/opsx-apply.toml', 'Apply');
+  const validate = write(cwd, '.gigacode/commands/opsx-validate.md', 'Validate');
+  const nested = write(homeDir, '.gigacode/commands/opsx/validate.md', 'Named');
+  assert.equal(discover({ validateName: 'opsx:validate' }).validate.file, nested);
   const verify = write(homeDir, '.gigacode/skills/openspec-verify-change/SKILL.md', 'Verify');
   write(homeDir, '.gigacode/commands/unrelated/explore.md');
   const result = discover();
@@ -65,6 +68,7 @@ test('each stage resolves its own resource, with a namespace only for a matching
     update: { kind: 'skill', name: 'openspec-update-change', file: update },
     continue: null,
     apply: { kind: 'command', name: 'opsx-apply', file: apply },
+    validate: { kind: 'command', name: 'opsx-validate', file: validate },
     verify: { kind: 'skill', name: 'openspec-verify-change', file: verify },
   });
   assert.deepEqual(readSddWorkflow(result.explore), {

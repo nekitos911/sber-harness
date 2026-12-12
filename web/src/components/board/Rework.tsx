@@ -70,7 +70,7 @@ function NotesPopover({ anchor, open, onClose, label, draftKey, placeholder, req
   const busy = !!job && !job.error
   const edit = (v: string) => { setNotes(v); saveDraft(draftKey, v || null) }
   const go = async () => {
-    if (busy || (required && !notes.trim())) return
+    if (job || (required && !notes.trim())) return
     const ok = await runAction(actionKey, primary.label, (id) => primary.run(notes.trim(), id), { confirmOutcome: true })
     if (ok) { saveDraft(draftKey, null); setNotes(''); onClose() }
   }
@@ -88,6 +88,7 @@ function NotesPopover({ anchor, open, onClose, label, draftKey, placeholder, req
       <div className="notes-actions">
         <Button variant="primary" size="sm" icon={primary.icon} busy={busy} disabled={!!job?.error || required && !notes.trim()} onClick={() => void go()} tip={sendKey}>{busy ? job.step || "Выполняем…" : primary.label}</Button>
         {!job && extra}
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => { onClose(); anchor.current?.focus() }}>Закрыть</Button>
       </div>
     </Popover>
   )

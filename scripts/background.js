@@ -4,16 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CODE_ROOT, loadConfig } from '../server/config.js';
+import { CODE_ROOT } from '../server/config.js';
+import { desktopConfig } from './desktop-config.js';
 import { localOrigin, runtimeProof } from '../server/runtime-control.js';
 import { samePath } from '../server/workspace-paths.js';
 
-export async function inspectRuntime(dataDir) {
-  let record;
-  try { record = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8')); }
+function readRecord(dataDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return null; throw error; }
+}
+
+export async function inspectRuntime(dataDir) {
+  const record = readRecord(dataDir);
   if (!localOrigin(record?.url) || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
   const challenge = randomBytes(16).toString('hex');
   let health;
@@ -40,7 +44,10 @@ export async function ensureRuntime({ dataDir, root = CODE_ROOT, node = process.
     fs.mkdirSync(dataDir, { recursive: true });
     const output = fs.openSync(path.join(dataDir, 'harness.log'), 'a');
     try {
-      child = spawn(node, [path.join(root, 'server', 'index.js'), '--data-dir', dataDir, ...argv], {
+      const args = argv.slice();
+      const at = args.indexOf('--data-dir');
+      if (at >= 0) args.splice(at, 2);
+      child = spawn(node, [path.join(root, 'server', 'index.js'), '--data-dir', dataDir, ...args], {
         cwd: root, detached: true, windowsHide: true, stdio: ['ignore', output, output], env,
       });
       child.once('error', error => { spawnError = error; });
@@ -52,15 +59,18 @@ export async function ensureRuntime({ dataDir, root = CODE_ROOT, node = process.
     if (spawnError) throw spawnError;
     const runtime = await inspectRuntime(dataDir);
     if (runtime?.ready) return runtime;
-    if (child?.exitCode != null && !runtime && !fs.existsSync(path.join(dataDir, '.store-writer'))) break;
+    if ((child?.exitCode != null || child?.signalCode) && !runtime && !fs.existsSync(path.join(dataDir, '.store-writer'))) break;
     await sleep(200);
   }
   throw new Error('Не удалось запустить Harness. Журнал: ' + path.join(dataDir, 'harness.log'));
 }
 
 async function main([command = 'status', ...argv]) {
-  const at = argv.indexOf('--data-dir');
-  const dataDir = at >= 0 ? path.resolve(argv[at + 1]) : loadConfig().dataDir;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--data-dir' || argv[i] === '--port') i++;
+    else if (!['--demo', '--dev'].includes(argv[i])) throw new Error('Неизвестный аргумент: ' + argv[i]);
+  }
+  const { dataDir } = desktopConfig(CODE_ROOT, argv, process.env, process.cwd());
   if (command === 'start') {
     const runtime = await ensureRuntime({ dataDir, argv });
     console.log(`Работает: ${runtime.url} (pid ${runtime.pid})`);
@@ -77,12 +87,13 @@ async function main([command = 'status', ...argv]) {
   if (!response.ok) throw new Error((await response.json()).error || 'Остановка отклонена');
   for (let i = 0; i < 80; i++) {
     await sleep(250);
-    const current = await inspectRuntime(dataDir);
-    if (!current || current.instanceId !== runtime.instanceId) { console.log('Остановлен.'); return; }
+    // The listener closes before the store. Wait for the owner's final cleanup, not a health timeout.
+    const current = readRecord(dataDir);
+    if (!current || current.pid !== runtime.pid || current.url !== runtime.url) { console.log('Остановлен.'); return; }
   }
   throw new Error('Остановка ещё не завершена.');
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && samePath(fs.realpathSync(process.argv[1]), fileURLToPath(import.meta.url))) {
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

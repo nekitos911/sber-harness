@@ -169,3 +169,15 @@ test('an accepted dependency with an unreleased execution lease does not consume
   assert.equal(reader.state, 'running');
   assert.deepEqual(starts, ['writer', 'reader']);
 });
+
+test('acceptance requires a separate result for each requested artifact on the same tool', async () => {
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true, launch: () => 'worker' });
+  const requiredMcp = ['one.yml', 'two.yml'].map(artifactPath => ({ server: 'api', tool: 'validate', artifactPath }));
+  const plan = scheduler.submit('owner', [{ ...makeNode('a'), requiredMcp }]);
+  await scheduler.drain();
+  const [{ attemptId, sessionId }] = plan.nodes;
+  const facts = requiredMcp.map((req, i) => ({ ...req, state: 'passed', observation: 'msg' + i, attemptId }));
+  const accept = rows => scheduler.settle({ planId: plan.id, nodeId: 'a', attemptId, sessionId, outcome: 'accepted', evidence: { requiredMcp: rows } });
+  assert.throws(() => accept([facts[0]]), { status: 409 });
+  assert.equal(accept(facts).state, 'accepted');
+});

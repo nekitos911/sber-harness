@@ -2127,9 +2127,19 @@ Harness проверяет upstream/ahead для push и открытый PR в 
 внешний результат требует сверки перед повтором. Проверки в `test/work-routing.test.js`,
 `test/work-integration.test.js`, `test/delegation-liveness.test.js` и `test/mcp-reconnect.test.js`.
 
+## Исполнение и интерфейс
+
+Маршруты регистрирует server/index.js. Обработчики файлов, Git, истории, PR, задач, передачи поручений, рабочих пространств и сессий собраны в отдельных модулях server/*-routes.js. Выбор папки, расчёт контекста и управление терминалами вынесены в session-placement.js, session-context.js и session-terminals.js. Оркестрация подключает модули orchestration-*.js и validation-evidence.js.
+
+- При статусе executionQueued UI использует executionBudget.waitReasons по ID чата. Причины включают paused, slot, memory, provider и build. Снятие общей паузы сверяет instanceId локального Runtime. Устаревший запрос на возврат места не вытесняет следующий ход.
+- Автоматический выбор уровня координатора использует уже загруженный каталог и доступные назначения fast, explore, strong и senior. Явная модель имеет приоритет. Отсутствие назначений не отменяет модель самого CLI для пользовательского чата. Правила допуска исполнителей проверяются отдельно.
+- При обнаружении предупреждений в обязательном MCP-ответе квитанция и факт могут содержать warnings=true. Для worker_done со статусом done в этом случае требуется warningReview с объяснением влияния предупреждения. Этот текст не заменяет проверку expect, попытки и артефакта. В workflow_verify и workflow_verify_report влияние предупреждения указывается в items[].note. Поддерживающий HTTP-статус сам по себе не доказывает выполнение критерия.
+- workflow_prepare учитывает validateRequired и validateProcedure наряду с verifyRequired и verifyProcedure. Доступные процедуры проверяются в рамках одного снимка. В представлении nativeWorkflow возможны warning и missingResource со значением validate или verify.
+- Настройки интерфейса sharedPanel и motion сохраняются локально. Electron принимает remember в desktop:close-response. Изменение desktop-preferences.json происходит по подтверждённому действию последнего окна. Отмена выбора не записывает предпочтение.
+
 ## Подсказка продолжения ACP
 
-После `end_turn` GigaCode может прислать `qwen/notify/session/prompt-suggestion`. Харнесс принимает
+После `end_turn`, включая первый интерактивный ход, GigaCode может прислать `qwen/notify/session/prompt-suggestion`. Харнесс принимает
 поддерживаемую форму только для активного сеанса и недавно завершённого хода. Поздние, повторные и
 несогласованные события отбрасываются. Подсказка показывается рядом с пустым полем ввода. Принятие
 копирует текст в черновик, отправка остаётся отдельным действием.

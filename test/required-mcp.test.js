@@ -129,7 +129,7 @@ test('direct ACP worker reports an HTTP 200 negative verdict, then accepts a pos
   t.after(async () => { await h.close(); rmrf(root); });
   const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
-  for (const [mode, status] of [['negative', 409], ['missing', 409], ['positive', 200]]) {
+  for (const [mode, status] of [['negative', 409], ['missing', 409], ['positive', 200], ['warning', 409]]) {
     const launched = await tool(owner, 'worker_start', { spec: '#mcp-' + mode, agent: 'fixtureAcp', requiredMcp: expected });
     assert.equal(launched.status, 200, JSON.stringify(launched.body));
     const sid = launched.body.id;
@@ -137,7 +137,11 @@ test('direct ACP worker reports an HTTP 200 negative verdict, then accepts a pos
       m.tool?.mcpReceipt?.call === 'mcp__fixture__validate'), { what: 'bound ACP proof' });
     const report = await tool(sid, 'worker_done', { status: 'done', summary: 'Validation succeeded.' });
     assert.equal(report.status, status, JSON.stringify(report.body));
-    if (status === 409) assert.match(report.body.error, mode === 'missing' ? /unknown/ : /failed/);
+    if (mode === 'warning') {
+      assert.match(report.body.error, /warningReview/);
+      const reviewed = await tool(sid, 'worker_done', { status: 'done', summary: 'Checked.', warningReview: 'Deprecation does not affect the required version.' });
+      assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+    } else if (status === 409) assert.match(report.body.error, mode === 'missing' ? /unknown/ : /failed/);
   }
 });
 

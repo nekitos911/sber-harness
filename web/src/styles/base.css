@@ -200,38 +200,52 @@ kbd {
 /* ---------- dialog ---------- */
 
 .dialog {
-  width: min(480px, calc(100vw - 32px)); padding: 0;
+  width: min(480px, calc(100vw - 32px)); padding: 0; max-height: calc(100dvh - 32px);
+  overscroll-behavior: contain; scroll-padding-block: 16px;
   border: 0; border-radius: var(--r-3);
   background: var(--deck); color: var(--ink); box-shadow: var(--shadow-pop);
 }
 .dialog::backdrop { background: var(--scrim); }
 .dialog[open] { animation: dialog-in 180ms var(--ease-out); }
 @keyframes dialog-in { from { opacity: 0; transform: scale(0.97); } }
-.dialog form { display: grid; gap: 14px; padding: 18px 20px 20px; }
+.dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 18px 20px 16px; }
 .dialog-fields { display: contents; }
-.dialog h2 { font-size: var(--fs-lg); font-weight: 600; }
-.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-.dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.dialog .field { grid-template-columns: minmax(0, 1fr); }
+.dialog :is(.field-hint, .field-error, .disclosure-toggle) { overflow-wrap: anywhere; }
+.dialog h2 { font-size: var(--fs-xl); line-height: 1.3; font-weight: 600; letter-spacing: -.015em; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--rule-soft); padding-top: 14px; }
+.dialog-actions .btn { max-width: 100%; height: auto; min-height: var(--h-ctl-lg); white-space: normal; overflow-wrap: anywhere; }
+.dialog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 480px) {
+  .dialog form { padding: 14px; gap: 12px; }
+  .dialog-grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* ---------- toasts ---------- */
 
 .toasts {
   position: fixed; top: 44px; left: 50%; transform: translateX(-50%); z-index: 50;
   pointer-events: none;
-  display: grid; gap: 8px; width: min(380px, calc(100vw - 32px));
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: min(424px, 100vw);
+  max-height: calc(100dvh - 44px); padding: 12px 16px 24px; overflow-y: auto; overscroll-behavior: contain;
 }
 .toast {
   pointer-events: auto;
-  display: flex; align-items: flex-start; gap: 10px; padding: 9px 8px 9px 12px;
-  border-radius: var(--r-2); background: var(--deck-2); box-shadow: var(--shadow-pop);
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px 10px;
+  padding: 10px 9px 10px 13px; font-size: var(--fs-md);
+  border-radius: var(--r-3); background: var(--deck); box-shadow: var(--shadow-pop);
   transition: opacity var(--t-base) var(--ease-out), transform var(--t-base) var(--ease-out);
   @starting-style { opacity: 0; transform: translateY(8px); }
 }
 .toast[data-leaving] { opacity: 0; transform: translateY(4px); transition-duration: 140ms; transition-timing-function: var(--ease-in); pointer-events: none; }
-.toast-icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--ink-3); }
+.toast-icon { width: 16px; height: 16px; margin-top: 4px; color: var(--signal); }
 .toast[data-tone="error"] .toast-icon { color: var(--lamp-fail); }
 .toast[data-tone="ok"] .toast-icon { color: var(--lamp-done); }
-.toast p { flex: 1; min-width: 0; overflow-wrap: anywhere; padding-top: 1px; }
+.toast p { min-width: 0; overflow-wrap: anywhere; padding-block: 2px; }
+.toast a { font-weight: 500; text-decoration: underline; text-underline-offset: 2px; }
+.toast-job strong { display: block; font-weight: 600; }
+.toast-job .btn { grid-column: 2 / -1; justify-self: start; }
+.toast .icon-btn { width: 24px; height: 24px; }
 
 /* ---------- loading skeleton ---------- */
 
@@ -272,10 +286,11 @@ kbd {
 @keyframes pop-in { from { opacity: 0; transform: scale(0.97); } }
 
 /* Keep small progress indicators slow while larger surfaces use fades. */
-@media (prefers-reduced-motion: reduce) {
+:root[data-motion="economy"] {
   .btn:active:not(:disabled), .icon-btn:active:not(:disabled), .composer-send:active:not(:disabled) { transform: none; }
-  .spinner { animation-duration: 2.4s; animation-timing-function: linear; }
-  .st[data-s="running"] { animation-duration: 2.4s; } /* a slow turn still says «working»; starting keeps its opacity pulse */
+  .spinner, .run-ring, .st[data-s="running"], .nav-dot[data-k="run"]::before, .tree-row .st[data-s="running"] {
+    animation: spin 1.6s steps(16, end) infinite;
+  }
   .dialog[open], .auth-card, [data-enter] { animation-name: fade-in !important; }
   .toast, .toast[data-leaving] { transform: none; transition-property: opacity; }
   .collapse { transition: none; }

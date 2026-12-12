@@ -468,7 +468,7 @@ test('missing mandatory OpenSpec verify is blocked after review without launchin
   const s = await setup(t);
   const id = (await s.open('Реализуй по SDD openspec/changes/chosen/tasks.md.')).body.id;
   await s.prompt(id);
-  const prepared = await s.tool(id, 'workflow_prepare', { sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }], criteria: ['TTL kept'] });
+  const prepared = await s.tool(id, 'workflow_prepare', { sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }], criteria: ['TTL kept'], verifyRequired: true });
   assert.equal(prepared.status, 200);
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nChose safe TTL\n');
   assert.equal((await s.tool(id, 'workflow_begin_verify', {})).body.phase, 'reviewing');
@@ -491,6 +491,7 @@ test('явно обязательная OpenSpec verify не заменяетс�
   const fields = { sources: [{ kind: 'sdd', path: 'sa.md' }], criteria: ['Keep TTL'], verifyRequired: true };
   const unknown = await s.tool(id, 'workflow_prepare', fields);
   assert.equal(unknown.body.needsChange, true);
+  assert.equal((await s.tool(id, 'workflow_prepare', { ...fields, verifyRequired: false })).body.needsChange, true);
   assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
   assert.equal((await s.tool(id, 'worker_done', { status: 'done', summary: 'Checklist only' })).status, 409);
   assert.equal((await s.tool(id, 'workflow_prepare', { ...fields, change: 'missing' })).status, 409);
@@ -736,8 +737,9 @@ test('an independent OpenSpec verifier routes a semantic failure to the concrete
   const gate = async () => {
     assert.equal((await tool('workflow_begin_verify', {})).body.phase, 'reviewing');
     const task = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.state === 'reviewing' && task.review.reviewerSessionId));
-    const { reviewerSessionId, attempt } = task.review;
+    const { reviewerSessionId, attempt, reviewerTurn } = task.review;
     await s.prompt(reviewerSessionId);
+    await waitFor(async () => (await s.session(reviewerSessionId)).turnCount >= reviewerTurn);
     const approved = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], summary: 'Reviewed', criteria: ids, reviewAttempt: attempt });
     assert.equal(approved.body.verificationPending, true, JSON.stringify(approved.body));
     const prepared = (await tool('workflow_begin_verify', {})).body;
@@ -849,14 +851,45 @@ async function reviewedChange(s, { cli = false, verifyProcedure, namedInRequest 
   return { id, ids, tool };
 }
 
-test('именованная OPSX процедура не заменяется доступной CLI-валидацией', async (t) => {
+test('без OPSX после ревью проверяются критерии, предупреждение сохраняется до завершения', async t => {
+  const s = await setup(t);
+  await s.enableCheck();
+  const { id, ids, tool } = await reviewedChange(s);
+  const begin = await tool('workflow_begin_verify', {});
+  assert.equal(begin.body.method, 'checklist', JSON.stringify(begin.body));
+  assert.match(begin.body.warning, /validate, verify/);
+  const report = items => tool('workflow_verify', { id: begin.body.id, outcome: 'passed', items });
+  assert.equal((await report(ids.map(id => ({ id })))).status, 409);
+  const result = await report(ids.map(id => ({ id, projectCheck: true })));
+  assert.equal(result.body.trust, 'local-check', JSON.stringify(result.body));
+  assert.equal(result.body.specificationValidation, undefined);
+  const done = await tool('worker_done', { status: 'done', summary: 'Проверено локально' });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal((await s.session(id)).nativeWorkflow.warning, begin.body.warning);
+});
+
+for (const stage of ['verify', 'validate']) test('именованная OPSX процедура не заменяется доступной CLI-валидацией: ' + stage, async (t) => {
   const s = await setup(t, { cli: true });
-  const { id, tool } = await reviewedChange(s, { cli: true, namedInRequest: 'opsx:verify' });
+  const { id, tool } = await reviewedChange(s, { cli: true, namedInRequest: 'opsx:' + stage });
   const result = await tool('workflow_begin_verify', {});
   assert.equal(result.status, 409);
-  assert.match(result.body.error, /Обязательная процедура \/opsx:verify недоступна/);
+  assert.equal(result.body.error, 'Обязательная процедура /opsx:' + stage + ' недоступна');
   assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
   assert.ok(!(await s.state()).sessions.some((session) => session.workflowVerifier?.owner === id));
+});
+
+test('загрузка opsx-validate без исполнения не подтверждает валидацию', async t => {
+  const s = await setup(t, { verificationMode: 'read-only' });
+  fs.writeFileSync(path.join(s.commands, 'opsx-validate.md'), 'openspec validate chosen --strict');
+  const { id, ids, tool } = await reviewedChange(s);
+  const verify = (await tool('workflow_begin_verify', {})).body;
+  const verifier = verify.verifierSessionId;
+  await s.prompt(verifier);
+  assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'opsx-validate' })).status, 200);
+  const result = await s.tool(verifier, 'workflow_verify_report', { id: verify.id, outcome: 'passed', findings: [],
+    items: ids.map(id => ({ id, evidence: [] })) });
+  assert.equal(result.body.outcome, 'unknown', JSON.stringify(result.body));
+  assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
 });
 
 test('успешная валидация спецификации не подтверждает именованную установленную проверку', async (t) => {
@@ -876,15 +909,24 @@ test('успешная валидация спецификации не подт
   assert.equal((await s.session(id)).nativeWorkflow.phase, 'blocked');
 });
 
-for (const mode of ['read-only', 'cli-only']) test('подтверждены отдельные критерии реализации: ' + mode, async (t) => {
+for (const mode of ['read-only', 'cli-only', 'validate', 'both']) test('подтверждены отдельные критерии реализации: ' + mode, async (t) => {
   const cli = mode === 'cli-only';
-  const s = await setup(t, { cli, installed: !cli, verificationMode: mode });
+  const installed = mode === 'read-only' || mode === 'both';
+  const validate = mode === 'validate' || mode === 'both';
+  const s = await setup(t, { cli, installed, verificationMode: validate ? 'cli-only' : mode });
+  if (validate) fs.writeFileSync(path.join(s.commands, 'opsx-validate.md'), 'openspec validate chosen --strict');
+  if (mode === 'both') fs.writeFileSync(path.join(s.commands, 'opsx-verify.md'), 'Compare implementation with change criteria');
   const { id, ids, tool } = await reviewedChange(s, { cli });
   const prepared = await tool('workflow_begin_verify', {});
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   const { id: attempt, verifierSessionId: verifier } = prepared.body;
   await s.prompt(verifier);
-  if (!cli) {
+  if (validate) {
+    const skill = await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'opsx-validate' });
+    assert.equal(skill.status, 200, JSON.stringify(skill.body));
+    if (installed) assert.match(skill.body.nextAction, /opsx-verify/);
+  }
+  if (installed) {
     assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'openspec-verify-change' })).status, 409);
     assert.equal((await s.tool(verifier, 'workflow_skill', { phase: 'completion', name: 'opsx-verify' })).status, 200);
   }
@@ -903,22 +945,22 @@ for (const mode of ['read-only', 'cli-only']) test('подтверждены о�
     const all = await s.messages(verifier);
     const code = all.find((m) => m.tool?.name === 'read_file' && m.tool.status === 'ok');
     const spec = all.find((m) => m.tool?.input?.command === 'openspec validate chosen --strict' && m.tool.status === 'ok');
-    return code && (!cli || spec) && { code, spec };
+    return code && (!(cli || validate) || spec) && { code, spec };
   });
   const report = (observation) => s.tool(verifier, 'workflow_verify_report', { id: attempt, outcome: 'passed', findings: [],
     items: ids.map((requirementId) => ({ id: requirementId, evidence: [observation] })) });
-  if (cli) assert.equal((await report(observations.spec.id)).status, 409);
+  if (cli || validate) assert.equal((await report(observations.spec.id)).status, 409);
   const result = await report(observations.code.id);
   fs.writeFileSync(path.join(s.gate, verifier + '.done'), 'reported');
   assert.equal(result.status, 200, JSON.stringify(result.body));
-  assert.equal(result.body.trust, cli ? 'spec-validation-and-observed-tools' : 'observed-verify');
-  if (cli) {
-    assert.equal(result.body.specificationValidation, observations.spec.id);
+  assert.equal(result.body.trust, installed ? 'observed-verify' : 'spec-validation-and-observed-tools');
+  if (cli || validate) assert.equal(result.body.specificationValidation, observations.spec.id);
+  if (!installed) {
     const done = await s.tool(id, 'worker_done', { status: 'done', summary: 'Ценность реализации подтверждена' });
     assert.equal(done.status, 200, JSON.stringify(done.body));
     assert.equal(done.body.verification, 'spec-validation-and-observed-tools');
   } else {
-    fs.appendFileSync(path.join(s.commands, 'opsx-verify.md'), '\nChanged after verification\n');
+    fs.appendFileSync(path.join(s.commands, validate ? 'opsx-validate.md' : 'opsx-verify.md'), '\nChanged after verification\n');
     const stale = await s.tool(id, 'worker_done', { status: 'done', summary: 'Stale methodology' });
     assert.equal(stale.status, 409);
     assert.match(stale.body.error, /Обязательная проверка OpenSpec изменилась/);

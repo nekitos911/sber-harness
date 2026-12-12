@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 
 import { HomeView } from './views/HomeView'
 import { useCompact, useRail } from './lib/useMedia'
 import { RotateCw, WifiOff } from 'lucide-react'
-import { canNavigate, getState, navigate, setState, tabDomId, tabKey, useStore, wtKey, type Screen, type Tab } from './store'
+import { desktopPanel, canNavigate, getState, navigate, setState, tabDomId, tabKey, useStore, wtKey, type Screen, type Tab } from './store'
 import { requestCloseTabs } from './lib/sessionActions'
 import { reconnectNow } from './ws'
 import { TopBar } from './components/TopBar'
@@ -20,7 +20,6 @@ import { FindBar } from './components/chat/FindBar'
 import { AgentsView } from './views/AgentsView'
 import { InboxView } from './views/InboxView'
 import { PrsView } from './views/PrsView'
-import { SettingsView } from './views/SettingsView'
 import { SetupView } from './views/SetupView'
 import { TabVisible } from './lib/live'
 import { ChatView } from './views/ChatView'
@@ -35,6 +34,7 @@ import { modKey } from './lib/keys'
 const MUTATING = '.btn-primary, .composer-send, [data-mutates]'
 
 // Heavy editors load on first use.
+const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })))
 const TerminalView = lazy(() => import('./views/TerminalView'))
 const BoardView = lazy(() => import('./views/BoardView').then((m) => ({ default: m.BoardView })))
 const FileView = lazy(() => import('./views/FileView'))
@@ -42,7 +42,7 @@ const FileView = lazy(() => import('./views/FileView'))
 export function App() {
   const sidebar = useStore((s) => s.sidebar)
   const width = useStore((s) => s.sidebarWidth)
-  const panel = useStore((s) => s.panel)
+  const panel = useStore(desktopPanel)
   const sbOverlay = useStore((s) => s.sbOverlay)
   const panelOverlay = useStore((s) => s.panelOverlay)
   const compact = useCompact()
@@ -198,7 +198,7 @@ function ScreenContent({ screen }: { screen: Screen }) {
     case 'agents': return <AgentsView />
     case 'prs': return <PrsView />
     case 'inbox': return <InboxView />
-    case 'settings': return <SettingsView />
+    case 'settings': return <Suspense fallback={<Loading label="Настройки…" />}><SettingsView /></Suspense>
     case 'setup': return <div className="home-view"><div className="home-col"><SetupView /></div></div>
   }
 }

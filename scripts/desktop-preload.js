@@ -27,7 +27,7 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
     ipcRenderer.on('desktop:close-prompt', listener);
     return () => ipcRenderer.removeListener('desktop:close-prompt', listener);
   },
-  closeResponse: (id, action) => ipcRenderer.invoke('desktop:close-response', { id, action }),
+  closeResponse: (id, action, remember = false) => ipcRenderer.invoke('desktop:close-response', { id, action, remember }),
   onDestination: (callback) => {
     const read = () => ipcRenderer.invoke('desktop:destination').then(target => { if (target) callback(target); }).catch(() => {});
     ipcRenderer.on('desktop:navigate', read);

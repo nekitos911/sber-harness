@@ -123,7 +123,7 @@ export function MinePrs() {
           <Menu anchor={filtersRef} open={filtersOpen} onClose={() => setFiltersOpen(false)} items={filterItems} label="Фильтр пулл-реквестов" />
           <div className="search prs-search">
             <Search aria-hidden />
-            <input className="input" type="search" placeholder="Название, #номер, ветка, автор, задача" aria-label="Поиск PR" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <input className="input" type="search" placeholder="Поиск PR" data-tip="Название, номер, ветка, автор или задача" aria-label="Поиск PR" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
         </div>
       )}
@@ -151,15 +151,17 @@ export function MinePrs() {
             <div className="empty">
               <GitPullRequest className="empty-icon" aria-hidden />
               <h2>{NONE[state]}</h2>
-              <p>{whose} появятся здесь.</p>
+              {filtersOn && (scope !== 'all' || state !== 'all') ?
+                <Button size="sm" onClick={() => { setScope('all'); setPrState('all'); setQuery(''); setFilters(NO_PR_FILTERS) }}>Показать все PR</Button>
+                : <p>{whose} появятся здесь.</p>}
             </div>
           )}
           {all.length > 0 && rows.length === 0 && (
             <div className="empty">
               <Search className="empty-icon" aria-hidden />
               <h2>Ничего не найдено</h2>
-              <p>Ни один из {all.length} PR не подходит под поиск и фильтры.</p>
-              <Button onClick={() => { setQuery(''); setFilters(NO_PR_FILTERS) }}>Сбросить</Button>
+              <p>Попробуйте другой запрос или снимите фильтры.</p>
+              <Button onClick={() => { setQuery(''); setFilters(NO_PR_FILTERS) }}>Сбросить фильтры</Button>
             </div>
           )}
           {rows.length > 0 && (

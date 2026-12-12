@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import { Popover } from './Popover'
-import { useListNav } from './listNav'
+import { useActiveRow, useListNav } from './listNav'
 
 /**
  * Free-text input with a suggestion list (replaces <datalist>, which renders as a native dropdown):
@@ -31,14 +31,19 @@ export function SuggestInput({ value, onChange, suggestions, label, placeholder,
     input.current?.focus()
   }
   const nav = useListNav(shown, () => false, pick, -1)
+  const expanded = open && shown.length > 0
+  useActiveRow(id, expanded ? nav.active : -1)
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (e.key === 'Tab') { setOpen(false); return }
     if (e.key === 'Enter') {
       if (open && nav.active >= 0 && nav.active < shown.length) { e.preventDefault(); pick(nav.active); return }
       if (onEnter) { e.preventDefault(); onEnter(value); setOpen(false) }
       return
     }
-    if (e.key === 'ArrowDown' && !open) { setOpen(true); return }
-    if (open) nav.onKeyDown(e, { typeahead: false })
+    if (!shown.length || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return
+    setOpen(true)
+    nav.onKeyDown(e, { typeahead: false })
   }
   return (
     <>
@@ -48,9 +53,9 @@ export function SuggestInput({ value, onChange, suggestions, label, placeholder,
         role="combobox"
         aria-label={label}
         aria-autocomplete="list"
-        aria-expanded={open && shown.length > 0}
-        aria-controls={id}
-        aria-activedescendant={open && nav.active >= 0 ? `${id}-${nav.active}` : undefined}
+        aria-expanded={expanded}
+        aria-controls={expanded ? id : undefined}
+        aria-activedescendant={expanded && nav.active >= 0 ? `${id}-${nav.active}` : undefined}
         placeholder={placeholder}
         autoFocus={autoFocus}
         value={value}
@@ -58,7 +63,7 @@ export function SuggestInput({ value, onChange, suggestions, label, placeholder,
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
       />
-      <Popover anchor={input} open={open && shown.length > 0} onClose={() => setOpen(false)} matchWidth role="presentation" initialFocus={input}>
+      <Popover anchor={input} open={expanded} onClose={() => { setOpen(false); nav.setActive(-1) }} matchWidth role="presentation" initialFocus={input}>
         <div className="listbox" role="listbox" id={id} aria-label={label}>
           {shown.map((s, i) => (
             <div
@@ -66,7 +71,7 @@ export function SuggestInput({ value, onChange, suggestions, label, placeholder,
               id={`${id}-${i}`}
               role="option"
               aria-selected={i === nav.active}
-              className="option"
+              className="option" data-tip={s} data-tip-trunc
               data-active={i === nav.active || undefined}
               onPointerMove={() => { if (nav.active !== i) nav.setActive(i) }}
               onPointerDown={(e) => e.preventDefault()} // keep focus in the input

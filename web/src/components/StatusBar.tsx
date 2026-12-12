@@ -6,6 +6,7 @@ import { runAction } from '../lib/jobs'
 import { Button, Popover } from './ui'
 import { WorkflowTools } from './WorkflowTools'
 import { ResourceMonitor } from './ResourceMonitor'
+import { TokenUsage } from './TokenUsage'
 
 type Role = 'tasks' | 'pr'
 interface McpServer { name: string; enabled: boolean; ok: boolean | null; checked?: boolean; roles?: Role[] }
@@ -103,6 +104,7 @@ export function StatusBar() {
       {version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
       <WorkflowTools />
       <ResourceMonitor />
+      <TokenUsage />
       <button ref={mcpBtn} type="button" className="sb-mcp" data-bad={needsCheck || undefined}
         aria-expanded={open} aria-haspopup="dialog" data-tip="Подключения приложения для задач и PR" onClick={() => setOpen(!open)}>
         {needsCheck && <TriangleAlert className="sb-service-warning" aria-hidden />}

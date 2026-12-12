@@ -44,11 +44,12 @@ function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Sessio
   const target = attention ?? owner ?? session
   return (
     <div className="task-row" role="row" data-child={t.parentId ? true : undefined} data-status={t.status}>
-      <span role="cell" className="mono task-row-key">{t.parentId ? t.externalId ?? t.id : taskKey(t, byId)}</span>
+      <span role="cell" className="mono task-row-key" data-tip={t.externalId ?? t.id} data-tip-trunc>{t.parentId ? t.externalId ?? t.id : taskKey(t, byId)}</span>
       <span role="cell" className="task-row-cell-main">
         <button type="button" className="task-row-main" onClick={() => onOpen(t.id)}>
           {t.parentId && <span className="task-row-parent mono" data-tip={`Подзадача ${taskKey(byId.get(t.parentId) ?? t, byId)}`} aria-hidden>↳</span>}
           <span className="task-row-title" data-tip={t.title} data-tip-trunc>{t.title}</span>
+          {t.hidden && <span className="chip">скрыта</span>}
           {t.priority && <span className="task-list-priority" data-priority={t.priority} aria-label={`Приоритет: ${PRIORITY[t.priority]}`}>{PRIORITY[t.priority]}</span>}
         </button>
       </span>
@@ -60,7 +61,7 @@ function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Sessio
       <span role="cell" className="task-row-agent">
         {attention ? <><StatusIcon session={attention} /><span className="ellipsis" data-tip={attention.title}>{statusText(attention)}</span></>
           : blocked.length ? <><Lock aria-hidden /><span className="ellipsis" data-tip={blocked.join(', ')}>Ждёт зависимостей</span></>
-            : session ? (chipStates(t) ? <HarnessState t={t} session={session} sessions={sessions} /> : <><StatusIcon session={session} /><span className="ellipsis">{statusText(session)}</span></>) : null}
+            : owner ? <><StatusIcon session={owner} /><span className="ellipsis">Координатор</span></> : session ? (chipStates(t) ? <HarnessState t={t} session={session} sessions={sessions} /> : <><StatusIcon session={session} /><span className="ellipsis">{statusText(session)}</span></>) : null}
       </span>
       <span role="cell" className="task-row-actions">
         {/* one next step per row: the agent's chat once there is one, else the hand-off (a done task is reworked from its page) */}
@@ -70,7 +71,7 @@ function TaskRow({ t, byId, sessions, session, owner, onOpen }: { owner?: Sessio
           </Button>
         ) : t.status !== 'done' && blocked.length === 0 && (
           <>
-            <Button ref={btn} size="sm" variant="ghost" aria-expanded={handing} icon={<Play />} onClick={() => setHanding(true)}>Передать агенту</Button>
+            <Button ref={btn} aria-label={`Передать агенту ${t.externalId ?? t.id}`} size="sm" variant="ghost" aria-expanded={handing} icon={<Play />} onClick={() => setHanding(true)}>Передать агенту</Button>
             {handing && <HandoffPopover task={t} anchor={btn} open onClose={() => setHanding(false)} />}
           </>
         )}

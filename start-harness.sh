@@ -1,7 +1,7 @@
 #!/bin/sh
 # Harness in its own window (Linux and macOS: a terminal, or the menu entry / app that `npm run shortcut` makes).
 # Needs Node.js >= 22; the first run installs and builds everything by itself, nothing has to be installed by hand.
-cd "$(dirname "$0")" || exit 1
+CDPATH='' cd "$(dirname "$0")" || exit 1
 
 # no terminal (a desktop entry, Finder): what would be printed goes to a log instead of nowhere
 LOG="${TMPDIR:-/tmp}/sber-harness-desktop.log"
@@ -12,7 +12,7 @@ fail() {
   # without a terminal nobody reads stderr: say it where the user looks
   if ! [ -t 2 ]; then
     if command -v osascript >/dev/null 2>&1; then
-      osascript -e "display alert \"sber-harness\" message \"$1 Журнал: $LOG\"" >/dev/null 2>&1
+      osascript -e 'on run argv' -e 'display alert "sber-harness" message (item 1 of argv)' -e 'end run' "$1 Журнал: $LOG" >/dev/null 2>&1
     elif command -v notify-send >/dev/null 2>&1; then
       notify-send "sber-harness" "$1 Журнал: $LOG"
     fi

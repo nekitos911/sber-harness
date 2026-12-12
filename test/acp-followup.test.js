@@ -40,9 +40,11 @@ test('a follow-up survives two turns without suggestions and rejects replay acro
   fs.mkdirSync(cwd);
   const shim = path.join(root, 'gigacode.cmd');
   fs.writeFileSync(shim, `set GIGACODE_PACKAGE_IDENTITY=${'a'.repeat(64)}\n`);
+  const configFile = path.join(root, 'harness.config.json');
+  fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
   const options = {
-    port: 0, dataDir, configOverrides: {
-      defaultAgent: 'gigacode', mcpServersFrom: null, history: { adopt: false }, agents: {
+    port: 0, dataDir, configFile, configOverrides: {
+      workspaces: { root: cwd }, defaultAgent: 'gigacode', mcpServersFrom: null, history: { adopt: false }, agents: {
         gigacode: { transport: 'acp', command: shim, node: process.execPath,
           cliEntry: path.join(fixturePath, 'synthetic-followup-peer.mjs'), isolatedHome: true, modelsDiscovery: null },
       },
@@ -71,6 +73,10 @@ test('a follow-up survives two turns without suggestions and rejects replay acro
   const offers = (id, turn) => frames.filter((frame) => frame.t === 'session' && frame.session.id === id && frame.session.promptSuggestion?.turn === turn)
     .map((frame) => frame.session.promptSuggestion);
   try {
+    // Replay the captured result and notification on the first interactive prompt.
+    const early = await api('POST', '/sessions', { kind: 'chat', agent: 'gigacode', cwd, prompt: '#followup-live' });
+    assert.equal(early.role, 'coordinator');
+    await waitFor(() => offers(early.id, 1).some(o => o.text === 'Demo follow-up.'), { what: 'first-turn suggestion' });
     const { id } = await api('POST', '/sessions', { kind: 'chat', agent: 'gigacode', cwd, prompt: 'Первое сообщение' });
     await waitFor(async () => { const s = await get(id); return s.turnCount === 1 && s.finishedAt && s.status === 'idle'; });
     assert.equal(offers(id, 1).length, 0);

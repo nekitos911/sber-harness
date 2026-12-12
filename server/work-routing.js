@@ -454,7 +454,7 @@ export function createWorkRouting({ store, sessions, config }) {
       const task = db.tasks.find(item => item.id === id);
       if (!task || task.hidden || task.status === 'done' || !workspace(task.workspaceId) || !scope.workspaceIds.includes(task.workspaceId)) fail(409, 'Карточка недоступна для групповой передачи');
       return { taskId: id, externalId: task.externalId ?? null, workspaceId: task.workspaceId };
-    }) : !scope.taskId && !ref.runId && !ref.sessionId && !ref.worktree ? batchTaskTargets(query, db.tasks, ref.workspaceIds) : null;
+    }) : !scope.taskId && !ref.runId && !ref.sessionId && !ref.worktree ? batchTaskTargets(query, db.tasks, ref.workspaceIds, config.integrations?.tasks?.urlTemplate) : null;
     if (targets) {
       ref.taskIds = [];
       if (!ref.workspaceIds.length) ref.workspaceIds = [...new Set(targets.map(target => target.workspaceId).filter(Boolean))];

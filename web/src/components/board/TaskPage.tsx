@@ -79,9 +79,18 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
   const now = useNow()
   const trackerOn = useStore((s) => s.integrations.tasks)
   const connected = useStore((s) => s.conn === 'open')
-  const [panel, setPanel] = useState<'assign' | 'send' | 'link' | null>(null)
+  const [panel, setPanel] = useState<'assign' | 'send' | 'link' | 'remove' | null>(null)
   const [trackerOpen, setTrackerOpen] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
+  const closePanel = () => {
+    panelRef.current?.closest('.detail-page')?.querySelector<HTMLButtonElement>('.task-menu')?.focus()
+    setPanel(null)
+  }
+  const panelRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!panel) return
+    panelRef.current?.focus({ preventScroll: true })
+    panelRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [panel])
 
   const key = taskKey(task, ctx.byId)
   const parent = task.parentId ? ctx.byId.get(task.parentId) : undefined
@@ -119,7 +128,7 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
 
 
   return (
-    <div className="detail-page" role="region" aria-labelledby={titleId} tabIndex={-1}>
+    <div className="detail-page" role="region" aria-label={`${key} · ${task.title}`} tabIndex={-1}>
       <DetailBar back="Задачи" crumbs={<>
         {parent && <><button type="button" className="dp-crumb" onClick={() => ctx.onOpen(parent.id)} data-tip={`Родительская задача: ${parent.title}`}>{taskKey(parent, ctx.byId)}</button><span aria-hidden>/</span></>}
         <span className="mono" data-tip={task.id}>{key}</span>
@@ -132,13 +141,13 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             <IconButton label="Скопировать ссылку на задачу" icon={<Copy />} onClick={() => copy(task.externalUrl!, 'ссылка на задачу')} />
           </>
         )}
-        <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
+        <MenuButton className="task-menu" label="Ещё действия" icon={<Ellipsis />} align="right" items={[
           { label: 'Назначить агенту…', icon: <UserPlus />, disabled: !!owner, onSelect: () => setPanel('assign') },
           ...(task.externalUrl ? [
             { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
           ] : []),
           { label: 'Передать задачу в существующий чат…', icon: <Send />, disabled: !!owner, onSelect: () => setPanel('send') },
-          ...(!task.hidden ? [{ label: imported ? 'Скрыть с доски' : 'Удалить задачу', icon: imported ? <EyeOff /> : <Trash2 />, danger: !imported, divider: true, onSelect: () => setConfirmDelete(true) }] : []),
+          ...(!task.hidden ? [{ label: imported ? 'Скрыть с доски' : 'Удалить задачу', icon: imported ? <EyeOff /> : <Trash2 />, danger: !imported, divider: true, onSelect: () => setPanel('remove') }] : []),
         ]} />
       </DetailBar>
 
@@ -230,15 +239,23 @@ function TaskBody({ task, ctx }: { task: Task; ctx: BoardCtx }) {
             </div>
           )}
           {!session && !owner && <UnboundChat task={task} taskKey={key} />}
-          {confirmDelete && (
-            <div className="drawer-note drawer-confirm">
-              <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
-              <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDelete(false)}>Отмена</button>
-            </div>
-          )}
-          {!owner && panel === 'assign' && <AssignForm task={task} onDone={() => setPanel(null)} />}
-          {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={() => setPanel(null)} />}
+          {panel && <div ref={panelRef} tabIndex={-1} onKeyDown={e => {
+            if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              e.stopPropagation()
+              closePanel()
+            }
+          }} role="group" aria-label={panel === 'remove' ? 'Подтверждение' : 'Передача задачи'}>
+            {panel === 'remove' && (
+              <div className="drawer-note drawer-confirm">
+                <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
+                <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={closePanel}>Отмена</button>
+              </div>
+            )}
+            {!owner && panel === 'assign' && <AssignForm task={task} onDone={closePanel} />}
+            {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={closePanel} />}
+          </div>}
           {trackerOn && task.externalId && <div id={`${titleId}-tracker`} hidden={!trackerOpen}>{trackerOpen && <TrackerStatus task={task} />}</div>}
 
           <section className="dp-card">
@@ -307,7 +324,11 @@ function Prop({ label, children }: { label: string; children: ReactNode }) {
 
 function TitleField({ id, task }: { id: string; task: Task }) {
   const [v, setV] = useDraft(task.title, `task:${task.id}:title`)
-  const save = () => { if (v.trim() && v !== task.title) void patchTask(task.id, { title: v.trim() }) }
+  const save = () => {
+    const title = v.trim() || task.title
+    if (title !== v) setV(title)
+    if (title !== task.title) void patchTask(task.id, { title })
+  }
   return (
     <textarea
       id={id}
@@ -317,8 +338,16 @@ function TitleField({ id, task }: { id: string; task: Task }) {
       value={v}
       onChange={(e) => setV(e.target.value.replace(/\n/g, ' '))}
       onBlur={save}
-      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() } }}
-      ref={(el) => { if (el) { el.style.height = 'auto'; el.style.height = `${el.scrollHeight}px` } }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setV(task.title) }
+      }}
+      ref={(el) => {
+        if (!el || CSS.supports('field-sizing', 'content')) return
+        el.style.height = 'auto'
+        el.style.height = `${el.scrollHeight}px`
+      }}
     />
   )
 }
@@ -827,9 +856,12 @@ function AssignForm({ task, onDone }: { task: Task; onDone: () => void }) {
         <span>Рабочая копия</span>
         <Segmented label="Рабочая копия" value={worktree} onChange={setWorktree} options={[{ value: 'new', label: 'Новая ветка' }, { value: 'current', label: 'Текущая' }]} />
       </div>
-      <Button variant="primary" busy={busy} disabled={!agent || !!job?.error} onClick={() => void submit()}>
-        {busy ? 'Назначаем…' : job?.error ? 'Проверьте результат' : 'Назначить'}
-      </Button>
+      <div className="row">
+        <Button variant="primary" busy={busy} disabled={!agent || !!job?.error} onClick={() => void submit()}>
+          {busy ? 'Назначаем…' : job?.error ? 'Проверьте результат' : 'Назначить'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={onDone}>Отмена</Button>
+      </div>
     </div>
   )
 }
@@ -845,6 +877,7 @@ function SendForm({ task, linkOnly, onDone }: { task: Task; linkOnly: boolean; o
   if (!chats.length) return <div className="drawer-form">
     <p className="field-hint">Откройте чат, чтобы отправить {link ? 'ссылку' : 'задачу'}.</p>
     {link && <Button size="sm" icon={<Copy />} onClick={() => copy(link, 'ссылка на задачу')}>Скопировать ссылку</Button>}
+    <Button size="sm" variant="ghost" onClick={onDone}>Закрыть</Button>
   </div>
   const submit = () => runAction(actionKey, link ? 'Передаём ссылку' : 'Передаём задачу', async () => {
     if (link) {
@@ -867,7 +900,10 @@ function SendForm({ task, linkOnly, onDone }: { task: Task; linkOnly: boolean; o
         <Select label="Чат" value={target} onChange={setTarget} options={chats.map((c) => ({ value: c.id, label: c.title, hint: statusText(c) }))} />
       </label>
       {link && <p className="field-hint break-url">{link}</p>}
-      <Button variant="primary" disabled={!target || !!job?.error} busy={busy} onClick={() => void submit()}>{busy ? 'Передаём…' : job?.error ? 'Проверьте результат' : link ? 'Отправить ссылку' : 'Отправить задачу'}</Button>
+      <div className="row">
+        <Button variant="primary" disabled={!chats.some(c => c.id === target) || !!job?.error} busy={busy} onClick={() => void submit()}>{busy ? 'Передаём…' : job?.error ? 'Проверьте результат' : link ? 'Отправить ссылку' : 'Отправить задачу'}</Button>
+        <Button variant="ghost" disabled={busy} onClick={onDone}>Отмена</Button>
+      </div>
     </div>
   )
 }

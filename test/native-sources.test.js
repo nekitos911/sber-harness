@@ -207,12 +207,25 @@ test('обычный SDD во внешнем хранилище готовитс
   await h.begin();
   const prepared = await h.prepare([{ kind: 'sdd', path: doc }]);
   assert.equal(prepared.needsChange, undefined);
+  assert.match(prepared.warning, /OPSX не выполнены/);
   assert.equal(prepared.method.guidance.sddVerify, false);
   assert.equal(h.flow.state(h.s).verifyRequired, false);
   assert.ok(prepared.requirements.some(({ text }) => text === 'Keep TTL'));
 });
 
-test('точный OpenSpec change допускает CLI verify без slash-команды', async (t) => {
+test('условный validate остаётся рекомендацией, обязательные имена двух процедур сохраняются', async t => {
+  const h = setup(t);
+  const change = 'openspec/changes/ttl/spec.md';
+  h.put(h.cwd, change, spec);
+  await h.begin('Реализуй ' + change);
+  h.messages.push({ kind: 'user', from: 'user', text: 'Выполни /opsx:validate, если есть. Обязательно запусти /opsx-validate и /opsx-verify.' });
+  await h.prepare([{ kind: 'sdd', path: change }]);
+  const record = h.flow.state(h.s);
+  assert.equal(record.validateProcedure, 'opsx-validate');
+  assert.equal(record.verifyProcedure, 'opsx-verify');
+});
+
+test('точный OpenSpec change допускает CLI validate без slash-команды', async (t) => {
   const h = setup(t);
   const dir = path.join(h.temp, 'cli');
   const file = h.put(dir, process.platform === 'win32' ? 'openspec.cmd' : 'openspec', '');
