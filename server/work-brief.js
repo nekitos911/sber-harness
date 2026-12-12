@@ -183,23 +183,30 @@ export function workerBrief(messages, node) {
 }
 
 function replacement(source) {
-  if (source.kind !== 'user') return null;
+  if (source.kind !== 'user' || /^(?: {4}|\t)/.test(source.text)) return null;
   const match = /^(?:замени(?:те|ть)?\s+требование\s+[«"]([^»"\n]+)[»"]\s+на\s+[«"]([^»"\n]+)[»"]|replace\s+requirement\s+"([^"\n]+)"\s+with\s+"([^"\n]+)")[.!]?$/iu.exec(source.text.trim());
   return match && { before: match[1] ?? match[3], after: match[2] ?? match[4] };
 }
 
 function retirementTarget(source) {
+  if (/^(?: {4}|\t)/.test(source.text)) return null;
   const text = source.text.trim();
   if (source.kind === 'question') {
     if (!/^(?:да|подтверждаю)[.!]?$/iu.test(text)) return null;
-    return /^Отменить требование\s+[«"](.+?)[»"]\?$/iu.exec(source.question.text?.trim() ?? '')?.[1] ?? null;
+    const match = /^Отменить требование\s+(?:«([^«»\n]+)»|"([^"\n]+)")\?$/iu.exec(source.question.text?.trim() ?? '');
+    return match?.[1] ?? match?.[2] ?? null;
   }
   if (/[\r\n?]/.test(text)) return null;
   return /^(?:отмени(?:те|ть)?|убери(?:те)?|сними(?:те)?)\s+требование\s+(.+)$/iu.exec(text)?.[1] ??
     /^требование\s+(.+)\s+больше не нужно[.!]?$/iu.exec(text)?.[1] ?? null;
 }
 
-const conditionKey = (text) => text.trim().replace(/^[«"]|[»"]$/gu, '').replace(/[.!]+$/u, '').trim().toLowerCase();
+// The same owner decision is replayed for coverage, explicit goals and plan revisions.
+function conditionKey(text) {
+  const label = text.trim().replace(/[.!]+$/u, '').trimEnd();
+  const quoted = /^(?:«([^«»]+)»|"([^"]+)")$/u.exec(label);
+  return (quoted?.[1] ?? quoted?.[2] ?? label).trim().replace(/[.!]+$/u, '').trimEnd().toLowerCase();
+}
 
 // Only standalone, explicitly marked conditions in the person's own brief. Examples inside code/quotes stay examples.
 export function explicitGoalConditions(messages, taskText = '', acceptedCriteria = [], previous = [], plan) {
@@ -381,10 +388,9 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
       fail(409, 'Привяжите новое требование к подтверждённой замене пользователя');
     }
     const target = source && (change?.before ?? retirementTarget(source));
-    const label = (text) => text.trim().replace(/[.!]+$/u, '').replace(/^[«"]|[»"]$/gu, '').trim().replace(/[.!]+$/u, '').toLowerCase();
     const matches = target ? [...requirements.values(), ...retired].filter((prior) =>
-      [prior.criterion, ...prior.sourceRefs.map((ref) => readQuote(ref, sources))].some((text) => label(text) === label(target))) : [];
-    const legacy = source?.kind === 'user' && source.text.trim() === 'Отменить требование ' + item?.id;
+      [prior.criterion, ...prior.sourceRefs.map((ref) => readQuote(ref, sources))].some((text) => conditionKey(text) === conditionKey(target))) : [];
+    const legacy = target && source.kind === 'user' && source.text.trim() === 'Отменить требование ' + item?.id;
     if (!item || !source || previous?.seen.includes(source.id) || !legacy && (matches.length !== 1 || matches[0].id !== item.id)) {
       fail(409, 'Нужно новое однозначное решение владельца об отмене конкретного требования');
     }

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
+import { launchAccessError } from './access-errors.js';
 
 const isWin = process.platform === 'win32';
 const STDERR_TAIL = 4000;
@@ -24,8 +25,16 @@ function searchPath(name, env) {
 }
 
 /** Absolute path of `command` (a path, or a name looked up in PATH/PATHEXT), or null. */
-export function locate(command, env = process.env) {
+export function locate(command, env = process.env, { forLaunch = false } = {}) {
   const found = /[\\/]/.test(command) ? command : searchPath(command, env);
+  if (found && forLaunch && path.isAbsolute(found)) {
+    try { return fs.statSync(found, { throwIfNoEntry: false }) ? path.resolve(found) : null; }
+    catch (error) {
+      const denied = launchAccessError(error);
+      if (denied) throw denied;
+      return null;
+    }
+  }
   return found && fs.existsSync(found) ? path.resolve(found) : null;
 }
 
@@ -56,7 +65,7 @@ export function resolveCommand(command, env = process.env) {
   }
   if (typeof command !== 'string' || !command) throw new Error('"command": строка или массив argv');
   if (command === 'node') return { file: process.execPath, args: [] };
-  const found = locate(command, env);
+  const found = locate(command, env, { forLaunch: true });
   if (!found) {
     throw Object.assign(new Error(`Команда «${command}» не найдена в PATH. Укажите "command" в harness.config.json абсолютным путём или массивом argv, например ["node", "C:/path/to/cli.js"].`),
       { errorCode: 'AGENT_EXECUTABLE_NOT_FOUND' });
@@ -351,7 +360,7 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
   let startedAt = reattach?.startedAt ?? null;
   if (!reattach) {
     try {
-      if (!fs.existsSync(cwd)) throw new Error(`Рабочая папка не существует: ${cwd}`);
+      if (!fs.statSync(cwd, { throwIfNoEntry: false })) throw new Error(`Рабочая папка не существует: ${cwd}`);
       const { file, args: pre } = command?.file ? command : resolveCommand(command);
       const args = [...pre, ...launcher.buildArgs(ctx)];
       log.write(`\n=== ${new Date().toISOString()} ${shortArg(file)} ${args.map(shortArg).join(' ')}\n`);
@@ -369,8 +378,10 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
       pid = child.pid ?? null;
       startedAt = pid ? startStamp(pid) : null;
     } catch (e) {
-      log.end(`[harness] ${e.message}\n`);
-      return { pid: null, startedAt: null, stop() {}, detach() {}, done: Promise.resolve({ ...res, error: e.message }) };
+      const failure = launchAccessError(e) ?? e;
+      log.end(`[harness] ${failure.message}\n`);
+      return { pid: null, startedAt: null, stop() {}, detach() {},
+        done: Promise.resolve({ ...res, error: failure.message, errorCode: failure.errorCode }) };
     }
   } else {
     log.write(`\n=== ${new Date().toISOString()} re-attached to pid ${pid} at offset ${reattach.offset}\n`);
@@ -497,7 +508,9 @@ export function runTurn({ launcher, ctx, command, cwd, env, firstEventTimeoutMs,
     if (child) {
       child.on('error', (e) => {
         if (!child.pid && e.code === 'ENOENT' && fs.existsSync(cwd)) res.errorCode = 'AGENT_EXECUTABLE_NOT_FOUND';
-        res.error = e.code === 'ENOENT' ? `Не удалось запустить агента: ${e.message}` : e.message;
+        const denied = !child.pid && launchAccessError(e);
+        if (denied) res.errorCode = denied.errorCode;
+        res.error = denied ? denied.message : e.code === 'ENOENT' ? `Не удалось запустить агента: ${e.message}` : e.message;
         if (!child.pid) finish();
       });
       child.on('exit', (code, signal) => {

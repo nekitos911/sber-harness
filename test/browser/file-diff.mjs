@@ -156,6 +156,20 @@ try {
       .find(button => button.dataset.tip === 'Обновить изменения').click()`);
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(visible)})?.textContent.includes('v04')`), { what: 'fresh diff on manual refresh' });
     console.log('Passed: scoped requests and revalidation after Git refresh, reopen and manual refresh');
+
+    // The minimum desktop window at 125% zoom leaves a viewport of 720 × 480 CSS pixels.
+    await call('Emulation.setDeviceMetricsOverride', { width: 720, height: 480, deviceScaleFactor: 1.25, mobile: false });
+    await evaluate("fixture.store.openDialog({ kind: 'pr', cwd: fixture.tab.cwd, base: 'main' })");
+    await waitFor(() => evaluate("document.querySelector('.pr-source')?.textContent.includes('develop')"), { what: 'PR source' });
+    await evaluate("document.querySelector('.pr-branches button').click()");
+    await waitFor(() => evaluate("!!document.querySelector('.branch-ref-menu [role=option]')"), { what: 'target branches' });
+    await waitFor(() => evaluate(`(() => {
+      const rect = s => document.querySelector(s).getBoundingClientRect();
+      const field = rect('.pr-branches button'), menu = rect('.branch-ref-menu');
+      return rect('.dialog-actions').bottom <= rect('dialog[open]').bottom &&
+        Math.abs(menu.left - field.left) < 2 && Math.abs(menu.width - field.width) < 2 && menu.bottom <= innerHeight;
+    })()`), { what: 'PR actions fit without scrolling and menu aligns with target' });
+    assert.ok(await evaluate(`![...document.querySelectorAll('.branch-ref-menu [role=option]')].some(o => o.textContent === 'develop')`));
   }
 } finally {
   socket?.close();

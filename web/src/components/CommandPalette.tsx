@@ -110,7 +110,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     { id: 'prs', label: 'Пулл-реквесты', icon: <GitPullRequest />, run: () => openScreen('prs') },
     { id: 'inbox', label: 'Входящие', icon: <Inbox />, run: () => openScreen('inbox') },
     ...(view.kind === 'screen' && view.screen === 'settings' ? [] : [
-      { id: 'sidebar', label: 'Показать/скрыть боковую панель', icon: <PanelLeft />, run: () => setState(s =>
+      { id: 'sidebar', label: 'Свернуть или развернуть боковую панель', icon: <PanelLeft />, run: () => setState(s =>
         rail ? { sbOverlay: !s.sbOverlay, panelOverlay: false } : { sidebar: !s.sidebar }) },
     ]),
     ...(view.kind === 'wt' ? [{ id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => togglePanel(compact) }] : []),

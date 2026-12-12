@@ -77,7 +77,7 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
               : <Check className="tool-st" data-s="ok" aria-label="вызов завершён" />}
         <Bot className="agent-ico" aria-hidden />
         <span className="agent-kind">{chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
-        <span className="tool-sum ellipsis" title={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
+        <span className="tool-sum ellipsis" data-tip={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
         {outcome && <span className="muted">{outcome}</span>}
       </>}
     >

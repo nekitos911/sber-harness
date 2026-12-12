@@ -1,5 +1,5 @@
 import { forwardRef, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type KeyboardEvent, type ReactNode, type TextareaHTMLAttributes } from 'react'
-import { Check, LoaderCircle, X } from 'lucide-react'
+import { Check, LoaderCircle, Minus, X } from 'lucide-react'
 import { useElapsed } from '../../lib/live'
 
 // ---------- buttons ----------
@@ -68,11 +68,12 @@ export function Switch({ checked, onChange, label, disabled, busy }: { checked: 
   )
 }
 
-export function Checkbox({ checked, onChange, children, disabled, className }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode; disabled?: boolean; className?: string }) {
+export function Checkbox({ checked, indeterminate, onChange, children, disabled, className }: { checked: boolean; indeterminate?: boolean; onChange: (v: boolean) => void; children: ReactNode; disabled?: boolean; className?: string }) {
   return (
     <label className={className ? `checkbox ${className}` : 'checkbox'} data-disabled={disabled || undefined}>
-      <input type="checkbox" className="sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
-      <span className="checkbox-box" aria-hidden><Check /></span>
+      <input type="checkbox" className="sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)}
+        ref={indeterminate === undefined ? undefined : el => { if (el) el.indeterminate = indeterminate }} />
+      <span className="checkbox-box" aria-hidden>{indeterminate ? <Minus /> : <Check />}</span>
       <span className="checkbox-label">{children}</span>
     </label>
   )

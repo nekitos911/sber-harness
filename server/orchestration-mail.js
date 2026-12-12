@@ -1,4 +1,5 @@
 import { samePath } from './workspace-paths.js';
+import { teamRole } from './orchestration-plan.js';
 import { redactHistory } from './acp-recovery.js';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -161,6 +162,7 @@ export function createAgentMail({
       const canMessage = caller.id !== session.id && teamMayMessage(session, entry);
       const task = session.taskId && tasks.find(session.taskId);
       return { sessionId: session.id, role: session.role, model: session.cliModel ?? null,
+        ...(node ? teamRole(node) : { teamRole: 'coordinator', teamRoleLabel: 'Координатор' }),
         nodeId: node?.id ?? null, attemptId: node?.attemptId ?? null, taskId: session.taskId ?? null,
         goal: node ? truncateBytes(redactHistory(node.goal), 320) : null, dependencies: node?.dependencies.slice(0, 24) ?? [],
         attemptRevision: node?.attemptRevision ?? null, planned: paths(node?.writePaths),
@@ -182,7 +184,7 @@ export function createAgentMail({
       integrations: plan.nodes.filter(n => n.integration?.outcome && integrationParty(membership.node, n))
         .slice(0, 8).map(teamIntegrationEvidence),
       pending: unassigned.slice(offset, offset + 12).map(n => ({ nodeId: n.id, workspaceId: n.workspaceId,
-        access: n.access, planned: paths(n.writePaths), dependencies: n.dependencies.slice(0, 24) })),
+        ...teamRole(n), access: n.access, planned: paths(n.writePaths), dependencies: n.dependencies.slice(0, 24) })),
       nextOffset: offset + 12 < Math.max(visible.length, unassigned.length) ? offset + 12 : null };
   }
 

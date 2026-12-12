@@ -9,6 +9,9 @@ const CAP = 128;
 const DAY = 24 * 60 * 60 * 1000;
 
 const wordsOf = (text = '') => text.match(/[\p{L}\p{N}_-]+/gu) ?? [];
+// A negation can veto a shortcut. It cannot authorize a different action.
+const negations = new Set(['не', 'нет', 'без', 'not', 'no', 'never', 'without']);
+export const negatedRequest = text => wordsOf(text.toLowerCase()).some(word => negations.has(word));
 const requestLead = (text) => text.trim().split(/\r?\n/u, 1)[0].toLowerCase().replaceAll('ё', 'е')
   .replace(/^(?:пожалуйста|please)[,\s]+/u, '');
 const resembles = (word, forms) => !!word && forms.some((form) => word === form || near(word, form));

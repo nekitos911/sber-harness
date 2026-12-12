@@ -1,4 +1,4 @@
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { getState, setState, wtKey } from '../store'
 import { runAction, watchJob } from './jobs'
 import { refreshGit } from './git'
@@ -44,7 +44,22 @@ export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<stri
   }
   const label = kind === 'commit' ? 'Создаём коммит' : kind === 'push' ? 'Отправляем ветку' : 'Создаём PR'
   return runAction(gitActionKey(cwd), label, async (jobId, deferConfirmation) => {
-    const res = await api<T & { via?: string; sessionId?: string; job?: string }>('POST', `/git/${kind}`, { cwd, ...body, ...(via ? { via } : {}) }, { jobId })
+    const request = { cwd, ...body, ...(via ? { via } : {}) }
+    const send = (payload: typeof request) => api<T & { via?: string; sessionId?: string; job?: string }>(
+      'POST', `/git/${kind}`, payload, { jobId })
+    const res = await send(request).catch(error => {
+      if (!(error instanceof ApiError) || error.status !== 409 || error.responseLost) throw error
+      const details = error.data as { code?: string; execution?: string; publicationApproval?: string; direct?: boolean } | null
+      if (details?.code !== 'CONFIRM_PUBLICATION' || details.execution !== 'not_executed' ||
+          typeof details.publicationApproval !== 'string' || !details.publicationApproval) throw error
+      const action = kind === 'commit' ? 'Создать коммит и отправить' : kind === 'push' ? 'Отправить ветку' : 'Создать PR'
+      // The PR and file-selection dialogs must remain mounted if the person cancels.
+      if (!window.confirm(`${error.message}\n\n${details.direct ? 'Сделать напрямую · ' : ''}${action}?\nРешение действует только для этой операции.`)) {
+        throw new Error('Публикация отменена. Изменения сохранены локально.')
+      }
+      const confirmed = { ...request, publicationApproval: details.publicationApproval, ...(details.direct && { via: 'harness' as const }) }
+      return send(confirmed)
+    })
     // a new PR belongs in «Мои» at once, not after «Обновить»
     const fresh = () => { if (kind === 'pr') loadPrsMine('mine', true) }
     if (res?.via !== 'agent') {

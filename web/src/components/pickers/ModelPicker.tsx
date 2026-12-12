@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react'
 import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
-import { GRADES, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
+import { GRADES, gradeLabel, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
 import { catalogModel, compactModelName, pickerModels, pickerSelection } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
@@ -14,7 +14,7 @@ import '../model-context.css'
 
 interface Props {
   agentId: string
-  /** Selected model id; null = the agent's default. */
+  /** null uses the chat default or clears a grade assignment. */
   value: string | null
   onChange: (id: string | null) => void
   /** The model the session really runs when `value` is null (what the CLI reported); null = unknown. */
@@ -23,8 +23,7 @@ interface Props {
   variant?: 'inline' | 'field'
   label: string
   placement?: Placement
-  /** Offer «По умолчанию агента» (null). */
-  allowDefault?: boolean
+  grade?: boolean
   /** Text for the empty/default state of the trigger. */
   emptyText?: string
   /** Opens when a 'harness:pick-model' event carries this key (the chat's session id). */
@@ -37,7 +36,7 @@ interface Props {
  * models seen in past sessions, «Использовать "…"» when nothing matches, and the catalogue refresh. The approval mode
  * has its own chip in the composer.
  */
-export function ModelPicker({ agentId, value, current: live, onChange, variant = 'inline', label, placement = 'top-end', allowDefault = true, emptyText = 'Модель не определена', disabled, openKey }: Props) {
+export function ModelPicker({ agentId, value, current: live, onChange, variant = 'inline', label, placement = 'top-end', grade = false, emptyText = 'Модель не определена', disabled, openKey }: Props) {
   const [open, setOpen] = useState(false)
   const now = useNow()
   useEffect(() => {
@@ -81,14 +80,12 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         {selected && <><span className="sr-only">Выбрано</span><Check className="option-check" aria-hidden /></>}
       </>
     )
-    const out: ComboItem[] = []
-    if (allowDefault) {
-      out.push({
-        key: '__default', text: 'по умолчанию агента', group: undefined,
-        node: row('По умолчанию агента', nextDefault ? modelLabel(nextDefault, catalog) : 'Выбирает CLI', value === null),
-        onSelect: () => pick(null),
-      })
-    }
+    const reset = grade ? 'Не назначать' : 'По умолчанию агента'
+    const out: ComboItem[] = [{
+      key: '__default', text: reset,
+      node: row(reset, grade ? '' : nextDefault ? modelLabel(nextDefault, catalog) : 'Выбирает CLI', value === null),
+      onSelect: () => pick(null),
+    }]
     // Keep retired entries visible so an existing explicit choice can be identified and replaced.
     for (const m of catalog) {
       const g = gradeOf(m.id)
@@ -99,7 +96,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         m.label && m.label !== m.id && m.id,
         off ? 'нет в последнем списке CLI' : m.available == null && 'доступность не проверена',
         size && `окно ${window?.precision === 'approximate' ? '≈' : ''}${size}${window?.stale ? ' (устарело)' : ''}`,
-        g.length && `уровень: ${g.join(', ')}`, m.description,
+        g.map(key => gradeLabel[key]).join(', '), m.description,
       ].filter(Boolean).join(' · ')
       const load = modelLoad(m, observedAt)
       const expired = m.load?.expiresAt != null && m.load.expiresAt <= observedAt
@@ -120,7 +117,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, selected, allowDefault, nextDefault, now, open])
+  }, [catalog, conf, meta, value, selected, grade, nextDefault, now, open])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
     q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
@@ -129,7 +126,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
 
   // a chat on the agent's default names the model that really runs, and says it is the default
   const actual = variant !== 'field' ? live?.trim() : null
-  const { id, entry: shownEntry } = pickerSelection(catalog, actual, value, allowDefault ? nextDefault : null)
+  const { id, entry: shownEntry } = pickerSelection(catalog, actual, value, grade ? null : nextDefault)
   const current = shownEntry?.label ?? id ?? emptyText
   const visibleName = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
   const choiceHint = actual && value && (selected?.id ?? value) !== (shownEntry?.id ?? actual) ? `Запрошена: ${value}. CLI: ${actual}.` : ''

@@ -125,7 +125,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       return { session, task: null };
     }
     if (!releaseRequested && atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
-      return { ...(await routing.open(root, original, { ...launch, userRequest: true }, scope)), task: null };
+      return { ...(await routing.open(root, original, { ...launch, requestId: body.requestId, userRequest: true }, scope)), task: null };
     }
     let trackerError = null;
     let task = known || null;

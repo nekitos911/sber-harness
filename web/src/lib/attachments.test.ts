@@ -1,7 +1,13 @@
 // Run: node --test web/src/lib/attachments.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isImagePath, splitAttachments, withAttachments } from './attachments.ts'
+import { attachmentName, isImagePath, splitAttachments, withAttachments } from './attachments.ts'
+
+test('вложения показывают имя без серверной даты, файлы проекта сохраняют исходное имя', () => {
+  assert.equal(attachmentName('C:\\data\\runs\\s_1\\attachments\\20261212-120001-отчёт.md'), 'отчёт.md')
+  assert.equal(attachmentName('/data/runs/s_1/attachments/20261212-120001-2-result.csv'), '2-result.csv')
+  assert.equal(attachmentName('docs/20261212-120001-review.md'), '20261212-120001-review.md')
+})
 
 test('attachments go as a numbered list of paths at the end and come back out of the text', () => {
   const paths = ['C:\\data\\runs\\s_1\\attachments\\shot 1.png', 'C:\\data\\runs\\s_1\\attachments\\log.txt']

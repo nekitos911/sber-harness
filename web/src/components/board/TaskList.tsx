@@ -53,9 +53,9 @@ function TaskRow({ t, ctx }: { t: Task; ctx: BoardCtx }) {
     <div className="task-row" role="row" data-child={t.parentId ? true : undefined} data-status={t.status}>
       <span role="cell" className="mono task-row-key" data-tip={key} data-tip-trunc>{key}</span>
       <span role="cell" className="task-row-cell-main">
-        <button type="button" className="task-row-main" onClick={() => ctx.onOpen(t.id)}>
+        <button type="button" className="task-row-main" data-tip={t.title} data-tip-trunc onClick={() => ctx.onOpen(t.id)}>
           {t.parentId && <span className="task-row-parent mono" data-tip={`Подзадача ${ctx.byId.get(t.parentId)?.externalId ?? t.parentId}`} aria-hidden>↳</span>}
-          <span className="task-row-title" data-tip={t.title} data-tip-trunc>{t.title}</span>
+          <span className="task-row-title ellipsis">{t.title}</span>
           {t.hidden && <span className="chip">скрыта</span>}
           {t.priority && <span className="task-list-priority" data-priority={t.priority} aria-label={`Приоритет: ${PRIORITY[t.priority]}`}>{PRIORITY[t.priority]}</span>}
         </button>

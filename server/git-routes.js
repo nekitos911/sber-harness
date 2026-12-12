@@ -86,7 +86,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       const cwd = cwdOf(query);
       if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
       if (query.scope === 'base') {
-        const { pr: { base } } = await orch.gitSuggest(cwd);
+        const { base } = await orch.gitSuggest(cwd, undefined, 'base');
         return git.branchDiff(cwd, base, query.path || undefined);
       }
       if (query.scope !== undefined) fail(400, 'scope: staged или base');
@@ -96,7 +96,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
   });
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
-  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query), query.base));
+  route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query), query.base, query.view === 'base' ? 'base' : undefined));
   route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
   route('POST', '/api/git/checkout', async ({ body }) => {
     check(body, { cwd: 'string', branch: 'string', create: 'boolean?', from: 'string?' });
@@ -126,6 +126,11 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const via = viaOf(body);
     const scope = await commitScope.approve(body);
     if (body.push && !scope.approved.branch) fail(409, 'Для отправки коммита нужна выбранная ветка');
+    const gate = body.push && await commitScope.publication('commit', body, via, orch.delivery, scope);
+    if (gate) {
+      const verify = scope.approved.verify;
+      scope.approved.verify = async () => { await verify(); await gate.verify(); };
+    }
     const publish = async () => {
       const result = await git.commit(scope.cwd, body.message, scope.paths, config.git.excludeFromCommit, {
         approved: scope.approved, onCommit: async (change) => {
@@ -136,9 +141,10 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       if (!body.push) return result;
       jobStep('git push');
       try {
+        if (gate) await gate.verify(result.hash);
         return { ...result, push: await git.pushReviewed(scope.cwd, result.hash, scope.approved.branch, config.git.networkTimeoutSec) };
       } catch (error) {
-        throw Object.assign(new Error('Коммит ' + result.hash + ' создан. Ошибка отправки: ' + error.message),
+        throw Object.assign(new Error('Коммит ' + result.hash + ' создан. Ошибка отправки: ' + error.message, { cause: error }),
           { status: error.status ?? 400, details: { hash: result.hash, commitCreated: true } });
       }
     };
@@ -148,8 +154,13 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       return await orch.gitViaAgent('commit', { cwd: scope.cwd, message: body.message, candidate, publish, head: scope.approved.head }, holdJob());
     } catch (error) { await candidate.close(); throw error; }
   });
-  route('POST', '/api/git/push', ({ body }) => {
+  route('POST', '/api/git/push', async ({ body }) => {
     check(body, { cwd: 'string', via: 'string?' });
+    const gate = await commitScope.publication('push', body, viaOf(body), orch.delivery);
+    if (gate) {
+      jobStep('git push');
+      return git.pushReviewed(gate.root, gate.head, 'refs/heads/' + gate.branch, config.git.networkTimeoutSec);
+    }
     if (viaOf(body) === 'agent') return orch.gitViaAgent('push', { cwd: body.cwd }, holdJob());
     jobStep('git push');
     return git.push(body.cwd, { timeoutSec: config.git.networkTimeoutSec });
@@ -158,13 +169,24 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     check(body, { cwd: 'string', title: 'string', body: 'string?', base: 'string?', via: 'string?', expectedHead: 'string?' });
     if (!prEnabled(config, mcp)) fail(501, 'создание PR выключено (integrations.pr.enabled)');
     const managed = await orch.delivery.managedWorktree(body.cwd);
-    if (managed) return orch.delivery.pull(managed, body);
+    if (managed) {
+      const { cwd, title, body: description, base, expectedHead } = body;
+      await commitScope.publication('managed-pr', body, 'harness', orch.delivery);
+      return orch.delivery.pull(managed, { cwd, title, body: description, base, expectedHead });
+    }
     const branch = (await git.currentBranch(body.cwd)) || fail(400, 'в cwd не выбрана ветка');
     const base = body.base?.trim() || config.git.defaultBase;
     assertPrBranches(branch, base);
     const remote = await git.remoteInfo(body.cwd);
     // the agent's own MCP call does not look for an open PR first: the harness does, as for a direct one
     const via = viaOf(body);
+    const gate = await commitScope.publication('pr', body, via, orch.delivery);
+    if (gate) {
+      const ref = 'refs/heads/' + branch;
+      const { stdout } = await git.git(gate.root, ['ls-remote', '--refs', 'origin', ref], { timeoutSec: config.git.networkTimeoutSec });
+      if (gate.branch !== branch || stdout.trim() !== gate.head + '\t' + ref) fail(409, 'Сначала отправьте проверенный HEAD в origin.');
+      await gate.verify();
+    }
     const open = via === 'agent' ? await findOpenPr({ config, mcp, branch, base, ...remote }) : null;
     if (via === 'agent' && !open) {
       const prLookup = (b) => findOpenPr({ config, mcp, branch: b, base, ...remote });

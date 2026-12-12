@@ -1,0 +1,90 @@
+/* Existing messages retain their actions, live regions and layout. Never infer severity from role=status. */
+:root {
+  --feedback-error: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='10' cy='10' r='8.5'/%3E%3Cpath d='M7 7l6 6m0-6l-6 6'/%3E%3C/svg%3E");
+  --feedback-warning: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M8.6 3a1.6 1.6 0 0 1 2.8 0l7 12a1.6 1.6 0 0 1-1.4 2.4H3A1.6 1.6 0 0 1 1.6 15zM10 7.5v4m0 2.6v.1'/%3E%3C/svg%3E");
+  --feedback-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='10' cy='10' r='8.5'/%3E%3Cpath d='M10 6v.1m0 3V14'/%3E%3C/svg%3E");
+}
+
+:is([data-feedback="error"], .field-error, .status-error, .gen-error, .combo-notice, .connection-error,
+    .settings-save-error, .scope-error, .handoff-error, .agent-catalog-error, .pr-load-error, .msg-nav-error,
+    .agent-problem, .banner[role="alert"], .agent-git[data-error], .toast[data-tone="error"],
+    .chat-failure:has(.lucide-circle-alert), .msg-error, .tracker-notice, .skill-error, .picker-refresh-error) {
+  --feedback-color: var(--lamp-fail);
+  --feedback-icon: var(--feedback-error);
+}
+:is([data-feedback="warning"], .banner[role="status"], .resource-pressure, .field-warn, .pr-warn,
+    .handoff-warn, .task-source-error, .rel-missing, .msg-warn, .chat-stall, .integ-banner) {
+  --feedback-color: var(--lamp-run);
+  --feedback-icon: var(--feedback-warning);
+}
+:is([data-feedback="info"], .history-banner, .toast[data-tone="info"], .commit-advice) {
+  --feedback-color: var(--lamp-wait);
+  --feedback-icon: var(--feedback-info);
+}
+
+/* Message panels. Leave the text at normal contrast, even on tinted surfaces. */
+:is([data-feedback], .scope-error, .gen-error, .handoff-error, .settings-save-error, .connection-error,
+    .pr-load-error, .task-source-error, .agent-problem, .combo-notice, p.field-error, .banner[role="status"],
+    .history-banner, .resource-pressure, .msg-warn, .chat-stall, .integ-banner, .agent-git[data-error],
+    .chat-failure:has(.lucide-circle-alert), .chat-col .msg-error, .tracker-notice, .toast[data-tone="error"], .toast[data-tone="info"]) {
+  background-color: color-mix(in srgb, var(--feedback-color) 8%, var(--deck));
+  border-color: color-mix(in srgb, var(--feedback-color) 35%, var(--rule));
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+:is([data-feedback], .scope-error, .gen-error, .handoff-error, .settings-save-error, .connection-error,
+    .pr-load-error, .task-source-error, .agent-problem, .combo-notice, p.field-error, .history-banner,
+    .banner[role="status"], .resource-pressure):not(:has(> svg)) {
+  position: relative;
+  padding: 8px 10px 8px 34px;
+  line-height: 1.5;
+}
+:is([data-feedback], .scope-error, .gen-error, .handoff-error, .settings-save-error, .connection-error,
+    .pr-load-error, .task-source-error, .agent-problem, .combo-notice, p.field-error, .history-banner,
+    .banner[role="status"], .resource-pressure):not(:has(> svg))::before {
+  content: "";
+  position: absolute;
+  inset: .75em auto auto 10px;
+  width: 16px; height: 16px;
+  mask: var(--feedback-icon) center / contain no-repeat;
+  background: var(--feedback-color);
+  pointer-events: none;
+}
+:is(.cq-feedback, .scope-error, .gen-error, .handoff-error, .connection-error, .task-source-error, p.field-error) {
+  border-radius: var(--r-2);
+}
+.file-conflict strong, .toast[data-tone="info"] .toast-icon { color: color-mix(in srgb, var(--feedback-color) 78%, var(--ink)); }
+.file-conflict .file-conflict-versions { margin-inline-start: -24px; }
+.file-conflict .file-conflict-versions strong { color: var(--ink); }
+.chat-col .msg-warn {
+  align-self: flex-start; width: fit-content; max-width: 100%; gap: 8px;
+  padding: 8px 12px; border-radius: var(--r-2); font-size: var(--fs-md);
+}
+.msg-warn > div { min-width: 0; overflow-wrap: anywhere; }
+.msg-warn > svg, .msg-warn strong { color: color-mix(in srgb, var(--lamp-run) 78%, var(--ink)); }
+.msg-warn strong { display: block; margin-bottom: 2px; font-weight: 600; }
+.msg-warn code { color: var(--ink-2); white-space: normal; }
+.composer-queue .cq-feedback[data-feedback] {
+  background: none; padding: 0 0 0 20px; font-size: var(--fs-sm); line-height: 1.4;
+  color: color-mix(in srgb, var(--feedback-color) 70%, var(--ink));
+}
+.composer-queue .cq-feedback[data-feedback]::before { inset: 2px auto auto 0; width: 14px; height: 14px; }
+
+/* Short notices next to a control or inside a row should not become cards. */
+:is(span.field-error, small.field-error, .field-warn, .pr-warn, .rel-missing, .status-error, .msg-nav-error,
+    .agent-catalog-error, .skill-error, .picker-refresh-error):not(:has(svg)), .commit-advice {
+  color: color-mix(in srgb, var(--feedback-color) 74%, var(--ink));
+  overflow-wrap: anywhere;
+}
+:is(span.field-error, small.field-error, .field-warn, .pr-warn, .rel-missing, .status-error, .msg-nav-error,
+    .agent-catalog-error, .skill-error, .picker-refresh-error):not(:has(svg))::before,
+p.commit-advice::before, .commit-advice summary::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 14px; height: 14px;
+  margin-inline-end: 5px;
+  vertical-align: -.16em;
+  mask: var(--feedback-icon) center / contain no-repeat;
+  background: var(--feedback-color);
+}

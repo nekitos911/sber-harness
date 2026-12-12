@@ -5,7 +5,7 @@ import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { continuationTail, remainingWorkRequest } from './work-resume.js';
+import { continuationTail, negatedRequest, remainingWorkRequest } from './work-resume.js';
 import { outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -67,10 +67,14 @@ export function executionChoice(text, { preference = 'adaptive', approvalMode, s
   if (investigating) return result('solo', 'Исследование выполняется на чтение');
   if (preference === 'solo') return result('solo', 'Выбран один исполнитель. Узлы выполняются последовательно');
   if (workspaceCount > 1) return result('team', 'Задание охватывает несколько зарегистрированных репозиториев');
-  if (preference === 'team' || targetCount > 1 || independentWork(text)) {
+  if (preference === 'team' || targetCount > 1) {
     return result('team', 'Координатор распределяет независимые направления по узлам');
   }
-  return !mayAssess || workspaceCount && turnBriefIntent(text) !== 'complex' ? result('solo', 'Для локального изменения достаточно одного исполнителя')
+  const request = outsideClipboard(text);
+  if (independentWork(request) && textIntent(request) && !negatedRequest(request)) {
+    return result('team', 'Пользователь явно запросил независимые изменения');
+  }
+  return !mayAssess ? result('solo', 'Для локального изменения достаточно одного исполнителя')
     : result('solo', 'Координатор уточняет объём в этом чате', true);
 }
 

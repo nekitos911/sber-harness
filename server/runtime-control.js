@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { createResourceMonitor } from './resource-monitor.js';
 import { memoryBudgetBytes } from './execution-admission.js';
+import { accessError } from './access-errors.js';
 import { pendingMutations } from './integrations/mutations.js';
 
 export function localOrigin(value) {
@@ -36,7 +37,10 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     if (!demand) return false;
     // Slow OS accounting may finish later for the UI. Never hold a start on a hung collector.
     if (measuringUntil !== null) return performance.now() < measuringUntil;
-    if (!budgetMiB() && !sessions.hasResourceChildren()) return process.memoryUsage.rss() >= memoryBudgetBytes(0);
+    if (!budgetMiB() && !sessions.hasResourceChildren()) {
+      try { return process.memoryUsage.rss() >= memoryBudgetBytes(0); }
+      catch (error) { if (!accessError(error)) throw error; return false; }
+    }
     measuringUntil = performance.now() + 2000;
     measurement = resources(true).then(result => {
       measuringUntil = null;

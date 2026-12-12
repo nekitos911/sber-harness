@@ -42,14 +42,14 @@ const ICONS: Record<IndicatorState, LucideIcon> = {
 }
 
 /** The session's state as an icon whose colour and shape differ per state; the words are in aria-label. */
-export function StatusIcon({ session, kidsWorking = 0, hasMessages = false }: { session: StatusLike; kidsWorking?: number; hasMessages?: boolean }) {
+export function StatusIcon({ session, kidsWorking = 0, hasMessages = false, tip }: { session: StatusLike; kidsWorking?: number; hasMessages?: boolean; tip?: string }) {
   const { state: v, label } = indicator(session, kidsWorking, hasMessages)
-  return <StateIcon state={v} label={label} />
+  return <StateIcon state={v} label={label} tip={tip} />
 }
 
-export function StateIcon({ state, label }: { state: IndicatorState; label: string }) {
+export function StateIcon({ state, label, tip }: { state: IndicatorState; label: string; tip?: string }) {
   const Icon = state === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[state]
-  return <Icon className="st" data-s={state} role="img" aria-label={label} data-tip={label} />
+  return <Icon className="st" data-s={state} role="img" aria-label={label} data-tip={tip ?? label} />
 }
 
 const LEGEND: VisualState[] = ['running', 'starting', 'waiting_answer', 'waiting_permission', 'stalled', 'auth', 'idle', 'done', 'error', 'stopped']

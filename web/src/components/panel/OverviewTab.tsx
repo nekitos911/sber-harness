@@ -51,6 +51,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const first = original ?? (list && firstTask(list))
   const t = first ? chatTask(first, task) : null
   const snapshot = workSnapshot(session, tail ?? list ?? [], nodes.map(n => n.s))
+  const hasPlan = !!plan?.nodes.length || !!session.planOpen?.some(step => step.trim())
 
   return (
     <div className="ov">
@@ -59,6 +60,8 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         {!list ? <Skeleton rows={2} label="Загрузка чата…" />
           : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
             : <p className="muted">{nodes.length ? session.title : 'У чата пока нет задачи.'}</p>}
+        <Attention session={session} nodes={nodes} messages={list} />
+        {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={session} />}
         {(snapshot.step || snapshot.result || snapshot.totals) && <div className="ov-snapshot">
           {snapshot.step && <div><strong>Текущий шаг</strong><span>{snapshot.step}</span></div>}
           {snapshot.totals && <div><strong>Итоги команды</strong><span>{snapshot.totals}</span></div>}
@@ -82,10 +85,8 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         })}</div>}
         {task?.checks && <p>Проверки задачи · {{ passed: 'пройдены', failed: 'не пройдены', running: 'выполняются', interrupted: 'прерваны' }[task.checks.state]} · раунд {task.checks.round}</p>}
         {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
-        <Attention session={session} nodes={nodes} messages={list} />
         {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
-        {(!!plan || !!session.planOpen?.length) && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={session} />}
         {owner && ownNode && <div className="panel-facts"><strong>{ownNode.goal.split('\n')[0]}</strong>
           <span>{nodeStatus(ownNode, session)}</span>
           {ownNode.evidence?.summary && <p>{ownNode.evidence.summary}</p>}
@@ -268,7 +269,7 @@ function Attention({ session, nodes, messages }: { session: Session; nodes: Tree
       {helper && <span className="ellipsis">{subTitle(helper.title)?.[1] ?? helper.title}</span>}
     </span>
   </>
-  return go ? <button type="button" className="ov-next" onClick={go} data-tip={helper?.title}>
+  return go ? <button type="button" className="ov-next" onClick={go} data-tip={helper?.title} data-tip-trunc>
     {body}<ArrowRight className="ov-next-arrow" aria-hidden />
   </button> : <div className="ov-next">{body}</div>
 }
@@ -297,8 +298,9 @@ function WorkerSections({ nodes, session, registry }: {
   const { summary } = teamProgress(nodes.map(n => n.s))
   return <section className="wpanel-section ov-workers">
     <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
-      items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong><span className="muted num">{total}</span>
-      {summary && <span className="muted ov-section-end">{summary}</span>}
+      items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong>
+      {summary && <span className="muted ov-section-end ellipsis" data-tip={summary}>{summary}</span>}
+      <span className="muted num">{total}</span>
     </>}>
       {GROUPS.map(([group, label]) => {
         const chats = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === group)

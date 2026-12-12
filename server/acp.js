@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
+import { launchAccessError } from './access-errors.js';
 import { providerMcpName } from './launchers.js';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
@@ -311,7 +312,7 @@ export function acpEvents(update) {
     case 'plan':
       return [{ type: 'plan', entries: update.entries || [], text: `План:\n${(update.entries || []).map((e) => `${e.status === 'completed' ? '✓' : e.status === 'in_progress' ? '…' : '·'} ${e.content}`).join('\n')}` }];
     default:
-      return []; // user_message_chunk, available_commands_update, current_mode_update, ...
+      return []; // user_message_chunk, current_mode_update, ...
   }
 }
 
@@ -564,7 +565,18 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           drop(o.sid);
           return;
         }
-        if (method !== 'session/update' || c.loading) return; // load replays the transcript we already have
+        if (method !== 'session/update') return;
+        // The catalogue can arrive before session/new replies, or while the transcript replays.
+        if (params.update?.sessionUpdate === 'available_commands_update') {
+          if (!withoutId || c.dead || !params.sessionId || typeof params.sessionId !== 'string' ||
+              c.sessionId && params.sessionId !== c.sessionId || c.loading && params.sessionId !== o.externalSessionId ||
+              !Array.isArray(params.update.availableCommands)) return;
+          c.commandList = { id: params.sessionId, entries: params.update.availableCommands.slice(0, 512)
+            .filter(row => typeof row?.name === 'string' && row.name.length <= 160)
+            .map(({ name, description }) => ({ name, description: typeof description === 'string' ? description.slice(0, 240) : undefined })) };
+          return;
+        }
+        if (c.loading) return; // load replays the transcript we already have
         const helper = c.helpers.get(params.sessionId);
         if (helper) { // a hidden helper session (e.g. /models) on this warm process
           if (params.update?.sessionUpdate === 'agent_message_chunk' && params.update.content?.type === 'text') helper.text += params.update.content.text;
@@ -731,6 +743,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       // The pipe can close before initialize observes the original spawn error.
       if (!child.pid) {
         const { error } = await exited;
+        const denied = launchAccessError(error);
+        if (denied) throw denied;
         if (error?.code === 'ENOENT' && fs.existsSync(o.cwd)) {
           throw Object.assign(error, { errorCode: 'AGENT_EXECUTABLE_NOT_FOUND' });
         }
@@ -932,7 +946,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             res.startFailure = e.rpcFailure;
             res.startTransportFailure = !!(e.transportClosed || e.rpcTimedOut || /^(ECONNRESET|EPIPE|ETIMEDOUT)$/.test(e.code ?? ''));
           }
-          res.error = e.message;
+          const denied = !prompting && !e.rpcFailure && launchAccessError(e);
+          if (denied) res.errorCode = denied.errorCode;
+          res.error = denied ? denied.message : e.message;
           if (e.credentials) res.credentials = true;
           res.action = e.action;
           res.stderrTail = e.stderrTail ?? (c && sizeOf(c.errFile) > stderrStart ? readTail(c.errFile, Math.min(8000, sizeOf(c.errFile) - stderrStart)) : '');
@@ -1037,6 +1053,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     },
     pid: (sid) => conns.get(sid)?.child.pid ?? null,
     warm: (sid) => !!conns.get(sid) && !conns.get(sid).dead,
+    commands(sid) {
+      const c = conns.get(sid);
+      return c?.sessionId && !c.dead && c.commandList?.id === c.sessionId ? c.commandList.entries : undefined;
+    },
     /**
      * A prompt in a hidden extra session on a warm process of `agent` (e.g. /models without another cold start).
      * null when no process of that agent is warm; `models` / `current` — the catalogue that session/new named, so a

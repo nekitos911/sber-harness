@@ -148,6 +148,17 @@ test('discovery through the agent CLI, availability against config entries, grad
   }
 });
 
+test('settings show fallback-only worker grades and preserve an explicit empty allowlist', async () => {
+  const h = await startTestServer({ agents: { reserve: { launcher: 'mock', enabled: false,
+    settings: { agents: { modelGradeFallbacks: { fast: ['Qwen-Demo-4'] } } } } } });
+  try {
+    const settings = async () => (await h.api('GET', '/api/settings')).body.agents.reserve;
+    assert.deepEqual((await settings()).allowedGrades, ['fast']);
+    assert.equal((await h.api('PUT', '/api/settings', { agents: { reserve: { allowedGrades: [] } } })).status, 200);
+    assert.deepEqual((await settings()).allowedGrades, []);
+  } finally { await h.close(); }
+});
+
 test('sub-agents by API: role grades, missing models, configured fallback and persisted strong grade', async () => {
   const agentsDir = path.join(root, 'агенты');
   fs.mkdirSync(agentsDir, { recursive: true });
@@ -174,6 +185,14 @@ test('sub-agents by API: role grades, missing models, configured fallback and pe
     const modelOf = async (sid) => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === sid).model;
     // the profile names the role and the grade it works on; a caller's model as the fallback needs its own profile
     assert.equal(await modelOf(await child({ profile: 'code-reviewer-qwen', spec: '#done ок' })), 'GLM-5.3-Flash', 'a reviewer runs on the review grade');
+    const author = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, model: GRADED.review })).body;
+    const other = await h.api('POST', '/api/agent/worker_run',
+      { profile: 'code-reviewer-qwen', spec: '#done Независимое ревью' }, { 'x-harness-session': author.id });
+    assert.equal(other.status, 200);
+    const reviewer = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === other.body.sessionId);
+    assert.equal(reviewer.readOnly, true);
+    assert.notEqual(reviewer.model, author.model);
+    assert.ok([GRADED.default, GRADED.fast].includes(reviewer.model));
     assert.equal(await modelOf(await child({ profile: 'browser-explorer', spec: '#done нашёл' })), 'Qwen-Demo-4', 'search runs on fast');
     assert.equal(await modelOf(await child({ profile: 'implementer', spec: '#done сделал' })), 'DeepSeek-V4.1-Flash-1017', 'no role: the default grade');
     // an explicit id keeps the catalogue spelling; a context suffix is the same model

@@ -379,8 +379,8 @@ HTTP: `POST /api/agent/<tool>` с заголовками `x-harness-token`, `x-h
 - исполнитель (worker): ключ/название задачи, id сессии, родитель, cwd/ветка, base = targets[0]; делайте только эту задачу внутри cwd; оставайтесь на
   ветке; для вопросов `ask` (вызов ждёт ответа и возвращает его); завершайте через `worker_done(summary, status)`. Если не включено
   `orchestration.workerMayCommit`: НЕ делайте commit/push/merge, не создавайте PR (пулл-реквесты) и не пишите в трекер, пока задача этого не требует
-  (пользователь коммитит из UI). Формат сообщения коммита `<KEY> <summary>` (без двоеточия, без feat:/fix:, без Co-authored-by,
-  без упоминаний ИИ). Исполнители конфликтов переноса могут выполнять `git cherry-pick --continue`.
+  и нет явного разрешения. Учитывайте правила конкретного проекта. Резервный формат сообщения коммита — `<KEY> <summary>`.
+  Исполнители конфликтов переноса могут выполнять `git cherry-pick --continue`.
 - обе: `Registry dir: <registryDir>` — туда записываются встроенные субагенты-помощники (см. раздел о реестре).
 
 ### Передача исходных требований исполнителям
@@ -411,10 +411,13 @@ HTTP: `POST /api/agent/<tool>` с заголовками `x-harness-token`, `x-h
 
 ```
 GET    /api/state                         -> { tasks, workspaces, sessions, notifications, agents: [{id,label,launcher,approvalModes,approvalMode,enabled,models,model}],
-                                              defaultAgent, shell: {command}, integrations: {tasks: bool, pr: bool, tasksProblem: {error, at} | null} }
+                                              defaultAgent, shell: {command, profiles}, integrations: {tasks: bool, pr: bool, tasksProblem: {error, at} | null} }
 POST   /api/workspaces          {path, name?}            -> Workspace
 DELETE /api/workspaces/:id
 GET    /api/workspaces/:id/worktrees                     -> Worktree[]
+GET    /api/projects/settings?workspaceId=<id>            -> { projects: [ProjectSettingsSummary] }
+GET    /api/projects/:id/hooks                            -> { trusted: boolean, hooks: "inherit" | "off" }
+PUT    /api/projects/:id/hooks {trusted?, hooks?}         -> { trusted, hooks }
 POST   /api/workspaces/:id/worktrees {name, base?}       -> Worktree   (branch = name)
        Новая ветка начинается с base или с базы проекта при пустом base. HEAD выбирается явно.
        Существующая ветка открывается с её текущим коммитом. Ручное создание дерева сохраняет meta.createdFrom {ref, commit}.
@@ -473,6 +476,7 @@ GET    /api/git/file-target?cwd=&path= -> { cwd, path }   (для файла и�
 GET    /api/git/diff?cwd=&path=&rev= -> { diff }   (unified; path optional = whole tree; untracked files shown as added; rev = a commit hash (7-40 hex, else 400; unknown 404): that commit's own changes, first parent for a merge)
        scope=staged показывает индекс; scope=base показывает коммиты ветки от общей истории с её базой и возвращает { diff, base }.
 GET    /api/git/log?cwd=&n=     -> [{ hash, subject, author, at }]
+GET    /api/git/suggest?cwd=&view=base -> { branch, base }
 GET    /api/git/branches?cwd=   -> { current, branches: [{ name, remote: boolean, current: boolean, upstream: string|null,
                                      lastCommitAt: number, worktree: string|null }] }
                                  (local refs/heads + origin/* without a local twin; `worktree` = path of the worktree that
@@ -567,7 +571,7 @@ PUT    /api/fs/file             { cwd, path, content, version? } -> { ok: true, 
 
 DELETE /api/sessions/:id/queue/:qid -> Session: a queued message taken back (404 once the agent got it); the session's
                                     `queue` [{ id, from, text, at, recorded? }] is what the composer lists
-POST   /api/sessions/:id/queue/send  -> Session: a queue left after a failed start goes now (409 when empty)
+POST   /api/sessions/:id/queue/send  { interrupt?, targetId?, expectedTurn? } → Session. Без ID — вся очередь.
 POST   /api/sessions/:id/attachments?name=  (raw bytes, any type, ≤10 MB) -> { path }: a file attached with the
                                     composer's «+» (the system file dialog: the browser gives bytes, never a path) or a
                                     pasted screenshot, saved as <stamp>-<name> in <dataDir>/runs/<id>/attachments (the
@@ -600,7 +604,7 @@ POST   /api/mcp/check           { name, transport?, url?, command?, args?, timeo
                                     (a server as typed in the form, not necessarily saved: initialize + tools/list)
 
 GET    /api/settings            -> { agents: { <id>: { approvalMode, approvalModes, approvalModeLabels, model, models,
-                                     modelGrades: { default?, fast?, review?, explore? }, allowedGrades, taskPromptTemplate,
+                                     modelGrades: { default?, fast?, strong?, review?, explore? }, modelGradeFallbacks, allowedGrades, taskPromptTemplate,
                                      taskPromptPresets, freePromptTemplate, firstEventTimeoutMs, enabled } },
                                      defaultAgent, git: {...}, tasks: { refreshSec }, user: { setupDone: boolean },
                                      mcpDisabled: string[], mcpServers: [{ name, enabled, transport, url, command, args,
@@ -618,6 +622,12 @@ GET    /api/agents/:id/workflow-tools  -> { resources: { explore, propose, conti
                                     Область выбирается в порядке sessionId, cwd, workspaceId. cwd — абсолютный локальный
                                     путь зарегистрированной папки или её связанного дерева. Без области видны только
                                     источники агента и пользователя. Ответ содержит метаданные, CLI и MCP не запускаются.
+GET    /api/agents/:id/access-rules → { state: "ok", allow, ask, deny, exclude } либо { state: "missing" | "unreadable" | "unsupported" }
+                                    Флаг agent-access-rules. Только файл пользовательских настроек GigaCode, без запуска CLI.
+                                    permissions.allow, permissions.ask, permissions.deny, tools.exclude — только явные массивы.
+                                    Для каждого поля null означает отсутствие данных или неизвестный формат.
+                                    { entries: string[], hidden: number } содержит уникальные безопасные названия и число скрытых записей.
+                                    Аргументы, прочие настройки и содержимое секретов не выдаются. Это не расчёт прав текущей сессии.
 GET    /api/agents/:id/info     -> { id, resolved: { ok, found, command?, node?, entry?, identity: boolean, error? },
                                      connection: { probe, transports }, auth,
                                      seen: { models: string[], slashCommands: string[], mcpServers: [{name, status}],
@@ -632,7 +642,9 @@ POST   /api/agents/:id/connection { command?: string|null, save?: boolean }
                                  -> { resolved, probe, saved, info? }
                                  Для GigaCode запускает только CLI с --version. При save меняет путь после успешной проверки.
 PUT    /api/settings            same shape (partial) -> saved into harness.config.local.json (never secrets; approvalMode validated)
-                                 modelGrades/allowedGrades map to agents.<id>.settings.agents.{modelGrades,allowedGrades}
+                                 modelGrades, modelGradeFallbacks и allowedGrades хранятся в agents.<id>.settings.agents.
+                                 Без allowedGrades возвращаются уровни с основными или резервными назначениями.
+                                 Явный [] запрещает все уровни. Модель основного чата сама по себе прав исполнителям не даёт.
 POST   /api/notifications/:id/read
 POST   /api/notifications/read-all
 ```
@@ -978,8 +990,12 @@ MCP-агент передаёт исходный номер хода явно.
 субагента уходил в оборванный вызов и до агента не доходил.
 
 Ручное прерывание запрашивается через `POST /api/sessions/:id/messages { text, cut: true }` или `POST /api/sessions/:id/queue/send { interrupt: true }`.
-Для уже ожидающего уточнения `queue/send` также принимает `targetId` (ID записи в очереди) и `expectedTurn`. Harness
-закрепляет выбор за этим ходом и этой записью. Повтор принятого запроса сохраняет выбор, отменённый ID возвращает 409.
+При флаге `queue-send-one` для отдельного пользовательского сообщения или уточнения в `queue/send` передаются
+`targetId` (ID записи очереди) и `expectedTurn` (номер хода). Для работающего агента обязателен явный `interrupt: true`,
+после остановки — `interrupt: false`. Сервер сохраняет выбранную запись первой с границей отдельного хода,
+не меняя вложения, идентификатор доставки и взаимный порядок остальных записей. Неполная пара параметров даёт 400.
+Устаревший ход, отменённый ID, общая пауза или незавершённое восстановление блокируют выбор с 409.
+Пока передача ожидает безопасной границы, повтор того же запроса не запускает вторую отправку.
 При готовности подходящего результата Harness уточнение может уйти с ним в текущем ходе. Иначе на границе выбранное
 уточнение получает отдельный следующий ход.
 Оно ждёт паузы в выводе или ответа работающего инструмента. При активном вопросе, разрешении или сжатии действует их штатный порядок.
@@ -1920,9 +1936,9 @@ running И phase !== 'auth' И нет событий в течение `session.
 выполняются проектные хуки с изолированным индексом и повторная проверка версий и резервирований. Индексный коммит сохраняет все байты
 пользовательского индекса. Для коммита рабочих файлов согласуются только выбранные записи. Закрытая копия удаляется после хода.
 При выборе «Коммит и отправка» передаётся точный итоговый хэш. Изменение ветки до отправки приводит к сообщению с хэшем уже созданного коммита.
-Отдельные запросы push и PR используют сессию исполнителя задачи или переиспользуемый чат Git в исходном дереве. Агент получает утверждённые параметры операции.
-Harness проверяет upstream/ahead для push и открытый PR в сервисе кода для PR. Задание с x-job-id завершается событием {ok, hash|url|branch, error?}.
-При сбое UI предлагает выполнить операцию напрямую.
+Для отдельного незащищённого действия через агента используется сессия исполнителя задачи или чат Git в исходном дереве. Агент получает утверждённые параметры операции.
+Явный отказ агента исключает успех. Harness сверяет upstream и ahead после push, существование PR проверяется в сервисе. Задание с x-job-id завершается событием {ok, hash|url|branch, error?}.
+Защищённая отправка использует точный SHA. Если вместо делегирования нужна прямая операция, владелец подтверждает её до исполнения. При неизвестном результате повтор сначала требует сверки. См. [контракты 0.1.30](#контракты-0130).
 Флаг возможности `git-via-agent`.
 
 ## Чаты CLI — обычные чаты (отдельного экрана нет)
@@ -2197,3 +2213,69 @@ Harness проверяет upstream/ahead для push и открытый PR в 
 - Для распределения работы в пределах утверждённого плана у `ask` есть `answer_authority: "coordination"`. Координатор получает адресное сообщение. Только его текущий чат с точной ревизией плана может прислать ответ через `answer_question`. Вместо ответа координатор может передать `escalate_reason`. Через 120 секунд без решения вопрос тоже переходит пользователю. Технические факты сохраняют отдельный механизм проверки, полномочия исполнителя не расширяются.
 - Вопросы со статусом `awaitingLateAnswer` сохраняют свой идентификатор после завершения ожидания. Их можно открыть и ответить позже. Автоматическое восстановление истёкшего вопроса при старом `unknown_result` разрешено только для подтверждённой локальной операции чтения и вопроса без записей, фоновых команд и удерживаемых файлов.
 - `POST /api/handoff` принимает `requestId` для нового свободного поручения с Главной. При повторе запроса после потери ответа клиент сохраняет этот ID. Намеренная новая отправка того же текста использует новый ID.
+
+## Контракты 0.1.30
+
+### Обнаружение деревьев и выбор базы
+
+`GET /api/workspaces/:id/worktrees` перечитывает регистрацию Git. Записи, созданные другими программами, получают `createdBy: "external"`. У новой ветки без коммита заполнена `branch`, а `head` пуст. При detached HEAD поле `branch` равно `null`, в `head` находится хеш. Если привязка повреждена, запись с `available: false` не служит местом запуска. Ветка без доступного дерева имеет `worktree: null` в списке веток. Проверку объекта коммита уточняют `enrich=1` и `worktrees/info`. Отсутствие основного `.git/HEAD` может помешать самому Git перечислить деревья.
+
+Возврат фокуса и восстановление видимости окна объединяются для раскрытых проектов. Внешнее создание не порождает собственного события WebSocket. Данные для подписи «База» доступны через `view=base`. Выбор совпадает с выбором цели PR, без чтения списка изменений и формирования описания. Ответ повторно используется до пяти секунд с привязкой к дереву, ветке, проекту, настройкам, сессиям и задачам.
+
+### Проект с диска и режим сна
+
+На Главной выбор каталога использует `FolderPicker` и `POST /api/workspaces {path}`. Запись с `kind: "folder"` при явном подключении становится проектом с прежним ID. Одновременный выбор пути из двух окон не создаёт дубликат. Проект может иметь `isGit: false`. Новый внешний путь не расширяет ранее вычисленную общую папку, пока в ней остаются как минимум два проекта. Для `POST /api/handoff` клиент передаёт ID выбранного проекта. Выбор папки не запускает агента.
+
+В Electron основной процесс хранит `keepAwake` в `desktop-preferences.json` каталога данных. Варианты — `off` по умолчанию, `always`, `agent`. IPC `desktop:keep-awake` проверяет окно и источник, возвращает режим, фактическое состояние и предупреждение. Изменения передаются всем окнам через `desktop:keep-awake-changed`. На профиль приходится один запрос `prevent-app-suspension`. В режиме `agent` используется существующий опрос `runtime/status` с периодом три секунды и полем `activeAgents`. Открытый терминал сам по себе не включает защиту. Закрытие последнего окна без трея или выход снимает запрос.
+
+### Настройки и расходы
+
+Список «Проекты» строится по уже загруженным папкам. Параметр `workspaceId` ограничивает вычисление сводки одним проектом. Переименование и значок хранятся по ID в локальных предпочтениях интерфейса. Они не меняют пути или идентификаторы поручений.
+
+`terminal.defaultProfile` и `terminal.byWorkspace[id]` принимают обнаруженные идентификаторы из `/api/state.shell.profiles`. Значение `null` в патче восстанавливает наследование. Приоритет от высшего к низшему — явный `shellProfile` создаваемого терминала, проект фактической рабочей папки, глобальное предпочтение, `config.shell`. Если выбранная программа исчезла, запуск сообщает об этом. Терминал агента и ACP используют собственные настройки.
+
+Параметры `/api/projects/:id/hooks` принадлежат локальному владельцу. Начальные значения — `trusted: true`, `hooks: "inherit"`. Значение `trusted: false` приостанавливает проектные исключения команд и переводит следующие ходы GigaCode на `disableAllHooks`. Выключение хуков также доступно независимо от доверия. При изменении условий тёплое соединение ACP сменяется после завершения активного хода. Режим плана и несовпадение ID с фактической папкой исключают применение чужих разрешений. Изменения не переписывают файлы пользовательского CLI.
+
+`GET /api/settings` и `PUT /api/settings` поддерживают частичные изменения. Значения для одного проекта привязаны к его точному идентификатору в локальном профиле. Пустое поле при чтении чужой области не даёт прав на её изменение.
+
+| Поле | Содержимое | Правило |
+|---|---|---|
+| `orchestration.smartFeatures` | `context`, `skills`, `followThrough`, `advice` | Булевы флаги, новые по умолчанию включены. Учитывается прежнее отключение `planCheck`. |
+| `orchestration.workAreaByWorkspace[id]` | Строка до 1000 символов | В `db.prefs.workAreaByWorkspace`. Пустая строка удаляет только эту запись. |
+| `git.conventionsByWorkspace[id]` | `mode` со значением `auto` или `manual`, `branchTemplate`, `commitTitleTemplate`, `commitBodyTemplate`, `prTitleTemplate`, `prBodyTemplate`, `commitAdvice` | В `db.prefs.conventionsByWorkspace` для Git-проектов. Значение `null` удаляет переопределение. Для советов нужны разрешения и проекта, и глобального флага `advice`. |
+
+Уточняющая сводка добавляется на вход текущего хода отдельно от пользовательского сообщения. Она не запускает постоянного фонового помощника. Для незакрытых шагов, известной неуспешной проверки или недостающего отчёта `planCheck` может поставить один служебный ход с `followThrough`. Такой ход не создаёт собственное продолжение. Ожидание другого процесса, ручную остановку и незавершённое решение пользователя нельзя трактовать как недостающий отчёт.
+
+### Выбор работы, роли и границы
+
+1. `inspect_context({include_work:true})` возвращает `workAssessment` с `sessionId`, `sourceMessageId` и максимум пятью доступными `candidates`. Вариант содержит идентификаторы сессии, задачи и запуска, заголовок, время активности и рабочие области. Заголовки рассматриваются как данные.
+2. `assess_work` принимает `source_message_id`, `finding` из `answer/local_edit/independent_parts`, `action` из `new/continue/rework/clarify`. Для продолжения и доработки нужен `target_session_id`. Прежний вызов только с `finding` сохраняется для ожидающего оценки WorkRun. Переход в другой чат требует адресного ответа пользователя. При запрете вопросов неоднозначность остаётся `unresolved`. Перед передачей повторно проверяются права и рабочая копия.
+3. Предпочтение проекта доступно через `inspect_context({workspace_id}) → facilities.workArea`. Для команды с подсказкой координатор передаёт `workScope` в `workflow_prepare` либо в обычный `submit_plan`. На каждый проект нужна строка `{workspaceId, access, criteria, reason, writePaths?}`. Доступ `read` оставляет зависимость только для чтения. Для `write` указываются конкретные относительные пути. `revise_plan` наследует или сужает границы. `plan_status` показывает их владельцу.
+4. Необязательное `nodes[].teamRole` задаёт специализацию. Допустимы `analyst`, `architect`, `developer`, `backend`, `frontend`, `designer`, `tester`, `reviewer`, `auditor`, `researcher`, `writer`, `operations`. Роли могут повторяться. Они не повышают права и не выбирают модель. Независимые ревью и аудит выполняются с доступом на чтение. Передача поручения в существующий чат не меняет его родителя.
+
+### Выбор процедур и доказательства
+
+Флаг `composer-catalog` открывает `GET /api/agents/:id/workflow-tools?composer=1` с одной областью `sessionId`, `workspaceId` либо `cwd`. Ответ содержит `commands` и `skills` с именем, источником и необязательным описанием. Текст процедур, секреты и пути файлов не входят в этот ответ. Для ACP каталог уведомления `available_commands_update` доступен только на соответствующем соединении и только после совпадения ID сессии. Пустое новое объявление очищает прежний список. Доступность конкретной команды зависит от провайдера.
+
+Ввод `$name` в сообщении пользователя разрешается повторно в выбранном дереве перед отправкой. При подтверждённом инструменте и однозначной нативной привязке передаётся указание загрузить навык. Для локальной инструкции используется ограниченный объём текста либо ссылка на выбранный файл. Программные сообщения, цитаты кода и фрагменты отчётов не авторизуют загрузку. Пользовательский навык не может заменить служебные операции Harness одной декларацией имени или назначения. Для OpenSpec сохраняется отдельная проверка стадии и разрешения.
+
+`inspect_context({include_procedures:true})` даёт `procedures` с `catalog[{stage,kind,name,access}]`, `change`, `sourceMessageId` и наблюдениями `observations` текущего хода. `workflow_procedure({stage,kind,name,change,source_message_id})` заново разрешает точное совпадение в разрешённой рабочей копии. Для выдачи текста можно передать `delivery: "inline"`. Ответ с `execution: "unconfirmed"` выдаёт методику или способ вызова. Для sync и archive нужны точная пользовательская команда с ID изменения либо решение по конкретному дереву, изменению и версии процедуры. При `needs_user` исполнитель ждёт решения, при `blocked` действие не выполняется.
+
+Проверяющий получает назначенную попытку через `workflow_begin_verify`, читает процедуру через `workflow_skill` и передаёт результат через `workflow_verify_report`. Факт чтения, состояние OpenSpec и проверка структуры сами по себе не подтверждают реализацию. Для распознанной команды учитывается более поздний завершённый результат той же попытки, рабочего каталога, исполнителя, хода и права на выполнение. Изменение проверяемого снимка требует новой попытки.
+
+### Git и выбор проверок
+
+В управляемом процессе необходимость ревью пересматривается по фактическим изменениям. `reviewForChanges` оценивает пути, размер, достоверность исходного состояния, риски, спецификацию и обязательные условия. Для обычного чата агенту доступен `worker_run({review_changes:true, spec})` в своём Git-проекте. Harness сам проверяет состав правок. При `status: "not_needed"` мост возвращает причину без запуска и без ожидания мнимой сессии. Иначе создаётся отдельный исполнитель на чтение. Оценка не выдаёт разрешения публиковать. В управляемой задаче действует её собственный протокол приёмки.
+
+При выборе ревьюера учитываются разрешённые уровни и реально доступные модели. Предпочтительна другая семья, затем отличающаяся модель той же семьи. В обычном режиме при единственной модели остаётся независимый чат. Для обязательного кросс-ревью отсутствие подтверждения независимости блокирует приёмку.
+
+- `inspect_context({include_git:true,include_checks:true})` принимает каждый флаг и отдельно. Рабочая папка определяется по сессии. `git` содержит `workspaceId`, `mode`, `templates`, `publication`, инструкцию и при разрешении `commitAdvice`. В `publication.state` возможны `required`, `blocked`, `ready`, `unconfigured`, `confirmation_required`. Эти сведения не разрешают публикацию.
+- `checks` содержит `required` и при включённых подсказках кандидатов с каталогом, причиной и доступными аргументами. `check_paths` принимает относительные пути текущего проекта с `include_checks`. Подбор сам ничего не запускает. `workspace_ops` с `action: "check_start"` запускает назначенную команду при наличии права. Результат читается через `check_wait` или `check_status` по ID. Повторный запуск требует `retry: true`.
+- `POST /api/git/generate` для `kind: "commit"` может вернуть отдельное поле `commitAdvice` с `mode` из `single/split/uncertain`, `reason` и необязательными `groups[{title,paths}]`. Подсказка не пишет в индекс.
+- Перед защищённой публикацией сверяются команда, последняя попытка, дерево, ветка, HEAD и состояние файлов. Ошибка обязательной проверки блокирует действие. Если допустимо разовое решение владельца, HTTP 409 содержит `code: "CONFIRM_PUBLICATION"`, `execution: "not_executed"`, `publicationApproval` и `direct`. Одноразовое подтверждение действительно 120 секунд для того же состава и операции. Потеря связи не даёт права на повтор. Строгие требования сдачи управляемой задачи сохраняются. Подробности и границы контроля приведены в [разборах](CASES.md).
+
+### Вложения и ошибки ОС
+
+`GET /api/fs/file` для доступного текстового вложения возвращает `readOnly: true`. Чтение ограничено каталогом вложений соответствующего чата. При флаге `copy-file` в Windows `POST /api/open` с `{target:"copy-file", cwd, path}` помещает проверенный файл в системный буфер обмена. Копирование самого изображения в PNG и его просмотр выполняет клиент.
+
+HTTP-ошибки сохраняют статус и сведения о конфликте. Подтверждённый системный отказ даёт `ACCESS_DENIED`, явное требование повышения прав — `ELEVATION_REQUIRED`, блокировка файла — `RESOURCE_BUSY`. Код выхода программы не служит доказательством отказа Windows. Для частичного замера `GET /api/runtime/resources` сохраняет HTTP 200 и может содержать `accessError: {code,message}`. Неизвестный расход равен `null`, флаг превышения бюджета остаётся выключенным. Повышение прав автоматически не выполняется.

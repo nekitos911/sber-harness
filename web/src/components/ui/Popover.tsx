@@ -10,8 +10,8 @@ interface Props {
   onClose: () => void
   placement?: Placement
   preferAbove?: boolean
-  /** Match the anchor's width (selects). */
-  matchWidth?: boolean
+  /** Use the anchor as a minimum, or align both edges exactly. */
+  matchWidth?: boolean | 'exact'
   className?: string
   style?: CSSProperties
   label?: string
@@ -46,7 +46,10 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       if (column) el.style.maxWidth = Math.max(0, column.width - 24) + 'px'
       const vw = window.innerWidth
       const vh = window.innerHeight
-      if (matchWidth) el.style.minWidth = `${Math.min(r.width, vw - 2 * MARGIN)}px`
+      if (matchWidth) {
+        el.style.minWidth = `${Math.min(a.offsetWidth, vw - 2 * MARGIN)}px`
+        if (matchWidth === 'exact') el.style.width = el.style.minWidth
+      }
       const beside = placement === 'right-start' || placement === 'beside-parent'
       const above = r.top - GAP - MARGIN
       const below = vh - r.bottom - GAP - MARGIN
@@ -81,13 +84,24 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
     place()
     const target = initialFocus?.current ?? el.querySelector<HTMLElement>('input:enabled, button:enabled, [tabindex="0"]')
     target?.focus({ preventScroll: true })
-    const ro = new ResizeObserver(place)
+    // Resizing an observed popover to its anchor inside the same notification can loop.
+    let frame: number | undefined
+    const ro = new ResizeObserver(entries => {
+      if (matchWidth !== 'exact' || !entries.some(entry => entry.target === a)) return place()
+      if (frame === undefined) frame = requestAnimationFrame(() => { frame = undefined; place() })
+    })
     ro.observe(el)
     ro.observe(a)
+    // A centred dialog moves as its data arrives and its opening scale settles.
+    const dialog = a.closest('dialog')
+    if (dialog) ro.observe(dialog)
+    dialog?.addEventListener('animationend', place)
     window.addEventListener('resize', place)
     window.addEventListener('scroll', place, true)
     return () => {
       ro.disconnect()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      dialog?.removeEventListener('animationend', place)
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', place, true)
       try { el.hidePopover() } catch { /* not shown */ }
@@ -102,7 +116,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       close.current()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.defaultPrevented) return
       const modal = (e.target as Element).closest?.('dialog')
       if (modal !== ref.current?.closest('dialog')) return
       const all = (modal ?? document).querySelectorAll('.popover')

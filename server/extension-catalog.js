@@ -3,14 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
-import { cliReadsMcpFile, describeSkillSources, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { cliReadsMcpFile, composerCommands, describeSkillSources, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { credentialScope, loadSecrets, mcpConnectionState, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
 import { executionPolicy } from './orchestration-policy.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
 import { locate } from './runner.js';
-import { taskSkillCatalog } from './sdd-workflows.js';
+import { skillDisabledReason, taskSkillCatalog } from './sdd-workflows.js';
 
 const label = (value) => typeof value === 'string' ? redactHistory(value).replace(/https?:\/\/\S+/gi, '[ссылка]')
   .replace(/\s+/g, ' ').trim().slice(0, 180) : undefined;
@@ -46,16 +46,27 @@ export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
   return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(profileMetadata);
 }
 
+/** No MCP probes, secret loading or full instruction bodies on the typing path. */
+export function composerCatalog({ agentCfg, session, cwd, projectDirs = [], acpCommands }) {
+  const source = value => value === 'configured' ? 'profile' : value ?? 'user';
+  const commands = composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands }).map(item => ({
+    name: item.name, source: source(item.source), description: label(item.description) ?? profileMetadata(item).description,
+  }));
+  const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs, composer: true })
+    .filter(({ resource, metadata }) => !skillDisabledReason(resource, metadata, agentCfg.disabledSkills))
+    .map(({ resource, metadata }) => ({ name: resource.name, description: label(metadata.description),
+      source: resource.name.includes(':') ? 'plugin' : source(sourceOf(resource.file, agentCfg.skillsDir, cwd, projectDirs)) }));
+  return { commands, skills };
+}
+
 export function extensionCatalog({ config, mcp, agentId, agentCfg, session, workerSession, cwd, projectDirs = [], workspaceId, tools }) {
   const facilities = agentCfg.launcher === 'gigacode'
     ? gigacodeFacilities({ agentCfg, session, cwd, projectDirs, extensions: true }) : null;
   const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs }, { refresh: !!tools.catalog }).map(({ resource, metadata }) => {
-    const alias = keyword(metadata?.name);
-    const off = Array.isArray(agentCfg.disabledSkills) && agentCfg.disabledSkills.some(name => name === resource.name || name === alias);
-    const disabled = metadata?.enabled?.toLowerCase() === 'false' || metadata?.disabled?.toLowerCase() === 'true';
+    const reason = skillDisabledReason(resource, metadata, agentCfg.disabledSkills);
     return { name: resource.name, file: resource.file, description: label(metadata?.description),
       source: sourceOf(resource.file, agentCfg.skillsDir, cwd, projectDirs),
-      enabled: !off && !disabled, reason: off ? 'Выключен в профиле CLI' : disabled ? 'Выключен в SKILL.md' : null };
+      enabled: !reason, reason };
   });
   if (facilities && tools.catalog && skills.length) describeSkillSources(skills, agentCfg, cwd, projectDirs);
   const cliCommands = facilities?.localCommands ?? [];

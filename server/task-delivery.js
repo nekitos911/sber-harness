@@ -7,6 +7,7 @@ import { runCheck } from './checks.js';
 import { assertPrBranches, createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
 import { mutationReceipt, reconcileMutation, runMutation } from './integrations/mutations.js';
 import { managedDelivery } from './tasks.js';
+import { optionalChecks, publicationScope } from './project-settings.js';
 const fail = (message) => { throw Object.assign(new Error(message), { status: 409 }); };
 const digest = (command) => createHash('sha256').update(command).digest('hex');
 const refHead = async (cwd, ref) => (await git(cwd, ['rev-parse', '--verify', ref + '^{commit}'])).stdout.trim();
@@ -217,14 +218,23 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     if (!acceptedPr(proof, row)) fail('PR закрыт без слияния');
     return proof;
   }
-  async function assertReady(task, run, { refresh = false, checksOnly = false } = {}) {
+  async function assertReady(task, run, { refresh = false, checksOnly = false, inspect = false } = {}) {
     if (!run || !active(task, run) || !run.sources.length) fail('Оригинал ожидает актуальной проверки и приёмки');
     for (const source of run.sources) {
-      await assertSource(task, run, source);
+      if (inspect) await sourceState(source);
+      else await assertSource(task, run, source);
       for (const target of run.targets) {
         const row = rowFor(task, source, target);
         if (row?.status !== 'clean') fail('Ожидается перенос в ' + target);
         await assertChecked(task, run, row);
+        if (checksOnly && store.db.publicationChecks) {
+          const scope = publicationScope(store.db, row.cwd);
+          const latest = scope && store.db.publicationChecks[scope.key]?.required;
+          if (latest && latest.assignment === scope.assignment && latest.at >= (row.check.at ?? 0) &&
+              (latest.state !== 'passed' || !latest.ok || latest.timedOut)) {
+            fail('Последняя обязательная проверка цели не пройдена. Повторите проверку.');
+          }
+        }
         if (checksOnly || !required(run, target)) continue;
         if (refresh && row.pull?.index) {
           const remote = await configuredOrigin(row.cwd);
@@ -504,6 +514,15 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       }
     },
     canMarkDone: (task) => assertReady(task, records[task.id], { refresh: true }),
+    async canPush(task, cwd, branch, head, inspect = false) {
+      const run = records[task.id];
+      await assertReady(task, run, { checksOnly: true, inspect });
+      const matched = run.sources.some(source => run.targets.some(target => {
+        const row = rowFor(task, source, target);
+        return row?.cwd && samePath(row.cwd, cwd) && row.branch === branch && row.head === head;
+      }));
+      if (!matched) fail('Ветка и HEAD не соответствуют проверенной цели задачи');
+    },
     async managedWorktree(cwd) {
       const { tree } = await gitIdentity(cwd).catch(() => ({ tree: cwd }));
       return tasks.all().find((task) => (managedDelivery(task) || records[task.id]) &&
@@ -533,6 +552,9 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       const row = rowFor(task, source, target);
       if (!observe) assertPrBranches(row.branch, target);
       if (!observe && expectedHead !== row.head) fail('Откройте создание PR для текущего проверенного HEAD');
+      if (automatic && store.db.publicationChecks && optionalChecks(store.db, publicationScope(store.db, cwd)).length) {
+        fail('Нет успешного результата добровольной проверки. Повторите проверку или подтвердите публикацию вручную.');
+      }
       const key = task.id + ':' + row.repoId + ':' + row.target;
       if (publishing.has(key)) fail('PR для цели уже сверяется');
       publishing.add(key);

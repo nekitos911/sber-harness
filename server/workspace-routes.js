@@ -5,7 +5,8 @@ import path from 'node:path';
 import { spawn as spawnProcess } from 'node:child_process';
 import { expandHome } from './config.js';
 import { createProjectFolder } from './project-folder.js';
-import { focusExplorer } from './explorer-focus.js';
+import { copyWindowsFile, focusExplorer } from './explorer-focus.js';
+import { resolveInside } from './fs.js';
 import { newId } from './sessions.js';
 import { commonDir } from './orchestration.js';
 import * as git from './git.js';
@@ -28,7 +29,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     const { file, args: pre } = resolveCommand(command);
     return spawnProcess(file, [...pre, ...args], o);
   };
-  const wtCache = new Map(); // path -> { at, data: Promise } — the git-heavy fields (dirty, ahead)
+  const wtCache = new Map(); // expensive dirty/ahead facts for the same checkout only
   const WT_CACHE_MS = 30000;
   const gitSlots = limiter(4); // ~10 repos x 10-20 worktrees: at most 4 enrichment git runs at a time
   const metaKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
@@ -43,23 +44,25 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   }
 
   /** git-heavy fields of one worktree (status + ahead of its base), cached 30 s, at most 4 computations at a time. */
-  function worktreeGit(ws, wt, fresh = false) {
+  function worktreeGit(ws, wt, { enrich = true, fresh = false }) {
     const hit = wtCache.get(wt.path);
-    if (!fresh && hit && Date.now() - hit.at < WT_CACHE_MS) return hit.data;
+    if (hit && wt.available !== false && !fresh && hit.head === wt.head && hit.branch === wt.branch &&
+        Date.now() - hit.at < WT_CACHE_MS) return hit.data;
+    if (hit) wtCache.delete(wt.path);
+    if (!enrich || wt.available === false) return null;
     const data = gitSlots(async () => {
-      const task = taskOf(ws, wt);
-      const base = task?.targets?.[0] || projectSettings.baseFor(ws.id);
+      const base = wt.head ? taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id) : null;
       const [st, baseRef, ct] = await Promise.all([
         git.status(wt.path).catch(() => null),
-        git.startPoint(ws.path, base).catch(() => null),
+        wt.head ? git.startPoint(ws.path, base).catch(() => null) : null,
         wt.head ? git.git(wt.path, ['log', '-1', '--format=%ct', 'HEAD']).then((r) => Number(r.stdout.trim()) * 1000 || 0, () => 0) : 0,
       ]);
       if (!st) throw new Error('Состояние Git в рабочем дереве недоступно');
       const ahead = baseRef && wt.head ? (await git.revList(wt.path, `${baseRef}..HEAD`).catch(() => null))?.length ?? null : null;
       return { dirty: st.files.length, ahead, base, committedAt: ct || null };
     });
-    wtCache.set(wt.path, { at: Date.now(), data });
-    data.catch(() => wtCache.delete(wt.path));
+    wtCache.set(wt.path, { at: Date.now(), head: wt.head, branch: wt.branch, data });
+    data.catch(() => { if (wtCache.get(wt.path)?.data === data) wtCache.delete(wt.path); });
     return data;
   }
 
@@ -87,10 +90,10 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
    */
   async function listWorktrees(ws, enrich = false) {
     const list = await git.worktrees(ws.path);
-    await orch.linkAgentWorktrees([[ws, list]]).catch(() => {});
+    await orch.linkAgentWorktrees([[ws, list.filter(w => w.available !== false)]]).catch(() => {});
     // meta remembers its repository: a leftover folder of it (below) is attributed even under a shared worktreeRoot
     let tagged = false;
-    for (const wt of list.filter((w) => !w.main)) {
+    for (const wt of list.filter((w) => !w.main && w.available !== false)) {
       const m = db.worktreeMeta?.[metaKey(wt.path)];
       if (m && !m.repo) {
         m.repo = list[0].path;
@@ -129,21 +132,20 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   }
 
   async function worktreeView(ws, wt, enrich) {
-    const hit = wtCache.get(wt.path);
-    const cached = hit && Date.now() - hit.at < WT_CACHE_MS ? hit.data : null;
-    const probe = wt.available === false ? null : enrich ? worktreeGit(ws, wt) : cached;
+    const probe = worktreeGit(ws, wt, { enrich });
     const info = probe ? await probe.catch(() => null) : null;
+    const unavailable = wt.available === false || (probe && !info);
     const task = taskOf(ws, wt);
     const placed = sessionsIn(wt.path);
     const here = placed.filter(s => !s.archived);
     const meta = orch.worktreeMeta(wt.path) || {};
     const generatedLabel = meta.label && placed.some(s => s.plan && s.worktreeName === meta.label &&
       meta.label === `plan-${s.plan.planId.slice(0, 6)}-${s.plan.nodeId}`) ? meta.label : undefined;
-    const last = Math.max(0, gitTouchedAt(wt.path), info?.committedAt || 0, ...here.map((s) => s.lastActivityAt || 0));
+    const last = Math.max(0, unavailable ? 0 : gitTouchedAt(wt.path), info?.committedAt || 0, ...here.map((s) => s.lastActivityAt || 0));
     return {
       ...wt,
       ...(generatedLabel && { generatedLabel }),
-      ...(probe && !info ? { available: false } : {}),
+      ...(unavailable && { available: false, head: '' }),
       enriched: !!info,
       dirty: info?.dirty ?? null,
       ahead: info?.ahead ?? null,
@@ -156,15 +158,16 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       meta,
       // who made it: the UI, an agent session, or not the harness (an existing CLI / full-task worktree)
       createdBy: meta.createdBy || (wt.main ? 'user' : 'external'),
-      detached: !!wt.detached,
+      detached: !unavailable && !!wt.detached,
     };
   }
   /** A registered workspace or one of its worktrees (the only folders /api/open and worktree meta accept). */
-  async function registeredFolder(p) {
+  async function registeredFolder(p, { includeUnavailable = false } = {}) {
     const direct = db.workspaces.find(ws => samePath(ws.path, p));
     if (direct) return direct;
     for (const ws of db.workspaces) {
-      if (ws.isGit && (await git.worktrees(ws.path).catch(() => [])).some((w) => samePath(w.path, p))) return ws;
+      if (ws.isGit && (await git.worktrees(ws.path).catch(() => [])).some((w) =>
+        (includeUnavailable || w.available !== false) && samePath(w.path, p))) return ws;
     }
     return null;
   }
@@ -181,13 +184,19 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   }
 
   async function addWorkspace(rawPath, name, kind, requireGitRoot = false) {
+    if (!path.isAbsolute(rawPath) || rawPath.includes('\0')) fail(400, 'Укажите полный путь к папке.');
     const p = path.resolve(rawPath);
-    if (!path.isAbsolute(rawPath) || !fs.existsSync(p) || !fs.statSync(p).isDirectory()) fail(400, `не существующая абсолютная папка: ${rawPath}`);
+    try {
+      if (!fs.statSync(p).isDirectory()) fail(400, 'Выберите папку проекта.');
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') fail(400, 'Папка не найдена. Проверьте путь и подключение диска.');
+      throw e;
+    }
     const existing = db.workspaces.find((w) => samePath(w.path, p));
     const rootRepo = fs.existsSync(path.join(p, '.git'));
     if (existing) {
-      if (!kind && existing.kind !== 'root' && (!existing.isGit || existing.kind === 'folder') && rootRepo && await git.isRepo(p)) {
-        existing.isGit = true;
+      if (!kind && existing.kind !== 'root' && (existing.kind === 'folder' || !existing.isGit && rootRepo)) {
+        existing.isGit = await git.isRepo(p);
         delete existing.kind;
         emitWorkspaces();
         syncRootWorkspace();
@@ -195,6 +204,8 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       return existing;
     }
     const isGit = (!requireGitRoot || rootRepo) && await git.isRepo(p);
+    // Two windows can pick the same directory while Git is running.
+    if (db.workspaces.some(w => samePath(w.path, p))) return addWorkspace(p, name, kind, requireGitRoot);
     const ws = { id: newId('w', 3), name: name?.trim() || path.basename(p), path: p, isGit, ...(kind ? { kind } : {}) };
     db.workspaces.push(ws);
     emitWorkspaces();
@@ -209,8 +220,11 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   function syncRootWorkspace() {
     const configured = config.workspaces?.root ? path.resolve(expandHome(config.workspaces.root)) : null;
     const repos = db.workspaces.filter((w) => !w.kind).map((w) => w.path);
-    const rootPath = configured && fs.existsSync(configured) ? configured : repos.length >= 2 ? commonDir(repos) : null;
     const cur = db.workspaces.find((w) => w.kind === 'root');
+    // Registering an unrelated project must not widen an inferred folder or lose it on a second drive.
+    const inside = cur && !configured ? repos.filter(p => insidePath(cur.path, p)) : [];
+    const rootPath = configured && fs.existsSync(configured) ? configured
+      : inside.length >= 2 ? commonDir(inside) : repos.length >= 2 ? commonDir(repos) : null;
     if (!rootPath) {
       if (cur) {
         db.workspaces = db.workspaces.filter((w) => w !== cur);
@@ -277,7 +291,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('GET', '/api/workspaces/:id/worktrees', ({ params, query }) => listWorktrees(getWs(params.id), query.enrich === '1'));
   route('GET', '/api/worktrees/info', async ({ query }) => {
     const p = check(query, { path: 'string' }).path;
-    const ws = (await registeredFolder(p)) || fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${p}`);
+    const ws = (await registeredFolder(p, { includeUnavailable: true })) || fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${p}`);
     const wt = ws.isGit && (await git.worktrees(ws.path)).find((w) => samePath(w.path, p)) || fail(404, `не рабочее дерево ${ws.name}: ${p}`);
     return worktreeView(ws, wt, true);
   });
@@ -391,7 +405,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     const facts = await gitFacts(ws, wt, base);
     const unsynced = !facts.pushed && facts.hasRemote;
     if (!body.force && (facts.status || !facts.integrated || unsynced)) {
-      const info = await worktreeGit(ws, wt, true).catch(() => null);
+      const info = await worktreeGit(ws, wt, { fresh: true })?.catch(() => null);
       const dirty = info?.dirty || Number(!!facts.status);
       const ahead = info?.ahead ?? null;
       reportCleanup(wt.path, [
@@ -459,7 +473,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     for (const ws of db.workspaces) {
       if (within(ws.path, f)) return ws.path;
       if (ws.isGit) {
-        const wt = (await git.worktrees(ws.path).catch(() => [])).find((w) => within(w.path, f));
+        const wt = (await git.worktrees(ws.path).catch(() => [])).find((w) => w.available !== false && within(w.path, f));
         if (wt) return wt.path;
       }
     }
@@ -470,6 +484,16 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
 
   route('POST', '/api/open', async ({ body }) => {
     check(body, { target: 'string' });
+    if (body.target === 'copy-file' && process.platform === 'win32') {
+      check(body, { path: 'string', cwd: 'string?' });
+      if (!path.isAbsolute(body.path) && !body.cwd) fail(400, 'Не указана папка файла');
+      const file = path.resolve(body.cwd || '', body.path);
+      const root = await openableRoot(file);
+      if (!root || !samePath(resolveInside(root, file).real, file)) fail(400, 'Файл вне рабочей папки или вложений чата');
+      if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) fail(404, 'Файл не найден');
+      if (!await copyWindowsFile(file)) fail(503, 'Не удалось скопировать файл. Вы можете скопировать путь к нему.');
+      return { ok: true };
+    }
     if (!['explorer', 'ide', 'file', 'reveal'].includes(body.target)) fail(400, 'target: "explorer", "ide", "file" или "reveal"');
     const fm = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
     let command;
@@ -484,11 +508,13 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       // Chat also sends reveal for the workspace directory itself.
       const windowsReveal = process.platform === 'win32' && body.target === 'reveal';
       if (!(await openableRoot(f)) && !(windowsReveal && await registeredFolder(f))) fail(400, `не в рабочей папке и не вложение чата: ${body.path}`);
-      if (!fs.existsSync(f)) fail(404, `файла больше нет: ${f}`);
+      let stat;
+      try { stat = fs.statSync(f); }
+      catch (error) { throw Object.assign(new Error(`файла больше нет: ${f}`, { cause: error }), { status: 404 }); }
       revealed = body.target === 'reveal' || RUNNABLE.test(f);
       command = fm;
       if (process.platform === 'win32' && revealed) {
-        const directory = fs.statSync(f).isDirectory();
+        const directory = stat.isDirectory();
         explorerFolder = directory ? f : path.dirname(f);
         selectedFile = directory ? undefined : f;
         args = directory ? [f] : ['/select,', f];
@@ -507,7 +533,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
         if (process.platform === 'win32') explorerFolder = p;
       }
     }
-    const failOpen = (e) => fail(400, `Не удалось запустить «${[command].flat()[0]}»: ${e.message}`);
+    const failOpen = (e) => { throw Object.assign(new Error(`Не удалось запустить «${[command].flat()[0]}»: ${e.message}`, { cause: e }), { status: 400 }); };
     let child;
     try {
       const options = spawnOptions({ stdio: 'ignore' }, { group: true });

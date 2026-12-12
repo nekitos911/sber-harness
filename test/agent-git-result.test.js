@@ -36,4 +36,16 @@ test('a repeated PR instruction waits for its own turn and checks the requested 
   api.settleGitRequests(session, false);
   await new Promise(setImmediate);
   assert.deepEqual(outcomes[1], { ok: true, url: observed });
+
+  for (const op of ['pr', 'push']) {
+    const previous = outcomes.length;
+    await api.gitViaAgent(op, input, job);
+    session.turnCount++;
+    history.push({ ...sent.at(-1), kind: 'user', turn: session.turnCount },
+      { kind: 'assistant', turn: session.turnCount, text: 'RESULT: ERROR проверка не завершена' });
+    api.settleGitRequests(session, false);
+    await new Promise(setImmediate);
+    assert.equal(outcomes.length, previous + 1);
+    assert.deepEqual(outcomes.at(-1), { error: 'проверка не завершена' });
+  }
 });

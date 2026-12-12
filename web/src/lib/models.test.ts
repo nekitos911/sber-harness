@@ -1,7 +1,20 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogModel, compactModelName, pickerModels, pickerSelection } from './models.ts'
+import { catalogModel, compactModelName, pickerModels, pickerSelection, teamModelHint } from './models.ts'
+
+test('модель чата не подменяет разрешённые модели исполнителей', () => {
+  const catalog = [{ id: 'Active', available: true }, { id: 'Gone', available: false }]
+  const empty = { launcher: 'gigacode', model: 'Active', modelGrades: {}, allowedGrades: [] }
+  assert.match(teamModelHint(empty, catalog)!, /Выберите модель/)
+  const grades = { ...empty, modelGrades: { strong: 'Active', fast: 'Gone' } }
+  assert.match(teamModelHint(grades, catalog)!, /Разрешите/)
+  assert.match(teamModelHint({ ...grades, allowedGrades: ['fast'] }, catalog)!, /недоступн/)
+  assert.equal(teamModelHint({ ...grades, allowedGrades: ['strong'] }, catalog), null)
+  assert.equal(teamModelHint({ ...grades, allowedGrades: ['fast'], modelGradeFallbacks: { fast: ['Active'] } }, catalog), null)
+  assert.equal(teamModelHint({ ...empty, allowedGrades: ['fast'], modelGradeFallbacks: { fast: ['Active'] } }, []), null)
+  assert.equal(teamModelHint({ ...empty, launcher: 'mock' }, catalog), null)
+})
 
 test('загрузка относится к показанной модели, неизвестный ID не наследует индикатор другой модели', () => {
   const load = { level: 'low' as const, source: 'catalogue', at: 100, expiresAt: 200 }

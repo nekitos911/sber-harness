@@ -1,9 +1,9 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, File, Folder, FolderTree, Search } from 'lucide-react'
-import { IconButton, Input, Segmented } from '../components/ui'
+import { IconButton, Input } from '../components/ui'
 import type { DiffFile } from '../lib/diff'
 import { splitPath } from '../lib/git'
-import { FileDiff } from './DiffView'
+import { DiffMode, FileDiff } from './DiffView'
 
 type FolderNode = { name: string; entries: (FolderNode | DiffFile)[] }
 export type PrTarget = { path: string; line?: number | null }
@@ -146,8 +146,7 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
         <IconButton size="sm" label="Следующий файл" icon={<ChevronRight />} disabled={index + 1 >= ordered.length}
           onClick={() => select(ordered[index + 1])} />
       </>}
-      <Segmented label="Вид diff" size="sm" value={split ? 'split' : 'unified'} onChange={v => onSplit(v === 'split')}
-        options={[{ value: 'unified', label: 'Единый diff' }, { value: 'split', label: 'Две колонки' }]} />
+      <DiffMode split={split} onSplit={onSplit} />
     </div>
     <div className="pr-diff-layout" data-tree={tree || undefined}>
       {tree && <nav className="dp-files" aria-label="Изменённые файлы">

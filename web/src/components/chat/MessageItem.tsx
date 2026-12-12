@@ -1,9 +1,10 @@
 import { memo, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, Copy, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
-import { openFile } from '../WorktreeMenu'
+import { ChatAttachment } from './ChatAttachment'
 import { basename } from '../../lib/format'
+import { gradeLabel } from '../../lib/agents'
 import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { fileEdit, type FileEdit } from '../../lib/toolcall'
 import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
@@ -17,8 +18,8 @@ import { DiffLines } from '../DiffLines'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
-import { BackgroundShellStep, ThoughtBlock, Thumb, ToolStep } from './ToolSteps'
-import { isImagePath, splitAttachments } from '../../lib/attachments'
+import { BackgroundShellStep, ThoughtBlock, ToolStep } from './ToolSteps'
+import { splitAttachments } from '../../lib/attachments'
 import { safeToolText, toolKind } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
 import { reconnectMcp } from '../../lib/sessionActions'
@@ -38,7 +39,7 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
-  const body = m.outgoingMessage ? <ChatMail text={m.text} targets={m.outgoingMessage.targets} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Передано в очередь'} />
+  const body = m.outgoingMessage ? <ChatMail source={m.sessionId} text={m.text} targets={m.outgoingMessage.targets} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Передано в очередь'} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
       : m.kind === 'system' ? <><SystemNote text={m.text} count={count} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
@@ -94,18 +95,6 @@ function ReconnectButton({ m }: { m: Message }) {
       onClick={() => void reconnectMcp({ id: m.sessionId })} tip="Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится">
       {job?.error ? 'Проверьте результат' : job ? 'Переподключаем…' : 'Переподключить MCP'}
     </Button>
-  )
-}
-
-/** An attached file: a click opens it in its program; the folder button shows where it lies. */
-function FileChip({ path, n }: { path: string; n: number }) {
-  const can = useFeature('open-file')
-  if (!can) return <span className="chip" data-tip={path}><FileText aria-hidden />#{n} {basename(path)}</span>
-  return (
-    <span className="chip file-chip">
-      <button type="button" className="file-chip-open" data-tip={`Открыть: ${path}`} onClick={() => openFile(path)}><FileText aria-hidden /><span className="muted num">#{n}</span> {basename(path).replace(/^\d{8}-\d{6}-/, '')}</button>
-      <button type="button" className="file-chip-dir" aria-label={`Показать ${basename(path)} в папке`} data-tip="Показать в папке" onClick={() => openFile(path, 'reveal')}><FolderOpen aria-hidden /></button>
-    </span>
   )
 }
 
@@ -173,7 +162,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     if (m.agentMessage?.subtype === 'worker_checkpoint') {
       const reason = m.agentMessage.status === 'repeat' ? 'Повторяются действия с одинаковым результатом.'
         : m.agentMessage.status === 'stall' ? 'Давно нет новых событий.' : 'Пора сверить промежуточный результат с заданием.'
-      return <ChatMail incoming text={reason} targets={[m.from!]} label="Проверка хода работы" />
+      return <ChatMail incoming source={m.sessionId} text={reason} targets={[m.from!]} label="Проверка хода работы" />
     }
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
     const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
@@ -182,7 +171,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
     const senderName = sender?.title || m.from
     if (!notice && !paths.length && !pasted.refs.length && !m.command && text.trim()) return <>
-      <ChatMail incoming text={text} targets={[m.from!]} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label} />
+      <ChatMail incoming source={m.sessionId} text={text} targets={[m.from!]} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label} />
       <MessageDelivery message={m} text={text} attachments={false} />
     </>
     const preview = notice?.summary ?? (text.match(/^## Задание\s*\n([^\n]+)/m)?.[1] || text.replace(/^\[harness\] Message from [^\n]*?:\s*/, '')).trim().split(/\r?\n/, 1)[0]
@@ -200,7 +189,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
           <details><summary>Технические подробности</summary><pre>{text}</pre></details>
         </> : <Markdown text={text} />}
         {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
-        {paths.map((path, i) => <FileChip key={path} path={path} n={i + 1} />)}
+        {paths.map((path, i) => <ChatAttachment key={path} cwd={cwd} path={path} number={i + 1} message={text} />)}
         {m.command && <Disclosure summary={`Команда /${m.command.name}`}><Markdown text={m.command.text} /></Disclosure>}
       </div>
     </Disclosure>
@@ -211,9 +200,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
       {(paths.length > 0 || pasted.refs.length > 0) && (
         <div className="msg-atts" aria-label="Вложения">
           {pasted.refs.map((clip, i) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} number={pasted.refs.length > 1 ? i + 1 : undefined} />)}
-          {paths.map((p, i) => (isImagePath(p) && cwd
-            ? <Thumb key={p} cwd={cwd} path={p} number={i + 1} />
-            : <FileChip key={p} path={p} n={i + 1} />))}
+          {paths.map((p, i) => <ChatAttachment key={p} cwd={cwd} path={p} number={i + 1} message={text} />)}
         </div>
       )}
       {m.reply && <ReplyPreview sessionId={m.sessionId} reply={m.reply} />}
@@ -240,10 +227,20 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
     </>}><div className="attention-history-body"><pre tabIndex={0}>{details}</pre><CopyTextButton text={details} /></div></Disclosure>
   }
   if (t.startsWith('⚠')) {
+    const warning = t.replace(/^⚠️?\s*/, '')
+    const prefix = 'Недоступные назначения уровней: '
+    const models = warning.startsWith(prefix) ? warning.slice(prefix.length).split(/,\s*(?=[\w-]+ → )/) : null
     return (
       <div className="msg msg-warn" role="note">
         <TriangleAlert aria-hidden />
-        <span>{t.replace(/^⚠️?\s*/, '')}{count && count > 1 && <span className="warn-count num"> ×{count}</span>}</span>
+        <div>{models ? <>
+          <strong>{models.length === 1 ? 'Модель недоступна' : 'Недоступные модели'}</strong>
+          {models.map((entry, i) => {
+            const [grade, ...rest] = entry.split(' → ')
+            return <div key={i}>{Object.hasOwn(gradeLabel, grade) ? gradeLabel[grade as keyof typeof gradeLabel] : grade}
+              {rest.length > 0 && <> · <code>{rest.join(' → ')}</code></>}</div>
+          })}
+        </> : warning}{count && count > 1 && <span className="warn-count num"> ×{count}</span>}</div>
       </div>
     )
   }

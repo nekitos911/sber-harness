@@ -1,0 +1,51 @@
+.project-name-path {
+  display: flex; align-items: flex-start; gap: 7px; color: var(--ink-3);
+  font-size: var(--fs-sm); line-height: 1.5; user-select: text;
+}
+.project-name-path > svg { flex: none; width: 14px; height: 14px; margin-top: 2px; }
+.project-name-path > span { min-width: 0; max-height: 6em; overflow: auto; overflow-wrap: anywhere; }
+
+.project-icon, .project-icon-choices, .project-icon-choices label[data-color] {
+  --project-color: light-dark(#486c91, #90a9c5);
+}
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="blue"] { --project-color: light-dark(#2262bd, #80b4ff); }
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="teal"] { --project-color: light-dark(#087370, #4bc9be); }
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="green"] { --project-color: light-dark(#377435, #8bcb78); }
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="amber"] { --project-color: light-dark(#9a5c08, #f2b856); }
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="rose"] { --project-color: light-dark(#b43e64, #f299b1); }
+:is(.project-icon, .project-icon-choices, .project-icon-choices label)[data-color="purple"] { --project-color: light-dark(#7941b9, #be9dfc); }
+
+.project-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 1em; height: 1em; font-size: 16px; color: var(--project-color); }
+.project-icon > svg { width: 1em; height: 1em; }
+.project-initial {
+  display: grid; place-items: center; flex: none; width: 1.5em; height: 1.5em; border-radius: .36em;
+  font: 600 max(11px, .68em)/1 var(--font-ui);
+  color: color-mix(in srgb, var(--project-color) 76%, var(--ink));
+  background: color-mix(in srgb, var(--project-color) 19%, var(--ground));
+}
+.project-target .project-icon { font-size: 14px; }
+.project-identity-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 16px; }
+.project-identity-card .field-hint { overflow-wrap: anywhere; }
+.project-icon-head { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--rule-soft); }
+.project-icon-head .project-icon { font-size: 20px; }
+.project-icon-head .btn { margin-inline-start: auto; }
+.project-icon-choices { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+.project-icon-choices fieldset {
+  border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-wrap: wrap; gap: 5px;
+}
+.project-icon-choices legend { padding: 0; margin-bottom: 5px; font-size: var(--fs-sm); color: var(--ink-3); }
+.project-icon-choices label {
+  position: relative; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 6px;
+  color: var(--project-color); font-size: 18px; cursor: pointer;
+}
+.project-icon-choices label > input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.project-icon-choices label > svg { width: 16px; height: 16px; }
+.project-icon-choices label:hover { background: var(--deck-3); }
+.project-icon-choices label:has(:checked) { box-shadow: inset 0 0 0 1.5px currentColor; }
+.project-icon-choices label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+.project-icon-choices label[data-color]::before { content: ""; width: 22px; height: 22px; background: currentColor; border-radius: 4px; }
+.project-icon-choices label[data-color] svg { position: absolute; color: var(--canvas); stroke-width: 2.5; }
+@media (forced-colors: active) {
+  .project-icon-choices label:has(:checked) { border: 2px solid Highlight; }
+  .project-icon-choices label[data-color]::before, .project-icon-choices label[data-color] svg { forced-color-adjust: none; }
+}

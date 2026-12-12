@@ -1,9 +1,9 @@
 import { memo, useMemo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
-import { ArrowUp, FileText, Plus, ShieldCheck, Square, X } from 'lucide-react'
-import { api, apiBlobUrl, errorText, qs, tryApi } from '../../api'
-import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
-import { openFile } from '../WorktreeMenu'
+import { ArrowUp, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { api, errorText, tryApi } from '../../api'
+import { getState, setDraft, setState, toast, useStore, upsertSession } from '../../store'
+import { ChatAttachment } from './ChatAttachment'
 import { PastedTextChip } from './PastedTextChip'
 import { clearDraftPastes, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, saveDraftPaste, uploadPaste, type PasteRef } from '../../lib/pastedText'
 import { PROJECT_FILE, projectFileDrop } from '../../lib/mention'
@@ -15,33 +15,17 @@ import { MentionMirror, REQUEST_PLACEHOLDER, useComposerSuggest } from './Sugges
 import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
-import { attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
+import { attachmentName, attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { basename } from '../../lib/format'
 import { stopSession } from '../../lib/sessionActions'
 import { useActionJob } from '../../lib/jobs'
 import { QueueList } from './QueueList'
 
 /** A file attached to the message being written: its copy at the harness, and a preview for an image. */
 interface Att { path: string; name: string; image: boolean }
-
-function AttFace({ a, n, cwd }: { a: Att; n: number; cwd: string }) {
-  const [preview, setPreview] = useState<string>()
-  useEffect(() => {
-    if (!a.image) return
-    let active = true
-    let url: string | undefined
-    void apiBlobUrl(`/fs/raw${qs({ cwd, path: a.path })}`).then((blob) => {
-      if (active) { url = blob; setPreview(blob) }
-      else URL.revokeObjectURL(blob)
-    }, () => {})
-    return () => { active = false; if (url) URL.revokeObjectURL(url) }
-  }, [a.image, a.path, cwd])
-  return preview ? <img src={preview} alt={a.name} /> : <><FileText aria-hidden /><span className="att-n num">#{n}</span><span className="att-name ellipsis">{a.name}</span></>
-}
 
 const dismissedFollowups = new Map<string, string>()
 
@@ -137,7 +121,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
 
   const update = (v: string) => { setRetainedFollowup(null); setDraft(session.id, v) }
   const suggest = useComposerSuggest({
-    input: ref, text: active ? text : '', caret, cwd: session.cwd, agentId: session.agent,
+    input: ref, text: active ? text : '', caret, cwd: session.cwd, agentId: session.agent, sessionId: session.id,
     onInsert: (start, end, value) => {
       update(text.slice(0, start) + value + text.slice(end))
       const pos = start + value.length
@@ -163,7 +147,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     for (const f of files) {
       const r = await tryApi<{ path: string }>('POST', `/sessions/${session.id}/attachments?name=${encodeURIComponent(f.name || 'file')}`, f)
       if (!r) return
-      const image = f.type.startsWith('image/')
+      const image = isImagePath(r.path)
       setAttachments([...attachments.current, { path: r.path, name: f.name || 'файл', image }])
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
       const cur = getState().drafts[session.id] ?? ''
@@ -178,7 +162,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
     setAttachments(attachments.current.filter((x) => x !== a))
     if (i >= 0) update(dropRef(getState().drafts[session.id] ?? '', i + 1)) // its mention goes, the later ones renumber
   }
-  const canOpen = useFeature('open-file')
   /** Backspace / Delete at a mention takes it whole, and its file with it (the later ones renumber). */
   const deleteKey = (e: KeyboardEvent<HTMLTextAreaElement>, range?: { start: number; end: number }) => {
     const el = e.currentTarget
@@ -260,12 +243,12 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const restoreQueued = (body: string, previousReply?: MessageReply) => {
     if (previousReply) onReply?.(previousReply)
     const { text: draft, paths } = splitAttachments(body)
-    const previous = getState().drafts[session.id]?.trimEnd()
+    const previous = getState().drafts[session.id] ?? ''
     const offset = attachments.current.length
     const added = draft.replace(/\[(Файл|Изображение) №(\d+)\]/g, (tag, kind, n) =>
-      Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
-    setAttachments([...attachments.current, ...paths.map((path) => ({ path, name: basename(path), image: isImagePath(path) }))])
-    update([previous, added].filter(Boolean).join('\n'))
+      Number(n) > 0 && Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
+    setAttachments([...attachments.current, ...paths.map((path) => ({ path, name: attachmentName(path), image: isImagePath(path) }))])
+    update(previous + (previous && added && !previous.endsWith('\n') ? '\n' : '') + added)
     ref.current?.focus()
   }
 
@@ -389,11 +372,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
             </div>
           ))}
           {atts.map((a, i) => (
-            <div key={`${a.path}:${i}`} className="att" role="listitem" data-tip={canOpen ? `Открыть: ${a.name}` : a.name} data-img={a.image || undefined}>
-              {canOpen
-                ? <button type="button" className="att-open" aria-label={`Открыть ${a.name}`} onClick={() => openFile(a.path)}><AttFace a={a} n={i + 1} cwd={session.cwd} /></button>
-                : <AttFace a={a} n={i + 1} cwd={session.cwd} />}
-              {a.image && <span className="att-num">#{i + 1}</span>}
+            <div key={`${a.path}:${i}`} className="att" role="listitem" data-img={a.image || undefined}>
+              <ChatAttachment cwd={session.cwd} path={a.path} number={i + 1} draft={a} />
               <button type="button" className="att-x" aria-label={`Убрать ${a.name}`} onClick={() => unattach(a)}><X /></button>
             </div>
           ))}
@@ -427,8 +407,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
         }}
         onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
         onPaste={(e) => {
-          const img = [...e.clipboardData.files].find((f) => f.type.startsWith('image/'))
-          if (img) { e.preventDefault(); void attach([img]); return }
+          if (e.clipboardData.files.length) { e.preventDefault(); void attach([...e.clipboardData.files]); return }
           const pasted = e.clipboardData.getData('text/plain')
           if (composing.current || !isLargePaste(pasted) || !pasted.trim()) return
           let slot: string

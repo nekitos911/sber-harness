@@ -20,6 +20,14 @@ const OPEN_FILES = 25 // further files start collapsed
 
 const STATUS: Record<DiffFile['status'], string> = { modified: 'изменён', added: 'новый', deleted: 'удалён', renamed: 'переименован', binary: 'двоичный' }
 
+export function DiffMode({ split, onSplit }: { split: boolean; onSplit: (split: boolean) => void }) {
+  return <Segmented label="Вид diff" size="sm" value={split ? 'split' : 'unified'} onChange={v => onSplit(v === 'split')}
+    options={[
+      { value: 'unified', label: 'Единый diff' },
+      { value: 'split', label: <><span className="diff-wide-label">Две колонки</span><span className="diff-narrow-label">Было / стало</span></>, hint: 'Исходный и изменённый текст' },
+    ]} />
+}
+
 /** The working tree's changes, or with `rev` one commit's (opened from the commits list). */
 export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null; rev?: string }) {
   const [result, setResult] = useState<{ diff: string; base?: string; scope: string } | null>(null)
@@ -100,11 +108,7 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
           { value: 'staged', label: 'Индекс Git', hint: 'Подготовленные к коммиту изменения' },
           { value: 'base', label: scope === 'base' && result?.base ? `От ${result.base}` : 'От базовой ветки' },
         ]} />}
-        <Segmented label="Вид diff" size="sm" value={split ? 'split' : 'unified'} onChange={v => setSplit(v === 'split')}
-          options={[
-            { value: 'unified', label: 'Единый diff' },
-            { value: 'split', label: <><span className="diff-wide-label">Две колонки</span><span className="diff-narrow-label">Было / стало</span></>, hint: 'Исходный и изменённый текст' },
-          ]} />
+        <DiffMode split={split} onSplit={setSplit} />
         <RefreshButton busy={loading} tip="Обновить изменения" onClick={() => { setTick(tick + 1); if (prCwd) loadPr(prCwd, true) }} />
       </div>
       {!path && files.length > 1 && <div className="git-diff-files" role="group" aria-label="Изменённые файлы">

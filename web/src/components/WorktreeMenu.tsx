@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, SquareTerminal, Sun, Trash2 } from 'lucide-react'
+import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, RefreshCw, SquareTerminal, Sun, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
@@ -35,22 +35,22 @@ export const isUnread = (path: string) => readUnread().includes(normPath(path))
 
 // ---------- actions ----------
 
-export function openFolder(cwd: string) {
-  return openLocation('explorer', cwd)
+export function openFolder(cwd: string, onError?: (message: string) => void) {
+  return openLocation('explorer', cwd, undefined, onError)
 }
 
 export const REVEAL = isMac ? 'Показать в Finder' : /win/i.test(navigator.platform) ? 'Показать в проводнике' : 'Показать в файловом менеджере'
 
 /** A program or script opens its containing folder. The API decides what the desktop can launch. */
-export function openFile(path: string, how: 'file' | 'reveal' = 'file', cwd?: string) {
-  return openLocation(how, cwd, path)
+export function openFile(path: string, how: 'file' | 'reveal' = 'file', cwd?: string, onError?: (message: string) => void) {
+  return openLocation(how, cwd, path, onError)
 }
 
-function openLocation(target: string, cwd?: string, path?: string) {
+function openLocation(target: string, cwd?: string, path?: string, onError?: (message: string) => void) {
   return runAction(`open:${target}:${cwd ?? ''}:${path ?? ''}`, path ? 'Открываем файл' : 'Открываем папку', async () => {
     await api('POST', '/open', { target, cwd, path }, { timeoutMs: 30000 })
     toast(path ? `Открытие запрошено: ${basename(path)}` : `Открытие запрошено: ${basename(cwd ?? '')}`, 'ok')
-  })
+  }, { onError })
 }
 
 const treeMetaKey = (path: string) => `tree-meta:${normPath(path)}`
@@ -69,6 +69,10 @@ export const copy = (text: string, what: string) => runAction(`clipboard:${text}
 
 /** Worktree context menu: the frequent actions first, the rare ones under «Ещё», delete last. */
 export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined, ide: boolean): MenuItem[] {
+  if (wt.available === false) return [
+    { label: 'Обновить рабочие деревья', icon: <RefreshCw />, onSelect: () => void loadWorktrees(ws.id, true) },
+    { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(wt.path, 'путь') },
+  ]
   const meta = wt.meta ?? {}
   const name = wt.branch ?? basename(wt.path)
   const canOpen = hasFeature('open')
@@ -91,6 +95,7 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     ...(task ? COLUMNS.map((c) => ({ label: `Статус задачи: ${c.label}${c.id === task.status ? ' ✓' : ''}`, icon: <ListChecks />, actionKey: `move-task:${task.id}`, onSelect: () => void moveTask(task, c.id) })) : []),
     ...(ide && canOpen ? [{ label: 'Открыть в IDE', icon: <Code />, onSelect: () => void openLocation('ide', wt.path) }] : []),
     ...(wt.branch ? [{ label: 'Копировать ветку', icon: <ClipboardCopy />, onSelect: () => copy(wt.branch!, 'ветка') }] : []),
+    ...(!wt.branch && wt.head && !/^0+$/.test(wt.head) ? [{ label: 'Копировать хеш коммита', icon: <ClipboardCopy />, onSelect: () => copy(wt.head, 'хеш коммита') }] : []),
     { label: 'Копировать имя', icon: <ClipboardCopy />, onSelect: () => copy(meta.label || name, 'имя') },
     { label: 'Отметить непрочитанным', icon: <Mail />, onSelect: () => setUnread(wt.path, true) },
   ]
@@ -124,6 +129,7 @@ export function projectMenu(ws: Workspace): MenuItem[] {
       icon: <Info />, onSelect: () => openWorktreeOverview(ws.path) },
     { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', { cwd: ws.path }), onSelect: () => void newChat({ cwd: ws.path, workspaceId: ws.id }) },
     ...(ws.isGit ? [{ label: 'Новое рабочее дерево…', icon: <GitBranchPlus />, onSelect: () => openDialog({ kind: 'worktree', workspaceId: ws.id }) }] : []),
+    ...(ws.isGit ? [{ label: 'Обновить рабочие деревья', icon: <RefreshCw />, onSelect: () => void loadWorktrees(ws.id, true) }] : []),
     ...(hasFeature('open') ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(ws.path) }] : []),
     ...(ws.isGit ? [{ label: 'Очистить рабочие деревья…', icon: <Trash2 />, onSelect: () => openDialog({ kind: 'wt-cleanup', workspaceId: ws.id }) }] : []),
     { label: 'Ещё', icon: <Ellipsis />, children: [
@@ -193,7 +199,7 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
     setBusy(true)
     setError(null)
     try {
-      const r = await api<{ branchDeleted?: boolean; archivedSessions?: number }>('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees`, { path, deleteBranch: branch, force: refusal ? sure : undefined })
+      const r = await api<{ branchDeleted?: boolean; archivedSessions?: number }>('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees`, { path, deleteBranch: wt?.branch ? branch : 'no', force: refusal ? sure : undefined })
       toast(`Рабочее дерево удалено${r?.branchDeleted ? ', ветка тоже' : ''}`, 'ok')
       void loadWorktrees(workspaceId)
       closeDialog()
@@ -215,10 +221,10 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
       busy={busy} disabled={!!refusal && !sure} onClose={closeDialog} onSubmit={() => void submit()}>
       <p className="mono muted wt-path">{path}</p>
       <Stakes wt={wt} refusal={refusal} />
-      <div className="field">
-        <span>Ветка {wt?.branch && <span className="mono">{wt.branch}</span>}</span>
+      {wt?.branch && <div className="field">
+        <span>Ветка <span className="mono">{wt.branch}</span></span>
         <Segmented label="Что сделать с веткой" value={branch} onChange={setBranch} options={BRANCH_OPTIONS} />
-      </div>
+      </div>}
       {refusal && <Checkbox checked={sure} onChange={setSure}>Я понимаю, изменения будут потеряны</Checkbox>}
       {risky && !refusal && <p className="field-hint">Если сервер найдёт несохранённую работу, он попросит подтверждение.</p>}
       {error && <p className="field-error" role="alert">{error}</p>}

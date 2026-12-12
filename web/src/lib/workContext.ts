@@ -1,5 +1,18 @@
 import type { Session, Workspace, Worktree } from '../types'
 
+/** Git can report either an empty or an all-zero object ID before the first commit. */
+export function worktreeHead(tree: Worktree) {
+  if (tree.orphan || tree.available === false) return 'Недоступно'
+  const hash = tree.head && !/^0+$/.test(tree.head) ? tree.head.slice(0, 7) : ''
+  if (tree.branch) return hash ? '' : '0 коммитов'
+  return hash ? 'HEAD ' + hash : ''
+}
+
+/** A clean external checkout remains useful even without chats or recent activity. Explicit filters apply separately. */
+export function externalWorktree(tree: Worktree) {
+  return !tree.main && !tree.orphan && (tree.meta?.createdBy ?? tree.createdBy ?? 'external') === 'external'
+}
+
 export function worktreeCaption(wt: Worktree) {
   const label = wt.meta?.label
   if (label && label !== wt.generatedLabel) return label

@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { expandHome } from './config.js';
 import { killTree, spawnOptions } from './runner.js';
 import { limiter } from './execution-admission.js';
+import { accessError, isSharingViolation } from './access-errors.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -68,8 +69,13 @@ export function git(cwd, args, { ok = [0], timeoutSec = 0, indexFile, input, obj
     const child = execFile('git', args, spawnOptions({ cwd, maxBuffer, env }), (err, stdout, stderr) => {
       const code = err ? err.code : 0;
       if (objects && code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(Object.assign(new Error('Вывод Git превышает лимит'), { status: 413 }));
-      if (err && typeof code !== 'number') return reject(Object.assign(new Error(`ошибка запуска git: ${err.message}`), { status: 500 }));
-      if (!ok.includes(code)) return reject(Object.assign(new Error((stderr || stdout || err.message).trim()), { status: 400 }));
+      if (err && typeof code !== 'number') return reject(Object.assign(new Error(`ошибка запуска git: ${err.message}`, { cause: err }), { status: 500 }));
+      if (!ok.includes(code)) {
+        const text = (stderr || stdout || err.message).trim();
+        // Git reports local file errors on stderr. Its exit code is not a Win32 error number.
+        const denied = /^(?:fatal|error): (?:unable to (?:create|open|unlink|write)|cannot (?:open|create)|could not (?:open|write)|open\().+: (?:Permission denied|Access is denied\.?|Отказано в доступе\.?)$/im.test(stderr);
+        return reject(Object.assign(new Error(text), { status: 400, ...(denied && { code: 'EACCES' }) }));
+      }
       resolve({ code, stdout, stderr });
     });
     if (input !== undefined) {
@@ -103,7 +109,7 @@ function gitNetwork(cwd, args, ok, timeoutSec) {
       child.stdout.destroy();
       child.stderr.destroy();
       if (timedOut) return reject(Object.assign(new Error(`Нет ответа от удалённого репозитория за ${timeoutSec} с`), { status: 504 }));
-      if (error) return reject(Object.assign(new Error(`ошибка запуска git: ${error.message}`), { status: 500 }));
+      if (error) return reject(Object.assign(new Error(`ошибка запуска git: ${error.message}`, { cause: error }), { status: 500 }));
       if (ok.includes(code)) return resolve({ code, stdout, stderr });
       const text = (stderr || stdout || `git завершился с кодом ${code}`).trim();
       if (AUTH_RE.test(text)) return reject(Object.assign(new Error(`Git требует авторизацию — выполните ${args[0]} в терминале этого рабочего дерева.\n${text}`), { status: 401 }));
@@ -181,7 +187,7 @@ async function diffHead(cwd, args) {
   try {
     return (await git(cwd, ['diff', 'HEAD', ...args])).stdout;
   } catch (error) {
-    if (error.status !== 400 || await hasHead(cwd)) throw error;
+    if (accessError(error) || isSharingViolation(error) || error.status !== 400 || await hasHead(cwd)) throw error;
     if (!await isRepo(cwd)) fail(400, 'В этой папке нет рабочего дерева Git.');
     return null;
   }
@@ -585,17 +591,27 @@ export async function uniqueBranch(cwd, base, own = null) {
 
 export async function worktrees(cwd) {
   const { stdout } = await git(cwd, ['worktree', 'list', '--porcelain']);
+  const owner = localWorktree(cwd);
   return stdout.split(/\r?\n\r?\n/).filter((b) => b.trim()).map((block, i) => {
     const wt = { path: '', branch: null, head: '', main: i === 0 };
     for (const line of block.split(/\r?\n/)) {
       if (line.startsWith('worktree ')) wt.path = path.resolve(line.slice(9));
       else if (line.startsWith('HEAD ')) wt.head = line.slice(5);
       else if (line.startsWith('branch ')) wt.branch = line.slice(7).replace(/^refs\/heads\//, '');
-      else if (line === 'detached') wt.detached = true;
       else if (line === 'prunable' || line.startsWith('prunable ')) wt.available = false;
       else if (line === 'locked' || line.startsWith('locked ')) wt.locked = true;
     }
-    wt.detached = !!wt.detached || !wt.branch;
+    // Git prints a null OID both before the first commit and for a missing linked HEAD.
+    if (!isCommitId(wt.head)) wt.head = '';
+    if (!wt.head && !wt.branch) wt.available = false;
+    // A replaced .git file can still be listed without "prunable". Never probe that checkout with Git.
+    if (!wt.main && wt.available !== false) {
+      const tree = localWorktree(wt.path);
+      if (!owner || !tree?.linked || !samePath(tree.root, wt.path) ||
+          !samePath(tree.commonDir, owner.commonDir) || tree.branch !== wt.branch) wt.available = false;
+    }
+    if (wt.available === false) wt.head = '';
+    wt.detached = !!wt.head && !wt.branch;
     return wt;
   });
 }
@@ -628,7 +644,7 @@ export function localWorktree(cwd) {
           fs.realpathSync.native(marker)))) return null;
         const commonDir = linked ? fs.realpathSync.native(path.resolve(gitDir, common)) : gitDir;
         const head = gitText(path.join(gitDir, 'HEAD'));
-        if (!head.startsWith('ref: refs/') && !/^[0-9a-f]{40,64}$/u.test(head)) return null;
+        if (!head.startsWith('ref: refs/') && !isCommitId(head)) return null;
         if (!fs.statSync(path.join(commonDir, 'objects'), { throwIfNoEntry: false })?.isDirectory()) return null;
         return { root, commonDir, linked, branch: /^ref: refs\/heads\/(.+)$/u.exec(head)?.[1] ?? null };
       }
@@ -648,7 +664,7 @@ export function localWorktree(cwd) {
  */
 export async function branches(cwd, { allRemotes = false } = {}) {
   const current = await currentBranch(cwd);
-  const checkedOut = new Map((await worktrees(cwd)).filter((w) => w.branch).map((w) => [w.branch, w.path]));
+  const checkedOut = new Map((await worktrees(cwd)).filter((w) => w.branch && w.available !== false).map((w) => [w.branch, w.path]));
   const { stdout } = await git(cwd, ['for-each-ref', '--format=%(refname)%09%(upstream:short)%09%(committerdate:unix)', 'refs/heads', allRemotes ? 'refs/remotes' : 'refs/remotes/origin']);
   const local = [];
   const remote = [];
@@ -732,6 +748,7 @@ async function createWorktree(cwd, { branch, start = null, projectBase, worktree
   const list = await worktrees(cwd);
   const existing = list.find((w) => w.branch === branch);
   if (existing) {
+    if (existing.available === false) fail(409, 'Рабочее дерево ветки недоступно');
     if (requireNew) fail(409, 'Ветка уже закреплена за другим рабочим деревом');
     return existing;
   }
@@ -797,7 +814,7 @@ export async function sweepStale(parent) {
 async function dropWorktree(cwd, wtPath, { force = false } = {}) {
   const dir = path.resolve(wtPath);
   const target = (await worktrees(cwd)).find((wt) => samePath(wt.path, dir));
-  if (!target || target.main) fail(409, 'Удаление доступно только для зарегистрированного дополнительного рабочего дерева.');
+  if (!target || target.main || target.available === false) fail(409, 'Удаление доступно только для зарегистрированного дополнительного рабочего дерева.');
   const r = await git(cwd, ['worktree', 'remove', ...(force ? ['--force'] : []), dir], { ok: [0, 1, 128, 255] });
   if (r.code) {
     fail(400, `git не удалил рабочее дерево ${dir}: ${(r.stderr || r.stdout).trim()}`);
@@ -841,7 +858,7 @@ export async function revList(cwd, range) {
   return r.code ? null : r.stdout.split('\n').filter(Boolean);
 }
 
-export const isCommitId = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+export const isCommitId = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) && !/^0+$/.test(value);
 
 export async function resolveCommit(cwd, ref) {
   const r = await git(cwd, ['rev-parse', '--verify', '-q', '--end-of-options', `${ref}^{commit}`], { ok: [0, 1, 128] });

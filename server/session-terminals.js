@@ -2,6 +2,7 @@ import path from 'node:path';
 import { launchers } from './launchers.js';
 import { mcpChildEnv } from './mcp-client.js';
 import { requireShellProfile } from './shell-profiles.js';
+import { accessError, launchAccessError } from './access-errors.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 let ptyModule; // undefined = not tried, null = failed
@@ -13,9 +14,10 @@ export async function loadPty() {
       ptyModule = m.default ?? m;
     } catch (e) {
       ptyModule = null;
-      ptyError = e.message;
+      ptyError = launchAccessError(e, 'терминал') ?? e.message;
     }
   }
+  if (ptyError instanceof Error) throw ptyError;
   if (!ptyModule) fail(501, `Терминалы недоступны: не загружается @lydell/node-pty (${ptyError})`);
   return ptyModule;
 }
@@ -58,27 +60,46 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
     if (!agentCfg) return {};
     try {
       return launchers[agentCfg.launcher]?.resolve(agentCfg).env || {};
-    } catch {
+    } catch (error) {
+      if (accessError(error)) throw error;
       return {};
     }
   }
 
   function spawnPty(s, pty, command = s.command, shell = s.shellProfile === undefined ? config.shell : requireShellProfile(s.shellProfile)) {
     const r = runtime(s.id);
-    const env = openEnv(s);
-    const p = pty.spawn(shell.command, shell.args, {
-      name: 'xterm-256color',
-      cols: r.cols || 120,
-      rows: r.rows || 30,
-      cwd: s.cwd,
-      env: { ...mcpChildEnv(config, { ...process.env, ...utf8Locale(), ...agentEnv(s) }), ...env,
-        ...(shell.id === 'git-bash' ? { CHERE_INVOKING: '1' } : {}) },
-    });
+    let p;
+    try {
+      const env = openEnv(s);
+      p = pty.spawn(shell.command, shell.args, {
+        name: 'xterm-256color',
+        cols: r.cols || 120,
+        rows: r.rows || 30,
+        cwd: s.cwd,
+        env: { ...mcpChildEnv(config, { ...process.env, ...utf8Locale(), ...agentEnv(s) }), ...env,
+          ...(shell.id === 'git-bash' ? { CHERE_INVOKING: '1' } : {}) },
+      });
+    } catch (error) {
+      onExit(s, r);
+      const denied = launchAccessError(error, 'терминал');
+      if (!denied) throw error;
+      Object.assign(s, { status: 'exited', pid: null });
+      store.appendTermLog(s.id, `\r\n${denied.message}\r\n`);
+      emit(s);
+      throw denied;
+    }
     r.pty = p;
-    p.onData((data) => {
+    const write = data => {
       if (r.pty !== p) return; // killed or replaced
       store.appendTermLog(s.id, data);
       bus.send({ t: 'term', id: s.id, data });
+    };
+    p.onData(write);
+    // node-pty can emit a pipe error asynchronously, after spawn has already returned.
+    p.on?.('error', error => {
+      if (error.code === 'EIO') return;
+      const denied = accessError(error);
+      write(`\r\n${denied?.message ?? 'Канал терминала недоступен.'}\r\n`);
     });
     p.onExit(({ exitCode }) => {
       if (r.pty !== p) return;
@@ -86,7 +107,9 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
       // Typing exit leaves the ConPTY worker and pipes open until the host is released.
       if (process.platform === 'win32') killPty(p);
       onExit(s, r);
-      const data = `\r\n[process exited with code ${exitCode}]\r\n`;
+      // ConPTY reports a failed connect through onExit before assigning a PID.
+      const denied = process.platform === 'win32' && p.pid === 0 && launchAccessError({ win32Code: exitCode }, 'терминал');
+      const data = denied ? `\r\n${denied.message}\r\n` : `\r\n[process exited with code ${exitCode}]\r\n`;
       store.appendTermLog(s.id, data);
       bus.send({ t: 'term', id: s.id, data });
       if (store.db.sessions.includes(s)) {
@@ -113,8 +136,10 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
       store.appendTermLog(s.id, '\r\n— перезапуск harness: новая сессия терминала —\r\n');
       spawnPty(s, pty, command);
     } catch (e) {
+      if (e.status === 403 && s.status === 'exited') return;
       Object.assign(s, { status: 'exited', pid: null });
-      store.appendTermLog(s.id, `\r\n[harness restarted; the terminal could not be restarted: ${e.message}]\r\n`);
+      const denied = launchAccessError(e, 'терминал');
+      store.appendTermLog(s.id, denied ? `\r\n${denied.message}\r\n` : `\r\n[harness restarted; the terminal could not be restarted: ${e.message}]\r\n`);
       emit(s);
     }
   }
@@ -133,6 +158,8 @@ export function createTerminals({ config, store, bus, runtime, emit, openEnv, on
     try {
       exe = launchers[agentCfg.launcher]?.resolve(agentCfg);
     } catch (e) {
+      const denied = launchAccessError(e, 'терминал');
+      if (denied) throw denied;
       fail(400, e.message);
     }
     if (!exe) return { command: null, env: {} };

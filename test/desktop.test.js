@@ -1,6 +1,7 @@
 // The desktop shell (`npm run desktop`): the same server in a window instead of a browser tab.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
@@ -10,6 +11,7 @@ import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
 import { desktopProfile, registerFolderPicker } from '../scripts/desktop-app.js';
+import { desktopLifecycle } from '../scripts/desktop-lifecycle.js';
 import { bundleScript, desktopEntry, infoPlist, makeShortcuts } from '../scripts/shortcut.js';
 process.env.HARNESS_TEST_NO_REAL_CLI = '1'; // the harness these tests start never runs the real agent CLI by itself
 
@@ -255,4 +257,63 @@ test('the preload only allows the picker invocation supplied by the bridge', asy
   assert.equal(await bridge.pickFolder(os.homedir()), null);
   assert.deepEqual(calls, [['desktop:pick-folder', os.homedir()]]);
   assert.equal(bridge.invoke, undefined);
+});
+
+test('режим сна общий для окон, зависит от активных агентов и освобождает запрос при выходе', async t => {
+  const dataDir = tmp('harness-sleep-');
+  const runtime = { dataDir, url: 'http://127.0.0.1:41000', pid: process.pid, instanceId: 'fixture' };
+  fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify(runtime));
+  fs.writeFileSync(path.join(dataDir, 'token'), 'fixture');
+  const app = new EventEmitter(), windows = [], started = [], stopped = [];
+  t.after(() => { app.emit('will-quit'); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  let agents = 0, denied = false;
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ instanceId: 'fixture', activeAgents: agents, active: 3 }));
+  const powerSaveBlocker = {
+    start(type) { if (denied) throw Error('unavailable'); started.push(type); return started.length - 1; },
+    isStarted(id) { return !stopped.includes(id); },
+    stop(id) { stopped.push(id); },
+  };
+  const options = { runtime, api: { app, powerSaveBlocker, BrowserWindow: { getAllWindows: () => windows } },
+    show() {
+      const actions = new Map(), frame = { origin: runtime.url };
+      const contents = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false,
+        ipc: { handle: (name, fn) => actions.set(name, fn) }, send(name, state) { this.state = state; } });
+      const win = Object.assign(new EventEmitter(), { webContents: contents, show() {}, focus() {}, isMinimized: () => false,
+        call: (name, arg) => actions.get('desktop:' + name)({ sender: contents, senderFrame: frame }, arg) });
+      windows.push(win);
+      return win;
+    } };
+  const desktop = desktopLifecycle(options);
+  const first = desktop.open(), second = desktop.open(undefined, true);
+  const set = mode => first.call('keep-awake', mode);
+  assert.equal((await set()).mode, 'off');
+  assert.equal((await set('always')).active, true);
+  assert.equal(second.webContents.state.active, true);
+  assert.equal((await second.call('keep-awake', 'always')).active, true);
+  assert.deepEqual(started, ['prevent-app-suspension']);
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal((await set('agent')).active, false);
+  assert.deepEqual(stopped, [0]);
+  agents = 1;
+  assert.equal((await set('agent')).active, true);
+  first.call('preferences', { close: 'tray' });
+  const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'desktop-preferences.json')));
+  assert.equal(stored.keepAwake, 'agent');
+  await assert.rejects(set('prevent-display-sleep'), /режим сна/);
+  assert.equal((await set('off')).active, false);
+  denied = true;
+  assert.ok((await set('always')).warning);
+  assert.equal((await set()).active, false);
+  await set('off');
+  denied = false;
+  await set('always');
+  app.emit('will-quit');
+  assert.deepEqual(stopped, [0, 1, 2]);
+  windows.length = 0;
+  const prefs = path.join(dataDir, 'desktop-preferences.json');
+  fs.writeFileSync(prefs, '{');
+  const recovered = desktopLifecycle(options).open();
+  assert.match((await recovered.call('keep-awake')).warning, /недоступны/);
+  await assert.rejects(recovered.call('keep-awake', 'always'), /прочитать настройки/);
+  assert.equal(fs.readFileSync(prefs, 'utf8'), '{');
 });

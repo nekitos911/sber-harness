@@ -8,6 +8,35 @@ import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const marker = (owner, id, sha) => `[[harness-paste:${owner}:${id}:${sha}]]`;
 
+test('файл из сообщения читается в рабочей папке чата, копия вложения защищена от записи', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const cwd = makeRepo(path.join(h.dataDir, 'project'));
+  const { body: chat } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
+  const text = '# Сводка\nПроверить UTF-8 и переносы строк.';
+  const upload = await fetch(h.srv.url + '/api/sessions/' + chat.id + '/attachments?name=' + encodeURIComponent('Сводка.md'), {
+    method: 'POST', headers: { 'x-harness-token': h.srv.token }, body: text,
+  });
+  assert.equal(upload.status, 200);
+  const { path: file } = await upload.json();
+  const read = (file, root = cwd) => h.api('GET', '/api/fs/file?' + new URLSearchParams({ cwd: root, path: file }));
+  const opened = await read(file);
+  assert.equal(opened.status, 200);
+  assert.equal(opened.body.content, text);
+  assert.equal(opened.body.readOnly, true);
+  assert.equal((await read(file, path.dirname(cwd))).status, 403);
+  assert.equal((await read(path.join(h.dataDir, 'db.json'))).status, 400);
+  assert.equal((await h.api('PUT', '/api/fs/file', { cwd, path: file, content: 'new', version: opened.body.version })).status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.equal((await read('README.md')).body.readOnly, undefined);
+  const lost = path.join(path.dirname(file), 'missing.txt');
+  assert.equal((await read(lost)).status, 404);
+  if (process.platform === 'win32') {
+    assert.equal((await h.api('POST', '/api/open', { target: 'copy-file', path: path.join(h.dataDir, 'db.json') })).status, 400);
+    assert.equal((await h.api('POST', '/api/open', { target: 'copy-file', path: lost })).status, 404);
+  }
+});
+
 test('вставка сохраняет байты, порядок и границы исходного текста', (t) => {
   const dir = tmpDir();
   t.after(() => rmrf(dir));

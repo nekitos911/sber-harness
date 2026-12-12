@@ -34,7 +34,7 @@ export function ProjectPicker({ projects, selected, onSelect }: {
           <FolderGit2 aria-hidden /><span className="select-value">{current.name}</span><ChevronDown className="select-chev" aria-hidden />
         </button>}
     <ProjectPath path={current.cwd} />
-    <Popover anchor={anchor} open={open && projects.length > 1} onClose={close} label="Выбор проекта" className="git-project-menu" matchWidth>
+    <Popover anchor={anchor} open={open && projects.length > 1} onClose={close} label="Выбор проекта" className="git-project-menu" matchWidth="exact">
       {open && <ComboList label="Проекты" placeholder="Название или путь" items={projects.map(p => ({
         key: p.id, text: `${p.name} ${p.cwd}`,
         node: <>

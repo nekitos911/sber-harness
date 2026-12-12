@@ -4,6 +4,7 @@
 import { diagnostics } from './diagnostics.js';
 import { samePath } from './workspace-paths.js';
 import { storeClipboard } from './clipboard-attachments.js';
+import { accessError, isSharingViolation } from './access-errors.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,18 +23,20 @@ import { createSessions } from './sessions.js';
 import { discoverSddWorkflows } from './sdd-workflows.js';
 import { createWorkRouting } from './work-routing.js';
 import { createOrchestration } from './orchestration.js';
+import { smartEnabled, smartFeatureKeys } from './smart-features.js';
 import * as git from './git.js';
 import { createCommitScope } from './commit-scope.js';
 import * as wfs from './fs.js';
 import { createMcpManager, loadSecrets, secretsFile, serverDefs, serversFromFile } from './mcp-client.js';
 import { registerMcpSettings } from './mcp-settings.js';
-import { extensionCatalog } from './extension-catalog.js';
-import { launchers, gigacodeCommand } from './launchers.js';
+import { composerCatalog, extensionCatalog } from './extension-catalog.js';
+import { launchers, gigacodeCommand, profileAccessRules } from './launchers.js';
 import { isAlive, locate, processStartTime } from './runner.js';
 import { connectionKey, connectionView, versionProbe } from './agent-connection.js';
-import { createModelCatalog, scanModelRefs, GRADES } from './models.js';
+import { createModelCatalog, gradeChoices, scanModelRefs, GRADES } from './models.js';
 import { suggestCheck } from './checks.js';
 import { createProjectSettings } from './project-settings.js';
+import { mergeGitConventions } from './git-conventions.js';
 import { runJob, jobStep, JOB_ID_RE } from './jobs.js';
 import { DEMO_PORT, demoOverrides, seedDemoRepos, seedDemoTasks } from './demo.js';
 import { getExternal, settleClosedTasks } from './integrations/tasks.js';
@@ -44,7 +47,7 @@ import { registerWorkspaceRoutes } from './workspace-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerHandoffRoutes } from './handoff-routes.js';
 import { registerSessionRoutes } from './session-routes.js';
-import { shellProfiles } from './shell-profiles.js';
+import { discoverShells, shellProfiles } from './shell-profiles.js';
 import { terminalIcons } from './terminal-icons.js';
 import { registerGitRoutes } from './git-routes.js';
 import { registerPrRoutes } from './pr-routes.js';
@@ -60,7 +63,7 @@ const MIME = {
 };
 const NO_BUILD_HTML = '<!doctype html><meta charset="utf-8"><title>Harness</title><body style="font-family:sans-serif;padding:2rem"><h1>UI is not built</h1><p>Run <code>npm run build</code> (or start with <code>npm run dev</code>) and reload.</p></body>';
 // optional API groups this server implements (docs/ARCHITECTURE.md "Feature flags"); a flag ships with its route
-export const FEATURES = ['launch-autonomy', 'memory-reclaim', 'assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
+export const FEATURES = [...(process.platform === 'win32' ? ['copy-file'] : []), 'queue-send-one', 'agent-access-rules', 'composer-catalog', 'launch-autonomy', 'memory-reclaim', 'assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
   'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters', 'pr-exact-status'];
 // titles of operations the UI may follow by sending x-job-id (WS { t: 'job' } frames)
 const JOB_TITLES = {
@@ -292,7 +295,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         contextFallbackTokens: a.contextFallbackTokens ?? null,
         modelGrades: a.settings?.agents?.modelGrades || {},
         modelGradeFallbacks: a.settings?.agents?.modelGradeFallbacks || {},
-        allowedGrades: a.settings?.agents?.allowedGrades ?? Object.keys(a.settings?.agents?.modelGrades ?? {}),
+        allowedGrades: a.settings?.agents?.allowedGrades ?? [...gradeChoices(a).keys()],
         taskPromptTemplate: a.taskPromptTemplate ?? null,
         freePromptTemplate: a.freePromptTemplate ?? launchers[a.launcher]?.defaults.freePromptTemplate ?? null,
         reworkPromptTemplate: a.reworkPromptTemplate ?? launchers[a.launcher]?.defaults.reworkPromptTemplate ?? null,
@@ -319,6 +322,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       // the first-run setup was finished or skipped (it is not shown again)
       user: { setupDone: !!config.user?.setupDone },
       git: { ...pick(config.git, GIT_KEYS), baseByWorkspace: db.prefs?.baseByWorkspace || {},
+        conventionsByWorkspace: db.prefs?.conventionsByWorkspace || {},
         generateMessages: config.git.generateMessages !== false, generateTimeoutSec: config.git.generateTimeoutSec, via: config.git.via === 'harness' ? 'harness' : 'agent' },
       tasks: { refreshSec: t.refreshSec ?? 0 },
       board: config.board,
@@ -331,6 +335,11 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       session: { stallSec: config.session.stallSec, revive: { attempts: config.session.revive?.attempts ?? 5, stallWakeMin: config.session.revive?.stallWakeMin ?? 15 } },
       // how long an agent may spend on one MCP server: its start in ACP, and the harness server's own (a whole sub-agent run)
       mcp: { acpStartTimeoutMs: config.mcp?.acpStartTimeoutMs ?? 30000, harnessTimeoutMs: config.mcp?.harnessTimeoutMs ?? 3600000 },
+      terminal: {
+        defaultProfile: db.prefs?.terminal?.defaultProfile ?? null,
+        byWorkspace: Object.fromEntries(db.workspaces.filter(w => w.kind !== 'root' && db.prefs?.terminal?.byWorkspace?.[w.id])
+          .map(w => [w.id, db.prefs.terminal.byWorkspace[w.id]])),
+      },
       sessions: { autoArchiveDays: config.sessions.autoArchiveDays, purgeArchivedDays: config.sessions.purgeArchivedDays ?? 0 },
       history: { adopt: config.history.adopt !== false, adoptDays: config.history.adoptDays },
       // «Разрешать всегда в этом проекте»: allow-list patterns per workspace id (stored in the db, not the config)
@@ -350,11 +359,15 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         maxActiveWorkers: config.orchestration.maxActiveWorkers, maxWorkersPerTask: config.orchestration.maxWorkersPerTask,
         maxConcurrentChecks: config.orchestration.maxConcurrentChecks, minFreeMemoryMiB: config.orchestration.minFreeMemoryMiB,
         memoryBudgetMiB: config.orchestration.memoryBudgetMiB,
+        workAreaByWorkspace: Object.fromEntries(db.workspaces.filter(w => !w.kind && db.prefs?.workAreaByWorkspace?.[w.id])
+          .map(w => [w.id, db.prefs.workAreaByWorkspace[w.id]])),
         subagentRetention: config.orchestration.subagentRetention,
         showFinishedSubagents: config.orchestration.showFinishedSubagents ?? config.orchestration.subagentRetention === 'keep',
         maxSubagentDepth: config.orchestration.maxSubagentDepth,
         subagentMcpExclude: config.orchestration.subagentMcpExclude || [],
         planCheck: config.orchestration.planCheck !== false,
+        smartFeatures: Object.fromEntries(smartFeatureKeys.map((key) => [key,
+          smartEnabled(config, key) && (key !== 'followThrough' || config.orchestration.planCheck !== false)])),
         blockBuiltinAgent: config.orchestration.subagents !== 'builtin',
       },
       integrations: {
@@ -691,6 +704,17 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if (typeof o.planCheck !== 'boolean') fail(400, 'orchestration.planCheck: нужно true или false');
       p.planCheck = o.planCheck;
     }
+    if ('smartFeatures' in o) {
+      if (!isObj(o.smartFeatures)) fail(400, 'orchestration.smartFeatures: нужен объект');
+      const entries = Object.entries(o.smartFeatures);
+      for (const [key, value] of entries) {
+        if (!smartFeatureKeys.includes(key)) fail(400, 'Неизвестная умная функция');
+        if (typeof value !== 'boolean') fail(400, `orchestration.smartFeatures.${key}: нужно true или false`);
+      }
+      if (entries.length) p.smartFeatures = Object.fromEntries(entries);
+      // Older profiles used planCheck for the same extra turn. Keep a previous opt-out until explicitly enabled.
+      if (o.smartFeatures.followThrough === true && !('planCheck' in o) && config.orchestration.planCheck === false) p.planCheck = true;
+    }
     if ('subagentMcpExclude' in o) {
       if (!isStrList(o.subagentMcpExclude)) fail(400, 'orchestration.subagentMcpExclude: список имён MCP-серверов');
       p.subagentMcpExclude = o.subagentMcpExclude.filter((x) => x !== 'harness'); // harness always comes: it is how they report
@@ -777,6 +801,27 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   async function saveSettings(body) {
     const patch = {};
     const prefs = {};
+    if (body.terminal !== undefined) {
+      const terminal = body.terminal;
+      if (!isObj(terminal) || Object.keys(terminal).some(k => k !== 'defaultProfile' && k !== 'byWorkspace') ||
+          (terminal.byWorkspace !== undefined && !isObj(terminal.byWorkspace))) {
+        fail(400, 'terminal: укажите defaultProfile или byWorkspace');
+      }
+      const profiles = new Set(discoverShells().map(p => p.id));
+      const validate = id => {
+        if (id !== null && !profiles.has(id)) fail(400, 'terminal: выберите доступную оболочку из списка или сбросьте выбор');
+      };
+      const byWorkspace = { ...db.prefs?.terminal?.byWorkspace };
+      for (const [id, value] of Object.entries(terminal.byWorkspace ?? {})) {
+        if (!db.workspaces.some(w => w.id === id && w.kind !== 'root')) fail(400, 'terminal: выберите существующий проект');
+        validate(value);
+        if (value === null) delete byWorkspace[id];
+        else byWorkspace[id] = value;
+      }
+      const { defaultProfile = db.prefs?.terminal?.defaultProfile ?? null } = terminal;
+      if (terminal.defaultProfile !== undefined) validate(defaultProfile);
+      prefs.terminal = { defaultProfile, byWorkspace };
+    }
     pendingMcpDisabled = null; // config-wide list: lives outside agents, written as is (deepMerge would concatenate arrays)
     if (body.agents !== undefined) {
       if (!isObj(body.agents)) fail(400, 'agents: нужен объект');
@@ -793,6 +838,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         !/[\x00-\x20\x7f~^:?*\[\\]/u.test(v) && !v.includes('..') && !v.includes('@{') && !v.startsWith('-') && !v.endsWith('.') &&
         v.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
       const okKey = ([k, v]) => (GIT_KEYS.includes(k) && typeof v === 'string' && v.trim())
+        || k === 'conventionsByWorkspace'
         || (k === 'baseByWorkspace' && isObj(v) && Object.entries(v).every(([id, branch]) =>
           db.workspaces.some((w) => w.id === id && w.isGit && !w.kind) && (branch === null || validBranch(branch))))
         || (k === 'generateMessages' && typeof v === 'boolean')
@@ -801,7 +847,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if (!isObj(body.git) || !Object.entries(body.git).every(okKey)) {
         fail(400, `git: непустые строки для ${GIT_KEYS.join(', ')}; generateMessages: true/false; generateTimeoutSec: 10..600`);
       }
-      const { baseByWorkspace, ...settings } = body.git;
+      const { baseByWorkspace, conventionsByWorkspace, ...settings } = body.git;
+      if (conventionsByWorkspace !== undefined) prefs.conventionsByWorkspace = mergeGitConventions(db, conventionsByWorkspace);
       if (Object.keys(settings).length) patch.git = settings;
       if (baseByWorkspace) {
         const merged = { ...db.prefs?.baseByWorkspace, ...baseByWorkspace };
@@ -887,7 +934,17 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       }
       patch.ide = ide && { command: ide.command.trim(), args: ide.args || ['{path}'] };
     }
-    if (body.orchestration !== undefined) patch.orchestration = orchestrationPatch(body.orchestration);
+    if (body.orchestration !== undefined) {
+      const settings = orchestrationPatch(body.orchestration);
+      if (Object.keys(settings).length) patch.orchestration = settings;
+      const areas = body.orchestration.workAreaByWorkspace;
+      if (areas !== undefined) {
+        if (!isObj(areas) || Object.entries(areas).some(([id, value]) => typeof value !== 'string' || value.length > 1000 ||
+            !db.workspaces.some(w => w.id === id && !w.kind))) fail(400, 'Выберите проект и опишите свою зону работы в пределах 1000 символов');
+        const merged = { ...db.prefs?.workAreaByWorkspace, ...areas };
+        prefs.workAreaByWorkspace = Object.fromEntries(Object.entries(merged).filter(([, value]) => value.trim()));
+      }
+    }
     if (body.workspaces !== undefined) {
       // GET returns rootResolved/rootAuto too: a settings round trip sends them back — read-only, ignored
       const w = isObj(body.workspaces) ? (({ rootResolved, rootAuto, ...rest }) => rest)(body.workspaces) : body.workspaces;
@@ -914,7 +971,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (disabledMcp) { next.mcpDisabled = disabledMcp; local.mcpDisabled = disabledMcp; }
     if (mcpServers) { next.mcpServers = mcpServers; local.mcpServers = mcpServers; }
     if (secretNames) { next.secretNames = secretNames; local.secretNames = secretNames; }
-    writeAtomic(config.localConfigFile, `${JSON.stringify(local, null, 2)}\n`);
+    if (Object.keys(next).length) writeAtomic(config.localConfigFile, `${JSON.stringify(local, null, 2)}\n`);
     Object.assign(config, next);
     if (patch.orchestration) sessions.wakeExecution();
     if (patch.orchestration || patch.agents || disabledMcp || mcpServers) orch.wakePlans();
@@ -1107,6 +1164,10 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('GET', '/api/sessions/:id/mcp-discovery', ({ params, query }) =>
     orch.sessionFacilities(sessions.get(params.id), query.nodeId));
   route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
+  route('GET', '/api/agents/:id/access-rules', ({ params }) => {
+    if (!Object.hasOwn(config.agents, params.id)) fail(404, 'Агент не найден');
+    return profileAccessRules(config.agents[params.id]);
+  });
   route('POST', '/api/agents/:id/connection', ({ params, body }) => checkAgentConnection(params.id, body));
   route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {
     const agentCfg = Object.hasOwn(config.agents, params.id) && config.agents[params.id];
@@ -1116,7 +1177,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     let activeSession;
     let catalogWorkspaceId;
     let scopeLabel = 'Настройки агента и пользователя';
-    const extensions = query.extensions === '1';
+    const composer = query.composer === '1';
+    const extensions = composer || query.extensions === '1';
     const ownsTree = (workspace, tree) => {
       if (!workspace?.isGit || !tree?.linked) return false;
       const repo = git.localWorktree(workspace.path);
@@ -1162,6 +1224,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       projectDirs = [cwd];
       scopeLabel = query.treePath ? path.basename(cwd) : workspace.name || path.basename(cwd) || cwd;
     }
+    if (composer) return composerCatalog({ agentCfg, session: activeSession, cwd, projectDirs,
+      acpCommands: activeSession && sessions.acpCommands(activeSession.id) });
     const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: extensions || query.catalog === '1' });
     if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
       session: activeSession, cwd, projectDirs: projectDirs ?? [],
@@ -1302,6 +1366,21 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     sendHtml(res, fs.existsSync(index) ? injectToken(fs.readFileSync(index, 'utf8')) : NO_BUILD_HTML);
   }
 
+  function serveFile(res, file, headers) {
+    // Opening can fail even after stat succeeded. Don't send a successful response before open.
+    const stream = fs.createReadStream(file);
+    res.once('close', () => stream.destroy());
+    stream.on('error', error => {
+      if (res.headersSent) res.destroy();
+      else if (!res.destroyed) sendFailure(res, error, 500);
+    });
+    stream.once('open', () => {
+      if (res.destroyed) return;
+      res.writeHead(200, headers);
+      stream.pipe(res);
+    });
+  }
+
   function serveStatic(req, res, pathname) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'метод не поддерживается' });
     let file;
@@ -1312,8 +1391,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     }
     const rel = path.relative(distDir, file);
     if (!rel.startsWith('..') && !path.isAbsolute(rel) && rel !== 'index.html' && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'x-content-type-options': 'nosniff' });
-      return fs.createReadStream(file).pipe(res);
+      return serveFile(res, file, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'x-content-type-options': 'nosniff' });
     }
     if (path.extname(pathname) && pathname !== '/index.html') return sendJson(res, 404, { error: 'не найдено' });
     return serveIndex(res, pathname);
@@ -1334,8 +1412,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       res.writeHead(304, headers);
       return res.end();
     }
-    res.writeHead(200, { ...headers, 'content-length': f.size });
-    return fs.createReadStream(f.abs).pipe(res);
+    return serveFile(res, f.abs, { ...headers, 'content-length': f.size });
   }
 
   /**
@@ -1364,6 +1441,16 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     for (let n = 2; fs.existsSync(file); n++) file = path.join(dir, `${stamp}-${n}-${name}`);
     fs.writeFileSync(file, Buffer.concat(chunks));
     return sendJson(res, 200, { path: file });
+  }
+
+  function sendFailure(res, error, status) {
+    const system = status !== 401 && status !== 409 && !error.details?.code &&
+      (accessError(error) || (isSharingViolation(error) && { code: 'RESOURCE_BUSY', message: 'Ресурс сейчас занят.' }));
+    const prefix = error.details?.commitCreated ? `Коммит ${error.details.hash} создан. Отправка не завершена. ` : '';
+    sendJson(res, status, {
+      error: system ? prefix + system.message : error.message || String(error),
+      ...(system && { code: system.code }), ...error.details,
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -1426,11 +1513,11 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if (vite) {
         return vite.middlewares(req, res, (err) => (err ? sendJson(res, 500, { error: err.message }) : serveIndex(res, u.pathname).catch((e) => sendJson(res, 500, { error: e.message }))));
       }
-      return serveStatic(req, res, u.pathname);
+      return await serveStatic(req, res, u.pathname);
     } catch (e) {
       const status = Number.isInteger(e.status) ? e.status : 500;
-      if (!Number.isInteger(e.status)) console.error(`[harness] ${req.method} ${u.pathname}:`, e);
-      if (!res.headersSent) sendJson(res, status, { error: e.message || String(e), ...(e.details || {}) });
+      if (!Number.isInteger(e.status) && !accessError(e) && !isSharingViolation(e)) console.error(`[harness] ${req.method} ${u.pathname}:`, e);
+      if (!res.headersSent) sendFailure(res, e, status);
       else res.end();
     }
   });

@@ -40,7 +40,8 @@ test('commit message: the agent writes it (plan mode, quick args, no chat); the 
   const before = (await h.api('GET', '/api/state')).body.sessions.length;
   const r = await generate(repo, 'commit');
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.deepEqual([r.body.title, r.body.body], [`${task.id} PROJ-1 Тестовое сообщение`, 'Что и зачем.']);
+  assert.deepEqual([r.body.title, r.body.body], [`${task.id} Тестовое сообщение`, 'Что и зачем.']);
+  assert.equal(r.body.commitAdvice, undefined, 'an older helper can omit the advice');
   assert.equal(typeof r.body.ms, 'number');
   assert.equal((await h.api('GET', '/api/state')).body.sessions.length, before, 'no chat appears');
   // its own settings: no CLI chat record (GigaCode records every headless run otherwise), cwd in the helper folder
@@ -52,21 +53,23 @@ test('commit message: the agent writes it (plan mode, quick args, no chat); the 
   const prompt = run.argv[run.argv.indexOf('-p') + 1];
   assert.match(prompt, /Задача: .+ — Лимиты/);
   assert.match(prompt, /Diff:\n[\s\S]*новая строка/);
-  assert.match(prompt, /Последние коммиты репозитория:/);
+  assert.doesNotMatch(prompt, /Последние коммиты репозитория:/);
+  assert.match(prompt, /"commitAdvice"/);
 
   change(plain, 'без ключа');
-  assert.equal((await generate(plain, 'commit')).body.title, 'PROJ-1 Тестовое сообщение', 'no key: the title as written');
+  assert.equal((await generate(plain, 'commit')).body.title, 'Тестовое сообщение', 'do not invent an issue number');
 });
 
 test('limits: commit title ≤ 72 chars, PR title ≤ 100 bytes and body ≤ min(bodyBytes, 300 chars), the key stays', async () => {
   change(repo, '#genlong');
   const c = (await generate(repo, 'commit')).body;
-  assert.ok(Array.from(c.title).length <= 72 && c.title.startsWith(`${task.id} PROJ-1 Очень`), c.title);
+  assert.ok(Array.from(c.title).length <= 72 && c.title.startsWith(`${task.id} Очень`), c.title);
   const p = (await generate(repo, 'pr')).body;
   assert.ok(Buffer.byteLength(p.title) <= 100 && p.title.startsWith(`${task.id} `), p.title);
   assert.ok(Array.from(p.body).length <= 300 && Buffer.byteLength(p.body) <= 512, `${p.body.length} chars`);
   const prompt = helperRuns().at(-1).argv.find((a) => a.startsWith('HARNESS_GENERATE_MESSAGE'));
   assert.match(prompt, /pull request из ветки feature\/лимиты/);
+  assert.doesNotMatch(prompt, /commitAdvice/);
 });
 
 test('quick args that make the CLI fail before any output: one retry without them, remembered', async () => {

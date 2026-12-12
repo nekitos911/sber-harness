@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronRight, Clock, CornerLeftUp, Folder, HardDrive } from 'lucide-react'
-import { api, ApiError, errorText, qs } from '../api'
+import { api, ApiError, errorText, isSystemFailure, qs } from '../api'
 import { useFeature, useStore } from '../store'
 import { basename, folderCrumbs, isAbsolutePath } from '../lib/format'
 import { Modal } from './ui/Dialog'
@@ -18,10 +18,10 @@ type PickerProps = { title?: string; initial?: string | null; submitLabel?: stri
 export function FolderPicker(props: PickerProps) {
   const native = useStore((s) => s.desktop?.pickFolder)
   const localPicker = useFeature('pick-folder') && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
-  const [fallback, setFallback] = useState(false)
+  const [fallback, setFallback] = useState<string>()
   const request = useRef<Promise<string | null> | null>(null)
   useEffect(() => {
-    if ((!native && !localPicker) || fallback) return
+    if ((!native && !localPicker) || fallback !== undefined) return
     let mounted = true
 
     const initial = props.initial && isAbsolutePath(props.initial) ? props.initial.trim() : undefined
@@ -31,13 +31,13 @@ export function FolderPicker(props: PickerProps) {
       if (!mounted) return
       if (path) props.onPick(path)
       else props.onClose()
-    }, () => { if (mounted) setFallback(true) })
+    }, error => { if (mounted) setFallback(isSystemFailure(error) ? errorText(error) : '') })
     return () => { mounted = false }
   }, [native, localPicker, fallback]) // eslint-disable-line react-hooks/exhaustive-deps
-  return (!native && !localPicker) || fallback ? <FolderBrowser {...props} /> : null
+  return (!native && !localPicker) || fallback !== undefined ? <FolderBrowser {...props} notice={fallback} /> : null
 }
 
-function FolderBrowser({ title = 'Выбор папки', initial, submitLabel = 'Выбрать эту папку', onPick, onClose }: PickerProps) {
+function FolderBrowser({ title = 'Выбор папки', initial, submitLabel = 'Выбрать эту папку', onPick, onClose, notice }: PickerProps & { notice?: string }) {
   const recent = useStore((s) => s.recentFolders)
   const folders = useFeature('folders')
   const [at, setAt] = useState(() => ({ path: initial ?? '' }))
@@ -96,6 +96,7 @@ function FolderBrowser({ title = 'Выбор папки', initial, submitLabel =
     <Modal title={title} submitLabel={selected || current?.manual ? submitLabel : 'Открыть папку'} wide
       disabled={!valid || (!current && typed.trim() === at.path)} onClose={onClose}
       onSubmit={() => selected || current?.manual ? onPick(typed.trim()) : navigate(typed.trim())}>
+      {notice && <p className="field-hint" role="status">Системное окно недоступно. {notice} Выберите папку здесь.</p>}
       <div className="fp-path">
         <input className="input mono" data-initial-focus aria-label="Путь к папке" placeholder="Вставьте путь и нажмите Enter" value={typed} aria-invalid={!!typed.trim() && !valid}
           onChange={(e) => setTyped(e.target.value)}

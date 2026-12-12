@@ -75,11 +75,19 @@ export async function apiBlobUrl(path: string): Promise<string> {
   } catch {
     throw new ApiError('Сервер недоступен', 0)
   }
-  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status)
+  if (!res.ok) {
+    const data = await res.json().catch(() => null)
+    throw new ApiError(data?.error ?? `HTTP ${res.status}`, res.status, data)
+  }
   return URL.createObjectURL(await res.blob())
 }
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+export function isSystemFailure(e: unknown) {
+  if (!(e instanceof ApiError) || !e.data || typeof e.data !== 'object' || !('code' in e.data)) return false
+  return e.data.code === 'ELEVATION_REQUIRED' || e.data.code === 'ACCESS_DENIED' || e.data.code === 'RESOURCE_BUSY'
+}
 
 export function qs(params: Record<string, string | number | null | undefined>) {
   const p = new URLSearchParams()

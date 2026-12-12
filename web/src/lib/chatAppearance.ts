@@ -1,7 +1,7 @@
 export const chatWidths = { comfortable: 'Комфортная', wide: 'Широкая', full: 'Полная' }
 export type ChatWidth = keyof typeof chatWidths
 export type ChatAppearance = { size: number; width: ChatWidth }
-export const defaultAppearance: ChatAppearance = { size: 13, width: 'comfortable' }
+export const defaultAppearance: ChatAppearance = { size: 14, width: 'comfortable' }
 export const minSize = 11
 export const maxSize = 26
 

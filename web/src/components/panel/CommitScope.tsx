@@ -8,6 +8,8 @@ import { openSession, useStore, wtKey } from '../../store'
 import { DiffLines } from '../DiffLines'
 import { IconButton, Segmented } from '../ui'
 import { Modal } from '../ui/Dialog'
+import { useCommitAdvice } from '../GenerateMessage'
+import { multipleTasks } from '../../lib/commitAdvice'
 
 const GROUPS = {
   available: 'Доступны для коммита', unknown: 'Источник не подтверждён', reserved: 'Зарезервированы',
@@ -56,6 +58,7 @@ export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, cl
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const sessions = useStore(st => st.sessions)
+  const showAdvice = useCommitAdvice(cwd)
   const visible = current.files.filter(f => staged ? f.staged : f.worktree)
   const tree = useStore(st => Object.values(st.worktrees).flat().find(w => w && wtKey(w.path) === wtKey(cwd)))
   const caption = tree?.main ? 'Основная копия' : tree ? worktreeCaption(tree) : current.worktreeLabel
@@ -91,6 +94,9 @@ export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, cl
         onChange={v => { setStaged(v === 'index'); reset() }} />
       <IconButton icon={<RefreshCw />} label="Обновить список файлов" disabled={busy} onClick={() => void run(true)} />
     </div>
+    {showAdvice && !error && multipleTasks(visible, paths, sessions) && <p className="commit-advice" role="status">
+      Выбраны файлы из разных задач. Если изменения независимы, их удобнее проверить в отдельных коммитах.
+    </p>}
     {error && <div role="alert" className="scope-error">{error}
       <button type="button" className="link-btn" disabled={busy} onClick={() => void run(true)}>Обновить и проверить снова</button></div>}
     <div className="scope-list">{!visible.length && <p className="muted">{staged ? 'В индексе нет изменений.' : 'В рабочей копии нет неиндексированных изменений.'}</p>}
@@ -109,7 +115,7 @@ export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, cl
               <label><input type="checkbox" checked={paths.includes(f.path)} disabled={busy || !!error || !!f.blocked || !staged && partial}
                 onChange={e => { const checked = e.currentTarget.checked; setPaths(previous => checked ? [...previous, f.path] : previous.filter(p => p !== f.path)) }} />
                 <span className="scope-path">{f.path}</span></label>
-              <span className="scope-file-status" title={STATUS[status] || status}>{STATUS[status] || status}</span>
+              <span className="scope-file-status" data-tip={STATUS[status] || status}>{STATUS[status] || status}</span>
               {stat && <span className="diff-stat num" aria-label={`Добавлено ${stat.added}, удалено ${stat.removed}`}>
                 {!!stat.added && <span className="add">+{stat.added}</span>}{!!stat.removed && <span className="del">−{stat.removed}</span>}</span>}
               {!f.blocked && <IconButton size="sm" label={`Изменения файла ${f.path}`} aria-expanded={diff === f.path}

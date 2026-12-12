@@ -3,6 +3,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { startServer } from '../server/index.js';
 import { tmpDir, rmrf, makeRepo, startTestServer } from './helpers.js';
 
 const root = tmpDir('харнесс репы ');
@@ -44,6 +45,50 @@ test('a saved workspace becomes a Git repository without losing its id or linked
     assert.equal(ws.isGit, true);
     assert.equal((await h.api('GET', `/api/workspaces/${ws.id}/worktrees`)).body[0].branch, 'develop');
   } finally { await h.close(); rmrf(projects); }
+});
+
+test('выбор внешнего проекта сохраняет общую папку, прежний ID и адрес запуска', async t => {
+  const outside = tmpDir('другие проекты ');
+  const repo = makeRepo(path.join(outside, 'ledger'));
+  const configOverrides = { workspaces: { repos: [path.join(root, 'ledger'), path.join(root, 'payments svc')] }, defaultAgent: 'mock', history: { adopt: false }, mcpServersFrom: null };
+  const h = await startTestServer(configOverrides);
+  let restarted;
+  t.after(async () => { await restarted?.close(); await h.close(); rmrf(outside); });
+  const list = async () => (await h.api('GET', '/api/state')).body.workspaces;
+  const shared = (await list()).find(w => w.kind === 'root');
+  assert.equal(shared.path, root);
+  const open = () => h.api('POST', '/api/workspaces', { path: repo });
+  const [a, b] = await Promise.all([open(), open()]);
+  assert.equal(a.status, 200);
+  assert.equal(a.body.id, b.body.id);
+  assert.equal((await list()).filter(w => w.path === repo).length, 1);
+  assert.deepEqual((await list()).find(w => w.kind === 'root'), shared);
+  const request = await h.api('POST', '/api/handoff', { input: 'Проверь проект', workspaceId: a.body.id, agent: 'mock' });
+  assert.equal(request.status, 200);
+  assert.equal(request.body.session.cwd, repo);
+  assert.equal(request.body.session.workspaceId, a.body.id);
+  const plain = path.join(outside, 'папка без Git');
+  fs.mkdirSync(plain);
+  const previous = await h.api('POST', '/api/workspaces', { path: plain, kind: 'folder' });
+  const project = await h.api('POST', '/api/workspaces', { path: plain });
+  assert.equal(project.body.id, previous.body.id);
+  assert.equal(project.body.kind, undefined);
+  assert.equal(project.body.isGit, false);
+  const plainRequest = await h.api('POST', '/api/handoff', { input: 'Проверь документы', workspaceId: project.body.id, agent: 'mock' });
+  assert.equal(plainRequest.status, 200);
+  assert.equal(plainRequest.body.session.cwd, plain);
+  assert.equal(plainRequest.body.session.workspaceId, previous.body.id);
+  assert.equal(fs.existsSync(path.join(plain, '.git')), false);
+  const missing = await h.api('POST', '/api/workspaces', { path: path.join(outside, 'нет диска') });
+  assert.equal(missing.status, 400);
+  assert.match(missing.body.error, /Папка не найдена/);
+  assert.deepEqual((await list()).find(w => w.kind === 'root'), shared);
+  await h.srv.close();
+  restarted = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides });
+  const state = await (await fetch(restarted.url + '/api/state', { headers: { 'x-harness-token': restarted.token } })).json();
+  assert.deepEqual(state.workspaces.find(w => w.kind === 'root'), shared);
+  assert.deepEqual(state.workspaces.find(w => w.id === a.body.id), a.body);
+  assert.deepEqual(state.workspaces.find(w => w.id === project.body.id), project.body);
 });
 
 test('clone uses the same folder as create, rejects duplicate or unsafe destinations', async t => {

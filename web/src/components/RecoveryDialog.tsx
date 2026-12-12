@@ -1,11 +1,10 @@
-import { useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { closeDialog, openSession, setState, toast, useStore } from '../store'
 import { ago, basename, plural } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { loadRecovery } from '../lib/recovery'
 import type { RecoveryItem } from '../types'
-import { StatusIcon } from './bits'
 import { Modal } from './ui/Dialog'
 import { Checkbox, MenuButton } from './ui'
 import { Ellipsis, MessageSquare } from 'lucide-react'
@@ -17,20 +16,28 @@ export function RecoveryDialog() {
   const recovery = useStore((s) => s.recovery)
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
-  // The rows as the dialog opened: resumed ones stay (their status turns «работает» live), dismissed ones go.
-  const [items, setItems] = useState(() => recovery?.sessions ?? [])
+  // Don't select newly interrupted turns in an open confirmation.
+  const [batch] = useState(() => new Map(recovery?.sessions.map(s => [s.id, s.at])))
+  const items = recovery?.sessions.filter(s => batch.get(s.id) === s.at) ?? []
   const [picked, setPicked] = useState<Set<string>>(() => new Set((items.length === 1 ? items : items.filter(preChecked)).map((s) => s.id)))
   const [message, setMessage] = useState(() => loadDraft<string>('recovery:message') ?? recovery?.message ?? '')
-  const [resumed, setResumed] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
   const submitting = useRef(false)
-  const left = items.filter((s) => !resumed.has(s.id))
-  const chosen = left.length === 1 ? left : left.filter((s) => picked.has(s.id))
   const many = items.length > 1
+  const chosen = many ? items.filter(s => picked.has(s.id)) : items
   const checks = chosen.filter(it => it.reason === 'unknown_result').length
   const checksOnly = chosen.length > 0 && chosen.every(s => s.reason === 'unknown_result')
 
+  useLayoutEffect(() => {
+    if (!items.length) closeDialog()
+  }, [items.length])
+  if (!items.length) return null
+
+  const removeRows = (ids: string[]) => setState(s => {
+    const rest = s.recovery?.sessions.filter(x => !ids.includes(x.id) || batch.get(x.id) !== x.at) ?? []
+    return { recovery: rest.length ? { ...s.recovery!, sessions: rest } : null }
+  })
   const edit = (v: string) => { setMessage(v); saveDraft('recovery:message', v === recovery?.message ? null : v) }
   const toggle = (id: string, on: boolean) => setPicked((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n })
   const dismiss = async (id: string) => {
@@ -41,7 +48,7 @@ export function RecoveryDialog() {
     try {
       const result = await api<{ dismissed: string[] }>('POST', '/recovery/dismiss', { sessionIds: [id] }, { timeoutMs: 12000 })
       if (!result.dismissed?.includes(id)) throw new Error('Сервер не подтвердил скрытие уведомления.')
-      setItems((list) => list.filter((x) => x.id !== id))
+      removeRows([id])
       void loadRecovery(false)
     } catch (e) { setFeedback(errorText(e)) }
     finally { submitting.current = false; setBusy(false) }
@@ -58,12 +65,8 @@ export function RecoveryDialog() {
         void loadRecovery(false)
         return
       }
-      setResumed((r) => new Set([...r, ...ids]))
       saveDraft('recovery:message', null)
-      setState((s) => {
-        const rest = s.recovery?.sessions.filter((x) => !ids.includes(x.id)) ?? []
-        return { recovery: rest.length ? { ...s.recovery!, sessions: rest } : null }
-      })
+      removeRows(ids)
       closeDialog() // the rest (if any) stays under «Прерванные» in the inbox
       if (ids.length === 1) openSession(ids[0])
       else toast(`Передано на продолжение: ${ids.length}`, 'ok')
@@ -80,33 +83,33 @@ export function RecoveryDialog() {
   return (
     <Modal
       title={many ? 'Прерванные чаты' : 'Работа прервалась'}
-      submitLabel={!left.length ? 'Готово' : many ? 'Продолжить (' + chosen.length + ')' : 'Продолжить работу'}
+      submitLabel={many ? 'Продолжить (' + chosen.length + ')' : 'Продолжить работу'}
       cancelLabel="Позже"
       lockWhileBusy
       busy={busy}
-      disabled={left.length > 0 && !chosen.length}
+      disabled={!chosen.length}
       wide
       onClose={closeDialog}
-      onSubmit={() => (left.length ? void resume(chosen) : closeDialog())}
+      onSubmit={() => void resume(chosen)}
     >
       <div className="recovery-content">
       {many && <div className="recovery-choose">
-        <Checkbox checked={left.length > 0 && chosen.length === left.length} disabled={busy} onChange={(on) => setPicked(new Set(on ? left.map(it => it.id) : []))}>Выбрать все</Checkbox>
-        <span className="num muted">Выбрано {chosen.length} из {left.length}</span>
+        <Checkbox checked={chosen.length === items.length} indeterminate={chosen.length > 0 && chosen.length < items.length}
+          disabled={busy} onChange={(on) => setPicked(new Set(on ? items.map(it => it.id) : []))}>Выбрать все</Checkbox>
+        <span className="num muted">Выбрано {chosen.length} из {items.length}</span>
       </div>}
       {feedback && <p className="field-error" role="status">{feedback}</p>}
       <ul className="recovery-list">
         {items.map((it) => {
           const s = sessions.find((x) => x.id === it.id)
           const task = it.taskId ? tasks.find((t) => t.id === it.taskId) : undefined
-          const done = resumed.has(it.id)
+          const title = task?.title || it.title
           return (
-            <li key={it.id} className="recovery-row" data-done={done || undefined}>
+            <li key={it.id} className="recovery-row">
               <div className="recovery-name">
-                {many && <Checkbox checked={done || picked.has(it.id)} disabled={busy || done} onChange={(v) => toggle(it.id, v)}><span className="sr-only">{it.title}</span></Checkbox>}
-                <button type="button" className="recovery-title" title="Открыть переписку" onClick={() => { closeDialog(); openSession(it.id) }}>
-                  {s ? <StatusIcon session={s} /> : null}
-                  <strong className="ellipsis" title={it.title}>{task?.title || it.title}</strong>
+                {many && <Checkbox checked={picked.has(it.id)} disabled={busy} onChange={(v) => toggle(it.id, v)}><span className="sr-only">{title}</span></Checkbox>}
+                <button type="button" className="recovery-title" aria-description="Открыть переписку" data-tip={title} data-tip-trunc onClick={() => { closeDialog(); openSession(it.id) }}>
+                  <strong className="ellipsis">{title}</strong>
                   {task && <span className="chip chip-mono">{task.externalId ?? task.id}</span>}
                 </button>
               </div>
@@ -121,8 +124,7 @@ export function RecoveryDialog() {
                   {it.subagents.length} {plural(it.subagents.length, 'исполнитель', 'исполнителя', 'исполнителей')} у координатора
                 </span>
               )}
-              {done ? <span className="recovery-state">продолжена</span>
-                : !many ? <button className="btn btn-ghost btn-sm" type="button" onClick={() => { closeDialog(); openSession(it.id) }}><MessageSquare />Открыть чат</button>
+              {!many ? <button className="btn btn-ghost btn-sm" type="button" onClick={() => { closeDialog(); openSession(it.id) }}><MessageSquare />Открыть чат</button>
                 : <MenuButton label={`Действия: ${it.title}`} icon={<Ellipsis />} align="right" items={[
                   { label: 'Посмотреть переписку', onSelect: () => { closeDialog(); openSession(it.id) } },
                   ...(it.reason !== 'unknown_result' ? [{ label: 'Скрыть уведомление', onSelect: () => void dismiss(it.id) }] : []),
@@ -131,12 +133,12 @@ export function RecoveryDialog() {
           )
         })}
       </ul>
-      {!!left.length && <div className="recovery-next">
+      <div className="recovery-next">
         {checks > 0 && <p>Агент восстановит контекст. Если неясно, завершилась ли операция, он запросит подтверждение в чате.</p>}
         {!checks && !!chosen.length && <p>История и очередь сохранены.</p>}
         {!chosen.length && <p>Выберите чаты для продолжения.</p>}
-      </div>}
-      {left.length > 0 && !checksOnly && (
+      </div>
+      {!checksOnly && (
         <details className="recovery-instruction">
           <summary>Инструкция при продолжении</summary>
           <textarea aria-label="Инструкция при продолжении" className="textarea" rows={3} value={message} onChange={(e) => edit(e.target.value)} />

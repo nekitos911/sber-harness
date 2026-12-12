@@ -43,14 +43,11 @@ export function workSnapshot(s: Session, messages: Message[], workers: Session[]
   const current = messages.filter(m => m.sessionId === s.id && m.turn === turn)
   const tools = current.filter(m => m.kind === 'tool' && m.tool?.status === 'running')
   const plan = s.orchestrationPlan
-  const node = plan?.nodes.find(n => n.state === 'running' || n.state === 'verifying')
   const delegated = s.waitingForCoordinator || s.pendingPlanQuestions?.length || s.delegatedPermissionId
   const error = state === 'error' || state === 'interrupted'
-  const active = state === 'running' || state === 'idle'
+  // PlanProgress knows which workers are actually running. The first open item may just be waiting.
   const step = delegated ? 'Ждёт координатора'
     : state === 'running' && tools.length ? toolRunSummary(tools, true, s.cwd)
-    : active && node ? firstLine(node.goal)
-    : active && s.planOpen?.length ? firstLine(s.planOpen[0])
     : state === 'idle' ? '' : STATE_LABEL[state]
   const answer = error ? current.findLast(m => m.kind === 'error')
     : state === 'idle' || state === 'done' ? current.findLast(m => m.kind === 'assistant' && m.text.trim()) : undefined
@@ -59,7 +56,7 @@ export function workSnapshot(s: Session, messages: Message[], workers: Session[]
   const label = error || report?.status === 'failed' || report?.status === 'timeout' ? 'Ошибка'
     : report?.status === 'no_report' ? 'Без отчёта' : report ? 'Отчёт' : 'Ответ'
   return { step, label, result: result ? plainInline(firstLine(result)).slice(0, 320) : '',
-    messageId: report && !error ? undefined : answer?.id, totals: teamProgress(workers, plan).summary }
+    messageId: report && !error ? undefined : answer?.id, totals: plan?.nodes.length ? '' : teamProgress(workers).summary }
 }
 
 /** One line of the task: «/full-task KEY · title» for a command with a bound task, else the first line. */

@@ -17,13 +17,13 @@
   font-size: var(--fs-base); font-weight: 600;
 }
 .git-project-picker strong svg { flex: none; width: 15px; height: 15px; color: var(--ink-3); }
-.git-project-picker .select-trigger { width: min(100%, 440px); }
+.git-project-picker .select-trigger { width: 100%; }
 .git-path {
   display: block; min-width: 0; max-width: 100%; color: var(--ink-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; user-select: all;
 }
 .git-path:focus-visible { outline-offset: 0; border-radius: var(--r-1); }
-.git-project-menu .combo { width: min(408px, calc(100vw - 24px)); }
+.git-project-menu .combo { min-width: 0; width: 100%; }
 .git-project-menu .option-main { gap: 3px; }
 .git-project-menu .option { padding-block: 7px; }
 .git-empty, .git-edit, .git-run { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -38,4 +38,9 @@
 .git-example code { color: var(--ink-2); }
 .git-pending { min-height: 150px; }
 .git-scope .check-result { width: 100%; min-width: 0; }
+.git-scope .set-control:has(> .check-result) { display: contents; }
+.git-scope .set-control:has(> .check-result) > :is(.check-result, .field-error, .settings-save-error) { grid-column: 1 / -1; }
+.git-scope .check-result > .collapse > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.git-scope .check-result .git-edit { flex-wrap: wrap; }
+.git-scope .check-result .git-edit .input { flex: 1 1 min(100%, 220px); }
 .git-scope .check-result pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16em; overflow-y: auto; }

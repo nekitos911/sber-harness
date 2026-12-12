@@ -230,12 +230,13 @@ export function AgentsView() {
             <input ref={searchRef} className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
               onChange={e => { setQuery(e.target.value); reset() }} />
           </div>
-          <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }} display={`Группы: ${GROUPS[group]}`}
+          <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }}
+            display={group === 'none' ? 'Без групп' : <><span className="ag-group-label">Группы: </span>{GROUPS[group]}</>}
             options={(Object.keys(GROUPS) as GroupBy[]).map(g => ({ value: g, label: GROUPS[g] }))} />
           <Select size="sm" label="Фильтр работ" value={filter} onChange={updateFilter}
             options={FILTERS.map(f => ({ value: f, label: `${FILTER_LABEL[f]} (${totals[f]})` }))} />
           {(selecting || visible.length > 0) && <button type="button" className="btn btn-sm" aria-pressed={selecting}
-            onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Закончить выбор' : 'Выбрать'}</button>}
+            onClick={() => { setSelecting(!selecting); setPicked(new Set()) }}>{selecting ? 'Отмена' : 'Выбрать'}</button>}
         </div>
       </header>
       <span className="sr-only" role="status" aria-atomic="true">{loaded && `Работ в разделе «${FILTER_LABEL[filter]}» по текущему фильтру: ${visible.length}`}</span>
@@ -366,7 +367,8 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const selectingTask = task ? { title: task.title, key: task.externalId ?? task.id } : undefined
   const ownPlan = useStore(st => workerPlan(s, st.sessions))
   const delegatePlan = useStore(st => workerPlan(who, st.sessions))
-  const title = ownPlan ? workerName(s, ownPlan).primary : agentWorkTitle(s.title, selectingTask)
+  const ownName = ownPlan && workerName(s, ownPlan)
+  const title = ownName?.primary || agentWorkTitle(s.title, selectingTask)
   const key = selectingTask?.key ?? agentTaskKey(s.title)
   const position = project(s)
   const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
@@ -467,12 +469,13 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
         <div className="ag-main">
           <div className="ag-title">
             <button type="button" className="ag-name" id={`agent-title-${encodeURIComponent(s.id)}`} aria-keyshortcuts="ArrowDown ArrowUp ArrowRight ArrowLeft" onKeyDown={rowKeys}
-              onClick={() => openSession(s.id)} data-tip={title === s.title ? title : s.title}>{title}</button>
+              onClick={() => openSession(s.id)} data-tip={s.title}>{title}</button>
             {key && (task
               ? <button type="button" className="chip chip-mono ag-key" onClick={() => openTask(task.id)} aria-label={`Открыть задачу ${key}`}>{key}</button>
               : !title.endsWith(key) && <span className="ag-key mono">{key}</span>)}
           </div>
           <div className="ag-meta">
+            {ownName?.teamRole && <span className="ellipsis" data-tip={ownName.teamRole}>{ownName.teamRole}</span>}
             {pathHit && <span className="ellipsis" data-tip={pathHit}>{pathHit}</span>}
             {(!overview || !['fail', 'review'].includes(r.cat)) && <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>}
             <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
@@ -550,7 +553,7 @@ function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: L
             <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={name.details}>{agentWorkTitle(name.primary)}</button>
             {name.secondary && <span className="muted">{name.secondary}</span>}
             <div className="ag-meta">
-              {s.role && <span>{ROLE[s.role]}</span>}
+              {s.role && <span>{name.teamRole || ROLE[s.role]}</span>}
               <button type="button" className="ag-workplace" data-tip={path} onClick={() => openWorktree(path)}>
                 {project(s).name}{s.worktreePath && basename(path) !== project(s).name && ` / ${basename(path)}`}{s.branch && ` · ${s.branch}`}
               </button>

@@ -1,0 +1,58 @@
+.settings-body .project-directory, .settings-body .project-heading {
+  grid-template-columns: minmax(0, 1fr);
+}
+.settings-body #set-projects > .set-rows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+  overflow: hidden;
+}
+.settings-body .project-directory .project-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.settings-body .project-directory .project-entry + .project-entry {
+  border-top: 1px solid var(--rule-soft);
+}
+.project-directory .project-entry:hover, .project-directory .project-entry:focus-visible {
+  background: var(--deck-2);
+}
+.project-entry:focus-visible { outline-offset: -2px; }
+.project-entry-text { min-width: 0; display: grid; gap: 3px; }
+.project-entry-text strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+.project-entry-kind, .project-entry > svg { color: var(--ink-3); font-size: var(--fs-sm); }
+.project-entry > svg { width: 15px; height: 15px; }
+.project-entry .git-path { font-size: var(--fs-sm); user-select: none; }
+.settings-head-main .project-breadcrumb {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-heading > .btn { justify-self: start; }
+.project-tools-back { min-width: 0; margin-bottom: 12px; }
+.project-tools-back .btn { overflow-wrap: anywhere; }
+.project-heading > div, .project-heading h2, .project-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-heading .project-entry-kind { flex: none; }
+.project-tools { flex-wrap: wrap; }
+@container (max-width: 480px) {
+  .settings-body .project-directory .project-entry { gap: 7px; padding: 10px; }
+}

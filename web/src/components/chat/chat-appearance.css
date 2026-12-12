@@ -4,7 +4,7 @@
 .chat > :is(.chat-scroll, .chat-bottom) > .chat-col { max-width: var(--chat-reading-width, 800px); }
 
 .chat .chat-scroll .chat-col {
-  --fs-md: var(--chat-text-size, 13px);
+  --fs-md: var(--chat-text-size, var(--fs-base));
   --fs-sm: max(11px, calc(var(--fs-md) - 1px));
   font-size: var(--fs-md);
 }
@@ -13,7 +13,7 @@
   font-size: var(--fs-sm);
 }
 .chat .composer-field :is(.composer-input, .composer-ghost, .composer-mirror) {
-  font-size: var(--chat-text-size, 13px);
+  font-size: var(--chat-text-size, var(--fs-base));
 }
 
 .popover.chat-appearance {

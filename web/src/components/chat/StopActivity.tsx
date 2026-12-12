@@ -1,4 +1,4 @@
-import { Square } from 'lucide-react'
+import { LockKeyhole, Square } from 'lucide-react'
 import { api } from '../../api'
 import { useStore } from '../../store'
 import { runAction, useActionJob } from '../../lib/jobs'
@@ -25,7 +25,8 @@ export function StopCommand({ owner, id, compact }: { owner: string; id: string;
   })
   const disabled = !connected || !shell.canStop || !!job
   const label = !connected ? 'Нет связи с сервером' : !shell.canStop ? 'Не удалось подтвердить, что процесс принадлежит чату' : 'Остановить фоновую команду'
-  if (!shell.canStop || !connected) return compact ? null : <p className="chat-command-note">
+  if (!shell.canStop || !connected) return compact ? <IconButton size="sm" label="Остановка недоступна"
+    aria-disabled="true" aria-description={label} data-tip={label} icon={<LockKeyhole />} /> : <p className="chat-command-note">
     {!connected ? 'Нет связи с Harness.' : 'Остановка недоступна. Harness не смог подтвердить владельца процесса.'}
   </p>
   return compact

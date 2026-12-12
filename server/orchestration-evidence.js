@@ -208,6 +208,8 @@ export function outcomeOfProbes(verification, actor, messages) {
       observation: message.id, text: redactHistory(message.tool.output ?? ''),
     }));
     const last = results.at(-1);
+    // Loading a method or inspecting a change can support, but never prove, a behavior.
+    if (verification.resource && last?.state === 'passed' && procedureMetadata(probe)) last.state = 'supporting';
     const unresolved = last?.state === 'passed' ? null : results.findLast((candidate) => candidate.state === 'failed') ?? results.findLast((candidate) => candidate.state === 'unavailable');
     return { ...probe, ...(unresolved ?? last ?? { state: 'unknown' }) };
   });
@@ -272,30 +274,94 @@ export function isOpenSpecValidate(command) {
   return typeof command === 'string' && /(?:^|[\s"'\\/])openspec(?:\.(?:cmd|bat|exe|[cm]?js)|@[\w.-]+)?["']?\s+validate(?:\s|$)/i.test(command);
 }
 
+const shellTool = /^(?:run_shell_command|shell|exec|bash|exec_command)$/i;
+const specMetadata = /(?:^|[\s"'\\/])openspec(?:\.(?:cmd|bat|exe|[cm]?js)|@[\w.-]+)?["']?\s+(?:status|list|instructions)(?:\s|$)/i;
+function procedureMetadata({ tool, input, expect }) {
+  if (/^skill$/i.test(tool)) return true;
+  if (!shellTool.test(tool)) return false;
+  const command = input?.command ?? input?.cmd;
+  return isOpenSpecValidate(command) || specMetadata.test(command) ||
+    expect.path.length === 1 && ['type', 'version', 'outcome', 'command', 'status', 'exitCode', 'directory', 'truncated'].includes(expect.path[0]);
+}
+
+// Normalize only explicit shell continuations and quoting of the bounded change ID.
+const continued = text => text.replace(/[ \t][\\^\x60]\r?\n[ \t]*/g, ' ');
+const commandKey = (command, change) => command.trim().replace(/(^|[\s=])(["'])([\w.-]+)\2(?=\s|$)/g,
+  (match, prefix, _quote, value) => value === change ? prefix + change : match);
+
+function procedureCommands(resource, change) {
+  const commands = new Set();
+  const slot = /\{\{args\}\}|\$ARGUMENTS\b|<(?:name|change(?:[-_]?(?:name|id))?)>/gi;
+  const lines = continued(resource.text).replace(slot, () => change).split(/\r?\n/);
+  // shortcut: outside shell fences only recognize explicit runner syntax; extend with structured procedure declarations.
+  const runner = /^(?:(?:node|npm|npx|pnpm|yarn|openspec)(?:\.(?:exe|cmd|bat))?\s|\.{1,2}[\\/])/i;
+  const add = line => {
+    if (resource.stage === 'validate' && isOpenSpecValidate(line)) return; // strict CLI gate in native-workflow
+    commands.add(commandKey(line, change));
+  };
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    const marker = /^(\x60{3,}|~{3,})\s*([\w-]*)/.exec(line);
+    if (marker) {
+      if (!fence) fence = { delimiter: marker[1], language: marker[2], shell: /^(?:sh|bash|shell|zsh|powershell|pwsh|cmd|bat|console)$/i.test(marker[2]) };
+      else if (line.startsWith(fence.delimiter)) fence = null;
+      continue;
+    }
+    if (!line || line.startsWith('#') || (fence?.language && !fence.shell)) continue;
+    line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, '').replace(/^\x60([^\x60]+)\x60[.,;]?$/, '$1').replace(/^\$\s+/, '');
+    if (!fence?.shell && !runner.test(line)) {
+      for (const [, snippet] of line.matchAll(/\x60([^\x60]+)\x60/g)) {
+        if (runner.test(snippet) && commandKey(snippet, change).split(/[\s=]+/).includes(change)) add(snippet);
+      }
+      continue;
+    }
+    const next = lines[i + 1]?.trim();
+    if (next && commandKey(next.split(/\s+/, 1)[0], change) === change) line += ' ' + lines[++i].trim();
+    add(line);
+  }
+  // A preparatory step must not suppress the caller's strict CLI fallback.
+  if (resource.stage === 'validate' && commands.size && !isOpenSpecValidate(resource.text) &&
+      ![...commands].some(cmd => /^(?:node|openspec)\s/.test(cmd) && !specMetadata.test(cmd) && cmd.split(/[\s=]+/).includes(change))) {
+    return new Set(['openspec validate ' + change + ' --strict', ...commands]);
+  }
+  return commands;
+}
+
 export function installedVerificationOutcome(messages, verification, actor, resource, change) {
   const cli = resource.kind === 'cli';
   const delivery = verification.procedure;
-  const loaded = cli || (delivery?.id === verification.id && delivery?.actor === actor.id &&
-    delivery.turn === actor.turnCount && delivery.lease && delivery.lease === actor.mcpLease?.id &&
-    delivery.file === resource.file && delivery.digest === verification.resourceDigest);
+  const assigned = verification.id && change && !verification.stopped && !verification.checking && verification.verifier === actor.id &&
+    actor.mcpLease?.id && (!actor.workflowVerifier || actor.workflowVerifier.id === verification.id);
+  const loaded = assigned && (cli || (resource.file && resource.text?.trim() && verification.resourceDigest && delivery?.id === verification.id && delivery.actor === actor.id &&
+    delivery.turn === actor.turnCount && delivery.lease === actor.mcpLease.id &&
+    delivery.file === resource.file && delivery.digest === verification.resourceDigest &&
+    (delivery.at == null || delivery.at >= verification.at)));
   if (!loaded) return { passed: false, loaded: false, outcomes: [] };
   // Literal commands are matched against observations only. The method is never executed as a script.
-  const commands = cli ? ['openspec validate ' + change + ' --strict'] :
-    resource.text.split(/\r?\n/).map((line) => line.trim()).filter((line) =>
-      /^(?:node|openspec)\s/.test(line) && line.includes(change) && !isOpenSpecValidate(line) &&
-      !/^openspec\s+instructions(?:\s|$)/i.test(line));
-  const calls = attemptToolMessages(messages, verification, actor).filter((message) =>
-    message.at >= (delivery?.at ?? verification.at) && /^(?:run_shell_command|shell|exec)$/i.test(message.tool.name));
-  const outcomes = [...new Set(commands)].flatMap((command) => {
-    const tool = calls.findLast((message) => message.tool.input?.command?.trim?.() === command);
-    const shell = tool && observedShell(tool);
-    if (!shell || !sameEvidenceTree(shell.directory, verification.candidate?.cwd) ||
-        (shell.exitCode === 0 && tool.tool.status !== 'ok')) return [];
-    return [{ key: digest([cli ? 'spec-validation' : 'installed', resource.name, change, command]), observation: tool.id,
+  const commands = cli ? new Set(['openspec validate ' + change + ' --strict']) : procedureCommands(resource, change);
+  const calls = new Map();
+  for (const message of attemptToolMessages(messages, verification, actor)) {
+    if (message.at < (delivery?.at ?? verification.at) || !shellTool.test(message.tool.name)) continue;
+    const command = message.tool.input?.command ?? message.tool.input?.cmd;
+    if (typeof command === 'string') calls.set(commandKey(continued(command), change), message);
+  }
+  const outcomes = [...commands].flatMap((command) => {
+    const message = calls.get(command);
+    const shell = message && observedShell(message);
+    if (!shell || !message.id || !sameEvidenceTree(shell.directory, verification.candidate?.cwd) ||
+        message.tool.outputTruncated || message.tool.isError || message.tool.status === 'running' ||
+        (message.tool.exitCode != null && message.tool.exitCode !== shell.exitCode) ||
+        (shell.exitCode === 0 && message.tool.status !== 'ok')) return [];
+    const report = observedData({ output: shell.output });
+    if ([...command.matchAll(/(?:^|\s)--change(?:=|\s+)(\S+)/g)].some(([, id]) => id !== change) ||
+        (specMetadata.test(command) && report?.changeName != null && report.changeName !== change)) return [];
+    const result = inspectToolResult({ observation: shell, resultBlocks: report });
+    return [{ key: digest([cli ? 'spec-validation' : 'installed', resource.name, change, command]), observation: message.id,
       tool: cli ? 'openspec validate' : resource.name, ...(shell.exitCode !== 0 ? { actual: shell.exitCode } : {}),
-      state: shell.exitCode === 0 ? 'passed' : 'failed' }];
+      state: shell.exitCode === 0 ? result.state : 'failed' }];
   });
-  return { loaded: true, outcomes, passed: outcomes.length === new Set(commands).size && outcomes.every((outcome) => outcome.state === 'passed') };
+  return { loaded: true, outcomes, passed: outcomes.length === commands.size && outcomes.every((outcome) => outcome.state === 'passed') };
 }
 
 export function unboundNegativeResults(messages, verification, actor, outcomes) {

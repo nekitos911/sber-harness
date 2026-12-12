@@ -72,7 +72,6 @@
 .popover.picker.model-picker { width: min(480px, calc(100vw - 16px)); max-width: none; }
 .picker.model-picker .combo { width: 100%; min-width: 0; max-width: none; }
 .model-picker .combo-list, .model-picker .option-main { grid-template-columns: minmax(0, 1fr); }
-.model-picker .option[data-active]:not([aria-disabled="true"]) { box-shadow: inset 3px 0 var(--focus); }
 .model-picker .option[aria-disabled="true"] { opacity: 1; color: var(--ink-3); }
 .model-picker .combo-footer:empty { display: none; }
 .model-picker .option-label, .model-picker .option-hint { white-space: normal; overflow-wrap: anywhere; }

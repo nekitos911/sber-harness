@@ -18,6 +18,13 @@ export function splitAttachments(text: string): { text: string; paths: string[] 
 
 export const isImagePath = (p: string) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(p)
 
+/** Strip the upload timestamp only inside a chat's attachment folder. */
+export function attachmentName(path: string) {
+  const parts = path.split(/[\\/]/)
+  const name = parts.at(-1) || path
+  return parts.at(-4) === 'runs' && parts.at(-2) === 'attachments' ? name.replace(/^\d{8}-\d{6}-/, '') : name
+}
+
 /** The mention of the n-th attachment in the text, where it was attached (like «Изображение №1» in Orca): the number is its line in the list. */
 export const attRef = (n: number, image: boolean) => `[${image ? 'Изображение' : 'Файл'} №${n}]`
 export const ATT_REF = /\[(?:Изображение|Файл) №\d+\]/

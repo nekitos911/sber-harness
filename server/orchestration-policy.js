@@ -41,8 +41,8 @@ export function reviewModels({ available, preferred, writer, completed, cross, s
   const candidates = [...new Set([preferred, ...available].filter((id) => available.has(id)))];
   const different = candidates.filter((id) => reviewModelFamily(id) && reviewModelFamily(id) !== writerFamily);
   if (!cross) {
-    if (!writerFamily) return preferred;
-    return different[0] ?? candidates.find((id) => baseId(id) !== baseId(writer)) ?? preferred;
+    if (!writer) return preferred;
+    return (writerFamily && different[0]) || candidates.find((id) => baseId(id) !== baseId(writer)) || preferred;
   }
   if (completed.some((item) => !item.observed || !item.providerSession || !reviewModelFamily(item.model)) ||
     strict && !writerFamily) return null;
@@ -71,13 +71,25 @@ export const isScopedGateway = name => scopedGateway.has(name);
 export function canCallTool(name, caller, { owner = false, planning = false } = {}) {
   if (isScopedGateway(name)) name = 'workflow_read_source';
   if (planning && caller && !PLANNING_TOOLS.has(name)) return false;
-  if (name === 'assess_work') return routedCoordinator(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.investigationOnly && !caller.acpRecovery;
+  const proposal = caller?.workAssessment;
+  if (proposal && proposal.turn === caller.turnCount && proposal.result.state !== 'ready' &&
+      ['submit_plan', 'worker_start', 'worker_run', 'agent', 'worktree_claim'].includes(name)) return false;
+  if (name === 'assess_work') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
+    !caller.archived && !caller.virtual && !caller.continuedTo && !caller.continuityRootId && !caller.investigationOnly &&
+    !caller.acpRecovery && !caller.blindReview && !caller.workflowVerifier && !caller.sddParticipant && !caller.targetRepair &&
+    !documentationOnly(caller) && !caller.sddImplementationOwner && (routedCoordinator(caller) ||
+      (caller.role === 'solo' || caller.role === 'coordinator' && caller.workRoute?.executionMode === 'team') &&
+      !caller.readOnly && !caller.routingId && !caller.taskId && !caller.atRoot && !caller.origin &&
+      !!caller.workspaceId && caller.approvalMode !== 'plan' && !caller.orchestrationPlan);
   if (name === 'autonomy_propose') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
     !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.acpRecovery && !caller.investigationOnly &&
     !caller.workflowVerifier && !caller.blindReview && !caller.sddParticipant && !caller.targetRepair &&
     caller.role !== 'reviewer' && !documentationOnly(caller) && (!caller.readOnly || routedCoordinator(caller));
   if (name === 'workflow_read_source') return !!caller && caller.kind === 'chat' &&
     !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.blindReview && !caller.acpRecovery;
+  if (name === 'workflow_procedure') return !!caller && caller.kind === 'chat' && !caller.archived && !caller.virtual &&
+    !caller.continuedTo && !caller.continuityRootId && !caller.acpRecovery && !caller.blindReview &&
+    !caller.workflowVerifier && !caller.sddParticipant && !caller.targetRepair;
   if (caller?.investigationOnly) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     (ACP_RECOVERY_TOOLS.has(name) || name === 'inspect_context' || name === 'ask');
   if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&

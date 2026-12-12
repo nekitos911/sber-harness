@@ -1,4 +1,5 @@
 import { clipboardPreview, isClipboardPath } from './clipboard-attachments.js';
+import { samePath } from './workspace-paths.js';
 import path from 'node:path';
 import { newId } from './sessions.js';
 import { recordGitWrite } from './commit-scope.js';
@@ -6,6 +7,8 @@ import * as wfs from './fs.js';
 import { pickFolder } from './pick-folder.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { candidateEvidence } from './orchestration-evidence.js';
+import { beginPublicationCheck } from './project-settings.js';
+import { registerProjectHooks } from './project-hooks.js';
 import { readSdd } from './sdd.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
@@ -45,36 +48,51 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
   });
   route('GET', '/api/fs/list', ({ query }) => wfs.list(cwdOf(query), query.path || ''));
   route('GET', '/api/fs/search', ({ query }) => wfs.searchFiles(cwdOf(query), query.q || '', query.limit));
+  const runs = path.join(store.dataDir, 'runs');
+  const uploadOwner = file => {
+    const [id, folder, name, ...rest] = path.relative(runs, file).split(path.sep);
+    return folder === 'attachments' && name && !rest.length && sessions.find(id);
+  };
   route('GET', '/api/fs/file', ({ query }) => {
     const cwd = cwdOf(query);
     const rel = check(query, { path: 'string' }).path;
-    return clipboardPreview(path.join(store.dataDir, 'runs'), cwd, rel) ?? wfs.readFile(cwd, rel, query.ifVersion);
+    const owner = path.isAbsolute(rel) && uploadOwner(rel);
+    if (owner) {
+      if (!owner.cwd || !samePath(cwd, owner.cwd) || !samePath(wfs.resolveInside(store.dataDir, rel).real, rel)) {
+        fail(403, 'Вложение недоступно в этой рабочей папке');
+      }
+      return { ...wfs.readFile(sessions.attachmentsDir(owner.id), path.basename(rel), query.ifVersion), readOnly: true };
+    }
+    return clipboardPreview(runs, cwd, rel) ?? wfs.readFile(cwd, rel, query.ifVersion);
   });
   route('PUT', '/api/fs/file', ({ body }) => {
-    if (typeof body.path === 'string' && typeof body.cwd === 'string' && isClipboardPath(path.resolve(body.cwd, body.path))) fail(409, 'Вставленный текст доступен для чтения');
     check(body, { cwd: 'string', path: 'string', content: 'string' });
+    const file = path.resolve(body.cwd, body.path);
+    if (isClipboardPath(file) || uploadOwner(file)) fail(409, 'Вложение доступно только для чтения');
     if (reservedPath(wfs.resolveInside(body.cwd, body.path).abs)) fail(409, 'Рабочее дерево участвует в пакетной операции');
     const saved = wfs.writeFile(body.cwd, body.path, body.content, body.version);
     recordGitWrite(store, path.resolve(body.cwd, body.path), saved.version);
     return saved;
   });
-  route('GET', '/api/projects/settings', async () => ({ projects: await projectSettings.summary() }));
+  registerProjectHooks({ route, store, sessions });
+  route('GET', '/api/projects/settings', async ({ query }) => ({ projects: await projectSettings.summary(query.workspaceId) }));
   route('POST', '/api/checks/run', async ({ body }) => {
     check(body, { workspaceId: 'string', command: 'string?' });
     const ws = db.workspaces.find((w) => w.id === body.workspaceId && !w.kind) || fail(404, `проект ${body.workspaceId} не найден`);
     const configured = projectSettings.configuredCheck(ws.id);
     const command = (body.command === undefined ? configured ?? suggestCheck(ws.path) : body.command.trim()) || fail(400, 'нужна команда проверки');
     const snapshot = () => ws.isGit ? candidateEvidence(ws.path, config.git.excludeFromCommit).catch(() => null) : null;
+    const finish = beginPublicationCheck(store, ws.path, command, !!configured && configured === command);
     const { before, r, after } = await sessions.integrationExecution({ kind: 'chat', id: ws.id }, newId('check'),
       () => db.workspaces.includes(ws) && (body.command !== undefined || projectSettings.configuredCheck(ws.id) === configured), async () => {
         const before = await snapshot();
         const r = await runCheck({ cwd: ws.path, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
         return { before, r, after: await snapshot() };
-      });
+      }).catch(error => { finish({ state: 'interrupted' }); throw error; });
     const stale = ws.isGit && (!before || before.fingerprint !== after?.fingerprint);
     const result = { ...r, ok: r.ok && !stale, state: stale ? 'stale' : r.ok ? 'passed' : r.timedOut ? 'cancelled' : 'failed',
       command, cwd: ws.path, scope: 'repository', at: Date.now(), head: before?.head ?? null, output: r.output.slice(-6000) };
-    projectSettings.recordCheck(ws.id, { ...result, output: undefined });
+    projectSettings.recordCheck(ws.id, { ...result, fingerprint: before?.fingerprint, output: undefined }, finish);
     return result;
   });
 

@@ -151,6 +151,8 @@ export interface SessionPlan {
   nodes: {
     id: string
     goal: string
+    teamRole?: string
+    teamRoleLabel?: string
     state: 'pending' | 'dispatching' | 'running' | 'verifying' | 'accepted' | 'blocked' | 'failed' | 'cancelled' | 'recovering'
     sessionId?: string
     waitReason?: 'slot' | 'dependency' | 'writer' | 'clarification' | 'admission'
@@ -687,6 +689,16 @@ export interface ProjectCheckRun {
   output?: string
 }
 
+export interface GitConventions {
+  mode?: 'auto' | 'manual'
+  branchTemplate?: string | null
+  commitTitleTemplate?: string | null
+  commitBodyTemplate?: string | null
+  prTitleTemplate?: string | null
+  prBodyTemplate?: string | null
+  commitAdvice?: boolean
+}
+
 export interface ProjectSettingsSummary {
   id: string
   name: string
@@ -703,7 +715,10 @@ export interface ProjectSettingsSummary {
   check: { discovered: string | null; configured: string | null; inherited: string | null; override: string | null; effective: string | null; lastRun: ProjectCheckRun | null }
 }
 
+export type SmartFeatures = Partial<Record<'context' | 'skills' | 'followThrough' | 'advice', boolean>>
+
 export interface Settings {
+  terminal?: { defaultProfile: string | null; byWorkspace: Record<string, string | null> }
   user?: { setupDone?: boolean } // the first-run setup was finished or skipped
   // «Проверка перед готово»: the project's own command the harness runs after the agent reports (suggested: from the repo's files)
   checks?: { byWorkspace: Record<string, string | null>; maxRounds: number; timeoutMin: number; suggested?: Record<string, string> }
@@ -725,6 +740,7 @@ export interface Settings {
   git: {
     defaultBase?: string
     baseByWorkspace?: Record<string, string | null>
+    conventionsByWorkspace?: Record<string, GitConventions>
     branchTemplate?: string
     portBranchTemplate?: string
     commitTitleTemplate?: string
@@ -735,6 +751,8 @@ export interface Settings {
   }
   tasks: { refreshSec: number }
   orchestration?: { defaultAutonomy?: NonNullable<Session['autonomy']>; strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
+    workAreaByWorkspace?: Record<string, string>
+    smartFeatures?: SmartFeatures
     reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; memoryBudgetMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings
   integrations?: {
@@ -766,7 +784,7 @@ export interface GitSuggest {
   pr: { title: string; body: string; base: string }
 }
 export interface FsEntry { name: string; path: string; dir: boolean; size: number }
-export interface FsFile { path: string; content: string; size: number; binary: boolean; version?: string }
+export interface FsFile { path: string; content: string; size: number; binary: boolean; version?: string; readOnly?: boolean }
 
 export type ServerEvent =
   | { t: 'setup.changed'; done: boolean; defaultAgent: string }

@@ -1,6 +1,7 @@
 ﻿import type { Settings } from '../../types'
-import { Select } from '../ui'
-import { questionOptions } from '../AgentModes'
+import { useState } from 'react'
+import { useStore } from '../../store'
+import { Select, Textarea } from '../ui'
 import { MemoryBudgetPicker, budgetHint } from '../MemoryBudgetPicker'
 import { Row } from './Row'
 
@@ -10,6 +11,24 @@ type Props = { form: Settings; update: (next: Settings) => void }
 const choices = (current: number) => [...new Set([1, 2, 3, 4, 6, 8, 12, 20, 50, current])].sort((a, b) => a - b)
   .map((value) => ({ value: String(value), label: String(value) }))
 
+export function WorkArea({ form, update, workspaceId }: Props & { workspaceId?: string }) {
+  const projects = useStore(s => s.workspaces).filter(w => !w.kind)
+  const [selected, select] = useState('')
+  const project = projects.find(w => w.id === (workspaceId ?? selected))
+  const areas = form.orchestration?.workAreaByWorkspace
+  if (!areas) return null
+  return <Row label="Моя зона работы" wide hint="Подсказка для выбранного проекта. Уточнения и требования текущей задачи важнее. Очистите поле, чтобы убрать подсказку.">
+    {!workspaceId && <Select label="Проект для зоны работы" value={project?.id ?? ''} disabled={!projects.length}
+      placeholder={projects.length ? 'Выберите проект' : 'Нет открытых проектов'} onChange={select}
+      options={projects.map(w => ({ value: w.id, label: w.name, hint: w.path }))} />}
+    {project && <Textarea key={project.id} rows={3} maxLength={1000} aria-label="Моя зона работы"
+      placeholder="Что вы обычно меняете сами, а что поручено другим?"
+      value={areas[project.id] ?? ''}
+      onChange={e => update({ ...form, orchestration: { ...form.orchestration,
+        workAreaByWorkspace: { ...areas, [project.id]: e.target.value } } })} />}
+  </Row>
+}
+
 export function OrchestrationPreferences({ form, update }: Props) {
   const value = form.orchestration ?? {}
   const set = (patch: Partial<Preferences>) => update({ ...form, orchestration: { ...value, ...patch } })
@@ -17,10 +36,7 @@ export function OrchestrationPreferences({ form, update }: Props) {
   return <section className="settings-section">
     <h2>Как выполнять задачи</h2>
     <div className="set-rows">
-      <Row label="Когда задавать вопросы" hint="Для новых чатов. В каждом чате можно выбрать свой режим.">
-        <Select compactHints label="Когда задавать вопросы" value={value.defaultAutonomy ?? 'independent'} options={questionOptions}
-          onChange={defaultAutonomy => set({ defaultAutonomy })} />
-      </Row>
+      <WorkArea form={form} update={update} />
       <Row label="Стратегия выполнения" hint="В режиме «Авто» агент сам решает, когда разделить работу. «Только план» запрещает правки.">
         <Select label="Стратегия выполнения" value={value.strategy ?? 'adaptive'} onChange={(strategy) => set({ strategy })} options={[
           { value: 'adaptive', label: 'Авто' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Командная работа' }, { value: 'plan', label: 'Только план' },
@@ -31,7 +47,7 @@ export function OrchestrationPreferences({ form, update }: Props) {
           { value: 'auto', label: 'Автоматически' }, { value: 'fast', label: 'Быстрая' }, { value: 'standard', label: 'Стандартная' }, { value: 'thorough', label: 'Тщательная' },
         ]} />
       </Row>
-      <Row label="Независимое ревью" hint="Обязательное ревью задачи или проекта сохраняется во всех режимах.">
+      <Row label="Независимое ревью" hint="Отдельный агент по возможности использует другую модель. Расход токенов может быть высоким. Обязательное ревью сохраняется во всех режимах.">
         <Select label="Независимое ревью" value={value.reviewPreference ?? 'auto'} onChange={(reviewPreference) => set({ reviewPreference })} options={[
           { value: 'auto', label: 'По сложности и риску' }, { value: 'substantial', label: 'Существенные изменения' }, { value: 'requested', label: 'По запросу, если допустимо' },
         ]} />
@@ -39,7 +55,7 @@ export function OrchestrationPreferences({ form, update }: Props) {
     </div>
     <h3>Нагрузка на компьютер</h3>
     <div className="set-rows">
-      <Row label="Агентов одновременно" hint="Общий лимит активных исполнителей для всех задач, включая проверки.">
+      <Row label="Агентов одновременно" hint="Общий лимит рабочих ходов координаторов, исполнителей и проверок. Во время ожидания ответа исполнителя место освобождается.">
         <Select label="Активных исполнителей одновременно" value={String(value.maxActiveWorkers ?? 4)} options={choices(value.maxActiveWorkers ?? 4)}
           onChange={(n) => set({ maxActiveWorkers: Number(n) })} />
       </Row>

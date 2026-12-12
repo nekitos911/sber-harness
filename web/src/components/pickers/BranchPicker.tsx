@@ -28,8 +28,7 @@ function explain(e: unknown) {
 }
 
 /**
- * Orca-style branch switcher: search; current branch first (✓, copy name); local, then remote-only
- * (origin); branches open in another worktree are disabled; «Создать ветку …» when the name is new.
+ * The server can switch to local refs and track origin. Other cached remote refs are read-only.
  */
 export function BranchPicker({ cwd, branch, placement = 'top-start', children, className = 'branch-btn', label = 'Сменить ветку', origin }: {
   cwd: string
@@ -53,7 +52,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
     let live = true
     setErr(null)
     setData('loading')
-    api<GitBranches>('GET', `/git/branches${qs({ cwd })}`).then(
+    api<GitBranches>('GET', `/git/branches${qs({ cwd, allRemotes: '1' })}`).then(
       (r) => { if (live) setData({ current: r?.current ?? null, branches: Array.isArray(r?.branches) ? r.branches : [] }) },
       (e) => { if (live) setData({ error: explain(e) }) },
     )
@@ -75,10 +74,13 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
 
   const items = useMemo<ComboItem[]>(() => {
     if (typeof data !== 'object' || !('branches' in data)) return []
-    const list = [...data.branches].sort((a, b) =>
+    const locals = new Set(data.branches.filter(b => !b.remote).map(b => b.name))
+    const list = data.branches.filter(b => !b.remote || !b.name.startsWith('origin/') || !locals.has(b.name.slice(7))).sort((a, b) =>
       Number(b.current) - Number(a.current) || Number(a.remote) - Number(b.remote) || b.lastCommitAt - a.lastCommitAt)
     return list.map((b) => {
       const elsewhere = !b.current && !!b.worktree
+      const readOnly = b.remote && !!b.upstream && !b.upstream.startsWith('origin/')
+      const name = b.remote && b.name.startsWith('origin/') ? b.name.slice(7) : b.name
       const copyName = (e: MouseEvent) => {
         e.stopPropagation()
         void copy(b.name, 'имя ветки')
@@ -86,19 +88,19 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
       return {
         key: `${b.remote ? 'r' : 'l'}:${b.name}`,
         text: b.name,
-        group: b.current ? 'Текущая' : b.remote ? 'Только на сервере' : 'Локальные',
-        disabled: elsewhere || !!job && !b.current,
-        onSelect: () => (b.current ? setOpen(false) : void checkout(b.name)),
+        group: b.current ? 'Текущая' : b.remote ? 'Удалённые' : 'Локальные',
+        disabled: elsewhere || readOnly || !!job && !b.current,
+        onSelect: () => (b.current ? setOpen(false) : void checkout(name)),
         node: (
           <>
             <GitBranch aria-hidden />
             <span className="option-main">
-              <span className="option-label" data-mono>{b.name}</span>
+              <span className="option-label" data-mono>{name}</span>
               <span className="option-hint">
-                {elsewhere ? 'открыта в другом дереве' : b.lastCommitAt ? relTime(b.lastCommitAt) : ''}
+                {elsewhere ? 'Открыта в другом дереве' : readOnly ? 'Переключите через Git' : b.lastCommitAt ? relTime(b.lastCommitAt) : ''}
               </span>
             </span>
-            {b.remote && <span className="tag-muted">origin</span>}
+            {b.remote && !readOnly && <span className="tag-muted">origin</span>}
             {b.current && (
               <>
                 <button type="button" className="icon-btn icon-btn-sm option-action" aria-label={`Скопировать имя ${b.name}`} data-tip="Скопировать имя" onClick={copyName}><Copy /></button>
@@ -111,9 +113,11 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
     })
   }, [data, job])
 
+  const unborn = typeof data === 'object' && 'branches' in data && data.current &&
+    !data.branches.some(b => !b.remote && b.name === data.current) ? data.current : null
   const extra = (q: string, matched: ComboItem[]): ComboItem[] => {
     const name = q.trim().replace(/\s+/g, '-')
-    if (!name || matched.some((m) => m.text === name) || typeof data !== 'object' || !('branches' in data)) return []
+    if (unborn || !name || matched.some(m => m.text === name || m.key === 'r:origin/' + name) || typeof data !== 'object' || !('branches' in data)) return []
     return [{
       key: `new:${name}`,
       text: name,
@@ -134,7 +138,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
   if (!supported) return className.includes('icon-btn') ? null : <span className="branch-static">{children}</span>
   return (
     <>
-      <button ref={btn} type="button" className={className} aria-haspopup="listbox" aria-expanded={open} aria-label={`${label}: ${branch ?? 'нет ветки'}`} data-tip={open ? undefined : label} onClick={() => setOpen(!open)}>
+      <button ref={btn} type="button" className={className} aria-haspopup="listbox" aria-expanded={open} aria-label={`${label}: ${branch ?? 'HEAD без ветки'}`} data-tip={open ? undefined : label} onClick={() => setOpen(!open)}>
         {children}
       </button>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} className="picker" role="presentation">
@@ -146,13 +150,17 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
           <div className="picker-loading"><Skeleton rows={5} label="Загрузка веток…" /></div>
         ) : 'error' in data ? (
           <p className="combo-notice">{data.error}</p>
+        ) : unborn && !items.length ? (
+          <p className="option-empty" role="status">Ветка «{unborn}» появится в списке после первого коммита.</p>
         ) : (
           <ComboList
             items={items}
             extra={extra}
-            placeholder="Найти или создать ветку…"
+            placeholder={unborn ? 'Найти ветку…' : 'Найти или создать ветку…'}
             label="Ветки"
-            notice={(err || job) && <p className={err ? 'combo-notice' : 'combo-progress'} role={err || job?.error ? 'alert' : 'status'} aria-busy={busy || undefined}>{job?.error || err || `${job?.label}…`}</p>}
+            notice={err || job ? <p className={err ? 'combo-notice' : 'combo-progress'} role={err || job?.error ? 'alert' : 'status'} aria-busy={busy || undefined}>{job?.error || err || `${job?.label}…`}</p>
+              : unborn ? <p className="option-empty">В ветке «{unborn}» ещё нет коммитов.</p>
+              : !data.current && <p className="option-empty">Открыт отдельный коммит, без привязки к ветке.</p>}
           />
         )}
       </Popover>

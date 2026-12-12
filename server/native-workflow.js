@@ -2,18 +2,21 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './config.js';
-import { resolveInside } from './fs.js';
+import { MAX_TEXT, resolveInside } from './fs.js';
+import { git, isService, lineStats, status as gitStatus } from './git.js';
 import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
 import { documentObservation } from './document-observation.js';
 import { redactHistory } from './acp-recovery.js';
-import { taskIntakeMethod, taskMethod } from './task-method.js';
+import { reviewForChanges, taskIntakeMethod, taskMethod } from './task-method.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
+import { smartEnabled } from './smart-features.js';
 import { createWorkflowSkillDelivery, presentMethod, workflowSkillPhase } from './workflow-skills.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { locate } from './runner.js';
 import { assertGoalResults, coverPlan, explicitGoalConditions, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
 import { assertTransferablePaths } from './work-integration.js';
+import { checkWorkScope, prepareWorkScope } from './orchestration-plan.js';
 import { workControlIntent } from './workflow-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -41,6 +44,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     ...(record.warning ? { warning: record.warning } : {}),
     ...(record.sourceInventory ? { sources: record.sourceInventory } : {}),
     ...(record.coverage ? { coverage: record.coverage } : {}),
+    ...(record.workScope ? { workScope: record.workScope } : {}),
     issues: Object.values(record.issues ?? {}).map(({ key, state, kind, requirementId, revision, attemptId, observation, tool, probe, actual, resolution }) =>
       ({ id: key, state, kind, requirementId, revision, attemptId, observation, tool, ...(actual !== undefined ? { actual } : {}), ...(probe ? { probe } : {}), ...(resolution ? { resolution: resolution.observation } : {}) })),
     ...(record.lastVerification ? { lastVerification: record.lastVerification } : {}),
@@ -155,6 +159,63 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     return v(s) ?? blank();
   };
   const snapshot = (cwd) => candidateEvidence(cwd, config.git?.excludeFromCommit).catch(() => null);
+  const pendingFiles = async (root) => (await gitStatus(root, config.git?.excludeFromCommit)).files.filter((item) => !item.service);
+  // Keep only digests for existing edits. An unprovable match must not hide a changed file.
+  async function pendingVersion(root, file) {
+    try {
+      const { abs } = resolveInside(root, file.path);
+      const stat = await fs.lstat(abs);
+      if (stat.isFile() && stat.size <= MAX_TEXT) return file.x + file.y + stat.mode + ':' + sha(await fs.readFile(abs));
+    } catch { return undefined; }
+  }
+  async function riskFloor(s, record, candidate) {
+    if (!record.method?.guidance.scope || candidate.fingerprint === record.methodFingerprint) return record;
+    if (record.verification?.checking || record.verification?.verifier) fail(409, 'Финальная проверка уже выполняется');
+    const root = record.method.guidance.scope.root;
+    const sameTree = candidate.fingerprint === record.baseline?.fingerprint;
+    const before = new Map((sameTree ? [] : record.pendingVersions ?? []).map(([name, version, lines]) => [name, { version, lines }]));
+    const files = [];
+    let priorLines = 0;
+    for (const file of sameTree ? [] : await pendingFiles(root)) {
+      const prior = before.get(file.path);
+      before.delete(file.path);
+      if (prior?.version && prior.version === await pendingVersion(root, file)) continue;
+      if (prior) priorLines += prior.lines ?? Infinity;
+      if (file.x === '?') resolveInside(root, file.path);
+      files.push(file);
+    }
+    const paths = [...before.keys()];
+    const moved = record.baseline?.head && record.baseline.head !== candidate.head;
+    const renamed = files.some((file) => file.status === 'R');
+    if (moved || renamed) {
+      const { stdout } = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z',
+        record.baseline?.head ?? candidate.head, ...(renamed ? [] : [candidate.head]), '--']);
+      paths.push(...stdout.split('\0').filter((file) => file && !isService(file, config.git?.excludeFromCommit)));
+    }
+    const changes = await lineStats(root, { files });
+    // Both numstats must share a base. The estimate alone cannot waive a review after a rename, commit or revert.
+    const known = sameTree || files.length > 0 && !moved && !renamed && !before.size;
+    const mode = record.method.guidance.mode;
+    const method = await reviewForChanges({ cwd: root, files: changes.files, priorLines: known ? priorLines : Infinity,
+      paths: [...(record.methodPaths ?? []).map(file => path.resolve(s.cwd, file)), ...paths],
+      risks: record.risks, existingProfile: record.profile,
+      requiredReview: record.reviewRequested || !!record.review || record.reviewRequired && !record.method.guidance.automaticReview,
+      preferences: config.orchestration, firstCritical: record.firstCritical,
+      request: methodRequest(s, { mode, openSpec: record.method.guidance.sddVerify, hasCommit: !!moved,
+        hasSpecification: record.sources.some(entry => entry.kind === 'sa' || entry.kind === 'sdd'),
+        // A known failed observation must be checked again against the same criterion.
+        ambiguous: record.reviewAmbiguous, defect: openVerificationIssues(record).length > 0,
+        taskRequirements: !!record.authorityProof, behaviorChanged: !sameTree,
+        obvious: record.profile === 'FAST' ? true : undefined }) });
+    if (v(s) !== record) fail(409, 'Ревизия изменилась во время оценки изменений');
+    if (sameTree) method.guidance.capability = record.method.guidance.capability;
+    const next = { ...record, method, profile: method.profile, risks: method.guidance.risks,
+      ...(record.verification ? { verification: null, phase: 'implementing' } : {}),
+      reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1,
+      methodFingerprint: candidate.fingerprint, carried: sameTree ? record.carried : undefined };
+    publish(s, next);
+    return next;
+  }
   function captureConflict(s, currentItems = []) {
     const currentIds = new Set(currentItems.map((item) => item.id));
     const prior = sessions.messages(s.id).filter((message) => message.kind === 'user' && message.from === 'user' &&
@@ -178,6 +239,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   const successfulTools = (s, after = 0) => sessions.messages(s.id).filter((m) =>
     m.kind === 'tool' && m.at >= after && m.tool?.status === 'ok' && typeof m.tool.output === 'string' && m.tool.output.trim());
   const projects = () => workspaces().filter((w) => w.isGit && !w.kind);
+  function workAreaFor(s, selected = []) {
+    const areas = store.db.prefs?.workAreaByWorkspace;
+    if (!areas || !s || s.virtual || s.blindReview || s.workflowVerifier || s.role === 'reviewer') return [];
+    const ids = new Set([s.workspaceId]);
+    if (!s.parentId && !s.plan) {
+      if (s.taskId) ids.add(taskFor(s)?.workspaceId);
+      for (const id of [...(s.workRoute?.workspaceIds ?? []), ...(v(s)?.workspaceIds ?? []), ...selected]) ids.add(id);
+    }
+    return workspaces().filter(w => !w.kind && ids.has(w.id) && areas[w.id]?.trim())
+      .map(w => ({ workspaceId: w.id, name: w.name, workArea: areas[w.id] }));
+  }
   const offerMethod = createWorkflowSkillDelivery({ lookup: v,
     publish: (s, record) => {
       state[s.id] = record;
@@ -494,6 +566,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   }
 
   return {
+    workAreaFor,
     detail(s, diagnostics = false) {
       if (!nativeWork(s) && s?.workflow?.intent !== 'draft-sdd') return null;
       const record = v(s) ?? blank();
@@ -518,15 +591,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             ({ ...presentMethod(row), id: `${scope}:${row.source ?? row.name}` }))) };
     },
     methodPrompt(s) {
+      if (!smartEnabled(config, 'skills')) return null;
       const scope = methodScope(s);
       return scope ? offerMethod(scope.owner, s, scope.phase, 'prompt') : null;
     },
     methodObserved(s, tool) {
+      if (!smartEnabled(config, 'skills')) return;
       const scope = methodScope(s);
       if (scope) offerMethod.observe(scope.owner, s, scope.phase, tool);
     },
     methodResponse(s, phase, { continuationOnly = false } = {}) {
-      if (!s || s.investigationOnly) return undefined;
+      if (!s || s.investigationOnly || !smartEnabled(config, 'skills')) return undefined;
       const scope = continuationOnly ? methodScope(s) : { owner: s, phase };
       const result = scope && offerMethod(scope.owner, s, scope.phase, 'tool-response', undefined, { continuationOnly });
       if (!result) return undefined;
@@ -588,6 +663,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         ...(prior ? { previousVerification: prior } : {}), ...(baseline !== undefined ? { baseline } : {}),
         ...(previous?.goalConditions ? { goalConditions: previous.goalConditions } : {}),
         ...(previous?.coverage ? { coverage: previous.coverage } : {}),
+        ...(previous?.workScope && !requirements.length && !answered ? { workScope: previous.workScope } : {}),
         ...(previous?.verifyProcedure ? { verifyProcedure: previous.verifyProcedure } : {}),
         ...(previous?.verifyRequired ? { verifyRequired: true } : {}),
         ...(previous?.validateProcedure ? { validateProcedure: previous.validateProcedure } : {}),
@@ -728,11 +804,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         return [entry.path, entry.file].filter(Boolean).map(comparable).some((file) => file === want ||
           (!path.isAbsolute(target) && !/^https?:\/\//i.test(target) && entry.file && file.endsWith('/' + want)));
       }))) fail(409, 'Подтвердите каждый указанный источник SDD');
-      if (!nativeLead(s) && record.baseline && (await snapshot(s.cwd))?.fingerprint !== record.baseline.fingerprint) {
-        fail(409, 'Рабочее дерево изменилось до фиксации источников');
-      }
         if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
-      const admittedCriteria = planNodeFor(s)?.acceptance ?? [];
+      const planNode = planNodeFor(s);
+      const admittedCriteria = planNode?.acceptance ?? [];
       const goalConditions = explicitGoalConditions(sessions.messages(s.id).filter((m) =>
         !m.queueId || record.user?.includes(m.queueId)), authority?.description, args.criteria, record.goalConditions, nativeLead(s) ? planFor(s.id) : undefined);
       const criteria = [...new Set([...args.criteria, ...admittedCriteria, ...goalConditions.map((item) => item.criterion)])];
@@ -744,6 +818,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         required.push({ id: 'coverage:' + item.id, text: item.criterion, sourceRefs: item.sourceRefs });
       }
       if (required.length > 120) fail(409, 'Разделите большую постановку на проверяемые узлы');
+      if (args.workScope != null && !nativeLead(s)) fail(403, 'Границы команды задаёт только ведущий чат');
+      const priorScope = record.workScope ?? (nativeLead(s) ? planFor(s.id)?.workScope : undefined);
+      const scopedTeam = nativeLead(s) && !s.investigationOnly && s.approvalMode !== 'plan' && workAreaFor(s, ids).length > 0;
+      const boundaries = args.workScope ?? priorScope;
+      if (scopedTeam && !boundaries) fail(409, 'Для выбранных проектов укажите workScope в workflow_prepare');
+      const workScope = boundaries && prepareWorkScope(boundaries, ids,
+        [...criteria, ...(coverage?.requirements ?? []).map(item => item.criterion)], priorScope);
+      if (workScope) assertTransferablePaths(workScope.flatMap(row => row.writePaths ?? []), config.git?.excludeFromCommit ?? []);
       const selectedNames = new Set([record.verifyProcedure, args.verifyProcedure].filter((value) => value != null));
       const validations = new Set([record.validateProcedure, args.validateProcedure].filter((value) => value != null));
       for (const message of sessions.messages(s.id)) {
@@ -778,14 +860,33 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const verifyRequired = !!verifyProcedure || record.verifyRequired === true || args.verifyRequired === true;
       const validateRequired = !!validateProcedure || record.validateRequired === true || args.validateRequired === true;
       const openSpec = verifyRequired || validateRequired || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
-      const method = taskMethod({ cwd, paths: args.paths ?? [], risks: [...(record.risks ?? record.method?.guidance?.risks ?? []), ...(args.risks ?? [])],
+      const paths = [...new Set([...(planNode?.writePaths ?? []), ...(args.paths ?? [])])];
+      const method = taskMethod({ cwd, paths, risks: [...(record.risks ?? record.method?.guidance?.risks ?? []), ...(args.risks ?? [])],
         firstCritical: record.firstCritical === true,
         requestedCrossReview: args.independentModel === true, preferences: config.orchestration,
         requiredReview: args.reviewRequired === true || record.reviewRequested === true,
         existingProfile: record.profile, profileFloor: [s.workflow.profile, args.profile],
-        request: methodRequest(s, { openSpec, mode: sd ? 'sdd' : record.followUp ? 'follow-up' : 'normal', taskRequirements: !!authority,
+        request: methodRequest(s, { openSpec, mode: sd || args.change ? 'sdd' : record.followUp ? 'follow-up' : 'normal', taskRequirements: !!authority,
+          hasSpecification: sa || sd, ambiguous: args.obvious === false,
+          defect: openVerificationIssues(record).some((issue) => issue.kind !== 'infrastructure'),
           independentTracks: nativeLead(s) ? ids.length : 0, obvious: args.obvious, estimatedLines: args.estimatedLines }) });
       if (method.guidance.scope.confirmExpansion) fail(409, 'Пути реализации требуют согласования области');
+      let pendingVersions;
+      if (!nativeLead(s) && record.baseline) {
+        const root = method.guidance.scope.root;
+        const pending = (await pendingFiles(root)).slice(0, 200);
+        const tracked = pending.filter(file => file.x !== '?' && file.status !== 'R');
+        const counts = new Map((await lineStats(root, { files: tracked })).files.map(({ path, added, removed }) =>
+          [path, added != null && removed != null ? added + removed : null]));
+        pendingVersions = [];
+        for (const file of pending) {
+          const version = await pendingVersion(root, file);
+          pendingVersions.push([file.path, version, version && counts.get(file.path)]);
+        }
+        if ((await snapshot(s.cwd))?.fingerprint !== record.baseline.fingerprint) {
+          fail(409, 'Рабочее дерево изменилось до фиксации источников');
+        }
+      }
       const profile = method.profile;
       const changes = new Map(entries.filter((entry) => entry.changeDirectory).map((entry) => [entry.changeDirectory, entry]));
       if (changes.size > 1) fail(409, 'Несколько каталогов OpenSpec change: уточните, какой относится к задаче');
@@ -798,7 +899,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (!change) ({ change, changeDirectory } = await source(s, { kind: 'sdd', path: `openspec/changes/${args.change}` }, cwd, { directory: true }));
       }
       const provedAuthority = authorityProof(authority);
-      const preparedScope = sha(JSON.stringify([sessionScope(s), [...ids].sort(), [...new Set((args.paths ?? []).filter((file) => typeof file === 'string' && file.trim()).map((file) => path.resolve(cwd, file)))].sort(),
+      const preparedScope = sha(JSON.stringify([sessionScope(s), [...ids].sort(), [...new Set(paths.filter((file) => typeof file === 'string' && file.trim()).map((file) => path.resolve(cwd, file)))].sort(),
         provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, validateRequired, validateProcedure, method.reviewCount]));
       const requirementKeys = Object.fromEntries(required.map((item, index) => [item.id,
         sha(JSON.stringify(item.source || item.sourceRefs ? [item.source ?? item.sourceRefs, item.text] : criteria[index]))]));
@@ -811,10 +912,16 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (tree === prior.tree) carried = Object.fromEntries(prior.items.filter(({ id }) =>
           prior.keys?.[id] && prior.keys[id] === requirementKeys[id]).map((item) => [item.id, item]));
       }
-      const next = { ...record, goalConditions, ...(coverage ? { coverage } : {}), ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
+      // Carried observations are a starting point only. The new revision still needs its own verification.
+      if (carried && required.every(({ id }) => carried[id]?.evidence) && !openVerificationIssues(record).length) {
+        method.guidance.capability = 'preserve-and-verify';
+      }
+      const next = { ...record, goalConditions, ...(coverage ? { coverage } : {}), ...(workScope && { workScope }),
+        ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
         change, changeDirectory, verifyRequired, verifyProcedure, validateRequired, validateProcedure, phase: 'implementing',
         reason: undefined, warning: undefined, missingResource: undefined, profile, method,
-        risks: method.guidance.risks,
+        risks: method.guidance.risks, methodPaths: paths, pendingVersions, reviewAmbiguous: args.obvious === false,
+        methodFingerprint: method.reviewCount ? undefined : record.baseline?.fingerprint,
         reviewRequested: record.reviewRequested || args.reviewRequired === true,
         reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1, workspaceIds: ids,
         requirements: required, sources: entries, sourceInventory, sourceFloor, authority: authority?.id ?? 'user', authorityProof: provedAuthority, verification: null, preparedScope, requirementKeys, carried,
@@ -833,6 +940,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const inventory = [];
         const decisions = new Set(['implement', 'as-sa', 'sdd-clarification', 'already-done', 'out-of-scope']);
         for (const [id, entry] of audit) {
+          if (entry.decision === 'out-of-scope' && (id.startsWith('task:') || id.startsWith('coverage:'))) {
+            fail(409, 'Зона работы не отменяет обязательное требование ' + id);
+          }
           if (!decisions.has(entry.decision) || typeof entry.reason !== 'string' || !entry.reason.trim() ||
             typeof entry.code !== 'string' || !entry.code.trim() || entry.code.length > 500) fail(400, `Нужно решение и привязка к коду: ${id}`);
           const address = resolveInside(cwd, entry.code).real;
@@ -856,19 +966,19 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         return { available: true, ...read };
       }
       const scope = methodScope(s);
-      const found = scope && offerMethod(scope.owner, s, scope.phase, 'workflow-skill', args);
+      const request = smartEnabled(config, 'skills') ? args : { ...args, reason: undefined };
+      const found = scope && offerMethod(scope.owner, s, scope.phase, 'workflow-skill', request);
       if (!found) fail(403, 'Навык не относится к выбранному этапу задачи');
       const { confirm, release, ...result } = found;
       confirm?.();
       return result;
     },
     async beginReview(s, { requested = false, retry = false } = {}) {
-      const record = current(s);
+      let record = current(s);
       if (nativeLead(s)) {
         if (requested) fail(409, 'Ревью назначается исполнителю с конкретным рабочим деревом');
         return null;
       }
-      if (!requested && !record.reviewRequired) return null;
       if (record.phase === 'reviewing' && !retry) return { pending: true };
       if (!record.requirements.length || ['preparing', 'done', 'failed'].includes(record.phase) || record.needsReconciliation) {
         fail(409, 'Нет подготовленного результата для независимого ревью');
@@ -877,6 +987,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const candidate = await snapshot(s.cwd);
       if (!candidate) fail(409, 'Не удалось зафиксировать дерево для независимого ревью');
       if (v(s) !== record) fail(409, 'Ревизия изменилась');
+      record = await riskFloor(s, record, candidate);
+      if (!requested && !record.reviewRequired) return null;
       const count = Math.max(record.reviewCount ?? 0, requested ? 1 : 0);
       const policy = reviewPolicy(s, record, count);
       const same = record.review?.candidate.fingerprint === candidate.fingerprint && record.review.policy === policy;
@@ -918,6 +1030,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     checkPlan(s, nodes) {
       if (!nativeLead(s)) return nodes;
       const record = current(s);
+      checkWorkScope(record.workScope, nodes);
       const complex = nodes.length > 1;
       if (complex && !record.coverage) fail(409, 'Подготовьте покрытие исходных требований перед допуском плана');
       if (!record.coverage) return nodes;
@@ -1003,23 +1116,26 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return trees;
     },
     async beginVerify(s) {
-      const record = current(s);
+      let record = current(s);
       if (record.needsReconciliation || (!['implementing', 'verifying'].includes(record.phase) &&
           !(record.phase === 'blocked' && record.requirements.length))) fail(409, 'Сначала подготовьте источники или разрешите неизвестный исход');
       if (record.verification?.checking || record.verification?.verifier) fail(409, 'Проверка уже запущена');
-      if (record.phase === 'verifying' && record.verification) {
-        const attempt = record.verification;
-        if (attempt.resource || attempt.compatibility?.comparisons) fail(409, 'Проверяющая попытка уже запускается');
-        return { id: attempt.id, requirements: references(record).requirements, resource: null, candidate: attempt.candidate,
-          ...(record.warning ? { warning: record.warning } : {}),
-          compatibility: attempt.compatibility, trees: attempt.trees, method: 'checklist' };
-      }
+      const attempt = record.phase === 'verifying' && record.verification;
+      if (attempt?.resource || attempt?.compatibility?.comparisons) fail(409, 'Проверяющая попытка уже запускается');
       await unchanged(s, record, { refresh: true });
       const planStamp = nativeLead(s) ? planProof(planFor(s.id)) : undefined;
       const trees = nativeLead(s) ? await this.acceptedTrees(s) : null;
       if (planStamp && JSON.stringify(planProof(planFor(s.id))) !== JSON.stringify(planStamp)) fail(409, 'План изменился при снятии снимков');
       const candidate = trees ? null : await snapshot(s.cwd);
       if (!candidate && !trees) fail(409, 'Не удалось зафиксировать проверяемое рабочее дерево');
+      if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
+      if (attempt && (candidate ? candidate.fingerprint === attempt.candidate?.fingerprint :
+        treeProof(null, trees) === treeProof(null, attempt.trees) && JSON.stringify(planStamp) === JSON.stringify(attempt.plan))) {
+        return { id: attempt.id, requirements: references(record).requirements, resource: null, candidate: attempt.candidate,
+          ...(record.warning ? { warning: record.warning } : {}),
+          compatibility: attempt.compatibility, trees: attempt.trees, method: 'checklist' };
+      }
+      if (candidate) record = await riskFloor(s, record, candidate);
       if (record.reviewRequired && !trees && (!record.review?.approved || record.review.policy !== reviewPolicy(s, record) || record.review.candidate.fingerprint !== candidate.fingerprint)) {
         fail(409, 'Финальную проверку нужно выполнить после независимого ревью этого снимка');
       }
@@ -1092,8 +1208,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         procedures: pinned, resource: pinned[0] ?? null };
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
       publish(s, { ...record, ...status, phase: 'verifying', reason: undefined, verification });
-      const discovered = !configured && !nativeLead(s) && suggestCheck(s.cwd);
       const candidates = !configured && !nativeLead(s) ? (record.method?.checks ?? []).filter((check) => check.command) : [];
+      const discovered = !configured && !nativeLead(s) && !candidates.some(({ name }) => name.startsWith('ts-')) && suggestCheck(s.cwd);
       return { id: verification.id, ...(discovered || candidates.length ? { suggestedChecks: {
         ...(discovered ? { project: discovered } : {}), candidates, execution: 'agent-permissions',
       } } : {}), requirements: references(record).requirements, ...status, procedures, resource: procedures[0] ?? null, change: record.change,
@@ -1318,7 +1434,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
       if (result) recordCheck?.(s.workspaceId, { cwd: s.cwd, command: check, code: result.code, ms: result.ms,
-        ok: result.ok, scope: 'worktree', head: verification.candidate?.head ?? null, at: Date.now(),
+        ok: result.ok, scope: 'worktree', head: verification.candidate?.head ?? null, fingerprint: verification.candidate?.fingerprint, timedOut: result.timedOut, at: Date.now(),
         state: result.ok ? 'passed' : result.timedOut ? 'cancelled' : 'failed' });
       if (result) outcomes.push({ key: sha(JSON.stringify(['project-check', check])), observation: `project-check:${verification.id}:${result.code}`,
         tool: 'project-check', actual: result.code, state: result.ok ? 'passed' : result.timedOut || result.code == null ? 'unknown' : 'failed' });

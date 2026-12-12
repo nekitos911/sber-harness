@@ -29,6 +29,43 @@ test('an original explicit condition survives an agent note, an example, an unre
   assert.deepEqual(explicitGoalConditions([user('Optional: extra cache\nНе обязательно: edit JSON\nОбязательно: есть ли права?')]), []);
 });
 
+test('a specific owner decision retires the same condition in coverage, goals and plan despite punctuation', () => {
+  const first = user('Обязательно: выгрузка CSV\nОбязательно: выгрузка PDF', 1);
+  const requirements = ['CSV', 'PDF'].map((format, i) => ({ id: format.toLowerCase(), criterion: 'выгрузка ' + format,
+    sourceRefs: [{ messageId: first.id, fromLine: i + 1, toLine: i + 1 }] }));
+  const previous = prepareCoverage([first], [], null, { requirements });
+  const plan = makePlan([node('export', { acceptance: requirements.map((item) => item.criterion) })]);
+  plan.goalConditions = explicitGoalConditions([first]);
+  const revised = [node('export', { acceptance: ['выгрузка PDF'] })];
+  const retire = { retire: [{ id: 'csv', messageId: 'm_100' }] };
+  for (const text of ['Отмени требование «выгрузка CSV».', 'Отмени требование «выгрузка CSV»', 'Отмени требование "выгрузка CSV!"!']) {
+    const messages = [first, user(text)];
+    const coverage = prepareCoverage(messages, [], previous, retire);
+    assert.deepEqual(coverage.requirements.map((item) => item.id), ['pdf']);
+    assert.deepEqual(explicitGoalConditions(messages).map((item) => item.criterion), ['выгрузка PDF']);
+    assert.doesNotThrow(() => guardGoalRevision(plan, revised, messages));
+    assert.throws(() => prepareCoverage(messages, [], previous, { retire: [{ id: 'pdf', messageId: 'm_100' }] }), { status: 409 });
+  }
+  for (const text of ['Не отменяй требование «выгрузка CSV».', '«Отмени требование выгрузка CSV».',
+    '> Отмени требование «выгрузка CSV».', 'Отмени требование «выгрузка CSV»?', 'Отмени требование «выгрузка CSV.',
+    'Отмени требование «выгрузка CSV». Нет, оставь.', '    Отмени требование «выгрузка CSV».']) {
+    const messages = [first, user(text)];
+    assert.throws(() => prepareCoverage(messages, [], previous, retire), { status: 409 }, text);
+    assert.deepEqual(explicitGoalConditions(messages), plan.goalConditions, text);
+    assert.throws(() => guardGoalRevision(plan, revised, messages), { status: 409 }, text);
+  }
+  const messages = [first, user('Отмени требование «выгрузка CSV».')];
+  assert.throws(() => prepareCoverage(messages, [], { ...previous, seen: [...previous.seen, 'm_100'] }, retire), { status: 409 });
+  const answer = { kind: 'question', id: 'm_100', question: { source: 'harness', answeredAt: 100, answeredBy: 'user',
+    text: 'Отменить требование «выгрузка CSV»?', answer: 'Да.' } };
+  assert.deepEqual(prepareCoverage([first, answer], [], previous, retire).requirements.map((item) => item.id), ['pdf']);
+  for (const change of [{ answeredBy: 'worker' }, { answer: 'Нет.' }, { text: 'Отменить требование «выгрузка PDF»?' },
+    { text: 'Отменить требование «выгрузка CSV"?' }, { originSessionId: 'other' }]) {
+    const reply = { ...answer, question: { ...answer.question, ...change } };
+    assert.throws(() => prepareCoverage([first, reply], [], previous, retire), { status: 409 });
+  }
+});
+
 test('coverage context cannot retire an explicitly mandatory line; a linked requirement can paraphrase it', () => {
   const message = user('Required: validate YAML\nKeep README');
   const ref = (line) => ({ messageId: message.id, fromLine: line, toLine: line });

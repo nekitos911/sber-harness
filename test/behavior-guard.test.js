@@ -2,13 +2,108 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { behaviorRevision, observeBehavior, reserveAdvice, confirmAdvice, verifyBuildAdvice, resetBehavior } from '../server/behavior-guard.js';
-import { makeRepo, tmpDir, rmrf } from './helpers.js';
+import { behaviorRevision, checkCommands, observeBehavior, rememberChecks, reserveAdvice, confirmAdvice, verifyBuildAdvice, resetBehavior, unfinishedChecks } from '../server/behavior-guard.js';
+import { makeRepo, tmpDir, rmrf, startTestServer, waitFor } from './helpers.js';
 
 const build = (id, command = 'npm run build', output = 'Compiler error E101') =>
   ({ id, name: 'shell', input: { command }, exitCode: 1, output });
 const invalid = (id, arg) => ({ id, name: 'read_file', input: { path: arg }, status: 'error', output: 'Invalid argument: path' });
 const edit = { id: 'edit', name: 'write_file', status: 'ok', output: 'changed' };
+
+test('выбранные проверки, повторы Maven и исправление ошибки относятся к одному ходу', async () => {
+  assert.deepEqual(checkCommands({}, {}), []);
+  const cwd = process.cwd();
+  const s = { turnCount: 1 };
+  rememberChecks(s, [{ command: ['project-runner', 'contract'] }]);
+  rememberChecks(s, [{ command: ['other-runner', 'unit'] }]);
+  const planned = checkCommands(s, {});
+  const failed = build('x', 'project-runner contract');
+  const gap = unfinishedChecks([failed], cwd, planned);
+  assert.equal(gap.length, 1);
+  assert.deepEqual(unfinishedChecks([{ ...failed, status: 'ok', exitCode: 0, timedOut: true }], cwd, planned), gap);
+  assert.deepEqual(unfinishedChecks([{ ...failed, status: 'ok', exitCode: 0 }], cwd, planned, gap), []);
+  assert.deepEqual(unfinishedChecks([{ ...failed, status: 'ok', exitCode: 0, observation: { outcome: 'timeout' } }], cwd, planned), gap);
+  s.turnCount++;
+  assert.deepEqual(checkCommands(s, {}), []);
+  const state = {};
+  const run = id => observeBehavior(state, build(id, 'mvn.cmd -Dtest=FooTest -DfailIfNoTests=false test'), 1,
+    { cwd, snapshot: () => ({ fingerprint: 'unchanged' }) });
+  assert.equal(await run('a'), undefined);
+  assert.equal(await run('b'), undefined);
+  assert.ok(await run('c'));
+  assert.equal(await run('d'), undefined);
+});
+
+test('ложный успех после теста получает одну попытку продолжения, повторная ошибка не запускает цикл', async t => {
+  const cwd = tmpDir();
+  const file = path.join(cwd, 'turn.cjs');
+  fs.writeFileSync(file, `
+    const emit = e => console.log(JSON.stringify(e));
+    const prompt = process.argv[process.argv.indexOf('-p')+1];
+    emit({type:'init',session_id:process.env.HARNESS_SESSION_ID});
+    const command='npm test';
+    const code = prompt.includes('Осталась неуспешная проверка') && process.env.FIX === '1' ? 0 : 1;
+    emit({type:'tool_use',tool_name:'run_shell_command',tool_id:'test',parameters:{command}});
+    emit({type:'tool_result',tool_id:'test',status:'success',output:['Command: npm test', 'Directory: (root)', 'Output: result', 'Error: none', 'Exit Code: '+code,'Signal: none','Process Group PGID: 1'].join('\\n')});
+    emit({type:'message',role:'assistant',content:'Всё готово.',delta:true});
+    emit({type:'result',status:'success',stats:{input_tokens:10,output_tokens:5}});
+  `);
+  const agent = { launcher: 'mock', command: [process.execPath, file], modelsDiscovery: null };
+  const h = await startTestServer({ agents: { fixture: agent, fixed: { ...agent, env: { FIX: '1' } } } });
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  const run = async (agent, turns) => {
+    const prompt = 'Проверь, пожалуйста.\n\nТолько мой текст — «именно так».';
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent, cwd, prompt })).body;
+    await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.some(x =>
+      x.id === id && x.turnCount >= turns && x.status === 'idle' && !x.queued));
+    const list = (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+    assert.deepEqual(list.filter(m => m.kind === 'user' && m.from === 'user').map(m => m.text), [prompt]);
+    assert.equal(list.filter(m => m.kind === 'assistant').length, turns);
+    return list;
+  };
+  const warning = list => list.some(m => m.kind === 'system' && m.text.includes('Успех проверки не подтверждён'));
+  assert.equal(warning(await run('fixture', 2)), true);
+  assert.equal(warning(await run('fixed', 2)), false);
+  await h.api('PUT', '/api/settings', { orchestration: { smartFeatures: { followThrough: false } } });
+  assert.equal(warning(await run('fixture', 1)), true);
+});
+
+test('запрос Git из обычного чата замечает провал команды до ответа агента и снимает предупреждение после исправления', async t => {
+  const root = tmpDir();
+  const cwd = makeRepo(path.join(root, 'repo'));
+  const file = path.join(root, 'check.cjs');
+  fs.writeFileSync(file, `
+    const emit = e => console.log(JSON.stringify(e));
+    const fs = require('node:fs');
+    const wait = name => new Promise(resolve => {
+      const timer = setInterval(() => {
+        if (fs.existsSync(__filename + name)) { clearInterval(timer); resolve(); }
+      }, 50);
+    });
+    (async () => {
+      emit({type:'init',session_id:process.env.HARNESS_SESSION_ID});
+      for (const code of [1, 0]) {
+        const tool_id = 'check-' + code;
+        emit({type:'tool_use',tool_name:'run_shell_command',tool_id,parameters:{command:'npm test'}});
+        emit({type:'tool_result',tool_id,status:'success',output:['Command: npm test', 'Directory: (root)', 'Output: result', 'Error: none', 'Exit Code: '+code,'Signal: none','Process Group PGID: 1'].join('\\n')});
+        await wait(code);
+      }
+      emit({type:'result',status:'success'});
+    })();
+  `);
+  const h = await startTestServer({ agents: { fixture: { launcher: 'mock', command: [process.execPath, file], modelsDiscovery: null } } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const workspaceId = (await h.api('POST', '/api/workspaces', { path: cwd })).body.id;
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, workspaceId, prompt: 'Сверь готовность к отправке' })).body;
+  for (const code of [1, 0]) {
+    await waitFor(async () => (await h.api('GET', '/api/sessions/' + id + '/messages')).body.some(m => m.tool?.exitCode === code));
+    const res = await h.api('POST', '/api/agent/inspect_context', { include_git: true, include_checks: true }, { 'x-harness-session': id });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.git.publication.state, code ? 'blocked' : 'unconfigured');
+    fs.writeFileSync(file + code, '');
+  }
+  await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === id)?.status === 'idle');
+});
 
 test('three distinct successful reads of the same input and result produce one advisory', async () => {
   const state = {};

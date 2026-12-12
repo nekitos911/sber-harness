@@ -59,7 +59,7 @@ export interface Toast { id: number; text: string; tone: 'info' | 'ok' | 'error'
 export interface Job { id: string; label: string; step: string | null; started: number; error: string | null; acknowledge?: () => void; inline?: boolean; actionKey?: string }
 
 /** Git state of one worktree: status plus the whole-tree diff parsed once (per-file +N −M and inline diffs). */
-export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null }
+export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null; accessBlocked?: boolean }
 
 type Theme = 'dark' | 'light'
 
@@ -102,7 +102,8 @@ export interface State extends Prefs {
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
-  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection' | 'Безопасность' | 'Диагностика'
+  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Проекты' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection' | 'Безопасность' | 'Диагностика'
+  settingsProject?: { id: string; tool?: 'mcp' | 'hooks' }
   settingsModelAgent: string | null
   settings: Settings | null // loaded on demand (pickers need grades; the settings screen edits it)
   prs: Record<string, PrState | undefined> // key = normPath(cwd): PR of the branch checked out there
@@ -131,6 +132,8 @@ export interface State extends Prefs {
   desktop: DesktopBridge | null // set only in the desktop window, which has no native title bar of its own
 }
 
+export interface KeepAwakeState { mode: 'off' | 'agent' | 'always'; active: boolean; warning: string }
+
 /** What the desktop shell lets the app do with its own window (preload only supplies it in the desktop window). */
 export interface DesktopBridge {
   platform: string
@@ -141,6 +144,8 @@ export interface DesktopBridge {
   toggleMaximize: () => void
   close: () => void
   preferences?: (patch?: { close?: string; notifications?: boolean }) => Promise<{ close: string; notifications: boolean }>
+  keepAwake?: (mode?: KeepAwakeState['mode']) => Promise<KeepAwakeState>
+  onKeepAwake?: (callback: (state: KeepAwakeState) => void) => () => void
   runtimeMode?: () => Promise<string>
   resourceMetrics?: (accounted: ResourceProcess[]) => Promise<ResourceUsage>
   cancelDrain?: () => Promise<void>
@@ -245,7 +250,7 @@ function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAge
   const view = validView(own.view) ? own.view
     : validView(shared.view) && (shared.view.kind === 'wt' || reload) ? shared.view : defaultPrefs.view
   const category = own.settingsCategory
-  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'].includes(category)
+  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Проекты', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'].includes(category)
     ? category : 'Рабочее место'
   const settingsModelAgent = typeof own.settingsModelAgent === 'string' ? own.settingsModelAgent : null
   const prefs = { ...defaultPrefs, ...shared, view, wt, settingsCategory, settingsModelAgent }
@@ -357,7 +362,8 @@ systemScheme?.addEventListener?.('change', () => {
 
 // ---------- server features (client/server version skew) ----------
 
-export type Feature = 'memory-reclaim' | 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
+export type Feature = 'copy-file' | 'memory-reclaim' | 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
+  | 'queue-send-one' | 'agent-access-rules' | 'composer-catalog'
   | 'launch-autonomy'
   | 'agent-info' | 'models-refresh' | 'tracker-links' | 'worktree-meta' | 'open' | 'board-columns' | 'review-loop' | 'skills-install' | 'demo'
   | 'assistant-reply' | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'

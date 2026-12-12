@@ -144,10 +144,10 @@ export function App() {
   }, [desktop?.maximizable]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="app" data-settings={settingsOpen || undefined} data-sidebar={rail || sidebar} data-conn={conn} data-compact={compact || undefined} data-rail={(rail && !sbOverlay) || undefined} data-sb-overlay={(rail && sbOverlay) || undefined}
+    <div className="app" data-settings={settingsOpen || undefined} data-sidebar={rail || sidebar} data-conn={conn} data-compact={compact || undefined} data-rail={(rail ? !sbOverlay : !sidebar) || undefined} data-sb-overlay={(rail && sbOverlay) || undefined}
       data-desktop={desktop ? 'on' : undefined}
       data-platform={desktop?.platform}
-      style={{ '--sb-w': rail ? '48px' : sidebar ? `${width}px` : '0px' } as CSSProperties}>
+      style={{ '--sb-w': rail || !sidebar ? '48px' : `${width}px` } as CSSProperties}>
       <ErrorBoundary area="верхнюю панель"><TopBar onCommand={openPalette} /></ErrorBoundary>
       <div className="workspace-sidebar-slot" hidden={settingsOpen}><ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary></div>
       <main className="main" ref={mainRef}>

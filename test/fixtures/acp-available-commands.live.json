@@ -1,0 +1,20 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "redacted",
+    "update": {
+      "sessionUpdate": "available_commands_update",
+      "availableCommands": [
+        {
+          "name": "memory",
+          "description": "Manage memory."
+        },
+        {
+          "name": "memory show",
+          "description": "Shows the current memory contents."
+        }
+      ]
+    }
+  }
+}

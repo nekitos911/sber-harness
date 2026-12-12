@@ -1,0 +1,30 @@
+.smart-options, .smart-summary { min-width: 0; }
+.smart-option { border-top: 1px solid var(--rule-soft); }
+.smart-settings .smart-option:first-child { border-top: 0; }
+.smart-option .checkbox { display: flex; padding-block: 10px; align-items: flex-start; gap: 10px; }
+.smart-option .checkbox-box { margin-top: 3px; }
+.smart-option .checkbox-label { display: grid; flex: 1; gap: 2px; white-space: normal; overflow-wrap: anywhere; }
+.smart-option-name, .smart-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.smart-option-name { justify-content: space-between; }
+.smart-option-name, .smart-summary strong { font-size: var(--fs-base); line-height: 1.45; font-weight: 500; }
+.smart-cost, .smart-option-hint, .smart-summary > span, .smart-count {
+  font-size: var(--fs-sm); line-height: 1.4; font-weight: 400; color: var(--ink-3);
+}
+.smart-cost, .smart-count { color: var(--ink-2); }
+.smart-token-note, .smart-cost { display: inline-flex; align-items: center; gap: 5px; }
+.smart-settings .smart-token-note, .smart-summary .smart-token-note, .smart-cost[data-extra-turn] { color: var(--lamp-run); font-weight: 500; }
+.smart-token-note svg, .smart-cost svg { width: 15px; height: 15px; flex: none; }
+.settings-body .settings-section.smart-settings { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.smart-settings > :is(.settings-section-note, .smart-options) { grid-column: 1 / -1; }
+.smart-actions { display: flex; gap: 4px; justify-content: flex-end; flex-wrap: wrap; }
+.smart-setup .disclosure-head { flex-wrap: wrap; gap: 0 12px; padding-block: 4px; }
+.smart-setup .disclosure-toggle { min-height: 32px; flex-basis: 320px; padding-block: 4px; }
+.smart-setup[data-open="false"] .smart-actions { display: none; }
+.smart-setup .smart-actions { margin-inline-start: auto; }
+.smart-summary { flex: 1; }
+.smart-count { flex: none; }
+.smart-setup .smart-option .checkbox { padding-block: 7px; }
+@container (max-width: 430px) {
+  .settings-body .settings-section.smart-settings { grid-template-columns: minmax(0, 1fr); }
+  .smart-settings .smart-actions { justify-content: flex-start; }
+}

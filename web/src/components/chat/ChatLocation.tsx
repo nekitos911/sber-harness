@@ -1,7 +1,9 @@
-import { useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { ClipboardCopy, Copy, Files, Folder, FolderOpen, GitBranch, GitCompare, House, ListChecks, MessagesSquare, SquareTerminal } from 'lucide-react'
-import type { Session } from '../../types'
-import { openSession, openTask, openWorktreeOverview, showPanel, useFeature, useStore, wtKey } from '../../store'
+import type { GitSuggest, Session, Task } from '../../types'
+import { api, qs } from '../../api'
+import { TabVisible } from '../../lib/live'
+import { getState, openSession, openTask, openWorktreeOverview, showPanel, useFeature, useStore, wtKey } from '../../store'
 import { basename, ROLE } from '../../lib/format'
 import { newTerminal } from '../../lib/actions'
 import { chatLocation, worktreeCaption } from '../../lib/workContext'
@@ -11,6 +13,41 @@ import { copy, openFolder, REVEAL } from '../WorktreeMenu'
 import { useSbPrefs } from '../WorkspaceParams'
 
 const kindNames = { main: 'Основная рабочая копия', linked: 'Рабочее дерево', tree: 'Рабочая копия', root: 'Общая папка', folder: 'Папка' }
+
+// A change of task ownership or session activity can change the PR target without a checkout.
+const recentBase = new WeakMap<Session[], { key: string; tasks: Task[]; base: string; until: number }>()
+
+function BranchBase({ cwd, branch, workspaceId }: { cwd: string; branch: string; workspaceId?: string }) {
+  const active = useContext(TabVisible)
+  const override = useStore(st => workspaceId && st.settings?.git.baseByWorkspace?.[workspaceId])
+  const fallback = useStore(st => st.settings?.git.defaultBase)
+  const [base, setBase] = useState('')
+  useEffect(() => {
+    if (!active) return
+    const key = JSON.stringify([cwd, branch, workspaceId, override, fallback])
+    const { sessions, tasks } = getState()
+    const cached = recentBase.get(sessions)
+    if (cached?.key === key && cached.tasks === tasks && cached.until > Date.now()) {
+      setBase(cached.base)
+      return
+    }
+    setBase('')
+    const request = new AbortController()
+    // Let rapid tab changes settle before asking Git for the same target used by PR creation.
+    const timer = setTimeout(() => {
+      api<Pick<GitSuggest, 'branch' | 'base'>>('GET', `/git/suggest${qs({ cwd, view: 'base' })}`, undefined, { signal: request.signal })
+        .then(s => {
+          if (request.signal.aborted || s.branch !== branch) return
+          recentBase.set(sessions, { key, tasks, base: s.base, until: Date.now() + 5000 })
+          setBase(s.base)
+        })
+        .catch(() => { if (!request.signal.aborted) setBase('') })
+    }, 350)
+    return () => { clearTimeout(timer); request.abort() }
+  }, [active, cwd, branch, workspaceId, override, fallback])
+  if (!base || base === branch) return null
+  return <span className="chat-base" data-tip={`Базовая ветка: ${base}`} data-tip-trunc tabIndex={0}>База · {base}</span>
+}
 
 export function ChatLocation({ session }: { session: Session }) {
   const spaces = useStore(st => st.workspaces)
@@ -60,6 +97,7 @@ export function ChatLocation({ session }: { session: Session }) {
       className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>
       <GitBranch aria-hidden />{branch ?? ('HEAD ' + (tree?.head?.slice(0, 7) ?? '')).trim()}
     </BranchPicker>}
+    {git && branch && <BranchBase key={root + '\n' + branch} cwd={root} branch={branch} workspaceId={workspace?.id} />}
     {session.origin === 'cli' && <span title={session.ownership?.lastSyncAt ? 'Синхронизация: ' + new Date(session.ownership.lastSyncAt).toLocaleString('ru-RU') : undefined}>
       Внешний CLI · {session.ownership?.state === 'external_active' ? 'процесс активен' : session.ownership?.state === 'external_idle' ? 'простаивает' : 'активность неизвестна'}
     </span>}

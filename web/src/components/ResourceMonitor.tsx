@@ -3,7 +3,7 @@ import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTer
 import { api, errorText } from '../api'
 import { getState, openScreen, openSession, setState, useFeature, useStore } from '../store'
 import { basename } from '../lib/format'
-import type { RuntimeResources, ResourceUsage } from '../types'
+import type { RuntimeResources as ResourceSnapshot, ResourceUsage } from '../types'
 import './resource-monitor.css'
 import { Button, Popover } from './ui'
 
@@ -12,6 +12,7 @@ const ram = (n: number | null) => n == null ? '—' : n >= 1024 ** 3 ? fmt.forma
 const cpu = (n: number | null) => n == null ? '—' : fmt.format(n) + '%'
 
 type Metric = keyof ResourceUsage
+type RuntimeResources = ResourceSnapshot & { accessError?: { code: 'ACCESS_DENIED' | 'ELEVATION_REQUIRED'; message: string } }
 type Group = RuntimeResources['groups'][number]
 
 function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals: boolean; close: () => void }) {
@@ -56,7 +57,7 @@ function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals:
             const Icon = row.kind === 'terminal' ? SquareTerminal : Bot
             const title = chat?.title || (row.kind === 'terminal' ? 'Терминал' : 'Чат')
             return <button key={row.id} type="button" className="process-row process-child" disabled={!chat}
-              data-tip={title} onClick={() => { close(); openSession(row.id) }}>
+              data-tip={title} data-tip-trunc onClick={() => { close(); openSession(row.id) }}>
               <span><Icon /><span className="ellipsis">{title}</span></span>{values(row)}
             </button>
           })}
@@ -93,10 +94,10 @@ function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage |
       {used > limit ? `Сверх бюджета · ${ram(used - limit)}` : `Остаток бюджета · ${ram(limit - used)}`}
     </span>}
     {(exceeded || waiting > 0) && <div className="resource-pressure" role="status">
-      <TriangleAlert aria-hidden /><span>{exceeded ? 'Бюджет памяти исчерпан.' : 'Не хватает свободной памяти.'}
+      <TriangleAlert aria-hidden /><span>{exceeded ? 'Бюджет памяти исчерпан.' : 'Проверяем доступную память.'}
         {' '}Новые запуски будут ждать. Активные процессы продолжают работу.</span>
     </div>}
-    {used == null && <small className="muted">Полный замер памяти пока недоступен.</small>}
+    {used == null && !r.accessError && <small className="muted">Полный замер памяти пока недоступен.</small>}
     <div className="resource-system">
       <span>На компьютере свободно {ram(r.freeBytes)}{!!limit && <> из {ram(r.totalBytes)}</>}</span>
       {desktop !== undefined && <span>Окно приложения · {ram(desktop?.bytes ?? null)} вне бюджета</span>}
@@ -111,6 +112,11 @@ function Readings({ r, desktop, terminals, close }: { r: RuntimeResources; deskt
   const limit = r.workers.limit ?? settings?.maxActiveWorkers
   const queued = budget?.executionQueued ?? r.executionQueued
   return <>
+    {r.accessError && <p className="resource-pressure" role="status">
+      <TriangleAlert aria-hidden /><span>{r.accessError.code === 'ELEVATION_REQUIRED'
+        ? 'Нужны права администратора для чтения данных о процессах.'
+        : 'Нет доступа к части данных о ресурсах.'} Работа чатов продолжается.</span>
+    </p>}
     {!terminals && <Memory r={r} desktop={desktop} />}
     <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} />
     {!terminals && <details className="process-limits">

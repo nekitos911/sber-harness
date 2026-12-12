@@ -11,7 +11,7 @@ import type { GitCommit, GitFile, GitSuggest, Settings } from '../../types'
 import { Button, Disclosure, isMenuKey, Menu, MenuButton, Segmented, type MenuItem } from '../ui'
 import { openPrSettings, usePr } from '../../lib/pr'
 import { Skeleton } from '../bits'
-import { GenerateStatus, useGenerate } from '../GenerateMessage'
+import { CommitSuggestion, GenerateStatus, useCommitAdvice, useGenerate, type Generated } from '../GenerateMessage'
 import { AgentGitLine } from '../AgentGit'
 import { currentVia, gitAction, gitActionKey, type GitVia } from '../../lib/agentGit'
 import { runAction, useActionJob } from '../../lib/jobs'
@@ -62,7 +62,10 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const touched = useRef(!!saved) // once the user edits, prefill never overwrites their text
   const generated = useRef(false) // the box holds the agent's text: the template prefill no longer replaces it
   const gen = useGenerate(cwd, 'commit')
+  const showAdvice = useCommitAdvice(cwd)
+  const [advice, setAdvice] = useState<Generated['commitAdvice']>()
   const gitJob = useActionJob(gitActionKey(cwd))
+  const [operationError, setOperationError] = useState('')
   const agentRunning = useStore((s) => s.agentGit[wtKey(cwd)]?.status === 'running')
   const busy = (!!gitJob && !gitJob.error) || agentRunning
   const gitBlocked = busy || !!gitJob?.error
@@ -121,6 +124,11 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     }
   }, [status, git?.files, stageOn])
   const changeSig = `${normPath(cwd)}|${statSig}|${status?.totals?.added}/${status?.totals?.removed}`
+  const indexSig = useMemo(() => JSON.stringify(files.map(f => [f.path, f.x, f.y, f.staged])), [files])
+  useEffect(() => {
+    setAdvice(undefined)
+    gen.cancel()
+  }, [changeSig, indexSig, branch, gen.cancel])
   const hasChanges = files.length > 0
   // a message the agent wrote is kept for its change set: coming back to the panel shows it instead of the template
   const generatedSig = useRef<string | null>(null)
@@ -132,9 +140,11 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     setMsg(join(cached))
   }, [changeSig])
   const generate = async () => {
+    setAdvice(undefined)
     const r = await gen.run()
     if (!r || touched.current) return // never over what the person typed meanwhile
-    generatedCache.set(changeSig, r)
+    if (showAdvice) setAdvice(r.commitAdvice)
+    generatedCache.set(changeSig, { title: r.title, body: r.body })
     generatedSig.current = changeSig
     generated.current = true
     setMsg(join(r))
@@ -142,7 +152,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
 
   if (git?.error) return <>
     {(!projectFolder || inline) && <div className="wpanel-note" role="status">Не удалось прочитать Git. {git.error}
-      <button type="button" className="link-btn" onClick={() => void refreshGit(cwd)}>Проверить снова</button></div>}
+      <button type="button" className="link-btn" onClick={() => void refreshGit(cwd, true)}>Проверить снова</button></div>}
     {!inline && <TeamTrees cwd={cwd} section="changes" />}
   </>
   if (!status) return <div className="wpanel-section"><Skeleton rows={4} /></div>
@@ -170,7 +180,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     // through the agent (git.via «agent»): its hooks and skills run; the line under the button follows it
     const res = await gitAction<{ hash: string; push?: { summary?: string; output?: string } }>(cwd, 'commit',
       { message, staged: stagedMode, snapshot, ...(paths && { paths }), ...(andPush ? { push: true } : {}) }, via, committed,
-      paths ? message => { throw new Error(message) } : undefined)
+      paths ? message => { throw new Error(message) } : setOperationError)
     if (!res && paths) throw new Error('Операция недоступна. Проверьте состояние Git.')
     if (!res || res === 'agent') return
     toast(`Закоммичено ${shortHash(res.hash)}${res.push ? ` · ${res.push.summary || 'отправлено'}` : ''}`, 'ok')
@@ -179,18 +189,20 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   }
   const commit = async (andPush = false) => {
     if (preparing.current || gitBlocked || !title) return
+    setOperationError('')
     preparing.current = true
     try {
       const message = join(split(msg))
       const preview = await api<CommitPreview>('POST', '/git/commit-preview', { cwd })
       if (preview.requiresSelection) setChoice({ cwd, preview, andPush, message, staged: !!staged.length })
       else await submitCommit(message, !!staged.length, andPush, preview.snapshot)
-    } catch (error) { toast(error instanceof Error ? error.message : 'Не удалось прочитать состав коммита', 'error') }
+    } catch (error) { setOperationError('Не удалось подготовить коммит. ' + (error instanceof Error ? error.message : 'Проверьте состав изменений.')) }
     finally { preparing.current = false }
   }
   const push = async () => {
     if (gitBlocked) return
-    const res = await gitAction<{ summary?: string; output?: string }>(cwd, 'push', {}, via)
+    setOperationError('')
+    const res = await gitAction<{ summary?: string; output?: string }>(cwd, 'push', {}, via, undefined, setOperationError)
     if (!res || res === 'agent') return
     // «Новая ветка feature/T-2 в origin»; git's own words in the toast's details only
     toast(res.summary || res.output?.trim().split('\n').pop() || 'Отправлено', 'ok')
@@ -199,11 +211,12 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   // paths, or every change at once ({ all: true }: «Добавить всё в индекс» / «Убрать всё из индекса»)
   const stage = (paths: string[] | 'all', on: boolean) => {
     if (gitBlocked) return
+    setOperationError('')
     return runAction(gitActionKey(cwd), on ? 'Добавляем в индекс' : 'Убираем из индекса', async () => {
       await api('POST', `/git/${on ? 'stage' : 'unstage'}`, paths === 'all' ? { cwd, all: true } : { cwd, paths }, { timeoutMs: 30000 })
       await refreshGit(cwd)
       toast(on ? 'Файлы добавлены в индекс' : 'Файлы убраны из индекса', 'ok')
-    })
+    }, { onError: setOperationError })
   }
   const discardPaths = async (paths: string[]) => {
     const ok = await runAction(gitActionKey(cwd), 'Отменяем изменения', async () => {
@@ -262,7 +275,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const moreItems: MenuItem[] = [
     ...(!prEnabled ? [{ label: 'Настроить PR-интеграцию', onSelect: openPrSettings }] : []),
     ...(cleanup ? [{ label: 'Убрать дерево…', onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: cleanup[0], path: cwd }) }] : []),
-    { label: 'Обновить', onSelect: () => refreshGit(cwd) },
+    { label: 'Обновить', onSelect: () => refreshGit(cwd, true) },
     ...(!showPrimary ? splitItems.filter(item => !item.disabled) : []),
     ...(service.length ? [{ label: showExcluded ? 'Скрыть исключённые файлы' : `Показать исключённые файлы (${service.length})`, onSelect: () => setShowExcluded(!showExcluded) }] : []),
     { label: 'Просмотреть весь дифф', disabled: !files.length, tip: !files.length ? 'Нет изменений для просмотра' : undefined, onSelect: () => openTab({ kind: 'diff', cwd, path: null }) },
@@ -280,6 +293,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
 
   return (
     <div className="scm">
+      {operationError && <div className="wpanel-note" role="status">{operationError} <button type="button" className="link-btn" onClick={() => setOperationError('')}>Скрыть</button></div>}
       {choice?.cwd === cwd && <CommitScope key={choice.preview.snapshot} preview={choice.preview} cwd={cwd} initialStaged={choice.staged} andPush={choice.andPush}
         close={() => setChoice(null)} onChoose={(paths, stagedMode, snapshot) => submitCommit(choice.message, stagedMode, choice.andPush, snapshot, paths)} />}
       {(prInfo || taskKey) && <div className="scm-head">
@@ -287,9 +301,9 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         {taskKey && suggest?.taskId && <button type="button" className="chip chip-mono" data-tip="Открыть задачу" onClick={() => openTask(suggest.taskId!)}>{taskKey}</button>}
       </div>}
 
-      {(inline || !branch || !hasChanges && !!totals && (totals.added > 0 || totals.removed > 0)) && <div className="scm-branch">
-        {(inline || !branch) && <BranchPicker cwd={cwd} branch={branch} placement="bottom-start" label="Сменить ветку">
-          <GitBranch aria-hidden /><span className="mono ellipsis">{branch ?? 'нет ветки'}</span><ChevronDown aria-hidden />
+      {(inline || !hasChanges && !!totals && (totals.added > 0 || totals.removed > 0)) && <div className="scm-branch">
+        {inline && <BranchPicker cwd={cwd} branch={branch} placement="bottom-start" label="Сменить ветку">
+          <GitBranch aria-hidden /><span className="mono ellipsis">{branch ?? 'HEAD'}</span><ChevronDown aria-hidden />
         </BranchPicker>}
         {!hasChanges && totals && (totals.added > 0 || totals.removed > 0) && (
           <LineCounts added={totals.added} removed={totals.removed} />
@@ -316,6 +330,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         </div>
         {title.length > TITLE_MAX && <p className="scm-hint">Первая строка станет заголовком: <span className="num">{title.length}/{TITLE_MAX}</span>, лучше короче.</p>}
         <GenerateStatus g={gen} onRetry={() => void generate()} />
+        {showAdvice && advice && <CommitSuggestion advice={advice} />}
       </>}
 
       {hasChanges && <div className="scm-commit-scope">
@@ -332,15 +347,15 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       {showPrimary && blockedReason && <p className="scm-disabled-reason" role="status">{blockedReason}</p>}
       <AgentGitLine cwd={cwd} />
       <div className="scm-list-view" role="group" aria-label="Действия со списком файлов">
-        {!files.length && <span className="scm-summary">
+        {files.length ? <span className="scm-summary">Файлы</span> : <span className="scm-summary">
           {!service.length && log?.length !== 0 && <Check aria-hidden />}
           {service.length ? 'Только исключённые файлы' : log?.length === 0 && !logError ? 'Новый репозиторий' : 'Нет изменений'}
         </span>}
+        <span className="grow" />
         {files.length > 0 && <Segmented size="sm" label="Вид изменённых файлов" value={byFolder ? 'folders' : 'list'} options={[
           { value: 'list', label: <><List aria-hidden /><span className="sr-only">Список</span></>, hint: 'Список' },
           { value: 'folders', label: <><ListTree aria-hidden /><span className="sr-only">По папкам</span></>, hint: 'По папкам' },
         ]} onChange={(v) => { setByFolder(v === 'folders'); saveDraft(groupModeKey, v === 'folders' ? true : null) }} />}
-        <span className="grow" />
         {(hasChanges || query !== null) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
         <button ref={moreRef} type="button" className="icon-btn icon-btn-sm" aria-label="Ещё" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis /></button>
         <Menu anchor={moreRef} open={menu === 'more'} onClose={() => setMenu(null)} items={moreItems} label="Изменения" placement="bottom-end" />
@@ -505,7 +520,7 @@ function ChangeName({ name }: { name: string }) {
   const ending = name.length > 24
     ? /\d+(?:\.[\p{L}\p{N}]{1,7})?$|[-_][\p{L}\p{N}]{1,14}(?:\.[\p{L}\p{N}]{1,7})?$|[A-Z][a-z]+(?:\.[\p{L}\p{N}]{1,7})?$|\.[\p{L}\p{N}]{1,7}$/u.exec(name)?.[0] ?? ''
     : ''
-  return <span className="change-name" title={name}><span>{ending ? name.slice(0, -ending.length) : name}</span>{ending && <span>{ending}</span>}</span>
+  return <span className="change-name"><span>{ending ? name.slice(0, -ending.length) : name}</span>{ending && <span>{ending}</span>}</span>
 }
 
 function LineCounts({ added, removed, partial }: { partial?: boolean; added?: number | null; removed?: number | null }) {

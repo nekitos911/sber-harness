@@ -1,36 +1,65 @@
 import { useId, useState } from 'react'
-import { ArrowDownLeft, ArrowUpRight } from 'lucide-react'
+import { ArrowRight, Bot, ChevronRight, ClipboardList, MessageCircleQuestion, TriangleAlert } from 'lucide-react'
 import { openSession, useStore } from '../../store'
 import { safeToolText } from '../../lib/toolRun'
+import { plainInline } from '../../lib/overview'
+import { planRole, workerPlan } from '../../lib/workerName'
 import { Markdown } from '../Markdown'
 import './ChatMail.css'
 
-function Peer({ id, source }: { id: string; source?: string }) {
-  const peer = useStore(s => id === 'parent' ? s.sessions.find(x => x.id === source)?.parentId : id)
-  const title = useStore(s => s.sessions.find(x => x.id === peer)?.title)
-  if (title) return <button type="button" className="link ellipsis" data-tip={'Открыть чат · ' + title} onClick={() => openSession(peer!)}>{title}</button>
-  return <span className="ellipsis">{id === 'user' ? 'Пользователь' : id === 'parent' ? 'Координатор' : safeToolText(id)}</span>
+function Peer({ id, source, link, single }: { id: string; source?: string; link?: boolean; single?: boolean }) {
+  const peer = useStore(st => {
+    const key = id === 'parent' ? st.sessions.find(s => s.id === source)?.parentId : id
+    return st.sessions.find(s => s.id === key)
+  })
+  const role = useStore(st => {
+    const plan = workerPlan(peer, st.sessions)
+    const node = plan?.nodes.find(n => n.id === peer?.plan?.nodeId && n.sessionId === peer?.id)
+    return plan && node ? planRole(plan, node) : ''
+  })
+  const title = role || (id === 'user' ? 'Пользователь' : id === 'parent' || peer?.role === 'coordinator' ? 'Координатор'
+    : peer?.title || safeToolText(id))
+  if (link && peer) return <button type="button" className="link ellipsis" data-tip={'Открыть чат · ' + peer.title}
+    aria-label={'Открыть чат · ' + title} onClick={() => openSession(peer.id)}>{single ? 'Открыть чат' : title}</button>
+  return <span className="ellipsis" data-tip={title} data-tip-trunc>{title}</span>
 }
 
 export function ChatMail({ text, targets, label, incoming, source, receipt }: {
   text: string; targets: string[]; label: string; incoming?: boolean; source?: string; receipt?: string
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(targets.includes('user'))
+  const [full, setFull] = useState(false)
   const id = useId()
   const body = safeToolText(text).trim()
-  const long = body.length > 260 || body.split('\n').length > 4
-  const Icon = incoming ? ArrowDownLeft : ArrowUpRight
-  return <section className="chat-mail" aria-label={incoming ? 'Входящее сообщение' : 'Исходящее сообщение'}>
-    <header>
-      <Icon aria-hidden />
-      <strong>{label}</strong>
-      <span>{incoming ? 'от' : '· Кому'}</span>
-      {targets.map(target => <Peer key={target} id={target} source={source} />)}
-    </header>
-    <div id={id} className="chat-mail-text">
-      {long && !open ? <span>{body.split('\n').slice(0, 4).join('\n').slice(0, 260)}…</span> : <Markdown text={body} />}
+  const long = body.length > 260 || body.split('\n', 5).length > 4
+  const warning = /Блокер|Не отправлено|не подтверждена/.test(label)
+  const question = label.endsWith('Вопрос')
+  const Icon = warning ? TriangleAlert : question ? MessageCircleQuestion : label.endsWith('Отчёт') ? ClipboardList : Bot
+  const excerpt = plainInline(body.slice(0, 360)).replace(/\n\s*\n/g, '\n')
+  const other = targets[0] && <><Peer id={targets[0]} source={source} />{targets.length > 1 && <span className="num">+{targets.length - 1}</span>}</>
+  const here = source && <Peer id={source} />
+  return <section className="chat-mail" data-kind={warning ? 'alert' : question ? 'question' : undefined}
+    aria-label={incoming ? 'Входящее сообщение' : 'Исходящее сообщение'}>
+    <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+      <span className="chat-mail-icon"><Icon aria-hidden /></span>
+      <span className="chat-mail-meta">
+        {incoming ? other : here}
+        {other && here && <ArrowRight className="chat-mail-route" aria-label="кому" />}
+        {incoming ? here : other}
+        <span className="chat-mail-kind">{label}</span>
+      </span>
+      {!open && <span className="chat-mail-preview ellipsis">{excerpt}</span>}
+      <ChevronRight className="chev" aria-hidden />
+    </button>
+    <div id={id} className="chat-mail-text" hidden={!open}>
+      {open && <>
+        {long && !full ? <span className="chat-mail-excerpt">{excerpt}</span> : <Markdown text={body} />}
+        {long && <button type="button" className="link" aria-expanded={full} onClick={() => setFull(!full)}>{full ? 'Свернуть' : 'Развернуть'}</button>}
+        {!targets.includes('user') && <div className="chat-mail-peers">
+          {targets.map(target => <Peer key={target} id={target} source={source} link single={targets.length === 1} />)}
+        </div>}
+        {receipt && <details><summary>Ответ инструмента</summary><pre>{safeToolText(receipt)}</pre></details>}
+      </>}
     </div>
-    {long && <button type="button" className="link" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>{open ? 'Свернуть' : 'Развернуть'}</button>}
-    {receipt && <details><summary>Ответ инструмента</summary><pre>{safeToolText(receipt)}</pre></details>}
   </section>
 }

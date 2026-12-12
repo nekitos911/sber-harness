@@ -5,6 +5,19 @@ export function matchesProject(project: { name: string; path: string }, query: s
   return !!match && [project.name, project.path, alias ?? ''].some((value) => value.toLowerCase().replaceAll('\\', '/').includes(match))
 }
 
+export function withProjectName(names: SbPrefs['projectNames'], id: string, value: string) {
+  const next = { ...names, [id]: value.trim() }
+  if (!next[id]) delete next[id]
+  return next
+}
+
+export interface ProjectIconPrefs {
+  symbol: 'auto' | 'letters' | 'code' | 'data' | 'web' | 'book' | 'chart'
+  color: 'auto' | 'blue' | 'teal' | 'green' | 'amber' | 'rose' | 'purple'
+}
+
+export const projectInitial = (name: string) => name.normalize().toUpperCase().match(/[\p{L}\p{N}]/u)?.[0] ?? ''
+
 export function pinnedChats<T extends { kind: string; pinnedAt?: number | null; archived?: boolean }>(sessions: T[]): T[] {
   return sessions.filter((s) => s.kind === 'chat' && !!s.pinnedAt && !s.archived)
     .sort((a, b) => a.pinnedAt! - b.pinnedAt!)
@@ -17,6 +30,7 @@ export type ProjectOrder = 'manual' | 'alpha' | 'activity'
 export interface SbPrefs {
   teamView: boolean
   projectNames: Record<string, string>
+  projectIcons?: Record<string, ProjectIconPrefs>
   hiddenProjects: string[] // «Показать → Проекты»: unchecked ones
   folders: boolean // «Общая папка» and plain folders
   group: GroupBy

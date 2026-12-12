@@ -5,7 +5,7 @@ import { Button, IconButton } from './controls'
 interface Props {
   title: string
   submitLabel: string
-  cancelLabel?: string
+  cancelLabel?: string | null
   extraAction?: ReactNode
   onSubmit: () => void
   onClose: () => void
@@ -64,7 +64,7 @@ export function Modal({ title, submitLabel, cancelLabel = 'Отмена', extraA
         </div>
         {children}
         <div className="dialog-actions">
-          <Button size="lg" disabled={locked} onClick={onClose}>{cancelLabel}</Button>
+          {cancelLabel != null && <Button size="lg" disabled={locked} onClick={onClose}>{cancelLabel}</Button>}
           {extraAction}
           <Button size="lg" type="submit" variant={danger ? 'danger' : 'primary'} className={danger ? 'btn-primary' : undefined} busy={busy} disabled={disabled}>{busy ? progress || 'Подождите…' : submitLabel}</Button>
         </div>

@@ -2,7 +2,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
-import { openPlanItems, planSummary } from './planSummary.ts'
+import { openPlanItems, planAlert, planSummary } from './planSummary.ts'
+
+test('кнопка плана различает вопросы, сбои и неизвестный статус', () => {
+  assert.equal(planAlert('attention'), 'ask')
+  assert.equal(planAlert('failed'), 'error')
+  assert.equal(planAlert('unknown'), 'unknown')
+  for (const key of ['running', 'accepted', 'pending', 'dependency', 'slot', 'cancelled'] as const) {
+    assert.equal(planAlert(key), undefined)
+  }
+})
 
 const plan: SessionPlan = { id: 'team', revision: 1, nodes: [
   { id: 'a', goal: 'API', state: 'running', sessionId: 's' },

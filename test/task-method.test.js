@@ -35,6 +35,50 @@ test('FAST requires a narrow evidenced edit and keeps verification without separ
   assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 8, text: 'PROJ-103' } }).profile, 'STANDARD');
 });
 
+test('a structured implementation keeps its risk and checks regardless of quotes, negations or reference URLs', (t) => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"test":"node --test"}}');
+  const request = { mode: 'normal', text: 'Исправь проверку роли пользователя.', obvious: true, estimatedLines: 1 };
+  for (const mode of ['normal', 'sdd', 'follow-up']) {
+    const result = method({ paths: ['src/security/auth.ts'], request: { ...request, mode,
+      text: request.text + ' Уточнение «только документация» устарело.' } });
+    assert.equal(result.guidance.mode, mode);
+    assert.equal(result.profile, 'STRICT');
+    assert.equal(result.reviewCount, 2);
+    assert.ok(result.checks.some((check) => check.name === 'ts-test'));
+  }
+  const simple = (extra) => method({ paths: ['src/calc.ts'], request: { ...request, ...extra } });
+  assert.equal(simple({ text: 'Пример https://example.invalid/a и цитата «PROJ-103»' }).profile, 'FAST');
+  assert.equal(simple({ taskRequirements: true }).profile, 'STANDARD');
+  assert.equal(simple({ independentTracks: 2 }).profile, 'STANDARD');
+  assert.equal(method({ paths: ['src/calc.ts'], existingProfile: 'FAST',
+    request: { ...request, mode: 'follow-up', estimatedLines: 100 } }).profile, 'STANDARD');
+});
+
+test('verification follows the closest package scripts and their actual paths, including TypeScript suites', (t) => {
+  const { cwd, write, method } = setup(t);
+  write('package.json', JSON.stringify({ scripts: {
+    test: 'node --test "test/*.test.js"', 'test:web': 'node --experimental-strip-types --test "web/src/**/*.test.ts"',
+    'test:unrelated': 'vitest run other', 'test:client': 'vitest run', typecheck: 'tsc --noEmit', build: 'vite build',
+  } }));
+  write('web/src/lib/agentsBoard.test.ts');
+  write('worker/package.json', JSON.stringify({ packageManager: 'pnpm@9', scripts: {
+    test: 'vitest run backend', 'test:components': 'vitest run "frontend/**/*.spec.tsx"', 'test:web': 'vitest run other',
+  } }));
+  write('worker/frontend/components/Badge.spec.tsx');
+  const scriptNames = (paths) => method({ paths }).checks.filter((c) => c.command).map((c) => c.command.at(-1));
+  assert.deepEqual(scriptNames(['web/src/lib/agentsBoard.test.ts']), ['typecheck', 'test:web']);
+  assert.deepEqual(scriptNames(['web/src/lib/agentsBoard.ts']), ['typecheck', 'test:web']);
+  assert.deepEqual(scriptNames(['client/main.ts']), ['typecheck', 'test:client']);
+  assert.deepEqual(scriptNames(['web/src/lib/agentsBoard.ts', 'server/index.js']), ['typecheck', 'test:web', 'test']);
+  assert.deepEqual(scriptNames(['worker/frontend/components/Badge.spec.tsx']), ['test:components']);
+  const cmd = method({ paths: ['worker/frontend/components/Badge.spec.tsx'] }).checks.find((c) => c.command);
+  assert.equal(cmd.cwd, path.join(cwd, 'worker'));
+  assert.deepEqual(cmd.command, [process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', 'run', 'test:components']);
+  write('worker/package.json', '{"scripts":{"test:frontend;bad":"node --test frontend/**/*.spec.tsx","build":"vite"}}');
+  assert.deepEqual(scriptNames(['worker/frontend/components/Badge.spec.tsx']), []);
+});
+
 test('STANDARD preserves an implemented capability and requests fresh checks after behavior changes', (t) => {
   const { write, method } = setup(t);
   write('package.json', '{"scripts":{"typecheck":"tsc --noEmit","test":"vitest run"}}');

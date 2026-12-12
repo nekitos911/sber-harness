@@ -177,9 +177,17 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
     ].filter(Boolean).join(' ')
   }
 
-  const missing = !recovery && !sandbox && !transferred && !interrupted && !reconciliation && !retryAt &&
+  const launch = !recovery && !sandbox && !transferred && !interrupted && !reconciliation && !retryAt
+  const denied = launch && (errorMessage?.errorCode === 'ACCESS_DENIED' || errorMessage?.errorCode === 'ELEVATION_REQUIRED')
+  const missing = launch &&
     (errorMessage?.errorCode === 'AGENT_EXECUTABLE_NOT_FOUND' || technical?.summary === 'GigaCode не найден')
-  if (missing) {
+  if (denied) {
+    const elevation = errorMessage?.errorCode === 'ELEVATION_REQUIRED'
+    title = elevation ? 'Для запуска агента нужны права администратора' : 'Нет доступа к программе агента или рабочей папке'
+    description = [queued ? 'Сообщение сохранено в очереди.' : '', elevation
+      ? 'Автоматическое повышение прав отключено. Обратитесь к администратору.'
+      : 'Проверьте доступ к папке и право запуска программы.'].filter(Boolean).join(' ')
+  } else if (missing) {
     title = session.launcherId === 'gigacode' ? 'GigaCode не найден' : 'Не найдена программа агента'
     description = queued ? 'Сообщение в очереди. Укажите путь к программе и повторите запуск.' : 'Укажите путь к программе и повторите запуск.'
   }
@@ -196,10 +204,10 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
         </div>
       </div>
       <div className="recovery-controls">
-      {missing && <Button onClick={() => {
+      {(missing || denied) && <Button onClick={() => {
         setState({ settingsCategory: session.launcherId === 'gigacode' ? 'Агенты' : 'Диагностика' })
         openScreen('settings')
-      }}>{session.launcherId === 'gigacode' ? 'Указать путь к GigaCode' : 'Настроить агента'}</Button>}
+      }}>{denied ? 'Проверить настройки' : session.launcherId === 'gigacode' ? 'Указать путь к GigaCode' : 'Настроить агента'}</Button>}
       {sandbox ? <Button onClick={() => session.sandboxFailure === 'operation' ? showPanel('changes') : openScreen('settings')}>
         {session.sandboxFailure === 'operation' ? 'Проверить изменения' : 'Открыть настройки'}
       </Button> : transferred ? <Button variant="primary" onClick={() => openSession(transferred)}>Открыть продолжение</Button>

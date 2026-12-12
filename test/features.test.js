@@ -20,6 +20,9 @@ test('each feature flag has a working route (not 404/405)', async () => {
     const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: 'hi' })).body;
     await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === chat.id).status === 'idle');
     const probes = {
+      'composer-catalog': ['GET', `/api/agents/mock/workflow-tools?composer=1&sessionId=${chat.id}`, b => Array.isArray(b.commands) && Array.isArray(b.skills)],
+      'agent-access-rules': ['GET', '/api/agents/mock/access-rules', b => b.state === 'unsupported'],
+      'queue-send-one': ['POST', `/api/sessions/${chat.id}/queue/send`, b => /больше не ожидает/.test(b.error), { targetId: 'missing', expectedTurn: 1 }],
       'assistant-reply': ['POST', `/api/sessions/${chat.id}/messages`, b => /Исходное сообщение/.test(b.error), { text: 'reply', replyTo: 'missing' }],
       'handoff-task-ids': ['POST', '/api/handoff', b => typeof b.error === 'string', { input: 'batch', taskIds: [] }],
       'routed-delivery': ['DELETE', `/api/sessions/${chat.id}/delivery/feature-cancel-probe`, (b) => b.receipt?.state === 'cancelled'],
@@ -77,6 +80,7 @@ test('each feature flag has a working route (not 404/405)', async () => {
       'pr-detail': ['GET', '/api/prs/detail?workspaceId=x', null], // 400: no index
       'pr-actions': ['POST', '/api/prs/merge', null, { workspaceId: 5 }], // 400: never merges anything in this probe
       'open-file': ['POST', '/api/open', null, { target: 'reveal', path: path.join(repo, '..', 'нет.txt') }], // 400: outside, nothing opens
+      'copy-file': ['POST', '/api/open', null, { target: 'copy-file', path: path.join(repo, '..', 'нет.txt') }], // outside, clipboard unchanged
       'bind-task': ['POST', `/api/sessions/${chat.id}/task`, null, { ref: 'нет ключа' }], // 400: no key
       revive: ['POST', `/api/sessions/${chat.id}/revive`, null, {}], // the chat runs or not: 200/409, never 404
       checks: ['POST', '/api/checks/run', null, { workspaceId: 5 }], // 400: never runs anything in this probe

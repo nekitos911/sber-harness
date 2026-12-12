@@ -20,9 +20,27 @@ static class ExplorerFocus {
         return String.Equals(a.TrimEnd('\\'), b.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
     }
 
+    // Only these native errors are part of the helper's exit-code contract.
+    static int Failure(Exception error) {
+        var native = error as System.ComponentModel.Win32Exception;
+        if (native != null && (native.NativeErrorCode == 740 || native.NativeErrorCode == 5 || native.NativeErrorCode == 1314))
+            return native.NativeErrorCode;
+        if (error is UnauthorizedAccessException || error is System.Security.SecurityException) return 5;
+        int hr = Marshal.GetHRForException(error);
+        if (hr == unchecked((int)0x800702E4)) return 740;
+        return hr == unchecked((int)0x80070005) ? 5 : 1;
+    }
+
     [STAThread]
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "resources") return WindowsUsage.Write();
+        if (args.Length == 2 && args[0] == "copy-file") {
+            try {
+                if ((File.GetAttributes(args[1]) & FileAttributes.Directory) != 0) return 2;
+                Clipboard.SetFileDropList(new System.Collections.Specialized.StringCollection { args[1] });
+                return 0;
+            } catch (Exception error) { return Failure(error); }
+        }
         if (args.Length == 1 && args[0] == "pick") {
             try {
                 using (var owner = new Form { TopMost = true, ShowInTaskbar = false, Opacity = 0, StartPosition = FormStartPosition.CenterScreen }) {
@@ -34,7 +52,7 @@ static class ExplorerFocus {
                     }
                 }
                 return 0;
-            } catch (Exception) { return 1; }
+            } catch (Exception error) { return Failure(error); }
         }
         if (args.Length != 2) return 1;
         string folder = args[0], file = args[1];

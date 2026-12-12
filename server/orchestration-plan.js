@@ -8,6 +8,28 @@ const BLOCKED = new Set(['failed', 'blocked', 'cancelled']);
 const terminal = new Set(['accepted', ...BLOCKED]);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
+// A responsibility within the plan is independent of the provider profile and the permission role.
+export const TEAM_ROLES = {
+  analyst: ['Аналитик', 'Уточни цель, ограничения и проверяемые критерии. Передай выявленные противоречия и зависимости.'],
+  architect: ['Архитектор', 'Согласуй границы компонентов, интерфейсы и совместимость изменений.'],
+  developer: ['Разработчик', 'Реализуй свою часть и проверь её тестами. Передай результат и оставшиеся риски.'],
+  backend: ['Бэкенд-разработчик', 'Согласуй контракт с потребителями, реализуй серверную часть и проверь её тестами.'],
+  frontend: ['Фронтенд-разработчик', 'Сверь контракт с поставщиком данных, реализуй интерфейс и проверь пользовательский сценарий.'],
+  designer: ['Дизайнер', 'Проверь сценарий и состояния интерфейса, доступность и согласованность с приложением.'],
+  tester: ['Тестировщик', 'Проверь результат по критериям и пограничным случаям. Передай воспроизведение дефекта и проверь исправление.'],
+  reviewer: ['Ревьюер', 'Независимо сверь изменения с требованиями и регрессиями, укажи проверяемые замечания.'],
+  auditor: ['Аудитор', 'Независимо сверь фактический результат, ограничения и доказательства по каждому требованию.'],
+  researcher: ['Исследователь', 'Проверь предположения по источникам и передай подтверждённые факты с ограничениями.'],
+  writer: ['Технический писатель', 'Сверь документацию с поведением системы и проверь примеры.'],
+  operations: ['Инженер эксплуатации', 'Проверь окружение, воспроизводимость и восстановление. Публикация требует отдельного разрешения.'],
+};
+
+export function teamRole(node) {
+  if (node.kind === 'integration') return { teamRole: 'integration', teamRoleLabel: 'Интеграция' };
+  const key = node.teamRole ?? (node.access === 'write' ? 'developer' : 'researcher');
+  return { teamRole: key, teamRoleLabel: TEAM_ROLES[key][0] };
+}
+
 function planPaths(value, field, node) {
   if (value == null) return undefined;
   if (node.kind || node.access !== 'write' || !Array.isArray(value) || !value.length || value.length > 128 ||
@@ -18,6 +40,56 @@ function planPaths(value, field, node) {
     fail(400, `Пересечение путей в ${field} узла ${node.id}`);
   }
   return [...value].sort();
+}
+
+// Scope belongs to the assignment. A profile or teamRole never grants access.
+export function prepareWorkScope(input, workspaceIds, criteria, previous) {
+  if (!Array.isArray(input) || !input.length || input.length > 50) fail(400, 'Нужны границы работы по проектам в workScope');
+  const pending = new Set(workspaceIds);
+  const required = new Set(criteria);
+  const scope = input.map(row => {
+    if (!row || !pending.delete(row.workspaceId) || !['read', 'write'].includes(row.access)) {
+      fail(409, 'Укажите каждый допущенный workspaceId в workScope один раз');
+    }
+    if (typeof row.reason !== 'string' || !row.reason.trim() || row.reason.length > 1000 ||
+        !Array.isArray(row.criteria) || !row.criteria.length || row.criteria.length > 120 ||
+        row.criteria.some(text => typeof text !== 'string' || !text.trim() || text.length > 1000)) {
+      fail(400, 'Нужны обоснование границ и точные критерии workScope');
+    }
+    const writePaths = planPaths(row.writePaths, 'writePaths', { id: row.workspaceId, access: row.access });
+    if (row.access === 'write' && !writePaths) fail(409, 'Укажите точные файлы записи в workScope.writePaths');
+    const values = [...new Set(row.criteria.map(text => text.trim()))].sort();
+    if (criteria && values.some(text => !required.has(text))) fail(409, 'Критерий workScope не подтверждён подготовкой задачи');
+    const prior = previous?.find(item => item.workspaceId === row.workspaceId);
+    if (previous && (!prior || prior.access !== row.access || writePaths?.some(file => !prior.writePaths.includes(file)) ||
+        values.some(text => !prior.criteria.includes(text)))) fail(409, 'Нельзя расширить зафиксированные границы задания');
+    return { workspaceId: row.workspaceId, access: row.access, reason: row.reason.trim(), criteria: values,
+      ...(writePaths && { writePaths }) };
+  });
+  if (pending.size || [...required].some(text => !scope.some(row => row.criteria.includes(text)))) {
+    fail(409, 'В workScope пропущен проект или обязательный критерий задачи');
+  }
+  return scope;
+}
+
+export function checkWorkScope(scope, nodes) {
+  if (!scope) return;
+  for (const node of nodes) {
+    const area = scope.find(item => item.workspaceId === node.workspaceId);
+    if (!area || node.access === 'write' && area.access !== 'write') fail(403, 'Запись вне порученной области проекта');
+    // Integration merges only the checked inputs of this same workspace.
+    if (node.access === 'write' && (!node.kind || node.writePaths) && (!node.writePaths?.length ||
+        [...node.writePaths, ...(node.checkpointPaths ?? [])].some(file => !area.writePaths.includes(file)))) {
+      fail(403, 'Узел выходит за границы workScope.writePaths');
+    }
+    if (node.acceptance.some(text => !area.criteria.includes(text))) fail(409, 'Критерий узла вне назначенной области');
+  }
+  for (const area of scope) {
+    if (area.criteria.some(text => !nodes.some(node => !node.kind && node.workspaceId === area.workspaceId &&
+        node.access === area.access && node.acceptance.includes(text)))) {
+      fail(409, 'В плане отсутствует назначенный критерий или тип доступа для ' + area.workspaceId);
+    }
+  }
 }
 
 function canShare(plan, node, other) {
@@ -35,6 +107,10 @@ export function validatePlan(nodes, workspaceExists) {
     if (typeof node.goal !== 'string' || !node.goal.trim() || node.goal.length > 12000) fail(400, `Нет задания для ${node.id}`);
     if (typeof node.workspaceId !== 'string' || !workspaceExists(node.workspaceId)) fail(400, `Неизвестный workspace для ${node.id}`);
     if (!['read', 'write'].includes(node.access)) fail(400, `Выбери access: read или write для ${node.id}`);
+    if (node.teamRole != null && (node.kind || typeof node.teamRole !== 'string' || !Object.hasOwn(TEAM_ROLES, node.teamRole))) {
+      fail(400, 'Неизвестная роль исполнителя или служебный шаг интеграции');
+    }
+    if (node.access !== 'read' && ['reviewer', 'auditor'].includes(node.teamRole)) fail(400, 'Независимое ревью и аудит требуют доступа только для чтения');
     if (node.kind != null && (node.kind !== 'integration' || node.access !== 'write' || node.profile || node.taskId)) {
       fail(400, 'Узел integration требует access: write, без профиля и карточки');
     }
@@ -62,6 +138,7 @@ export function validatePlan(nodes, workspaceExists) {
     ids.add(node.id);
     return {
       id: node.id, goal: node.goal.trim(),
+      ...(node.teamRole && { teamRole: node.teamRole }),
       ...(optionalMcp.length ? { optionalMcp } : {}),
       ...(requiredMcp.length ? { requiredMcp } : {}),
       ...(node.agent && { agent: node.agent }),
@@ -236,13 +313,15 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   }
 
   return {
-    submit(owner, input, baselines, targets, goalConditions = []) {
+    submit(owner, input, baselines, targets, goalConditions = [], workScope) {
       const nodes = validatePlan(input, allowedWorkspace);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
+      checkWorkScope(existing?.workScope ?? workScope, nodes);
       if (existing?.signature === signature) { tick(); return existing; }
       if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии');
       const plan = { id: randomUUID(), owner, revision: 1, signature, ...(goalConditions.length && { goalConditions }), ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
+      if (workScope) plan.workScope = workScope;
       records[plan.id] = plan;
       try {
         checkpoint();
@@ -254,10 +333,11 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       tick();
       return plan;
     },
-    revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding) {
+    revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding, workScope) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
       const nodes = validatePlan(input, allowedWorkspace);
+      checkWorkScope(plan.workScope ?? workScope, nodes);
       const signature = JSON.stringify(nodes);
       if (retryMcp !== undefined) {
         const node = dependency(plan, retryMcp);
@@ -292,8 +372,9 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         if (outstanding?.has(node.id)) pending.priorFailureCriteria = [...outstanding.get(node.id)];
         return pending;
       });
-      const prior = { revision: plan.revision, nodes: plan.nodes, signature: plan.signature, history: plan.history, goalConditions: plan.goalConditions,
+      const prior = { revision: plan.revision, nodes: plan.nodes, signature: plan.signature, history: plan.history, goalConditions: plan.goalConditions, workScope: plan.workScope,
         baselines: plan.baselines, settledAt: plan.settledAt };
+      if (!plan.workScope && workScope) plan.workScope = workScope;
       Object.assign(plan, { revision: plan.revision + 1, nodes: fresh, signature, history, ...(goalConditions && { goalConditions }), ...(baselines ? { baselines } : {}), settledAt: null });
       try { checkpoint(); }
       catch (error) { Object.assign(plan, prior); throw error; }

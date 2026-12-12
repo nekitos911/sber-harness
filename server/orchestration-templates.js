@@ -4,7 +4,8 @@ import * as git from './git.js';
 import { launchers } from './launchers.js';
 import { managedDelivery } from './tasks.js';
 import { nativeTemplate } from './task-intent.js';
-import { fail, truncateBytes, render } from './orchestration-common.js';
+import { fail, redactAgentText, render } from './orchestration-common.js';
+import { fileList, formatMessage } from './git-conventions.js';
 
 const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // agents without a task command (/full-task)
 
@@ -74,11 +75,12 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
 
   // ---- commit / PR prefill ----
 
-  async function gitSuggest(cwd, requestedBase) {
+  async function gitSuggest(cwd, requestedBase, purpose) {
     if (typeof cwd !== 'string' || !cwd) fail(400, 'нужен cwd');
     const dir = path.resolve(cwd);
-    const st = await git.status(dir, config.git.excludeFromCommit);
-    const work = st.files.filter((f) => !f.service); // git.excludeFromCommit: never suggested
+    const baseOnly = purpose === 'base';
+    const tree = baseOnly ? git.localWorktree(dir) : undefined;
+    const st = baseOnly ? tree ?? { branch: await git.currentBranch(dir) } : await git.status(dir, config.git.excludeFromCommit);
     const g = gitCfg();
     let task = null;
     let portRec = null;
@@ -95,45 +97,59 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
       .map((s) => tasks.find(s.taskId))
       .find(Boolean) || null;
     task ||= db.tasks.find((t) => (t.worktrees || []).some((w) => samePath(w.path, dir))) || null;
-    const mainPath = !task && (await git.worktrees(dir).catch(() => []))[0]?.path;
+    const project = projectSettings?.gitRules?.projectFor(dir, tree);
+    const mainPath = project?.path || (!task && (await git.worktrees(dir).catch(() => []))[0]?.path);
     if (!task && st.branch) {
       const inRepo = (t) => !!mainPath && !!findWs(t.workspaceId) && samePath(findWs(t.workspaceId).path, mainPath);
       const hasKey = (t) => new RegExp(`(^|[^A-Za-z0-9])${tasks.key(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9])`, 'i').test(st.branch);
-      const cands = db.tasks.filter((t) => t.branch === st.branch || hasKey(t));
+      const cands = db.tasks.filter((t) => (!t.workspaceId || !mainPath || inRepo(t)) && (t.branch === st.branch || hasKey(t)));
       task = cands.find((t) => inRepo(t) && t.branch === st.branch) ?? cands.find(inRepo) ?? cands.find((t) => t.branch === st.branch) ?? cands[0] ?? null;
     }
-    const workspace = mainPath && db.workspaces.find((item) => item.isGit && samePath(item.path, mainPath));
+    const workspace = project || mainPath && db.workspaces.find((item) => item.isGit && samePath(item.path, mainPath));
     if (requestedBase != null && (!requestedBase || requestedBase.startsWith('-') || requestedBase.length > 240 ||
         (await git.git(dir, ['check-ref-format', 'refs/heads/' + requestedBase], { ok: [0, 1, 128] })).code)) {
       fail(400, 'Недопустимое имя целевой ветки');
     }
-    const base = requestedBase ?? portRec?.target ?? task?.targets[0] ?? projectSettings?.baseFor(workspace?.id) ?? g.defaultBase;
+    const base = requestedBase ?? portRec?.target ?? task?.targets[0] ??
+      await (projectSettings?.baseForAsync ?? projectSettings?.baseFor)?.(workspace?.id) ?? g.defaultBase;
+    if (baseOnly) return { branch: st.branch, base };
+    const work = st.files.filter((f) => !f.service); // git.excludeFromCommit: never suggested
     const key = task ? tasks.key(task) : null;
     const fallback = st.branch && st.branch !== base ? st.branch : work[0] ? `Update ${work[0].path}` : 'Update';
-    const title = (tpl) => (task ? render(tpl, { key, id: task.id, title: task.title, branch: st.branch || '', target: base }) : fallback);
+    const rules = await projectSettings?.gitRules?.get(dir, 'messages') ?? {};
     const summary = task ? lastSummary(task) : null;
-    const files = work.map((f) => `- ${f.path}`).join('\n');
-    const baseRef = (await git.refExists(dir, base)) ? base : `origin/${base}`;
-    const commits = await git.onelines(dir, `${baseRef}..HEAD`);
+    const files = fileList(work.map(f => f.path));
     const desc = task?.description?.trim();
+    const vars = { key, id: task?.id, title: task?.title || fallback, branch: st.branch || '', target: base,
+      summary: summary || task?.title || '', description: desc || '', files };
+    const title = tpl => task ? render(tpl, vars) : fallback;
+    // Only the current task's branch changes belong in a PR. Never pass log messages to the agent.
+    let commits = [];
+    if (!purpose && !rules.prBodyTemplate && key) {
+      const ref = (await git.refExists(dir, base)) ? base : `origin/${base}`;
+      const log = await git.git(dir, ['--no-lazy-fetch', '-c', 'log.showSignature=false', 'log', '-12', '--format=%s', '--end-of-options', `${ref}..HEAD`, '--'],
+        { maxBuffer: 16384 }).catch(() => null);
+      commits = (log?.stdout ?? '').split('\n').filter(line => line.startsWith(key + ' ') && !line.includes('@') &&
+        !/\b[A-Z][A-Z0-9_]*-\d+\b/.test(line.slice(key.length))).map(line => redactAgentText(line.slice(0, 150)));
+    }
     const limits = config.integrations?.pr?.limits || {}; // the code host's byte limits (sourcecontrol: 100 / 512)
     return {
       taskId: task?.id ?? null,
       key,
+      ...(purpose ? { rules } : {}),
       branch: st.branch,
       ...(task && managedDelivery(task) ? { head: await git.resolveCommit(dir, 'HEAD') } : {}),
       base,
       // no task key: empty (the agent writes the message, /api/git/generate) — never the branch name and a file list
-      commit: task ? { title: title(g.commitTitleTemplate), body: [summary, files].filter(Boolean).join('\n\n') } : { title: '', body: '' },
+      commit: task ? formatMessage('commit', rules, vars, title(g.commitTitleTemplate), [summary, files].filter(Boolean).join('\n\n')) : { title: '', body: '' },
       pr: {
-        title: truncateBytes(title(g.prTitleTemplate), limits.titleBytes),
-        body: truncateBytes([
+        ...formatMessage('pr', rules, vars, title(g.prTitleTemplate), [
           desc && (desc.length > 600 ? `${desc.slice(0, 600)}...` : desc),
           task?.externalUrl,
           `Target: ${base}`,
           summary && `Summary: ${summary}`,
           commits.length && `Commits:\n${commits.map((l) => `- ${l}`).join('\n')}`,
-        ].filter(Boolean).join('\n\n'), limits.bodyBytes),
+        ].filter(Boolean).join('\n\n'), limits),
         base,
       },
     };

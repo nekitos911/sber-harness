@@ -349,7 +349,7 @@ export async function loadWorktreesOf(workspaceIds: string[], enrich = false) {
     const byPath = new Map((previous ?? []).map(w => [wtKey(w.path), w]))
     const next = enrich ? list : list.map(w => {
       const old = byPath.get(wtKey(w.path))
-      return old && old.head === w.head && old.available !== false && w.available !== false && w.dirty == null
+      return old && old.head === w.head && old.branch === w.branch && old.available !== false && w.available !== false && w.dirty == null
         ? { ...w, dirty: old.dirty, ahead: old.ahead } : w
     })
     if (!sameJson(previous, next)) changes[id] = next

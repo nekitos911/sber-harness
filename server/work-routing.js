@@ -1,15 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { git } from './git.js';
+import { git, localWorktree } from './git.js';
+import { limiter } from './execution-admission.js';
 import { deliveryHash, deliveryKey } from './delivery.js';
 import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { redactHistory } from './acp-recovery.js';
-import { continuationTail, hasResumeTopics, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
+import { continuationTail, hasResumeTopics, negatedRequest, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
 import { investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { batchTaskTargets, configuredTaskKey } from './task-intent.js';
+import { insidePath, samePath } from './workspace-paths.js';
+import { smartEnabled } from './smart-features.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const digest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -458,7 +461,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const query = routeText(input, delivery.displayText);
     const readQuestion = simpleWorkQuestion(query);
     const investigating = investigationRequest(query);
-    const repairing = remainingWorkRequest(query);
+    const repairing = admission?.run.selection?.action === 'rework' || remainingWorkRequest(query);
     const statusQuery = workControlIntent(query) === 'status';
     const verbatim = delivery.cut || query.startsWith('/') || statusQuery;
     const ref = selectors(query, scope);
@@ -471,7 +474,11 @@ export function createWorkRouting({ store, sessions, config }) {
       ref.taskIds = [];
       if (!ref.workspaceIds.length) ref.workspaceIds = [...new Set(targets.map(target => target.workspaceId).filter(Boolean))];
     }
-    if (options.ignoreImplicitTask && !scope.taskId && !investigating && !repairing) ref.taskIds = [];
+    if (!scope.taskId && !investigating && !repairing) {
+      const mention = ref.taskIds.length === 1 ? query.toUpperCase().indexOf(ref.taskIds[0]) : -1;
+      if (options.ignoreImplicitTask || mention > 0 && !selectsContinuation(query, scope) &&
+          negatedRequest(query.slice(0, mention))) ref.taskIds = [];
+    }
     if (!investigating && repairing && !ref.runId && !ref.sessionId && !ref.taskIds.length && current?.taskId) {
       ref.taskIds = [current.taskId.toUpperCase()];
     }
@@ -484,13 +491,14 @@ export function createWorkRouting({ store, sessions, config }) {
     const thematic = resuming && !repairing && resumeTopic && hasResumeTopics(resumeTopic) && !current?.turnCount &&
       !ref.runId && !ref.sessionId && !ref.taskIds.length && !ref.worktree &&
       !ref.workspaceIds.some((id) => !workspace(id)) && !delivery.cut && !delivery.force && delivery.deliveryMode !== 'steer';
-    const memory = thematic && !options.selectedCandidate ? await thematicMatches(root, query, ref) : null;
+    const contextual = smartEnabled(config, 'context');
+    const memory = contextual && thematic && !options.selectedCandidate ? await thematicMatches(root, query, ref) : null;
     const currentWork = current?.workRoute?.strategy === 'direct' && !current.taskId ? null : current;
     const found = options.selectedCandidate ? [options.selectedCandidate]
-      : memory ? (memory.chosen ? [memory.chosen] : []) : resuming ? await resolve(ref, currentWork) : [];
+      : memory ? (memory.chosen ? [memory.chosen] : []) : resuming && (contextual || !thematic) ? await resolve(ref, currentWork) : [];
     const unboundContinuation = resuming && !ref.runId && !ref.sessionId &&
       !ref.taskIds.length && !ref.worktree && !found.length;
-    const repairChoices = unboundContinuation && (repairing || !resumeTopic || !hasResumeTopics(resumeTopic))
+    const repairChoices = contextual && unboundContinuation && (repairing || !resumeTopic || !hasResumeTopics(resumeTopic))
       ? await Promise.all(candidates(ref, null, true)
       .filter((candidate) => (!candidate.run || candidate.run.rootId === root.id) &&
         (candidate.taskId ? !['done', 'cancelled'].includes(findTask(candidate.taskId.toUpperCase())?.status) :
@@ -535,6 +543,16 @@ export function createWorkRouting({ store, sessions, config }) {
       if (admission && sessions.readDelivery(owner.id, delivery.clientMessageId)) fail(409, 'ID уже принадлежит другой доставке');
       if (admission?.run.selection) {
         if (invalidated.length || planRevision !== (plan?.revision ?? null)) fail(409, 'Подтверждённая область успела измениться');
+        if (admission.run.sourceMessageId) {
+          const choice = admission.run.selection.choices.find(item => item.sessionId === owner.id);
+          if (!choice || choice.binding !== await checkoutBinding(found[0])) fail(409, 'Ветка или рабочая копия изменилась');
+          const latest = assessmentSource(current, false);
+          if (current.workAssessment !== admission.run || latest.id !== admission.run.sourceMessageId ||
+              sessions.autonomy(current) === 'no_questions' || planRevision !== (plan?.revision ?? null) ||
+              admission.run.state !== 'selection_required' || !assessmentCandidates(current).some(item => item.owner === owner)) {
+            fail(409, 'Предложение продолжения устарело');
+          }
+        }
         const completed = !repairing && !!plan?.nodes.length && plan.nodes.every((node) => node.state === 'accepted');
         const source = admission.run;
         const request = admission.request;
@@ -556,7 +574,7 @@ export function createWorkRouting({ store, sessions, config }) {
         if (!completed) sessions.deliver(owner.id, { ...delivery, routeKey: request.key, from: 'user', text: messageText,
           executionText: `[harness] Продолжение выбранной работы. Сохрани подтверждённые результаты.\n\n${messageText}${attachmentContext}` });
         sessions.completeRouteQuestion(current.id, source.selection.questionId, options.choiceLabel);
-        sessions.update(current.id, { workRoute: view(source) });
+        if (!source.sourceMessageId) sessions.update(current.id, { workRoute: view(source) });
         checkpoint();
         return { session: owner, routing: view(source) };
       }
@@ -660,18 +678,28 @@ export function createWorkRouting({ store, sessions, config }) {
   }
 
   function choose(session, { questionId, expectedTurn, answer, skip }, scope = {}, delivery = {}) {
-    const run = records[session.routingId];
+    // Agent proposals can be confirmed only by answering their own card with an exact ID.
+    const proposal = questionId && session.workAssessment?.selection?.questionId === questionId;
+    const run = proposal ? session.workAssessment : records[session.routingId];
     const selection = run?.selection;
     if (!selection || run.owner !== session.id || questionId && questionId !== selection.questionId) return null;
     if (!questionId && run.state === 'cancelled' && continuationRequest(answer ?? '')) return null;
     const request = run.requests[0];
     if (skip && !selection.targetId && run.state === 'selection_required' && expectedTurn === selection.turn) {
+      if (proposal) {
+        run.state = 'cancelled';
+        request.phase = 'cancelled';
+        sessions.expireQuestion(session.id, questionId, 'cancelled');
+        checkpoint();
+        return Promise.resolve(messageStatus({ run, request }));
+      }
       return Promise.resolve(cancelMessage(request.message.sourceId, request.message.clientMessageId));
     }
     if (skip || (expectedTurn != null && expectedTurn !== selection.turn) || run.state === 'cancelled' || request.phase === 'cancelled') {
       fail(409, 'Вопрос о продолжении закрыт или относится к другому ходу');
     }
     const text = answer?.trim() ?? '';
+    if (proposal && !selection.choices.some(item => item.sessionId === text)) fail(422, 'Выберите точный ID из карточки');
     const words = [...resumeTerms(text, 16)];
     const exact = selection.choices.filter((choice, index) => scope.sessionId === choice.sessionId || (scope.workRunId && scope.workRunId === choice.runId) ||
       (scope.taskId && choice.taskId && findTask(scope.taskId.toUpperCase())?.id === choice.taskId) ||
@@ -703,8 +731,8 @@ export function createWorkRouting({ store, sessions, config }) {
       const status = messageStatus({ run, request });
       if (questionId && status.routingStatus === 'unknown_delivery') fail(409, 'Передача не подтверждена. Проверьте выбранный чат перед повтором.');
       if (status.routingStatus === 'routed') {
-        sessions.completeRouteQuestion(session.id, selection.questionId, choice.label);
-        sessions.update(session.id, { workRoute: view(run) });
+        sessions.completeRouteQuestion(session.id, selection.questionId, choice.label ?? choice.title);
+        if (!proposal) sessions.update(session.id, { workRoute: view(run) });
       }
       return Promise.resolve(withAnswerReceipt(status));
     }
@@ -715,20 +743,23 @@ export function createWorkRouting({ store, sessions, config }) {
       return other.result.then(withAnswerReceipt);
     }
     const result = Promise.resolve().then(async () => {
-      const root = rootFor(session.cwd, session.workspaceId);
+      const root = rootFor(session.cwd, session.workspaceId) ?? (proposal && workspace(session.workspaceId));
       if (!root || !sessions.messages(session.id).some((m) => m.id === selection.questionId && !m.question?.answered)) fail(409, 'Вопрос больше не открыт');
+      const source = proposal && assessmentSource(session, false);
+      if (proposal && source.id !== run.sourceMessageId) fail(409, 'Исходный запрос изменился');
       const sourceId = request.message.sourceId;
       const input = selection.displayText
         ? expandClipboard(selection.displayText, sourceId, sessions.attachmentsDir(sourceId)).text
-        : selection.input;
+        : proposal ? source.requestText : selection.input;
       const query = routeText(input, selection.displayText);
       const currentScope = selectors(query, selection.scope);
-      const inRoot = (item) => !item.run || item.run.rootId === root.id;
+      const inRoot = (item) => !item.run || item.run.rootId === root.id || proposal && !root.kind;
       const resolved = exactTarget ? (await resolve({
         ...exactTarget, workspaceIds: [...new Set([...currentScope.workspaceIds, ...exactTarget.workspaceIds])],
       }, null)).filter(inRoot) : null;
       if (resolved && resolved.length !== 1) fail(422, 'По этому ID нет одной существующей работы в выбранной области');
-      const candidate = resolved?.[0] ?? candidates({ ...currentScope, sessionId: choice.sessionId }, null, true)
+      const candidate = resolved?.[0] ?? (proposal ? assessmentCandidates(session)
+        : candidates({ ...currentScope, sessionId: choice.sessionId }, null, true))
         .find((item) => item.owner.id === choice.sessionId && inRoot(item));
       if (!choice) choice = { ...publicChoice(candidate), label: text || candidate.title };
       const workspaceIds = choice.workspaces.map((item) => item.id);
@@ -739,8 +770,8 @@ export function createWorkRouting({ store, sessions, config }) {
       }
       if (exactTarget) selection.choices.push(choice);
       try {
-        await runOpen(root, input, { approvalMode: session.approvalMode, selectedCandidate: candidate, answerMessage,
-          choiceLabel: choice.label },
+        await runOpen(root, input, { approvalMode: proposal ? session.delegatedApprovalMode ?? session.approvalMode : session.approvalMode, selectedCandidate: candidate, answerMessage,
+          choiceLabel: choice.label ?? choice.title },
         selection.scope, session, request.key, { run, request }, { clientMessageId: selection.clientMessageId, displayText: selection.displayText });
       } catch (error) {
         if (exactTarget && !selection.targetId) selection.choices.pop();
@@ -752,12 +783,102 @@ export function createWorkRouting({ store, sessions, config }) {
     return result;
   }
 
-  function assess(session, finding) {
+  function belongsToWorkspace(s) {
+    const ws = db.workspaces.find(w => w.id === s.workspaceId);
+    if (!ws) return false;
+    if (ws.kind === 'root') {
+      const cwd = canonical(s.cwd);
+      return !!s.atRoot && !!cwd && cwd === canonical(ws.path);
+    }
+    const actual = localWorktree(s.cwd);
+    const repo = localWorktree(ws.path);
+    return !!actual && !!repo && samePath(actual.commonDir, repo.commonDir) &&
+      (!s.worktreePath || samePath(s.worktreePath, actual.root));
+  }
+
+  function assessmentSource(s, active = true) {
+    if (active && !smartEnabled(config, 'context')) fail(403, 'Контекстная оценка отключена');
+    const run = s.routingId && records[s.routingId];
+    if (sessions.find(s.id) !== s || s.parentId || s.virtual || s.archived || s.continuedTo || s.continuityRootId ||
+        s.stopping || s.status === 'stopped' || s.interrupted || s.acpRecovery || s.startBlocked || s.investigationOnly ||
+        s.plan || s.orchestrationPlan || plans().some(plan => plan.owner === s.id) || s.approvalMode === 'plan' ||
+        config.orchestration?.strategy !== 'adaptive' || s.workRoute?.state !== 'ready' || s.workRoute.preference !== 'adaptive' ||
+        s.workRoute.executionMode === 'plan' || !belongsToWorkspace(s) ||
+        (s.routingId ? !run || run.owner !== s.id || run.state !== 'ready' || !s.atRoot || !s.readOnly || s.role !== 'coordinator'
+          : !workspace(s.workspaceId) || s.atRoot || s.readOnly || s.taskId || s.origin || !['solo', 'coordinator'].includes(s.role)) ||
+        active && (!sessions.isRunning(s.id) || !sessions.mcpAttempt(s.id)?.id)) {
+      fail(409, 'Нужен действующий запрос ведущего чата в автоматическом режиме');
+    }
+    const source = sessions.messages(s.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.answerTo);
+    const receipt = source?.clientMessageId && sessions.readDelivery(s.id, source.clientMessageId)?.receipt;
+    if (!source?.queueId || source.turn !== s.turnCount || source.imported || !source.requestText?.trim() ||
+        source.requestText.trimStart().startsWith('/') || s.queue?.some(item => item.from === 'user') ||
+        source.clientMessageId && (receipt?.id !== source.queueId || receipt.state === 'cancelled')) {
+      fail(409, 'Для оценки нужен последний исходный запрос пользователя без новых сообщений');
+    }
+    return source;
+  }
+
+  function assessmentCandidates(s) {
+    const run = s.routingId && records[s.routingId];
+    if (s.taskId || run?.targets?.length) return [];
+    const root = run && rootFor(s.cwd, s.workspaceId);
+    if (run && (!root || run.rootId !== root.id)) return [];
+    const scope = new Set(!run ? [s.workspaceId] : run.workspaceIds.length ? run.workspaceIds :
+      db.workspaces.filter(w => w.isGit && !w.kind && insidePath(root.path, w.path)).map(w => w.id));
+    const mode = s.delegatedApprovalMode ?? s.approvalMode ?? config.agents[s.agent]?.approvalMode ?? 'default';
+    const rank = value => FULL_ACCESS_MODES.includes(value) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(value);
+    return candidates({ taskIds: [], workspaceIds: [] }, null, true).filter(({ owner, ids, taskId, run: prior }) => {
+      if (owner === s || !owner.turnCount || owner.continuedTo || owner.blindReview || owner.workflowVerifier ||
+          owner.targetRepair || owner.sddParticipant || owner.acpRecovery || owner.interrupted || owner.stopping ||
+          owner.status === 'stopped' || owner.startBlocked || owner.origin || owner.waitingFor || owner.queue?.length || sessions.cliLive(owner.id) ||
+          !ids.length || !ids.every(id => scope.has(id)) || prior && owner.routingId && prior.id !== owner.routingId ||
+          (owner.atRoot ? !root || owner.workspaceId !== root.id : !scope.has(owner.workspaceId))) return false;
+      const task = taskId && findTask(taskId.toUpperCase());
+      if (taskId && (!task || task.hidden || task.assigneeSessionId !== owner.id || task.workspaceId && !scope.has(task.workspaceId))) return false;
+      const target = owner.delegatedApprovalMode ?? owner.approvalMode ?? config.agents[owner.agent]?.approvalMode ?? 'default';
+      return mode === target || rank(target) >= 0 && rank(target) <= rank(mode);
+    }).sort((a, b) => b.activity - a.activity).slice(0, 5).filter(row => belongsToWorkspace(row.owner));
+  }
+
+  function assessmentContext(session) {
+    const source = assessmentSource(session);
+    if (!session.workRoute.assessmentPending && session.workAssessment?.sourceMessageId !== source.id) {
+      fail(409, 'Маршрут этого запроса уже определён');
+    }
+    return { sourceMessageId: source.id, sessionId: session.id,
+      candidates: assessmentCandidates(session).map(item => publicChoice(item)) };
+  }
+
+  const inspectCheckout = limiter(3);
+  // Capture only the offered checkout(s), never scan repositories on an ordinary input.
+  async function checkoutBinding({ owner, ids, run, taskId, plan }) {
+    const checks = await Promise.all(ids.map(id => inspectCheckout(async () => {
+      const repo = await gitIdentity(workspace(id)?.path);
+      assertWorkspaceBinding(run, id, repo);
+      const cwd = owner.workspaceId === id ? owner.worktreePath || owner.cwd : repo.tree;
+      const actual = samePath(cwd, repo.tree) ? repo : await gitIdentity(cwd);
+      if (actual.repo !== repo.repo) fail(409, 'Рабочая копия больше не относится к проекту');
+      const [head, branch] = (await git(cwd, ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'])).stdout.trim().split(/\r?\n/);
+      if (id === owner.workspaceId && owner.branch && branch !== owner.branch) fail(409, 'Сохранённая ветка изменилась');
+      return [id, actual.tree, repo.repo, branch, head];
+    })));
+    return digest([owner.id, owner.turnCount, owner.agent, owner.approvalMode, owner.delegatedApprovalMode,
+      owner.readOnly, owner.investigationOnly, taskId, run?.revision, plan?.revision, checks]);
+  }
+
+  async function assess(session, finding, args = {}, stillAuthorized) {
     const run = records[session?.routingId];
-    if (!run || run.owner !== session.id || run.state !== 'ready' || run.preference !== 'adaptive' ||
-        config.orchestration?.strategy !== 'adaptive' || !run.assessmentPending || plans().some(p => p.owner === session.id)) {
+    const semantic = args.source_message_id != null || args.action != null || args.target_session_id != null;
+    if (!semantic) {
+      if (session?.workAssessment && session.workAssessment.turn === session.turnCount && session.workAssessment.result.state !== 'ready') {
+        fail(409, 'Сначала уточните, какую работу выполнять');
+      }
       if (run && session && run.owner === session.id && run.assessment === finding) return view(run);
-      fail(409, 'Уточнение стратегии доступно один раз до допуска плана');
+      if (!run || run.owner !== session.id || run.state !== 'ready' || run.preference !== 'adaptive' ||
+          config.orchestration?.strategy !== 'adaptive' || !run.assessmentPending || plans().some(p => p.owner === session.id)) {
+        fail(409, 'Уточнение стратегии доступно один раз до допуска плана');
+      }
     }
     const choices = {
       answer: ['direct', 'solo', 'Координатор подтвердил, что достаточно ответа на чтение'],
@@ -765,12 +886,67 @@ export function createWorkRouting({ store, sessions, config }) {
       independent_parts: ['delegate', 'team', 'Координатор выявил независимые направления работы'],
     };
     if (!Object.hasOwn(choices, finding)) fail(400, 'Неизвестный результат оценки');
-    [run.strategy, run.executionMode, run.reason] = choices[finding];
-    run.assessment = finding;
-    run.assessmentPending = false;
-    sessions.update(session.id, { workRoute: view(run) });
+    const route = run ?? session.workRoute;
+    let decision;
+    if (semantic) {
+      const source = assessmentSource(session);
+      const lease = sessions.mcpAttempt(session.id).id;
+      const action = args.action ?? 'new';
+      const target = args.target_session_id;
+      if (source.id !== args.source_message_id) fail(409, 'Оценка относится к другому сообщению');
+      if (['continue', 'rework'].includes(action) !== !!target) fail(400, 'Для продолжения или доработки нужен точный ID чата');
+      const previous = () => {
+        const prior = session.workAssessment;
+        if (prior?.sourceMessageId !== source.id) return null;
+        if (prior.finding !== finding || prior.action !== action || prior.targetSessionId !== target) fail(409, 'Запрос уже оценён иначе');
+        return prior.result;
+      };
+      const saved = previous();
+      if (saved) return saved;
+      if (!route.assessmentPending || session.waitingFor || session.openQuestionCount) fail(409, 'Оценка объёма сейчас недоступна');
+      decision = { sourceMessageId: source.id, action, finding, targetSessionId: target, turn: source.turn };
+      if (action === 'clarify' || target && target !== session.id) {
+        const candidates = assessmentCandidates(session).filter(row => !target || row.owner.id === target);
+        if (target && !candidates.length) fail(409, 'В выбранной области нет такого допустимого продолжения');
+        if (!candidates.length || sessions.autonomy(session) === 'no_questions') {
+          decision.result = { state: 'unresolved', sourceMessageId: source.id, action };
+        } else {
+          const choices = await Promise.all(candidates.map(async candidate => ({
+            ...publicChoice(candidate), binding: await checkoutBinding(candidate),
+          })));
+          if (stillAuthorized && !stillAuthorized() || assessmentSource(session).id !== source.id ||
+              sessions.mcpAttempt(session.id).id !== lease) fail(409, 'Попытка оценки завершена');
+          const concurrent = previous();
+          if (concurrent) return concurrent;
+          const current = assessmentCandidates(session);
+          if (!route.assessmentPending || sessions.autonomy(session) === 'no_questions' ||
+              choices.some(item => !current.some(row => row.owner.id === item.sessionId))) fail(409, 'Область оценки изменилась');
+          const question = sessions.openQuestion(session.id, action === 'rework' ? 'Где выполнить доработку?' : 'Какую работу продолжить?',
+            choices.map(item => ({ label: item.title, value: item.sessionId,
+              description: [...item.workspaces.map(w => w.name), item.sessionId].join(' · ') })),
+            { source: 'routing', optional: true });
+          const clientMessageId = randomUUID();
+          Object.assign(decision, { id: randomUUID(), owner: session.id, revision: 1, state: 'selection_required', strategy: 'inspect',
+            workspaceIds: route.workspaceIds, selection: { questionId: question.id, turn: question.turn, choices, action, scope: {},
+              displayText: source.displayText, clientMessageId },
+            requests: [{ key: digest([session.id, clientMessageId]), kind: 'inspect', revision: 1, message: { sourceId: session.id, clientMessageId } }] });
+          decision.result = { state: decision.state, questionId: question.id, sourceMessageId: source.id, action };
+        }
+        route.assessmentPending = false;
+        sessions.update(session.id, { workAssessment: decision, workRoute: run ? view(run) : route });
+        checkpoint();
+        return decision.result;
+      }
+    }
+    [route.strategy, route.executionMode, route.reason] = choices[finding];
+    route.assessment = finding;
+    route.assessmentPending = false;
+    const result = run ? view(run) : { ...route };
+    if (decision) decision.result = result;
+    sessions.update(session.id, { workRoute: result, ...(decision && { workAssessment: decision }),
+      ...(!run && route.executionMode === 'team' && { role: 'coordinator' }) });
     checkpoint();
-    return view(run);
+    return result;
   }
 
   function writerApproval(session, workspaceId) {
@@ -803,7 +979,7 @@ export function createWorkRouting({ store, sessions, config }) {
     checkpoint();
   }
 
-  return { rootFor, open, choose, replayMessage, readMessage, cancelMessage, selectsContinuation, assess, authorizePlan, writerApproval, reflectPlan, inspect: (id) => {
+  return { rootFor, open, choose, replayMessage, readMessage, cancelMessage, selectsContinuation, assessmentContext, assess, authorizePlan, writerApproval, reflectPlan, inspect: (id) => {
     const run = Object.hasOwn(records, id) ? records[id] : null;
     const plan = run && plans().find((item) => item.owner === run.owner);
     const protectedCoordinator = !!run && sessions.find(run.owner)?.routingId === run.id;

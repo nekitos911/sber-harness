@@ -1,5 +1,5 @@
 // The model picker's list (pure: also run by node --test, so no runtime imports).
-import type { ModelEntry } from '../types'
+import type { AgentSettings, Grade, ModelEntry } from '../types'
 
 const norm = (list: (ModelEntry | string)[] | null | undefined): ModelEntry[] =>
   (Array.isArray(list) ? list : []).map((m) => (typeof m === 'string' ? { id: m } : m)).filter((m) => m && typeof m.id === 'string' && m.id)
@@ -24,6 +24,19 @@ export function catalogModel(id: string | null | undefined, catalog: readonly Mo
 export function pickerSelection(catalog: readonly ModelEntry[], reported: string | null | undefined, requested: string | null, fallback?: string | null) {
   const id = reported?.trim() || requested || fallback || null
   return { id, entry: catalogModel(id, catalog) }
+}
+
+/** A chat default is not a worker assignment. Unknown availability is not a failure. */
+export function teamModelHint(a: Pick<AgentSettings, 'launcher' | 'allowedGrades' | 'modelGrades' | 'modelGradeFallbacks'>, catalog: readonly ModelEntry[]) {
+  if (a.launcher !== 'gigacode') return null
+  const grades = Object.keys({ ...a.modelGrades, ...a.modelGradeFallbacks }) as Grade[]
+  const assigned = grades.filter(g => a.modelGrades[g]?.trim() || a.modelGradeFallbacks?.[g]?.length)
+  if (!assigned.length) return 'Выберите модель исполнителя и отметьте её уровень в «Разрешённых уровнях».'
+  const allowed = assigned.filter(g => a.allowedGrades.includes(g))
+  if (!allowed.length) return 'Разрешите хотя бы один уровень с назначенной моделью.'
+  const candidates = allowed.flatMap(g => [a.modelGrades[g], ...(a.modelGradeFallbacks?.[g] ?? [])])
+  if (candidates.some(id => id?.trim() && catalogModel(id, catalog)?.available !== false)) return null
+  return 'Все разрешённые модели недоступны. Выберите другую модель или добавьте резервную.'
 }
 
 /**

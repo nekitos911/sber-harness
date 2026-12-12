@@ -17,7 +17,7 @@ export function discoverShells(platform = process.platform, env = process.env, e
     .map(dir => dir.replace(/^"(.*)"$/, '$1')).filter(dir => p.isAbsolute(dir));
   const profiles = [];
   const add = (id, label, candidates, args) => {
-    const command = candidates.find(file => file && exists(file));
+    const command = candidates.find(file => file && p.isAbsolute(file) && exists(file));
     if (command) profiles.push({ id, label, command, args });
   };
   if (win) {
@@ -63,6 +63,6 @@ export function shellProfiles() {
 
 export function requireShellProfile(id) {
   const selected = typeof id === 'string' && discoverShells().find(p => p.id === id);
-  if (!selected) throw Object.assign(new Error('shellProfile: неизвестная или недоступная оболочка. Обновите список терминалов.'), { status: 400 });
+  if (!selected) throw Object.assign(new Error('shellProfile: оболочка недоступна. Выберите другую оболочку или сбросьте выбор в настройках терминала.'), { status: 400 });
   return selected;
 }

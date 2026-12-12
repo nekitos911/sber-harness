@@ -149,7 +149,7 @@
   color: var(--ink-3);
   font-size: 11px;
 }
-.msg-nav-option[aria-current] { box-shadow: inset 3px 0 var(--lamp-wait); font-weight: 600; }
+.msg-nav-option[aria-current] { color: var(--lamp-wait); font-weight: 600; }
 .msg-nav-option[aria-selected="true"] { background: var(--deck-3); }
 .msg-nav-option:hover { background: var(--deck-2); }
 .msg-nav-empty { padding: 14px; color: var(--ink-3); text-align: center; }

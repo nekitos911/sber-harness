@@ -55,7 +55,6 @@
 
 .scm .scm-group > .change-list .change-row { padding-left: 12px; }
 .scm .change-row .change-icon { width: 15px; height: 15px; }
-.scm .change-row .change-name { font-weight: 500; }
 .scm .change-row .change-dir { color: var(--ink-3); font-size: 11.5px; }
 .scm .change-row .diff-stat { flex: none; font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .scm .change-row .gs { margin-left: 2px; }

@@ -12,6 +12,34 @@ function install(dir, name, text = '', front = '') {
   return skill;
 }
 
+test('выбор по задаче допускает точное имя из каталога, с проверкой роли и ограничением повтора', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-skill-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  install(dir, 'ledger-layout', 'Сверь реквизиты.', 'stage: implementation\nrole: implementer\n');
+  install(dir, 'private-check', 'не передавать', 'role: reviewer\n');
+  install(dir, 'disabled-check', 'запрещено', 'disabled: true\n');
+  install(dir, 'openspec-sync-specs', 'только по явному поручению');
+  const owner = { id: 'local' }, record = { method: { skillsByPhase: {} } };
+  let disabledSkills;
+  const offer = createWorkflowSkillDelivery({ options: () => ({ cwd: dir, role: 'implementer', disabledSkills,
+    homeDir: path.join(dir, 'none'), agentCfg: { skillsDir: dir } }), lookup: () => record, publish() {} });
+  const select = (name, reason) => offer(owner, owner, 'implementation', 'workflow-skill', { name, reason, phase: 'implementation' });
+  assert.equal(select('ledger-layout'), null);
+  assert.equal(select('private-check', 'сверка').available, false);
+  assert.equal(select('disabled-check', 'сверка').available, false);
+  assert.equal(select('openspec-sync-specs', 'сверка'), null);
+  assert.equal(select('../ledger-layout', 'сверка'), null);
+  const first = select('ledger-layout', 'Сверить состав полей отчёта');
+  assert.match(first.text, /Сверь реквизиты/);
+  first.confirm();
+  assert.equal(select('ledger-layout').alreadyDelivered, true);
+  assert.equal(select('ledger-layout', 'второй запрос').text, undefined);
+  disabledSkills = ['ledger-layout'];
+  assert.equal(select('ledger-layout', 'проверка после отключения').available, false);
+  disabledSkills = {};
+  assert.match(select('ledger-layout', 'проверка старого профиля').reason, /disabledSkills/);
+});
+
 test('a coordinator gets a custom planning method and the next delivery resumes within budget', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-planner-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

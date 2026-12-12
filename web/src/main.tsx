@@ -16,6 +16,7 @@ import './styles/ui.css'
 import './styles/chat-failure.css'
 import './styles/motion.css'
 import './styles/design-review.css'
+import './styles/feedback.css'
 
 restoreUnconfirmedActions()
 connect()

@@ -4,6 +4,49 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
 
+test('one project summary probes only its Git tree, plain projects and temporary folders keep different rights', async t => {
+  const root = tmpDir('project-list-');
+  const repos = Array.from({ length: 30 }, (_, i) => path.join(root, 'repo-' + i));
+  for (const dir of repos) {
+    fs.mkdirSync(dir);
+    gitIn(dir, 'init', '-q', '-b', 'develop');
+  }
+  const h = await startTestServer({ workspaces: { root, repos } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const workspaces = (await h.api('GET', '/api/state')).body.workspaces;
+  const selected = workspaces.find(w => w.path === repos[22]);
+  const read = id => h.api('GET', '/api/projects/settings?workspaceId=' + encodeURIComponent(id));
+  const old = process.env.GIT_TRACE2_EVENT;
+  const trace = path.join(root, 'git.jsonl');
+  process.env.GIT_TRACE2_EVENT = trace;
+  try {
+    const r = await read(selected.id);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.projects.map(p => p.id), [selected.id]);
+    const visits = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      .filter(e => e.event === 'def_repo').map(e => path.normalize(e.worktree));
+    assert.deepEqual([...new Set(visits)], [selected.path]);
+  } finally {
+    if (old === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = old;
+  }
+  const dir = path.join(root, 'notes');
+  fs.mkdirSync(dir);
+  const folder = (await h.api('POST', '/api/workspaces', { path: dir, kind: 'folder' })).body;
+  assert.equal((await read(folder.id)).status, 404);
+  assert.equal((await read(workspaces.find(w => w.kind === 'root').id)).status, 404);
+  assert.equal((await read('unknown')).status, 404);
+  const check = () => h.api('POST', '/api/checks/run', { workspaceId: folder.id, command: 'node -e "0"' });
+  assert.equal((await check()).status, 404);
+  const project = (await h.api('POST', '/api/workspaces', { path: dir })).body;
+  assert.equal(project.id, folder.id);
+  assert.equal(project.isGit, false);
+  assert.deepEqual((await read(project.id)).body.projects.map(p => p.id), [project.id]);
+  const update = await h.api('PUT', '/api/settings', { orchestration: { workAreaByWorkspace: { [project.id]: 'docs' } } });
+  assert.equal(update.body.orchestration.workAreaByWorkspace[project.id], 'docs');
+  assert.equal((await check()).body.ok, true);
+});
+
 test('project settings inspect real repositories without running checks, and persist and clear overrides', async (t) => {
   const root = tmpDir();
   const alpha = makeRepo(path.join(root, 'alpha'));

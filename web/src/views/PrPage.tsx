@@ -159,7 +159,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
 
   return (
     <div className="detail-page pr-detail" role="region" aria-label={`PR #${it.index}`} tabIndex={-1}>
-      <DetailBar back="Пулл-реквесты" crumbs={<span>{it.repo}</span>}>
+      <DetailBar back="Пулл-реквесты" crumbs={<span data-tip={it.repo}>{it.repo}</span>}>
         <RefreshButton compact busy={loadingDetail || !!exact?.checking} onClick={refresh} tip="Обновить этот пулл-реквест" />
         <IconButton label="Копировать ссылку" icon={<Copy />} onClick={() => copy(it.url, 'ссылка на PR')} />
         <IconButton label="Открыть в браузере" icon={<ExternalLink />} onClick={browse} />

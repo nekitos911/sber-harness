@@ -6,6 +6,19 @@ const TARGET = '[data-tip], button, [role="button"], [role="tab"], [role="combob
 const MUTATING = '.btn-primary, .composer-send, [data-mutates]' // same as App: blocked while offline
 const offline = () => document.querySelector('.app')?.getAttribute('data-conn') === 'closed'
 
+function tipText(el: HTMLElement) {
+  if (offline() && el.matches(MUTATING)) return 'Нет связи с сервером'
+  const visible = el.textContent?.trim()
+  const text = el.dataset.tip || (!visible && el.getAttribute('aria-label'))
+  if (!text) return
+  if (el.hasAttribute('data-tip-trunc') || (text === visible && !el.querySelector('.sr-only'))) {
+    const label = el.querySelector<HTMLElement>('.label, .ellipsis, .tab-title, .option-label') ?? el
+    if (label.clientWidth && getComputedStyle(label).fontSize !== '0px' &&
+        label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight) return
+  }
+  return text
+}
+
 export function TooltipLayer() {
   const ref = useRef<HTMLDivElement>(null)
   const [tip, setTip] = useState<{ text: string; el: HTMLElement } | null>(null)
@@ -15,20 +28,16 @@ export function TooltipLayer() {
     let current: HTMLElement | null = null
     let pressed: HTMLElement | null = null
     const show = (el: HTMLElement, pointer = false) => {
-      const blocked = offline() && el.matches(MUTATING)
       if (el.matches('[aria-expanded="true"], input, textarea, [data-tip-off]')) { hide(); return }
       if (el === current || el === pressed) return
       hide()
-      const text = blocked ? 'Нет связи с сервером' : el.dataset.tip || (!el.textContent?.trim() && el.getAttribute('aria-label'))
-      if (!text) return
-      const trunc = el.hasAttribute('data-tip-trunc')
-      if (trunc) {
-        const selector = '.label, .ellipsis, .tab-title, .option-label'
-        const label = el.matches(selector) ? el : el.querySelector<HTMLElement>(selector)
-        if (!label || label.scrollWidth <= label.clientWidth) return
-      }
       current = el
-      timer = window.setTimeout(() => { if (el.isConnected && !el.matches('[aria-expanded="true"]') && (!pointer || el.matches(':hover'))) setTip({ text, el }) }, pointer ? 850 : 650)
+      // Measure only after the pointer settles, when the row and its actions have their final widths.
+      timer = window.setTimeout(() => {
+        if (!el.isConnected || el.matches('[aria-expanded="true"]') || (pointer && !el.matches(':hover'))) return
+        const text = tipText(el)
+        if (text) setTip({ text, el })
+      }, pointer ? 850 : 650)
     }
     const hide = () => {
       window.clearTimeout(timer)
@@ -47,7 +56,14 @@ export function TooltipLayer() {
       const el = (e.target as Element).closest?.<HTMLElement>(TARGET)
       if (el && el.matches(':focus-visible')) show(el)
     }
-    const key = () => hide()
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && ref.current) {
+        pressed = current
+        e.preventDefault()
+        e.stopPropagation()
+      } else if (e.key === 'Tab') pressed = null
+      hide()
+    }
     document.addEventListener('pointerover', over)
     document.addEventListener('pointerout', out)
     // a click hides the tooltip, and it stays hidden while the pointer is still on what was clicked
@@ -80,15 +96,28 @@ export function TooltipLayer() {
     try { el.showPopover() } catch { /* unsupported: inline */ }
     const owner = tip.el
     const described = owner.getAttribute('aria-describedby')?.split(/\s+/).filter(Boolean) ?? []
-    if (tip.text !== owner.getAttribute('aria-label')) owner.setAttribute('aria-describedby', [...described, el.id].join(' '))
+    const alreadyNamed = owner.hasAttribute('data-tip-trunc') ||
+      [owner.getAttribute('aria-label'), owner.getAttribute('aria-description'), owner.textContent?.trim()].includes(tip.text) ||
+      described.some(id => document.getElementById(id)?.textContent === tip.text)
+    if (!alreadyNamed) {
+      owner.setAttribute('aria-describedby', [...described, el.id].join(' '))
+    }
     const r = owner.getBoundingClientRect()
+    const dock = owner.closest('.sidebar, .wpanel')?.getBoundingClientRect()
+    const right = dock && innerWidth - dock.right >= 200
+    const left = dock && dock.left >= 200
+    if (dock && (right || left)) el.style.maxWidth = `${Math.min(360, (right ? innerWidth - dock.right : dock.left) - 14)}px`
     const w = el.offsetWidth
     const h = el.offsetHeight
     const above = r.top >= h + 14 || r.top > innerHeight - r.bottom
-    const y = above ? r.top - h - 6 : r.bottom + 6
+    const list = !right && !left && owner.closest('.sidebar .tree, .wpanel-body, .cq-items, .chat-activity-list, [role="table"]')?.getBoundingClientRect()
+    const y = right || left ? r.top + (r.height - h) / 2
+      : list && list.top >= h + 14 ? list.top - h - 6
+      : above ? r.top - h - 6 : r.bottom + 6
+    const x = right ? dock.right + 6 : left ? dock.left - w - 6 : r.left + (r.width - w) / 2
     el.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`
-    el.style.left = `${Math.max(8, Math.min(r.left + (r.width - w) / 2, innerWidth - w - 8))}px`
-    el.dataset.side = above ? 'top' : 'bottom'
+    el.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`
+    el.dataset.side = right ? 'right' : left ? 'left' : above ? 'top' : 'bottom'
     const observer = new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) setTip(null) })
     observer.observe(owner)
     return () => {

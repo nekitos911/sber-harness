@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mcpFailure, missingToolResult, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary } from './toolRun.ts'
+import { mcpFailure, missingToolResult, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
@@ -19,6 +19,17 @@ test('only routine session metadata moves out of the conversation', () => {
   assert.equal(isChatTechnicalNote({ kind: 'assistant', text: 'План:\n✓ ответить' }), false)
   assert.equal(isChatTechnicalNote({ kind: 'system', text: 'Разрешено автоматически: run_shell_command git status' }), false)
   assert.equal(isChatTechnicalNote({ kind: 'user', text: 'Разрешено автоматически: run_shell_command git status' }), false)
+})
+
+test('поиск в интернете отделён от локального поиска и не раскрывает секреты', () => {
+  for (const name of ['WebSearch', 'google_web_search', 'GoogleSearch', 'web_search']) assert.equal(toolKind(name), 'web')
+  assert.equal(toolKind('mcp__tracker__search'), 'mcp')
+  assert.equal(webQuery({ search_query: [{ q: 'a' }, { q: 'b' }] }), 'a · b')
+  assert.equal(webQuery({ query: 'docs?token=private' }), 'docs?token=[скрыто]')
+  assert.equal(webQuery({ id: 2 }), '')
+  assert.equal(toolRunSummary([msg('web_search', {}), msg('shell', {}), msg('grep_search', {})], false, '', true),
+    '1 поиск в интернете · 1 команда · 1 поиск')
+  assert.equal(toolRunSummary([msg('web_search', {}), msg('WebSearch', {})], true), 'Выполняет 2 поиска в интернете')
 })
 
 test('kinds cover GigaCode and Claude names', () => {

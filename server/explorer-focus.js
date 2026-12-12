@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { accessError } from './access-errors.js';
 
 const exec = promisify(execFile);
 const options = { shell: false, windowsHide: true, timeout: 3500 };
@@ -28,7 +29,24 @@ async function compile() {
 }
 
 export function windowsShellHelper() {
-  return helper ??= compile().catch(() => null);
+  return helper ??= compile().catch(error => {
+    if (accessError(error)) throw error;
+    return null;
+  });
+}
+
+export async function copyWindowsFile(file, build = windowsShellHelper, run = exec) {
+  let exe;
+  try {
+    exe = await build();
+    if (!exe) return false;
+    await run(exe, ['copy-file', file], options);
+    return true;
+  } catch (error) {
+    const cause = exe && [5, 740, 1314].includes(error.code) ? { win32Code: error.code } : error;
+    if (accessError(cause)) throw Object.assign(new Error('Не удалось скопировать файл', { cause }), { status: 503 });
+    return false;
+  }
 }
 
 // Explorer itself has already been launched. Restricted machines can block local compilation

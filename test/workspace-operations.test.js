@@ -248,6 +248,13 @@ test('a configured writer check uses its existing admission and exact receipt', 
   assert.equal(checked.body.state, 'passed', JSON.stringify(checked.body));
   assert.equal(checked.body.output.trim(), '42');
   assert.equal((await run({ action: 'check_start' })).body.id, started.body.id);
+  fs.appendFileSync(path.join(writer.cwd, 'README.md'), 'changed after the check');
+  assert.equal((await run({ action: 'check_status', id: started.body.id })).body.state, 'stale');
+  const retry = await run({ action: 'check_start', retry: true });
+  assert.notEqual(retry.body.id, started.body.id);
+  const retried = await run({ action: 'check_wait', id: retry.body.id });
+  assert.equal(retried.body.state, 'passed', JSON.stringify(retried.body));
+  assert.notEqual(retried.body.fingerprint, checked.body.fingerprint);
 });
 
 test('question defaults apply only to new chats, children follow the owner and access stays independent', async t => {

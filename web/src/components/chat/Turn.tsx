@@ -3,7 +3,8 @@ import { memo, useContext, useMemo, useRef, useState } from 'react'
 import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
-import { toast, useFeature, useStore } from '../../store'
+import { hasFeature, toast, useFeature, useStore } from '../../store'
+import { copyFile } from './ChatAttachment'
 import { openFile, REVEAL } from '../WorktreeMenu'
 import { basename, fullTime, normPath, plural } from '../../lib/format'
 import { fileEdit } from '../../lib/toolcall'
@@ -84,10 +85,11 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
         summary={<>
           <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
           <span className="tool-run-overview">
-            <span className="tool-run-text" data-live={running || undefined} title={doing || undefined}>
-              {commands ? toolRunSummary(tools, running, cwd) : doing || summary}
+            <span className="tool-run-text" data-live={running || undefined} data-tip={summary} data-tip-trunc>
+              {commands ? toolRunSummary(tools, running, cwd) : summary}
             </span>
-            {preview && <span className="tool-run-preview step-command">{preview}</span>}
+            {preview ? <span className="tool-run-preview step-command">{preview}</span>
+              : doing && <span className="tool-run-preview ellipsis">{doing}</span>}
           </span>
           <span className="step-meta">
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
@@ -166,6 +168,7 @@ export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuIte
   const abs = /^([a-zA-Z]:)?[\\/]/.test(f) ? f : `${cwd.replace(/[\\/]+$/, '')}${cwd.includes('\\') ? '\\' : '/'}${f}`
   return [
     { label: 'Открыть файл', icon: <FileText />, onSelect: () => void openChatFile(cwd, f) },
+    ...(hasFeature('copy-file') ? [{ label: 'Копировать файл', icon: <ClipboardCopy />, onSelect: () => void copyFile(cwd, f) }] : []),
     ...(canOpen ? [
       { label: 'Открыть приложением по умолчанию', icon: <ExternalLink />, onSelect: () => openFile(abs, 'file') },
       { label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(abs, 'reveal') },
@@ -188,8 +191,8 @@ function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added:
         className="turn-file"
         summary={<>
           {/* a click on the name opens the file; elsewhere on the row it folds the lines out (keyboard: «…») */}
-          <span className="turn-file-name ellipsis" title={f} data-tip={`Открыть ${f}`} onClick={(e) => { e.stopPropagation(); void openChatFile(cwd, f) }}>{basename(f)}</span>
-          {dir && <span className="muted ellipsis turn-file-dir" title={dir}>{dir}</span>}
+          <span className="turn-file-name ellipsis" data-tip={`Открыть ${f}`} onClick={(e) => { e.stopPropagation(); void openChatFile(cwd, f) }}>{basename(f)}</span>
+          {dir && <span className="muted ellipsis turn-file-dir" data-tip={dir}>{dir}</span>}
           <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>
         </>}
         actions={<>
@@ -217,7 +220,7 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
       const kind = toolKind(t.name)
-      const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
+      const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет в проекте', web: 'Ищет в интернете', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
       return { text: labels[kind], tool: true }
     }
   }
@@ -272,9 +275,9 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
   const showQuiet = running && !waiting && !session.waitingFor && !starting && quiet > 20
   return <div className="chat-working chat-current-activity">
     <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
-    <span className="ellipsis" role="status">{text}</span>
+    <span className={unverified ? 'activity-unverified' : 'ellipsis'} role="status" data-tip={text}>{text}</span>
     {showQuiet && <span className="chat-quiet muted ellipsis">Последнее событие {dur(quiet * 1000)} назад</span>}
-    {running && started !== undefined && <span className="chat-turn-elapsed num" title="Время текущего хода">{longDur(elapsed * 1000)}</span>}
+    {running && started !== undefined && <span className="chat-turn-elapsed num" data-tip="Время текущего хода">{longDur(elapsed * 1000)}</span>}
   </div>
 }
 

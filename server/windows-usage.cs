@@ -24,6 +24,11 @@ static class WindowsUsage {
                 }
             }
             return 0;
+        } catch (UnauthorizedAccessException) { return 5; }
+        catch (System.Security.SecurityException) { return 5; }
+        catch (ManagementException error) { return error.ErrorCode == ManagementStatus.AccessDenied ? 5 : 1; }
+        catch (System.ComponentModel.Win32Exception error) {
+            return error.NativeErrorCode == 740 ? 740 : error.NativeErrorCode == 5 || error.NativeErrorCode == 1314 ? 5 : 1;
         } catch { return 1; }
     }
 }

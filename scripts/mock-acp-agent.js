@@ -271,6 +271,10 @@ const handlers = {
     }
     record(params);
     const sessionId = randomUUID();
+    if (process.env.MOCK_ACP_COMMANDS === '1') {
+      const event = JSON.parse(fs.readFileSync(new URL('../test/fixtures/acp-available-commands.live.json', import.meta.url), 'utf8'));
+      update(sessionId, event.params.update);
+    }
     fs.writeFileSync(stateFile(sessionId), JSON.stringify({ turns: 0, cwd: params.cwd, history: [] }));
     // like GigaCode: the session names this account's catalogue and which model it runs with; the model is switched over
     // the session (session/set_model), not by the process argv

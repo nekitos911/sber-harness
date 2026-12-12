@@ -1,6 +1,6 @@
 import { memo, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ChevronRight, SlidersHorizontal } from 'lucide-react'
-import { hiddenProjectIds, matchesProject } from '../lib/sidebarPrefs'
+import { hiddenProjectIds, matchesProject, withProjectName } from '../lib/sidebarPrefs'
 import './workspace-params.css'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { useNow } from '../lib/useNow'
@@ -17,6 +17,12 @@ export function setSbPrefs(patch: Partial<SbPrefs>) {
   prefs = { ...prefs, ...patch }
   saveDraft('sb:prefs', prefs)
   for (const f of subs) f()
+}
+
+// A folder can finish connecting after the user has renamed another project.
+export function setProjectName(id: string, name: string, mode: 'initial' | 'rename' = 'rename') {
+  if (mode === 'initial' && prefs.projectNames[id]) return
+  setSbPrefs({ projectNames: withProjectName(prefs.projectNames, id, name) })
 }
 
 export const useSbPrefs = () => useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => prefs)

@@ -21,7 +21,7 @@ export function MessageActions({ children, at, status }: { children?: ReactNode;
 
 export function ReplyPreview({ sessionId, reply, remove }: { sessionId: string; reply: MessageReply; remove?: () => void }) {
   return <div className="reply-preview">
-    <button type="button" className="reply-source" aria-label="Перейти к исходному сообщению" title={reply.text}
+    <button type="button" className="reply-source" aria-label="Перейти к исходному сообщению" aria-description={reply.text} data-tip={reply.text} data-tip-trunc
       onClick={() => window.dispatchEvent(new CustomEvent('harness:goto', { detail: { sessionId, messageId: reply.id } }))}>
       <CornerUpLeft aria-hidden /><strong>{reply.author === 'user' ? 'Ваше сообщение' : 'Ответ агенту'}</strong>
       <span className="ellipsis">{reply.text}</span><ArrowUpRight aria-hidden />

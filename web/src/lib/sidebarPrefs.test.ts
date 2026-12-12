@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/sidebarPrefs.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { byProject, chatHidden, containingKey, hiddenProjectIds } from './sidebarPrefs.ts'
+import { byProject, chatHidden, containingKey, hiddenProjectIds, projectInitial, withProjectName } from './sidebarPrefs.ts'
 
 test('выбор проектов учитывает отдельные исключения и общий переключатель папок', () => {
   const projects = [{ id: 'a', isGit: true }, { id: 'b', isGit: false }, { id: 'c', isGit: true, kind: 'folder' }]
@@ -184,4 +184,24 @@ test('an empty project is discoverable by name or full path', async () => {
 test('local display name and technical repository name are both searchable', () => {
   const repo = { name: 'payments-platform-service', path: 'D:/Dev/Платежи' }
   for (const q of ['Лимиты', 'payments-platform', 'Платежи']) assert.ok(matchesProject(repo, q, 'Лимиты'))
+})
+
+test('имя проекта хранится по ID, очистка не затрагивает соседнюю папку', () => {
+  const names = { a: 'Тарифы' }
+  const renamed = withProjectName(names, 'b', '  Лимиты  ')
+  assert.deepEqual(renamed, { a: 'Тарифы', b: 'Лимиты' })
+  assert.deepEqual(names, { a: 'Тарифы' })
+  assert.deepEqual(withProjectName(renamed, 'b', '   '), names)
+  assert.equal(renamed.b, 'Лимиты')
+})
+
+test('значок использует одну букву или цифру, личное оформление не меняет фильтры', () => {
+  assert.equal(projectInitial('  Сверка договоров'), 'С')
+  assert.equal(projectInitial('billing-service'), 'B')
+  assert.equal(projectInitial('№7 Отчёты'), '7')
+  assert.equal(projectInitial('ё'), 'Ё')
+  assert.equal(projectInitial('—'), '')
+  const prefs = loadPrefs({ projectIcons: { a: { symbol: 'letters', color: 'teal' } } })
+  assert.equal(isDefault(prefs), true)
+  assert.equal(prefs.projectIcons?.a.color, 'teal')
 })

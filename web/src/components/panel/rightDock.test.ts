@@ -37,6 +37,16 @@ test('work panel separates active tool, previous answer, and confirmed worker re
   assert.equal(settled.step, '')
 })
 
+test('обзор не выдаёт первый шаг за текущую работу и не повторяет счётчик плана', () => {
+  const owner = chat('owner', { orchestrationPlan: {
+    id: 'plan', revision: 1, nodes: [{ id: 'ask', state: 'running', goal: 'Запросить ответ' }],
+  } })
+  const snapshot = workSnapshot(owner, [], [])
+  assert.equal(snapshot.step, '')
+  assert.equal(snapshot.totals, '')
+  assert.equal(workSnapshot(chat('agent', { planOpen: ['Проверить'] }), [], []).step, '')
+})
+
 test('coordinator waits and errors carry distinct labels', () => {
   const waiting = chat('worker', { waitingFor: 'answer', waitingForCoordinator: true })
   assert.equal(workSnapshot(waiting, [], []).step, 'Ждёт координатора')

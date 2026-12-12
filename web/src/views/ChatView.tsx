@@ -7,7 +7,7 @@ import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSe
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pendingMessage, type MessagePage } from '../lib/transcriptPages'
 import { ago, normPath, plural } from '../lib/format'
-import { isChatTechnicalNote } from '../lib/toolRun'
+import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
 import { useGit } from '../lib/git'
 import { useCliLive, useElapsed } from '../lib/live'
 import { planDone, useSdd } from '../lib/sdd'
@@ -46,6 +46,7 @@ import { Markdown } from '../components/Markdown'
 import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
+import { ChatAttachment } from '../components/chat/ChatAttachment'
 import { modKey } from '../lib/keys'
 import { useCompact } from '../lib/useMedia'
 import { chatDisplayTitle, descendants } from '../lib/overview'
@@ -446,7 +447,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   }, [active, more, before, paging, pageError])
 
   // the chat's right-click menu (hooks before the early return below)
-  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null)
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number; messageId?: string } | null>(null)
   const openOn = useFeature('open-file')
 
   if (!session) return <Loading label="Загрузка сессии…" />
@@ -478,8 +479,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const reconnect = reconnectOn ? () => void reconnectMcp(session) : undefined
   const chatMenu = (): MenuItem[] => {
     const picked = window.getSelection()?.toString() ?? ''
+    const message = menuAt?.messageId && messages?.find(m => m.id === menuAt.messageId)
+    const body = message && (message.kind === 'assistant' || message.kind === 'user')
+      ? splitAttachments(showPastes(message.displayText ?? message.text).text).text : ''
     return [
       ...(picked.trim() ? [{ label: 'Копировать', icon: <Copy />, onSelect: () => copyText(picked, 'выделенное') }] : []),
+      ...(body.trim() ? [{ label: 'Копировать сообщение', icon: <Copy />, onSelect: () => copyText(safeToolText(body), 'сообщение') }] : []),
       { label: 'Найти в чате', icon: <Search />, hint: `${isMac ? '⌘' : 'Ctrl'}+F`, onSelect: () => setFind((n) => n + 1) },
       { label: 'Обзор чата', icon: <LayoutList />, onSelect: () => showPanel('overview') },
       { label: 'Изменения', icon: <GitCompareArrows />, onSelect: () => showPanel('changes') },
@@ -568,7 +573,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           if (el.isConnected) persistRef.current(el)
         }, 180)
       }}
-        onContextMenu={(e) => { if (e.defaultPrevented || (e.target as HTMLElement).closest('a, input, textarea')) return; e.preventDefault(); setMenuAt({ x: e.clientX, y: e.clientY }) }}>
+        onContextMenu={(e) => {
+          const target = e.target as HTMLElement
+          if (e.defaultPrevented || target.closest('a, input, textarea')) return
+          e.preventDefault()
+          setMenuAt({ x: e.clientX, y: e.clientY, messageId: target.closest<HTMLElement>('.msg-wrap[data-mid]')?.dataset.mid })
+        }}>
         <div className="chat-col" ref={transcript} role="log" aria-live="polite" aria-relevant="additions">
           {!messages && !loadError && !fresh && <Skeleton key={id} rows={6} label="Загрузка истории…" />}
           {loadError && (
@@ -616,7 +626,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <div className="msg msg-user"><p>{body.text || 'Вложения'}</p></div>
             </div>
           })}
-          {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} compacting={compacting} />)}
+          {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} cwd={session.cwd} compacting={compacting} />)}
           {!after && compacting && !session.stopping && <div className="chat-compacting" role="status">
             <Minimize2 aria-hidden /><span>Сжатие контекста…</span>
           </div>}
@@ -728,7 +738,7 @@ function ResumeChoices({ route }: { route: NonNullable<Session['workRoute']> }) 
 }
 
 /** A message on its way (or refused): the person's bubble at once, «Отправляется…», else the error and «Повторить». */
-function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
+function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean; cwd: string }) {
   const pasted = showPastes(o.text)
   const { text: raw, paths } = splitAttachments(pasted.text)
   const text = pasted.refs.length && raw.trim() === '«Вставленный текст»' ? '' : raw
@@ -750,7 +760,8 @@ function OutgoingItem({ o, compacting }: { o: Outgoing; compacting: boolean }) {
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
-        {paths.length > 0 && <div className="msg-from">Вложений: {paths.length}</div>}
+        {paths.length > 0 && <div className="msg-atts" aria-label="Вложения">{paths.map((path, i) =>
+          <ChatAttachment key={path} path={path} cwd={cwd} number={i + 1} message={text} />)}</div>}
         {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
         {text && <Markdown text={text} />}
       </div>
@@ -862,7 +873,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
         />
       </div>
       <div className="chat-context" role="group" aria-label="Состояние чата">
-        <span className="chat-head-state ellipsis" title={visibleState}>{visibleState}</span>
+        <span className="chat-head-state ellipsis" data-tip={visibleState}>{visibleState}</span>
         {kids > 0 && <button type="button" className="btn btn-ghost btn-sm chat-kids" onClick={() => showPanel('overview')}
           aria-label={`Исполнители: ${kids}, в работе: ${activeKids}`} data-tip={`Исполнители: ${kids}, в работе: ${activeKids}`}><Bot aria-hidden />{kids}</button>}
         <ExecutionDetails session={session} />

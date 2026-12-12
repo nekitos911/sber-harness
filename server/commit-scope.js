@@ -8,6 +8,8 @@ import { stripVTControlCharacters } from 'node:util';
 import { redactHistory } from './acp-recovery.js';
 import { git, isService, localWorktree, resolveCommit, changeIndex, writeSelectedEntries } from './git.js';
 import { gitIdentity } from './work-routing.js';
+import { candidateEvidence } from './orchestration-evidence.js';
+import { checkDigest, optionalChecks, publicationScope } from './project-settings.js';
 import { samePath, insidePath } from './workspace-paths.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -168,6 +170,109 @@ const oversizeDiff = 'Разница превышает 64 КиБ. Открой�
 export function createCommitScope({ store, sessions, config }) {
   const { db } = store;
   const snapshots = new Map();
+  const confirmations = new Map();
+
+  async function publicationStatus(cwd, delivery) {
+    const tree = localWorktree(cwd);
+    if (!tree) return { state: 'unconfigured', reason: 'Рабочее дерево Git не найдено.' };
+    const head = await resolveCommit(tree.root, 'HEAD').catch(() => null);
+    const revision = { branch: tree.branch, head };
+    if (!head || !tree.branch) return { ...revision, state: 'blocked', reason: 'Нужны ветка и текущий коммит.' };
+    try {
+      const status = await publication('inspect', { cwd }, 'harness', delivery);
+      return { ...revision, ...(status ?? { state: 'unconfigured', reason: 'Обязательная проверка для этой работы не назначена.' }) };
+    } catch (error) {
+      return { ...revision, state: 'blocked', reason: error.status === 409 ? error.message : 'Не удалось проверить текущий снимок.' };
+    }
+  }
+
+  // Only an assigned check or an actual run in this checkout can restrict a manual publication.
+  async function publication(kind, body, via, delivery, commit) {
+    const inspect = kind === 'inspect';
+    const { publicationApproval, via: _via, ...request } = body;
+    const scope = publicationScope(db, body.cwd);
+    const checks = scope && db.publicationChecks?.[scope.key];
+    const current = result => result?.assignment === scope?.assignment ? result : null;
+    const required = current(checks?.required);
+    const optional = optionalChecks(db, scope);
+    // Managed PRs already validate the whole delivery. Only a separate voluntary decision needs a ticket.
+    if (kind === 'managed-pr' && !optional.length && !publicationApproval) return null;
+    const managed = await delivery.managedWorktree(body.cwd);
+    const command = () => scope && (db.prefs?.checksByWorkspace?.[scope.workspaceId] ?? config.checks?.byWorkspace?.[scope.workspaceId]);
+    const configured = command();
+    const mandatory = !!configured && !!(required || (scope?.task && !managed));
+    const warning = optional.find(run => run.timedOut) ?? optional.at(-1);
+    const invalid = () => fail(409, 'Проверка или снимок изменились. Сверьте результат и повторите проверку.');
+    if (!mandatory && !warning && !managed) {
+      if (publicationApproval) invalid();
+      return null;
+    }
+    if (!scope?.branch) fail(409, 'Не удалось подтвердить ветку проверяемого проекта');
+    const { root, branch, key, task, assignment } = scope;
+    if (managed && commit) fail(409, 'Сначала создайте локальный коммит и проверьте цели задачи перед отправкой.');
+    if (mandatory) {
+      if (task?.checks?.state === 'running' || required?.state === 'running') fail(409, 'Дождитесь окончания обязательной проверки.');
+      if (inspect && (!required || required.commandDigest !== checkDigest(configured))) {
+        return { state: 'required', reason: 'Нужна актуальная проверка проекта.' };
+      }
+      if (required?.timedOut) fail(409, 'Истёк таймаут обязательной проверки. Повторите проверку перед публикацией.');
+      if (!required?.ok || required.state !== 'passed' || required.code !== 0 || required.commandDigest !== checkDigest(configured) ||
+          (['failed', 'interrupted'].includes(task?.checks?.state) && task.checks.at >= required.at)) {
+        fail(409, 'Нет успешного результата назначенной проверки. Повторите проверку перед публикацией.');
+      }
+    }
+    if (optional.some(run => run.state === 'running')) fail(409, 'Проверка ещё выполняется. Дождитесь результата.');
+    const snapshot = () => candidateEvidence(root, required?.fullTree ? [] : config.git.excludeFromCommit);
+    const before = await snapshot();
+    const destination = async () => checkDigest((await git(root, ['config', '--null', '--get-regexp', '^(remote|branch|push|url)\\.'], { ok: [0, 1] })).stdout);
+    const target = inspect ? null : await destination();
+    if (mandatory && (before.head !== required.head || before.fingerprint !== required.fingerprint)) invalid();
+    if (body.expectedHead && body.expectedHead !== before.head) invalid();
+    const verify = async (committed = null) => {
+      if (managed) await delivery.canPush(managed, root, branch, before.head, inspect);
+      const observed = await snapshot();
+      if (committed ? observed.head !== committed : observed.fingerprint !== before.fingerprint) invalid();
+      if (mandatory) {
+        const { files } = await gitRows(root);
+        for (const f of files.values()) {
+          if (isService(f.path, config.git.excludeFromCommit)) continue;
+          if (committed || !commit || !commit.paths.includes(f.path) || (commit.approved.staged && f.worktree)) {
+            fail(409, 'Проверены другие изменения. Сверьте состав коммита и повторите проверку.');
+          }
+        }
+      }
+      if (!inspect && await destination() !== target) invalid();
+      const live = publicationScope(db, root);
+      const latest = db.publicationChecks?.[key];
+      if (live?.key !== key || live.assignment !== assignment || command() !== configured ||
+          current(latest?.required) !== required || optionalChecks(db, live).length !== optional.length ||
+          optional.some(run => latest[run.commandDigest] !== run) || task?.checks?.state === 'running') invalid();
+    };
+    await verify();
+    if (inspect) return warning
+      ? { state: 'confirmation_required', reason: 'Добровольная проверка не пройдена. Решение принимает пользователь в интерфейсе.' }
+      : { state: 'ready' };
+    const direct = via === 'agent' && kind !== 'commit';
+    const signature = checkDigest(JSON.stringify([kind, request, direct ? 'harness' : via, key, assignment,
+      before.fingerprint, target, required?.id, optional.map(run => run.id)]));
+    if (publicationApproval) {
+      const ticket = confirmations.get(publicationApproval);
+      confirmations.delete(publicationApproval);
+      if (!ticket || ticket.expires <= Date.now() || ticket.signature !== signature || direct) invalid();
+    } else if (warning || direct) {
+      const reason = !warning ? '' : warning.timedOut ? 'Истёк таймаут добровольной проверки.'
+        : warning.state === 'failed' && warning.code != null ? 'Добровольная проверка не пройдена, код ' + warning.code + '.' : 'Нет успешного результата добровольной проверки.';
+      const method = direct ? 'Эта операция требует прямого выполнения через Harness. Хуки Git сохраняются.' : '';
+      const message = [reason, method, 'Ветка ' + branch + ' · ' + before.head.slice(0, 12)].filter(Boolean).join(' ');
+      const token = randomUUID();
+      for (const [id, value] of confirmations) if (value.expires <= Date.now() || value.signature === signature) confirmations.delete(id);
+      confirmations.set(token, { signature, expires: Date.now() + 120000 });
+      throw Object.assign(new Error(message), { status: 409, details: {
+        code: 'CONFIRM_PUBLICATION', publicationApproval: token, direct, execution: 'not_executed',
+      } });
+    }
+    return { root, branch, head: before.head, verify };
+  }
   // A claim is an active reservation, never evidence of authorship. Unknown sources stay unknown.
   function context(tree, actor) {
     const claims = [], artifacts = new Map();
@@ -447,7 +552,7 @@ export function createCommitScope({ store, sessions, config }) {
     if (contract.head !== approved.head) changed();
     return { ...approved, verify: async () => { await contract.verify(); await approved.verify(); } };
   }
-  return { preview, diff, approve, indexPaths, forDelivery };
+  return { preview, diff, approve, indexPaths, forDelivery, publication, publicationStatus };
 }
 
 // The agent has its own objects, refs, index and checkout. No origin, alternates or dirty source files are copied.

@@ -96,19 +96,75 @@ try {
   };
 
   const bench = process.env.HARNESS_EMPTYCHAT_BENCH === '1';
+  const key = async (key, windowsVirtualKeyCode) => {
+    for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
+  };
+  const move = async (selector) => {
+    const point = await evaluate(selector => {
+      const r = document.querySelector(selector).getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }, selector);
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+  };
+  const checkChatRows = async () => {
+    const [short, long] = (await app.api('GET', '/api/state')).body.sessions.filter(s => s.cwd === projects && !s.turnCount);
+    const title = 'Проверить изменение банковских тарифов за последний месяц и подготовить отчёт';
+    await app.api('PATCH', '/api/sessions/' + short.id, { title: 'План' });
+    await app.api('PATCH', '/api/sessions/' + long.id, { title });
+    await call('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await evaluate(async id => {
+      const store = await import('/src/store.ts');
+      store.setState({ sidebar: true });
+      store.openSession(id);
+    }, short.id);
+    const label = id => `.sidebar [data-session-id="${id}"] .label`;
+    const tip = () => evaluate(() => document.querySelector('[role=tooltip]')?.textContent);
+    await until('named chat rows', () => evaluate((a, b, t) => {
+      return document.querySelector(a)?.textContent === 'План' && document.querySelector(b)?.textContent === t;
+    }, label(short.id), label(long.id), title));
+    await move(label(short.id));
+    await pause(1050); // Longer than the pointer hover delay.
+    assert.ok(!await tip(), 'a readable chat name needs no tooltip');
+    await move(label(long.id));
+    await until('only the clipped title', async () => (await tip()) === title);
+    assert.ok(await evaluate(() => document.querySelector('[role=tooltip]').getBoundingClientRect().left >=
+      document.querySelector('.sidebar').getBoundingClientRect().right), 'the tooltip leaves other chats visible');
+    await key('Escape', 27);
+    await until('dismiss chat title', async () => !await tip());
+
+    await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 580, deviceScaleFactor: 1, mobile: false });
+    await evaluate(async () => {
+      const { setState, openDialog } = await import('/src/store.ts');
+      setState({ recovery: { sessions: [], message: '' } });
+      openDialog({ kind: 'recovery' });
+    });
+    await until('empty recovery closes without a dialog', () => evaluate(async () =>
+      !(await import('/src/store.ts')).getState().dialog && !document.querySelector('dialog[open]')));
+    await evaluate(async (title, cwd) => {
+      const { setState, openDialog } = await import('/src/store.ts');
+      const sessions = Array.from({ length: 90 }, (_, i) => ({
+        id: 'preview-' + i, title: title + i, cwd, at: Date.now(), role: 'worker', reason: 'harness_restart',
+      }));
+      setState({ recovery: { sessions, message: '' } });
+      openDialog({ kind: 'recovery' });
+    }, title, projects);
+    await until('long recovery list', () => evaluate(() => document.querySelectorAll('.recovery-row').length === 90));
+    await evaluate(() => document.querySelector('.recovery-row input').click());
+    await until('partial selection has a mixed checkbox', () => evaluate(() =>
+      document.querySelector('.recovery-choose input')?.indeterminate &&
+      document.querySelector('.recovery-choose').textContent.includes('89 из 90')));
+    await evaluate(() => document.querySelector('.recovery-row:last-child input').focus());
+    await until('keyboard focus reveals the last checkbox inside the list', () => evaluate(() => {
+      const row = document.querySelector('.recovery-row:last-child');
+      const box = row.querySelector('.checkbox-box').getBoundingClientRect();
+      const label = row.querySelector('.recovery-title').getBoundingClientRect();
+      return box.right < label.left && row.contains(document.elementFromPoint(box.x + 5, box.y + 5));
+    }));
+    await key('Escape', 27);
+  };
   const checkQuickPanel = async () => {
     const count = async () => (await app.api('GET', '/api/state')).body.sessions.length;
     const before = await count();
-    const key = async (key, windowsVirtualKeyCode) => {
-      for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
-    };
-    const move = async (selector) => {
-      const point = await evaluate(selector => {
-        const r = document.querySelector(selector).getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      }, selector);
-      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
-    };
     const panel = () => evaluate(() => !!document.querySelector('.quick-agent-panel'));
     await move('.quick-agent-options');
     assert.equal(await panel(), false, 'passing the arrow must not instantly open a panel');
@@ -335,6 +391,23 @@ try {
       assert.equal((await app.api('GET', '/api/agents/second/info?discover=1')).status, 200);
       await until('model discovery on demand', async () => (await app.api('GET', '/api/agents/second/info')).body.models.some((m) => m.available === true));
       assert.equal(records(await read(argv)).length, firstLaunches.length + 2, 'requesting the second catalogue adds one CLI run');
+      await checkChatRows();
+      await call('Emulation.setDeviceMetricsOverride', { width: 720, height: 480, deviceScaleFactor: 1.25, mobile: false });
+      await evaluate(async () => (await import('/src/store.ts')).openScreen('home'));
+      await until('home composer', () => evaluate(() => !!document.querySelector('.handoff .composer-input')));
+      for (const text of ['/', '$', '@']) {
+        await evaluate(() => document.querySelector('.handoff .composer-input').select());
+        await call('Input.insertText', { text });
+        await until('suggestions above the whole composer for ' + text, () => evaluate(() => {
+          const menu = document.querySelector('.suggest:has([role=listbox][aria-busy=false])')?.getBoundingClientRect();
+          const box = document.querySelector('.handoff-box').getBoundingClientRect();
+          return !!menu && Math.abs(box.top - menu.bottom - 4) < 2 && Math.abs(box.width - menu.width) < 2 &&
+            menu.top > 0 && box.bottom <= document.querySelector('.statusbar').getBoundingClientRect().top + 1;
+        }));
+        await key('Escape', 27);
+        await until('closing suggestions keeps the draft', () => evaluate(value =>
+          !document.querySelector('.suggest') && document.querySelector('.handoff .composer-input').value === value, text));
+      }
     }
     await app.close();
     app = null;

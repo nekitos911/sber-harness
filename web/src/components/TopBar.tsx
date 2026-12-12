@@ -6,6 +6,7 @@ import { workerName, workerPlan } from '../lib/workerName'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
+import { attachmentName } from '../lib/attachments'
 import { useGit } from '../lib/git'
 import type { GitStatus, Session, SessionPlan } from '../types'
 import { SessionTabIcon } from './ToolIcons'
@@ -43,7 +44,7 @@ export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => voi
     <header className="topbar">
       <div className="topbar-left">
         <BrandMark /><span className="topbar-brand">Harness</span>
-        <button type="button" className="icon-btn" aria-pressed={sbOn} aria-label="Боковая панель" data-tip="Боковая панель" onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
+        <button type="button" className="icon-btn" aria-pressed={sbOn} aria-label="Боковая панель" data-tip={sbOn ? 'Свернуть до значков' : 'Развернуть боковую панель'} onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
           <PanelLeft />
         </button>
         <button type="button" className="icon-btn" disabled={!canBack} aria-label="Назад" aria-keyshortcuts="Alt+ArrowLeft" data-tip="Назад (Alt+←)" onClick={() => navigate('back')}>
@@ -56,9 +57,10 @@ export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => voi
       {cwd ? <ErrorBoundary key={wtKey(cwd)} area="вкладки"><TabBar cwd={cwd} /></ErrorBoundary> : <div className="grow" />}
       <div className="topbar-right">
         {/* the ⌘ glyph means nothing on Windows: the real shortcut of this machine instead */}
-        <button type="button" className="btn btn-ghost topbar-cmd" onClick={onCommand} aria-keyshortcuts={shortcut('K').replace('Ctrl', 'Control').replace('⌘', 'Meta+')}>
+        <button type="button" className="btn btn-ghost topbar-cmd" onClick={onCommand}
+          data-tip={`Команды · ${shortcut('K')}`} data-tip-trunc aria-keyshortcuts={shortcut('K').replace('Ctrl', 'Control').replace('⌘', 'Meta+')}>
           <Search aria-hidden />
-          Команды
+          <span className="topbar-command-label ellipsis">Команды</span>
           <kbd>{shortcut('K')}</kbd>
         </button>
         {cwd && (
@@ -304,7 +306,7 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
         tabIndex={tabbable && !renamed ? 0 : -1}
         aria-selected={active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
         aria-label={dirty ? `${title}, не сохранено` : title}
-        aria-description={hint} data-tip={hint || title}
+        aria-description={hint} data-tip={tab.kind === 'session' ? title : hint || title} data-tip-trunc={tab.kind === 'session' || undefined}
         onClick={() => activateTab(cwd, key)}
         onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
         onAuxClick={(e) => { if (e.button === 1) close(key) }}
@@ -357,13 +359,13 @@ function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefin
       return {
         icon: <SessionTabIcon session={s} />,
         title: name.primary || s.id,
-        hint: `${name.details}\n${s.cwd}`,
+        hint: [name.description, s.cwd].filter(Boolean).join('\n'),
       }
     }
     case 'file': {
       const p = t.path.replace(/\\/g, '/')
       const badge = status?.files.find((f) => f.path.replace(/\\/g, '/') === p)?.status
-      return { icon: <FileText />, title: basename(t.path), hint: t.path, badge, file: true }
+      return { icon: <FileText />, title: attachmentName(t.path), hint: t.path, badge, file: true }
     }
     case 'diff': return t.rev
       ? { icon: <GitCompare />, title: `${t.rev.slice(0, 7)} ${t.path ? basename(t.path) : 'коммит'}`, hint: `Коммит ${t.rev.slice(0, 7)}: ${t.path ?? 'все файлы'}` }

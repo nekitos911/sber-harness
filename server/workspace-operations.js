@@ -5,6 +5,8 @@ import { samePath } from './workspace-paths.js';
 import { git } from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { runCheck } from './checks.js';
+import { candidateEvidence } from './orchestration-evidence.js';
+import { beginPublicationCheck } from './project-settings.js';
 import { redactHistory } from './acp-recovery.js';
 import { outsideClipboard } from './clipboard-attachments.js';
 
@@ -216,6 +218,14 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         store.commitDb();
         return current;
       }
+      const refresh = async () => {
+        if (current.state === 'passed' && (!current.fingerprint || current.commandDigest !== hash(configuredCheck(actor.workspaceId) || '') ||
+            current.fingerprint !== (await candidateEvidence(root).catch(() => null))?.fingerprint)) {
+          current.state = 'stale';
+          store.commitDb();
+        }
+        return current;
+      };
       if (action !== 'check_start') {
         const pending = activeChecks.get(current.id);
         if (action === 'check_wait' && pending) {
@@ -225,17 +235,18 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
             finally { clearTimeout(timer); }
           });
         }
-        return current;
+        return refresh();
       }
       const command = configuredCheck(actor.workspaceId);
       if (!command) fail(409, 'Для проекта не настроена разрешённая проверка');
       if (current?.attempt === attempt && ['queued', 'running'].includes(current.state)) return current;
       const commandDigest = hash(command);
-      if (current?.attempt === attempt && current.commandDigest === commandDigest && !args.retry) return current;
+      if (current?.attempt === attempt && current.commandDigest === commandDigest && !args.retry) return refresh();
       await assertGitRoot(root);
       if (actor.workspaceCheck !== current) fail(409, 'Другой вызов уже зарезервировал проверку');
       const check = { id: hash(`${attempt}:${Date.now()}:${process.hrtime.bigint()}`), attempt, commandDigest, state: 'queued' };
       actor.workspaceCheck = check;
+      const finish = beginPublicationCheck(store, root, command, true);
       store.commitDb();
       const valid = () => {
         try { const now = authorize(actor); return actor.workspaceCheck === check && now.check && now.root === root &&
@@ -244,11 +255,15 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       const pending = sessions.integrationExecution(actor, check.id, valid, async () => {
         check.state = 'running';
         store.commitDb();
-        return runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
-      }).then(({ ok, code, output, timedOut }) => {
-        Object.assign(check, { state: ok ? 'passed' : 'failed', code, timedOut, output: redactHistory(output) });
+        const before = await candidateEvidence(root);
+        const result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
+        const after = await candidateEvidence(root);
+        return { ...result, ...before, stale: !valid() || before.fingerprint !== after.fingerprint };
+      }).then(({ ok, code, output, timedOut, stale, head, fingerprint }) => {
+        Object.assign(check, { state: stale ? 'stale' : ok ? 'passed' : 'failed', head, fingerprint, code, timedOut, output: redactHistory(output) });
       }, () => { check.state = 'interrupted'; }).finally(() => {
         activeChecks.delete(check.id);
+        finish({ ...check, ok: check.state === 'passed', fullTree: true });
         store.commitDb();
         sessions.hooks.claimBackgroundSettled?.(actor);
       });

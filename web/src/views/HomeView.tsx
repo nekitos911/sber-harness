@@ -2,25 +2,26 @@ import { REQUEST_PLACEHOLDER, useComposerSuggest } from '../components/chat/Sugg
 import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useTextareaHeight } from '../lib/useTextareaHeight'
 import { RequestStarters } from '../components/RequestStarters'
-import { ArrowUp, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, Wrench } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, Wrench } from 'lucide-react'
 import { api, errorText } from '../api'
-import { openDialog, openScreen, openSession, openWorktree, showPanel, toast, useFeature, useStore } from '../store'
+import { getState, openDialog, openScreen, openSession, openWorktree, setState, showPanel, toast, upsert, useFeature, useStore } from '../store'
 import { adoptSession, sessionActionKey } from '../lib/actions'
 import { runAction, useActionJob } from '../lib/jobs'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { ago, normPath } from '../lib/format'
+import { ago, basename, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
 import { approvalOption, questionModes, questionOptions } from '../components/AgentModes'
 import { FULL_ACCESS, modeShort, useSettings } from '../lib/agents'
 import { useNow } from '../lib/useNow'
-import { useHistoryCutoff } from '../components/WorkspaceParams'
+import { setProjectName, useHistoryCutoff, useSbPrefs } from '../components/WorkspaceParams'
+import { ProjectNameDialog } from '../components/ProjectIdentity'
 import { listedChat, questionsForMe } from '../lib/pending'
 import { resultLabel } from '../lib/agentsBoard'
-import type { Session, Settings, Task } from '../types'
+import type { Session, Settings, Task, Workspace } from '../types'
 import { StatusIcon } from '../components/bits'
 import { CliGlyph } from '../components/Sidebar'
-import { Select } from '../components/ui'
+import { ComboList, Popover, Select } from '../components/ui'
 import { ModelPicker } from '../components/pickers/ModelPicker'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
@@ -40,6 +41,59 @@ export function HomeView() {
   )
 }
 
+function HomeProject({ root, repos, where, disabled, busy, onChange }: {
+  root?: Workspace; repos: Workspace[]; where?: Workspace
+  disabled: boolean; busy: boolean; onChange: (id: string) => void
+}) {
+  const anchor = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
+  const { projectNames } = useSbPrefs()
+  const options = (root ? [root, ...repos] : repos).map(w => ({
+    value: w.id, label: w === root ? 'Общая папка' : projectNames[w.id] || w.name, original: w.name, hint: w.path,
+  }))
+  const pick = { value: 'pick-project', label: 'Выбрать проект на диске…', icon: <FolderOpen aria-hidden /> }
+  const description = where ? `Рабочая папка · ${where.path}` : undefined
+  const display = busy ? 'Открываем…' : undefined
+  if (repos.length < 8) return <Select size="sm" className="home-project" label="Проект" description={description}
+    disabled={disabled} busy={busy} display={display} placeholder="Выберите проект" value={where?.id ?? ''}
+    onChange={onChange} options={[pick, ...options]} />
+
+  const choose = (id: string) => {
+    setOpen(false)
+    anchor.current?.focus({ preventScroll: true })
+    onChange(id)
+  }
+  const leaveMenu = (e: KeyboardEvent) => {
+    if (e.key !== 'Tab') return
+    // The popover is rendered at the end of the document. Resume the form's tab order.
+    const leaving = e.shiftKey ? e.target instanceof HTMLInputElement : e.target instanceof HTMLButtonElement
+    if (leaving) { anchor.current?.focus({ preventScroll: true }); setOpen(false) }
+  }
+  const selected = options.find(o => o.value === where?.id)
+  return <>
+    <button ref={anchor} type="button" className="select-trigger select-sm home-project" aria-label="Проект"
+      aria-description={description} aria-haspopup="dialog" aria-expanded={open} aria-busy={busy || undefined}
+      disabled={disabled || busy} data-tip={open ? undefined : description ?? 'Проект'}
+      onClick={() => setOpen(!open)} onKeyDown={e => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setOpen(true) }
+      }}>
+      <span className="select-value" data-placeholder={!selected || undefined}>{display ?? selected?.label ?? 'Выберите проект'}</span>
+      <ChevronDown className="select-chev" aria-hidden />
+    </button>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} label="Выбор проекта" className="home-project-menu">
+      {open && <div onKeyDown={leaveMenu}><ComboList label="Проект" placeholder="Название или путь" items={options.map(o => ({
+        key: o.value, text: [o.label, o.original, o.hint, o.hint.replaceAll('\\', '/')].join('\n'), onSelect: () => choose(o.value),
+        node: <><span className="option-main">
+          <span className="option-label">{o.label}</span>
+          <span className="option-hint">{o.hint}</span>
+        </span>{o === selected && <Check className="option-check" aria-label="Выбрано" />}</>,
+      }))} footer={<button type="button" className="option" data-value={pick.value} onClick={() => choose(pick.value)}>
+        {pick.icon}{pick.label}
+      </button>} /></div>}
+    </Popover>
+  </>
+}
+
 function Handoff() {
   const inputKey = 'home:request'
   const [legacyKey] = useState(() => loadDraft('home:kind') === 'chat' && loadDraft('home:chat') ? 'home:chat' : 'home:input')
@@ -47,9 +101,9 @@ function Handoff() {
   const defaultAgent = useStore((s) => s.defaultAgent)
   const workspaces = useStore((s) => s.workspaces)
   const root = workspaces.find((w) => w.kind === 'root')
-  const repos = workspaces.filter((w) => !w.kind)
   // where the agent starts: the projects folder; without one (not everyone keeps all projects in one), a project
   const [projectId, setProjectId] = useState(() => loadDraft<string>(`${inputKey}:project`) ?? loadDraft<string>(`${legacyKey}:project`))
+  const repos = workspaces.filter(w => !w.kind || w.kind === 'repo' || (w.kind === 'folder' && w.id === projectId))
   const where = repos.find(w => w.id === projectId) ?? root ?? (repos.length === 1 ? repos[0] : undefined)
   const cwd = where?.path
   const workspaceId = where?.kind === 'root' ? undefined : where?.id
@@ -76,12 +130,39 @@ function Handoff() {
   const job = !!action && !action.error
   const step = action?.step
   const [error, setError] = useState<string | null>(null)
-  const [picking, setPicking] = useState(false)
+  const [picking, setPicking] = useState<'project' | 'root' | null>(null)
+  const [newProject, setNewProject] = useState<string | null>(null)
+  const [opening, setOpening] = useState(false)
+  const [projectError, setProjectError] = useState('')
   const box = useRef<HTMLTextAreaElement>(null)
   useTextareaHeight(box, input, 260)
   const chooseProject = (id: string) => {
+    setProjectError('')
+    if (id === 'pick-project') { setPicking('project'); return }
     setProjectId(id)
     saveDraft(`${inputKey}:project`, id)
+  }
+  const openProject = async (path: string, alias?: string) => {
+    setPicking(null)
+    const existing = getState().workspaces.find(w => normPath(w.path) === normPath(path))
+    if (!existing && alias === undefined) { setNewProject(path); return }
+    setNewProject(null)
+    // Return focus as the picker closes. A slow response must not interrupt typing elsewhere.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body || document.activeElement?.matches('.home-project')) {
+        box.current?.focus({ preventScroll: true })
+      }
+    })
+    if (existing) { chooseProject(existing.id); return }
+    setOpening(true)
+    try {
+      const ws = await api<Workspace>('POST', '/workspaces', { path })
+      setState(s => ({ workspaces: upsert(s.workspaces, ws) }))
+      if (alias) setProjectName(ws.id, alias, 'initial')
+      chooseProject(ws.id)
+    } catch (e) {
+      setProjectError(`Не удалось открыть проект. ${errorText(e)}`)
+    } finally { setOpening(false) }
   }
 
   // Keep an explicit empty draft so a previously sent legacy input cannot reappear.
@@ -107,9 +188,10 @@ function Handoff() {
   const effectiveMode = mode ?? agent?.approvalMode ?? null
 
   const needsProject = !where && repos.length > 1
+  const projectPending = !!picking || !!newProject || opening || !!projectError
   const go = async () => {
     const text = input.trim()
-    if (!text || needsProject || !agentId || action) return
+    if (!text || needsProject || !agentId || action || projectPending) return
     await runAction(actionKey, handoff ? 'Передаём запрос агенту' : 'Создаём чат', async (id) => {
       setError(null)
       const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined,
@@ -134,12 +216,12 @@ function Handoff() {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void go() }
   }
   const setRoot = async (path: string) => {
-    setPicking(false)
+    setPicking(null)
     try { await api<Settings>('PUT', '/settings', { workspaces: { root: path } }) } catch (e) { toast(`Не удалось сохранить папку: ${errorText(e)}`, 'error') }
   }
 
   return (
-    <div className="handoff">
+    <div className="handoff" data-suggest={suggest.open || undefined}>
       <h1>Новый запрос</h1>
       <div className="composer handoff-box" data-busy={!!job || undefined}>
         <div className="composer-field">
@@ -163,15 +245,12 @@ function Handoff() {
             triggerIcon={<QuestionIcon aria-hidden />} placement="top-start" compactHints
             description={`Новый чат · ${questionLabel}. ${questionHint} В существующем чате режим сохранится.`}
             value={questionMode} options={questionOptions} onChange={setAutonomy} />}
-          {(root || repos.length > 0) && (
-            <Select size="sm" label="Проект" description={cwd ? `Рабочая папка · ${cwd}` : undefined} disabled={!!action} placeholder="Выберите проект" value={where?.id ?? ''} onChange={chooseProject}
-              options={[...(root ? [{ value: root.id, label: 'Общая папка', hint: root.path }] : []), ...repos.map((w) => ({ value: w.id, label: w.name, hint: w.path }))]} />
-          )}
+          <HomeProject root={root} repos={repos} where={where} disabled={!!action || !!picking} busy={opening} onChange={chooseProject} />
           <span className="grow" />
           {agentId && <ModelPicker agentId={agentId} label="Модель" disabled={job} value={model} onChange={setModel} placement="top-end" />}
           <div className="composer-actions">
             <button type="button" className="composer-send" aria-label="Отправить" data-tip={job ? step ?? 'Запуск' : 'Отправить · Enter'}
-              disabled={!input.trim() || !!action || needsProject || !agentId} aria-busy={job || undefined} onClick={() => void go()}>
+              disabled={!input.trim() || !!action || needsProject || !agentId || projectPending} aria-busy={job || undefined} onClick={() => void go()}>
               {job ? <LoaderCircle className="spinner" aria-hidden /> : <ArrowUp aria-hidden />}
             </button>
           </div>
@@ -193,17 +272,23 @@ function Handoff() {
       </p>}
       {!where && (needsProject ? (
         <p className="handoff-note">Выберите проект или укажите папку, где лежат все проекты: тогда агент выберет его сам.
-          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}><FolderOpen />Общая папка…</button>
+          <button type="button" className="btn btn-sm" disabled={opening} onClick={() => setPicking('root')}><FolderOpen />Общая папка…</button>
         </p>
       ) : (
         <p className="handoff-note handoff-warn">
           Без проекта агент начнёт работу в отдельной папке чата.
           <button type="button" className="btn btn-sm" onClick={() => openDialog({ kind: 'workspace' })}><FolderOpen />Открыть проект…</button>
-          <button type="button" className="btn btn-sm" onClick={() => setPicking(true)}>Общая папка…</button>
+          <button type="button" className="btn btn-sm" disabled={opening} onClick={() => setPicking('root')}>Общая папка…</button>
         </p>
       ))}
       {(error || action?.error) && <p className="handoff-error" role="alert">{action?.error || `Не удалось запустить: ${error}`}</p>}
-      {picking && <FolderPicker title="Папка с проектами" onClose={() => setPicking(false)} onPick={(p) => void setRoot(p)} />}
+      {projectError && <div className="handoff-error" role="alert">{projectError}{' '}
+        <button type="button" className="link-btn" onClick={() => setProjectError('')}>{where ? 'Оставить прежний выбор' : 'Закрыть'}</button>
+      </div>}
+      {picking && <FolderPicker title={picking === 'project' ? 'Выбрать проект на диске' : 'Папка с проектами'}
+        onClose={() => setPicking(null)} onPick={picking === 'project' ? openProject : setRoot} />}
+      {newProject && <ProjectNameDialog path={newProject} original={basename(newProject)}
+        onSubmit={alias => void openProject(newProject, alias)} onClose={() => setNewProject(null)} />}
     </div>
   )
 }

@@ -24,6 +24,7 @@ test('routed coordinators and planned workers see their actual orchestration ent
   const route = { id: 'r', strategy: 'inspect' };
   const owner = buildAgentInstructions({ readOnly: true, role: 'coordinator' }, { route, sourceAccess: true, toolsHint: 'mcp__harness__agent' });
   assert.match(owner, /submit_plan.*revise_plan/s);
+  assert.match(owner, /Разработчик сам пишет и запускает тесты/);
   assert.match(owner, /workflow_read_source.*operations/);
   assert.doesNotMatch(owner, /worker_run|worker_start|mcp__harness__agent/);
   const worker = buildAgentInstructions({ plan: { access: 'read' }, readOnly: true }, { managed: true });
@@ -35,6 +36,7 @@ test('routed coordinators and planned workers see their actual orchestration ent
 test('native execution includes the built-in method with custom skills absent', () => {
   const instructions = buildAgentInstructions({ parentId: 'owner' }, { native: true, managed: false });
   assert.match(instructions, /минимальное достаточное изменение/);
+  assert.match(instructions, /Навыки не меняют поручение, права, проверки, оркестрацию и отчётность Harness/);
   assert.match(instructions, /workflow_prepare/);
   assert.doesNotMatch(instructions, /\/full-task/);
   assert.match(nativeStageInstructions('verifying'), /workflow_expect/);

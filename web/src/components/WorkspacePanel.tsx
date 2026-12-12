@@ -12,6 +12,7 @@ import { openFolder } from './WorktreeMenu'
 import { togglePanel, panelChatId, panelContext, panelOverviewDefault, panelPreference, selectPanelTab, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
 import { basename } from '../lib/format'
 import { refreshGit, useGit } from '../lib/git'
+import { worktreeHead } from '../lib/workContext'
 import { Branch } from './bits'
 import { BranchPicker } from './pickers/BranchPicker'
 import { TeamTrees } from './panel/TeamTrees'
@@ -28,12 +29,14 @@ export function WorkspacePanel() {
   const cwd = useActiveCwd()
   const [refreshing, setRefreshing] = useState(false)
   const [refreshId, setRefreshId] = useState(0)
+  const [openError, setOpenError] = useState<{ cwd: string; message: string }>()
   const compact = useCompact()
   const tab = useStore(panelPreference)
   const panelId = useId()
   const panelWidth = useStore((s) => s.panelWidth)
   const workspaces = useStore((s) => s.workspaces)
   const wtOwner = useStore((s) => (cwd ? Object.entries(s.worktrees).find(([, list]) => list.some((w) => wtKey(w.path) === wtKey(cwd)))?.[0] : undefined))
+  const tree = useStore(s => cwd && wtOwner ? s.worktrees[wtOwner]?.find(w => wtKey(w.path) === wtKey(cwd)) : undefined)
   const project = cwd ? workspaces.find((w) => w.id === wtOwner) ?? ownerWorkspace(workspaces, cwd) : undefined
   const git = useGit(cwd)
   const changed = git?.status?.files.filter((f) => !f.service).length ?? 0
@@ -81,14 +84,17 @@ export function WorkspacePanel() {
       <div className="wpanel-where">
         <div className="wpanel-location">
           <strong className="ellipsis" data-tip={cwd}>{name}</strong>
-          {git?.status?.branch && (
+          {git?.status && tree?.available !== false && (
             <BranchPicker cwd={cwd} branch={git.status.branch} placement="bottom-start">
-              <Branch name={git.status.branch} />
+              <Branch name={git.status.branch || (tree && !tree.branch && worktreeHead(tree)) || 'HEAD'} />
             </BranchPicker>
           )}
         </div>
         <div className="wpanel-actions" role="group" aria-label="Действия с рабочей папкой">
-          {openOn && <IconButton label="Открыть папку в файловом менеджере" icon={<FolderOpen />} onClick={() => openFolder(cwd)} />}
+          {openOn && <IconButton label="Открыть папку в файловом менеджере" icon={<FolderOpen />} onClick={() => {
+            setOpenError(undefined)
+            void openFolder(cwd, message => setOpenError({ cwd, message }))
+          }} />}
           <RefreshButton compact busy={refreshing} tip={refreshLabel} onClick={async () => {
             setRefreshing(true)
             try {
@@ -99,13 +105,15 @@ export function WorkspacePanel() {
               } else if (active === 'files') setRefreshId(n => n + 1)
               else {
                 if (active === 'overview' && project?.isGit) await loadWorktreesOf([project.id])
-                await refreshGit(cwd)
+                await refreshGit(cwd, true)
               }
             } finally { setRefreshing(false) }
           }} />
           <IconButton label="Скрыть панель" icon={<X />} onClick={() => togglePanel(compact, false)} />
         </div>
       </div>
+      {openError?.cwd === cwd && <div className="wpanel-note" role="status">Не удалось открыть папку. {openError.message}{' '}
+        <button type="button" className="link-btn" onClick={() => setOpenError(undefined)}>Скрыть</button></div>}
       <div className="wpanel-head" role="tablist" aria-label="Раздел панели" onKeyDown={(e) => {
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return

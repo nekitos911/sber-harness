@@ -286,7 +286,7 @@ try {
   await evaluate(composer + '.focus()');
   await evaluate(composer + '.select()');
   await call('Input.insertText', { text: '/' });
-  await until('Composer suggestions open', () => evaluate('!!document.querySelector(\'\x5brole=listbox\x5d\x5baria-label="Команды"\x5d\')'));
+  await until('Composer suggestions open', () => evaluate(`!!document.querySelector('[role=listbox][aria-label="Команды и навыки"] [role=option]')`));
   await evaluate(composer + '.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }))');
   assert.equal(await evaluate(composer + '.value'), '/', 'IME Enter must not select a suggestion');
 

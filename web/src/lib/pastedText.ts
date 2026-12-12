@@ -1,4 +1,4 @@
-import { tryApi, qs } from '../api'
+import { api, tryApi, qs } from '../api'
 
 const TAG = /\[Вставленный текст №(\d+)\]/g
 const WIRE = /\[\[harness-paste:([\w-]+):([a-f0-9-]{36}):([a-f0-9]{64})\]\]/g
@@ -45,8 +45,10 @@ export async function uploadPaste(owner: string, clip: DraftPaste): Promise<Past
   return result ? { owner, id: clip.id, sha: result.sha } : undefined
 }
 
+const pasteUrl = (ref: PasteRef) => `/sessions/${encodeURIComponent(ref.owner)}/clipboard/${encodeURIComponent(ref.id)}${qs({ sha: ref.sha })}`
+
 export function pasteFile(ref: PasteRef) {
-  return tryApi<{ path: string; text: string }>('GET', `/sessions/${encodeURIComponent(ref.owner)}/clipboard/${encodeURIComponent(ref.id)}${qs({ sha: ref.sha })}`)
+  return tryApi<{ path: string; text: string }>('GET', pasteUrl(ref))
 }
 
 export function encodePasteDraft(text: string, uploaded: Map<string, PasteRef>) {
@@ -60,8 +62,9 @@ export async function restorePasteDraft(owner: string, wire: string) {
   const files = new Map<string, DraftPaste>()
   for (const [token, source, id, sha] of wire.matchAll(WIRE)) {
     if (files.has(token)) continue
-    const file = await pasteFile({ owner: source, id, sha })
-    if (!file) return undefined
+    // The queue reports failure in place and keeps the original message.
+    const file = await api<{ text: string }>('GET', pasteUrl({ owner: source, id, sha })).catch(() => undefined)
+    if (typeof file?.text !== 'string') return undefined
     files.set(token, { id: source === owner ? id : crypto.randomUUID(), text: file.text })
   }
   const saved = drafts(owner)

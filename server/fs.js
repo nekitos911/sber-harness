@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { git } from './git.js';
+import { accessError, isSharingViolation } from './access-errors.js';
 
 export const MAX_TEXT = 2 * 1024 * 1024;
 const SKIP = new Set(['.git', 'node_modules']);
@@ -18,9 +19,14 @@ const fileConflict = () => {
 
 /** Resolves `rel` inside `cwd`; also checks the real path so symlinks cannot escape. */
 export function resolveInside(cwd, rel = '') {
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !fs.existsSync(cwd)) fail(400, 'cwd должен быть существующей абсолютной папкой');
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) fail(400, 'cwd должен быть существующей абсолютной папкой');
   if (typeof rel !== 'string') fail(400, 'path: нужна строка');
-  const root = fs.realpathSync(cwd);
+  let root;
+  try { root = fs.realpathSync(cwd); }
+  catch (error) {
+    if (accessError(error) || isSharingViolation(error)) throw Object.assign(error, { status: 400 });
+    fail(400, 'cwd должен быть существующей абсолютной папкой');
+  }
   const abs = path.resolve(root, rel);
   if (!insidePath(root, abs)) fail(400, 'путь выходит за пределы папки');
   // the real path of the deepest existing ancestor + the parts still missing: a junction/symlink anywhere above is seen
@@ -30,7 +36,8 @@ export function resolveInside(cwd, rel = '') {
     try {
       real = path.join(fs.realpathSync(real), ...missing);
       break;
-    } catch {
+    } catch (e) {
+      if (accessError(e) || isSharingViolation(e)) throw e;
       const up = path.dirname(real);
       if (up === real) break;
       missing.unshift(path.basename(real));
@@ -49,7 +56,7 @@ export function list(cwd, rel = '') {
   try {
     entries = fs.readdirSync(abs, { withFileTypes: true });
   } catch (e) {
-    fail(e.code === 'ENOENT' ? 404 : 400, e.message);
+    throw Object.assign(e, { status: e.code === 'ENOENT' ? 404 : 400 });
   }
   return entries
     .filter((e) => !SKIP.has(e.name))
@@ -106,7 +113,7 @@ export function writeFile(cwd, rel, content, version) {
     try {
       current = readFile(cwd, rel);
     } catch (e) {
-      if (e.status === 404 || e.status === 400) fileConflict();
+      if (!accessError(e) && !isSharingViolation(e) && (e.status === 404 || e.status === 400)) fileConflict();
       throw e;
     }
     if (current.version !== version) fileConflict();
@@ -119,6 +126,7 @@ export function writeFile(cwd, rel, content, version) {
 // ---- @-mention search ----
 
 const SEARCH_TTL_MS = 10000;
+const SEARCH_LIMIT = 100;
 const WALK_CAP = 50000;
 const fileCache = new Map();
 
@@ -130,7 +138,10 @@ async function walk(root) {
   for (let cursor = 0; cursor < dirs.length && files.length < WALK_CAP; ) {
     const batch = dirs.slice(cursor, cursor + 4);
     const lists = await Promise.all(batch.map(rel =>
-      fs.promises.readdir(path.join(root, rel), { withFileTypes: true }).catch(() => [])));
+      fs.promises.readdir(path.join(root, rel), { withFileTypes: true }).catch(e => {
+        if (!rel && (accessError(e) || isSharingViolation(e))) throw e;
+        return [];
+      })));
     for (const [i, entries] of lists.entries()) {
       const rel = batch[i];
       for (const entry of entries) {
@@ -150,7 +161,8 @@ async function listWorkspace(cwd) {
   try {
     const { stdout } = await git(cwd, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
     return [...new Set(stdout.split('\0').filter(Boolean))];
-  } catch {
+  } catch (e) {
+    if (accessError(e) || isSharingViolation(e)) throw e;
     return walk(cwd);
   }
 }
@@ -158,12 +170,12 @@ async function listWorkspace(cwd) {
 /** Share concurrent lookups while typing and bound memory across worktrees. */
 function workspaceFiles(cwd) {
   const hit = fileCache.get(cwd);
-  if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.files;
-  const files = listWorkspace(cwd);
+  if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit;
+  const entry = { at: Date.now(), files: listWorkspace(cwd) };
   fileCache.delete(cwd);
   if (fileCache.size >= 16) fileCache.delete(fileCache.keys().next().value);
-  fileCache.set(cwd, { at: Date.now(), files });
-  return files;
+  fileCache.set(cwd, entry);
+  return entry;
 }
 
 /** Subsequence match of q in text (both lower case): null or a score favouring consecutive and word-start hits. */
@@ -183,30 +195,67 @@ function subsequence(text, q) {
   return score;
 }
 
+const normalizeQuery = query => query.toLowerCase().replace(/\s+/g, '');
+
 /** Fuzzy score of `query` in a path (null = no match): the better of a whole-path match and a file-name-only match. */
 export function fuzzyScore(file, query) {
-  const p = file.toLowerCase();
-  const q = query.toLowerCase().replace(/\s+/g, '');
+  return scorePath(file.toLowerCase(), normalizeQuery(query));
+}
+
+function scorePath(p, q) {
   if (!q) return 0;
-  const base = p.slice(p.lastIndexOf('/') + 1);
   const whole = subsequence(p, q);
   if (whole === null) return null;
-  const inBase = subsequence(base, q);
+  const base = p.slice(p.lastIndexOf('/') + 1);
+  const inBase = base === p ? whole : subsequence(base, q);
   const best = Math.max(whole, inBase === null ? -Infinity : inBase + 10 + (base.includes(q) ? 20 : 0));
   return Math.round((best - p.length * 0.01) * 100) / 100;
 }
 
+function precedes(p, score, other, q) {
+  if (!q) return p < other.path;
+  if (score !== other.score) return score > other.score;
+  if (p.length !== other.path.length) return p.length < other.path.length;
+  return p.localeCompare(other.path) < 0;
+}
+
+// Keep at most the requested prefix, inserting after equal items just like a stable sort.
+function bestFiles(files, q, n, lower) {
+  const hits = [];
+  // For the alphabetical prefix start from the smaller end. Scored ties must keep the original order.
+  const backwards = !q && files[0] > files.at(-1);
+  for (let i = 0; i < files.length; i++) {
+    const p = files[backwards ? files.length - 1 - i : i];
+    const score = q ? scorePath(lower[i], q) : 0;
+    if (score === null || (hits.length === n && !precedes(p, score, hits[n - 1], q))) continue;
+    let low = 0, high = hits.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (precedes(p, score, hits[mid], q)) high = mid;
+      else low = mid + 1;
+    }
+    if (hits.length === n) hits.pop();
+    hits.splice(low, 0, { path: p, score });
+  }
+  return hits;
+}
+
 export async function searchFiles(cwd, query = '', limit = 30) {
   resolveInside(cwd, '');
-  const n = Math.min(Math.max(Number(limit) || 30, 1), 100);
-  const files = await workspaceFiles(path.resolve(cwd));
-  if (!query.trim()) return files.slice().sort().slice(0, n).map((p) => ({ path: p, score: 0 }));
-  const hits = [];
-  for (const p of files) {
-    const score = fuzzyScore(p, query);
-    if (score !== null) hits.push({ path: p, score });
+  const n = Math.trunc(Math.min(Math.max(Number(limit) || 30, 1), SEARCH_LIMIT));
+  const entry = workspaceFiles(path.resolve(cwd));
+  const files = await entry.files;
+  const q = normalizeQuery(query);
+  if (!q) {
+    entry.first ??= bestFiles(files, '', SEARCH_LIMIT);
+    return entry.first.slice(0, n).map(hit => ({ ...hit }));
   }
-  return hits.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path)).slice(0, n);
+  // Retain folded paths for only the last searched workspace, with the same expiry as its list.
+  if (!entry.lower) {
+    for (const other of fileCache.values()) other.lower = undefined;
+    entry.lower = files.map(p => p.toLowerCase());
+  }
+  return bestFiles(files, q, n, entry.lower);
 }
 
 // ---- folder browser (GET /api/fs/dirs): any folder on the machine, directories only ----
@@ -231,7 +280,7 @@ export async function listDirs(dir, { hidden = false } = {}) {
   try {
     entries = await fs.promises.readdir(p, { withFileTypes: true });
   } catch (e) {
-    throw Object.assign(new Error(`не удалось открыть ${p}: ${e.code || e.message}`), { status: e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 404 : 400 });
+    throw Object.assign(new Error(`не удалось открыть ${p}: ${e.code || e.message}`, { cause: e }), { status: e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 404 : 400 });
   }
   const parent = path.dirname(p);
   return {
@@ -246,25 +295,28 @@ export async function listDirs(dir, { hidden = false } = {}) {
 }
 
 // ---- images for chat thumbnails (GET /api/fs/raw) ----
-const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.svg': 'image/svg+xml' };
 export const RAW_MAX = 10 * 1024 * 1024;
 
 /** An image inside one of `bases` (the session cwd, then its includeDirs); same guard as every fs route. */
 export function rawImage(bases, rel) {
   if (typeof rel !== 'string' || !rel) fail(400, 'нужен путь (path)');
-  const type = IMAGE_TYPES[path.extname(rel).toLowerCase()] || fail(400, 'отдаются только картинки png, jpg, jpeg, gif, webp и svg');
+  const type = IMAGE_TYPES[path.extname(rel).toLowerCase()] || fail(400, 'отдаются только картинки png, jpg, jpeg, gif, webp, bmp и svg');
   let abs = null;
   for (const base of bases) {
     try {
       abs = resolveInside(base, rel).abs;
       break;
-    } catch {}
+    } catch (e) {
+      if (accessError(e) || isSharingViolation(e)) throw Object.assign(e, { status: 400 });
+    }
   }
   if (!abs) fail(400, 'путь вне папки сессии и её дополнительных папок');
   let st;
   try {
     st = fs.statSync(abs);
-  } catch {
+  } catch (e) {
+    if (accessError(e) || isSharingViolation(e)) throw Object.assign(e, { status: 404 });
     fail(404, `не найдено: ${rel}`);
   }
   if (!st.isFile()) fail(404, `не файл: ${rel}`);

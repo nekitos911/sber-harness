@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discoverShells, shellProfiles } from '../server/shell-profiles.js';
-import { createTerminals } from '../server/session-terminals.js';
-import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
+import { createTerminals, loadPty } from '../server/session-terminals.js';
+import { startTestServer, tmpDir, rmrf, waitFor, gitIn, makeRepo } from './helpers.js';
 
 test('profile discovery: portable Git from PATH, no WSL bash, absolute POSIX paths only', () => {
   const bin = 'D:\\Мои программы\\Git portable\\cmd';
@@ -47,6 +47,94 @@ test('a missing saved profile never falls back to the default shell on automatic
   assert.equal(session.status, 'exited');
   assert.equal(session.pid, null);
   assert.match(log, /shellProfile/);
+});
+
+test('Windows PowerShell and pwsh use the existing UTF-8 start arguments', () => {
+  const shells = discoverShells('win32', { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Programs' },
+    file => /\\(powershell|pwsh)\.exe$/i.test(file));
+  assert.deepEqual(shells.map(p => p.id), ['powershell', 'pwsh']);
+  assert.deepEqual(shells[1].args, shells[0].args);
+  assert.match(shells[1].args.join(' '), /InputEncoding=.*OutputEncoding=.*UTF8/);
+});
+
+test('terminal defaults are patched per workspace and apply only to new plain terminals', async t => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'repo'));
+  const linked = path.join(root, 'linked');
+  gitIn(repo, 'worktree', 'add', '-qb', 'linked-test', linked);
+  const nested = path.join(linked, 'nested');
+  const folder = path.join(root, 'notes');
+  fs.mkdirSync(nested);
+  fs.mkdirSync(folder);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] }, shell: { command: process.execPath, args: ['--version'] } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const launched = [];
+  t.mock.method(await loadPty(), 'spawn', (file, args) => {
+    launched.push({ file, args });
+    const exits = [];
+    return { onData() {}, onExit(fn) { exits.push(fn); }, kill() { for (const fn of exits) fn({ exitCode: 0 }); }, write() {} };
+  });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const settings = async () => (await h.api('GET', '/api/settings')).body.terminal;
+  const save = terminal => h.api('PUT', '/api/settings', { terminal });
+  const create = (cwd, options) => h.api('POST', '/api/sessions', { kind: 'terminal', cwd, ...options });
+  const { workspaces } = await state();
+  const project = workspaces.find(w => w.path === repo);
+  const shared = workspaces.find(w => w.kind === 'root');
+  const plain = (await h.api('POST', '/api/workspaces', { path: folder })).body;
+  const [global, local] = discoverShells();
+  assert.ok(global && local);
+  assert.deepEqual(await settings(), { defaultProfile: null, byWorkspace: {} });
+  const legacy = (await create(repo)).body;
+  assert.deepEqual(launched.at(-1), { file: process.execPath, args: ['--version'] });
+  assert.equal((await save({ defaultProfile: global.id })).status, 200);
+  assert.equal((await save({ byWorkspace: { [project.id]: local.id } })).status, 200);
+  assert.equal((await save({ byWorkspace: { [plain.id]: local.id } })).status, 200);
+  const expected = { defaultProfile: global.id, byWorkspace: { [project.id]: local.id, [plain.id]: local.id } };
+  assert.deepEqual(await settings(), expected);
+  for (const patch of [null, [], { command: 'custom' }, { defaultProfile: process.execPath },
+    { defaultProfile: '__proto__' }, { byWorkspace: null }, { byWorkspace: { unknown: null } },
+    { byWorkspace: { [shared.id]: local.id } }, { byWorkspace: { [project.id]: {} } },
+    { defaultProfile: null, byWorkspace: { [plain.id]: 'missing' } }]) {
+    assert.equal((await save(patch)).status, 400, JSON.stringify(patch));
+  }
+  assert.deepEqual(await settings(), expected);
+  assert.equal((await create(root)).body.shellProfile, global.id);
+  assert.equal((await create(folder)).body.shellProfile, local.id);
+  const pinned = (await create(nested, { workspaceId: shared.id })).body;
+  assert.deepEqual([pinned.workspaceId, pinned.worktreePath, pinned.shellProfile], [project.id, linked, local.id]);
+  assert.deepEqual(launched.at(-1), { file: local.command, args: local.args });
+  assert.equal((await create(repo, { shellProfile: global.id })).body.shellProfile, global.id);
+  const agent = (await create(repo, { agent: 'mock' })).body;
+  assert.equal(agent.shellProfile, undefined);
+  assert.equal(launched.at(-1).file, process.execPath);
+  assert.equal((await save({ byWorkspace: { [project.id]: null } })).status, 200);
+  assert.deepEqual(await settings(), { defaultProfile: global.id, byWorkspace: { [plain.id]: local.id } });
+  assert.equal((await create(linked)).body.shellProfile, global.id);
+  assert.equal((await h.api('POST', '/api/sessions/' + pinned.id + '/restart', {})).status, 200);
+  assert.equal(launched.at(-1).file, local.command);
+  assert.equal((await h.api('POST', '/api/sessions/' + legacy.id + '/restart', {})).status, 200);
+  assert.equal(launched.at(-1).file, process.execPath);
+  const count = launched.length;
+  const access = fs.accessSync;
+  const unavailable = t.mock.method(fs, 'accessSync', (file, ...args) => {
+    if (path.basename(file).toLowerCase() === path.basename(global.command).toLowerCase()) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+    return access(file, ...args);
+  });
+  try {
+    const denied = await create(repo);
+    assert.equal(denied.status, 400);
+    assert.match(denied.body.error, /сбросьте/);
+    assert.equal(launched.length, count);
+    assert.equal((await settings()).defaultProfile, global.id);
+    assert.equal((await save({ defaultProfile: null })).status, 200);
+  } finally { unavailable.mock.restore(); }
+  assert.equal((await create(repo)).body.shellProfile, undefined);
+  assert.equal(launched.at(-1).file, process.execPath);
+  h.srv.flush();
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).prefs.terminal,
+    { defaultProfile: null, byWorkspace: { [plain.id]: local.id } });
+  assert.equal(fs.existsSync(h.srv.config.localConfigFile), false);
 });
 
 for (const { id, label } of shellProfiles()) {

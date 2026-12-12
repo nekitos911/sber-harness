@@ -81,6 +81,7 @@ test('observational fallback requires fresh evidence from the assigned target ve
   await delivery.start(task, owner, [evidence], {});
   await waitFor(() => row()?.verifier?.worker);
   await assert.rejects(delivery.canMarkDone(task), { status: 409 });
+  await assert.rejects(delivery.canPush(task, tree, row().branch, row().head), { status: 409 });
   const first = row().verifier.id;
   await assert.rejects(delivery.verify({ ...verifier, id: 'foreign' }, { id: first, outcome: 'passed', items: [] }), { status: 409 });
   assert.equal((await delivery.verify(verifier, { id: first, outcome: 'passed', items: [{ id: 'behavior', evidence: ['invented'] }] })).outcome, 'failed');
@@ -98,6 +99,12 @@ test('observational fallback requires fresh evidence from the assigned target ve
   assert.equal((await delivery.verify(verifier, { id: second, outcome: 'passed', items: [{ id: 'behavior', evidence: ['real-read'] }] })).outcome, 'passed');
   await waitFor(() => completions === 1);
   await delivery.canMarkDone(task);
+  await delivery.canPush(task, tree, row().branch, row().head);
+  await assert.rejects(delivery.canPush(task, tree, row().branch, evidence.head), { status: 409 });
+  const saved = structuredClone(task);
+  fs.appendFileSync(path.join(cwd, 'README.md'), 'new changes');
+  await assert.rejects(delivery.canPush(task, tree, row().branch, row().head, true), { status: 409 });
+  assert.deepEqual(task, saved, 'inspection must not invalidate the accepted task or mutate a check');
   assert.equal(portCount, 1);
 });
 

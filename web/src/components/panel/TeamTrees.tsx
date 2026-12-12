@@ -111,5 +111,5 @@ function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { r
 function WorkerLink({ worker }: { worker: Session }) {
   const plan = useStore(st => workerPlan(worker, st.sessions))
   const name = workerName(worker, plan)
-  return <button className="link-btn" type="button" title={name.details} onClick={() => openSession(worker.id)}>{name.primary}</button>
+  return <button className="link-btn" type="button" data-tip={name.details} onClick={() => openSession(worker.id)}>{name.primary}</button>
 }

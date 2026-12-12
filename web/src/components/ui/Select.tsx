@@ -11,6 +11,7 @@ export interface Option<T extends string = string> {
   hint?: ReactNode
   disabled?: boolean
   icon?: ReactNode
+  tone?: 'access'
 }
 
 interface Props<T extends string> {
@@ -111,6 +112,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
         type="button"
         className={`select-trigger select-${size} ${className ?? ''}`}
         data-mono={mono || undefined}
+        data-tone={sel?.tone}
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -166,6 +168,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
               aria-disabled={o.disabled || undefined}
               className="option"
               data-value={o.value}
+              data-tone={o.tone}
               data-active={i === nav.active || undefined}
               onPointerMove={(event) => {
                 if (o.disabled || event.pointerType === 'touch') return

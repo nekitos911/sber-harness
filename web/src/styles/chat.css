@@ -26,6 +26,11 @@
   .chat-session-head { gap: 4px; padding-inline: 5px; }
   .chat-head-state { display: none; }
 }
+@container chat (max-width: 340px) {
+  .chat-session-head { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; }
+  .chat-identity { grid-column: 1 / -1; }
+  .chat-context { justify-content: flex-start; }
+}
 .chat-context > .muted { margin-right: 4px; }
 .chat-workflow-stage { font-weight: 500; color: var(--ink-2); }
 .chat-context .chat-task { max-width: 18ch; min-width: 0; }
@@ -233,6 +238,7 @@
 .chat-activity-slot { min-height: 24px; }
 .chat-current-activity { min-height: 24px; animation: none; }
 .chat-current-activity > svg { flex: none; }
+.chat-current-activity .activity-unverified { overflow-wrap: anywhere; }
 .chat-current-activity .chat-quiet { margin-inline-start: auto; font-size: var(--fs-sm); }
 .chat-turn-elapsed { min-inline-size: 7ch; flex: none; margin-inline-start: auto; text-align: end; white-space: nowrap; }
 .chat-quiet + .chat-turn-elapsed { margin-inline-start: 0; }
@@ -273,16 +279,35 @@
 }
 
 /* Current activity sits above the composer without reserving room for a list. */
-.chat-activity { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 8px; }
+.chat-activity { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 8px; }
 .chat-activity-toggle { color: var(--ink-2); min-height: 28px; height: auto; max-width: 100%; flex-wrap: wrap; }
 .chat-activity-live { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--lamp-run); }
 .chat-activity-counts { color: var(--ink-3); font-weight: 400; min-width: 0; max-width: 42ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .chat-activity-toggle[aria-expanded="true"] { background: var(--deck-2); color: var(--ink); }
-.chat-activity-toggle .chat-activity-chevron { width: 11px; height: 11px; color: var(--ink-3); }
+.chat-activity-toggle .chat-activity-chevron { width: 14px; height: 14px; flex: none; color: var(--ink-2); }
+.chat-activity-toggle[aria-expanded="true"] .chat-activity-chevron { transform: rotate(180deg); }
+.activity-summary { padding: 6px 8px; border-bottom: 1px solid var(--rule); color: var(--ink-2); }
+.chat-activity[data-plan] { gap: 4px; }
+.chat-activity[data-plan] .chat-activity-toggle {
+  gap: 5px; flex-wrap: nowrap; white-space: nowrap; font-weight: 400;
+  color: var(--ink-2); font-variant-numeric: tabular-nums;
+}
+.chat-activity-toggle[data-alert="ask"] { --notice: var(--lamp-ask); }
+.chat-activity-toggle[data-alert="error"] { --notice: var(--lamp-fail); }
+.chat-activity-toggle[data-alert="unknown"] { --notice: var(--lamp-run); }
+.chat-activity .chat-activity-toggle > svg:first-child { color: var(--notice, var(--ink-3)); }
+@container chat (max-width: 440px) {
+  .chat-activity[data-plan] { gap: 2px; }
+  .chat-activity[data-plan] .chat-activity-toggle { gap: 3px; padding-inline: 3px; }
+  .chat-activity[data-plan] .chat-activity-toggle > svg:first-child { display: none; }
+  .chat-activity[data-plan] .chat-activity-chevron { color: var(--notice, var(--ink-2)); }
+}
 
 .chat-activity-pop { width: min(440px, calc(100vw - 16px)); padding: 4px; font-size: var(--fs-sm); overscroll-behavior: contain; }
 .chat-activity-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; max-height: min(268px, var(--list-room, 50vh)); overflow: auto; overscroll-behavior: contain; margin: 0; padding: 0; list-style: none; }
 .chat-activity-row { min-height: 52px; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.chat-activity-row .icon-btn[aria-disabled="true"] { color: var(--ink-4); cursor: not-allowed; background: none; }
+.chat-activity-row .icon-btn .lucide-square { width: 10px; height: 10px; fill: currentColor; }
 .chat-activity-depth-1 { padding-left: 10px; }
 .chat-activity-depth-2 { padding-left: 20px; }
 .chat-activity-depth-3 { padding-left: 30px; }
@@ -336,6 +361,15 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .composer-input::placeholder { color: var(--ink-3); opacity: 1; }
 .composer-bar { display: flex; align-items: center; gap: 6px; min-height: 28px; margin-left: -6px; min-width: 0; }
 .composer-bar > * { min-width: 0; } /* a long model name gives way; the send button never leaves */
+@container chat (max-width: 340px) {
+  .chat .composer-bar { gap: 2px; }
+  .chat .model-chip { gap: 2px; padding-inline: 2px; }
+}
+@container chat (max-width: 280px) {
+  .chat .composer-bar { flex-wrap: wrap; }
+  .chat .composer-bar > .grow { flex-basis: 100%; }
+  .chat .model-chip { flex: 1; }
+}
 
 
 .composer-send, .composer-stop {
@@ -365,6 +399,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-meta .chat-branch-picker, .chat-meta .chat-location-button { background: transparent; text-align: start; cursor: pointer; }
 .chat-meta .chat-location-button:hover { color: var(--ink); }
 .chat-meta .chat-branch-picker:hover { color: var(--ink); }
+.chat-meta > .chat-base { flex-shrink: 0; max-width: 32%; }
+.chat-meta > .chat-base:focus-visible { outline-offset: -2px; }
 .chat-meta svg { display: inline-block; width: 1em; height: 1em; margin-inline-end: 4px; vertical-align: -0.12em; }
 .picker-tree-origin { padding: 8px 12px; border-bottom: 1px solid var(--rule); font-size: var(--fs-sm); color: var(--ink-2); overflow-wrap: anywhere; }
 .chat-tech-info { width: min(390px, calc(100vw - 24px)); padding: 12px; }
@@ -525,10 +561,13 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .msg-atts .thumb { position: relative; }
 .thumb-wait { display: block; width: 100%; height: 100%; background: var(--deck-2); }
-.lightbox { max-width: min(92vw, 1400px); max-height: 92vh; padding: 8px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--ground); cursor: zoom-out; }
+.att-menu-point { position: fixed; width: 0; height: 0; pointer-events: none; }
+.thumb-error { font-size: var(--fs-xs); color: var(--ink-3); line-height: 1.15; }
+.lightbox { max-width: calc(100vw - 32px); max-height: calc(100dvh - 32px); min-width: min(340px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--rule); border-radius: var(--r-3); background: var(--ground); color: var(--ink); }
 .lightbox::backdrop { background: rgba(0, 0, 0, 0.7); }
-.lightbox img { display: block; max-width: 100%; max-height: calc(92vh - 48px); margin: 0 auto; }
-.lightbox-name { display: block; margin-top: 6px; font-size: 11px; color: var(--ink-3); text-align: center; overflow-wrap: anywhere; }
+.lightbox-view { max-height: calc(100dvh - 84px); overflow: auto; overscroll-behavior: contain; }
+.lightbox-view img { display: block; max-width: 100%; max-height: calc(100dvh - 84px); margin: 0 auto; cursor: zoom-in; }
+.lightbox-view[data-zoom] img { max-width: none; max-height: none; cursor: zoom-out; }
 
 /* Attention: the agent asks (violet) or wants a permission (amber); answered ones fold to one line. */
 .perm-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 12px; border: 1px solid var(--rule); border-left: 3px solid var(--lamp-ask); border-radius: var(--r-2); background: color-mix(in srgb, var(--lamp-ask) 7%, var(--deck)); }
@@ -853,7 +892,11 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .file-chip button:hover { background: var(--deck-3, var(--rule)); color: var(--ink); }
 .file-chip-open { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .file-chip-dir { border-left: 1px solid var(--rule) !important; padding: 0 5px !important; }
-.lightbox-actions { display: flex; justify-content: center; gap: 6px; margin-top: 6px; cursor: default; }
+.lightbox-actions { display: flex; align-items: center; gap: 4px; padding: 8px 10px 8px 14px; border-top: 1px solid var(--rule); background: var(--deck); }
+.lightbox-actions .ellipsis { flex: 1; font-size: var(--fs-md); }
+.att[data-img] .att-open { cursor: zoom-in; }
+.att[data-img] .att-open:focus-visible { outline-offset: -2px; }
+.file-chip .att-name { min-width: 0; }
 /* «[Изображение №1]» in the input: where the attachment belongs in the text */
 .composer-mirror mark.att-ref { background: var(--deck-3, var(--rule)); box-shadow: 0 0 0 1px var(--rule-strong); }
 .att-open { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 100%; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }

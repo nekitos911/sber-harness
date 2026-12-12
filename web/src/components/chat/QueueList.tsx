@@ -1,15 +1,17 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronUp, CornerDownRight, GripVertical, Paperclip, Pencil, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronUp, Clipboard, CornerDownRight, FileText, GripVertical, Image, Pencil, Trash2 } from 'lucide-react'
 import { closestCorners, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import './QueueList.css'
 import { api, ApiError, errorText } from '../../api'
-import { setState, toast, useStore, upsertSession } from '../../store'
+import { openDialog, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { restorePasteDraft, showPastes } from '../../lib/pastedText'
+import { ChatAttachment } from './ChatAttachment'
+import { PastedTextChip } from './PastedTextChip'
 import type { Session, MessageReply } from '../../types'
 import { isContextCompacting } from './contextCompaction'
-import { splitAttachments } from '../../lib/attachments'
+import { isImagePath, splitAttachments } from '../../lib/attachments'
 import { deliveryCancelled, deliveryWaitLabel, readDelivery } from '../../lib/outbox'
 import { useCountdown, useElapsed } from '../../lib/live'
 import { admissionLabel } from '../../lib/admission'
@@ -19,6 +21,22 @@ type Queued = NonNullable<Session['queue']>[number] & {
   intent?: string; options?: unknown; modelRetryBatch?: unknown
 }
 type Move = (id: string, targetId: string) => void
+
+function AttachmentCounts({ paths, clips, open, toggle }: {
+  paths: string[]; clips: number; open: boolean; toggle: () => void
+}) {
+  const images = paths.filter(isImagePath).length
+  const files = paths.length - images
+  const counts = [images && `Изображений: ${images}`, files && `Файлов: ${files}`, clips && `Вставок: ${clips}`].filter(Boolean).join('. ')
+  return <button className="cq-files num" type="button" aria-expanded={open} onClick={toggle}
+    aria-label={`${open ? 'Скрыть' : 'Показать'} вложения. ${counts}`} data-tip={counts}
+    onKeyDown={e => { if (open && e.key === 'Escape') { e.stopPropagation(); toggle() } }}>
+    {images > 0 && <span><Image aria-hidden />{images}</span>}
+    {files > 0 && <span><FileText aria-hidden />{files}</span>}
+    {clips > 0 && <span><Clipboard aria-hidden />{clips}</span>}
+    {open ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+  </button>
+}
 
 // Границы повторяются на сервере. Через ответ, команду или другой режим доставки не переносим.
 function queueGroups(session: Session, queue: Queued[]) {
@@ -109,17 +127,20 @@ export function QueueList({ session, restore }: { session: Session; restore: (bo
 }
 
 function QueueContents({ session, restore }: { session: Session; restore: (body: string, reply?: MessageReply) => void }) {
+  const sendOne = useFeature('queue-send-one')
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const queue = session.queue ?? []
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
+  const [attachments, setAttachments] = useState<string | null>(null)
   const [compressionOpen, setCompressionOpen] = useState<number | null>(null)
   const saving = useRef(false)
   const [moving, setMoving] = useState(false)
   const [announcement, setAnnouncement] = useState('')
   const resuming = useRef(false)
   const [resumingUi, setResumingUi] = useState(false)
-  const [feedback, setFeedback] = useState('')
+  const [feedback, report] = useState<{ text: string; tone: 'error' | 'info' }>()
+  const setFeedback = (text: string, tone: 'error' | 'info' = 'error') => report(text ? { text, tone } : undefined)
   const cancelling = useRef(new Set<string>())
   const oldest = queue.reduce((at, item) => Math.min(at, item.at), Infinity)
   const age = useElapsed(oldest, Number.isFinite(oldest))
@@ -159,16 +180,16 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
   const waitLabel = wait === 'admission' ? admissionLabel(reason, session.acpConnection?.waitReason) :
     deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
   const resume = async (interrupt = false, targetId?: string) => {
-    if (resuming.current || saving.current) return
+    if (resuming.current || saving.current || cancelling.current.size) return
     resuming.current = true
     setResumingUi(true)
     setFeedback('')
     try {
       const current = await api<Session>('POST', `/sessions/${session.id}/queue/send`,
-        { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
-      if (!current?.id) throw new Error('Состояние очереди не подтверждено.')
-      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
-      setFeedback(interrupt ? 'Запрос прерывания принят.' : 'Запрос возобновления принят.')
+        { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount ?? 0 } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
+      if (current?.id !== session.id) throw new Error('Состояние очереди не подтверждено.')
+      setState(st => st.sessions.find(s => s.id === session.id)?.queue === queue ? { sessions: upsertSession(st.sessions, current) } : {})
+      setFeedback(targetId ? 'Запрос на передачу сообщения принят.' : interrupt ? 'Запрос прерывания принят.' : 'Запрос возобновления принят.', 'info')
     } catch (e) {
       setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
     } finally { resuming.current = false; setResumingUi(false) }
@@ -181,7 +202,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
     try {
       const status = await api<{ mode: string; instanceId: string }>('GET', '/runtime/status')
       if (status.mode !== 'paused') {
-        setFeedback(status.mode === 'running' ? 'Запуски уже разрешены.' : 'Сервер завершает работу.')
+        setFeedback(status.mode === 'running' ? 'Запуски уже разрешены.' : 'Сервер завершает работу.', 'info')
         return
       }
       await api('POST', '/runtime/resume', { instanceId: status.instanceId })
@@ -189,7 +210,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
     finally { resuming.current = false; setResumingUi(false) }
   }
   const take = async (id: string) => {
-    if (saving.current || cancelling.current.has(id)) return false
+    if (saving.current || resuming.current || cancelling.current.has(id)) return false
     cancelling.current.add(id)
     const clientId = queue.find((item) => item.id === id)?.clientMessageId
     setFeedback('')
@@ -209,7 +230,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
   // «Изменить»: out of the queue, back into the input (after what is typed there) to fix and send again
   const edit = async (q: { id: string; text: string; displayText?: string; reply?: MessageReply }) => {
     const draft = q.displayText ? await restorePasteDraft(session.id, q.displayText) : q.text
-    if (draft === undefined) { toast('Не удалось вернуть вставленный текст в черновик. Сообщение осталось в очереди', 'error'); return }
+    if (draft === undefined) { setFeedback('Вставка недоступна. Сообщение осталось в очереди.'); return }
     if (!(await take(q.id))) return
     restore(draft, q.reply)
   }
@@ -223,7 +244,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
           В очереди{(!shown || queue.length > 1) && <span className="num">{queue.length}</span>}
           {shown ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
         </button>
-        {wait !== 'turn' && <span className="cq-reason ellipsis" role="status" title={waitLabel}>{waitLabel}</span>}
+        {wait !== 'turn' && <span className="cq-reason ellipsis" role="status" data-tip={waitLabel}>{waitLabel}</span>}
         {age >= 60 && <span className="cq-age num" data-tip="Самое раннее сообщение">{Math.floor(age / 60)} мин</span>}
         {wait === 'admission' && reason === 'paused' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resumeAll()}>Возобновить все запуски</button>}
         {wait === 'sandbox' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}
@@ -234,36 +255,52 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
             {canInterrupt ? 'Передать всю очередь' : 'Возобновить очередь'}
           </button>}
       </div>
-      {feedback && <p className="cq-feedback" role="status">{feedback}</p>}
+      {feedback && <p className="cq-feedback" role="status" data-feedback={feedback.tone}>{feedback.text}</p>}
       <span className="sr-only" role="status">{announcement}</span>
       {shown && <div className="cq-items" role="list" aria-busy={moving}>{queueGroups(session, queue).map(({ start, items }) => {
         const ids = items.map(q => q.id)
         const rows = items.map((q, offset) => {
           const index = start + offset
           const mine = q.from === 'user'
-          const item = mine ? splitAttachments(q.displayText ? showPastes(q.displayText).text : q.text) : null
-          const direct = mine && canInterrupt && q.deliveryMode === 'steer' && !q.cut
+          const pasted = mine && q.displayText ? showPastes(q.displayText) : null
+          const item = mine ? splitAttachments(pasted?.text ?? q.text) : null
+          const preview = pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
+          const expanded = attachments === q.id
+          const direct = mine && !q.cut && (canInterrupt || canResume) &&
+            (sendOne ? !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
+              !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
+              : canInterrupt && q.deliveryMode === 'steer')
           const now = direct || queue.length === 1 && (canResume || canInterrupt)
           const content = <>
             {queue.length > 1 && <span className="cq-index num">{index + 1}</span>}
             <div className="cq-body">
-              <span className="cq-text" data-tip={(item?.text ?? q.text).slice(0, 600)}>
-                {item ? item.text || 'Вложения' : agentLine(q.text, q.from)}
-              </span>
+              {(!item || preview) && <span className="cq-text" data-tip={(preview ?? q.text).slice(0, 600)} data-tip-trunc>
+                {item ? preview : agentLine(q.text, q.from)}
+              </span>}
               {q.cut && wait === 'turn' && <span className="cq-steer muted">После текущего действия</span>}
               {q.agentMessage?.priority === 'important' && <span className="cq-steer muted">Важное сообщение агента</span>}
             </div>
             <span className="cq-actions">
+              {item && (item.paths.length > 0 || !!pasted?.refs.length) && <AttachmentCounts
+                paths={item.paths} clips={pasted?.refs.length ?? 0} open={expanded}
+                toggle={() => setAttachments(expanded ? null : q.id)} />}
               {mine && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
               <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Убрать из очереди" onClick={() => void take(q.id).then(cancelled => {
                 if (cancelled) toast('Сообщение удалено из очереди', 'ok')
               })}><Trash2 /></button>
-              {!!item?.paths.length && <span className="cq-files" aria-label={'Вложений: ' + item.paths.length} data-tip={item.paths.join('\n')}><Paperclip />{item.paths.length}</span>}
-              {now && <button type="button" className="btn btn-ghost btn-sm" disabled={resumingUi}
-                aria-label={canResume ? 'Возобновить очередь' : 'Передать после текущего действия'}
-                data-tip={canResume ? 'Возобновить очередь' : 'Прервать ход после текущего действия и передать сообщение'}
-                onClick={() => void resume(canInterrupt, direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
+              {now && <button type="button" className="btn btn-ghost btn-sm" disabled={resumingUi || moving}
+                aria-label={`Отправить сейчас сообщение №${index + 1}`}
+                data-tip={canResume ? 'Отправить это сообщение сейчас' : 'Передать это сообщение после текущего действия'}
+                onClick={() => canInterrupt ? openDialog({
+                  kind: 'confirm', title: 'Отправить сообщение сейчас?',
+                  text: `После текущего действия агент может прервать ход и перейти к сообщению №${index + 1}. Остальные сообщения сохранят свой порядок.`,
+                  ok: 'Отправить сейчас', onConfirm: () => void resume(true, direct ? q.id : undefined),
+                }) : void resume(false, direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
             </span>
+            {item && expanded && <div className="cq-attachments" role="group" aria-label="Вложения сообщения">
+              {item.paths.map((path, i) => <ChatAttachment key={i + path} cwd={session.cwd} path={path} number={i + 1} message={item.text} />)}
+              {pasted?.refs.map((clip, i) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} number={pasted.refs.length > 1 ? i + 1 : undefined} />)}
+            </div>}
           </>
           return ids.length > 1
             ? <QueueRow key={q.id} id={q.id} index={index} ids={ids} move={move}>{content}</QueueRow>

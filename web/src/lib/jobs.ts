@@ -1,4 +1,4 @@
-import { ApiError, errorText } from '../api'
+import { ApiError, errorText, isSystemFailure } from '../api'
 import { getState, setState, toast, useStore } from '../store'
 
 const newId = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `job-${Date.now()}-${Math.random().toString(36).slice(2)}`)
@@ -78,7 +78,7 @@ export async function runAction<T>(key: string, label: string, fn: (jobId: strin
     })
   } catch (e) {
     const reason = errorText(e)
-    if (options.confirmOutcome && e instanceof ApiError && (e.responseLost || e.status >= 500)) unclear = reason
+    if (options.confirmOutcome && e instanceof ApiError && (e.responseLost || (e.status >= 500 && !isSystemFailure(e)))) unclear = reason
     const message = unclear === null ? reason : `${unknownText} ${reason}`
     if (options.onError) options.onError(message)
     else if (unclear === null && !(e instanceof ApiError && e.status === 401)) toast(message, 'error')

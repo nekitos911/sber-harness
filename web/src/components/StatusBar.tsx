@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ConnectionState } from './ConnectionState'
-import { ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
+import { Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
-import { openScreen, setState, useFeature, useStore } from '../store'
+import { openScreen, setState, useFeature, useStore, type KeepAwakeState } from '../store'
 import { runAction } from '../lib/jobs'
 import { Button, Popover } from './ui'
 import { WorkflowTools } from './WorkflowTools'
@@ -15,6 +15,62 @@ interface ServiceCheck { server: string | null; ok: boolean; missing: string[]; 
 
 const PURPOSE = { tasks: 'Трекер задач', pr: 'Пулл-реквесты' }
 const ROLES = ['tasks', 'pr'] as const
+
+const sleepOptions = [
+  ['always', 'Включено', 'Пока открыто окно Harness или приложение свёрнуто в трей'],
+  ['agent', 'Агент', 'Только пока работает хотя бы один агент'],
+  ['off', 'Выключено', 'Разрешить обычный режим сна системы'],
+] as const
+
+function KeepAwake() {
+  const desktop = useStore(s => s.desktop)
+  const [state, setStatus] = useState<KeepAwakeState>()
+  const [open, setOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const anchor = useRef<HTMLButtonElement>(null)
+  const checked = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (!desktop?.keepAwake) return
+    let live = true
+    const unsubscribe = desktop.onKeepAwake?.(setStatus)
+    desktop.keepAwake().then(s => { if (live) setStatus(s) }, () => { if (live) setError('Не удалось прочитать режим сна.') })
+    return () => { live = false; unsubscribe?.() }
+  }, [desktop])
+  if (!desktop?.keepAwake) return null
+  const choose = async (mode: KeepAwakeState['mode']) => {
+    if (saving) return
+    setSaving(true)
+    setError('')
+    try { setStatus(await desktop.keepAwake!(mode)) }
+    catch { setError('Не удалось сохранить режим сна. Проверьте доступ к папке данных Harness.') }
+    finally { setSaving(false) }
+  }
+  const warning = error || state?.warning
+  const mode = sleepOptions.find(([key]) => key === state?.mode)?.[1]
+  const status = warning ? 'Ошибка' : state?.active ? 'Активно' : state?.mode === 'agent' ? 'Ожидание' : ''
+  const title = 'Не давать компьютеру спать'
+  const detail = [mode, status].filter(Boolean).join(' · ')
+  return <>
+    <button ref={anchor} type="button" className="sb-mcp end sleep-trigger" data-active={state?.active || undefined}
+      aria-haspopup="dialog" aria-expanded={open} aria-label="Режим сна" aria-description={[title, detail].filter(Boolean).join(' · ')} data-bad={warning || undefined}
+      data-tip={open ? undefined : [title, detail].filter(Boolean).join(' · ')} onClick={() => setOpen(!open)}>
+      {warning ? <TriangleAlert size={14} aria-hidden /> : <Coffee size={14} aria-hidden />}<span>Режим сна</span>
+    </button>
+    <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} initialFocus={checked}
+      placement="top-end" label={title} className="sleep-pop">
+      <div className="sleep-head"><strong>{title}</strong><span role="status">{status || mode}</span></div>
+      {warning && <p role="alert" className="field-error">{warning}</p>}
+      <div role="radiogroup" aria-label="Режим сна" aria-busy={saving}>
+        {sleepOptions.map(([value, name, hint]) => <label key={value}>
+          <input type="radio" name="keep-awake" ref={value === state?.mode ? checked : undefined}
+            checked={value === state?.mode} value={value} onChange={() => void choose(value)} />
+          <span><strong>{name}</strong><small>{hint}</small></span>
+        </label>)}
+      </div>
+    </Popover>
+  </>
+}
 
 export function StatusBar() {
   const conn = useStore((s) => s.conn)
@@ -110,6 +166,7 @@ export function StatusBar() {
         <SlidersHorizontal size={13} aria-hidden /><span>Мастер настройки</span>
       </button>
       <WorkflowTools />
+      <KeepAwake />
       <ResourceMonitor />
       <TokenUsage />
       <button ref={mcpBtn} type="button" className="sb-mcp" data-bad={needsCheck || undefined}

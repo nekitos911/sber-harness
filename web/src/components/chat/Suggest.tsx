@@ -1,112 +1,172 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import { File, Slash } from 'lucide-react'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { File, FileCode, FileImage, FileJson, FileText, Package } from 'lucide-react'
 import { api, qs } from '../../api'
-import { useAgentMeta, useSettings } from '../../lib/agents'
+import { useAgentMeta } from '../../lib/agents'
 import { splitPath } from '../../lib/git'
 import { Popover } from '../ui'
-import { useFeature } from '../../store'
-import { tokenAt } from '../../lib/mention'
+import { useFeature, useStore } from '../../store'
+import { catalogEntries, mentionInsertion, tokenAt, type ComposerCatalog, type ComposerEntry } from '../../lib/mention'
+import { safeToolText } from '../../lib/toolRun'
 import { ATT_REF } from '../../lib/attachments'
 import { isPasteTag } from '../../lib/pastedText'
-import { useListNav } from '../ui/listNav'
+import { useActiveRow, useListNav } from '../ui/listNav'
+import './suggest.css'
 
-export const REQUEST_PLACEHOLDER = 'Задайте вопрос. @ — файлы, / — команды'
+export const REQUEST_PLACEHOLDER = 'Задайте вопрос. @ — файлы, / — команды, $ — навыки'
 
-interface Item { key: string; text: string; insert: string; node: ReactNode }
+interface Item { kind: '@' | '/' | '$'; name: string; node: ReactNode }
+const sourceLabel = { provider: 'Агент', project: 'Проект', profile: 'Профиль', user: 'Личные', plugin: 'Плагин' }
+const icons: [RegExp, typeof File][] = [
+  [/\.(?:png|jpe?g|gif|webp|svg|ico)$/i, FileImage],
+  [/\.(?:tsx?|jsx?|mjs|cjs|java|kt|py|go|rs|cs|sql|sh|ps1|css|html|vue)$/i, FileCode],
+  [/\.(?:jsonc?|ya?ml|toml|xml)$/i, FileJson],
+  [/\.(?:md|txt|adoc|rst)$/i, FileText],
+]
 
-/**
- * Inline suggestions for the composer: files for «@» (GET /api/fs/search, debounced), slash commands for a
- * leading «/» (seen in the agent's sessions + task presets). ↑↓ move, Enter/Tab insert, Esc closes.
- * Returns the popover and a keydown handler the textarea calls first.
- */
-export function useComposerSuggest({ input, text, caret, cwd, agentId, onInsert }: {
+function fileItem(path: string): Item {
+  const { dir, name } = splitPath(path)
+  const Icon = icons.find(([pattern]) => pattern.test(name))?.[1] ?? File
+  return { kind: '@', name: path, node: <>
+    <Icon aria-hidden />
+    <span className="suggest-file"><strong className="ellipsis">{name}</strong>
+      {dir && <span className="ellipsis muted">{dir}/</span>}</span>
+  </> }
+}
+
+function toolItem({ name, description, kind, source }: ComposerEntry & { kind: '/' | '$' }): Item {
+  const hint = typeof description === 'string' && safeToolText(description).replace(/https?:\/\/\S+/gi, '[ссылка]').replace(/\s+/g, ' ').trim().slice(0, 240)
+  return { kind, name, node: <>
+    {kind === '$' && <Package aria-hidden />}
+    <span className="option-main">
+      <span className="option-label mono">{kind}{name}</span>
+      {hint && <span className="option-hint">{hint}</span>}
+    </span>
+    {Object.hasOwn(sourceLabel, source) && <span className="suggest-source">{sourceLabel[source]}</span>}
+  </> }
+}
+
+type Results = { url: string; files?: { path: string }[]; catalog?: ComposerCatalog; error?: boolean }
+
+/** The active trigger owns the request. Command and skill searches filter the same scoped response locally. */
+export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId, onInsert }: {
   input: RefObject<HTMLTextAreaElement | null>
   text: string
   caret: number
   cwd: string
   agentId: string
+  sessionId?: string
   onInsert: (start: number, end: number, value: string) => void
 }) {
   const tok = tokenAt(text, caret)
   const [dismissed, setDismissed] = useState<string | null>(null)
-  const [matches, setMatches] = useState<{ cwd: string; query: string; files: { path: string }[] }>()
-  const meta = useAgentMeta(tok?.kind === '/' ? agentId : null)
-  const settings = useSettings()
-  const seq = useRef(0)
+  const [response, setResponse] = useState<Results>()
   const searchOn = useFeature('fs-search')
-
-  useEffect(() => {
-    const n = ++seq.current
-    if (tok?.kind !== '@' || !searchOn || !cwd) return
-    const abort = new AbortController()
-    const t = window.setTimeout(() => {
-      api<{ path: string }[]>('GET', `/fs/search${qs({ cwd, q: tok.query, limit: 30 })}`, undefined, { signal: abort.signal })
-        .then((r) => { if (n === seq.current) setMatches({ cwd, query: tok.query, files: Array.isArray(r) ? r : [] }) }, () => { if (n === seq.current) setMatches(undefined) })
-    }, 80)
-    return () => { window.clearTimeout(t); abort.abort() }
-  }, [tok?.kind, tok?.query, cwd, searchOn])
-
-  const items = useMemo<Item[]>(() => {
-    if (!tok) return []
-    if (tok.kind === '@') {
-      if (matches?.cwd !== cwd || matches.query !== tok.query) return []
-      return matches.files.map((f) => {
-        const { dir, name } = splitPath(f.path)
-        return {
-          key: f.path, text: f.path, insert: `@${f.path} `,
-          node: <><File aria-hidden /><span className="option-main"><span className="option-label"><strong>{name}</strong>{dir && <span className="muted"> {dir}</span>}</span></span></>,
-        }
-      })
-    }
-    const presets = (settings?.agents[agentId]?.taskPromptPresets ?? []).map((p) => p.split(/\s/)[0]).filter((p) => p.startsWith('/'))
-    const all = [...new Set([...presets, ...(meta?.seen?.slashCommands ?? []).map((c) => (c.startsWith('/') ? c : `/${c}`))])]
-    const q = tok.query.toLowerCase()
-    return all.filter((c) => c.slice(1).toLowerCase().includes(q)).slice(0, 30).map((c) => ({
-      key: c, text: c, insert: `${c} `,
-      node: <><Slash aria-hidden /><span className="option-main"><span className="option-label mono">{c.slice(1)}</span></span></>,
-    }))
-  }, [tok?.kind, tok?.query, cwd, matches, meta, settings, agentId])
-
-  const sig = tok ? `${tok.kind}${tok.start}` : null
+  const catalogOn = useFeature('composer-catalog')
+  const legacy = !catalogOn && tok?.kind === '/'
+  const meta = useAgentMeta(legacy ? agentId : null)
+  const presets = useStore(s => legacy ? s.settings?.agents[agentId]?.taskPromptPresets : undefined)
+  const files = tok?.kind === '@'
+  const scope = sessionId || cwd
+  const sig = tok ? JSON.stringify([tok.kind, tok.start, agentId, scope]) : null
+  const active = !!tok && dismissed !== sig
+  const url = !active ? '' : files
+    ? searchOn && cwd ? '/fs/search' + qs({ cwd, q: tok.query, limit: 50 }) : ''
+    : catalogOn && agentId ? '/agents/' + encodeURIComponent(agentId) + '/workflow-tools' +
+        qs({ composer: 1, sessionId, cwd: sessionId ? undefined : cwd || undefined }) : ''
   useEffect(() => { if (!sig) setDismissed(null) }, [sig])
-  const open = !!tok && items.length > 0 && dismissed !== sig
-  const pick = (i: number) => {
-    const it = items[i]
-    if (!it || !tok) return
-    onInsert(tok.start, caret, it.insert)
+  useEffect(() => {
+    setResponse(undefined)
+    if (!url) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await api<ComposerCatalog | { path: string }[]>('GET', url, undefined, { signal })
+        if (!signal.aborted) setResponse(Array.isArray(data) ? { url, files: data } : { url, catalog: data })
+      } catch {
+        if (!signal.aborted) setResponse({ url, error: true })
+      }
+    }, files ? 80 : 0)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [url, files])
+
+  const result = response?.url === url ? response : undefined
+  const items = useMemo<Item[]>(() => {
+    if (!tok || !active) return []
+    if (tok.kind === '@') {
+      return (result?.files ?? []).filter(f => typeof f?.path === 'string' && !!f.path && !/[\r\n\0]/.test(f.path)).map(f => fileItem(f.path))
+    }
+    if (legacy) {
+      const names = (presets ?? []).map(p => p.split(/\s/)[0]).filter(p => p.startsWith('/'))
+      const commands = [...names, ...(meta?.seen?.slashCommands ?? [])].map(name => ({ name: name.replace(/^\//, ''), source: 'provider' as const }))
+      return catalogEntries({ commands, skills: [] }, '/', tok.query).map(toolItem)
+    }
+    return result?.catalog ? catalogEntries(result.catalog, tok.kind, tok.query).map(toolItem) : []
+  }, [tok?.kind, tok?.query, active, result, legacy, meta, presets])
+
+  const id = useId()
+  const pending = !!url && !result
+  const open = active && (!!url || items.length > 0)
+  const pick = (index: number) => {
+    const item = items[index]
+    if (!item || !tok) return
+    const { start, end, value } = mentionInsertion(text, caret, { ...tok, kind: item.kind }, item.name)
+    onInsert(start, end, value)
   }
-  const nav = useListNav(items.map((i) => i.text), () => false, pick)
-  useEffect(() => { nav.setActive(0) }, [sig, items.length]) // the best match leads
+  const nav = useListNav(items.map(item => item.name), () => false, pick)
+  useLayoutEffect(() => { nav.setActive(0) }, [sig, tok?.query, nav.setActive])
+  useActiveRow(id, open ? nav.revealIndex : -1)
+  useLayoutEffect(() => {
+    const el = input.current
+    if (!el || !open) return
+    el.setAttribute('aria-controls', id)
+    if (nav.active >= 0) el.setAttribute('aria-activedescendant', id + '-' + nav.active)
+    return () => { el.removeAttribute('aria-controls'); el.removeAttribute('aria-activedescendant') }
+  }, [input, id, open, nav.active])
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (!open) return false
+    if (!open || e.nativeEvent.isComposing || e.keyCode === 229) return false
     if (e.key === 'Escape') { e.preventDefault(); setDismissed(sig); return true }
-    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); pick(nav.active); return true }
+    if (!items.length) {
+      if (pending && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); return true }
+      return false
+    }
+    if (!e.shiftKey && (e.key === 'Tab' || e.key === 'Enter')) { e.preventDefault(); pick(nav.active); return true }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { nav.onKeyDown(e, { typeahead: false }); return true }
     return false
   }
 
+  // Align with the entire composer, including the toolbar and the attachments.
+  const anchor = useMemo(() => ({
+    get current() { return input.current?.closest<HTMLElement>('.composer') ?? input.current },
+  }), [input])
   const popover = (
-    <Popover anchor={input} open={open} onClose={() => setDismissed(sig)} placement="top-start" role="presentation" initialFocus={input} className="suggest">
-      <div className="listbox" role="listbox" aria-label={tok?.kind === '@' ? 'Файлы' : 'Команды'}>
-        {items.map((it, i) => (
-          <div key={it.key} role="option" aria-selected={i === nav.active} className="option" data-active={i === nav.active || undefined}
-            onPointerMove={() => { if (nav.active !== i) nav.setActive(i) }} onPointerDown={(e) => e.preventDefault()} onClick={() => pick(i)}>
+    <Popover anchor={anchor} open={open} onClose={() => setDismissed(sig)} placement="top-start" preferAbove matchWidth="exact"
+      role="presentation" initialFocus={input} className="suggest">
+      <div id={id} className="listbox" role="listbox" data-tip-off aria-busy={pending}
+        aria-label={files ? 'Файлы' : tok?.kind === '$' ? 'Навыки' : 'Команды и навыки'}>
+        {!items.length && <div className="option-empty" role="status">{pending ? 'Поиск…' : result?.error
+          ? 'Не удалось загрузить список' : tok?.query ? 'Ничего не найдено'
+          : files ? 'В папке нет доступных файлов' : tok?.kind === '$' ? 'Нет доступных навыков' : 'Нет доступных команд и навыков'}</div>}
+        {items.map((it, i) => <Fragment key={it.kind + it.name}>
+          {tok?.kind === '/' && items[i - 1]?.kind !== it.kind &&
+            <div className="suggest-section" role="presentation">{it.kind === '/' ? 'Команды' : 'Навыки'}</div>}
+          <div id={id + '-' + i} role="option" aria-selected={i === nav.active} className="option" data-active={i === nav.active || undefined}
+            onPointerMove={() => nav.hover(i)} onPointerDown={(e) => e.preventDefault()} onClick={() => pick(i)}>
             {it.node}
           </div>
-        ))}
+        </Fragment>)}
       </div>
     </Popover>
   )
-  return { popover, onKeyDown }
+  return { popover, onKeyDown, open }
 }
-
 /** Behind the textarea: the same text with @path tokens drawn as chips (the sent message stays plain text). */
 export function MentionMirror({ text, scrollTop }: { text: string; scrollTop: number }) {
-  const parts = text.split(/(@[^\s@]+|\[(?:Изображение|Файл|Вставленный текст) №\d+\])/g)
+  const parts = text.split(/((?<!\S)@(?:"(?:[^"\\\n]|\\.)*"|[^\s@"]+)|\[(?:Изображение|Файл|Вставленный текст) №\d+\])/g)
   return (
     <div className="composer-mirror" aria-hidden style={{ transform: `translateY(${-scrollTop}px)` }}>
-      {parts.map((p, i) => (p.startsWith('@') && p.length > 1 ? <mark key={i}>{p}</mark> : (ATT_REF.test(p) || isPasteTag(p)) ? <mark key={i} className="att-ref">{p}</mark> : <span key={i}>{p}</span>))}
+      {parts.map((p, i) => (i % 2 && p.startsWith('@') ? <mark key={i}>{p}</mark> : (ATT_REF.test(p) || isPasteTag(p)) ? <mark key={i} className="att-ref">{p}</mark> : <span key={i}>{p}</span>))}
       {'​'}
     </div>
   )

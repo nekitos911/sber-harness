@@ -70,6 +70,23 @@ test('storage error rolls back order and publishes nothing', t => {
   assert.equal(events.length, 0);
 });
 
+test('выбор отдельного сообщения не обходит восстановление и откатывается при ошибке записи', t => {
+  const { s, sessions, events, store } = setup(t, [item('a'), item('b'), item('c')]);
+  const send = () => sessions.sendQueue(s.id, { targetId: 'b', expectedTurn: 7 });
+  const before = structuredClone(s.queue);
+  for (const [field, value] of [['acpRecovery', { state: 'required' }], ['interrupted', { reason: 'unknown_result' }],
+    ['startBlocked', 'reconciliation'], ['waitingFor', 'permission'], ['waitingFor', 'answer']]) {
+    s[field] = value;
+    assert.throws(send, { status: 409 });
+    delete s[field];
+    assert.deepEqual(s.queue, before);
+  }
+  t.mock.method(store, 'commitDb', () => { throw new Error('disk full'); });
+  assert.throws(send, { status: 503 });
+  assert.deepEqual(s.queue, before);
+  assert.equal(events.length, 0);
+});
+
 test('no move through system, agent, recovery, command or reserved input', t => {
   const barrier = item('fixed');
   const { s, move, request } = setup(t, [item('a'), barrier, item('b')]);

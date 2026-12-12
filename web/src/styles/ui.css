@@ -4,6 +4,8 @@
 
 /* ---------- popover (top layer) ---------- */
 
+/* Async results must size independently of the previous left offset. Explicit panel widths still win. */
+:where(.popover) { width: max-content; }
 .popover {
   position: fixed; inset: auto; margin: 0; padding: 4px; min-width: min(180px, calc(100vw - 16px)); max-width: min(420px, calc(100vw - 16px));
   border: 0; border-radius: var(--r-3); background: var(--deck); color: var(--ink); box-shadow: var(--shadow-pop);
@@ -35,13 +37,8 @@
   color: color-mix(in srgb, var(--lamp-fail) 82%, var(--ink));
 }
 .option[data-danger][data-active] > svg { color: currentColor; }
-/* The check marks the saved value. The inset line follows the keyboard cursor. */
+/* Keep keyboard focus visible without adding a stripe to the selected value. */
 :is(.menu-list, .listbox):focus-visible .option[data-active],
-.combo:has(.combo-input:focus-visible) .option[data-active],
-.palette:has(.palette-input:focus-visible) .palette-item[aria-selected="true"],
-.listbox:not([tabindex]) .option[data-active] {
-  box-shadow: inset 3px 0 var(--focus);
-}
 :is(.menu-list, .listbox):focus-visible:not(:has(.option[data-active])) {
   outline: var(--control-focus-width) solid var(--focus); outline-offset: -2px;
 }
@@ -122,7 +119,7 @@
 
 /* ---------- checkbox ---------- */
 
-.checkbox { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0; min-height: var(--h-ctl-sm); }
+.checkbox { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0; min-height: var(--h-ctl-sm); }
 .checkbox[data-disabled] { opacity: var(--control-disabled); cursor: default; }
 .checkbox-box {
   display: grid; place-items: center; width: 14px; height: 14px; flex-shrink: 0;
@@ -130,9 +127,9 @@
   transition: background-color var(--t-fast) ease, border-color var(--t-fast) ease;
 }
 .checkbox-box svg { width: 11px; height: 11px; color: var(--control-selected-ink); stroke-width: 3; opacity: 0; transform: scale(0.8); transition: opacity var(--t-fast) var(--ease-out), transform var(--t-fast) var(--ease-out); }
-.checkbox:hover input:not(:disabled):not(:checked) + .checkbox-box { background: var(--deck-2); }
-.checkbox input:checked + .checkbox-box { background: var(--control-selected); border-color: var(--control-selected); }
-.checkbox input:checked + .checkbox-box svg { opacity: 1; transform: none; }
+.checkbox:hover input:not(:disabled, :checked, :indeterminate) + .checkbox-box { background: var(--deck-2); }
+.checkbox input:is(:checked, :indeterminate) + .checkbox-box { background: var(--control-selected); border-color: var(--control-selected); }
+.checkbox input:is(:checked, :indeterminate) + .checkbox-box svg { opacity: 1; transform: none; }
 .checkbox input:focus-visible + .checkbox-box { outline: var(--control-focus-width) solid var(--focus); outline-offset: var(--control-focus-offset); }
 .checkbox-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -273,8 +270,11 @@ button.chip[aria-pressed="true"] { background: var(--signal-soft); color: var(--
 .fp-recent h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-3); }
 .fp-recent h3 svg { width: 12px; height: 12px; }
 @media (max-width: 560px) { .fp-body:has(.fp-recent) { grid-template-columns: 1fr; } }
-/* Extra folders of a chat */
-.chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* Session permissions */
+.chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-height: min(36dvh, 300px); overflow-y: auto; }
+.chips-row .chip { height: auto; padding-block: 3px; white-space: normal; overflow-wrap: anywhere; }
+.chips-row .chip-x { flex: none; width: 24px; height: 24px; margin-right: 0; opacity: 1; }
+.chips-row .chip-x svg { width: 13px; height: 13px; }
 .tree-plain { padding-left: 0; }
 button.link { padding: 0; border: 0; background: none; color: var(--signal); font: inherit; cursor: pointer; }
 button.link:hover { text-decoration: underline; }
@@ -283,24 +283,22 @@ button.link:hover { text-decoration: underline; }
 .recovery-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; max-height: min(40vh, 336px); overflow-y: auto; overscroll-behavior: contain; }
 .recovery-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; padding: 6px 8px; border-radius: var(--r-1); }
 .recovery-row:hover { background: var(--deck-2); }
-.recovery-row[data-done] { opacity: 0.7; }
 .recovery-name, .recovery-choose { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.recovery-name > .checkbox { flex: 0 0 24px; margin-inline: -4px; justify-content: center; gap: 0; }
+.recovery-title strong { font-weight: 400; }
 .recovery-choose { justify-content: space-between; padding-inline: 8px; }
 .recovery-title { display: inline-flex; text-align: left; background: none; border: 0; color: var(--ink); padding: 0; cursor: pointer; align-items: center; gap: 6px; min-width: 0; }
 .recovery-title:hover strong { text-decoration: underline; }
 .recovery-next { display: grid; gap: 6px; }
 .recovery-next p { margin: 0; font-size: var(--fs-md); color: var(--ink-2); line-height: 1.5; }
 .recovery-row:only-child { background: var(--well); border: 1px solid var(--rule); padding: 12px; }
-.recovery-row:only-child .recovery-meta { padding-left: 19px; }
+.recovery-row:only-child .recovery-meta { padding-left: 0; }
 .recovery-row > .btn svg { width: 14px; height: 14px; }
 .recovery-list .recovery-row { padding-block: 10px; }
 .recovery-row > :last-child { grid-column: 2; grid-row: 1 / span 2; }
 .recovery-row .ellipsis { min-width: 0; }
 @media (max-width: 520px) { .recovery-list .recovery-row:only-child > .btn { grid-column: 1; grid-row: auto; justify-self: start; } }
-.recovery-title .st { width: 13px; height: 13px; }
 .recovery-meta { grid-column: 1; display: flex; flex-wrap: wrap; gap: 2px 12px; padding-left: 24px; font-size: var(--fs-sm); color: var(--ink-3); min-width: 0; }
-.recovery-row > .btn, .recovery-state { grid-column: 2; grid-row: 1 / span 2; }
-.recovery-state { font-size: var(--fs-sm); color: var(--lamp-done); }
 .recovery-instruction summary { cursor: pointer; color: var(--ink-2); }
 .recovery-instruction textarea { margin-top: 8px; width: 100%; }
 .badge-interrupted { flex-shrink: 0; padding: 0 5px; border-radius: 3px; background: var(--run-soft); color: var(--lamp-run); font-size: 10.5px; }

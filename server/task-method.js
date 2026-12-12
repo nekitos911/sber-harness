@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { git } from './git.js';
 
 const profiles = ['FAST', 'STANDARD', 'STRICT'];
 const independent = new Set(['transaction', 'concurrency', 'migration', 'security', 'public-contract', 'first-critical', 'requested-cross-review']);
@@ -72,12 +73,10 @@ function fileDomain(file) {
 }
 
 function taskMode(request) {
-  const text = request.text || '';
-  if (request.documentationOnly || ['documentation-only', 'draft-sdd'].includes(request.mode) || /(?:sdd|спецификац\S*)[^.!?\n]{0,80}(?:без кода|без реализации)|(?:только документация|documentation.only)/iu.test(text)) return 'documentation-only';
+  if (request.documentationOnly === true || ['documentation-only', 'draft-sdd'].includes(request.mode)) return 'documentation-only';
   if (request.mode === 'follow-up') return 'follow-up';
-  if (['sdd', 'implement-sdd'].includes(request.mode) || request.changeId || /openspec[/\\]changes[/\\](?!archive(?:[/\\]|$))[\w-]+|(?:реализуй|implement)\s+(?:код\s+)?(?:по\s+)?sdd\b/iu.test(text)) return 'sdd';
-  if (['question', 'analysis'].includes(request.mode) || (!request.mode && /[?]\s*$/u.test(text) &&
-    !/(?:^|[.!?]\s+)(?:исправь|добавь|реализуй|сделай|fix|add|implement)(?=\s|$)/iu.test(text.trimStart()))) return 'question';
+  if (['sdd', 'implement-sdd'].includes(request.mode) || request.changeId) return 'sdd';
+  if (['question', 'analysis'].includes(request.mode)) return 'question';
   return 'normal';
 }
 
@@ -89,6 +88,15 @@ function riskNames(risks) {
   }).filter(Boolean));
 }
 
+function configRisks(name, risks) {
+  const parts = name.replace(/([a-z0-9])([A-Z])/g, '$1.$2').toLowerCase().split(/[^a-z0-9]+/u);
+  if (parts.some(part => ['security', 'auth', 'authorization', 'authentication', 'access', 'acl', 'rbac', 'permissions',
+    'permission', 'roles', 'role', 'admin', 'policy', 'credentials', 'password', 'secret', 'token', 'tls', 'oauth',
+    'allowlist', 'denylist', 'sandbox', 'hooks', 'command'].includes(part))) risks.add('security');
+  if (parts.some(part => part === 'prod' || part === 'production')) risks.add('production-config');
+  if (parts.some(part => ['openapi', 'swagger', 'schema', 'contract'].includes(part))) risks.add('public-contract');
+}
+
 function pathRisks(root, files, risks) {
   for (const file of files) {
     if (fileDomain(file) === 'docs') continue;
@@ -97,7 +105,7 @@ function pathRisks(root, files, risks) {
     if (/(?:^|\/)(?:openapi|swagger)(?:[./_-]|$)|\.proto$/u.test(relative)) risks.add('public-contract');
     if (/(?:^|\/)(?:auth|authorization|security|permissions?)(?:\/|[-_.]|$)/u.test(relative) ||
       /(?:authentication|authorization|permission|security)config\.[^.]+$/u.test(relative)) risks.add('security');
-    if (fileDomain(file) === 'config' && /(?:^|[/_.-])(?:prod|production)(?:[/_.-]|$)/u.test(relative)) risks.add('production-config');
+    if (fileDomain(file) === 'config') configRisks(path.relative(root, file), risks);
   }
 }
 
@@ -151,7 +159,27 @@ function javaCheck(root, manifest, files, risks, profile) {
   return result;
 }
 
-function tsChecks(root, manifest, files, profile) {
+// Read only literal package-relative selectors. The script body is never evaluated here.
+function testScriptFor(file, scripts) {
+  const relative = file.split(path.sep).join('/');
+  let best = 'test', score = 0;
+  for (const [name, script] of Object.entries(scripts)) {
+    if (!/^test:[\w.-]+(?::[\w.-]+)*$/u.test(name) || typeof script !== 'string' || !script.trim()) continue;
+    const args = script.match(/"[^"]*"|'[^']*'|\S+/gu) ?? [];
+    if (!score && name === 'test:' + relative.split('/')[0]) { best = name; score = 1; }
+    for (const arg of args.slice(1)) {
+      const selector = arg.replace(/^["']|["']$/gu, '').replaceAll('\\', '/').replace(/^\.\//u, '');
+      if (!/^[\w.-]/u.test(selector) || selector.startsWith('-') || selector.includes('..')) continue;
+      const prefix = selector.split(/[*?{\[]/u, 1)[0].replace(/\/$/u, '');
+      const exact = selector === relative || selector.length <= 512 && selector.includes('/') && path.posix.matchesGlob?.(relative, selector);
+      const match = exact ? relative.length + 2 : prefix && relative.startsWith(prefix + '/') ? prefix.length + 1 : 0;
+      if (match > score) { best = name; score = match; }
+    }
+  }
+  return best;
+}
+
+function tsChecks(root, manifest, local, profile) {
   const cwd = path.dirname(manifest);
   let pkg;
   try { pkg = JSON.parse(readManifest(manifest)); } catch { pkg = {}; }
@@ -160,14 +188,19 @@ function tsChecks(root, manifest, files, profile) {
     : marker(root, cwd, ['pnpm-lock.yaml']) ? 'pnpm' : marker(root, cwd, ['yarn.lock']) ? 'yarn' : 'npm';
   const runner = win && manager !== 'bun' ? manager + '.cmd' : manager;
   const scripts = pkg?.scripts ?? {};
-  const tests = files.filter((file) => inside(cwd, file) && /(?:\.(?:test|spec)\.[cm]?js$|[/\\]test[/\\].+\.[cm]?js$)/u.test(file) && isFile(file));
-  const nodeTests = tests.length && typeof scripts.test === 'string' && /^node\s+--test(?:\s|$)/u.test(scripts.test);
+  const suites = new Set(local.map((file) => testScriptFor(path.relative(cwd, file), scripts)));
+  if (!suites.size) suites.add('test');
+  const tests = local.filter((file) => /(?:\.(?:test|spec)\.[cm]?js$|[/\\]test[/\\].+\.[cm]?js$)/u.test(file) && isFile(file));
+  const nodeTests = tests.length && suites.has('test') && typeof scripts.test === 'string' && /^node\s+--test\s*$/u.test(scripts.test);
   const cmd = (name) => check('ts-' + name, cwd, [runner, 'run', name], 'Команда объявлена в package.json этого пакета.');
   const result = [];
   if (nodeTests) result.push(check('ts-targeted', cwd, ['node', '--test', ...tests], 'Найдены изменённые JS-тесты и проект использует node:test.'));
   else if (typeof scripts.typecheck === 'string') result.push(cmd('typecheck'));
   else if (typeof scripts.lint === 'string') result.push(cmd('lint'));
-  if ((!nodeTests || profile !== 'FAST') && typeof scripts.test === 'string') result.push(cmd('test'));
+  for (const suite of suites) {
+    if (suite === 'test' && nodeTests && profile === 'FAST') continue;
+    if (typeof scripts[suite] === 'string' && scripts[suite].trim()) result.push(cmd(suite));
+  }
   return result.length ? result : [check('ts-verification', cwd, null, 'Нужна адресная проверка изменённого поведения; в package.json подходящий script не объявлен.')];
 }
 
@@ -232,23 +265,118 @@ function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, 
   return { requirements, implementation: [...implementation], review, completion: ['verification-before-completion'] };
 }
 
-/** Select local verification and review requirements. Never runs a command or loads a skill. */
-export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, profileFloor = [], preferences = {}, requiredReview = false } = {}) {
-  const details = typeof request === 'string' ? { text: request } : request || {};
+// Only a single scalar in a mapping is eligible. Keep the key path unambiguous, including literal dots.
+function settingsMap(text, extension) {
+  const values = new Map();
+  function add(parts, value) {
+    const key = JSON.stringify(parts);
+    if (!parts.length || parts.includes('') || values.has(key)) throw new Error('Unsupported setting');
+    values.set(key, value);
+  }
+  if (!text.trim() || text.includes('\0')) return null;
+  if (extension === '.json') {
+    function visit(object, parts) {
+      if (!object || typeof object !== 'object' || Array.isArray(object) || !Object.keys(object).length) return add(parts, object);
+      for (const [name, value] of Object.entries(object)) visit(value, [...parts, name]);
+    }
+    const parsed = JSON.parse(text);
+    // JSON.parse silently discards duplicate keys. Require a lossless round trip apart from whitespace.
+    if (JSON.stringify(parsed) !== text.replace(/"(?:\\.|[^"\\])*"|\s+/gu, s => s[0] === '"' ? s : '')) return null;
+    visit(parsed, []);
+    return values;
+  }
+  const yaml = extension === '.yaml' || extension === '.yml';
+  const parents = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith('#')) continue;
+    const match = /^( *)([A-Za-z0-9_.-]+) *([:=]) *(.*)$/u.exec(line);
+    if (!match || match[3] !== (yaml ? ':' : '=')) return null;
+    const indent = match[1].length;
+    while (parents.length && parents.at(-1).indent >= indent) parents.pop();
+    const value = match[4].trim();
+    if (yaml && !value) {
+      add([...parents.map(p => p.name), match[2]], null);
+      parents.push({ name: match[2], indent });
+      continue;
+    }
+    if (!value || indent && !parents.length || !/^[\w.-]+$/u.test(value)) return null;
+    add([...parents.map(p => p.name), match[2]], value);
+  }
+  return values;
+}
+
+async function simpleSettingChange(cwd, file, risks, dirty) {
+  const extension = path.extname(file.path).toLowerCase();
+  if (!['.json', '.yaml', '.yml', '.properties', '.ini', '.toml', '.conf'].includes(extension) ||
+      !cwd || path.isAbsolute(file.path)) return false;
+  const root = physical(path.resolve(cwd));
+  if (!root) return false;
+  const target = path.resolve(root, file.path);
+  if (!inside(root, target) || physical(target) !== target || !isFile(target)) return false;
+  try {
+    const after = settingsMap(readManifest(target), extension);
+    const before = file.status === 'M' ? settingsMap((await git(root, ['cat-file', 'blob',
+      'HEAD:' + path.relative(root, target).split(path.sep).join('/')], { maxBuffer: 256 * 1024 })).stdout, extension) : new Map();
+    if (!before || !after) return false;
+    const keys = new Set([...before.keys(), ...after.keys()]);
+    const changed = [...keys].filter(key => JSON.stringify(before.get(key)) !== JSON.stringify(after.get(key)));
+    // On a dirty baseline the current diff could hide a reverted permission change.
+    for (const key of dirty ? keys : changed) configRisks(key, risks);
+    if ([...before.values(), ...after.values()].some(value => typeof value === 'string' &&
+      ['prod', 'production'].includes(value.toLowerCase()))) risks.add('production-config');
+    if (dirty || changed.length !== 1 || risks.size) return false;
+    const key = changed[0];
+    const type = typeof after.get(key);
+    return ['string', 'number', 'boolean'].includes(type) && (file.status !== 'M' || typeof before.get(key) === type);
+  } catch { return false; }
+}
+
+/** files is the complete, non-service lineStats list for this candidate. Missing evidence is not an empty diff. */
+export async function reviewForChanges({ files, paths = [], request = {}, priorLines = 0, ...options } = {}) {
+  const changes = Array.isArray(files) ? files : null;
+  const noChange = !request.hasCommit && priorLines === 0 &&
+    (changes?.length === 0 || request.readOnly === true && request.behaviorChanged !== true);
+  const known = changes?.length && !request.hasCommit && Number.isSafeInteger(priorLines) && priorLines >= 0 &&
+    changes.every(f => typeof f?.path === 'string' && f.path.trim() && !f.service && ['M', 'A', '?'].includes(f.status) &&
+      [f.x, f.y].every(flag => flag == null || [' ', 'M', 'A', '?'].includes(flag)) &&
+      !(f.x && f.x !== ' ' && f.x !== '?' && f.y && f.y !== ' ') &&
+      [f.added, f.removed].every(n => Number.isSafeInteger(n) && n >= 0));
+  const lines = known ? changes.reduce((total, f) => total + f.added + f.removed, priorLines) : undefined;
+  const actual = changes?.map(f => f?.path).filter(p => typeof p === 'string' && p.trim()) ?? [];
+  const risks = riskNames(options.risks);
+  const config = actual.some(file => fileDomain(file) === 'config');
+  const simpleConfig = config && changes.length === 1 && lines > 0 && lines <= 20 &&
+    await simpleSettingChange(options.cwd, changes[0], risks, priorLines > 0) && !request.defect &&
+    paths.every(p => typeof p === 'string' && path.resolve(options.cwd, p) === path.resolve(options.cwd, actual[0]));
+  const obvious = request.obvious !== false && !!known && (config ? simpleConfig : request.obvious === true);
+  return selectMethod({ ...options, paths: [...paths, ...actual], risks: [...risks],
+    request: { ...request, mode: request.mode === 'sdd' || request.mode === 'implement-sdd' ? 'sdd'
+      : request.mode === 'follow-up' ? 'follow-up' : 'normal', documentationOnly: false,
+      obvious, estimatedLines: lines } }, { noChange, unknown: !known && !noChange, simpleConfig: simpleConfig && obvious });
+}
+
+/** Preflight only. The actual change set is assessed separately by reviewForChanges. */
+export function taskMethod(options = {}) {
+  return selectMethod(options);
+}
+
+function selectMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, profileFloor = [], preferences = {}, requiredReview = false }, observed = {}) {
+  const details = typeof request === 'string' ? { text: request, mode: request.trimEnd().endsWith('?') ? 'question' : 'normal' } : request || {};
   const mode = taskMode(details);
   const docs = mode === 'documentation-only';
   const sdd = mode === 'sdd' || (mode === 'follow-up' && !!details.changeId);
   const cwdReal = physical(path.resolve(cwd)) || path.resolve(cwd);
   const root = parents(cwdReal).find((dir) => fs.existsSync(path.join(dir, '.git'))) || cwdReal;
-  const files = [];
+  const resolved = new Set();
   const outside = [];
   for (const input of new Set(paths)) {
     if (typeof input !== 'string' || !input.trim()) continue;
     const absolute = path.resolve(cwdReal, input);
     const file = inside(root, absolute) ? physical(absolute) : null;
-    if (file && inside(root, file)) files.push(file);
+    if (file && inside(root, file)) resolved.add(file);
     else outside.push(input);
   }
+  const files = [...resolved];
   const risk = riskNames(risks);
   if (firstCritical) risk.add('first-critical');
   if (requestedCrossReview) risk.add('requested-cross-review');
@@ -257,12 +385,17 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   if (!docs && !question) pathRisks(root, files, risk);
 
   const groups = new Map();
+  const packageFiles = new Map();
   const picks = new Set();
   for (const file of files) {
     const domain = docs ? 'docs' : fileDomain(file);
     const manifest = manifests[domain] && marker(root, path.dirname(file), manifests[domain]);
     picks.add(domain);
     if (manifest) groups.set(manifest, domain);
+    if (manifest && domain === 'ts') {
+      if (!packageFiles.has(manifest)) packageFiles.set(manifest, []);
+      packageFiles.get(manifest).push(file);
+    }
   }
   if (!picks.size) {
     const rootMarkers = Object.entries(manifests).map(([domain, names]) => [domain, marker(root, cwdReal, names)]).filter(([, file]) => file);
@@ -271,7 +404,8 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   if (!question && groups.size > 1 && files.length) risk.add('cross-module');
   const actionable = [...picks].filter((domain) => domain !== 'docs');
   const domain = docs ? 'docs' : actionable.length > 1 ? 'mixed' : actionable[0] ?? (picks.has('docs') ? 'docs' : 'general');
-  const tracker = /\b[A-Z][A-Z\d]+-\d+\b|https?:\/\//u.test(details.text || '');
+  // Only an actual task binding or a standalone key can establish tracker context.
+  const tracker = details.taskRequirements === true || !details.mode && /^[A-Z][A-Z\d]+-\d+$/u.test(details.text?.trim() ?? '');
   const narrow = files.length > 0 && files.length <= 2 &&
     Number.isFinite(details.estimatedLines) && details.estimatedLines >= 0 && details.estimatedLines <= 20;
   const small = files.length > 0 && files.length <= 2 && details.obvious === true &&
@@ -279,21 +413,36 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   const inherited = Math.max(-1, ...[existingProfile, ...profileFloor].map((name) =>
     profiles.indexOf(typeof name === 'string' ? name.toUpperCase() : '')));
   const preferFast = preferences.depthPreference === 'fast' && narrow && details.obvious !== false && !details.taskRequirements;
-  const fast = !tracker && !risk.size && (small || preferFast || (docs && files.length <= 2) ||
-    (mode === 'follow-up' && inherited === 0 && files.length <= 2 && details.obvious !== false));
+  const ambiguous = details.ambiguous === true || details.designUncertain === true;
+  const specification = sdd || details.hasSpecification === true || details.openSpec === true;
+  const simpleConfig = observed.simpleConfig && files.length === 1 && domain === 'config' && !risk.size &&
+    !ambiguous && !specification && (details.independentTracks ?? 0) <= 1 && narrow;
+  const fast = (!tracker || simpleConfig) && !ambiguous && !specification && !risk.size && (details.independentTracks ?? 0) <= 1 && (small || preferFast || (docs && files.length <= 2) ||
+    (mode === 'follow-up' && inherited === 0 && files.length <= 2 && details.obvious !== false && (details.estimatedLines === undefined || narrow)));
   const minimum = preferences.depthPreference === 'thorough' ? 2 : preferences.depthPreference === 'standard' ? 1 : 0;
   const critical = sdd || [...risk].some((name) => strictRisks.has(name));
   const level = question ? 0 : Math.max(inherited, minimum, critical ? 2 : fast ? 0 : 1);
   const profile = profiles[level];
   const review = preferences.reviewPreference ?? 'auto';
-  const mandatoryReview = !question && (requiredReview || critical);
+  const mandatoryReview = !question && (requiredReview || critical || specification || ambiguous);
+  const automatic = !observed.noChange && !(simpleConfig && profile !== 'STRICT');
   const reviewCount = [...risk].some((name) => independent.has(name)) ? 2
-    : mandatoryReview || !question && (review === 'substantial' ? !small && !preferFast : review === 'auto' && level > 0) ? 1 : 0;
+    : mandatoryReview || !question && automatic && (review === 'substantial' ? !small && !preferFast : review === 'auto' && level > 0) ? 1 : 0;
+  const reviewReason = reviewCount > 1 ? 'По условиям задачи нужны два независимых ревью.'
+    : risk.has('production-config') ? 'Изменения затрагивают настройки боевого окружения.'
+    : requiredReview ? 'Для задачи назначено обязательное независимое ревью.'
+    : specification ? 'Нужно сверить результат со спецификацией.'
+    : ambiguous ? 'Осталась неопределённость в задаче.'
+    : reviewCount && observed.unknown ? 'Точный объём изменений не подтверждён.'
+    : reviewCount ? 'Объём, риски или профиль требуют независимого ревью.'
+    : observed.noChange || question ? 'Нет изменений для автоматического ревью.'
+    : simpleConfig ? 'Подтверждена небольшая правка одного параметра конфигурации.'
+    : review === 'requested' ? 'Ревью выполняется по запросу.' : 'Достаточно проверки результата по задаче.';
   const checks = question ? [] : [check('diff', root, null, 'Сверьте итоговый диф с разрешённым объёмом и подтвердите результаты проверок после последних правок.')];
   for (const [manifest, kind] of groups) {
     if (docs || question) break;
     checks.push(...(kind === 'java' ? javaCheck(root, manifest, files, risk, profile)
-      : kind === 'ts' ? tsChecks(root, manifest, files, profile) : pythonChecks(root, manifest, files)));
+      : kind === 'ts' ? tsChecks(root, manifest, packageFiles.get(manifest) ?? [], profile) : pythonChecks(root, manifest, files)));
   }
   if (!question && (docs || domain === 'docs')) checks.push(check('documentation', root, null, 'Проверьте факты, ссылки и границу документационной работы.'));
   else if (!question && picks.has('config')) {
@@ -316,7 +465,8 @@ export function taskMethod({ cwd = '.', paths = [], request = {}, risks, firstCr
   const skillsByPhase = question ? { requirements: [], implementation: [], review: [], completion: [] }
     : phaseSkills({ details, docs, sdd: openSpec, tracker, reviewCount, profile, risk, groups, files });
   return { domain, profile, reviewCount, checks, skillsByPhase, guidance: {
-    mode, express, sddVerify: openSpec, risks: [...risk], scope: { root, outside, confirmExpansion: outside.length > 0 || risk.has('scope-expansion') },
+    mode, express, reviewReason, automaticReview: reviewCount > 0 && !mandatoryReview, sddVerify: openSpec, risks: [...risk],
+    scope: { root, outside, confirmExpansion: outside.length > 0 || risk.has('scope-expansion') },
     capability: details.capabilityImplemented ? 'preserve-and-verify' : 'implement-if-needed',
     repeatChecks: details.behaviorChanged === true || details.evidenceFresh === false || details.highOrCriticalFixed === true,
     repeatReview: reviewCount > 0 && (details.behaviorChanged === true || details.highOrCriticalFixed === true),

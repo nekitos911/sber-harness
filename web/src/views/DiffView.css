@@ -1,5 +1,5 @@
-.git-diff-view { container-type: inline-size; }
-.git-diff-bar { flex-wrap: wrap; height: auto; min-height: 34px; padding-block: 4px; }
+.git-diff-view { container: diff-view / inline-size; }
+.git-diff-view .git-diff-bar { flex-wrap: wrap; height: auto; min-height: 34px; padding-block: 4px; }
 .git-diff-bar > .mono { min-width: 0; max-width: 48ch; }
 .git-diff-bar .select-trigger { width: auto; }
 .diff-narrow-label { display: none; }
@@ -7,10 +7,18 @@
 .git-diff-files > input { flex: 1 1 160px; min-width: 100px; height: 28px; }
 .git-diff-select { width: auto; min-width: 0; max-width: min(100%, 240px); height: 28px; padding-block: 2px; }
 .git-diff-files .git-diff-select { flex: 1 1 130px; }
-@container (max-width: 575px) {
+@container diff-view (max-width: 575px) {
+  .git-diff-view .git-diff-bar { gap: 4px; padding-inline: 8px; }
+  .git-diff-bar > .mono { max-width: 100%; }
   .diff-narrow-label { display: inline; }
   .diff-wide-label { display: none; }
-  .git-diff-view .diff-split-row, .git-diff-view .diff-split-head { grid-template-columns: minmax(0, 1fr); }
-  .git-diff-view .diff-split-row > :first-child, .git-diff-view .diff-split-head > :first-child { border-inline-end: 0; }
-  .git-diff-view .diff-split-cell:empty { display: none; }
+  .diff-table .diff-split-row { grid-template-columns: minmax(0, 1fr); }
+  .diff-table .diff-split-row > :first-child { border-inline-end: 0; }
+  .diff-split-cell:empty { display: none; }
+  /* Context has two line numbers but only one copy of the text. */
+  .diff-table .diff-split-head, .diff-table .diff-split-row:has(> [data-k="ctx"]) { grid-template-columns: 38px minmax(0, 1fr); }
+  .diff-split-cell[data-k="ctx"]:first-child > :not(.dn) { display: none; }
+  .diff-table .diff-split-cell:is([data-k="add"], [data-k="del"]) { grid-template-columns: 38px 38px 16px minmax(0, 1fr); }
+  .diff-split-cell[data-k="add"] .dn { grid-column: 2; }
+  .diff-split-cell[data-k="del"] .dl-sign { grid-column: 3; }
 }

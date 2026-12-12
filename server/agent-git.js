@@ -62,7 +62,7 @@ export function createAgentGit({ config, sessions, tasks, gitSuggest, notify, sa
           out = { ok: true, hash: published.hash, ...(published.push && { branch: published.push.branch }) };
         }
       } catch (e) {
-        out = { ok: false, error: e.message };
+        out = { ok: false, error: e.message, ...(e.details?.commitCreated && { hash: e.details.hash, commitCreated: true }) };
       } finally {
         if (o.candidate) await o.candidate.close().catch(error => notify({ kind: 'error', sessionId: s.id, text: 'Не удалось убрать копию коммита: ' + error.message }));
       }
@@ -100,22 +100,21 @@ export function createAgentGit({ config, sessions, tasks, gitSuggest, notify, sa
 
   /** The effect of a git request, checked by the harness (never trusted from the RESULT line alone). */
   async function verifyGit(op, cwd, { before, result, branch, prLookup }) {
-    const failed = result && /^ERROR\b/i.test(result) ? result.replace(/^ERROR\s*/i, '') || 'агент сообщил об ошибке' : null;
+    if (result && /^ERROR\b/i.test(result)) return { ok: false, error: result.replace(/^ERROR\s*/i, '') || 'агент сообщил об ошибке' };
     if (op === 'commit') {
-      if (failed) return { ok: false, error: failed };
       const hash = (await git.git(cwd, ['rev-parse', '-q', '--verify', 'HEAD'], { ok: [0, 1, 128] })).stdout.trim();
-      if (!hash || hash === before) return { ok: false, error: failed || 'коммит не создан' };
+      if (!hash || hash === before) return { ok: false, error: 'коммит не создан' };
       const claimed = result?.split(/\s+/)[0];
       if (claimed && /^[0-9a-f]{7,40}$/i.test(claimed) && !hash.startsWith(claimed.toLowerCase())) return { ok: false, hash, error: `агент назвал коммит ${claimed}, а HEAD = ${hash.slice(0, 12)}` };
       return { ok: true, hash };
     }
     if (op === 'push') {
       const st = await git.status(cwd);
-      if (!st.upstream || st.ahead > 0) return { ok: false, branch: st.branch, error: failed || (st.upstream ? `в origin не отправлено коммитов: ${st.ahead}` : 'у ветки нет upstream — push не выполнен') };
+      if (!st.upstream || st.ahead > 0) return { ok: false, branch: st.branch, error: st.upstream ? `в origin не отправлено коммитов: ${st.ahead}` : 'у ветки нет upstream — push не выполнен' };
       return { ok: true, branch: st.upstream };
     }
     const found = branch && prLookup ? await prLookup(branch) : null;
-    return found ? { ok: true, url: found } : { ok: false, error: failed || 'Сервис кода не подтвердил открытый PR для выбранных веток' };
+    return found ? { ok: true, url: found } : { ok: false, error: 'Сервис кода не подтвердил открытый PR для выбранных веток' };
   }
   return { gitViaAgent, settleGitRequests };
 }

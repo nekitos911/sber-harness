@@ -4,12 +4,15 @@ import { readJsonFile } from '../server/config.js';
 import { writeAtomic } from '../server/store.js';
 
 export const closeModes = ['background', 'tray', 'drain', 'stop', 'ask'];
+const sleepModes = ['off', 'agent', 'always'];
 const labels = ['Продолжить в фоне', 'Оставить значок в трее', 'Завершить очередь и выйти', 'Остановить работу и выйти', 'Остаться'];
 const titles = { question: 'Вопрос агента', permission: 'Нужно разрешение', failed: 'Ошибка', error: 'Ошибка', done: 'Готово', review: 'Ревью', escalation: 'Требуется внимание' };
 
 function currentRuntime(runtime) {
-  const record = readJsonFile(path.join(runtime.dataDir, 'server.json'));
-  return record.pid === runtime.pid && record.url === runtime.url;
+  try {
+    const record = readJsonFile(path.join(runtime.dataDir, 'server.json'));
+    return record.pid === runtime.pid && record.url === runtime.url;
+  } catch { return false; }
 }
 
 export function runtimeClient(runtime) {
@@ -63,13 +66,40 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
   const request = runtimeClient(runtime);
   const resourceMetrics = desktopResourceMetrics(() => app.getAppMetrics());
   const file = path.join(runtime.dataDir, 'desktop-preferences.json');
-  const stored = readJsonFile(file);
-  let prefs = { close: closeModes.includes(stored.close) ? stored.close : 'ask', notifications: stored.notifications === true };
+  let stored;
+  try { stored = readJsonFile(file); } catch { stored = null; }
+  const unreadable = !stored || typeof stored !== 'object' || Array.isArray(stored);
+  if (unreadable) stored = {};
+  let prefs = { close: closeModes.includes(stored.close) ? stored.close : 'ask', notifications: stored.notifications === true,
+    keepAwake: sleepModes.includes(stored.keepAwake) ? stored.keepAwake : 'off' };
   let seen = new Set(Array.isArray(stored.seen) ? stored.seen : []);
   let initialized = Array.isArray(stored.seen);
   let tray, timer, refreshing, status, lastMenu, quitting = false;
   const windows = () => BrowserWindow.getAllWindows();
+  // All windows in a desktop profile share one blocker. Never request that the display stay on.
+  let blocker, sleepState;
+  function syncSleep() {
+    const mode = prefs.keepAwake;
+    const visible = !quitting && (tray || windows().length > 0);
+    const wanted = !!visible && (mode === 'always' || mode === 'agent' && status?.activeAgents > 0);
+    const unknown = !!visible && mode === 'agent' && status?.activeAgents == null && !refreshing;
+    if (sleepState?.mode === mode && sleepState.wanted === wanted && sleepState.unknown === unknown) return sleepState;
+    let active = false;
+    let warning = unknown ? 'Не удалось определить активность агентов.' : '';
+    try {
+      if (wanted && blocker == null) blocker = api.powerSaveBlocker.start('prevent-app-suspension');
+      if (!wanted && blocker != null) api.powerSaveBlocker.stop(blocker);
+      active = blocker != null && api.powerSaveBlocker.isStarted(blocker);
+      if (!active) blocker = undefined;
+      if (active !== wanted) warning = 'Система не подтвердила изменение режима сна.';
+    } catch { warning = 'Не удалось изменить режим сна. Проверьте настройки питания системы.'; }
+    if (unreadable) warning = 'Настройки окна недоступны. Проверьте файл desktop-preferences.json.';
+    sleepState = { mode, active, warning, wanted, unknown };
+    for (const win of windows()) if (!win.webContents.isDestroyed()) win.webContents.send('desktop:keep-awake-changed', sleepState);
+    return sleepState;
+  }
   const save = (next = prefs) => {
+    if (unreadable) throw new Error('Не удалось прочитать настройки окна. Проверьте файл desktop-preferences.json.');
     writeAtomic(file, JSON.stringify({ ...next, ...(initialized ? { seen: [...seen] } : {}) }), false, true);
     prefs = next;
   };
@@ -119,10 +149,11 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     if (target) { links.set(win, target); win.webContents.send('desktop:navigate'); }
     if (win.isMinimized()) win.restore();
     win.show(); win.focus();
+    syncSleep();
     return win;
   }
   async function refresh() {
-    if (refreshing || (!tray && !prefs.notifications && status?.mode !== 'draining')) return;
+    if (refreshing || quitting) return;
     refreshing = true;
     try {
       status = await request(prefs.notifications ? 'status?notifications=1' : 'status');
@@ -143,13 +174,13 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     } catch {
       if (!windows().length && !currentRuntime(runtime)) app.quit();
       else { status = undefined; updateMenu(); }
-    } finally { refreshing = false; }
+    } finally { refreshing = false; syncSleep(); }
   }
   function watch() {
     clearInterval(timer);
-    if (tray || prefs.notifications || status?.mode === 'draining') {
-      void refresh();
+    if (tray || prefs.notifications || prefs.keepAwake === 'agent' || status?.mode === 'draining') {
       timer = setInterval(refresh, 3000);
+      return refresh();
     }
   }
   function create() {
@@ -166,10 +197,19 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
         if (!patch || (patch.close !== undefined && !closeModes.includes(patch.close)) || (patch.notifications !== undefined && typeof patch.notifications !== 'boolean')) throw new Error('Неизвестная настройка.');
         if (patch.notifications === true && !Notification.isSupported()) throw new Error('Системные уведомления недоступны.');
         if (patch.notifications !== undefined && patch.notifications !== prefs.notifications) initialized = false;
-        save({ close: patch.close ?? prefs.close, notifications: patch.notifications ?? prefs.notifications });
+        save({ ...prefs, close: patch.close ?? prefs.close, notifications: patch.notifications ?? prefs.notifications });
         watch();
       }
       return prefs;
+    });
+    handle('keep-awake', async mode => {
+      if (mode !== undefined) {
+        if (!sleepModes.includes(mode)) throw new Error('Неизвестный режим сна.');
+        save({ ...prefs, keepAwake: mode });
+        if (mode === 'agent') await watch();
+        else watch();
+      }
+      return syncSleep();
     });
     handle('destination', () => { const target = links.get(win); links.delete(win); return target; });
     handle('runtime-mode', async () => (await request()).mode);
@@ -237,6 +277,7 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
         if (outcome === 'drain') await command('drain');
         if (outcome === 'tray' || outcome === 'drain') ensureTray();
         if (outcome === 'background' && tray) { tray.destroy(); tray = undefined; lastMenu = undefined; }
+        syncSleep();
         if (!tray && !prefs.notifications) app.quit();
         else watch();
       } catch (e) { open(); error(e); }
@@ -244,7 +285,7 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     return win;
   }
   app.on('window-all-closed', () => {});
-  app.on('will-quit', () => { clearInterval(timer); tray?.destroy(); });
+  app.on('will-quit', () => { quitting = true; clearInterval(timer); syncSleep(); tray?.destroy(); });
   watch();
   return { open };
 }

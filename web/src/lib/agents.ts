@@ -20,16 +20,16 @@ export function useOrchestrationSkillAgent() {
 // The grades the server knows (server/models.js GRADES); `strong` is the default grade of sub-agents.
 export const GRADES: Grade[] = ['default', 'fast', 'strong', 'review', 'explore']
 export const gradeLabel: Record<Grade, string> = {
-  default: 'Основной агент', fast: 'Быстрые поручения', strong: 'Разработка', review: 'Ревью', explore: 'Исследование',
+  default: 'Базовый уровень', fast: 'Быстрые поручения', strong: 'Разработка', review: 'Ревью', explore: 'Исследование',
 }
 
 /** What each grade is for: the settings screen hint and the picker's «уровень: …» line. */
 export const GRADE_ROLES: Record<Grade, string> = {
-  default: 'модель по умолчанию, если уровень не задан',
-  fast: 'поиск, разведка и работа с файлами',
-  strong: 'основная работа субагентов',
-  review: 'ревью и аудит',
-  explore: 'глубокое исследование кода',
+  default: 'Для поручений без указанного уровня',
+  fast: 'Найти файл или проверить факт',
+  strong: 'Написать код или исправить ошибку',
+  review: 'Проверить изменения и найти риски',
+  explore: 'Разобраться, как связаны части проекта',
 }
 
 /** Catalog entries may arrive as plain strings from older configs. */

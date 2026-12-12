@@ -1,13 +1,21 @@
 import os from 'node:os';
+import { accessError } from './access-errors.js';
 
 const MiB = 1024 ** 2;
-const memoryCapacity = () => Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
+function counter(read) {
+  try { return read(); }
+  catch (error) {
+    if (!accessError(error)) throw error;
+    return null;
+  }
+}
+const memoryCapacity = () => Math.min(counter(os.totalmem) || Infinity, counter(() => process.constrainedMemory?.()) || Infinity);
 export const validMemoryBudget = value => value === 0 || Number.isInteger(value) && value >= 512 && value <= 262144;
 
 export function memoryBudgetBytes(value) {
   if (value && validMemoryBudget(value)) return value * MiB;
   const capacityMiB = Math.floor(memoryCapacity() / (3 * 256 * MiB)) * 256;
-  return Math.max(512, Math.min(8192, 1024 + os.availableParallelism() * 512, capacityMiB)) * MiB;
+  return Math.max(512, Math.min(8192, 1024 + (counter(os.availableParallelism) ?? 1) * 512, capacityMiB)) * MiB;
 }
 
 const positiveLimit = value => Number.isInteger(value) && value >= 1 && value <= 50 ? value : undefined;
@@ -15,7 +23,7 @@ const scopeOf = (scope) => typeof scope === 'function' ? scope() : scope;
 
 function defaultWorkers() {
   const gib = memoryCapacity() / 1024 ** 3;
-  const cpu = os.availableParallelism();
+  const cpu = counter(os.availableParallelism) ?? 1;
   if (gib <= 4 || cpu <= 2) return 1;
   if (gib <= 8 || cpu <= 4) return 2;
   return 4;
@@ -39,9 +47,11 @@ export function createMemoryPressure(configuredFloor = () => 0,
   let low = false;
   return () => {
     const floor = configuredFloor();
-    const emergency = Math.min(512 * MiB, totalBytes() * 0.08);
+    const available = counter(freeBytes);
+    if (!Number.isFinite(available) || available < 0) return low = false;
+    const emergency = Math.min(512 * MiB, counter(totalBytes) * 0.08);
     const reserve = Number.isSafeInteger(floor) && floor > 0 ? floor * MiB : 0;
-    low = freeBytes() < Math.max(emergency, reserve) + (low ? 128 * MiB : 0);
+    low = available < Math.max(emergency, reserve) + (low ? 128 * MiB : 0);
     return low;
   };
 }
@@ -51,6 +61,7 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
   memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB, freeBytes), onChange }) {
   const pending = new Map();
   const checks = new Map();
+  let progressStarts = 0;
   let paused = false;
   let scheduled = false;
   let memoryTimer;
@@ -91,7 +102,16 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       scheduled = false;
       let waitingMemory = false;
       const pass = {};
-      for (const [id, request] of pending) {
+      // Let a waiting lead's child run and return its result before opening more teams.
+      // Fall back to FIFO after two waves so a continuous stream of work cannot starve a new lead.
+      const queue = [...pending];
+      const hasLead = queue.some(([, request]) => request.lead);
+      if (!hasLead) progressStarts = 0;
+      else if (progressStarts < 2 * executionLimits(config.orchestration).global) {
+        queue.sort(([, a], [, b]) => Number(!!a.lead) - Number(!!b.lead));
+      }
+      for (const [id, request] of queue) {
+        if (pending.get(id) !== request) continue;
         if (!request.valid()) {
           pending.delete(id);
           request.cancel?.();
@@ -103,6 +123,8 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
           continue;
         }
         pending.delete(id);
+        if (request.lead) progressStarts = 0;
+        else if (hasLead) progressStarts++;
         request.start();
         pass.active = null; // a synchronous start can consume a slot or move its scope
       }
@@ -155,9 +177,9 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       }
       wake();
     },
-    start(session, start, valid, granted) {
+    start(session, start, valid, granted, lead = false) {
       if (granted) return true;
-      const request = { session, ownerId: session.id, scope: () => taskKey(session), start, valid };
+      const request = { session, ownerId: session.id, scope: () => taskKey(session, lead), start, valid, lead };
       if (!pending.size) {
         request.reason = reason(request);
         if (!request.reason) return true;

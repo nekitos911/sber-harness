@@ -384,6 +384,47 @@ function projectRoot(cwd) {
   return { root, rootIdentity: identity(scopedStat(root, '', true)) };
 }
 
+/** Resolve only the requested change. No CLI, initialization or creation. */
+export function sddProcedureScope(cwd, change, stage) {
+  const project = projectRoot(cwd);
+  if (!change && stage === 'explore') return project;
+  const selected = selectChange(project.root, { changeId: change });
+  if (!selected.existing && !['new', 'propose', 'ff'].includes(stage)) fail('Нужен существующий change в этом проекте.');
+  if (stage === 'sync' || stage === 'archive') {
+    scopedStat(project.root, 'openspec/specs', true);
+    scopedStat(project.root, 'openspec/changes/' + change + '/specs', true);
+    if (stage === 'archive') scopedStat(project.root, 'openspec/changes/archive', true);
+  }
+  return { ...project, ...selected };
+}
+
+// Observe only destinations of this change. A changed file alone does not establish a successful sync.
+export function lifecycleSnapshot(scope, stage, before) {
+  const { root, changeId, changeIdentity } = scope;
+  if (projectRoot(root).rootIdentity !== scope.rootIdentity) fail('Корень проекта изменился');
+  if (stage === 'archive') {
+    const active = scopedStat(root, 'openspec/changes/' + changeId, true);
+    if (active) return { active: identity(active) === changeIdentity };
+    const archive = 'openspec/changes/archive';
+    if (scopedStat(root, archive, true)) {
+      for (const name of fs.readdirSync(path.join(root, archive))) {
+        if (name !== changeId && !name.endsWith('-' + changeId)) continue;
+        const moved = scopedStat(root, archive + '/' + name, true);
+        if (moved && identity(moved) === changeIdentity) return { movedTo: archive + '/' + name };
+      }
+    }
+    return { active: false };
+  }
+  checkPinned(scope);
+  const paths = before ? Object.keys(before) : matchingFiles(scope, { pattern: 'specs/*/spec.md' }).map(file => 'openspec/' + file);
+  if (paths.length > MAX_ARTIFACTS) fail('Слишком много целевых спецификаций для наблюдения');
+  const current = Object.fromEntries(paths.map(file => {
+    const bytes = readScoped(root, file);
+    return [file, bytes ? createHash('sha256').update(bytes).digest('hex') : null];
+  }));
+  return before ? { changedPaths: paths.filter(file => before[file] !== current[file]) } : current;
+}
+
 /** Local procedures can declare concrete outputs. They supply no OpenSpec CLI status. */
 export function resolveProcedureSddArtifacts({ cwd, changeId, outputs, procedure }) {
   if (!Array.isArray(outputs) || !outputs.length || outputs.length > MAX_ARTIFACTS ||

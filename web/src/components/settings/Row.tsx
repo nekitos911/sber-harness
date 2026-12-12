@@ -20,7 +20,7 @@ export function SettingHelp({ label, children }: { label: string; children: Reac
     <button ref={button} className="setting-info icon-btn icon-btn-sm" type="button" aria-label={'Справка · ' + label} data-tip-off
       aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(v => !v)}><Info aria-hidden /></button>
     {open && <Popover anchor={button} open onClose={() => setOpen(false)} label={label} className="setting-help">
-      <strong>{label}</strong><div>{children}</div>
+      {typeof children === 'string' ? children : <><strong>{label}</strong><div>{children}</div></>}
     </Popover>}
   </>
 }

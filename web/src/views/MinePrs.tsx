@@ -226,11 +226,12 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
     ] : []),
   ]
   return (
-    <div className="pr-tr pr-row-link" role="row" tabIndex={0} data-tip={detail ? 'Открыть PR: изменения и комментарии' : 'Открыть PR в новой вкладке'} onClick={pick}
+    <div className="pr-tr pr-row-link" role="row" tabIndex={0} aria-description={detail ? 'Открыть PR: изменения и комментарии' : 'Открыть PR в новой вкладке'}
+      data-tip={it.title} data-tip-trunc onClick={pick}
       onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); pick() } }}>
       <span role="cell" className="pr-td-id mono"><PrGlyph pr={{ index: it.index, state: it.state, url: it.url, updatedAt: it.updatedAt }} />#{it.index}</span>
       <span role="cell" className="pr-row-main">
-        <span className="pr-row-title"><strong>{it.title}</strong></span>
+        <span className="pr-row-title ellipsis"><strong>{it.title}</strong></span>
         <span className="pr-row-meta">
           {it.author && <span>{it.author}</span>}
           <span>{it.repo}</span>

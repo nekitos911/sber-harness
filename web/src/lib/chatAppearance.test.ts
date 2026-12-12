@@ -6,10 +6,11 @@ const ctrl = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, de
 const cmd = { ...ctrl, ctrlKey: false, metaKey: true }
 const key = { ...ctrl, code: 'Equal', key: '=', isComposing: false }
 
-test('размер текста по умолчанию 13 пикселей, сброс не меняет ширину', () => {
+test('размер текста по умолчанию 14 пикселей, сброс не меняет ширину', () => {
   const wide = readAppearance('{"size":18,"width":"wide"}')
-  assert.equal(defaultAppearance.size, 13)
-  assert.deepEqual({ ...wide, size: textSize(wide.size, 0) }, { size: 13, width: 'wide' })
+  assert.equal(defaultAppearance.size, 14)
+  assert.deepEqual({ ...wide, size: textSize(wide.size, 0) }, { size: 14, width: 'wide' })
+  assert.equal(readAppearance('{"size":13,"width":"comfortable"}').size, 13)
   assert.equal(textSize(maxSize, 1), maxSize)
   assert.equal(textSize(minSize, -1), minSize)
   assert.equal(textSize(13, 1), 14)
@@ -20,7 +21,7 @@ test('локальные настройки сохраняют только до
   for (const raw of [null, 'null', 'broken', '{"size":-5,"width":"toString"}', '{"size":12.5,"width":"odd"}']) {
     assert.deepEqual(readAppearance(raw), defaultAppearance)
   }
-  assert.deepEqual(readAppearance('{"size":300,"width":"full"}'), { size: 13, width: 'full' })
+  assert.deepEqual(readAppearance('{"size":300,"width":"full"}'), { size: 14, width: 'full' })
   assert.deepEqual(readAppearance('{"size":16,"width":null}'), { size: 16, width: 'comfortable' })
 })
 

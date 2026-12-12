@@ -151,6 +151,8 @@ const SYNC_WAIT_MS = (Number(process.env.HARNESS_SYNC_WAIT_MIN) || 5) * 60000;
  */
 export async function runAndWait(name, args, progressToken, notify = () => {}, scope = {}) {
   const started = await api('POST', `/api/agent/${encodeURIComponent(name)}`, args, { scope });
+  if (name === 'worker_run' && args.review_changes === true && started?.status === 'not_needed' &&
+      !started.sessionId && typeof started.summary === 'string') return { status: 'not_needed', summary: started.summary };
   const sessionId = started?.sessionId;
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw unknownResult();
   // in the background: nothing to wait for here — the harness brings the result to the caller as a message

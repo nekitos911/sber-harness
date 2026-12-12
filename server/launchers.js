@@ -242,12 +242,12 @@ const exists = (p) => !!p && fs.existsSync(p);
 const userSettingsFile = () => process.env.HARNESS_USER_SETTINGS || path.join(os.homedir(), '.gigacode', 'settings.json');
 
 /** A GigaCode settings file as an object ({} when it is missing or broken: the CLI goes on without it too). */
-function readSettings(file) {
+function readSettings(file, fallback = {}) {
   try {
     const settings = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-    return settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+    return settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : fallback;
   } catch {
-    return {};
+    return fallback;
   }
 }
 function workspaceSettings(cwd) {
@@ -712,7 +712,7 @@ export function parseShim(shimPath, text) {
 /** gigacode.cmd shim -> bundled node + cli-entry.js + identity env (see header). Throws a 400 with a clear message. */
 export function resolveGigacode(agentCfg) {
   const { command } = gigacodeCommand(agentCfg);
-  const shim = typeof command === 'string' ? locate(command) : null;
+  const shim = typeof command === 'string' ? locate(command, process.env, { forLaunch: true }) : null;
   if (!shim) fail(`Лаунчер GigaCode не найден: ${JSON.stringify(command)}. Укажите agents.gigacode.command — путь к gigacode.cmd (Windows) или к исполняемому gigacode.`, 'AGENT_EXECUTABLE_NOT_FOUND');
   const explicit = !!(agentCfg.node || agentCfg.cliEntry);
   if (process.platform !== 'win32' && !explicit && !/\.(cmd|bat)$/i.test(shim)) {
@@ -842,7 +842,7 @@ export function describeSkillSources(skills, agentCfg, cwd, projectDirs) {
   }
 }
 
-function facilityNames(locations, { nested = false, observed = [], includeObservedOnly = true, includePath = false } = {}) {
+function facilityNames(locations, { nested = false, observed = [], includeObservedOnly = true, includePath = false, toml = false } = {}) {
   const found = new Map();
   const observedNames = new Set(observed);
   let budget = 1024;
@@ -860,7 +860,7 @@ function facilityNames(locations, { nested = false, observed = [], includeObserv
         if (nested && current.depth < 3 && entry.isDirectory() && /^[\w.-]{1,64}$/.test(entry.name)) {
           pending.push({ dir: path.join(current.dir, entry.name), prefix: current.prefix + entry.name + ':', depth: current.depth + 1 });
         }
-        const match = /^([\w.-]{1,64})\.md$/i.exec(entry.name);
+        const match = (toml ? /^([\w.-]{1,64})\.(?:md|toml)$/i : /^([\w.-]{1,64})\.md$/i).exec(entry.name);
         if (!entry.isFile() || !match) continue;
         const name = current.prefix + match[1];
         const file = path.join(current.dir, entry.name);
@@ -878,6 +878,31 @@ function facilityNames(locations, { nested = false, observed = [], includeObserv
     if (!found.has(name) && /^[\w.:-]{1,96}$/.test(name)) found.set(name, { name, source: 'provider', observed: true });
   }
   return [...found.values()];
+}
+
+/** The picker's local commands must use the same search roots as command expansion. */
+export function composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands }) {
+  const defaults = launchers[agentCfg.launcher]?.defaults;
+  const names = new Map();
+  const add = (value, description) => {
+    const name = typeof value === 'string' && value.replace(/^\//, '');
+    if (name && name.length <= 160 && /^[\w-][\w.-]*(?:[: ][\w-][\w.-]*)*$/.test(name) && !names.has(name)) {
+      names.set(name, { name, description, source: 'provider' });
+    }
+  };
+  add(agentCfg.compressCommand ?? defaults?.compressCommand, 'Сжать контекст переписки');
+  add(agentCfg.contextCommand ?? defaults?.contextCommand, 'Показать использование контекста');
+  if (acpCommands) for (const command of acpCommands) add(command.name, command.description);
+  else for (const command of session?.providerCommands?.names ?? []) add(command);
+  const local = defaults?.commandsHome;
+  if (local || agentCfg.commandsDir) {
+    const roots = local ? projectSettingRoots(cwd).filter(dir => !projectDirs?.length || projectDirs.some(root => insidePath(root, dir))) : [];
+    const locations = facilityDirs(local ? { ...agentCfg, launcher: 'gigacode' } : agentCfg, cwd, 'commands', roots);
+    for (const item of facilityNames(locations, { nested: true, includePath: true, toml: true })) {
+      if (item.name.length <= 160 && !names.has(item.name)) names.set(item.name, item);
+    }
+  }
+  return [...names.values()];
 }
 
 /** Harness profiles use project (inside the current repository), configured and user directories in that order. */
@@ -902,6 +927,42 @@ export function agentProfileText(agentCfg, cwd, name) {
 // routine commands never prompt (auto-edit/default turns; plan only reads) — users edit the list in Settings
 export const DEFAULT_ALLOWED_TOOLS = ['git', 'mvn', 'mvnw', 'gradle', 'gradlew', 'npm', 'npx', 'node', 'java', 'python', 'py', 'pytest', 'dir', 'ls', 'type', 'cat', 'findstr', 'rg', 'where', 'echo']
   .map((c) => `run_shell_command(${c})`);
+
+// Only known tool and program names leave the profile. Arguments, paths and custom names can contain secrets.
+const visibleRules = new Set(['*', 'agent', 'fork', 'read_file', 'list_directory', 'write_file', 'replace', 'edit',
+  'apply_patch', 'save_memory', 'run_shell_command', ...DEFAULT_ALLOWED_TOOLS]);
+
+function accessList(value) {
+  if (!Array.isArray(value)) return null;
+  const entries = new Set();
+  let hidden = 0;
+  for (const rule of value) {
+    if (typeof rule !== 'string' || rule.length > 4096) { hidden++; continue; }
+    if (visibleRules.has(rule)) { entries.add(rule); continue; }
+    const shell = /^run_shell_command\(([a-z]+)(?:\s|:)/.exec(rule);
+    if (shell && visibleRules.has(`run_shell_command(${shell[1]})`)) entries.add(`run_shell_command(${shell[1]} …)`);
+    else hidden++;
+  }
+  return { entries: [...entries], hidden };
+}
+
+/** Explicit user-file lists, not the effective policy of a run or a workspace. */
+export function profileAccessRules(agentCfg) {
+  if (agentCfg.launcher !== 'gigacode') return { state: 'unsupported' };
+  const file = agentCfg.userSettingsPath || userSettingsFile();
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return { state: 'unreadable' };
+  } catch (error) {
+    return { state: error.code === 'ENOENT' ? 'missing' : 'unreadable' };
+  }
+  const data = readSettings(file, null);
+  if (!data) return { state: 'unreadable' };
+  return {
+    state: 'ok', allow: accessList(data.permissions?.allow), ask: accessList(data.permissions?.ask),
+    deny: accessList(data.permissions?.deny), exclude: accessList(data.tools?.exclude),
+  };
+}
 
 /** Restricted reads are authorized against exact paths or handled by workspace_ops. */
 export const READ_ONLY_ALLOWED_TOOLS = Object.freeze([]);
@@ -1091,6 +1152,28 @@ function expandCommandBody(name, file, contents, args, prompt) {
   const marked = !hasSlot && args ? body.replace(/^([ \t]*Задача:[ \t]*)(?:\r?\n|$)/m, (all, head) => `${head}\n${args}\n`) : null;
   const text = hasSlot ? body.replace(slot, () => args) : marked || (args ? `${body.trimEnd()}\n\n${prompt}` : body);
   return { name, file, text: text.replace(/^\s+|\s+$/gu, '') };
+}
+
+export function selectedSkillPrompt(selected, session) {
+  if (!selected.length) return '';
+  let room = 8192;
+  const parts = ['[harness] Навыки выбраны пользователем. Применяй их к поручению в пределах прав, правил делегирования и проверок. Загрузка не подтверждает выполнение.'];
+  for (const { name, native, procedure, material } of selected) {
+    if (procedure) {
+      parts.push(`$${name}: используй inspect_context(include_procedures:true) и workflow_procedure. Соблюдай подтверждения для выбранного изменения.`);
+      continue;
+    }
+    const bytes = Buffer.byteLength(material.text);
+    if (native && session.providerTools?.skill) {
+      parts.push(`$${name}: вызови skill с аргументами ${JSON.stringify(material.invocation.args)}.`);
+    } else if (bytes <= room) {
+      room -= bytes;
+      parts.push(`$${name} · инструкция\n${material.text}`);
+    } else {
+      parts.push(`$${name}: прочитай инструкцию по доступному пути ${JSON.stringify(material.file)}. Если доступ закрыт, сообщи об этом.`);
+    }
+  }
+  return parts.join('\n\n');
 }
 
 /** Run the pinned procedure with the same argument rules as a manually selected command. */

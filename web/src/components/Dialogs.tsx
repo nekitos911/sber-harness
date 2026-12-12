@@ -691,7 +691,7 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
 
   return (
     <Modal
-      title="Создать pull request"
+      title="Создать пулл-реквест"
       submitLabel="Создать PR"
       busy={busy}
       progress={operation?.step || step || "Создаём PR…"}
@@ -713,17 +713,21 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
     >
       <fieldset className="dialog-fields" disabled={busy}>
       {(operation?.error || error) && <p className="field-error" role="alert">{operation?.error || error}</p>}
+      <div className="pr-project" data-tip={cwd}><Folder aria-hidden /><span className="ellipsis">{basename(cwd) || cwd}</span></div>
       <div className="pr-branches">
         <div className="field">
-          <span>Из ветки · {basename(cwd)}</span>
-          <span className="mono ellipsis" data-tip={suggest?.branch || cwd}>{suggest?.branch || '—'}</span>
+          <span>Исходная ветка</span>
+          <div className="pr-source" data-tip={suggest?.branch || undefined} data-tip-trunc>
+            <GitBranch aria-hidden /><span className="ellipsis">{suggest?.branch || (loadingTarget ? 'Загрузка…' : '—')}</span>
+          </div>
         </div>
         <div className="field">
-          <span>В ветку</span>
-          <BranchRefPicker cwd={cwd} label="Целевая ветка PR" value={base} onChange={selectTarget} suggested={[initBase, ...targets].filter((t): t is string => !!t && t !== suggest?.branch)} />
+          <span>Целевая ветка</span>
+          <BranchRefPicker cwd={cwd} label="Целевая ветка PR" value={sameBranch ? '' : base} source={suggest?.branch}
+            onChange={selectTarget} suggested={[initBase, ...targets].filter((t): t is string => !!t && t !== suggest?.branch)} />
         </div>
       </div>
-      {sameBranch && <p className="field-error" role="status">Ветки совпадают. Выберите другую целевую ветку.</p>}
+      {sameBranch && <p className="field-hint" role="status">Выберите ветку, в которую нужно внести изменения.</p>}
       {targetError && <div className="row"><span className="field-error" role="alert">{targetError}</span>
         <button type="button" className="btn btn-sm" onClick={() => setTarget({ ...target })}>Повторить</button></div>}
       <label className="field">
@@ -741,7 +745,7 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
         </span>
         {preview
           ? <div className="md-preview">{body.trim() ? <Markdown text={body} /> : <p className="muted">Пусто</p>}</div>
-          : <textarea className="textarea" rows={10} aria-labelledby="pr-body-label" aria-invalid={bytes(body) > PR_BODY_BYTES} value={body} disabled={gen.running} data-generating={gen.running || undefined} onChange={(e) => edit({ body: e.target.value })} />}
+          : <textarea className="textarea" rows={6} aria-labelledby="pr-body-label" aria-invalid={bytes(body) > PR_BODY_BYTES} value={body} disabled={gen.running} data-generating={gen.running || undefined} onChange={(e) => edit({ body: e.target.value })} />}
       </div>
       </fieldset>
     </Modal>
@@ -786,11 +790,11 @@ function SessionPermsDialog({ id }: { id: string }) {
     if (saved) setState((st) => ({ sessions: upsert(st.sessions, saved) }))
   }
   return (
-    <Modal title="Разрешения этого чата" submitLabel="Готово" onClose={closeDialog} onSubmit={closeDialog}>
+    <Modal title="Разрешения этого чата" submitLabel="Готово" cancelLabel={null} onClose={closeDialog} onSubmit={closeDialog}>
       {list.length ? (
         <div className="chips-row">{list.map((p) => <Chip key={p} mono onRemove={() => void remove(p)} removeLabel={`Убрать ${p}`}>{p}</Chip>)}</div>
-      ) : <p className="muted">Отдельных разрешений нет: действуют общие из настроек агента.</p>}
-      <p className="field-hint">Появляются, когда в карточке разрешения выбрано «Разрешать всегда в этой сессии».</p>
+      ) : <p className="muted">Для этого чата действуют общие разрешения агента.</p>}
+      <p className="field-hint">{list.length ? 'Удаление разрешения действует сразу.' : 'Здесь появятся правила, которые вы разрешите для этого чата.'}</p>
       {!s.parentId && s.kind === 'chat' && !s.archived && <>
         <Checkbox checked={!!s.delegateReadApprovals} disabled={savingDelegation} onChange={(enabled) => void runDelegation(async () => {
           const saved = await tryApi<Session>('POST', `/sessions/${encodeURIComponent(id)}/approval-delegation`, { enabled })

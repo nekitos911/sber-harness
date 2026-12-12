@@ -19,6 +19,12 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   toggleMaximize: () => ipcRenderer.send('desktop:toggle-maximize'),
   close: () => ipcRenderer.send('desktop:close'),
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
+  keepAwake: (mode) => ipcRenderer.invoke('desktop:keep-awake', mode),
+  onKeepAwake: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('desktop:keep-awake-changed', listener);
+    return () => ipcRenderer.removeListener('desktop:keep-awake-changed', listener);
+  },
   runtimeMode: () => ipcRenderer.invoke('desktop:runtime-mode'),
   resourceMetrics: accounted => ipcRenderer.invoke('desktop:resource-metrics', accounted),
   cancelDrain: () => ipcRenderer.invoke('desktop:cancel-drain'),

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { api, errorText, qs, tryApi } from '../api'
+import { api, errorText, isSystemFailure, qs, tryApi } from '../api'
 import { activeTabOfView, containingWorktree, getState, openTab, setState, useStore, wtKey, type GitInfo, type RecordedEditRef } from '../store'
 import type { GitStatus } from '../types'
 import { parseDiff, type DiffFile } from './diff'
@@ -11,6 +11,48 @@ import { basename, normPath } from './format'
 
 const inflight = new Map<string, Promise<void>>()
 const again = new Set<string>()
+
+// Focus and visibility usually arrive together. Batch the visible checkouts and expanded
+// projects once, without an interval or a status probe for each linked tree.
+const visibleGit = new Set<{ cwd: string | null; projects: string }>()
+let returnTimer: number | undefined
+function onReturn() {
+  window.clearTimeout(returnTimer)
+  if (document.visibilityState !== 'visible') return
+  returnTimer = window.setTimeout(() => {
+    const state = getState()
+    if (state.conn !== 'open' || document.visibilityState !== 'visible' ||
+        state.view.kind === 'screen' && state.view.screen === 'settings') return
+    const sidebarVisible = window.matchMedia('(max-width: 999px)').matches ? state.sbOverlay : state.sidebar
+    const folders = new Map<string, string>()
+    const projects = new Set<string>()
+    for (const watch of visibleGit) {
+      if (watch.cwd) folders.set(wtKey(watch.cwd), watch.cwd)
+      if (sidebarVisible && watch.projects) for (const id of watch.projects.split(',')) projects.add(id)
+    }
+    for (const [k, cwd] of folders) if (!inflight.has(k)) void refreshGit(cwd)
+    void loadWorktreesOf([...projects])
+  }, 120)
+}
+
+export function useGitOnReturn(cwd: string | null, projects = '') {
+  useEffect(() => {
+    if (!cwd && !projects) return
+    const watch = { cwd, projects }
+    visibleGit.add(watch)
+    if (visibleGit.size === 1) {
+      window.addEventListener('focus', onReturn)
+      document.addEventListener('visibilitychange', onReturn)
+    }
+    return () => {
+      visibleGit.delete(watch)
+      if (visibleGit.size) return
+      window.clearTimeout(returnTimer)
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
+    }
+  }, [cwd, projects])
+}
 
 export async function openChatFileDiff(cwd: string, path: string) {
   const target = await tryApi<{ cwd: string; path: string }>('GET', `/git/file-target${qs({ cwd, path })}`)
@@ -52,13 +94,14 @@ async function load(cwd: string): Promise<GitInfo> {
     }
     return { status, error: null, files }
   } catch (e) {
-    return { status: null, error: errorText(e), files: null }
+    return { status: null, error: errorText(e), files: null, accessBlocked: isSystemFailure(e) }
   }
 }
 
 /** Re-read git status + diff of a worktree; a request while one is running queues exactly one more. */
-export function refreshGit(cwd: string) {
+export function refreshGit(cwd: string, manual = false) {
   const k = wtKey(cwd)
+  if (!manual && getState().git[k]?.accessBlocked) return
   if (!getState().loaded) return // workspaces unknown yet; the watchers run again once /state arrives
   // The projects folder and plain folders are not repositories: say so without asking git.
   if (getState().workspaces.some((w) => (w.kind === 'root' || w.kind === 'folder') && wtKey(w.path) === k)) {
@@ -72,6 +115,7 @@ export function refreshGit(cwd: string) {
       again.delete(k)
       const info = await load(cwd)
       setState((s) => ({ git: { ...s.git, [k]: info } }))
+      if (info.accessBlocked) { again.delete(k); break }
     } while (again.has(k))
   })().finally(() => inflight.delete(k))
   inflight.set(k, request)
@@ -97,13 +141,7 @@ export function useGitWatch(cwd: string | null) {
     if (navigationOnly && !fromTerminal && (tab?.startsWith('d:') || tab?.startsWith('f:')) && getState().git[wtKey(cwd)]?.status) return
     refreshGit(cwd)
   }, [cwd, sig, loaded, tab])
-  useEffect(() => {
-    if (!cwd) return
-    const on = () => { if (document.visibilityState === 'visible') refreshGit(cwd) }
-    window.addEventListener('focus', on)
-    document.addEventListener('visibilitychange', on)
-    return () => { window.removeEventListener('focus', on); document.removeEventListener('visibilitychange', on) }
-  }, [cwd])
+  useGitOnReturn(cwd)
 }
 
 export const diffOf = (files: DiffFile[] | null | undefined, path: string) => {

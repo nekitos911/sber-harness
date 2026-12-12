@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { samePath } from './workspace-paths.js';
+import { localWorktree } from './git.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const transient = /timed?\s*out|timeout|retry.after|temporar|rate.limit|\b429\b|ECONN|unknown.delivery|unknown.result|ожида|таймаут/i;
@@ -13,10 +14,46 @@ const shell = /^(?:run_shell_command|bash|shell|exec_command|exec)$/i;
 const build = /^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:build|test|typecheck)|(?:(?:\.[/\\])?(?:mvnw?|gradlew?)(?:\.bat|\.cmd)?|cargo|dotnet|go|cmake|make)\s+(?:test|build|check|compile|--build))\b/i;
 let sampling = false;
 
+// Remember only the command identities selected for this turn. No history or Git read on a timer.
+const proposed = new WeakMap();
+export function rememberChecks(session, checks) {
+  const prior = proposed.get(session);
+  const commands = new Set(prior && prior.turn === session.turnCount ? prior.commands : []);
+  for (const row of checks) if (Array.isArray(row.command)) commands.add(row.command.join(' '));
+  proposed.set(session, { turn: session.turnCount, commands: [...commands].slice(-32) });
+}
+
+function isCheck(cmd, planned) {
+  if (planned?.includes(cmd) || build.test(cmd)) return true;
+  const [runner, ...args] = cmd.split(/\s+/);
+  return ['mvn', 'mvn.cmd', 'mvnw', 'mvnw.cmd', './mvnw', '.\\mvnw.cmd'].includes(runner) &&
+    args.some(arg => ['test', 'verify', 'test-compile'].includes(arg));
+}
+
+export function checkCommands(session, db) {
+  const hints = proposed.get(session);
+  const method = db.nativeWorkflows?.[session.id]?.method;
+  return [...(hints && hints.turn === session.turnCount ? hints.commands : []),
+    ...(method?.checks ?? []).filter(row => Array.isArray(row.command)).map(row => row.command.join(' '))];
+}
+
+export function unfinishedChecks(tools, cwd, planned, previous = []) {
+  const pending = new Set(previous);
+  for (const t of tools) {
+    if (!t || !shell.test(t.name) || !localBuild(t, cwd, t.observation?.directory, planned)) continue;
+    const cmd = digest((t.input.command ?? t.input.cmd).trim());
+    const code = t.observation?.exitCode ?? t.exitCode;
+    if (t.timedOut || t.observation?.timedOut || t.observation?.outcome && t.observation.outcome !== 'completed' || t.observation?.signal) pending.add(cmd);
+    else if (t.status === 'ok' && code === 0) pending.delete(cmd);
+    else if (t.status === 'error' || Number.isInteger(code) && code !== 0) pending.add(cmd);
+  }
+  return [...pending];
+}
+
 // Only simple local commands have a useful Git snapshot. Explicitly redirected builds have unknown inputs.
-function localBuild(tool, cwd, directory) {
+function localBuild(tool, cwd, directory, planned) {
   const cmd = tool.input?.command ?? tool.input?.cmd;
-  if (!cwd || typeof cmd !== 'string' || !build.test(cmd.trim()) || /[;&|\r\n<>$`]|--(?:prefix|project|workspace|manifest-path|build-directory)\b|(?:^|\s)-(?:C|f|p)\b/.test(cmd)) return false;
+  if (!cwd || typeof cmd !== 'string' || !isCheck(cmd.trim(), planned) || /[;&|\r\n<>$`]|--(?:prefix|project|workspace|manifest-path|build-directory)\b|(?:^|\s)-(?:C|f|p)\b/.test(cmd)) return false;
   const framedDir = /^Command: [^\r\n]+\r?\nDirectory: ([^\r\n]+)/.exec(tool.output)?.[1];
   return [directory, framedDir === '(root)' ? null : framedDir, tool.input.directory, tool.input.cwd, tool.input.workdir, tool.input.working_directory, tool.input.dir_path]
     .every(value => value == null || typeof value === 'string' && samePath(path.resolve(cwd, value), cwd));
@@ -40,7 +77,7 @@ export function resetBehavior(state) {
 }
 
 // Historical facts only. Never retry a lost receipt or interrupt a tool. All state belongs to this turn.
-export async function observeBehavior(state, tool, revision, { cwd, observation, snapshot = candidateEvidence } = {}) {
+export async function observeBehavior(state, tool, revision, { cwd, observation, planned, snapshot = candidateEvidence } = {}) {
   const output = tool.output;
   if (state.collecting) { resetBehavior(state); return; }
   if (state.revision !== revision) { resetBehavior(state); state.revision = revision; }
@@ -66,7 +103,8 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
   }
   const isShell = shell.test(tool.name);
   if (isShell) {
-    if (!failedExit || !localBuild(tool, cwd, observation?.directory) || sampling ||
+    if (!failedExit || !localBuild(tool, cwd, observation?.directory, planned) || sampling ||
+        (snapshot === candidateEvidence && !localWorktree(cwd)) ||
         (state.samples ?? 0) >= 6 || observation?.truncated || observation?.signal ||
         observation?.outcome && observation.outcome !== 'completed') { resetBehavior(state); return; }
     // A single outstanding scan across sessions, up to six failed builds per turn. Successful commands cost no Git IO.
@@ -106,7 +144,7 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
   const text = cycle ? 'Два неудачных вызова повторились в порядке A/B/A/B с прежними результатами.'
     : isShell ? 'Три сборки вернули одну ошибку. После каждой наблюдался тот же Git-снимок.'
       : 'Три одинаковых вызова вернули одну ошибку.';
-  return state.pending = { text: text + ' Проверь причину перед повтором.', expires: Date.now() + 60000 };
+  return state.pending = { text: text + ' Не повторяй тот же вызов. Сверь причину, измени подход и проверь результат. Продолжи независимые пункты.', expires: Date.now() + 60000 };
 }
 // Recheck only once at the safe delivery point. The caller revalidates the live turn, user queue and lease afterwards.
 export async function verifyBuildAdvice(state, cwd, snapshot = candidateEvidence) {

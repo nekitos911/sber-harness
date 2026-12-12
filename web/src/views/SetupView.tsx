@@ -9,10 +9,12 @@ import { Button, Select, Switch } from '../components/ui'
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
 import { workflowStageNames } from '../components/WorkflowTools'
 import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
-import { approvalOption, questionModes, questionOptions } from '../components/AgentModes'
+import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
+import { agentModeTone, approvalOption, questionModes, questionOptions } from '../components/AgentModes'
 import { AgentStatus } from '../components/AgentConnection'
 
 import { ModelPicker } from '../components/pickers/ModelPicker'
+import { pickerModels, teamModelHint } from '../lib/models'
 import { basename } from '../lib/format'
 import './setup.css'
 
@@ -40,7 +42,7 @@ const strategies = [{ value: 'adaptive', label: 'По сложности зад�
 type Options = NonNullable<Settings['orchestration']>
 type Profile = Pick<Partial<Settings['agents'][string]>, 'approvalMode' | 'model' | 'transport'>
 
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return <div className="setup-field"><div><strong>{label}</strong>{hint && <p>{hint}</p>}</div>{children}</div>
 }
 
@@ -131,6 +133,7 @@ export function SetupView() {
   const model = selectedModel || meta?.defaultModel || agent?.defaultModel
   const modelLabel = meta?.models?.find(m => m.id === model)?.label || model || 'Автовыбор модели'
   const team = (options.subagents ?? settings?.orchestration?.subagents) !== 'builtin'
+  const teamHint = team && a && teamModelHint(a, pickerModels(agent?.models, a.models))
   const recoveryField = <Field label="Продолжать после сбоя" hint={autoResume
     ? 'При сомнении в результате записи агент дождётся подтверждения.'
     : 'После перезапуска вы решаете, когда продолжить работу.'}>
@@ -219,6 +222,9 @@ export function SetupView() {
         </div>
         <h2>Распределение работы и восстановление</h2>
         <div className="setup-block">
+          {settings?.orchestration?.smartFeatures && <SmartFeatureOptions compact
+            value={{ ...settings.orchestration.smartFeatures, ...options.smartFeatures }}
+            onChange={patch => setOptions(previous => ({ ...previous, smartFeatures: { ...previous.smartFeatures, ...patch } }))} />}
           <Field label="Как распределять задачи" hint={strategy === 'adaptive' ? 'Команда подключится, если задачу можно разделить.' :
             strategy === 'plan' ? 'Работа остановится после составления плана.' : strategy === 'team' ? 'Для независимых частей агент соберёт команду.' : 'Один исполнитель, кроме обязательных проверок.'}>
             <Select label="Стратегия выполнения" value={strategy} onChange={strategy => setOptions({ ...options, strategy })}
@@ -265,11 +271,16 @@ export function SetupView() {
           <Field label="Новые чаты" hint={[demo ? 'Демо-агент' : agent?.label, modelLabel, folder ? basename(folder.path) || folder.path : 'Папка не выбрана'].filter(Boolean).join(' · ')}>
             <Button size="sm" onClick={() => changeStep(0)} tip={folder?.path}>Агент и папка<ChevronRight /></Button>
           </Field>
-          <Field label="Как будет работать агент" hint={[mode && modeShort(mode), questionModes[autonomy].label,
-            strategies.find(item => item.value === strategy)?.label, team ? 'Чаты исполнителей в Harness' : 'Встроенные исполнители'].filter(Boolean).join(' · ')}>
+          <Field label="Как будет работать агент" hint={<>
+            {mode && <><span data-tone={agentModeTone(mode)}>{modeShort(mode)}</span> · </>}
+            <span data-tone={agentModeTone(autonomy)}>{questionModes[autonomy].label}</span>
+            {' · '}{strategies.find(item => item.value === strategy)?.label} · {team ? 'Чаты исполнителей в Harness' : 'Встроенные исполнители'}
+          </>}>
             <Button size="sm" onClick={() => changeStep(1)}>Изменить<ChevronRight /></Button>
           </Field>
-          {recoveryField}
+          {teamHint && <Field label="Для работы в команде" hint={teamHint}>
+            {link('Настроить модели', 'Субагенты')}
+          </Field>}
         </div>
         <h2>Навыки GigaCode</h2>
         <div className="setup-block">

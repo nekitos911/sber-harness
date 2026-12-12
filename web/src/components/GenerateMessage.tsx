@@ -1,11 +1,37 @@
 import { useCallback, useRef, useState } from 'react'
 import { Sparkles } from 'lucide-react'
 import { api, errorText } from '../api'
-import { useFeature } from '../store'
+import { useFeature, useStore } from '../store'
+import { workspaceFor } from '../lib/actions'
+import type { CommitAdvice } from '../lib/commitAdvice'
 import { endJob, startJob } from '../lib/jobs'
 import { useElapsed } from '../lib/live'
 
-export interface Generated { title: string; body: string }
+export interface Generated { title: string; body: string; commitAdvice?: CommitAdvice }
+
+export function useCommitAdvice(cwd: string) {
+  return useStore(st => st.settings?.orchestration?.smartFeatures?.advice !== false &&
+    st.settings?.git.conventionsByWorkspace?.[workspaceFor(cwd) ?? '']?.commitAdvice !== false)
+}
+
+const adviceLabel = {
+  single: 'Можно объединить в один коммит',
+  split: 'Лучше разделить на несколько коммитов',
+  uncertain: 'Проверьте, связаны ли изменения',
+}
+
+export function CommitSuggestion({ advice }: { advice: CommitAdvice }) {
+  if (!Object.hasOwn(adviceLabel, advice.mode) || typeof advice.reason !== 'string') return null
+  return <details className="commit-advice">
+    <summary>{adviceLabel[advice.mode]}</summary>
+    <p>{advice.reason}</p>
+    {Array.isArray(advice.groups) && advice.groups.map((group, i) =>
+      typeof group?.title === 'string' && Array.isArray(group.paths) && <div key={i}>
+        <strong>{group.title}</strong>
+        <ul>{group.paths.map((path, j) => typeof path === 'string' && <li key={j}><code>{path}</code></li>)}</ul>
+      </div>)}
+  </details>
+}
 
 /**
  * POST /git/generate (feature git-generate): GigaCode writes the commit / PR message from the diff and the task.
@@ -23,7 +49,7 @@ export function useGenerate(cwd: string, kind: 'commit' | 'pr', base?: string | 
       const r = await api<Generated>('POST', '/git/generate', { cwd, kind, base: base || undefined }, { jobId })
       if (my !== token.current) return null
       setSt({ running: false, started: 0, error: null })
-      return { title: r?.title ?? '', body: r?.body ?? '' }
+      return { title: r?.title ?? '', body: r?.body ?? '', commitAdvice: kind === 'commit' ? r?.commitAdvice : undefined }
     } catch (e) {
       if (my === token.current) setSt({ running: false, started: 0, error: errorText(e) })
       return null

@@ -1,6 +1,6 @@
 import { StopCommand, StopWorker } from './StopActivity'
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { ArrowLeft, ChevronUp, Clipboard, Folder, MessageSquare, FolderGit2, SquareTerminal, Users, X } from 'lucide-react'
+import { ArrowLeft, ChevronUp, Clipboard, Clock, Folder, MessageCircle, MessageSquare, FolderGit2, SquareTerminal, TriangleAlert, Users, X } from 'lucide-react'
 import { openSession, openWorktree, showPanel, useStore } from '../../store'
 import { PlanProgress } from '../PlanProgress'
 import { workerName, workerPlan } from '../../lib/workerName'
@@ -31,7 +31,7 @@ const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
 /** The right inspector keeps the history. These controls show current activity even when it is open. */
 export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionId: string }) {
   const sessions = useStore(s => s.sessions)
-  const { workers: allWorkers, family, sources, summary } = useMemo<Team>(() => {
+  const { workers, family, sources, summary } = useMemo<Team>(() => {
     const { live, done } = dockRows(sessions, sessionId)
     const own = sessions.find((s) => s.id === sessionId)
     const workers = [...live, ...done.filter((s) => s.executionQueued || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
@@ -47,11 +47,6 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const connected = useStore((s) => s.conn === 'open')
   const owner = useStore(s => s.sessions.find(session => session.id === sessionId))
   const plan = owner?.orchestrationPlan
-  const workers = useMemo(() => {
-    if (!plan) return allWorkers
-    const represented = new Set(plan.nodes.map(n => n.sessionId))
-    return allWorkers.filter(w => !represented.has(w.id))
-  }, [plan, allWorkers])
   const sub = useStore((s) => s.subagents[sessionId]?.items ?? EMPTY_ITEMS)
   const internal = useMemo(() => standaloneRegistryAgents(sub, family).filter((a) => CURRENT_SUBAGENT.has(a.state)), [sub, family])
   const commandKey = useStore((s) => {
@@ -93,8 +88,10 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const commandLabel = runningCommands
     ? `Фоновые процессы · ${runningCommands} ${runningCommands === 1 ? 'выполняется' : 'выполняются'}`
     : `Фоновые процессы · ${commandCount}`
-  const workerNotes = [summary, waitingWorkers && `Ждут · ${waitingWorkers}`, startingWorkers && `Запуск · ${startingWorkers}`, queuedWorkers && `В очереди · ${queuedWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
+  const workerNotes = [!plan && summary, waitingWorkers && `Ждут · ${waitingWorkers}`, startingWorkers && `Запуск · ${startingWorkers}`, queuedWorkers && `В очереди · ${queuedWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
   const commandNotes = unknownCommands ? `Не подтверждены · ${unknownCommands}` : ''
+  const backgroundLabel = !runningCommands ? 'Фон · нет данных'
+    : unknownCommands ? `В фоне ${runningCommands} из ${commandCount}` : `В фоне ${commandCount}`
   const rowId = (row: Owner) => `${baseId}-${row.owner}-${row.id}`
 
   useEffect(() => {
@@ -113,19 +110,24 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     }
   }, [selected])
 
-  const onlyHelper = !plan && !internal.length && family.length === 1 ? family[0] : undefined
   const hasPlan = !!(plan?.nodes.length || owner?.planOpen?.some(step => step.trim()))
+  const onlyHelper = !hasPlan && !internal.length && family.length === 1 ? family[0] : undefined
+  const workerStatus = [workerLabel, workerNotes].filter(Boolean).join(' · ')
+  const commandStatus = [commandLabel, commandNotes].filter(Boolean).join(' · ')
+  const workerAlert = lostWorkers ? 'error' : waitingWorkers ? 'ask' : unknownWorkers ? 'unknown' : undefined
+  const WorkerIcon = lostWorkers ? TriangleAlert : waitingWorkers ? MessageCircle : unknownWorkers ? Clock : Users
   if (!hasPlan && !commandCount && !workerCount && !summary && !onlyHelper) return null
   return (
-    <div className="chat-activity" role="group" aria-label="Активность чата">
+    <div className="chat-activity" role="group" aria-label="Активность чата" data-plan={hasPlan || undefined}>
       {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
       {onlyHelper && <SingleHelper id={onlyHelper.id} />}
       {!onlyHelper && workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
-          icon={<Users aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'workers'}
-          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} tip={workerNotes || undefined} onClick={() => toggle('workers')}>
-          {runningWorkers > 0 && <span className="chat-activity-live" aria-hidden />}
-          <span>{workerLabel}</span>{workerNotes && <span className="chat-activity-counts">{workerNotes}</span>}
+          icon={<WorkerIcon aria-hidden />} data-alert={workerAlert} aria-description={hasPlan ? workerStatus : undefined}
+          aria-haspopup="dialog" aria-expanded={panel === 'workers'}
+          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} tip={hasPlan ? workerStatus : workerNotes || undefined} onClick={() => toggle('workers')}>
+          {!hasPlan && !workerAlert && runningWorkers > 0 && <span className="chat-activity-live" aria-hidden />}
+          {hasPlan ? <span>Агенты {workerCount}</span> : <><span>{workerLabel}</span>{workerNotes && <span className="chat-activity-counts">{workerNotes}</span>}</>}
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
@@ -135,15 +137,18 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
       </Button>}
       {commandCount > 0 && (
         <Button ref={commandsButton} size="sm" variant="ghost" className="chat-activity-toggle"
-          icon={<SquareTerminal aria-hidden />} aria-haspopup="dialog" aria-expanded={panel === 'commands'}
-          aria-controls={panel === 'commands' ? `${baseId}-commands` : undefined} onClick={() => toggle('commands')}>
-          {runningCommands > 0 && <span className="chat-activity-live" aria-hidden />}
-          <span>{commandLabel}</span>{commandNotes && <span className="chat-activity-counts">{commandNotes}</span>}
+          icon={unknownCommands ? <Clock aria-hidden /> : <SquareTerminal aria-hidden />}
+          data-alert={unknownCommands ? 'unknown' : undefined} aria-description={hasPlan ? commandStatus : undefined}
+          aria-haspopup="dialog" aria-expanded={panel === 'commands'}
+          aria-controls={panel === 'commands' ? `${baseId}-commands` : undefined} tip={hasPlan ? commandStatus : undefined} onClick={() => toggle('commands')}>
+          {!hasPlan && runningCommands > 0 && <span className="chat-activity-live" aria-hidden />}
+          {hasPlan ? <span>{backgroundLabel}</span> : <><span>{commandLabel}</span>{commandNotes && <span className="chat-activity-counts">{commandNotes}</span>}</>}
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
       <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
         placement="top-center" preferAbove label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
+        {hasPlan && <p className="activity-summary">{workerStatus}</p>}
         <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}>
           {workers.map(({ id, indent }) => <AgentRow key={id} id={id} indent={indent} connected={connected} />)}
           {internal.map((agent) => <InternalRow key={agent.id} agent={agent} />)}
@@ -152,6 +157,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
       <Popover anchor={commandsButton} open={panel === 'commands' && commandCount > 0} onClose={close}
         placement="top-center" preferAbove label={selected ? 'Команда' : 'Фоновые команды'} className="chat-activity-pop">
         <div id={`${baseId}-commands`}>
+          {hasPlan && !selected && <p className="activity-summary">{commandStatus}</p>}
           {selected ? <CommandView command={selected} backButton={backButton}
             running={connected && commands.some((c) => rowId(c) === rowId(selected) && backgroundActivityRunning(c, activityNow))}
             back={() => { returnTo.current = rowId(selected); setSelected(null) }}
@@ -211,7 +217,8 @@ const AgentRow = memo(function AgentRow({ id, indent, connected }: { id: string;
 function AgentRowView({ session: s, indent, connected }: { session: Session; indent: number; connected: boolean }) {
   const tool = useCurrentTool(s)
   const plan = useStore(st => workerPlan(s, st.sessions))
-  const title = workerName(s, plan).primary || s.id
+  const name = workerName(s, plan)
+  const title = name.primary || s.id
   const tree = s.worktreePath
   const status = workerState(s, tool, connected)
   const model = sidebarModel(s)
@@ -225,12 +232,13 @@ function AgentRowView({ session: s, indent, connected }: { session: Session; ind
   return (
     <li className={`chat-activity-row chat-activity-depth-${Math.min(indent, 3)}`}>
       <button type="button" className="chat-activity-entry" aria-label={`Открыть чат «${title}»`}
-        aria-description={[ROLE[s.role], modelName, status].filter(Boolean).join('. ')} onClick={() => openSession(s.id)}>
+        aria-description={[name.teamRole || ROLE[s.role], modelName, status].filter(Boolean).join('. ')} onClick={() => openSession(s.id)}>
         {icon}
         <span className="chat-activity-text">
           <strong className="ellipsis" data-tip={title} data-tip-trunc>{title}</strong>
           <span className="chat-activity-meta worker-meta">
             <span className="ellipsis" data-tip={status} data-tip-trunc>{status}</span>
+            {name.teamRole && <span className="ellipsis" data-tip={name.teamRole}>{name.teamRole}</span>}
             <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
             {tree && <span className="ellipsis" data-tip={tree}>{basename(tree)}</span>}
           </span>

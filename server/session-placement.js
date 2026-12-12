@@ -48,7 +48,7 @@ export function createSessionPlacement(store, { worktrees = git.worktrees, local
       return owner && !owner.linked && samePath(owner.commonDir, tree.commonDir);
     };
     const main = mainPath && db.workspaces.find((w) => w.isGit && samePath(w.path, mainPath));
-    const cached = !main && tree.linked && db.workspaces.find((w) => wtLists.get(w.path)?.list.some((t) => samePath(t.path, tree.root)));
+    const cached = !main && tree.linked && db.workspaces.find((w) => wtLists.get(w.path)?.list.some((t) => t.available !== false && samePath(t.path, tree.root)));
     const owner = [selected, main, cached].find(mayOwnTree);
     return { workspaceId: owner?.id ?? exact?.id ?? null, ...placement };
   }
@@ -61,7 +61,7 @@ export function createSessionPlacement(store, { worktrees = git.worktrees, local
     if (shared) return shared;
     // A chat opened from the sidebar already names its workspace. Confirm its location before scanning unrelated repos.
     if (selected?.isGit) {
-      const exact = (await worktreesOf(selected.path)).find((wt) => samePath(wt.path, cwd));
+      const exact = (await worktreesOf(selected.path, fresh)).find((wt) => wt.available !== false && samePath(wt.path, cwd));
       if (exact) return { workspaceId: selected.id, worktreePath: exact.path, worktreeKind: exact.main ? 'main' : 'linked', system: false };
     } else if (selected && samePath(selected.path, cwd)) {
       // A normal projects folder has no enclosing .git directory (or .git file for a linked worktree).
@@ -77,7 +77,7 @@ export function createSessionPlacement(store, { worktrees = git.worktrees, local
     const lists = await Promise.all(db.workspaces.filter((x) => x.isGit).map(async (w) => [w, await worktreesOf(w.path, fresh)]));
     for (const [w, list] of lists) {
       for (const t of list) {
-        if (insidePath(t.path, cwd) && (!best || t.path.length > best.path.length)) best = { id: w.id, path: t.path, main: t.main };
+        if (t.available !== false && insidePath(t.path, cwd) && (!best || t.path.length > best.path.length)) best = { id: w.id, path: t.path, main: t.main };
       }
     }
     // a worktree created in the last 30 s is not in the cache yet — but a registered non-git folder (the projects folder,

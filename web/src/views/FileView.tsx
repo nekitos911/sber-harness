@@ -5,12 +5,13 @@ import { Compartment, EditorState, Prec, Transaction, type Text } from '@codemir
 import { syntaxHighlighting } from '@codemirror/language'
 import { gotoLine, openSearchPanel } from '@codemirror/search'
 import { Check, ClipboardCopy, Ellipsis, FileWarning, FolderOpen, ListOrdered, MessageSquarePlus, Save, Search, WrapText } from 'lucide-react'
-import { api, ApiError, errorText, qs } from '../api'
+import { api, ApiError, errorText, isSystemFailure, qs } from '../api'
 import { dirtyKey, openDialog, setDirty, tabKey, toast, useFeature } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { FileComment } from '../components/panel/FileComment'
 import { shortcut } from '../lib/keys'
+import { attachmentName } from '../lib/attachments'
 import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
 import { Markdown } from '../components/Markdown'
 import { IconButton, MenuButton, RefreshButton, Segmented } from '../components/ui'
@@ -52,6 +53,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const key = dirtyKey(cwd, tabKey({ kind: 'file', cwd, path }))
   const clipboardFile = path === 'Вставленный текст.txt' && /[\\/]attachments[\\/]clipboard[\\/][a-f0-9-]{36}$/.test(cwd)
   const [load, setLoad] = useState<Load>({ state: 'loading' })
+  const readOnly = clipboardFile || (load.state === 'ready' && !!load.file.readOnly)
   const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''
   const isMarkdown = extension === 'md' || extension === 'markdown'
   const canReveal = useFeature('open-file')
@@ -64,6 +66,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const [dirty, setLocalDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [checking, setChecking] = useState(false)
+  const [warning, setWarning] = useState<{ action: 'read' | 'write' | 'open'; text: string }>()
+  const readBlocked = useRef(false)
   const [conflict, setConflict] = useState<Conflict | null>(null)
   const [compare, setCompare] = useState(false)
   const [comparisonDraft, setComparisonDraft] = useState('')
@@ -128,6 +132,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   }
 
   const checkDisk = async (discardDraft = false, reportError = false, afterConflict = false) => {
+    if (readBlocked.current && !reportError && !afterConflict) return false
     const v = view.current
     if (!v || !version.current || (savePending.current && !afterConflict)) return false
     const id = ++readId.current
@@ -138,6 +143,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       const url = discardDraft ? endpoint : endpoint + '&ifVersion=' + encodeURIComponent(version.current)
       const file = await api<FsFile | { unchanged: true; version: string }>('GET', url)
       if (id !== readId.current || view.current !== v) return false
+      readBlocked.current = false
+      setWarning(old => old?.action === 'read' ? undefined : old)
       if ('unchanged' in file) {
         setConflict(null)
         setCompare(false)
@@ -157,7 +164,10 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       return true
     } catch (e) {
       if (id !== readId.current || view.current !== v) return false
-      if (e instanceof ApiError && e.status === 404) setConflict({ message: 'Файл больше не найден на диске.' })
+      if (isSystemFailure(e)) {
+        readBlocked.current = true
+        setWarning({ action: 'read', text: errorText(e) })
+      } else if (e instanceof ApiError && e.status === 404) setConflict({ message: 'Файл больше не найден на диске.' })
       else if (afterConflict) setConflict({ message: `Не удалось прочитать новую версию. ${errorText(e)}` })
       else if (reportError) toast(errorText(e), 'error')
       return false
@@ -182,6 +192,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       if (view.current !== v) return false
       savedDoc.current = doc
       version.current = res.version
+      readBlocked.current = false
+      setWarning(undefined)
       mark(!v.state.doc.eq(doc))
       setConflict(null)
       setCompare(false)
@@ -193,6 +205,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       if (e instanceof ApiError && e.status === 409 && (e.data as { fileConflict?: boolean } | null)?.fileConflict) {
         setConflict({ message: 'На диске новая версия. Ваш черновик остался в редакторе.' })
         await checkDisk(false, false, true)
+      } else if (isSystemFailure(e)) {
+        setWarning({ action: 'write', text: errorText(e) + ' Черновик остался в редакторе.' })
       } else toast(errorText(e), 'error')
       return false
     } finally {
@@ -200,11 +214,11 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       setSaving(false)
     }
   }
-  saveRef.current = () => { if (!conflict) void save() }
+  saveRef.current = () => { if (!readOnly && !conflict) void save() }
 
   const opened = useRef(false)
   useEffect(() => {
-    if (load.state !== 'ready' || clipboardFile) return
+    if (load.state !== 'ready' || readOnly) return
     const reactivated = opened.current
     opened.current = true
     if (!active) return
@@ -212,7 +226,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
     if (reactivated) check()
     window.addEventListener('focus', check)
     return () => window.removeEventListener('focus', check)
-  }, [active, clipboardFile, load.state])
+  }, [active, readOnly, load.state])
 
   useEffect(() => {
     if (load.state !== 'ready' || !host.current) return
@@ -223,10 +237,11 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         extensions: [
           basicSetup,
           wrapping.of(isMarkdown ? EditorView.lineWrapping : []),
-          EditorState.readOnly.of(clipboardFile),
-          EditorView.editable.of(!clipboardFile),
-          EditorView.contentAttributes.of({ 'aria-label': `Редактор ${path}` }),
-          ...(clipboardFile ? [EditorView.contentAttributes.of({ tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Исходный вставленный текст' })] : []),
+          EditorState.readOnly.of(readOnly),
+          EditorView.editable.of(!readOnly),
+          EditorView.contentAttributes.of(readOnly
+            ? { tabindex: '0', 'aria-readonly': 'true', 'aria-label': clipboardFile ? 'Исходный вставленный текст' : attachmentName(path) }
+            : { 'aria-label': `Редактор ${path}` }),
           codeLanguage(extension) ?? [],
           syntaxHighlighting(codeHighlight),
           theme,
@@ -244,7 +259,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
     lineBreak.current = separator(load.file.content)
     view.current = v
     return () => { v.destroy(); view.current = null }
-  }, [load, extension, isMarkdown, clipboardFile, path])
+  }, [load, extension, isMarkdown, clipboardFile, readOnly, path])
 
   useEffect(() => {
     if (!active || reading || !view.current) return
@@ -296,9 +311,10 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       }
     }}>
       <div className="file-bar">
-        <span className="mono ellipsis" data-tip={clipboardFile ? 'Исходный текст · только чтение' : `${cwd} / ${path}`}>
-          {dir && <span className="muted">{dir} / </span>}<strong>{name}</strong>
+        <span className="mono ellipsis" data-tip={readOnly ? path : `${cwd} / ${path}`} data-tip-trunc={readOnly || undefined}>
+          {!readOnly && dir && <span className="muted">{dir} / </span>}<strong>{readOnly ? attachmentName(path) : name}</strong>
         </span>
+        {readOnly && <span className="muted file-save-state">Только чтение</span>}
         {dirty ? <span className="muted file-save-state">Не сохранён</span> : diskUpdated && <span className="muted" role="status">Обновлён с диска</span>}
         <span className="grow" />
         {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={switchMode} label="Режим Markdown" size="sm" />}
@@ -307,7 +323,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
             onClick={() => { if (view.current) openSearchPanel(view.current) }} />
           <IconButton size="sm" label="Перейти к строке" icon={<ListOrdered />} onClick={() => { if (view.current) gotoLine(view.current) }} />
         </>}
-        {!clipboardFile && <><button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
+        {readOnly && <IconButton size="sm" label="Копировать текст" icon={<ClipboardCopy />} onClick={() => copy(load.file.content, 'текст файла')} />}
+        {!readOnly && <><button type="button" className="btn btn-sm" disabled={reading} aria-pressed={!!ask} onClick={() => {
           const v = view.current
           if (!v || ask) { setAsk(null); return }
           const { from, to } = v.state.selection.main // no selection: the line with the cursor
@@ -323,8 +340,11 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
           <Save />
           {saving ? 'Сохраняем…' : 'Сохранить'}
         </button></>}
-        {!clipboardFile && <MenuButton label="Действия с файлом" icon={<Ellipsis />} placement="bottom-end" className="icon-btn-sm" items={[
-          ...(canReveal ? [{ label: REVEAL, icon: <FolderOpen />, onSelect: () => openFile(relative, 'reveal', cwd) }] : []),
+        {!readOnly && <MenuButton label="Действия с файлом" icon={<Ellipsis />} placement="bottom-end" className="icon-btn-sm" items={[
+          ...(canReveal ? [{ label: REVEAL, icon: <FolderOpen />, onSelect: () => {
+            setWarning(old => old?.action === 'open' ? undefined : old)
+            void openFile(relative, 'reveal', cwd, message => setWarning({ action: 'open', text: message }))
+          } }] : []),
           { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(absolute, 'путь') },
           { label: 'Копировать относительный путь', icon: <ClipboardCopy />, onSelect: () => copy(relative, 'относительный путь') },
           { label: 'Перенос строк', icon: wrap ? <Check /> : <WrapText />, divider: true, hint: wrap ? 'Вкл.' : 'Выкл.',
@@ -334,7 +354,17 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
             } },
         ]} />}
       </div>
-      {conflict && <section className="file-conflict" aria-label="Изменения на диске">
+      {warning && <section className="file-conflict" aria-label="Операция с файлом" data-feedback="warning">
+        <div role="alert">
+          <strong>{{ write: 'Файл не сохранён', read: 'Не удалось прочитать файл', open: 'Не удалось показать файл' }[warning.action]}</strong>
+          <p>{warning.text}</p>
+        </div>
+        <div className="file-conflict-actions">
+          {dirty && !conflict && <button type="button" className="btn btn-sm" onClick={downloadDraft}>Сохранить копию</button>}
+          <button type="button" className="link-btn" onClick={() => setWarning(undefined)}>Скрыть</button>
+        </div>
+      </section>}
+      {conflict && <section className="file-conflict" aria-label="Изменения на диске" data-feedback={dirty ? 'warning' : 'info'}>
         <div role="status"><strong>{dirty ? 'Конфликт сохранения' : 'Файл изменился на диске'}</strong><p>{conflict.message}</p></div>
         <div className="file-conflict-actions">
           {disk && <button type="button" className="btn btn-sm" aria-expanded={compare} onClick={() => {
@@ -359,7 +389,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         </div>}
       </section>}
       {ask && <FileComment key={key} cwd={cwd} path={path} {...ask} onDone={() => setAsk(null)} />}
-      {isMarkdown && !reading && <MarkdownToolbar editor={view} />}
+      {isMarkdown && !reading && !readOnly && <MarkdownToolbar editor={view} />}
       <div className="file-editor" ref={host} hidden={reading} />
       {reading && <div className="file-reading" role="region" aria-label="Чтение Markdown" tabIndex={0}>
         <Markdown text={draft ?? load.file.content} />

@@ -20,7 +20,7 @@ export function ScopePicker({ label, value, options, onChange }: {
       }}>
       <Icon aria-hidden /><span className="select-value">{current.label}</span><ChevronDown className="select-chev" aria-hidden />
     </button>
-    <Popover anchor={button} open={open} onClose={close} label={label} className="git-project-menu" matchWidth>
+    <Popover anchor={button} open={open} onClose={close} label={label} className="git-project-menu" matchWidth="exact">
       {open && <ComboList label={label} placeholder="Название или путь" items={options.map(o => ({
         key: o.value || 'root', text: o.label + ' ' + (o.detail || ''),
         node: <><span className="option-main" data-tip={o.detail}>

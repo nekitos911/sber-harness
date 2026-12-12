@@ -1,18 +1,18 @@
 import { StopCommand } from './StopActivity'
 import { ChatMail } from './ChatMail'
-import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, CircleHelp, CircleX, Eye, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
-import { api, apiBlobUrl, errorText, qs } from '../../api'
+import { createContext, memo, useContext, useRef, useState, type ReactNode } from 'react'
+import { Bot, Brain, Check, CircleHelp, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
+import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind } from '../../lib/toolRun'
+import { mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
 import { emptyInput, fileEdit, summarizeInput } from '../../lib/toolcall'
 import { useElapsed } from '../../lib/live'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
 import { DiffLines } from '../DiffLines'
-import { openFile } from '../WorktreeMenu'
+import { ChatAttachment } from './ChatAttachment'
 import { Disclosure } from '../ui'
 import { CopyTextButton } from './MessageActions'
 import { isSubagentTool } from './SubagentCard'
@@ -59,6 +59,10 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
   const file = pathOf(t.input)
   const now = t.status === 'running' // «Читает» while it runs, «Прочитано» once done
   switch (toolKind(t.name)) {
+    case 'web': {
+      const query = webQuery(t.input)
+      return { icon: <Globe />, text: <>{now ? 'Ищет в интернете' : 'Поиск в интернете'}{query && <span className="muted"> · {query}</span>}</> }
+    }
     case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : t.status === 'error' ? 'Чтение' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
     case 'edit': {
       const e = fileEdit(t.input)
@@ -297,44 +301,10 @@ export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; l
   )
 }
 
-export function Thumb({ cwd, path, number }: { cwd: string; path: string; number?: number }) {
-  const [url, setUrl] = useState<string | null>(null)
-  const [failed, setFailed] = useState(false)
-  const box = useRef<HTMLDialogElement>(null)
-  const canReveal = useFeature('open-file')
-  useEffect(() => {
-    let live = true
-    let made: string | null = null
-    apiBlobUrl(`/fs/raw${qs({ cwd, path })}`).then((u) => { made = u; if (live) setUrl(u); else URL.revokeObjectURL(u) }, () => { if (live) setFailed(true) })
-    return () => { live = false; if (made) URL.revokeObjectURL(made) }
-  }, [cwd, path])
-  if (failed) return number ? <span className="chip" data-tip={path}>#{number} {basename(path)}</span> : null
-  return (
-    <>
-      <button type="button" className="thumb" data-tip={path} onClick={() => box.current?.showModal()} disabled={!url}>
-        {url ? <img src={url} alt={basename(path)} /> : <span className="thumb-wait" aria-hidden />}
-        {number && <span className="att-num">#{number}</span>}
-      </button>
-      {url && (
-        <dialog ref={box} className="lightbox" aria-label={basename(path)} onClick={() => box.current?.close()}>
-          <img src={url} alt={basename(path)} />
-          <span className="lightbox-name mono">{path}</span>
-          {canReveal && (
-            <span className="lightbox-actions">
-              <button type="button" className="btn btn-sm" onClick={(e) => { e.stopPropagation(); openFile(path, 'file', cwd) }}>Открыть</button>
-              <button type="button" className="btn btn-sm" onClick={(e) => { e.stopPropagation(); openFile(path, 'reveal', cwd) }}>Показать в папке</button>
-            </span>
-          )}
-        </dialog>
-      )}
-    </>
-  )
-}
-
 /** Thumbnails under a run's header; only when the server can serve files (fs-raw). */
 export function RunImages({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const on = useFeature('fs-raw')
   const paths = on ? runImages(msgs) : []
   if (!paths.length) return null
-  return <div className="run-images">{paths.map((p) => <Thumb key={p} cwd={cwd} path={p} />)}</div>
+  return <div className="run-images">{paths.map((p) => <ChatAttachment key={p} cwd={cwd} path={p} />)}</div>
 }

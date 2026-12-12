@@ -6,7 +6,9 @@ import { spawn } from 'node:child_process';
 
 async function command(title, initial) {
   if (process.platform === 'win32') {
-    const exe = await windowsShellHelper();
+    const exe = await windowsShellHelper().catch(cause => {
+      throw Object.assign(new Error('Системное окно недоступно.', { cause }), { status: 501 });
+    });
     if (!exe) throw Object.assign(new Error('Системное окно недоступно. Выберите папку в приложении.'), { status: 501 });
     return [exe, ['pick']];
   }
@@ -29,8 +31,11 @@ export function pickFolder({ title = 'Выбор папки', initial = null } =
     let err = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { err += d; });
-    p.on('error', (e) => reject(Object.assign(new Error(`на этом компьютере нет системного окна выбора папки (${e.code || e.message})`), { status: 501 })));
+    p.on('error', (e) => reject(Object.assign(new Error(`на этом компьютере нет системного окна выбора папки (${e.code || e.message})`, { cause: e }), { status: 501 })));
     p.on('close', (code) => {
+      if (process.platform === 'win32' && [5, 740, 1314].includes(code)) {
+        return reject(Object.assign(new Error('Системное окно недоступно.'), { status: 501, win32Code: code }));
+      }
       const t = out.trim();
       const path = t.length > 1 && t.endsWith('/') ? t.slice(0, -1) : t; // osascript ends a folder with «/»
       if (path) return resolve(path);

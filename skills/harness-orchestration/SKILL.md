@@ -39,9 +39,15 @@ printf '%s' '{"question":"Какую ветку проверить?","blocking":
 
 A parentless chat started from a task card leads that task. Handle a tightly coupled change in one working copy. Give parallel writers disjoint paths in separate worktrees from the same base and submit an integration node. When a child needs accepted uncommitted files, use the scoped checkpoint for those paths. Verify the integrated snapshot.
 
-В режиме «Только план» представь план в текущем чате. Для неоднозначного запроса в режиме «Авто» проверь `inspect_context.workRun.assessmentPending` и один раз передай `assess_work({finding})` с результатом `answer`, `local_edit` или `independent_parts`. Для групповой задачи включи все `workRun.targets` с точными ID карточек и репозиториев. План хранит весь набор, готовые узлы запускаются по мере освобождения мест. Уточнения проводи через `revise_plan` с текущей ревизией.
+В режиме «Только план» представь план в текущем чате. Для продолжения или неоднозначной задачи используй доступный `inspect_context({include_work:true})`. В `assess_work` передай текущий `source_message_id`, вывод `finding` (answer/local_edit/independent_parts), решение `action` (new/continue/rework/clarify) и точный `target_session_id` для продолжения или доработки. При `selection_required` дождись выбора владельца. Старый вызов только с `finding` допустим при `workRun.assessmentPending`.
+
+Для группы сохрани все `workRun.targets`. В `teamRole` укажи ответственность узла. Один исполнитель может совмещать обязанности и сам покрыть изменения тестами. Выделяй отдельного тестировщика, когда нужна независимая или параллельная проверка. Роли могут повторяться и не дают прав. При наличии подсказки проекта передай `workScope` в `workflow_prepare` или обычный `submit_plan`. Свяжи критерии с проектами, обоснуй необходимые записи и укажи точные пути. Остальные части общей спецификации оставь для сверки. Уточнения проводи через `revise_plan` с текущей ревизией.
 
 ## Как выбрать исполнение и проверить итог
+
+Подбирай проверки по изменениям и правилам проекта. Запроси `inspect_context({include_checks:true})` при необходимости, добавь `include_git:true` перед порученным коммитом, push или PR. Пользовательский пропуск добровольных тестов укажи в отчёте. Таймаут требует сверки результата и работающих процессов. Не публикуй при неподтверждённой обязательной проверке или неразобранном сбое. Готовность к публикации сама по себе не даёт разрешения публиковать.
+
+Для OpenSpec используй доступный `inspect_context({include_procedures:true})`, передай в `workflow_procedure` точные `stage, kind, name, change, source_message_id`. Загрузка инструкции не подтверждает исполнение. Для sync и archive соблюдай адресное решение владельца. Не обходи `blocked`.
 
 Простой вопрос разбери в текущем чате. Для правки одного сервиса достаточно одного ответственного исполнителя. В группе независимых задач зафиксируй все цели в плане. Не запускай новый экземпляр при потере ответа. Проверь plan_status, затем worker_inspect для конкретной попытки. При получении результата сверь критерии, а не только факт завершения процесса.
 
