@@ -1,0 +1,62 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { contextBlocked, contextBusy, contextPresentation, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
+import type { Message, Session } from '../types.ts'
+
+const message = (id: string, extra: Partial<Message> = {}): Message => ({
+  id, sessionId: 's1', at: 1, turn: 1, kind: 'user', text: 'тест', from: 'user', tool: null, ...extra,
+})
+
+test('fresh session rows take precedence, previous or helper rows stay separate from a live estimate', () => {
+  const active = { at: 100, scope: 'active' as const, detail: true, items: [{ label: 'Messages', tokens: 80 }] }
+  assert.deepEqual(contextPresentation(active, 100, true), { stale: false, local: false, reuse: true })
+  assert.deepEqual(contextPresentation(active, 101, true), { stale: true, local: true, reuse: false })
+  assert.equal(contextPresentation({ ...active, stale: true }, 99, false).local, true)
+  const helper = { ...active, scope: 'estimate' as const }
+  assert.equal(contextPresentation(helper, 99, true).local, true)
+  assert.equal(contextPresentation(helper, 99, false).local, false)
+  assert.equal(contextPresentation({ ...helper, detail: false }, 99, false).reuse, false)
+  assert.equal(contextPresentation({ ...helper, items: [] }, 99, true).local, true)
+  assert.equal(contextPresentation(null, undefined, true).local, true)
+})
+
+test('local context counts visible UTF-8 text and only the active conversation', () => {
+  const rows = [message('1'), message('2', { kind: 'assistant', text: 'abcd' }),
+    message('3', { sessionId: 's2' }), message('4', { deliveryState: 'queued' }),
+    message('5', { deliveryState: 'cancelled' }), message('6', { kind: 'system' }),
+    message('7', { kind: 'permission' }), message('8', { kind: 'thought' })]
+  const local = estimateChatContext(rows, 's1')
+  assert.equal(local.total, 3)
+  assert.deepEqual(local.rows.map(row => row.tokens), [2, 1])
+  assert.equal(estimateChatContext(rows, 's1', 1).total, 0)
+  assert.equal(estimateChatContext([...rows, message('9', { turn: 2 })], 's1', 1).total, 2)
+})
+
+test('streamed messages replace previous counts and tool details expose no arguments or output', () => {
+  const tool = { id: 'a', name: 'read_file', input: { path: 'privateFile.md' }, output: 'secret output',
+    outputTruncated: true, status: 'ok' as const }
+  const calls = [message('1', { kind: 'tool', tool }), message('2', { kind: 'tool', tool: { ...tool, id: 'b' } })]
+  const first = estimateChatContext(calls, 's1')
+  assert.ok(first.truncated)
+  assert.equal(first.rows.length, 2)
+  assert.equal(first.rows[1].children?.length, 1)
+  assert.equal(first.rows[1].children?.[0].label, 'read_file')
+  assert.equal(first.rows[1].tokens, Math.ceil(2 * tool.output.length / 4))
+  assert.doesNotMatch(JSON.stringify(first), /privateFile|secret output/)
+  const next = estimateChatContext([calls[0], { ...calls[1], tool: { ...tool, output: 'a'.repeat(80) } }], 's1')
+  assert.equal(next.rows[1].tokens, Math.ceil((tool.output.length + 80) / 4))
+})
+
+test('a busy profile, queued work and recovery prevent a helper request', () => {
+  const idle = { id: 's1', status: 'idle', agent: 'mock', queued: 0 } as Session
+  assert.equal(contextBusy(idle), false)
+  assert.equal(contextBlocked(idle), false)
+  assert.equal(contextBusy({ ...idle, queued: 1 }), true)
+  assert.equal(contextBusy({ ...idle, bgShells: ['tool'] }), true)
+  assert.equal(contextBusy({ ...idle, turnClosing: true }), true)
+  assert.equal(contextBlocked({ ...idle, archived: true }), true)
+  assert.equal(contextBlocked({ ...idle, compression: { state: 'failed', turn: 1 } }), true)
+  const other = { ...idle, id: 'other', status: 'running' as const }
+  assert.equal(profileBusy([idle, other], 'mock'), true)
+  assert.equal(profileBusy([other], 'another'), false)
+})

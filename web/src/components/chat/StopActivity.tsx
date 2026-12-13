@@ -24,10 +24,12 @@ export function StopCommand({ owner, id, compact }: { owner: string; id: string;
     await api('POST', '/sessions/' + encodeURIComponent(owner) + '/background/' + encodeURIComponent(id) + '/stop')
   })
   const disabled = !connected || !shell.canStop || !!job
-  const label = !connected ? 'Нет связи с сервером' : !shell.canStop ? 'Не удалось подтвердить, что процесс принадлежит чату' : 'Остановить фоновую команду'
+  const label = !connected ? 'Нет связи с Harness.' : !shell.canStop
+    ? shell.stopReason || 'Нет подтверждения принадлежности процесса чату. После перезапуска Harness доступно только наблюдение.'
+    : 'Остановить фоновую команду'
   if (!shell.canStop || !connected) return compact ? <IconButton size="sm" label="Остановка недоступна"
     aria-disabled="true" aria-description={label} data-tip={label} icon={<LockKeyhole />} /> : <p className="chat-command-note">
-    {!connected ? 'Нет связи с Harness.' : 'Остановка недоступна. Harness не смог подтвердить владельца процесса.'}
+    {label}
   </p>
   return compact
     ? <IconButton size="sm" label={label} disabled={disabled} icon={<Square />} onClick={stop} />

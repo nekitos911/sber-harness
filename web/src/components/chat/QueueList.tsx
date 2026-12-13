@@ -5,14 +5,14 @@ import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalList
 import { CSS } from '@dnd-kit/utilities'
 import './QueueList.css'
 import { api, ApiError, errorText } from '../../api'
-import { openDialog, setState, toast, useFeature, useStore, upsertSession } from '../../store'
+import { setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { restorePasteDraft, showPastes } from '../../lib/pastedText'
 import { ChatAttachment } from './ChatAttachment'
 import { PastedTextChip } from './PastedTextChip'
 import type { Session, MessageReply } from '../../types'
 import { isContextCompacting } from './contextCompaction'
 import { isImagePath, splitAttachments } from '../../lib/attachments'
-import { deliveryCancelled, deliveryWaitLabel, readDelivery } from '../../lib/outbox'
+import { deliveryCancelled, deliveryWaitLabel, pendingSteer, readDelivery } from '../../lib/outbox'
 import { useCountdown, useElapsed } from '../../lib/live'
 import { admissionLabel } from '../../lib/admission'
 
@@ -130,7 +130,8 @@ export function QueueList({ session, restore }: { session: Session; restore: (bo
 function QueueContents({ session, restore }: { session: Session; restore: (body: string, reply?: MessageReply) => void }) {
   const sendOne = useFeature('queue-send-one')
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
-  const queue = session.queue ?? []
+  const all = session.queue ?? []
+  const queue = all.filter(item => !pendingSteer(session, item))
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
   const [attachments, setAttachments] = useState<string | null>(null)
@@ -148,13 +149,14 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
   const retry = useCountdown(session.startRetryAt)
   if (!queue.length) return null
   const running = session.status === 'running'
-  const interruptPending = queue.some(item => item.interruptTurn != null && item.interruptTurn === session.turnCount)
+  const priorityPending = all.some(item => item.interruptTurn != null && item.interruptTurn === session.turnCount ||
+    item.priorityTurn != null && item.priorityTurn === session.turnCount)
   const compacting = isContextCompacting(session)
   const compressionTurn = session.compression?.turn ?? session.turnCount ?? 0
   const shown = compacting ? compressionOpen === compressionTurn : open ?? queue.length <= 3
   const move: Move = async (id, targetId) => {
     if (id === targetId || saving.current || resuming.current || cancelling.current.size) return
-    const expectedIds = queue.map(item => item.id)
+    const expectedIds = all.map(item => item.id)
     if (!expectedIds.includes(targetId)) {
       setFeedback('Очередь изменилась. Повторите перемещение.')
       return
@@ -168,7 +170,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
         { id, targetId, expectedIds, expectedTurn: session.turnCount ?? 0 }, { timeoutMs: 5000 })
       if (!current?.queue || current.id !== session.id) throw new Error('Порядок не подтверждён.')
       // Не заменяем новое состояние сессии запоздавшим HTTP-ответом.
-      setState(st => ({ sessions: st.sessions.map(s => s.id === session.id && s.queue === queue
+      setState(st => ({ sessions: st.sessions.map(s => s.id === session.id && s.queue === all
         ? { ...s, queue: current.queue } : s) }))
       setAnnouncement(`Сообщение на позиции ${expectedIds.indexOf(targetId) + 1} из ${queue.length}.`)
     } catch (e) {
@@ -180,35 +182,21 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
       compacting ? 'compression' : session.phase === 'starting' ? 'start' : running || session.turnClosing ? 'turn' : 'paused')
   const waitLabel = wait === 'admission' ? admissionLabel(reason, session.acpConnection?.waitReason) :
     deliveryWaitLabel(wait === 'turn' && running && !session.turnClosing && queue.some(q => q.inBandTurn === session.turnCount) ? 'tool_reply' : wait)
-  const resume = async (interrupt = false, targetId?: string) => {
+  const paused = wait === 'admission' && reason === 'paused'
+  const resume = async (targetId?: string) => {
     if (resuming.current || saving.current || cancelling.current.size) return
     resuming.current = true
     setResumingUi(true)
     setFeedback('')
     try {
       const current = await api<Session>('POST', `/sessions/${session.id}/queue/send`,
-        { interrupt, ...(targetId ? { targetId, expectedTurn: session.turnCount ?? 0 } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
+        { interrupt: false, ...(targetId ? { targetId, expectedTurn: session.turnCount ?? 0, manualSend: true } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
       if (current?.id !== session.id) throw new Error('Состояние очереди не подтверждено.')
-      setState(st => st.sessions.find(s => s.id === session.id)?.queue === queue ? { sessions: upsertSession(st.sessions, current) } : {})
-      setFeedback(targetId ? 'Запрос на передачу сообщения принят.' : interrupt ? 'Запрос прерывания принят.' : 'Запрос возобновления принят.', 'info')
+      setState(st => st.sessions.find(s => s.id === session.id)?.queue === all ? { sessions: upsertSession(st.sessions, current) } : {})
+      if (!targetId) setFeedback('Запрос возобновления принят.', 'info')
     } catch (e) {
       setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
     } finally { resuming.current = false; setResumingUi(false) }
-  }
-  const resumeAll = async () => {
-    if (resuming.current || saving.current) return
-    resuming.current = true
-    setResumingUi(true)
-    setFeedback('')
-    try {
-      const status = await api<{ mode: string; instanceId: string }>('GET', '/runtime/status')
-      if (status.mode !== 'paused') {
-        setFeedback(status.mode === 'running' ? 'Запуски уже разрешены.' : 'Сервер завершает работу.', 'info')
-        return
-      }
-      await api('POST', '/runtime/resume', { instanceId: status.instanceId })
-    } catch (e) { setFeedback(errorText(e)) }
-    finally { resuming.current = false; setResumingUi(false) }
   }
   const take = async (id: string) => {
     if (saving.current || resuming.current || cancelling.current.has(id)) return false
@@ -235,7 +223,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
     if (!(await take(q.id))) return
     restore(draft, q.reply)
   }
-  const canInterrupt = wait === 'turn' && running && !session.turnClosing && !interruptPending
+  const canPrioritize = wait === 'turn' && running && !session.turnClosing && !priorityPending
   const canResume = wait === 'paused'
   return (
     <section className="composer-queue" aria-label="Очередь сообщений">
@@ -247,13 +235,11 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
         </button>
         {wait !== 'turn' && <span className="cq-reason ellipsis" role="status" data-tip={waitLabel}>{waitLabel}</span>}
         {age >= 60 && <span className="cq-age num" data-tip="Самое раннее сообщение">{Math.floor(age / 60)} мин</span>}
-        {wait === 'admission' && reason === 'paused' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resumeAll()}>Возобновить все запуски</button>}
         {wait === 'sandbox' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}
           data-tip="После проверки настроек и результата прошлого хода">Передать сообщения</button>}
-        {(queue.length > 1 || !shown) && (canInterrupt || canResume) &&
-          <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume(canInterrupt)}
-            data-tip={canInterrupt ? 'Прервать ход после текущего действия и передать очередь' : undefined}>
-            {canInterrupt ? 'Передать всю очередь' : 'Возобновить очередь'}
+        {(queue.length > 1 || !shown) && canResume &&
+          <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}>
+            Возобновить очередь чата
           </button>}
       </div>
       {feedback && <p className="cq-feedback" role="status" data-feedback={feedback.tone}>{feedback.text}</p>}
@@ -267,18 +253,19 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
           const item = mine ? splitAttachments(pasted?.text ?? q.text) : null
           const preview = pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
           const expanded = attachments === q.id
-          const direct = mine && !q.cut && (canInterrupt || canResume) &&
-            (sendOne ? !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
-              !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
-              : canInterrupt && q.deliveryMode === 'steer')
-          const now = direct || queue.length === 1 && (canResume || canInterrupt)
+          const direct = sendOne && mine && !q.cut && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
+            !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
+            !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
+          const now = direct || queue.length === 1 && canResume
           const content = <>
             {queue.length > 1 && <span className="cq-index num">{index + 1}</span>}
             <div className="cq-body">
               {(!item || preview) && <span className="cq-text" data-tip={(preview ?? q.text).slice(0, 600)} data-tip-trunc>
                 {item ? preview : agentLine(q.text, q.from)}
               </span>}
-              {q.cut && wait === 'turn' && <span className="cq-steer muted">После текущего действия</span>}
+              {q.cut && wait === 'turn' && <span className="cq-steer muted">{q.priorityTurn != null
+                ? q.inBandTurn === q.priorityTurn ? 'При ближайшем ответе инструмента' : 'Первым после ответа'
+                : 'После текущего действия'}</span>}
               {q.agentMessage?.priority === 'important' && <span className="cq-steer muted">Важное сообщение агента</span>}
             </div>
             <span className="cq-actions">
@@ -291,12 +278,8 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
               })}><Trash2 /></button>
               {now && <button type="button" className="btn btn-ghost btn-sm" disabled={resumingUi || moving}
                 aria-label={`Отправить сейчас сообщение №${index + 1}`}
-                data-tip={canResume ? 'Отправить это сообщение сейчас' : 'Передать это сообщение после текущего действия'}
-                onClick={() => canInterrupt ? openDialog({
-                  kind: 'confirm', title: 'Отправить сообщение сейчас?',
-                  text: `После текущего действия агент может прервать ход и перейти к сообщению №${index + 1}. Остальные сообщения сохранят свой порядок.`,
-                  ok: 'Отправить сейчас', onConfirm: () => void resume(true, direct ? q.id : undefined),
-                }) : void resume(false, direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
+                data-tip={canPrioritize ? 'Передать при первой возможности, не прерывая текущий ответ' : 'Отправить только это сообщение'}
+                onClick={() => void resume(direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
             </span>
             {item && expanded && <div className="cq-attachments" role="group" aria-label="Вложения сообщения">
               {item.paths.map((path, i) => <ChatAttachment key={i + path} cwd={session.cwd} path={path} number={i + 1} message={item.text} />)}

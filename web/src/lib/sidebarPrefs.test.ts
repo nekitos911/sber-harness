@@ -113,7 +113,8 @@ test('«Скрывать чаты старше N дней»: by last activity; a
   assert.equal(staleChat(hourly, { ...old, lastActivityAt: now - 3600001 }, now), true)
   assert.equal(staleChat(DEFAULT_PREFS, old, now), true)
   assert.equal(staleChat(loadPrefs({ chatsMaxAgeDays: 0 }), old, now), false)
-  for (const active of [{ queued: 1 }, { pinnedAt: 1 }, { bgShells: ['id'] }, { deferredQuestionCount: 1 }, { interrupted: {} }])
+  for (const active of [{ queued: 1 }, { startWait: 1 }, { executionQueued: true }, { bgShells: ['id'] }, { deferredQuestionCount: 1 },
+    { turnClosing: true }, { phase: 'auth' }, { pendingPlanQuestions: ['q'] }])
     assert.equal(staleChat(DEFAULT_PREFS, { ...old, ...active }, now), false)
   const p = { ...DEFAULT_PREFS, chatsMaxAgeDays: 3 }
   assert.equal(staleChat(p, old, now), true)
@@ -121,6 +122,22 @@ test('«Скрывать чаты старше N дней»: by last activity; a
   assert.equal(staleChat(p, { ...old, status: 'running' }, now), false)
   assert.equal(staleChat(p, { ...old, waitingFor: 'answer' }, now), false)
   assert.equal(hidesSomething(p), true)
+})
+
+test('период папки отсекает старый результат, закрепление и отметку о перезапуске не считает работой', () => {
+  const now = Date.parse('2026-12-13T10:43:51.760Z')
+  const day = 86_400_000
+  const old = { status: 'idle', lastActivityAt: now - 2 * day }
+  const cut = { ...old, status: 'stopped', interrupted: { at: now - 2 * day, reason: 'harness_restart' } }
+  for (const s of [old, cut, { ...old, status: 'done', lastActivityAt: now - 6 * day },
+    { ...old, pinnedAt: now, lastActivityAt: now - 4 * day }]) {
+    assert.equal(staleChat(DEFAULT_PREFS, s, now), true)
+    assert.equal(chatHidden(DEFAULT_PREFS, s, now, false, false, false), true)
+    assert.equal(chatHidden(DEFAULT_PREFS, s, now, false, true, false), false)
+  }
+  assert.equal(staleChat(DEFAULT_PREFS, { ...cut, waitingFor: 'answer' }, now), false)
+  assert.equal(staleChat(DEFAULT_PREFS, { ...cut, lastActivityAt: now - day }, now), false)
+  assert.equal(staleChat(DEFAULT_PREFS, { ...cut, lastActivityAt: now - day - 1 }, now), true)
 })
 
 test('saved prefs: the old «скрыть созданные вне harness» turns «Из CLI» off; unknown keys go', () => {

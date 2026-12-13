@@ -1,26 +1,25 @@
 import { memo, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
 import { basename } from '../../lib/format'
 import { gradeLabel } from '../../lib/agents'
 import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
-import { fileEdit, type FileEdit } from '../../lib/toolcall'
-import { parseDiff, type DiffFile, type DiffLine } from '../../lib/diff'
+import { chatDiff, type ChatEdit } from '../../lib/chatDiff'
 import type { Message, MessageReply, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
 import { ChatMail } from './ChatMail'
 import { showPastes } from '../../lib/pastedText'
 import { PastedTextChip } from './PastedTextChip'
 import { toPerson } from '../../lib/toolcall'
-import { DiffLines } from '../DiffLines'
+import { ChatDiff } from './ChatDiff'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
-import { BackgroundShellStep, ThoughtBlock, ToolStep } from './ToolSteps'
+import { AutoApproval, BackgroundShellStep, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
 import { splitAttachments } from '../../lib/attachments'
-import { safeToolText, toolKind } from '../../lib/toolRun'
+import { safeToolText } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
 import { reconnectMcp } from '../../lib/sessionActions'
 import { MessageQuestion, PermissionCard } from './Attention'
@@ -105,7 +104,9 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
   const awaitingReceipt = m.deliveryState === 'dispatching' || m.deliveryState === 'queued' || m.deliveryState === 'unknown_delivery'
   const state = awaitingReceipt ? result.state ?? m.deliveryState : m.deliveryState
   const deliveryNote = awaitingReceipt ? result.text : undefined
-  const canCancel = !!m.clientMessageId && m.deliveryVia !== 'mcp' && (state === 'dispatching' || state === 'queued')
+  const preparing = useStore(st => state === 'dispatching' && !!m.clientMessageId &&
+    st.sessions.find(s => s.id === m.sessionId)?.cancellableDeliveryIds?.includes(m.clientMessageId))
+  const canCancel = !!m.clientMessageId && m.from === 'user' && m.deliveryVia !== 'mcp' && (preparing || state === 'queued')
   const canCheck = !!m.clientMessageId && (state === 'unknown_delivery' || !!deliveryNote && canCancel)
   const act = async (cancel: boolean) => {
     if (!m.clientMessageId || pending.current) return
@@ -132,11 +133,15 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
       {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
     </div>}
     <MessageActions at={m.at} status={state && labels[state]}>
+      {canCancel && <span className="delivery-pending" role="status" tabIndex={0}
+        aria-label={busy ? 'Отменяем…' : labels.queued} data-tip={busy ? 'Отменяем…' : labels.queued}>
+        <Clock3 aria-hidden />
+      </span>}
       {(text.trim() || attachments) && <CopyTextButton text={text.trim() ? text : m.displayText || m.text}
         what={attachments ? text.trim() ? 'текст без вложений' : 'ссылки на вложения' : undefined}
         label={attachments ? text.trim() ? 'Скопировать текст без вложений' : 'Скопировать ссылки на вложения' : undefined} />}
-      <ReplyButton m={m} reply={reply} />
       {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={busy} onClick={() => void act(true)} />}
+      <ReplyButton m={m} reply={reply} />
       {canCheck && <IconButton size="sm" label="Проверить квитанцию" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
     </MessageActions>
   </>
@@ -266,33 +271,14 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
   return <TechnicalMessage source="Системное событие" text={text} contextCompactions={contextCompactions && text.includes('IMPORTANT: This conversation')} />
 }
 
-const OUTPUT_LIMIT = 20_000
-
-/**
- * A unified diff printed by an edit tool itself (e.g. an apply_patch result). Never a command's output: `git show` /
- * `git diff` of an old commit (the agent reading history) drawn as «Создан …» looked like the agent changing files.
- */
-function outputDiff(tool: ToolCall): DiffFile | null {
-  const out = tool.output
-  if (toolKind(tool.name) !== 'edit') return null
-  if (!out || !/^@@ -\d/m.test(out) || !/^(\+\+\+|---) /m.test(out)) return null
-  const [f] = parseDiff(out)
-  return f && f.lines.length ? f : null
-}
-
-const editLines = (e: FileEdit): DiffLine[] =>
-  e.lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
-
 function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m: Message }) {
   if (isSubagentTool(tool)) return <SubagentCard tool={tool} sessionId={sessionId} at={m?.at} />
   // the agent writing to the person (send_message to: user): a message in the chat, not a tool step to unfold
   const sent = toPerson(tool)
   if (sent) return <TechnicalMessage source="Агент пишет вам" text={sent} />
   if (tool.bgShell) return <BackgroundShellStep message={m} />
-  const edit = fileEdit(tool.input)
-  if (edit) return <EditBlock tool={tool} sessionId={sessionId} recordedId={tool.status !== 'error' ? m.id : undefined} file={edit.file} created={edit.created} added={edit.added} removed={edit.removed} lines={editLines(edit)} />
-  const out = outputDiff(tool)
-  if (out) return <EditBlock tool={tool} sessionId={sessionId} file={out.path} created={out.status === 'added'} added={out.added} removed={out.removed} lines={out.lines.map((line) => ({ ...line, text: safeToolText(line.text) }))} />
+  const edit = chatDiff(tool)
+  if (edit) return <EditBlock message={m} edit={edit} />
   return <ToolStep m={m} standalone />
 }
 
@@ -302,10 +288,12 @@ function ToolStatus({ status }: { status: ToolCall['status'] }) {
   return <Check className="tool-st" data-s="ok" aria-label="готово" />
 }
 
-interface EditProps { tool: ToolCall; sessionId: string; recordedId?: string; file: string; created: boolean; added: number; removed: number; lines: DiffLine[] }
-
 /** A file edit as a compact diff block: «Изменён file +a −b», expand, copy, open the file's diff in the worktree. */
-function EditBlock({ tool, sessionId, recordedId, file, created, added, removed, lines }: EditProps) {
+function EditBlock({ message, edit }: { message: Message; edit: ChatEdit }) {
+  const { file, created, added, removed, lines } = edit
+  const { sessionId } = message
+  const tool = message.tool!
+  const recordedId = tool.status === 'ok' ? message.id : undefined
   const cwd = useStore((s) => s.sessions.find((x) => x.id === sessionId)?.cwd)
   const [copied, setCopied] = useState(false)
   const copy = async (e: MouseEvent) => {
@@ -336,15 +324,18 @@ function EditBlock({ tool, sessionId, recordedId, file, created, added, removed,
         <ToolStatus status={tool.status} />
         <span className="tool-verb">{created ? 'Создан' : 'Изменён'}</span>
         <span className="tool-file ellipsis" data-tip={file}>{basename(file)}</span>
+        {tool.autoApproved && <AutoApproval />}
         <span className="diff-stat num"><span className="add">+{added}</span> <span className="del">−{removed}</span></span>
       </>}
       actions={<>
         {cwd && <IconButton size="sm" label={recordedId ? `Дифф на момент правки ${basename(file)}` : `Текущий дифф Git ${basename(file)}`} icon={<GitCompare />} onClick={openDiff} />}
-        <IconButton size="sm" label={copied ? 'Скопировано' : 'Копировать новый текст'} icon={copied ? <Check /> : <Copy />} onClick={copy} />
+        <IconButton size="sm" label={copied ? 'Скопировано' : 'Копировать фрагмент'} icon={copied ? <Check /> : <Copy />} onClick={copy} />
       </>}
     >
-      <DiffLines lines={lines} numbers={lines.some((l) => l.new !== null)} limit={400} label={`Изменения ${basename(file)}`} />
-      {tool.status === 'error' && tool.output && <pre className="tool-err">{safeToolText(tool.output).slice(0, OUTPUT_LIMIT)}</pre>}
+      <ChatDiff file={file} lines={lines} />
+      {!edit.replacesOutput && (tool.output?.trim() || tool.outputTruncated) && <div className="step-details">
+        <ToolOutput message={message} output={safeToolText(tool.output ?? '')} failed={false} />
+      </div>}
     </Disclosure>
     </div>
   )

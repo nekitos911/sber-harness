@@ -43,7 +43,10 @@ const chat = async (prompt) => (await h.api('POST', '/api/sessions', { kind: 'ch
 test('independent chats in one tree reserve files atomically until the turn stops', async () => {
   const first = await chat('#silent');
   const second = await chat('hello');
-  await waitFor(async () => (await state()).sessions.find((s) => s.id === second.id)?.status === 'idle');
+  await waitFor(async () => {
+    const s = (await state()).sessions.find(row => row.id === second.id);
+    return s?.turnCount === 1 && s.status === 'idle' && !s.turnClosing && !s.executionQueued;
+  }, { what: 'the second chat has actually completed its first turn' });
   await h.api('POST', '/api/sessions/' + second.id + '/messages', { text: '#silent' });
   const call = (sid, tool, args = {}) => h.api('POST', '/api/agent/' + tool, args, { 'x-harness-session': sid });
   const claim = (sid, paths) => call(sid, 'worktree_claim', { paths });

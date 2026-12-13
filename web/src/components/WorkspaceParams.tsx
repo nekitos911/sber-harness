@@ -74,7 +74,7 @@ function ProjectList({ projects, p }: { projects: Workspace[]; p: SbPrefs }) {
   </>
 }
 
-export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { projects: Workspace[] }) {
+export const WorkspaceParams = memo(function WorkspaceParams({ projects, historyRevealed }: { projects: Workspace[]; historyRevealed: boolean }) {
   const p = useSbPrefs()
   const [open, setOpen] = useState(false)
   const [sub, setSub] = useState<string | null>(null)
@@ -85,7 +85,7 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { pro
   const hidden = projects.filter(w => excluded.has(w.id)).length
   const active = [
     p.runningOnly && 'В работе', hidden && `Скрыто проектов: ${hidden}`, !p.folders && 'Без папок',
-    !p.showCli && 'Без внешних чатов и деревьев', p.chatsMaxAgeDays !== DEFAULT_PREFS.chatsMaxAgeDays && 'Период истории изменён',
+    !p.showCli && 'Без внешних чатов и деревьев', historyRevealed ? 'Временно показаны скрытые чаты' : p.chatsMaxAgeDays !== DEFAULT_PREFS.chatsMaxAgeDays && 'Период истории изменён',
     ...(!p.teamView ? FILTERS.filter(([key]) => p[key]).map(([, label]) => 'Скрыты: ' + label.toLowerCase()) : []),
   ].filter(Boolean)
   const title = 'Фильтры чатов и проектов'
@@ -94,6 +94,7 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { pro
   return (
     <>
       <button ref={btn} type="button" className="icon-btn icon-btn-sm sb-params" aria-label={title} data-tip={[title, ...active].join('\n')}
+        aria-description={active.length ? active.join(' · ') : undefined}
         aria-expanded={open} data-dot={active.length || undefined} onClick={() => (open ? close() : setOpen(true))}>
         <SlidersHorizontal />
         {active.length > 0 && <span className="sbp-count">{active.length}</span>}
@@ -103,15 +104,15 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects }: { pro
         {/* a press elsewhere in the panel closes an open submenu (the submenus are portaled, but React events bubble here) */}
         <div onPointerDown={(e) => { if (!(e.target as Element).closest('.sbp-sub, .sbp-row[aria-expanded="true"]')) setSub(null) }}>
           <div className="sbp-title">{title}
-            <Button size="sm" variant="ghost" disabled={isDefault(p)} onClick={() => { setSub(null); setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames }) }}>Сбросить</Button>
+            <Button size="sm" variant="ghost" disabled={!historyRevealed && isDefault(p)} onClick={() => { setSub(null); setSbPrefs({ ...DEFAULT_PREFS, projectOrder: p.projectOrder, projectNames: p.projectNames }) }}>Сбросить</Button>
           </div>
           {active.length > 0 && <p className="sbp-active" role="status">{active.join(' · ')}</p>}
           <h3 className="sbp-sec">Чаты и история</h3>
           <SwitchRow label="Только работающие агенты" checked={p.runningOnly} onChange={toggle('runningOnly')} />
           <p className="sbp-hint">Запросы и непросмотренные результаты остаются в разделе «Ждут вас». Закреплённые всегда видны.</p>
           <SwitchRow label="Чаты из терминала и внешние деревья" hint="Чаты из истории GigaCode CLI и рабочие деревья, созданные вне приложения" checked={p.showCli} onChange={toggle('showCli')} />
-          <Sub id="age" label="Показывать историю" value={AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
-            <RadioList label="Период истории" options={AGES} value={p.chatsMaxAgeDays} onChange={v => setSbPrefs({ chatsMaxAgeDays: v })} />
+          <Sub id="age" label="Показывать историю" value={historyRevealed ? 'Временно всю' : AGES.find(([v]) => v === p.chatsMaxAgeDays)?.[1] ?? `${p.chatsMaxAgeDays} дн.`} sub={sub} setSub={setSub}>
+            <RadioList label="Период истории" options={AGES} value={historyRevealed ? undefined : p.chatsMaxAgeDays} onChange={v => setSbPrefs({ chatsMaxAgeDays: v })} />
             <p className="sbp-hint">Старые чаты, завершённые задачи и прочитанные уведомления сворачиваются. Данные сохраняются.</p>
           </Sub>
           <h3 className="sbp-sec">Проекты и папки</h3>
@@ -189,7 +190,7 @@ function Sub({ id, label, value, sub, setSub, children }: { id: string; label: s
   )
 }
 
-function RadioList<T extends string | number>({ label, options, value, onChange }: { label: string; options: [T, string][]; value: T; onChange: (value: T) => void }) {
+function RadioList<T extends string | number>({ label, options, value, onChange }: { label: string; options: [T, string][]; value: T | undefined; onChange: (value: T) => void }) {
   const name = useId()
   return <fieldset className="sbp-radio-list">
     <legend className="sr-only">{label}</legend>

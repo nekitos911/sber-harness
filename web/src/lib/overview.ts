@@ -288,7 +288,7 @@ export function shellActivityDetail(message: Message | undefined) {
   const watched = tool.bgShell
   return {
     ...shellInvocation(message),
-    output: (watched ? watched.tail ?? '' : tool.output ?? '').slice(-4000),
+    output: (watched ? watched.tail ?? '' : tool.status === 'running' ? tool.liveOutput ?? tool.output ?? '' : tool.output ?? '').slice(-4000),
     startedAt: watched?.startedAt ?? null,
     endedAt: watched?.endedAt ?? null,
     exitCode: watched?.exitCode ?? null,

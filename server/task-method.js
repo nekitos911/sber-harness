@@ -457,7 +457,7 @@ function selectMethod({ cwd = '.', paths = [], request = {}, risks, firstCritica
   }
   const openSpec = details.openSpec ?? sdd;
   if (openSpec) {
-    checks.push(check('sdd-validate', root, null, 'После кода и ревью вызовите доступную opsx-validate для артефактов change. Сообщите о недоступных проверках.'));
+    checks.push(check('sdd-validate', root, null, 'После кода и ревью проверьте артефакты change, если валидация доступна или обязательна. Сообщите о недоступных обязательных проверках.'));
     checks.push(check('sdd-verify', root, null, 'Сверьте реализацию с change через доступную verify. Подтвердите каждый критерий отдельно. Обязательные процедуры нельзя пропускать.'));
   }
 

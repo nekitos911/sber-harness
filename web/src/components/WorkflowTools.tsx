@@ -4,15 +4,11 @@ import { api, errorText } from '../api'
 import type { Session } from '../types'
 import { activeTabOfView, useActiveCwd, useFeature, useStore } from '../store'
 import { loadAgentMeta, useAgentMeta, useOrchestrationSkillAgent } from '../lib/agents'
+import { opsxStages } from '../lib/opsx'
 import { HarnessSkillInstall } from './HarnessSkillInstall'
 import { IconButton, Popover } from './ui'
 
 type Stage = NonNullable<NonNullable<Session['nativeWorkflow']>['missingResource']>
-const names: Record<Stage, string> = {
-  explore: 'Исследование', propose: 'Новая спецификация', continue: 'Следующий артефакт', update: 'Обновление SDD',
-  apply: 'Реализация', validate: 'Валидация спецификации', verify: 'Проверка реализации',
-}
-export { names as workflowStageNames }
 type Resource = { kind: 'skill' | 'command'; name: string; file: string; stage?: string }
 const operations: Record<string, string> = {
   explore: 'Исследование', propose: 'Предложение', new: 'Новое изменение', continue: 'Следующий артефакт',
@@ -105,14 +101,12 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
   }
   const catalog = result?.catalog ?? []
   const reported = result?.facilities?.commands?.names.filter(name => /^\/?(?:opsx|openspec)[:-]/i.test(name)) ?? []
-  const stages = Object.keys(names) as Stage[]
-  const suffix: Record<Stage, string> = { explore: 'explore', propose: 'propose', continue: 'continue-change', update: 'update-change',
-    apply: 'apply-change', validate: 'validate-change', verify: 'verify-change' }
-  const found = stages.filter(stage => result?.resources?.[stage]).length
+  const unavailable = opsxStages.filter(([key]) => !result?.resources?.[key])
+  const found = opsxStages.length - unavailable.length
   const loaded = useStore(st => st.loaded)
   const harnessLabel = skill === 'installed' ? 'Harness' : skill === 'missing' ? 'Навык оркестрации не установлен'
     : skill === 'different' ? 'Harness · другая версия' : 'Harness · нет данных'
-  const opsxLabel = result ? catalog.length ? found + '/' + stages.length : reported.length ? 'сообщено CLI' : 'не найден'
+  const opsxLabel = result ? catalog.length ? found + '/' + opsxStages.length : reported.length ? 'сообщено CLI' : 'не найден'
     : error ? 'ошибка проверки' : canCheck ? 'проверяем…' : 'нет данных'
   const pending = connected && (!loaded || (agent && !skill && !result && canCheck && !error && meta === undefined))
   const common = !connected ? 'Нет связи' : pending ? 'Проверяем…' : !agent ? 'Нужен профиль GigaCode'
@@ -122,7 +116,7 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
   const description = heading + ' ' + detail
   const warning = connected && (skill === 'missing' || skill === 'different' || result && !catalog.length && !reported.length)
   const specStatus = !canCheck ? 'Нет данных' : error ? 'Ошибка проверки' : !result ? 'Проверяем…'
-    : found ? `Доступно ${found} из ${stages.length}` : catalog.length ? 'Нет этапов' : reported.length ? 'По данным CLI' : 'Не найдено'
+    : found ? `Доступно ${found} из ${opsxStages.length}` : catalog.length ? 'Нет этапов' : reported.length ? 'По данным CLI' : 'Не найдено'
   return <>
     <button type="button" ref={anchor} className="sb-mcp sb-skills" data-bad={warning || undefined}
       aria-haspopup="dialog" aria-expanded={open} aria-label={'Навыки и команды: ' + description}
@@ -141,7 +135,7 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
         <section className="sb-workflow-tools" aria-label="Инструменты OpenSpec">
           <div className="skill-heading">
             <strong>Спецификации OPSX</strong>
-            <span className="skill-state" role="status" data-state={error ? 'error' : found === stages.length ? 'installed' : undefined}>
+            <span className="skill-state" role="status" data-state={error ? 'error' : !unavailable.length ? 'installed' : undefined}>
               {specStatus}
             </span>
           </div>
@@ -149,13 +143,13 @@ function ScopedWorkflowTools({ agent, connected, canCheck, query, missing }: {
             : error ? <details className="skill-error"><summary>Подробности ошибки</summary><p>{error}</p></details>
             : result && <p className="skill-explanation">Команды OPSX помогают описать требования и проверить реализацию по спецификации.</p>}
           {!!catalog.length && <Catalog catalog={catalog} />}
-          {result && found < stages.length && <details className="missing-opsx">
-            <summary>Каких этапов не хватает ({stages.length - found})</summary>
-            {stages.filter(stage => !result.resources[stage]).map(stage => <div key={stage}>
-              <span>{names[stage]}</span><code>/opsx-{stage}</code><code>openspec-{suffix[stage]}</code>
+          {result && unavailable.length > 0 && <details className="missing-opsx">
+            <summary>Каких этапов не хватает ({unavailable.length})</summary>
+            {unavailable.map(([stage, title, suffix]) => <div key={stage}>
+              <span>{title}</span><code>/opsx-{stage}</code><code>openspec-{suffix}</code>
             </div>)}
           </details>}
-          {missing && result && !result.resources[missing] && <p className="field-warn">Для текущей задачи требуется «{names[missing]}».</p>}
+          {missing && result && !result.resources[missing] && <p className="field-warn">Для текущей задачи требуется «{operations[missing]}».</p>}
           {reported.length > 0 && <details><summary>Команды, о которых сообщил CLI ({reported.length})</summary>
             <ul className="workflow-catalog">{reported.map(name => <li key={name}><code>/{name.replace(/^\//, '')}</code></li>)}</ul></details>}
           {result?.scopeLabel && <p className="spec-catalog-scope">Область поиска · {result.scopeLabel}</p>}

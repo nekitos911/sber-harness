@@ -13,13 +13,13 @@ import { teamProgress, sessionIndicatorState, sessionVisualState } from '../lib/
 import { useSettings } from '../lib/agents'
 import { workerName, workerPlan } from '../lib/workerName'
 import { planLiveCount } from '../lib/planProgress'
-import { hostedTeams, sidebarFamily, sidebarModel, standaloneRegistryAgents } from '../lib/sidebarAgents'
+import { hostedTeams, sidebarFamily, sidebarModel, sidebarSessions, standaloneRegistryAgents } from '../lib/sidebarAgents'
 import { isLegacyArchivedSubagent, showFinishedSubagents, splitSubagents } from '../lib/finishedSubagents'
 import { basename, plural, ROLE, relTime, tokens } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { newChat } from '../lib/actions'
 import type { Session, SubAgent, Task, Workspace, Worktree } from '../types'
-import { byProject, chatHidden, containingKey, hidesSomething, compareChats, compareRows, worktreeFilterReason, keepOrder, matchesProject, moveTo, orderProjects, pinnedChats, prGroup, PR_GROUPS, statusGroup, STATUS_GROUPS, turnStarts, type SbPrefs, type SortBy, type TurnStarts } from '../lib/sidebarPrefs'
+import { activeChat, byProject, containingKey, hidesSomething, compareChats, compareRows, worktreeFilterReason, keepOrder, matchesProject, moveTo, orderProjects, pinnedChats, prGroup, PR_GROUPS, staleChat, statusGroup, STATUS_GROUPS, turnStarts, type SbPrefs, type SortBy, type TurnStarts } from '../lib/sidebarPrefs'
 import type { VisualState } from '../lib/sessionState'
 import { loadPr } from '../lib/pr'
 import { setProjectName, setSbPrefs, useSbPrefs, WorkspaceParams } from './WorkspaceParams'
@@ -117,23 +117,18 @@ export function Sidebar() {
     }
     return { projects, copies }
   }, [openTab, sessions])
-  const ageMinute = sbp.chatsMaxAgeDays ? Math.floor(now / 60000) : 0
+  const historyNow = sbp.chatsMaxAgeDays ? now : 0
   const turns = useRef<TurnStarts>(new Map())
   const attention = useMemo(() => sessions.filter(s => listedChat(s) && !s.continuityRootId &&
-    (s.openQuestionCount || s.waitingFor || needsYou(s, now, review))), [sessions, review, Math.floor(now / 60000)])
+    (s.openQuestionCount || s.waitingFor || needsYou(s, now, review))), [sessions, review, now])
+  // The default day can hide an unread result without lighting up the filter button.
+  const showAttention = filtering || hidesSomething(savedPrefs) || attention.some(s => staleChat(savedPrefs, s, now))
   const tree = useMemo(() => {
     turns.current = turnStarts(turns.current, sessions) // idempotent: safe however often the memo runs
-    const important = new Set(attention.map(s => s.id))
-    const hidden: Session[] = []
-    const visible = sessions.filter(s => {
-      if (s.continuityRootId || (s.archived && !leaving.has(s.id))) return false
-      if (!listedChat(s) || !chatHidden(sbp, s, ageMinute * 60000, important.has(s.id) || openTab === `s:${s.id}`, filtering, BUSY.has(sessionVisualState(s)))) return true
-      hidden.push(s)
-      return false
-    })
+    const { visible, hidden, legacy } = sidebarSessions(sessions, sbp, historyNow, openTab, filtering, leaving)
     return buildTree(visible, search, allWorktrees, workspaces, sbp.sort, turns.current,
-    sessions.filter(isLegacyArchivedSubagent), sbp.teamView, sbp.projectNames, sbp.hiddenProjects, sbp.folders, hidden)
-  }, [sessions, filtering, search, allWorktrees, workspaces, leaving, sbp, openTab, ageMinute, attention])
+      legacy, sbp.teamView, sbp.projectNames, sbp.hiddenProjects, sbp.folders, hidden)
+  }, [sessions, filtering, search, allWorktrees, workspaces, leaving, sbp, openTab, historyNow])
   const rootWs = workspaces.find((w) => w.kind === 'root')
   const projects = useMemo(() => workspaces.filter((w) => w.kind !== 'root'), [workspaces])
   const prefs = sbp
@@ -205,8 +200,8 @@ export function Sidebar() {
     <nav className="sidebar" aria-label="Навигация">
       <div className="sb-search">
         <Search aria-hidden />
-        <input className="input" type="search" placeholder="Поиск" aria-label="Поиск по сессиям и проектам" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <WorkspaceParams projects={projects} />
+        <input className="input" type="search" placeholder="Поиск" aria-label="Поиск по сессиям и проектам" value={query} onChange={(e) => { setRevealedFor(null); setQuery(e.target.value) }} />
+        <WorkspaceParams projects={projects} historyRevealed={revealedFor === savedPrefs} />
       </div>
 
       <nav className="nav" aria-label="Разделы приложения">
@@ -229,10 +224,10 @@ export function Sidebar() {
           : unread > 0 && <SidebarCount nav icon={<MessageCircle aria-hidden />} count={unread} label={`Непрочитанные уведомления: ${unread}`} />} />
       </nav>
 
-      <SidebarSearch.Provider value={search}>
+      <SidebarSearch.Provider value={search}><SidebarChats.Provider value={tree.linkable}>
       <HoldOrder.Provider value={hold}><MadeBy.Provider value={madeBy}><PlaceNames.Provider value={placeNames}><SelectedPlaces.Provider value={selectedPlaces}>
       <div className="tree" ref={treeScroll} aria-label="Проекты и сессии" data-chat-open={openTab?.startsWith('s:') || undefined} onPointerEnter={() => setHold(true)} onPointerLeave={() => setHold(false)}>
-        {(hidesSomething(sbp) || filtering) && attention.length > 0 && <SidebarDisclosure id="sb:attention" label="Ждут вас" count={attention.length} level={0} defaultOpen>
+        {showAttention && attention.length > 0 && <SidebarDisclosure id="sb:attention" label="Ждут вас" count={attention.length} level={0} defaultOpen>
           {attention.map(s => <SessionRow key={s.id} s={s} nested={false} level={1} />)}
         </SidebarDisclosure>}
         <PinnedSection sessions={sessions} workspaces={workspaces} worktrees={allWorktrees} tree={tree} />
@@ -279,7 +274,7 @@ export function Sidebar() {
           onClick={() => setRevealedFor(null)}>Свернуть историю</button>}
       </div>
       </SelectedPlaces.Provider></PlaceNames.Provider></MadeBy.Provider></HoldOrder.Provider>
-      </SidebarSearch.Provider>
+      </SidebarChats.Provider></SidebarSearch.Provider>
 
       <div className="sb-foot">
         <button type="button" className="icon-btn" data-tip="Настройки" aria-label="Настройки" onClick={() => openScreen('settings')}>
@@ -409,7 +404,8 @@ interface Tree {
   loose: Session[] // roots that match no workspace
   terminals: Session[] // shell tabs: counted on their worktree row, not listed
   system: Session[] // harness-internal sessions: «Служебное»
-  all: Session[] // every listed chat (roots and their workers), for the attention section
+  all: Session[]
+  linkable: Session[] // visible team members, including those working in another project
   turnAt: (s: Session) => number // when it last started a turn: what the activity orders go by
 }
 
@@ -443,10 +439,11 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
   const chats = listed.filter((s) => s.kind !== 'terminal')
   const sorted = [...chats].sort((a, b) => a.createdAt - b.createdAt)
   const folderIds = new Set(workspaces.filter(isFolder).map(w => w.id))
-  const family = sidebarFamily(teams ? sorted.filter(s => {
+  const linkable = !excluded.size && folders ? sorted : sorted.filter(s => {
     const id = owner(s)
     return !id || !excluded.has(id) && (folders || !folderIds.has(id))
-  }) : sorted, legacy, teams, s => placeBySession.get(s.id) || wtKey(s.worktreePath || s.cwd))
+  })
+  const family = sidebarFamily(teams ? linkable : sorted, legacy, teams, s => placeBySession.get(s.id) || wtKey(s.worktreePath || s.cwd))
   const kids = family.kids
   let roots = [...family.roots].sort(compareChats(sort))
   if (query) {
@@ -457,7 +454,7 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
       (kids.get(s.id) ?? []).some(hit)
     roots = roots.filter(hit)
   }
-  return { owner, roots, kids, loose: roots.filter((s) => !owner(s)), terminals, system, all: sorted, turnAt: (s) => turns.get(s.id)?.at ?? s.lastActivityAt,
+  return { owner, roots, kids, loose: roots.filter((s) => !owner(s)), terminals, system, all: sorted, linkable, turnAt: (s) => turns.get(s.id)?.at ?? s.lastActivityAt,
     rootsByOwner: byProject(roots, owner), byOwner: byProject(sorted, owner), terminalsByOwner: byProject(terminals, owner),
     workers: new Set(sorted.filter(s => s.parentId).map(s => s.id)), hidden: hiddenChats }
 }
@@ -650,6 +647,7 @@ const ATTENTION = new Set(['waiting_answer', 'waiting_permission', 'stalled', 'a
 const SelectedPlaces = createContext({ projects: new Set<string>(), copies: new Set<string>() })
 const PlaceNames = createContext(new Map<string, string>())
 const SidebarSearch = createContext('')
+const SidebarChats = createContext<Session[]>([])
 const HoldOrder = createContext(false) // the pointer is over the tree: rows keep their places
 const MadeBy = createContext(new Map<string, Worktree[]>()) // chat id → the worktrees its agent made
 const BUSY = new Set(['running', 'starting'])
@@ -852,7 +850,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
     dup={r.dup} kids={tree.kids} active={r.active} states={r.states} />
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
   const preview = plain && expanded && mine.length > limit
-    ? mine.filter((chat, i) => i < limit || withKids([chat], tree.kids).some(s => s.waitingFor || s.openQuestionCount || activeTab === `s:${s.id}`))
+    ? mine.filter((chat, i) => i < limit || withKids([chat], tree.kids).some(s => activeChat(s) || activeTab === `s:${s.id}`))
     : mine
   const hiddenChats = mine.length - preview.length
 
@@ -1126,7 +1124,7 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
 }
 
 function HostedChats({ rows, kids, base, path }: { rows: Session[]; kids: Map<string, Session[]>; base: number; path: string }) {
-  const sessions = useThrottledStore(st => st.sessions, 300)
+  const sessions = useContext(SidebarChats)
   const tab = useStore(activeTabOfView)
   const chat = tab?.startsWith('s:') ? sessions.find(s => s.id === tab.slice(2)) : undefined
   return <>{hostedTeams(rows, sessions).map(group => {
@@ -1146,7 +1144,7 @@ function WorkerList({ rows, kids, base, level, links }: { rows: Session[]; kids:
   const query = useContext(SidebarSearch)
   const tab = useStore(activeTabOfView)
   const visible = query ? rows : rows.filter((s, index) => index < limit || withKids([s], kids)
-    .some(child => child.waitingFor || child.openQuestionCount || tab === 's:' + child.id))
+    .some(child => activeChat(child) || tab === 's:' + child.id))
   const more = Math.min(CHAT_PAGE, rows.length - visible.length)
   return <>{visible.map(s => links?.includes(s)
     ? <SessionRow key={s.id} s={s} nested level={base + level} />
@@ -1164,7 +1162,10 @@ function SessionNode({ s, kids, level = 0, base = 2, links }: { s: Session; kids
   const { active: children, finished } = splitSubagents(kids.get(s.id) ?? [], kids, showFinished)
   const internal = useStore((st) => st.subagents[s.id])
   const scope = withKids([s], kids)
-  const registry = internal ? standaloneRegistryAgents(internal.items, scope) : []
+  // Filtering out a child chat must not bring it back as a read-only registry row.
+  const registry = internal?.items.length
+    ? standaloneRegistryAgents(internal.items, [...scope, ...getState().sessions.filter(child => child.parentId === s.id)])
+    : []
   const registryActive = registry.filter(a => showFinished || a.state !== 'done')
   const registryDone = registry.filter(a => !showFinished && a.state === 'done')
   const query = useContext(SidebarSearch)
@@ -1202,9 +1203,9 @@ function SessionNode({ s, kids, level = 0, base = 2, links }: { s: Session; kids
 }
 
 function RootSessionNode({ s, kids }: { s: Session; kids: Map<string, Session[]> }) {
+  const sessions = useContext(SidebarChats)
   const members = useMemo(() => new Set(s.orchestrationPlan?.nodes.map(n => n.sessionId)), [s.orchestrationPlan])
   const local = useMemo(() => new Set(withKids([s], kids).map(child => child.id)), [s, kids])
-  const sessions = useThrottledStore(st => st.sessions, 300)
   const links = sessions.filter(child => !child.archived && !child.system && !child.virtual && !local.has(child.id) && (members.has(child.id) || child.parentId === s.id))
   return <SessionNode s={s} kids={kids} base={1} links={links} />
 }

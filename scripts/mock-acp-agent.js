@@ -131,6 +131,17 @@ async function prompt({ sessionId, prompt: parts }) {
     update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'check_1', status: 'completed', rawOutput: {
       isError: false, status: 200, content: [{ type: 'text', text: JSON.stringify(value) }] } });
   }
+  if (text.includes('#streamcommand')) {
+    const toolCallId = 'progress-shell';
+    const meta = { toolName: 'run_shell_command', provenance: 'builtin' };
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId, status: 'pending', kind: 'execute', title: 'Shell', _meta: meta });
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress', _meta: meta,
+      rawInput: { command: 'node --test example.test.js' }, content: [{ type: 'content', content: { type: 'text', text: 'TAP version 13' } }] });
+    for (let i = 0; i < 80 && !fs.existsSync(path.join(st.cwd, 'stream-ready')) && !cancelled.has(sessionId); i++) await sleep(50);
+    if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'TAP version 13\n1..1' } }] });
+  }
   if (/#holdtool\b/.test(text)) {
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'hold1', title: 'Run task', kind: 'execute', status: 'in_progress' });
     await sleep(1800);
@@ -148,7 +159,10 @@ async function prompt({ sessionId, prompt: parts }) {
     if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
   }
   if (/#slow\b/.test(text)) {
-    for (let i = 0; i < 20; i++) {
+    // Coordinated report tests release the turn when the last worker has reported.
+    const gate = process.env.MOCK_ACP_SLOW_GATE;
+    for (let i = 0; gate ? !fs.existsSync(gate) : i < 20; i++) {
+      if (i === 300) throw new Error('Timed out waiting for fixture reports');
       if (cancelled.has(sessionId)) return { stopReason: 'cancelled' };
       say(sessionId, ' slow');
       await sleep(200);

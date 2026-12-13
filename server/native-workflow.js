@@ -393,7 +393,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   function availability(record, procedures) {
     if (!record.change) return record.sources.some(entry => entry.kind === 'sdd')
       ? { warning: 'Нет подтверждённого change. Проверки OPSX не выполнены.' } : {};
-    const missing = ['validate', 'verify'].filter(stage => !procedures.some(p => p.stage === stage && p.kind !== 'cli'));
+    const expected = record.validateRequired ? ['validate', 'verify'] : ['verify'];
+    const missing = expected.filter(stage => !procedures.some(p => p.stage === stage));
     return { missingResource: missing[0], warning: missing.length
       ? 'Недоступны процедуры OPSX: ' + missing.join(', ') + '. Их выполнение не подтверждено.' : undefined };
   }

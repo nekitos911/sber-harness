@@ -119,7 +119,11 @@ async function harness(autoResume = false) {
 }
 const session = async (id) => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
 const messages = async (id) => (await h.api('GET', `/api/sessions/${id}/messages`)).body;
-const idle = (id) => waitFor(async () => (await session(id)).status === 'idle', { what: `${id} idle` });
+const idle = (id) => waitFor(async () => {
+  const s = await session(id);
+  // A chat awaiting admission is also idle. Recovery can intentionally hold later messages in the queue.
+  return s.status === 'idle' && s.turnCount > 0 && !s.executionQueued && !s.turnClosing;
+}, { what: `${id} settled after a turn` });
 const send = (id, text) => h.api('POST', `/api/sessions/${id}/messages`, { text });
 const said = async (id) => (await messages(id)).filter((m) => m.kind === 'assistant').map((m) => m.text);
 const records = () => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -223,6 +227,30 @@ test('tool cards carry the real tool and its arguments: «2 searches» announced
   assert.deepEqual(tools(evs).find(([id]) => id === 'call_edit8').slice(0, 2), ['call_edit8', 'write_file']);
   assert.deepEqual(evs.filter((e) => e.type === 'tool_result').map((e) => [e.id, e.isError]),
     [['call_glob1', false], ['call_glob2', false], ['call_search3', false], ['call_shell4', false], ['call_search5', false], ['call_wrapper6', false], ['call_ask7', false]]);
+});
+
+test('ACP keeps partial shell text separate from the result and never treats it as completion', async () => {
+  const updates = fixture('gigacode.acp-toolcall.ndjson').filter(frame => frame.toolCallId === 'call_shell4');
+  const active = updates.find(frame => frame.status === 'in_progress');
+  assert.ok(!acpEvents(active).some(e => e.type === 'tool_progress'));
+  const [, progressFrame] = fixture('mock-acp.shell-progress.ndjson');
+  assert.deepEqual(acpEvents(progressFrame).filter(e => e.type !== 'tool_input'),
+    [{ type: 'tool_progress', id: 'progress-shell', output: 'TAP version 13' }]);
+  assert.deepEqual(acpEvents({ ...active, rawOutput: { output: 'partial' } }).filter(e => e.type !== 'tool_input'),
+    [{ type: 'tool_progress', id: 'call_shell4', output: 'partial' }]);
+  const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#streamcommand' })).body;
+  const call = async () => (await messages(chat.id)).find(m => m.tool?.id === 'progress-shell')?.tool;
+  const progress = await waitFor(async () => { const t = await call(); return t?.liveOutput && t; });
+  assert.equal(progress.status, 'running');
+  assert.equal(progress.output, null);
+  assert.equal(progress.liveOutput, 'TAP version 13');
+  assert.equal(progress.input.command, 'node --test example.test.js');
+  fs.writeFileSync(path.join(cwd, 'stream-ready'), '');
+  await idle(chat.id);
+  const done = await call();
+  assert.equal(done.status, 'ok');
+  assert.equal(done.liveOutput, undefined);
+  assert.equal(done.output, 'TAP version 13\n1..1');
 });
 
 test('ACP keeps the typed shell result separately from the human tool card', () => {
@@ -351,6 +379,7 @@ test('«Полный доступ» leaves a line instead of a card: every permi
   assert.ok(!msgs.some((m) => m.kind === 'permission'), 'no card in full access');
   const line = msgs.find((m) => m.kind === 'system' && m.text.startsWith('Разрешено автоматически:'));
   assert.equal(line.systemInfo, 'auto-permission');
+  assert.equal(line.autoPermissionToolId, msgs.find(m => m.tool?.name === 'mcp__harness__ask' && m.tool.autoApproved)?.tool.id);
   assert.ok(msgs.some(m => m.tool?.name === 'mcp__harness__ask' && m.tool.autoApproved === true));
   assert.match(line.text, /^Разрешено автоматически: mcp__harness__ask /);
   assert.ok((await said(full.id)).some((t) => t.includes('спросил harness')), JSON.stringify(await said(full.id)));
@@ -1245,6 +1274,7 @@ test('cancel during the ACP start slot cancels only that message and new input r
   const sent = await h.api('POST', path + '/messages', cancelled);
   assert.equal(sent.status, 200);
   await waitFor(async () => (await session(id)).startWait > 0);
+  assert.deepEqual((await session(id)).cancellableDeliveryIds, [cancelled.clientMessageId]);
   assert.equal((await h.api('DELETE', path + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
   const next = { text: 'Новый ввод в слоте', clientMessageId: 'steer-slot-replacement', deliveryMode: 'steer' };
   assert.equal((await h.api('POST', path + '/messages', next)).status, 200);
@@ -1252,6 +1282,7 @@ test('cancel during the ACP start slot cancels only that message and new input r
     { timeout: 10000, what: 'the new prompt after slot cancellation' });
   assert.equal((await h.api('GET', path + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
   assert.equal((await messages(id)).filter((m) => m.clientMessageId === next.clientMessageId).length, 1);
+  assert.equal((await session(id)).cancellableDeliveryIds, undefined);
   assert.ok(!(await said(id)).some((text) => text.includes(cancelled.text)));
 });
 

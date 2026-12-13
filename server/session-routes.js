@@ -70,6 +70,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
     const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'autonomy', 'model', 'command', 'includeDirs', 'shellProfile']);
+    const { manualSend } = check(body, { manualSend: 'boolean?' });
     checkLaunchAutonomy(opts.autonomy, opts.kind);
     if (opts.shellProfile !== undefined && (opts.kind !== 'terminal' || (opts.agent !== undefined && opts.agent !== 'shell'))) {
       fail(400, 'shellProfile доступен только для терминала с agent: shell');
@@ -88,9 +89,9 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
         if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
       }
       if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
-        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs', 'autonomy']), userRequest: true }, workScope(body))).session;
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs', 'autonomy']), userRequest: true }, workScope(body), null, { manualSend })).session;
       if (prepared) return sessions.create({
-        ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path,
+        ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path, manualSend,
         ...(prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
         includeDirs: [...(opts.includeDirs || []), ...(prepared.workflow.storage ? [prepared.workflow.storage] : [])],
       });
@@ -100,10 +101,10 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (root) {
         const scope = workScope(body);
         const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy']), ignoreImplicitTask, userRequest: true }, scope)).session;
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy']), ignoreImplicitTask, userRequest: true }, scope, null, { manualSend })).session;
       }
     }
-    const s = await sessions.create({ ...opts, deferSetup: true,
+    const s = await sessions.create({ ...opts, deferSetup: true, manualSend,
       ...(opts.prompt && (opts.kind === 'chat' || !opts.kind) ? { promptUserText: opts.prompt } : {}) });
     if (typeof body.cwd === 'string') rememberFolder(s.cwd);
     return s;
@@ -154,7 +155,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
-    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo, replyQuote } = check(body, {
+    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo, replyQuote, manualSend } = check(body, {
+      manualSend: 'boolean?',
       text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?', replyTo: 'string?', replyQuote: 'string?',
     });
     const session = sessions.get(params.id);
@@ -167,7 +169,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     if (!text.trim()) fail(400, 'нужен текст сообщения');
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
-    const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
+    const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, manualSend, cut: cut === true, force: force === true };
     if (replyQuote != null && (!replyTo || !replyQuote.trim() || replyQuote.length > 960)) {
       fail(400, 'Выберите фрагмент сообщения длиной от 1 до 960 символов');
     }
@@ -220,7 +222,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       }
       if (!session.workflow) sessions.update(session.id, { workflow: withIssue.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
         readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-      return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode });
+      return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, manualSend });
     }
     if (!cut && !force && !fullTaskCommand(text)) {
       const selected = routing.choose(session, { answer: text }, scope, delivery);
@@ -249,7 +251,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (prepared && !session.routingId) {
         sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
           ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, requestText: displayText ?? text });
+        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, manualSend, requestText: displayText ?? text });
       }
     }
     if (!cut && !force && !session.parentId && session.kind === 'chat' && (targetRequest(displayText ?? text) || releaseContextReply(displayText ?? text))) {
@@ -331,7 +333,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   route('POST', '/api/sessions/:id/queue/reorder', ({ params, body }) =>
     sessions.view(sessions.reorderQueue(params.id, body ?? {})));
   route('POST', '/api/sessions/:id/queue/send', ({ params, body }) => sessions.view(sessions.sendQueue(params.id,
-    check(body || {}, { interrupt: 'boolean?', targetId: 'string?', expectedTurn: 'number?' }))));
+    check(body || {}, { interrupt: 'boolean?', targetId: 'string?', expectedTurn: 'number?', manualSend: 'boolean?' }))));
   route('GET', '/api/sessions/:id/delivery/:clientMessageId', ({ params }) => {
     sessions.get(params.id);
     return routing.readMessage(params.id, params.clientMessageId) ?? sessions.deliveryStatus(params.id, params.clientMessageId);

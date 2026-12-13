@@ -195,7 +195,7 @@ function Handoff() {
     if (!text || needsProject || !agentId || action || projectPending) return
     await runAction(actionKey, handoff ? 'Передаём запрос агенту' : 'Создаём чат', async (id) => {
       setError(null)
-      const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined,
+      const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined, manualSend: true,
         ...(canChooseAutonomy && autonomy ? { autonomy } : {}) }
       // Same click retried after a lost response keeps its key. A subsequent intentional send must get a fresh result.
       const key = JSON.stringify([text, opts, where?.id])

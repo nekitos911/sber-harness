@@ -73,6 +73,7 @@ interface Prefs {
   sharedPanel: boolean | null
   panelTabs: Record<string, PanelTab>
   motion: 'auto' | 'economy' | 'smooth' | 'off'
+  queueFollowups: boolean
   theme: Theme | null // null follows the operating system
   drafts: Record<string, string> // unsent composer text per chat session
 }
@@ -179,6 +180,7 @@ const PREFS_KEY = 'harness.ui.v2'
 const TAB_NAV_KEY = 'harness.ui.navigation'
 const HISTORY_KEY = 'harness.navigation.v1'
 const defaultPrefs: Prefs = {
+  queueFollowups: false,
   view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, sharedPanel: null, panelTabs: {}, theme: null, motion: 'auto', drafts: {},
 }
 

@@ -857,7 +857,9 @@ test('без OPSX после ревью проверяются критерии,
   const { id, ids, tool } = await reviewedChange(s);
   const begin = await tool('workflow_begin_verify', {});
   assert.equal(begin.body.method, 'checklist', JSON.stringify(begin.body));
-  assert.match(begin.body.warning, /validate, verify/);
+  assert.match(begin.body.warning, /verify/);
+  assert.doesNotMatch(begin.body.warning, /validate/);
+  assert.equal(begin.body.missingResource, 'verify');
   const report = items => tool('workflow_verify', { id: begin.body.id, outcome: 'passed', items });
   assert.equal((await report(ids.map(id => ({ id })))).status, 409);
   const result = await report(ids.map(id => ({ id, projectCheck: true })));

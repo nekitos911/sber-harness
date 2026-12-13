@@ -1535,6 +1535,7 @@ function ProjectsFolder({ value, onChange }: { value: string | null; onChange: (
 /** «Чаты»: where projects live, how long chats stay, what happens after an interruption. */
 function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const foldersOn = useFeature('folders')
+  const queueFollowups = useStore(s => s.queueFollowups === true)
   const [purge, setPurge] = useState<number | null>(null)
   const purgeDays = form.sessions?.purgeArchivedDays ?? 0
   const savePurge = (days: number) => update({ ...form, sessions: { ...form.sessions, purgeArchivedDays: days } })
@@ -1542,6 +1543,11 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
     <section className="settings-section" id="set-chats">
       <h2>Папки и чаты</h2>
       <div className="set-rows">
+        <Row label="Сообщения во время ответа" hint="«Сразу» передаёт уточнение при первой возможности, не прерывая агента. «После ответа» оставляет его в очереди этого чата. Ctrl+Enter отправляет разово другим способом.">
+          <Segmented label="Сообщения во время ответа" value={queueFollowups ? 'queue' : 'steer'}
+            options={[{ value: 'steer', label: 'Сразу' }, { value: 'queue', label: 'После ответа' }]}
+            onChange={mode => setState({ queueFollowups: mode === 'queue' })} />
+        </Row>
         {foldersOn && form.workspaces !== undefined && (
           <Row wide label="Общая папка" hint="Папка с проектами, в которой начинаются общие чаты.">
             <ProjectsFolder value={form.workspaces?.root ?? null} onChange={(root) => update({ ...form, workspaces: { ...form.workspaces, root } })} />

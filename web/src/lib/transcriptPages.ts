@@ -17,6 +17,19 @@ export interface TranscriptMeta {
   refs: Message[]
 }
 
+export function withLiveTail(page: MessagePage, tail: Message[], refs: Message[], following = false): MessagePage {
+  const live = new Map([...refs, ...tail].map(m => [m.id, m]))
+  const items = page.items.map(m => live.get(m.id) ?? m)
+  const edge = items.at(-1)?.id
+  const index = tail.findIndex(m => m.id === edge)
+  // Only a shared message proves continuity. Don't evict the top of a page someone is reading.
+  if (index < 0 || !following && items.length + tail.length - index - 1 > WINDOW_SIZE) {
+    return { ...page, items, after: page.after ?? edge ?? null }
+  }
+  if (index === tail.length - 1) return { ...page, items, after: null }
+  return mergePages({ ...page, items }, { items: tail.slice(index + 1), offset: page.offset + items.length, before: null, after: null }, 'after')
+}
+
 export type PageTarget = { before?: string; after?: string; around?: string }
 export interface TranscriptSearch { ids: string[]; total: number }
 

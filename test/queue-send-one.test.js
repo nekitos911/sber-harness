@@ -2,6 +2,61 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestServer, waitFor } from './helpers.js';
 
+test('ручной ввод при паузе запускает только новое сообщение в текущем чате', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const status = async () => (await h.api('GET', '/api/runtime/status')).body;
+  const { instanceId } = await status();
+  const pause = async value => h.api('POST', '/api/runtime/' + (value ? 'pause' : 'resume'), { instanceId });
+  const chat = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: h.dataDir })).body.id;
+  const current = await chat(), other = await chat();
+  const post = (id, name, manualSend = false) => h.api('POST', '/api/sessions/' + id + '/messages',
+    { text: name, clientMessageId: name, manualSend, deliveryMode: 'queue' });
+  const receipt = async (id, name) => (await h.api('GET', '/api/sessions/' + id + '/delivery/' + name)).body.receipt.state;
+  await pause(true);
+  await post(current, 'old-first');
+  await post(current, 'old-second');
+  await post(other, 'other-chat');
+  const accepted = await post(current, 'manual-message', true);
+  assert.equal(accepted.status, 200);
+  await waitFor(async () => await receipt(current, 'manual-message') === 'completed', { timeout: 8000, what: 'manual send while paused' });
+  assert.equal((await post(current, 'manual-message', true)).body.receipt.state, 'completed');
+  const state = (await h.api('GET', '/api/state')).body;
+  assert.deepEqual(state.sessions.find(s => s.id === current).queue.map(q => q.text), ['old-first', 'old-second']);
+  assert.equal(await receipt(other, 'other-chat'), 'queued');
+  assert.equal((await status()).mode, 'paused');
+  const history = (await h.api('GET', '/api/sessions/' + current + '/messages')).body;
+  assert.deepEqual(history.filter(m => m.kind === 'user').map(m => m.text), ['manual-message']);
+  const { queue, turnCount } = state.sessions.find(s => s.id === current);
+  const now = { targetId: queue[1].id, expectedTurn: turnCount, manualSend: true };
+  const send = () => h.api('POST', '/api/sessions/' + current + '/queue/send', now);
+  assert.equal((await send()).status, 200);
+  await waitFor(async () => await receipt(current, 'old-second') === 'completed');
+  assert.equal((await send()).status, 409);
+  assert.equal(await receipt(current, 'old-first'), 'queued');
+  assert.equal(await receipt(other, 'other-chat'), 'queued');
+  assert.equal((await status()).mode, 'paused');
+  await pause(false);
+  await waitFor(async () => await receipt(other, 'other-chat') === 'completed' && await receipt(current, 'old-first') === 'completed');
+});
+
+test('ручной первый запрос с Главной при паузе не размораживает фоновые задачи', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: h.dataDir });
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const first = await h.api('POST', '/api/handoff', { input: 'Какие есть файлы?', workspaceId: ws.id, agent: 'mock', manualSend: true });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const second = await h.api('POST', '/api/sessions', { kind: 'chat', cwd: h.dataDir, agent: 'mock', prompt: 'Привет', manualSend: true });
+  assert.equal(second.status, 200);
+  for (const id of [first.body.session.id, second.body.id]) {
+    await waitFor(async () => (await h.api('GET', '/api/sessions/' + id + '/messages')).body.some(m => m.kind === 'assistant'),
+      { timeout: 8000, what: 'manual first turn' });
+  }
+  assert.equal((await h.api('GET', '/api/runtime/status')).body.mode, 'paused');
+});
+
 for (const interrupt of [true, false]) test(`одно сообщение вне очереди: ${interrupt ? 'идёт ход' : 'после остановки'}`, async t => {
   const h = await startTestServer();
   t.after(() => h.close());

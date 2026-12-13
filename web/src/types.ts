@@ -229,6 +229,7 @@ export interface Session {
   compression?: { state: 'running' | 'completed' | 'failed' | 'stopped'; turn: number } | null
   /** waits for a start slot of its agent: its place in that line (server/sessions.js spawnSlot) */
   startWait?: number
+  cancellableDeliveryIds?: string[]
   executionQueued?: boolean
   acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null }
   sandboxBlocked?: boolean
@@ -309,9 +310,11 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; priorityTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
+  tokenTrackingSince?: number
+  tokenDays?: Record<string, { input: number; output: number }>
   preview: string
   command: string | null
   pid: number | null
@@ -330,6 +333,7 @@ export interface ToolCall {
   name: string
   input: unknown
   output: string | null
+  liveOutput?: string
   outputTruncated?: boolean
   status: 'running' | 'ok' | 'error'
   durationMs?: number | null // measured by the tool provider when available
@@ -351,6 +355,7 @@ export interface BackgroundShell {
   endedAt?: number
   goneAt?: number | null // the watcher has not confirmed how the process ended
   canStop?: boolean
+  stopReason?: string
   verifiedAt?: number | null // watchdog saw a live PID and an explicit running status
   tail: string // the last lines of its output
 }
@@ -379,6 +384,7 @@ export interface Message {
   reply?: MessageReply
   planTasks?: { id: string; title: string }[]
   systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission'
+  autoPermissionToolId?: string
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'
   id: string
   sessionId: string

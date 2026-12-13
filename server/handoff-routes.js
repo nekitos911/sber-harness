@@ -34,7 +34,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
    * (jumped when its worker already runs); anything else → a chat at the projects root with freePromptTemplate.
    */
   async function handoff({ body, initial, confirmed }) {
-    check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?' });
+    const { manualSend } = check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?', manualSend: 'boolean?' });
     notGarbled(body.input, body.notes);
     checkLaunchAutonomy(body.autonomy);
     const launch = pick(body, ['agent', 'model', 'approvalMode', 'autonomy']);
@@ -93,11 +93,11 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         return { prompt: original, agent, taskKey: null, location };
       }
       if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body))), task: null };
+        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body), null, { manualSend })), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
       const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model, autonomy: body.autonomy,
-        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model,
+        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model, manualSend,
         ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
       return { session, task: null };
@@ -162,12 +162,12 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
     if (atRoot && !fullTaskCommand(input)) {
       return { ...(await routing.open(root, original,
-        { ...launch, agent, title: titleFrom(input) || 'Задача', repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope)),
+        { ...launch, agent, title: titleFrom(input) || 'Задача', repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope, null, { manualSend })),
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
       kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id, promptUserText: original }),
-      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy,
+      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy, manualSend,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));

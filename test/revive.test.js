@@ -8,6 +8,11 @@ import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
 import { CODE_ROOT } from '../server/config.js';
 
 const root = tmpDir();
+// An idle session can still be waiting for its initial admission.
+const firstTurn = (state, id) => waitFor(async () => {
+  const s = await state(id);
+  return s.status === 'idle' && s.turnCount > 0 && !s.executionQueued && !s.turnClosing;
+}, { what: 'first turn' });
 let h;
 before(async () => {
   h = await startTestServer({
@@ -25,7 +30,7 @@ const session = async (id) => (await h.api('GET', '/api/state')).body.sessions.f
 const messages = async (id) => (await h.api('GET', `/api/sessions/${id}/messages`)).body;
 const chat = async (prompt) => {
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt })).body;
-  await waitFor(async () => (await session(s.id)).status === 'idle', { what: 'first turn' });
+  await firstTurn(session, s.id);
   return s;
 };
 const settled = (id) => waitFor(async () => { const s = await session(id); return s.status !== 'running' && !s.pid && s; }, { what: 'settled' });
@@ -106,7 +111,7 @@ test('«Повторить» on a chat that cannot start: one «продолжи
   const dir = path.join(root, 'исчезнет');
   fs.mkdirSync(dir);
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: dir, prompt: 'привет' })).body;
-  await waitFor(async () => (await session(s.id)).status === 'idle', { what: 'first turn' });
+  await firstTurn(session, s.id);
   rmrf(dir); // the next turns cannot start: their messages go back to the queue
   for (let i = 0; i < 3; i++) {
     assert.equal((await h.api('POST', `/api/sessions/${s.id}/revive`)).status, 200);
@@ -124,7 +129,7 @@ test('a helper that never starts ends its caller\'s wait with «failed» — the
 
 test('«Прервать и отправить»: the running step ends at its next boundary (not mid-word), the queued message goes', async () => {
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
-  await waitFor(async () => (await session(s.id)).status === 'idle', { what: 'first turn' });
+  await firstTurn(session, s.id);
   await h.api('POST', `/api/sessions/${s.id}/messages`, { text: '#slow долго' });
   await waitFor(async () => (await session(s.id)).status === 'running', { what: 'running' });
   await waitFor(async () => (await messages(s.id)).some((m) => m.kind === 'assistant' && /slow/.test(m.text)), { what: 'it writes' });
@@ -238,7 +243,7 @@ test('context overflow is never retried: the chat asks for a compaction and keep
   try {
     const st = async (id) => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
-    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await firstTurn(st, s.id);
     await h2.api('POST', `/api/sessions/${s.id}/messages`, { text: 'дальше #overflow' });
     const said = await waitFor(async () => (await h2.api('GET', `/api/sessions/${s.id}/messages`)).body.find((m) => m.kind === 'error' && /Контекст сессии больше окна модели/.test(m.text)), { timeout: 15000, what: 'the compaction hint' });
     assert.match(said.text, /\/compress/);
@@ -259,7 +264,7 @@ test('«Стоп» drops the scheduled continue: no turn starts after the countd
   try {
     const st = async (id) => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
-    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await firstTurn(st, s.id);
     await h2.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сделай #crashalways' });
     await waitFor(async () => (await st(s.id)).revive?.due, { timeout: 15000, what: 'a continue scheduled' });
     await h2.api('POST', `/api/sessions/${s.id}/stop`);
@@ -279,7 +284,7 @@ test('a chat that keeps failing to start stops retrying after 4 failed starts in
   try {
     const st = async (id) => (await h2.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h2.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
-    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await firstTurn(st, s.id);
     await h2.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сделай #crashalways' });
     const said = await waitFor(async () => (await h2.api('GET', `/api/sessions/${s.id}/messages`)).body.find((m) => m.kind === 'system' && /не стартует 4 раза подряд/.test(m.text)), { timeout: 30000, what: 'gave up' });
     assert.ok(said);
@@ -297,7 +302,7 @@ test('a read-only question outlives the provider wait and a late answer starts e
   try {
     const st = async (id) => (await h4.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h4.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'привет' })).body;
-    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await firstTurn(st, s.id);
     await h4.api('POST', `/api/sessions/${s.id}/messages`, { text: 'спроси #ask что дальше? | да | нет' });
     const asked = await waitFor(async () => { const x = await st(s.id); return x.waitingFor === 'answer' && x; }, { timeout: 15000, what: 'it asks' });
     assert.equal(asked.waitingFor, 'answer');
@@ -326,7 +331,7 @@ test('a completed retryable ACP error gets 5 retries and notices after the third
   try {
     const st = async (id) => (await h3.api('GET', '/api/state')).body.sessions.find((s) => s.id === id);
     const s = (await h3.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd: root, prompt: 'привет' })).body;
-    await waitFor(async () => (await st(s.id)).status === 'idle', { what: 'first turn' });
+    await firstTurn(st, s.id);
     const sent = await h3.api('POST', `/api/sessions/${s.id}/messages`, { text: '#retryable-model-error' });
     assert.equal(sent.status, 200);
     const exhausted = await waitFor(async () => {

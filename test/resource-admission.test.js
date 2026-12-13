@@ -109,6 +109,37 @@ test('host memory reserve has hysteresis; provider gate follows capacity for sco
   assert.deepEqual(started, ['worker', 'foreground']);
 });
 
+test('a manual send while paused still observes slot, memory, provider and cancellation gates', async () => {
+  const active = ['busy'], started = [];
+  let low = true, available = false, manual = true;
+  const gate = createExecutionAdmission({
+    config: { orchestration: { maxActiveWorkers: 1 } }, taskKey: s => s.id, running: () => active,
+    manualInput: s => manual && s.id === 'current', memoryPressure: () => low, canStart: () => available,
+  });
+  gate.setPaused(true);
+  for (const id of ['other', 'current']) assert.equal(gate.start({ id }, () => started.push(id), () => true), false);
+  const check = async reason => {
+    gate.wake();
+    await turn();
+    assert.equal(gate.waitReason('other'), 'paused');
+    assert.equal(gate.waitReason('current'), reason);
+    assert.deepEqual(started, []);
+  };
+  await check('slot');
+  active.pop();
+  await check('memory');
+  low = false;
+  await check('provider');
+  manual = false;
+  available = true;
+  await check('paused');
+  manual = true;
+  gate.wake();
+  await turn();
+  assert.deepEqual(started, ['current']);
+  assert.equal(gate.isPaused(), true);
+});
+
 test('a managed operation without a task scope still needs a global execution slot', async () => {
   const active = ['worker'];
   const gate = createExecutionAdmission({ config: { orchestration: { maxActiveWorkers: 1 } }, running: () => active, taskKey: s => s.id });

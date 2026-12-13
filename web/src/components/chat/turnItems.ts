@@ -1,6 +1,7 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
-import { fileEdit, toPerson } from '../../lib/toolcall.ts'
+import { toPerson } from '../../lib/toolcall.ts'
+import { chatDiff } from '../../lib/chatDiff.ts'
 import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
 import { compactionModelNote, type quietCompactionTurns } from './contextCompaction.ts'
 
@@ -27,8 +28,20 @@ const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m)
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
 export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
-  const list = messages.filter(m => (mode !== 'normal' || !routineNote(m)) &&
-    (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action))
+  // ACP can announce permission before or after a call. Older transcripts only recorded its name.
+  const approvals = new Set<string>()
+  for (const m of messages) if (m.tool?.autoApproved && isGroupable(m)) {
+    approvals.add(m.turn + ':id:' + m.tool.id)
+    approvals.add(m.turn + ':name:' + m.tool.name)
+  }
+  const list = messages.filter(m => {
+    if (m.kind === 'system' && m.systemInfo === 'auto-permission' && !m.action && !m.link && !m.options?.length) {
+      const key = m.autoPermissionToolId ? 'id:' + m.autoPermissionToolId : 'name:' + /^Разрешено автоматически: (\S+)/.exec(m.text)?.[1]
+      if (approvals.has(m.turn + ':' + key)) return false
+    }
+    return (mode !== 'normal' || !routineNote(m)) &&
+      (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)
+  })
   const out: Item[] = []
   const turns = new Map<number, Message[]>()
   for (const message of list) {
@@ -83,7 +96,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     const turnEnds = !after || after.turn !== list[i].turn
     if (turnEnds) {
       const turn = turns.get(list[i].turn)!
-      if (turn.some((x) => x.kind === 'tool' && x.tool?.status === 'ok' && fileEdit(x.tool.input))) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
+      if (turn.some((x) => x.kind === 'tool' && x.tool?.status === 'ok' && chatDiff(x.tool))) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
     }
   }
   return out

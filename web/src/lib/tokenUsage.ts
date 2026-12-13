@@ -2,26 +2,70 @@ import type { Session, Workspace, Worktree } from '../types.ts'
 import { sidebarFamily } from './sidebarAgents.ts'
 import { containingWorktree, wtKey } from './workContext.ts'
 
-export function tokenTotals(sessions: Session[]) {
+export type TokenPeriod = 'day' | 'week' | 'all'
+type TokenRange = { start: number; now: number; days: string[] }
+
+export function tokenRange(period: TokenPeriod, now = Date.now()): TokenRange | undefined {
+  if (period === 'all') return
+  const date = new Date(now)
+  const offset = period === 'week' ? (date.getDay() + 6) % 7 : 0
+  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate() - offset)
+  const days = []
+  // Calendar days can be 23 or 25 hours. Use the same local keys as the server.
+  for (let i = 0; i <= offset; i++) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i)
+    days.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+  }
+  return { start: start.getTime(), now, days }
+}
+
+// Providers can omit a counter, in which case the server also writes zero.
+const reported = (n: number) => Number.isSafeInteger(n) && n > 0
+
+export function tokenTotals(sessions: Session[], range?: TokenRange) {
   let input = 0, output = 0, count = 0, knownIn = 0, knownOut = 0, complete = 0
+  let incompleteHistory = false
   for (const s of sessions) {
     if (s.kind !== 'chat' || s.virtual) continue
+    let received = reported(s.tokensIn) ? s.tokensIn : 0
+    let sent = reported(s.tokensOut) ? s.tokensOut : 0
+    let hasIn = received > 0, hasOut = sent > 0
+    const createdInPeriod = range && Number.isSafeInteger(s.createdAt) && s.createdAt >= range.start && s.createdAt <= range.now
+    if (range && !createdInPeriod) {
+      const hadUsage = hasIn || hasOut
+      received = sent = 0
+      hasIn = hasOut = true
+      for (const key of range.days) {
+        const day = s.tokenDays?.[key]
+        if (!day) continue
+        if (reported(day.input)) received += day.input
+        else hasIn = false
+        if (reported(day.output)) sent += day.output
+        else hasOut = false
+      }
+      // Recent activity can signal a gap in history, never an amount to book to that day.
+      const recent = hadUsage && s.lastActivityAt >= range.start && s.lastActivityAt <= range.now
+      const since = s.tokenTrackingSince ?? 0
+      const covered = since > 0 && since <= range.start
+      if (!covered && (received || sent || recent)) incompleteHistory = true
+    }
+    if (range && !received && !sent) continue
     count++
-    // The server also writes zero when the provider omits a counter.
-    const hasIn = Number.isSafeInteger(s.tokensIn) && s.tokensIn > 0
-    const hasOut = Number.isSafeInteger(s.tokensOut) && s.tokensOut > 0
-    if (hasIn) { input += s.tokensIn; knownIn++ }
-    if (hasOut) { output += s.tokensOut; knownOut++ }
+    input += received
+    output += sent
+    if (hasIn) knownIn++
+    if (hasOut) knownOut++
     if (hasIn && hasOut) complete++
   }
-  const amount = (value: number, known: number) => ({ value: value || null, partial: value > 0 && known < count })
-  return { count, input: amount(input, knownIn), output: amount(output, knownOut), total: amount(input + output, complete) }
+  const amount = (value: number, known: number) => ({ value: value || null, partial: value > 0 && (known < count || incompleteHistory) })
+  return { count, input: amount(input, knownIn), output: amount(output, knownOut), total: amount(input + output, complete),
+    ...(incompleteHistory && { incompleteHistory }) }
 }
 
 export type TokenTotals = ReturnType<typeof tokenTotals>
 
 export function tokenBreakdown(sessions: Session[], activeId: string | null, cwd: string | null,
-  workspaces: Workspace[], trees: Record<string, Worktree[]>) {
+  workspaces: Workspace[], trees: Record<string, Worktree[]>, range?: TokenRange) {
   const chats = sessions.filter(s => s.kind === 'chat')
   const active = chats.find(s => s.id === activeId)
   const { kids } = sidebarFamily(chats, [], true)
@@ -57,7 +101,7 @@ export function tokenBreakdown(sessions: Session[], activeId: string | null, cwd
     else byProject.set(id, [s])
   }
   const projects = Array.from(byProject, ([id, rows]) => ({
-    id, name: id ? names.get(id) ?? id : 'Без проекта', usage: tokenTotals(rows),
+    id, name: id ? names.get(id) ?? id : 'Без проекта', usage: tokenTotals(rows, range),
   })).sort((a, b) => (b.usage.total.value ?? 0) - (a.usage.total.value ?? 0))
   return { active, team, projects, project: current ? projects.find(p => p.id === current) : undefined }
 }

@@ -13,6 +13,8 @@
 }
 
 .token-pop .sb-mcp-head { padding: 0; font-size: 14px; }
+.token-pop .segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 10px 7px; }
+.token-pop .segmented button { padding-inline: 4px; }
 .token-pop small { display: block; font-size: 12px; color: var(--ink-3); line-height: 1.45; }
 .token-total { padding-block: 10px 6px; }
 .token-number { display: flex; justify-content: space-between; align-items: baseline; color: var(--ink-2); }
@@ -27,12 +29,12 @@
 .token-legend span::before { content: ''; width: 7px; height: 7px; background: var(--signal); border-radius: 3px; }
 .token-legend span + span::before { background: var(--output); }
 .token-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 12px; padding-block: 6px; }
-.token-pop summary svg { width: 16px; height: 16px; color: var(--ink-3); }
+.token-pop summary svg { flex: none; width: 16px; height: 16px; color: var(--ink-3); }
 .token-row .num { text-align: end; }
 .token-pop summary { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; cursor: pointer; min-height: 32px; }
 .token-pop summary::-webkit-details-marker { display: none; }
 .token-pop summary:hover { color: var(--signal); }
-.token-pop summary span { margin-inline-start: auto; }
+.token-pop summary span { margin-inline-start: auto; overflow-wrap: anywhere; }
 .token-pop details:not([open]) summary svg:last-of-type { transform: rotate(-90deg); }
 .token-projects, .token-settings { border-top: 1px solid var(--rule-strong); margin-top: 6px; padding-top: 6px; }
 .token-settings { margin-bottom: -6px; }

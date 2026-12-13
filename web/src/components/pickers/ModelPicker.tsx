@@ -8,7 +8,7 @@ import { catalogModel, compactModelName, pickerModels, pickerSelection } from '.
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
 import { ModelLoadDot } from './ModelLoadDot'
-import { modelLoad } from '../../lib/modelLoad'
+import { modelLoad, modelLoadNotice } from '../../lib/modelLoad'
 import { useNow } from '../../lib/useNow'
 import '../model-context.css'
 
@@ -69,14 +69,14 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
 
   const items = useMemo<ComboItem[]>(() => {
     if (!open) return []
-    const observedAt = Math.max(now, Date.now())
     const gradeOf = (id: string) => GRADES.filter((g) => catalogModel(grades[g], catalog)?.id === id)
-    const row = (title: string, sub: string, selected: boolean, mono = false) => (
+    const row = (title: string, sub: string, selected: boolean, mono = false, entry?: typeof catalog[number]) => (
       <>
         <span className="option-main">
           <span className="option-label model-name" data-mono={mono || undefined}>{title}</span>
           {sub && <span className="option-hint">{sub}</span>}
         </span>
+        {entry && <ModelLoadDot entry={entry} showLabel />}
         {selected && <><span className="sr-only">Выбрано</span><Check className="option-check" aria-hidden /></>}
       </>
     )
@@ -98,15 +98,9 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         size && `окно ${window?.precision === 'approximate' ? '≈' : ''}${size}${window?.stale ? ' (устарело)' : ''}`,
         g.map(key => gradeLabel[key]).join(', '), m.description,
       ].filter(Boolean).join(' · ')
-      const load = modelLoad(m, observedAt)
-      const expired = m.load?.expiresAt != null && m.load.expiresAt <= observedAt
       out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
         node: <span className="model-row" data-off={off || undefined}>
-          <span className="model-load-status">
-            <ModelLoadDot entry={m} showLabel />
-            {load.level === 'unknown' && (expired ? 'Устарело' : 'Нет данных')}
-          </span>
-          {row(m.label ?? m.id, sub, selected?.id === m.id)}
+          {row(m.label ?? m.id, sub, selected?.id === m.id, false, m)}
         </span>, onSelect: () => pick(m.id) })
     }
     for (const id of meta?.seen?.models ?? []) {
@@ -117,7 +111,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, selected, grade, nextDefault, now, open])
+  }, [catalog, conf, meta, value, selected, grade, nextDefault, open])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
     q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
@@ -131,7 +125,10 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   const visibleName = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
   const choiceHint = actual && value && (selected?.id ?? value) !== (shownEntry?.id ?? actual) ? `Запрошена: ${value}. CLI: ${actual}.` : ''
   const isDefault = !value
-  const details = [choiceHint || (id && id !== visibleName && id), id && modelLoad(shownEntry, Math.max(now, Date.now())).text].filter(Boolean).join(' · ')
+  const observedAt = Math.max(now, Date.now())
+  const load = modelLoad(shownEntry, observedAt)
+  const hasLoad = load.stale || load.level !== 'unknown'
+  const details = [choiceHint || (id && id !== visibleName && id), hasLoad && load.text].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -147,7 +144,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
-        {id && <ModelLoadDot entry={shownEntry} />}
+        {hasLoad && <ModelLoadDot entry={shownEntry} />}
         <span className="select-value" data-default={isDefault || undefined}>
           {visibleName}
         </span>
@@ -160,9 +157,7 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
           placeholder="Найти модель…"
           label="Модели"
           empty="Нет моделей в каталоге агента"
-          notice={<div className="model-load-heading">{meta?.catalog?.at && !catalog.some(m => m.available !== false && m.load?.source)
-            ? 'Список моделей получен. В каталоге нет данных об их загрузке.'
-            : 'Загрузка модели · серая точка означает, что свежих данных нет.'}</div>}
+          notice={open && catalog.length > 0 && <div className="model-load-heading">{modelLoadNotice(catalog, observedAt)}</div>}
           footer={<CatalogRefresh agentId={agentId} />}
         />
       </Popover>

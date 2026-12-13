@@ -302,6 +302,12 @@ export function acpEvents(update) {
       const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
       const out = input != null || name || mcpCall ? [{ ...(mcpCall && { mcpCall }), type: 'tool_input', id: update.toolCallId,
         input, name, ...(!isEmptyInput(update.rawInput) && { mcpRawInput: true }), ...(native ? { provenance: 'builtin' } : {}) }] : [];
+      if (update.status === 'in_progress' && !mcpCall) {
+        const content = Array.isArray(update.content) ? update.content : [update.content];
+        const preview = textOf(content.filter(block => (block?.type === 'content' ? block.content : block)?.type === 'text'))
+          || (typeof update.rawOutput === 'string' ? update.rawOutput : update.rawOutput?.output);
+        if (typeof preview === 'string' && preview) out.push({ type: 'tool_progress', id: update.toolCallId, output: preview });
+      }
       if (settled) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
           ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),

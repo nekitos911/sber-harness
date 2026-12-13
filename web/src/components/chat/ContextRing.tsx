@@ -3,6 +3,7 @@ import { Minimize2, Terminal, X } from 'lucide-react'
 import { useStore } from '../../store'
 import { catalogModel } from '../../lib/models'
 import { modelLoad } from '../../lib/modelLoad'
+import { contextBlocked, contextBusy, profileBusy } from '../../lib/chatContextEstimate'
 import { useNow } from '../../lib/useNow'
 import { deliver } from '../../lib/outbox'
 import { tokens } from '../../lib/format'
@@ -23,18 +24,16 @@ const windowSources = {
 export function ContextRing({ session, running }: { session: Session; running: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const [open, setOpen] = useState(false)
-  const agentBusy = useStore(s => open && s.sessions.some(other => other.agent === session.agent &&
-    (other.status === 'running' || other.turnClosing || other.stopping)))
-  const waiting = !!(running || agentBusy || session.queued || session.executionQueued || session.waitingFor || session.compression?.state === 'running')
-  const blocked = !!(session.archived || session.interrupted || session.acpRecovery || session.virtual || session.startBlocked ||
-    session.compression?.state === 'stopped' || session.compression?.state === 'failed')
+  const agentBusy = useStore(s => open && profileBusy(s.sessions, session.agent))
+  const waiting = running || agentBusy || contextBusy(session)
+  const blocked = contextBlocked(session)
   const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
   const compress = agent?.compressCommand
   const detail = agent?.contextCommand ? agent.contextCommand + ' detail' : null
-  const cannotSend = blocked || running || !!session.queued || !!session.executionQueued || !!session.waitingFor || !!session.stopping || !!session.turnClosing
+  const cannotSend = blocked || waiting
   const inChat = async (command: string) => {
     if (busy || cannotSend) return
     setBusy(true)
@@ -96,7 +95,6 @@ export function ContextRing({ session, running }: { session: Session; running: b
           <circle cx="9" cy="9" r={R} className="ctx-track" />
           {share != null && share > 0 && <circle cx="9" cy="9" r={R} className="ctx-fill" strokeDasharray={C} strokeDashoffset={C * (1 - share)} transform="rotate(-90 9 9)" />}
         </svg>
-        {pctLabel && <span className="num">{pctLabel}</span>}
       </button>
       {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}
         {pct == null && <small>{window ? `Окно ${shownWindow}` : 'Размер окна неизвестен'}</small>}
@@ -121,8 +119,9 @@ export function ContextRing({ session, running }: { session: Session; running: b
           </dl>
           {open && modelId && <small className="muted">{modelLoad(model, Math.max(now, Date.now())).text}</small>}
         </details>
-        {open && agent?.contextCommand && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
+        {open && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
           sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked}
+          canReport={!!detail} compressedThrough={session.compression?.state === 'completed' ? session.compression.turn : undefined}
           limit={gauge?.limit ?? window?.limit} basis={basis} />}
         {!session.virtual && (detail || compress) && <footer className="ctx-actions">
           <div>

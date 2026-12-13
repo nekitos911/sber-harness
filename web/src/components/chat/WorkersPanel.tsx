@@ -275,15 +275,16 @@ function sourceName(session: Session | undefined, id: string) {
 
 function CommandRow({ id, command, running, select }: { id: string; command: Owner; running: boolean; select: () => void }) {
   const owner = useStore((s) => s.sessions.find((x) => x.id === command.owner))
-  const started = useStore((s) => (s.messages[command.owner]?.find((m) => m.id === command.id)
-    ?? s.transcripts[command.owner]?.refs.find((m) => m.id === command.id))?.tool?.bgShell?.startedAt)
+  const shell = useStore((s) => (s.messages[command.owner]?.find((m) => m.id === command.id)
+    ?? s.transcripts[command.owner]?.refs.find((m) => m.id === command.id))?.tool?.bgShell)
+  const started = shell?.startedAt
   const elapsed = useElapsed(started ?? 0, running && !!started)
   const status = running ? `Выполняется${started ? ` · ${clock(elapsed * 1000)}` : ''}` : 'Состояние не подтверждено'
   const source = sourceName(owner, command.owner)
   return (
     <li className="chat-activity-row">
       <button type="button" id={id} className="chat-activity-entry" aria-label={`Посмотреть команду: ${safeToolText(command.label)}`}
-        aria-description={`${source}. ${status}`} onClick={select}>
+        aria-description={[source, status, !shell?.canStop && shell?.stopReason].filter(Boolean).join('. ')} onClick={select}>
         <SquareTerminal aria-hidden />
         <span className="chat-activity-text">
           <span className="mono ellipsis" data-tip={safeToolText(command.label)} data-tip-trunc>{safeToolText(command.label)}</span>
@@ -342,7 +343,7 @@ function CommandView({ command, backButton, running, back, close }: {
       {details?.output.trim() ? <div>
         <strong>Последние строки вывода</strong>
         <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{safeToolText(details.output)}</pre>
-      </div> : <p className="muted">Вывода пока нет.</p>}
+      </div> : null}
       <StopCommand owner={command.owner} id={command.id} />
     </section>
   )

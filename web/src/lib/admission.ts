@@ -3,7 +3,7 @@ import type { ExecutionBudget, Session } from '../types'
 const labels = {
   memory: 'Ждёт свободной памяти',
   provider: 'Все подключения ACP заняты',
-  paused: 'Запуски приостановлены',
+  paused: 'Фоновые запуски приостановлены',
   build: 'Ждёт завершения другой сборки',
   slot: 'Достигнут лимит параллельных запусков',
 }

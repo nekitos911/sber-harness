@@ -66,6 +66,15 @@ test('images from inputs and outputs', () => {
   assert.deepEqual(runImages([msg('mcp__playwright__shot', { filename: 'login.png' }, 'ok', 'Saved to C:\\tmp\\shot-2.jpeg now')]), ['login.png', 'C:\\tmp\\shot-2.jpeg'])
 })
 
+test('filenames in search hits, Git output and URLs do not become chat attachments', () => {
+  assert.deepEqual(runImages([
+    msg('grep_search', { pattern: 'logo.png' }, 'ok', 'README.md:4: ![](old.png)'),
+    msg('run_shell_command', { command: 'git status --porcelain' }, 'ok', ' M a.svg\n?? header.jpg'),
+    msg('mcp__harness__inspect_context', {}, 'ok', '{"url":"https://example.invalid/a.png"}'),
+    msg('read_file', { file_path: 'assets/new logo.png' }),
+  ]), ['assets/new logo.png'])
+})
+
 test('MCP status line: detected inside «Model: … · MCP: …», servers with reasons', () => {
   const line = 'Model: qwen · MCP: harness ✓, java-lsp ✗ (timeout 30 s), playwright ✓'
   assert.equal(isMcpStatus(line), true)
@@ -97,6 +106,11 @@ test('shell details use an explicit result, never stdout or the next call for ti
     output: 'stdout\nstderr', status: 'ok', directory: 'D:/repo', stdout: 'stdout', stderr: 'stderr',
   })
   assert.equal(shellDetails(call(framed.replace('npm test', 'pwd'))).exitCode, undefined)
+  assert.deepEqual(shellDetails(call(framed.replace('suite failed', '(none)').replace('Code: 7', 'Code: 0'))),
+    { output: '', status: 'ok', exitCode: 0 })
+  assert.equal(shellDetails(call('(none)')).output, '(none)')
+  assert.deepEqual(shellDetails(call('', { status: 'running', liveOutput: 'waiting --token=secret' })),
+    { output: 'waiting --token=[скрыто]', status: 'running' })
 })
 
 test('tool display masks credentials without obscuring ordinary arguments', async () => {

@@ -7,11 +7,11 @@ import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
 import { mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
-import { emptyInput, fileEdit, summarizeInput } from '../../lib/toolcall'
+import { emptyInput, summarizeInput } from '../../lib/toolcall'
+import { chatDiff } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
-import type { DiffLine } from '../../lib/diff'
 import type { Message, ToolCall } from '../../types'
-import { DiffLines } from '../DiffLines'
+import { ChatDiff } from './ChatDiff'
 import { ChatAttachment } from './ChatAttachment'
 import { Disclosure } from '../ui'
 import { CopyTextButton } from './MessageActions'
@@ -65,8 +65,9 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
     }
     case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : t.status === 'error' ? 'Чтение' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
     case 'edit': {
-      const e = fileEdit(t.input)
-      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'error' ? 'Правка' : 'Изменено'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
+      const e = chatDiff(t)
+      const path = e?.file ?? file
+      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'error' ? 'Правка' : 'Изменено'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
     case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || 'Команда'}</span> }
     case 'search': {
@@ -88,10 +89,11 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
 const subChat = (t: ToolCall) => t.subSessionId
   ?? (/(^|__)(worker_run|worker_start|agent)$/.test(t.name) && t.output ? /"sessionId"\s*:\s*"([^"]+)"/.exec(t.output)?.[1] ?? null : null)
 
-const editLines = (e: NonNullable<ReturnType<typeof fileEdit>>): DiffLine[] =>
-  e.lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
-
 const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
+
+export function AutoApproval() {
+  return <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>
+}
 
 export function OperationStatus({ state, label }: { state: keyof typeof STATUS; label?: string }) {
   const Icon = { running: LoaderCircle, error: CircleX, ok: Check, unknown: CircleHelp, stopped: Square }[state]
@@ -100,7 +102,7 @@ export function OperationStatus({ state, label }: { state: keyof typeof STATUS; 
   </span>
 }
 
-function ToolOutput({ message, output, failed }: { message: Message; output: string; failed: boolean }) {
+export function ToolOutput({ message, output, failed }: { message: Message; output: string; failed: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const [loaded, setLoaded] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -108,7 +110,8 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
   const pending = useRef(false)
   const tool = message.tool!
   const text = loaded ?? output
-  const preview = text.slice(0, 6000).split('\n', 30).join('\n')
+  const preview = tool.status === 'running' ? text.slice(-6000).split('\n').slice(-30).join('\n')
+    : text.slice(0, 6000).split('\n', 30).join('\n')
   const long = text.length > preview.length || !!tool.outputTruncated
   const showAll = async () => {
     if (pending.current) return
@@ -139,10 +142,17 @@ function ToolOutput({ message, output, failed }: { message: Message; output: str
   </>
 }
 
+function CommandBlock({ command }: { command: string }) {
+  return <div className="tool-output step-invocation">
+    <pre tabIndex={0} aria-label="Команда">{command}</pre>
+    <CopyTextButton text={command} what="команда" label="Скопировать команду" />
+  </div>
+}
+
 function StepDetails({ message, output, status, streams }: { message: Message; output: string; status: ToolCall['status']; streams?: Pick<ReturnType<typeof shellDetails>, 'directory' | 'stdout' | 'stderr'> }) {
   const t = message.tool!
   const diagnostic = useContext(ChatModeContext) === 'diagnostic'
-  const e = toolKind(t.name) === 'edit' ? fileEdit(t.input) : null
+  const e = chatDiff(t)
   const input = obj(t.input)
   const command = toolKind(t.name) === 'shell' ? shellCommand(t.input) : ''
   const directory = streams?.directory ?? input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
@@ -151,21 +161,20 @@ function StepDetails({ message, output, status, streams }: { message: Message; o
     : t.input
   return (
     <div className="step-details">
-      {e && <DiffLines lines={editLines(e)} numbers={false} limit={400} label={`Изменения ${safeToolText(basename(e.file))}`} />}
-      {streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
+      {command && <CommandBlock command={command} />}
+      {e && <ChatDiff file={e.file} lines={e.lines} />}
+      {e?.replacesOutput ? null : streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
         ? <>
           {streams.stdout && <pre tabIndex={0} aria-label="Стандартный вывод">{streams.stdout}</pre>}
           <pre tabIndex={0} aria-label="Поток ошибок">{streams.stderr}</pre>
           <CopyTextButton text={output} what="вывод команды" label="Скопировать вывод" />
-        </> : output || t.outputTruncated
-        ? <ToolOutput message={message} output={output} failed={status === 'error'} />
-        : status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
+        </> : output.trim() || t.outputTruncated
+        ? <ToolOutput message={message} output={streams ? output : safeToolText(output)} failed={status === 'error'} />
+        : !command && !e && status !== 'running' && <p className="muted tool-noinput">Нет вывода</p>}
       {diagnostic && <>
         <div className="step-detail-meta">{safeToolText(t.name)} · {fullTime(message.at)}
           {typeof directory === 'string' && <div className="mono">{safeToolText(directory)}</div>}
         </div>
-        {command && <><pre tabIndex={0} aria-label="Команда">{command}</pre>
-          <CopyTextButton text={command} what="команда" label="Скопировать команду" /></>}
         {!e && !emptyInput(args) && <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(args, true)}</pre>}
       </>}
     </div>
@@ -180,7 +189,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
   const shellResult = shell ? shellDetails(t) : undefined
   const detail = shellResult ?? { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
-  const { icon, text } = stepLine({ ...t, status })
+  const { icon, text } = stepLine(t.status === status ? t : { ...t, status })
   const mode = useContext(ChatModeContext)
   const mcp = toolKind(t.name) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
@@ -207,7 +216,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
           <span className="step-icon" aria-hidden>{icon}</span>
           <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
-            {t.autoApproved && <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>}
+            {t.autoApproved && <AutoApproval />}
             {(!shell || exitCode === undefined || status === 'error' || unknown) &&
               <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
@@ -232,7 +241,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
           </>}
         </div> : <>
           {mode === 'diagnostic' && <p className="step-detail-meta mono">ID вызова · {safeToolText(t.id)}</p>}
-          <StepDetails message={m} status={status} output={shell ? detail.output : safeToolText(detail.output)} streams={shellResult} />
+          <StepDetails message={m} status={status} output={detail.output} streams={shellResult} />
         </>}
       </Disclosure>
       {sub && <button type="button" className="step-link" onClick={() => openSession(sub)}>Открыть чат субагента</button>}
@@ -266,7 +275,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
     <Disclosure open={open} onToggle={setOpen} chevron="end" summary={<>
       <span className="step-icon"><SquareTerminal aria-hidden /><span className="sr-only">Фоновая команда</span></span>
       <span className="step-text step-command">{invocation || 'Фоновая команда'}</span>
-      <span className="step-meta"><OperationStatus state={state} label={running ? 'В фоне' : undefined} />
+      <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={running ? 'В фоне' : undefined} />
         {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>код {sh.exitCode}</span>}
         {(running || observedDuration) && <span className="num">{running ? longDur(elapsed * 1000) : observedDuration}</span>}
       </span>
@@ -274,11 +283,11 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
     <div className="step-details">
       <div className="shell-step-title"><strong>Фоновая команда</strong>
         <StopCommand owner={message.sessionId} id={message.id} /></div>
-      {invocation && <pre tabIndex={0} aria-label="Команда">{invocation}</pre>}
+      {invocation && <CommandBlock command={invocation} />}
       <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
       <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>
       {sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
-      {sh.tail ? <pre tabIndex={0} aria-label="Последний вывод">{safeToolText(sh.tail)}</pre> : <span>Вывод пока не получен</span>}
+      {sh.tail?.trim() && <pre tabIndex={0} aria-label="Последний вывод">{safeToolText(sh.tail)}</pre>}
       {relative && cwd ? <button className="step-link" onClick={() => openTab({ kind: 'file', cwd, path: relative })}>Открыть файл лога</button>
         : sh.outputFile && <div className="mono">Файл лога · {safeToolText(sh.outputFile)}
           <CopyTextButton text={safeToolText(sh.outputFile)} label="Скопировать путь к логу" what="путь к логу" />
@@ -306,5 +315,5 @@ export function RunImages({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const on = useFeature('fs-raw')
   const paths = on ? runImages(msgs) : []
   if (!paths.length) return null
-  return <div className="run-images">{paths.map((p) => <ChatAttachment key={p} cwd={cwd} path={p} />)}</div>
+  return <div className="run-images">{paths.map((p) => <ChatAttachment key={p} cwd={cwd} path={p} previewOnly />)}</div>
 }

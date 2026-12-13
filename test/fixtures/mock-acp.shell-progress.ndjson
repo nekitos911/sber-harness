@@ -1,0 +1,3 @@
+{"sessionUpdate":"tool_call","toolCallId":"progress-shell","status":"pending","kind":"execute","title":"Shell","_meta":{"toolName":"run_shell_command","provenance":"builtin"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"progress-shell","status":"in_progress","_meta":{"toolName":"run_shell_command","provenance":"builtin"},"rawInput":{"command":"node --test example.test.js"},"content":[{"type":"content","content":{"type":"text","text":"TAP version 13"}}]}
+{"sessionUpdate":"tool_call_update","toolCallId":"progress-shell","status":"completed","content":[{"type":"content","content":{"type":"text","text":"TAP version 13\n1..1"}}]}

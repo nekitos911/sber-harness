@@ -13,8 +13,8 @@
 .sbp-project .checkbox-label { min-width: 0; overflow-wrap: anywhere; }
 .sbp-project small { display: block; color: var(--ink-3); font-size: var(--fs-xs); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .sidebar .sb-params[data-dot]::after { display: none; }
-.sidebar .sb-params[data-dot] { width: auto; gap: 4px; padding-inline: 5px; background: var(--deck-3); }
-.sbp-count { font-size: var(--fs-sm); font-weight: 600; color: var(--ink); }
+.sidebar .sb-params[data-dot] { grid-auto-flow: column; width: auto; gap: 4px; padding-inline: 5px; background: var(--deck-3); }
+.sbp-count { font-size: var(--fs-sm); line-height: 1; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
 @media (max-width: 390px) {
   .popover.sbp .segmented { flex-wrap: wrap; height: auto; }
   .popover.sbp .segmented button { flex-basis: 45%; }

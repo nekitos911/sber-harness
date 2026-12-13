@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Session, Workspace, Worktree } from '../types.ts'
-import { tokenBreakdown, tokenThreshold, tokenTotals } from './tokenUsage.ts'
+import { tokenBreakdown, tokenRange, tokenThreshold, tokenTotals } from './tokenUsage.ts'
 
 const chat = (id: string, extra: Partial<Session> = {}) => ({
   id, kind: 'chat', cwd: '/repo', tokensIn: 100, tokensOut: 25, ...extra,
@@ -62,4 +62,85 @@ test('Проект учитывает все рабочие копии, отде
 test('Порог принимает только положительное безопасное целое', () => {
   assert.equal(tokenThreshold('1000000'), 1000000)
   for (const value of ['', '0', '-1', '1.5', 'Infinity', '1e4', '9007199254740992']) assert.equal(tokenThreshold(value), null)
+})
+
+const sunday = new Date(2025, 0, 5, 23, 59, 59, 999).getTime()
+const day = tokenRange('day', sunday)!
+const week = tokenRange('week', sunday)!
+
+test('Локальные сутки, неделя на стыке года и переход на понедельник в полночь', () => {
+  assert.equal(tokenRange('all', sunday), undefined)
+  assert.equal(day.start, new Date(2025, 0, 5).getTime())
+  assert.deepEqual(day.days, ['2025-01-05'])
+  assert.equal(week.start, new Date(2024, 11, 30).getTime())
+  assert.deepEqual(week.days, ['2024-12-30', '2024-12-31', '2025-01-01', '2025-01-02', '2025-01-03', '2025-01-04', '2025-01-05'])
+  const monday = tokenRange('week', sunday + 1)!
+  assert.deepEqual(monday.days, ['2025-01-06'])
+  assert.equal(monday.start, sunday + 1)
+  assert.deepEqual(tokenRange('week', new Date(2026, 2, 8, 23, 59).getTime())?.days.slice(-2), ['2026-03-07', '2026-03-08'])
+})
+
+test('С начала периода берутся накопленные счётчики, до него только дневные записи', () => {
+  const earlier = chat('old', {
+    createdAt: week.start - 1, tokenTrackingSince: week.start, lastActivityAt: sunday,
+    tokenDays: {
+      '2024-12-29': { input: 800, output: 100 }, '2024-12-30': { input: 14, output: 5 },
+      '2025-01-05': { input: 10, output: 2 }, '2025-01-06': { input: 500, output: 100 },
+    },
+  })
+  const today = chat('today', { createdAt: day.start, tokenDays: { '2025-01-05': { input: 20, output: 1 } } })
+  const midweek = chat('midweek', { createdAt: week.start, tokenTrackingSince: week.start, tokenDays: { '2025-01-05': { input: 6, output: 1 } } })
+  const rows = [earlier, today, midweek]
+  const d = tokenTotals(rows, day)
+  assert.deepEqual([d.input.value, d.output.value, d.total.value], [116, 28, 144])
+  const w = tokenTotals(rows, week)
+  assert.deepEqual([w.input.value, w.output.value, w.total.value], [224, 57, 281])
+  assert.equal(w.total.partial, false)
+  assert.equal(tokenTotals(rows).total.value, 375)
+})
+
+test('Недатированные остатки не попадают в период, тихий архив не снижает достоверность', () => {
+  const legacy = chat('legacy', { createdAt: week.start - 1, lastActivityAt: sunday, tokenTrackingSince: day.start + 1 })
+  const empty = tokenTotals([legacy], day)
+  assert.equal(empty.total.value, null)
+  assert.equal(empty.incompleteHistory, true)
+  const idle = chat('idle', { archived: true, createdAt: week.start - 1, lastActivityAt: week.start - 1 })
+  const tracked = chat('tracked', { ...legacy, tokenDays: { '2025-01-05': { input: 4, output: 3 } } })
+  const partial = tokenTotals([tracked], day)
+  assert.deepEqual(partial.total, { value: 7, partial: true })
+  assert.equal(partial.incompleteHistory, true)
+  const current = chat('current', { createdAt: day.start })
+  const active = tokenTotals([idle, current, { ...legacy, tokenTrackingSince: week.start }], day)
+  assert.deepEqual(active.total, { value: 125, partial: false })
+  assert.ok(!active.incompleteHistory)
+  assert.equal(tokenTotals([chat('unknown', { createdAt: NaN, lastActivityAt: sunday })], day).total.value, null)
+})
+
+test('Неделя сохраняет известную часть счётчика при пропусках в одном дне', () => {
+  const usage = tokenTotals([chat('partial', { createdAt: week.start - 1, tokenTrackingSince: week.start,
+    tokenDays: { '2024-12-31': { input: 15, output: 5 }, '2025-01-05': { input: 7, output: 0 } } })], week)
+  assert.deepEqual(usage.input, { value: 22, partial: false })
+  assert.deepEqual(usage.output, { value: 5, partial: true })
+  assert.deepEqual(usage.total, { value: 27, partial: true })
+  assert.ok(!usage.incompleteHistory)
+})
+
+test('Чат, команда с архивом и проекты пересчитываются без виртуальных копий', () => {
+  const spaces = [{ id: 'one', name: 'Проект', path: '/repo' }, { id: 'two', name: 'Архив', path: '/repo/child' }] as Workspace[]
+  const rows = [
+    chat('leader', { createdAt: day.start }),
+    chat('child', { parentId: 'leader', archived: true, cwd: '/repo/child', createdAt: week.start - 1, tokenTrackingSince: week.start,
+      tokenDays: { '2024-12-30': { input: 300, output: 40 }, '2025-01-05': { input: 8, output: 1 } } }),
+    chat('virtual', { parentId: 'child', virtual: true, createdAt: day.start }),
+    chat('term', { kind: 'terminal', createdAt: day.start }),
+  ]
+  const today = tokenBreakdown(rows, 'virtual', null, spaces, {}, day)
+  assert.deepEqual(today.team.map(s => s.id), ['leader', 'child'])
+  assert.equal(tokenTotals(today.team, day).total.value, 134)
+  assert.deepEqual(today.projects.map(p => [p.id, p.usage.total.value]), [['one', 125], ['two', 9]])
+  const weekly = tokenBreakdown(rows, 'child', null, spaces, {}, week)
+  assert.equal(weekly.project?.usage.total.value, 349)
+  assert.equal(weekly.projects[0].id, 'two')
+  assert.equal(tokenTotals(weekly.team, week).total.value, 474)
+  assert.equal(tokenTotals(rows).total.value, 250)
 })

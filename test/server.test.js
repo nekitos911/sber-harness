@@ -271,6 +271,9 @@ test('non-JSON stdout lines become one system message; a chat without a repo get
   assert.match(sys.text, /plain line 1\nplain line 2/);
   const done = await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id && x.status === 'idle'));
   assert.deepEqual([done.tokensIn, done.tokensOut], [10, 5]);
+  assert.equal(done.tokenTrackingSince, done.createdAt);
+  const day = new Date(done.lastActivityAt).toLocaleDateString('sv-SE');
+  assert.deepEqual(done.tokenDays, { [day]: { input: 10, output: 5 } });
 });
 
 test('ask with options reaches the parent as an addressed question', async () => {

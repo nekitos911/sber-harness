@@ -42,12 +42,13 @@ interface Props {
   path: string
   number?: number
   inline?: boolean
+  previewOnly?: boolean
   draft?: { name: string; image: boolean }
   message?: string
 }
 
 /** One interaction for draft files, sent attachments and images from the agent's work. */
-export function ChatAttachment({ cwd, path, number, draft, message, inline }: Props) {
+export function ChatAttachment({ cwd, path, number, draft, message, inline, previewOnly }: Props) {
   const name = draft?.name || attachmentName(path)
   const suffix = /\.[\p{L}\p{N}]{1,7}$/u.exec(name)?.[0] ?? ''
   const image = (draft?.image || isImagePath(path)) && !!cwd
@@ -79,6 +80,7 @@ export function ChatAttachment({ cwd, path, number, draft, message, inline }: Pr
     el.showModal()
     return () => el.close()
   }, [large])
+  if (previewOnly && (!image || failed || !url)) return null
   const browse = () => {
     if (!image) openTab({ kind: 'file', cwd, path })
     else if (url && !failed) { setZoom(false); setLarge(true) }

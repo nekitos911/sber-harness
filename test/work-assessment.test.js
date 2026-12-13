@@ -56,6 +56,23 @@ test('assessment keeps explicit modes and never adds authority for worker, revie
   }
 });
 
+test('inspect_context combines the current request with Git and project checks without changing scope', async t => {
+  const x = await setup(t);
+  const id = await x.open('Коммит и пуш #hang 30000');
+  const { call, sourceMessageId } = await x.agent(id);
+  const inspect = args => call('inspect_context', { include_work: true, ...args });
+  for (const flags of [{ include_git: true, include_checks: true }, { include_git: true }, { include_checks: true }]) {
+    const { status, body } = await inspect(flags);
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.equal(body.workAssessment.sourceMessageId, sourceMessageId);
+    assert.equal(body.workAssessment.sessionId, id);
+    assert.equal(body.git?.workspaceId, flags.include_git ? x.alpha.id : undefined);
+    assert.equal(body.checks?.required, flags.include_checks ? false : undefined);
+  }
+  assert.equal((await inspect({ include_git: true, workspace_id: x.beta.id })).status, 400);
+  assert.equal((await inspect({ include_checks: true, check_paths: ['../beta/README.md'] })).status, 400);
+});
+
 test('a live unbound lead can assess paraphrased scope once using the current source, not a stale request', async t => {
   const x = await setup(t);
   const id = await x.open('У этих двух частей нет общих зависимостей. Возьмём обе. #hang 12000');

@@ -139,10 +139,24 @@ export function ResourceMonitor() {
   const [sample, setSample] = useState<{ data: RuntimeResources; desktop?: ResourceUsage | null } | null>(null)
   const data = sample?.data
   const canReclaim = useFeature('memory-reclaim')
+  const paused = useStore(s => Object.values(s.executionBudget?.waitReasons ?? {}).includes('paused'))
   const connected = useStore(s => s.conn === 'open')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [failure, setFailure] = useState('')
+  async function resumeQueues() {
+    if (busy || !connected) return
+    setBusy(true)
+    setNotice('')
+    setFailure('')
+    try {
+      const { mode, instanceId } = await api<{ mode: string; instanceId: string }>('GET', '/runtime/status')
+      if (mode === 'paused') await api('POST', '/runtime/resume', { instanceId })
+      setRefresh(n => n + 1)
+    } catch (e) {
+      setFailure(errorText(e))
+    } finally { setBusy(false) }
+  }
   async function reclaim() {
     if (busy || !connected || !canReclaim) return
     setBusy(true)
@@ -198,6 +212,11 @@ export function ResourceMonitor() {
         <button type="button" className="icon-btn" aria-label="Закрыть" onClick={() => { close(); anchor.current?.focus() }}><X /></button>
       </div>
       <div className="resource-body">
+        {!terminals && paused && <div className="resource-pressure">
+          <span>Фоновые запуски на паузе</span>
+          <Button size="sm" disabled={!connected || busy} onClick={() => void resumeQueues()}
+            tip="Продолжить очереди сообщений и проверки во всех чатах">Возобновить все очереди</Button>
+        </div>}
         {failed && <p className="resource-pressure" role="status">Данные не обновились. Следующая попытка через 4 с.</p>}
         {!data && !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
         {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} close={close} />}

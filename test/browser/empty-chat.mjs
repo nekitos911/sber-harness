@@ -215,6 +215,8 @@ try {
         mock: { modelsDiscovery: discovery, history: { dirs: [] }, ...(!bench && { models: ['mock-alpha', 'mock-beta'] }) },
         second: { launcher: 'mock', modelsDiscovery: discovery },
         acpmock: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js')] },
+        steermock: { launcher: 'mock', transport: 'acp', command: [process.execPath, path.join(CODE_ROOT, 'test/fixtures/steer-provider.mjs')],
+          approvalMode: 'auto', approvalModes: ['plan', 'default', 'auto-edit', 'auto'] },
         missing: { launcher: 'mock', command: [path.join(root, 'missing-agent.exe')] },
       },
       integrations: { tasks: { enabled: false, server: 'bench' }, pr: { enabled: false } },
@@ -443,6 +445,8 @@ try {
         (await app.api('GET', '/api/sessions/' + lastId + '/messages')).body.find(m => m.reply));
       assert.equal(quoted.reply.text, 'real message');
       assert.equal(quoted.text, 'Уточни этот фрагмент');
+      await verifyLiveSend(app, evaluate, call);
+      await verifyToolTranscript(app, evaluate);
       await evaluate(async () => (await import('/src/store.ts')).setState({ conn: 'closed', authExpired: true }));
       await until('reload is focused in the restart warning', () => evaluate(() =>
         document.activeElement?.matches('dialog.auth-card:modal button')));
@@ -472,4 +476,126 @@ try {
   probe.closeAllConnections();
   await new Promise((resolve) => probe.close(resolve));
   rmrf(root);
+}
+
+async function verifyLiveSend(server, evaluate, call) {
+  const cwd = repos[4];
+  const { body: chat } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'steermock', cwd, prompt: '#steer-flow' });
+  const route = '/api/sessions/' + chat.id;
+  const state = async () => (await server.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+  const messages = async () => (await server.api('GET', route + '/messages')).body;
+  const gate = name => fs.writeFile(path.join(cwd, name), '');
+  const active = '.tabpanel:not([hidden]) .chat ';
+  await until('first active tool', async () => (await messages()).some(m => m.tool?.id === 'first'));
+  const pid = (await state()).pid;
+  await evaluate(async id => {
+    localStorage.setItem('harness.composer.delivery', 'queue');
+    (await import('/src/store.ts')).openSession(id);
+  }, chat.id);
+  const send = async (text, modifiers) => {
+    await until('live composer', () => evaluate(sel => {
+      const field = document.querySelector(sel);
+      field?.focus();
+      return field && document.activeElement === field;
+    }, active + '.composer-input'));
+    await call('Input.insertText', { text });
+    await until('draft visible', () => evaluate((sel, t) => document.querySelector(sel + '.composer-input').value === t, active, text));
+    assert.ok(await evaluate(sel => !document.querySelector(sel + '.delivery-menu') &&
+      !!document.querySelector(sel + 'button[aria-label="Режим подтверждений"]'), active));
+    for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers });
+  };
+  await send('Уточнение до передачи', 0);
+  const cancel = active + '.msg-actions button[aria-label="Отменить до передачи"]';
+  await until('cancel next to copy under the pending message', () => evaluate(sel =>
+    !!document.querySelector(sel)?.parentElement.querySelector('[aria-label="Скопировать текст"]'), cancel));
+  const [pending] = (await state()).queue;
+  assert.equal(pending.inBandTurn, 1);
+  const clock = active + '.msg-actions .delivery-pending';
+  const point = await until('pending delivery clock in view', () => evaluate(sel => {
+    const badge = document.querySelector(sel);
+    if (!badge) return;
+    const r = badge.getBoundingClientRect();
+    if (!r.width || !badge.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) return;
+    return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }, clock));
+  assert.equal(point.text, '');
+  await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
+  await until('delivery tooltip below the bubble', () => evaluate(sel => {
+    const tip = document.querySelector('[role=tooltip]');
+    return tip?.textContent === 'Ожидает отправки' && tip.getBoundingClientRect().top >= document.querySelector(sel).getBoundingClientRect().bottom;
+  }, clock));
+  await evaluate(sel => document.querySelector(sel).click(), cancel);
+  await until('only the pending message was cancelled', async () =>
+    (await server.api('GET', route + '/delivery/' + pending.clientMessageId)).body.receipt.state === 'cancelled');
+  await send('После ответа', 2);
+  const now = active + '.cq-actions .btn';
+  await until('alternate delivery queued in the same chat', () => evaluate(sel => !!document.querySelector(sel), now));
+  await evaluate(sel => document.querySelector(sel).click(), now);
+  await until('prioritized without interrupt', async () => (await state()).queue[0]?.priorityTurn === 1);
+  assert.equal(await evaluate(() => !!document.querySelector('dialog[open]')), false);
+  await gate('first.open');
+  await gate('first.publish');
+  await until('correction delivered', async () => (await messages()).some(m => m.deliveryVia === 'mcp' && m.text === 'После ответа'));
+  assert.equal((await state()).pid, pid);
+  await until('cancel hidden after delivery', () => evaluate(sel => !document.querySelector(sel), cancel));
+  await until('second active tool', async () => (await messages()).some(m => m.tool?.id === 'second'));
+  await send('Продолжай с этим уточнением', 0);
+  await until('normal Enter still steers', async () => (await state()).queue[0]?.inBandTurn === 1);
+  await gate('second.open');
+  await gate('second.publish');
+  await until('same turn completed', async () => (await state()).status === 'idle');
+  assert.equal((await state()).turnCount, 1);
+  assert.equal((await messages()).filter(m => m.text === 'После ответа').length, 1);
+  assert.equal((await messages()).filter(m => m.deliveryVia === 'mcp' && m.text === 'Продолжай с этим уточнением').length, 1);
+}
+
+async function verifyToolTranscript(server, evaluate) {
+  const { body: chat } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  await until('transcript fixture', () => evaluate(async id =>
+    (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), chat.id));
+  await evaluate(async id => {
+    const { saveDraft } = await import('/src/lib/draft.ts');
+    saveDraft('seen:' + id, Date.now() - 15000);
+    (await import('/src/store.ts')).openSession(id);
+  }, chat.id);
+  await until('transcript in store', () => evaluate(async id => !!(await import('/src/store.ts')).getState().messages[id], chat.id));
+  await evaluate(async id => {
+    const now = Date.now() - 5000;
+    const rows = Array.from({ length: 28 }, (_, i) => ({ id: 'm' + i, sessionId: id, kind: 'assistant',
+      turn: 1, at: now - 25000 + i, text: 'Previous message ' + i }));
+    const base = { sessionId: id, turn: 2, at: now, text: '' };
+    const command = 'node --test ' + 'example-'.repeat(20) + 'last.test.js';
+    const tool = { id: 'sh', name: 'run_shell_command', input: { command }, output: null, status: 'running', autoApproved: true };
+    rows.push({ ...base, id: 'write', kind: 'tool', tool: { id: 'file', name: 'edit', status: 'ok',
+      input: { file_path: '.gitignore', old_string: 'one', new_string: 'two' }, output: '--- .gitignore\n+++ .gitignore\n-context\n-one\n+context\n+two' } },
+      { ...base, id: 'permission', kind: 'system', systemInfo: 'auto-permission', autoPermissionToolId: 'sh', text: 'Разрешено автоматически: run_shell_command' },
+      { ...base, id: 'command', kind: 'tool', tool });
+    const { setState } = await import('/src/store.ts');
+    setState(s => ({ messages: { ...s.messages, [id]: rows }, sessions: s.sessions.map(row => row.id !== id ? row :
+      { ...row, status: 'running', phase: 'streaming', turnCount: 2, turnStartedAt: now, lastEventAt: now }) }));
+  }, chat.id);
+  const active = '.tabpanel:not([hidden]) .chat ';
+  const click = selector => evaluate(sel => document.querySelector(sel).click(), active + selector);
+  await until('one group and a visible unread marker', () => evaluate(sel =>
+    document.querySelector(sel + '.new-divider') && document.querySelectorAll(sel + '.tool-run-wrap').length === 1, active));
+  await click('.tool-run > .disclosure-head button');
+  await click('.tool-steps [data-mid=write] .disclosure-toggle');
+  await click('[data-mid=command] .disclosure-toggle');
+  await until('single diff and full silent command', () => evaluate(sel => {
+    const body = document.querySelector(sel);
+    return !!body.querySelector('.chat-diff .dr[data-k=add]') && !body.querySelector('.tool-output [aria-label="Вывод"], .perm-history, .tool-noinput') &&
+      body.querySelector('[aria-label="Команда"]')?.textContent.endsWith('last.test.js') && body.querySelectorAll('.step-approval').length === 1;
+  }, active));
+  await evaluate(async id => (await import('/src/store.ts')).setState(s => ({ messages: { ...s.messages,
+    [id]: s.messages[id].map(m => m.id !== 'command' ? m : { ...m, tool: { ...m.tool, liveOutput: 'Checking…' } }) } })), chat.id);
+  await until('running output', () => evaluate(sel => document.querySelector(sel + '[aria-label="Вывод"]')?.textContent === 'Checking…', active));
+  const bottom = () => evaluate(sel => { const el = document.querySelector(sel); el.scrollTop = el.scrollHeight }, active + '.chat-scroll');
+  await bottom();
+  await click('.turn-files-head');
+  await click('.turn-file .disclosure-toggle');
+  await evaluate(sel => { document.querySelector(sel).scrollTop -= 200 }, active + '.chat-scroll');
+  await until('scrolled up', () => evaluate(sel => !!document.querySelector(sel + '.to-bottom'), active));
+  await bottom();
+  await until('open file survives scrolling, no stale arrow or unread marker', () => evaluate(sel =>
+    document.querySelector(sel + '.turn-file[data-open=true]') && !document.querySelector(sel + '.to-bottom') && !document.querySelector(sel + '.new-divider'), active));
 }

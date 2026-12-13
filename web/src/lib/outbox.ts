@@ -4,6 +4,13 @@ import { getState, sessionContinuityId } from '../store'
 import type { Message, MessageReply, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
+
+/** A live correction has a single place in the conversation while it awaits a matching tool response. */
+export function pendingSteer(session: Session, item: NonNullable<Session['queue']>[number]) {
+  return session.status === 'running' && !session.turnClosing && !session.stopping &&
+    item.from === 'user' && !!item.clientMessageId && !item.recorded && !item.agentMessage &&
+    item.inBandTurn != null && item.inBandTurn === session.turnCount
+}
 export type UserMessageIntent = 'info' | 'clarification'
 type State = NonNullable<Message['deliveryState']>
 interface Receipt { id: string; clientMessageId: string; state: State; via?: 'mcp' }
@@ -122,7 +129,7 @@ async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>): Promise<DeliveryRe
 
 async function post(o: Outgoing) {
   const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
-    text: o.text, replyTo: o.replyTo, replyQuote: o.replyQuote, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
+    text: o.text, replyTo: o.replyTo, replyQuote: o.replyQuote, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', manualSend: true, ...(o.cut ? { cut: true } : {}),
     ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
   }, requestOptions)
   observed(o, response)

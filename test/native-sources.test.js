@@ -225,6 +225,24 @@ test('условный validate остаётся рекомендацией, о�
   assert.equal(record.verifyProcedure, 'opsx-verify');
 });
 
+test('штатный набор GigaCode с verify не требует отдельной команды validate', async t => {
+  const h = setup(t);
+  for (const action of ['update', 'verify', 'sync', 'propose', 'onboard', 'new', 'ff', 'explore', 'continue', 'bulk-archive', 'archive', 'apply']) {
+    h.put(h.cwd, '.gigacode/commands/opsx-' + action + '.md', 'Procedure ' + action);
+  }
+  const change = 'openspec/changes/ttl/spec.md';
+  h.put(h.cwd, change, spec);
+  await h.begin('Реализуй ' + change);
+  const prepared = await h.prepare([{ kind: 'sdd', path: change }]);
+  assert.equal(prepared.warning, undefined);
+  assert.equal(h.flow.state(h.s).missingResource, undefined);
+  await h.flow.beginReview(h.s);
+  await h.flow.acceptReview(h.s, prepared.requirements.map(({ id }) => id), () => ({ id: 'fixture-reviewer' }));
+  const verify = await h.flow.beginVerify(h.s);
+  assert.equal(verify.resource.name, 'opsx-verify');
+  assert.equal(verify.warning, undefined);
+});
+
 test('точный OpenSpec change допускает CLI validate без slash-команды', async (t) => {
   const h = setup(t);
   const dir = path.join(h.temp, 'cli');
@@ -244,6 +262,7 @@ test('точный OpenSpec change допускает CLI validate без slash-
   assert.equal(verify.resource.kind, 'cli');
   assert.equal(verify.resource.file, file);
   assert.equal(verify.resource.text, 'openspec validate ttl --strict');
+  assert.equal(verify.missingResource, 'verify');
 });
 
 test('после перезапуска старый ответ MCP не заменяет новое чтение удалённого SDD', async (t) => {

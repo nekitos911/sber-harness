@@ -1,5 +1,12 @@
 # Fixtures
 
+## Форматы 0.1.33
+
+- `onework.getIssue.heading2.json` воспроизводит обезличенную структуру заголовка второго уровня и полей, проверенную на ответе OneWork. Ключ, значения, описание и ссылка заменены примерами.
+- `mock-acp.shell-progress.ndjson` содержит три записи `params.update` из вывода локального `scripts/mock-acp-agent.js` при `#streamcommand`. Вариант без промежуточного текста проверяется на сохранённых событиях `call_shell4` из `gigacode.acp-toolcall.ndjson`. Поддержка промежуточного вывода в конкретной версии GigaCode этим не подтверждается.
+
+## Потоковые ответы и интеграции
+
 - `gemini.stream.ndjson`: Gemini-CLI-style stream-json (for the `gemini`/`qwen` launchers' tolerant normalizer).
 - `claude.stream.ndjson`: real Claude Code capture (sanitized).
 - Unless documented separately below, `gigacode.*` fixtures are GigaCode stream-json **reconstructed** from the target machine's facts (`docs/GIGACODE-FACTS.md`) with

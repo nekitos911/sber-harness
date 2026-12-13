@@ -74,8 +74,20 @@ export function hiddenProjectIds(projects: { id: string; isGit?: boolean; kind?:
   return hidden
 }
 
-export function chatHidden(p: SbPrefs, s: { status: string; lastActivityAt: number; waitingFor?: string | null; openQuestionCount?: number; origin?: string | null }, now: number, protectedChat: boolean, searching: boolean, busy: boolean) {
-  if (protectedChat || s.waitingFor || s.openQuestionCount) return false
+interface HistoryChat {
+  status: string; lastActivityAt: number; origin?: string | null; phase?: string | null
+  waitingFor?: string | null; openQuestionCount?: number; deferredQuestionCount?: number; pendingPlanQuestions?: string[]
+  queued?: number; bgShells?: string[]; executionQueued?: boolean; startWait?: number; turnClosing?: boolean
+}
+
+const needsReply = (s: HistoryChat) => !!(s.waitingFor || s.openQuestionCount || s.deferredQuestionCount || s.pendingPlanQuestions?.length || s.phase === 'auth')
+
+export function activeChat(s: HistoryChat) {
+  return s.status === 'running' || needsReply(s) || !!(s.queued || s.bgShells?.length || s.executionQueued || s.startWait || s.turnClosing)
+}
+
+export function chatHidden(p: SbPrefs, s: HistoryChat, now: number, selected: boolean, searching: boolean, busy: boolean) {
+  if (selected || needsReply(s)) return false
   return (p.runningOnly && !busy) || (!p.showCli && s.origin === 'cli') || (!searching && !busy && staleChat(p, s, now))
 }
 
@@ -107,12 +119,9 @@ export function byProject<T>(rows: T[], owner: (row: T) => string | null) {
 export const isDefault = (p: SbPrefs) =>
   (Object.keys(DEFAULT_PREFS) as (keyof SbPrefs)[]).every((k) => k === 'projectOrder' || k === 'projectNames' || JSON.stringify(p[k]) === JSON.stringify(DEFAULT_PREFS[k]))
 
-/** «Скрывать чаты старше N дней»: an idle chat with no activity for N days; one that works or waits for you never is. */
-export function staleChat(p: SbPrefs, s: { lastActivityAt: number; status: string; waitingFor?: string | null; pinnedAt?: number | null
-  queued?: number; deferredQuestionCount?: number; openQuestionCount?: number; bgShells?: string[]; interrupted?: unknown; executionQueued?: boolean }, now: number): boolean {
-  return p.chatsMaxAgeDays > 0 && s.status !== 'running' && !s.waitingFor && !s.pinnedAt && !s.queued &&
-    !s.openQuestionCount && !s.deferredQuestionCount && !s.bgShells?.length && !s.interrupted && !s.executionQueued &&
-    now - s.lastActivityAt > p.chatsMaxAgeDays * 86400000
+/** Folder history uses the time shown on the row. A restart marker is not a running turn. */
+export function staleChat(p: SbPrefs, s: HistoryChat, now: number): boolean {
+  return p.chatsMaxAgeDays > 0 && now - s.lastActivityAt > Math.round(p.chatsMaxAgeDays * 86400000) && !activeChat(s)
 }
 
 export interface WtFacts { main: boolean; detached: boolean; sleeping: boolean; createdBy?: string | null; empty: boolean; chats?: boolean }

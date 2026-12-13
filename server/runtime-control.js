@@ -200,6 +200,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       }
       if (pathname.startsWith('/api/runtime/') || method === 'GET') return call();
       if (mode === 'shutting_down') fail(409, 'Harness останавливается');
+      if (body?.manualSend === true && !local(req)) fail(403, 'Ручная отправка доступна только локальному владельцу');
       if (mode === 'draining' && !req.harnessActor && !/\/(answer|permission|resolve|stop|cancel)$/.test(pathname) &&
           !pathname.startsWith('/api/notifications/') && !pathname.startsWith('/api/recovery/') &&
           !(pathname.endsWith('/messages') && body?.intent === 'clarification')) {

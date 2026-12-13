@@ -163,6 +163,58 @@ test('ACP with no final MCP reply keeps advice unconfirmed and opens no prompt',
   assert.equal(f.records('prompts').length, 1);
 });
 
+for (const transport of ['acp', 'headless']) test(`${transport} sends a selected queued message on the live turn without restarting or resuming other chats`, async t => {
+  const f = await fixture(t, transport);
+  const other = await f.h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: f.h.dataDir });
+  await f.send('#steer-flow', 'original-001');
+  await f.tool('first');
+  const { instanceId } = (await f.h.api('GET', '/api/runtime/status')).body;
+  await f.h.api('POST', '/api/runtime/pause', { instanceId });
+  await f.h.api('POST', '/api/sessions/' + other.body.id + '/messages', { text: 'untouched' });
+  await f.send('Это подождёт', 'fifo-001', 'queue');
+  const choice = await f.send('Уточнение внутри хода', 'manual-now-001', 'queue');
+  const select = () => f.h.api('POST', f.route + '/queue/send',
+    { targetId: choice.id, expectedTurn: 1, manualSend: true, interrupt: false });
+  assert.equal((await select()).status, 200);
+  assert.equal((await select()).status, 200);
+  f.gate('first.open');
+  await waitFor(() => f.records('mcp').length);
+  f.gate('first.publish');
+  await f.tool('second');
+  f.gate('second.open');
+  await waitFor(() => f.records('mcp').length === 2);
+  f.gate('second.publish');
+  await waitFor(async () => (await f.receipt('original-001')).state === 'completed');
+  assert.deepEqual(f.records('operations'), ['A', 'Уточнение внутри хода', 'B', 'C']);
+  assert.equal(f.records('prompts').length, 1);
+  assert.equal((await f.receipt('manual-now-001')).state, 'completed');
+  assert.equal((await f.receipt('fifo-001')).state, 'queued');
+  const [delivered] = (await f.messages()).filter(m => m.clientMessageId === 'manual-now-001');
+  assert.equal(delivered.deliveryVia, 'mcp');
+  assert.equal(delivered.turn, 1);
+  assert.equal((await f.h.api('GET', '/api/runtime/status')).body.mode, 'paused');
+  const neighbour = (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === other.body.id);
+  assert.equal(neighbour.turnCount, 0);
+  assert.deepEqual(neighbour.queue.map(q => q.text), ['untouched']);
+});
+
+test('Сейчас не отменяет занятую оболочку и передаёт выбранное сообщение первым после естественного завершения', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-shell', 'shell-original');
+  await f.tool('shell');
+  await f.send('Следующее', 'shell-later', 'queue');
+  const choice = await f.send('Сначала это', 'shell-now', 'queue');
+  const select = await f.h.api('POST', f.route + '/queue/send', { targetId: choice.id, expectedTurn: 1, manualSend: true });
+  assert.equal(select.status, 200);
+  f.gate('shell.finish');
+  await waitFor(() => f.records('operations').includes('shell effect'));
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('shell.end');
+  await waitFor(async () => (await f.receipt('shell-later')).state === 'completed');
+  assert.equal((await f.receipt('shell-original')).state, 'completed');
+  assert.deepEqual(f.records('prompts').slice(1), ['Сначала это', 'Следующее']);
+});
+
 for (const transport of ['acp', 'headless']) test(`${transport} delivers two corrections through existing MCP results between operations`, async t => {
   const f = await fixture(t, transport);
   await f.send('#steer-flow', 'original-001');

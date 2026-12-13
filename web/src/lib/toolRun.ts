@@ -77,6 +77,7 @@ const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: ([^\r\n]+)\r?\nOutput: 
 
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
 export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+  if (tool.status === 'running' && tool.liveOutput) return { output: safeToolText(tool.liveOutput), status: 'running' }
   const raw = tool.output ?? ''
   const frame = raw.startsWith('Command: ') ? SHELL_FRAME.exec(raw) : null
   const input = obj(tool.input)
@@ -95,7 +96,7 @@ export function shellDetails(tool: ToolCall): { output: string; status: ToolCall
   const exitCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
   const durationMs = typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : undefined
   const directory = confirmed?.[2] ?? structured.directory
-  const stdout = confirmed?.[3] ?? structured.output
+  const stdout = confirmed?.[3] === '(none)' ? '' : confirmed?.[3] ?? structured.output
   const stderr = confirmed?.[4] ?? structured.error
   const separate = typeof stdout === 'string' && typeof stderr === 'string' && stderr !== '(none)' && !!stderr
   const result = confirmed ? [stdout, separate ? stderr : ''].filter(Boolean).join('\n')
@@ -198,13 +199,21 @@ export function mcpParts(name: string): [string, string] {
 
 const IMAGE = /(?:[A-Za-z]:)?[^\s"'`<>|*?]*\.(?:png|jpe?g|gif|webp|svg)\b/gi
 
-/** Image paths mentioned by the run's inputs and outputs (screenshots, read images), first 6. */
+/** Preview file arguments and screenshot results, not filenames mentioned in logs or search hits. */
 export function runImages(msgs: Message[]): string[] {
   const found = new Set<string>()
   for (const m of msgs) {
     if (!m.tool) continue
-    const texts = [...Object.entries(obj(m.tool.input)).flatMap(([key, value]) => !PRIVATE.test(key) && typeof value === 'string' ? [value] : []), m.tool.output ?? '']
-    for (const t of texts) for (const p of safeToolText(t).match(IMAGE) ?? []) found.add(p)
+    const { name, input, output, status } = m.tool
+    if (status !== 'ok' || toolKind(name) === 'search') continue
+    for (const [key, value] of Object.entries(obj(input))) {
+      if (typeof value !== 'string' || !/^(?:file(?:_?path|name)?|path|image(?:_?path)?|output(?:_?path)?)$/i.test(key)) continue
+      const file = value.trim()
+      if (!file.includes('://') && !/[\r\n]/.test(file) && /\.(?:png|jpe?g|gif|webp|svg)$/i.test(file)) found.add(file)
+    }
+    if (output && /(?:shot|capture|image)/i.test(name)) {
+      for (const file of safeToolText(output).match(IMAGE) ?? []) if (!file.includes('://')) found.add(file)
+    }
   }
   return [...found].slice(0, 6)
 }

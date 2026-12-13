@@ -197,6 +197,26 @@ test('OneWork, штатное чтение одной ссылки, задача
   assert.equal(gitIn(repo, 'status', '--porcelain'), '');
 });
 
+test('OneWork с заголовком второго уровня и двоеточием обновляет только эту карточку', async () => {
+  const tasks = createTasks({ store: { db: { tasks: [], seq: { task: 0 } }, save() {} }, bus: { send() {} } });
+  const issue = JSON.parse(fs.readFileSync(new URL('./fixtures/onework.getIssue.heading2.json', import.meta.url), 'utf8'));
+  const mcp = { callReadTool: async (_, name) => name === 'sbertrack_getIssue' ? issue : { content: [{ type: 'text', text: '' }] } };
+  const task = tasks.create({ title: 'Импорт', source: 'onework', externalId: 'PROJ-123' });
+  const read = () => getExternal({ config, mcp, tasks, task });
+  const snapshot = await read();
+  assert.equal(snapshot.key, 'PROJ-123');
+  assert.equal(tasks.get(task.id).title, 'Summary');
+  assert.equal(tasks.get(task.id).description, 'Описание задачи.');
+  assert.equal(snapshot.fields.Status, 'qa');
+  assert.equal(snapshot.externalLinks[0].url, 'https://wiki.example/demo');
+  const before = structuredClone(tasks.get(task.id));
+  for (const header of ['## PROJ-1234: Другая задача', '# PROJ-7 — Другая задача', '## Нет ключа', '## PROJ-123: ']) {
+    issue.content[0].text = header + '\n- **Status**: other\n\n## PROJ-123: Подзаголовок в описании';
+    await assert.rejects(read(), { status: 502 });
+    assert.deepEqual(tasks.get(task.id), before);
+  }
+});
+
 test('чужая карточка в ответе MCP не подтверждает источник задачи', async () => {
   const mcp = { callReadTool: async () => fixture };
   await assert.rejects(readIssueSnapshot({ config, mcp, ref: 'PROJ-90001' }), { status: 502 });

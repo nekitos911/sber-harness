@@ -57,7 +57,7 @@ export function createMemoryPressure(configuredFloor = () => 0,
 }
 
 // Provider turns and managed operations share execution slots; heavy operations also need a check slot.
-export function createExecutionAdmission({ config, running, taskKey, canStart = () => true, freeBytes,
+export function createExecutionAdmission({ config, running, taskKey, canStart = () => true, manualInput, freeBytes,
   memoryPressure = createMemoryPressure(() => config.orchestration?.minFreeMemoryMiB, freeBytes), onChange }) {
   const pending = new Map();
   const checks = new Map();
@@ -79,7 +79,7 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       waitReasons: Object.fromEntries(waiting.filter(r => r.ownerId && r.reason).map(r => [r.ownerId, r.reason])) };
   }
   function reason(request, pass = {}) {
-    if (paused && !request.resuming) return 'paused';
+    if (paused && !request.resuming && !(request.session && manualInput?.(request.session))) return 'paused';
     const scope = scopeOf(request.scope);
     const limits = executionLimits(config.orchestration);
     if (request.heavy && heavyCount() >= limits.checks) return 'build';

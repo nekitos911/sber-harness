@@ -7,16 +7,16 @@ import { hasFeature, toast, useFeature, useStore } from '../../store'
 import { copyFile } from './ChatAttachment'
 import { openFile, REVEAL } from '../WorktreeMenu'
 import { basename, fullTime, normPath, plural } from '../../lib/format'
-import { fileEdit } from '../../lib/toolcall'
+import { chatDiff } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
 import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
-import { DiffLines } from '../DiffLines'
+import { ChatDiff } from './ChatDiff'
 import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
 export { buildItems, type Item } from './turnItems'
-import { BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
+import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
 import { missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { isContextCompacting } from './contextCompaction'
 
@@ -92,6 +92,7 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
               : doing && <span className="tool-run-preview ellipsis">{doing}</span>}
           </span>
           <span className="step-meta">
+            {!open && tools.every(m => m.tool?.autoApproved) && <AutoApproval />}
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
             {liveCalls > 0 && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
             {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
@@ -100,7 +101,6 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
           </span>
         </>}
       >
-        {!commands && doing && <small className="tool-run-breakdown muted">{summary}</small>}
         <StepList msgs={msgs} live={live} firstOpen={firstOpen.current} reveal={reveal?.id} />
       </Disclosure>}
       <RunImages msgs={tools} cwd={cwd} />
@@ -121,14 +121,15 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const files = useMemo(() => {
     const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }>()
     for (const m of msgs) {
-      const e = m.kind === 'tool' && m.tool?.status === 'ok' ? fileEdit(m.tool.input) : null
+      const e = m.kind === 'tool' && m.tool?.status === 'ok' ? chatDiff(m.tool) : null
       if (!e || SERVICE_FILE.test(e.file)) continue
       const key = toolFileKey(e.file, cwd)
       const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [], refs: [] }
       cur.refs.push({ sessionId: m.sessionId, messageId: m.id })
       cur.added += e.added
       cur.removed += e.removed
-      for (const line of editLines(e.lines)) cur.lines.push(line)
+      if (cur.lines.length) cur.lines.push({ kind: 'hunk', text: '…', old: null, new: null })
+      for (const line of e.lines) cur.lines.push(line)
       map.set(key, cur)
     }
     return [...map.values()].map((item) => [item.file, item] as const)
@@ -201,7 +202,7 @@ function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added:
           <Menu anchor={more} open={menu} onClose={() => setMenu(false)} items={items} label={`Действия с ${basename(f)}`} placement="bottom-end" />
         </>}
       >
-        <DiffLines lines={c.lines} numbers={false} limit={400} label={`Изменения ${basename(f)}`} />
+        <ChatDiff file={f} lines={c.lines} />
       </Disclosure>
     </div>
   )

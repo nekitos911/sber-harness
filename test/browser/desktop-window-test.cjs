@@ -144,13 +144,28 @@ async function until(fn, what) {
     await until(() => js('!!(' + confirmation + ')'), 'stop chosen explicitly still needs confirmation');
     await chooseOthers();
     await until(() => js('!!(' + chooser + ')'), 'stop confirmation returns to choices');
-    win.webContents.debugger.attach();
-    for (const type of ['keyDown', 'keyUp']) {
-      await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    // An occluded Electron window can report focus while Chromium drops keyboard input.
+    // Scope the emulated foreground to this renderer and send one real Escape through CDP.
+    const keyboard = win.webContents.debugger;
+    keyboard.attach();
+    try {
+      await keyboard.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await until(() => js(`document.visibilityState === 'visible' && document.hasFocus() &&
+        (${chooser})?.matches(':modal:focus-within')`), 'focused close chooser');
+      await js(`window.addEventListener('keydown', e => {
+        window.__escapeInChooser = e.isTrusted && e.key === 'Escape' && (${chooser})?.contains(e.target);
+      }, { capture: true, once: true })`);
+      for (const type of ['keyDown', 'keyUp']) {
+        await keyboard.sendCommand('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      }
+      await until(() => js('!(' + chooser + ')'), 'Escape keeps the window');
+      assert.equal(await js('window.__escapeInChooser'), true, 'trusted Escape reached the chooser');
+    } finally {
+      if (keyboard.isAttached()) keyboard.detach();
     }
-    win.webContents.debugger.detach();
-    await until(() => js('!(' + chooser + ')'), 'Escape keeps the window');
     assert.ok(!win.isDestroyed());
+    assert.equal(windows().length, 1);
+    assert.equal(windows()[0], win, 'Escape kept the same window');
     win.close();
     await until(() => js('!!(' + confirmation + ')'), 'confirmation reopens');
     await js('(' + confirmation + ').querySelector("button[type=submit]").click()').catch(() => {});

@@ -155,6 +155,7 @@ test('activity keeps watched and explicitly requested background commands separa
   assert.equal(shellActivityDetail(unverified)?.invocation, 'check\nall')
   assert.equal(shellActivityDetail(unverified)?.output, '')
   assert.equal(shellActivityDetail(unverified)?.startedAt, null)
+  assert.equal(shellActivityDetail({ ...foreground, tool: { ...foreground.tool!, liveOutput: 'Тест 1…' } })?.output, 'Тест 1…')
 })
 
 test('command details do not substitute a launch receipt for empty watched output and keep only its tail', () => {

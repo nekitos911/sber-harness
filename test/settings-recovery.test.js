@@ -85,10 +85,12 @@ test('pre-prompt settings retry preserves the receipt, stops on cancellation and
 test('three admitted nodes finish while the same coordinator waits for its settings retry', async t => {
   const root = tmpDir();
   const repo = makeRepo(path.join(root, 'repo'));
+  const gate = path.join(root, 'reports-sent');
   const shim = path.join(root, 'giga.cmd');
   fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
   const h = await startTestServer({ defaultAgent: 'fixture', workspaces: { repos: [repo] },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: path.join(CODE_ROOT, 'scripts', 'mock-acp-agent.js'),
+      env: { MOCK_ACP_SLOW_GATE: gate },
       transport: 'acp', approvalMode: 'default', approvalModes: ['default'], modelsDiscovery: null,
       settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } } } },
   });
@@ -99,7 +101,10 @@ test('three admitted nodes finish while the same coordinator waits for its setti
   const state = async () => (await h.api('GET', '/api/state')).body;
   const owner = async () => (await state()).sessions.find(s => s.id === leader.id);
   const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
-  await waitFor(async () => (await owner()).status === 'idle');
+  await waitFor(async () => {
+    const s = await owner();
+    return s.turnCount === 1 && s.status === 'idle' && !s.turnClosing && !s.executionQueued;
+  });
   const workspaceId = (await state()).workspaces.find(ws => ws.isGit).id;
   const declarations = ['one', 'two', 'three'].map(id => ({
     id, goal: '#slow', workspaceId, access: 'read', acceptance: ['inspected'],
@@ -130,6 +135,7 @@ test('three admitted nodes finish while the same coordinator waits for its setti
         criteria: ['inspected'], attemptId: worker.plan.attemptId });
       assert.equal(report.body.state, 'accepted', JSON.stringify(report.body));
     }
+    fs.writeFileSync(gate, '');
     const result = await tool(leader.id, 'plan_status', {});
     assert.deepEqual(result.body.nodes.map(node => node.state), ['accepted', 'accepted', 'accepted']);
     await waitFor(async () => (await h.api('GET', route + '/delivery/coordinator-settings-retry')).body.receipt.state === 'completed');

@@ -1,7 +1,41 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { hostedTeams, sidebarFamily, sidebarModel, standaloneRegistryAgents } from './sidebarAgents.ts'
+import { hostedTeams, sidebarFamily, sidebarModel, sidebarSessions, standaloneRegistryAgents } from './sidebarAgents.ts'
+import { DEFAULT_PREFS, pinnedChats } from './sidebarPrefs.ts'
 import type { Session, SubAgent } from '../types.ts'
+
+test('период папок действует до группировки, включая детей, старые ревью и закреплённые', () => {
+  const now = Date.parse('2026-12-13T10:43:51.760Z')
+  const chat = (id: string, days: number, patch: Partial<Session> = {}) => ({
+    id, kind: 'chat', status: 'idle', cwd: '/root', lastActivityAt: now - days * 86_400_000, ...patch,
+  } as Session)
+  const rows = [
+    chat('lead', 0, { role: 'coordinator' }),
+    chat('review', 6, { role: 'reviewer', status: 'done', report: { status: 'done', at: now - 6 * 86_400_000 } }),
+    chat('idle', 2, { role: 'coordinator' }), chat('pin', 4, { pinnedAt: now }), chat('child', 3, { parentId: 'lead' }),
+    chat('remote', 2, { parentId: 'lead', cwd: '/other' }),
+    chat('legacy', 6, { parentId: 'lead', archived: true, status: 'done' }),
+    chat('live', 5, { parentId: 'idle', status: 'running' }), chat('ask', 3, { parentId: 'lead', waitingFor: 'permission' }),
+    chat('second', 3, { parentId: 'idle', waitingFor: 'answer' }),
+    chat('open', 5), chat('archived', 4, { archived: true, archiveSource: 'manual' }),
+  ]
+  const ids = (list: Session[]) => list.map(s => s.id)
+  const daily = sidebarSessions(rows, DEFAULT_PREFS, now, 's:open', false, new Set())
+  assert.deepEqual(ids(pinnedChats(rows)), ['pin'])
+  assert.deepEqual(ids(daily.visible), ['lead', 'live', 'ask', 'second', 'open'])
+  assert.deepEqual(ids(daily.hidden), ['review', 'idle', 'child', 'remote', 'legacy'])
+  for (const teams of [false, true]) {
+    const tree = sidebarFamily(daily.visible, daily.legacy, teams, s => s.cwd)
+    assert.deepEqual(ids(tree.roots), ['lead', 'live', 'second', 'open'])
+    assert.deepEqual(ids(tree.kids.get('lead')!), ['ask'])
+    assert.ok(hostedTeams(tree.roots, daily.visible).every(group => !group.owner))
+  }
+  for (const search of [true, false]) {
+    const full = sidebarSessions(rows, search ? DEFAULT_PREFS : { ...DEFAULT_PREFS, chatsMaxAgeDays: 0 }, now, null, search, new Set())
+    assert.deepEqual(ids(full.visible), ['lead', 'review', 'idle', 'child', 'remote', 'live', 'ask', 'second', 'open'])
+    assert.deepEqual(ids(full.legacy), ['legacy'])
+  }
+})
 
 test('sidebar reports the observed model, explicit requested model, or unknown', () => {
   assert.deepEqual(sidebarModel({ kind: 'chat', model: 'requested', cliModel: 'actual' }), { id: 'actual', source: 'Модель' })

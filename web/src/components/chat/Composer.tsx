@@ -1,4 +1,4 @@
-import { memo, useMemo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useMemo, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
 import { ArrowUp, Image, Plus, ShieldCheck, Square, X } from 'lucide-react'
 import { api, errorText, tryApi } from '../../api'
@@ -16,7 +16,7 @@ import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
 import { attachmentName, attRef, deleteRefs, displayRefs, dropRef, insertRef, isImagePath, numberImagesFirst, plainRefs, refSpans, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
-import { deliver, type DeliveryMode } from '../../lib/outbox'
+import { deliver } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -29,18 +29,6 @@ interface Att { path: string; name: string; image: boolean }
 
 const dismissedFollowups = new Map<string, string>()
 
-const DELIVERY_PREF = 'harness.composer.delivery'
-const DELIVERY_MODES = [
-  { value: 'steer', label: 'Уточнить по ходу работы', hint: 'При первой безопасной возможности. Если агент занят, уточнение будет передано перед обычной очередью.' },
-  { value: 'queue', label: 'В конец очереди', hint: 'После текущего хода и ранее поставленных сообщений.' },
-  { value: 'interrupt', label: 'Прервать ход и передать', hint: 'Завершить текущий ход на безопасной границе. Следующий ход получит сообщение и контекст остановки.' },
-]
-
-function readDeliveryMode(): DeliveryMode {
-  try { return localStorage.getItem(DELIVERY_PREF) === 'queue' ? 'queue' : 'steer' }
-  catch { return 'steer' }
-}
-
 /** `force`: the person took over a chat GigaCode writes in a terminal — its messages go even so. */
 export const Composer = memo(function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
@@ -49,19 +37,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   // Draft lives in the store: survives tab switches, remounts and reloads.
   const draftText = useStore((s) => s.drafts[session.id] ?? '')
   const submitted = useRef(false)
-  const [deliveryMode, setDeliveryMode] = useState(readDeliveryMode)
-  const [interrupt, setInterrupt] = useState(false)
-  useEffect(() => {
-    if (active) setDeliveryMode(readDeliveryMode())
-    else setInterrupt(false)
-  }, [active])
-  const chooseDeliveryMode = (mode: string) => {
-    setInterrupt(mode === 'interrupt')
-    if (mode === 'interrupt') return
-    const next = mode === 'queue' ? 'queue' : 'steer'
-    setDeliveryMode(next)
-    try { localStorage.setItem(DELIVERY_PREF, next) } catch {}
-  }
+  const queueFollowups = useStore(s => s.queueFollowups === true)
   const [caret, setCaret] = useState(0)
   const [scroll, setScroll] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null) // «+»: the system's file dialog
@@ -107,14 +83,9 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const showStop = running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
-  const canInterruptTurn = running && !compacting && !session.turnClosing && !session.stopping && !session.waitingFor && !session.acpRecovery
-  const nextMode = compacting || slash ? 'queue' : canInterruptTurn && interrupt ? 'interrupt' : deliveryMode
-  useEffect(() => { if (!canInterruptTurn || !hasDraft) setInterrupt(false) }, [canInterruptTurn, hasDraft])
-  const sendLabel = !running ? 'Отправить' : nextMode === 'interrupt' ? 'Прервать ход и передать' :
-    nextMode === 'steer' ? 'Передать уточнение при первой возможности' : 'Поставить в очередь'
-  const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}`
-  const deliveryTip = slash ? 'Команда будет отправлена в очереди' : compacting ? 'Сообщение ждёт завершения сжатия' :
-    `Способ доставки: ${DELIVERY_MODES.find(({ value }) => value === nextMode)?.label}`
+  const sendLabel = !running ? 'Отправить' : compacting || slash || queueFollowups ? 'Поставить в очередь' : 'Передать уточнение при первой возможности'
+  const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}` +
+    (running && !slash ? ` · Ctrl+Enter · ${queueFollowups ? 'уточнить сразу' : 'после ответа'}` : '')
   const stopPending = !!useActionJob(`stop:${session.id}`) || session.stopping
 
   useTextareaHeight(ref, text, 320, active)
@@ -203,7 +174,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     setCaret(input.selectionStart)
   }
 
-  const send = async (clarification = false) => {
+  const send = async (clarification = false, alternate = false) => {
     if (submitted.current || sendingPastes.current || uploads) return
     const original = getState().drafts[session.id] ?? ''
     let draft = original.trim()
@@ -246,13 +217,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
     // The clips are on the server. Free their browser storage before the durable outbox records the compact body.
     clearDraftPastes(session.id)
     const current = getState().sessions.find((s) => s.id === session.id)
-    const canInterrupt = current?.status === 'running' && current.turnCount === session.turnCount &&
-      !current.turnClosing && !current.stopping && !current.waitingFor && !current.acpRecovery && !isContextCompacting(current)
-    const mode = slashCommand ? 'queue' : nextMode === 'interrupt' && !canInterrupt ? 'steer' : nextMode
-    void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt',
+    const queue = slashCommand || !!current && (isContextCompacting(current) || current.status === 'running' && queueFollowups !== alternate)
+    void deliver(session.id, body, queue ? 'queue' : 'steer', force, false,
       session.plan && clarification ? 'clarification' : undefined, reply)
     if (reply) onReply?.(null)
-    setInterrupt(false)
     update('')
     setAttachments([])
   }
@@ -484,7 +452,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
           }
           if (e.key !== 'Enter' || e.shiftKey) return
           e.preventDefault()
-          if (!e.repeat) void send()
+          if (!e.repeat) void send(false, e.ctrlKey || e.metaKey)
         }}
       />
       </div>
@@ -510,15 +478,13 @@ export const Composer = memo(function Composer({ session, active, force = false,
               <ArrowUp aria-hidden />
             </button>
           )}
-          {hasDraft && (running || session.plan) && (
-            <Select size="sm" className="delivery-menu" label="Способ доставки сообщения"
-              description={running ? deliveryTip : 'Выберите назначение сообщения'}
-              display="" value={running ? nextMode : 'send'} options={[
-                ...(running ? canInterruptTurn ? DELIVERY_MODES : DELIVERY_MODES.slice(0, 2) : [{ value: 'send', label: 'Сообщение исполнителю' }]),
-                ...(session.plan ? [{ value: 'clarification', label: 'Отправить уточнение требований', hint: 'Координатор получит запрос на пересмотр плана.' }] : []),
+          {hasDraft && session.plan && (
+            <Select size="sm" className="delivery-menu" label="Назначение сообщения" display="" value="send" options={[
+                { value: 'send', label: 'Сообщение исполнителю' },
+                { value: 'clarification', label: 'Отправить уточнение требований', hint: 'Координатор получит запрос на пересмотр плана.' },
               ]}
               compactHints disabled={slash || compacting}
-              placement="top-end" onChange={v => { if (v === 'clarification') void send(true); else if (v !== 'send') chooseDeliveryMode(v) }} />
+              placement="top-end" onChange={v => { if (v === 'clarification') void send(true) }} />
           )}
         </div>
       </div>

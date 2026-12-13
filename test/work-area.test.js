@@ -240,6 +240,7 @@ test('context=false stops semantic shortcuts and ordinary assessment, keeps expl
   assert.equal(list.some(item => item.name === 'assess_work'), false);
   assert.equal(list.find(item => item.name === 'inspect_context').inputSchema.properties.include_work, undefined);
   assert.equal((await call(local.id, 'inspect_context', { include_work: true })).status, 403);
+  assert.equal((await call(local.id, 'inspect_context', { include_work: true, include_git: true, include_checks: true })).status, 403);
   assert.equal((await call(local.id, 'assess_work', { finding: 'answer', source_message_id: 'invented' })).status, 403);
   const legacy = await open(root, 'Оценка обработки событий');
   assert.equal((await call(legacy.id, 'assess_work', { finding: 'local_edit' })).status, 200);

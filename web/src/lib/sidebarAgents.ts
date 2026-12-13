@@ -1,4 +1,24 @@
 import type { Session, SubAgent } from '../types.ts'
+import { isLegacyArchivedSubagent } from './finishedSubagents.ts'
+import { chatHidden, type SbPrefs } from './sidebarPrefs.ts'
+
+/** Filter before grouping. Pinned chats and unread results have their own entry points. */
+export function sidebarSessions(sessions: Session[], prefs: SbPrefs, now: number, tab: string | null, searching: boolean, leaving: ReadonlySet<string>) {
+  const visible: Session[] = []
+  const hidden: Session[] = []
+  const legacy: Session[] = []
+  for (const s of sessions) {
+    if (s.continuityRootId) continue
+    const archivedChild = isLegacyArchivedSubagent(s)
+    if (s.archived && !archivedChild && !leaving.has(s.id)) continue
+    if (s.kind !== 'chat' || s.system || leaving.has(s.id)) visible.push(s)
+    else if (s.pinnedAt) continue
+    else if (chatHidden(prefs, s, now, tab === 's:' + s.id, searching, s.status === 'running')) hidden.push(s)
+    else if (archivedChild) legacy.push(s)
+    else visible.push(s)
+  }
+  return { visible, hidden, legacy }
+}
 
 export function sidebarModel(session: Pick<Session, 'kind' | 'cliModel' | 'model'>, configured?: string | null) {
   if (session.kind === 'terminal') return { id: '', source: 'Терминал' }

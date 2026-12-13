@@ -7,7 +7,7 @@ import type { Settings } from '../types'
 import { FolderPicker } from '../components/FolderPicker'
 import { Button, Select, Switch } from '../components/ui'
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
-import { workflowStageNames } from '../components/WorkflowTools'
+import { opsxStages as stages } from '../lib/opsx'
 import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
 import { WorkAreaEditor, workAreaHelp } from '../components/settings/WorkAreaEditor'
@@ -65,7 +65,6 @@ function SpecAvailability({ id }: { id: string }) {
         () => { if (!controller.signal.aborted) setResult(null) })
     return () => controller.abort()
   }, [id, supported, workspaceId, revision])
-  const stages = Object.entries(workflowStageNames)
   const found = stages.filter(([key]) => result?.[key]).length
   return <div className="setup-spec">
     <div className="skill-heading"><strong>OpenSpec и OPSX</strong>

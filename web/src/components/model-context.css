@@ -1,15 +1,3 @@
-.ctx-anchor .ctx-ring:has(.num) {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  width: auto;
-  padding-inline: 3px;
-  border-radius: var(--r-1);
-  color: var(--ink-2);
-  font-size: var(--fs-sm);
-  white-space: nowrap;
-}
-
 .ctx-anchor .ctx-preview {
   width: min(260px, 60vw);
   grid-template-columns: minmax(0, 1fr);
@@ -40,6 +28,11 @@
 .ctx-pop .ctx-category > button:focus-visible { outline-offset: -2px; }
 .ctx-pop .ctx-analysis .ctx-share { min-width: 6ch; }
 .ctx-pop .ctx-analysis { grid-template-columns: minmax(0, 1fr); }
+.ctx-local { display: grid; min-width: 0; gap: 6px; }
+.ctx-local-bar { display: flex; height: 6px; gap: 2px; border-radius: 2px; overflow: hidden; }
+.ctx-local-bar span { min-width: 2px; }
+.ctx-cached summary { cursor: pointer; color: var(--ink-2); }
+.ctx-cached[open] summary { margin-bottom: 6px; }
 .ctx-pop .ctx-analysis .input { min-width: 0; width: 100%; }
 .ctx-pop .ctx-head, .ctx-preview .ctx-head, .ctx-pop .ctx-analysis-head { flex-wrap: wrap; gap: 4px 10px; }
 .ctx-pop .ctx-head { align-items: center; }
@@ -76,20 +69,23 @@
 .model-picker .combo-footer:empty { display: none; }
 .model-picker .option-label, .model-picker .option-hint { white-space: normal; overflow-wrap: anywhere; }
 .model-picker .model-load-heading { padding: 6px 8px; color: var(--ink-2); font-size: var(--fs-sm); }
-.model-picker .model-load-status {
-  display: inline-flex;
-  gap: 4px;
+.model-picker .model-row {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto 16px;
   align-items: center;
-  flex: 0 0 9em;
-  color: var(--ink-2);
-  font-size: var(--fs-sm);
+  gap: 2px 6px;
 }
+.model-picker .model-row .option-main { display: contents; }
+.model-picker .model-row .model-name { grid-area: 1 / 1; }
+.model-picker .model-row .option-hint { grid-area: 2 / 1 / auto / -1; }
+.model-picker .model-row .option-check { grid-area: 1 / 3; }
+.model-picker .model-load-hit { grid-area: 1 / 2; color: var(--ink-2); white-space: nowrap; }
 .model-picker .model-load-hit small { font-size: inherit; }
 
 @media (max-width: 420px) {
   .popover.ctx-pop[popover] { padding: 10px; }
-  .model-picker .model-row { display: grid; flex: 1; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; gap: 3px; }
-  .model-picker .model-load-status { grid-column: 1 / -1; }
 }
 :root[data-motion="economy"] {
   .ctx-anchor .ctx-fill { transition: stroke-dashoffset 520ms steps(6, end); }

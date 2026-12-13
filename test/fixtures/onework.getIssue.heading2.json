@@ -1,0 +1,8 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "## PROJ-123: Summary\n\n- **Status**: qa\n- **Assignee**: Demo\n- **Reporter**: Demo\n- **Created**: 2026-01-10\n\nОписание задачи.\n\n### Attributes\n\n- **Внешние ссылки**: https://wiki.example/demo"
+    }
+  ]
+}

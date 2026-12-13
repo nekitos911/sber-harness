@@ -1,0 +1,36 @@
+.chat-diff {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-2);
+  background: var(--deck);
+  overflow: hidden;
+}
+.chat-diff .diff-lines .diff-table {
+  max-height: min(288px, 42vh);
+  overflow: auto;
+  padding: 3px 0;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  tab-size: 4;
+}
+.chat-diff .diff-table[data-numbers="true"] .dr {
+  grid-template-columns: calc(var(--chat-line-digits, 4ch) + 10px) 2.3ch minmax(0, 1fr);
+}
+.chat-diff .dr[data-k="del"] .dn:nth-child(2),
+.chat-diff .dr:not([data-k="del"]) .dn:first-child { display: none; }
+.chat-diff .dr .dn { padding: 0 6px 0 2px; }
+.chat-diff .dr[data-k="del"] .dn { background: var(--del-mark); }
+.chat-diff .dr[data-k="add"] .dn { background: var(--add-mark); }
+.chat-diff .dc { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; padding-right: 8px; }
+.chat-diff .dr[data-k="hunk"] { margin: 0; padding: 0 8px; line-height: 16px; }
+.chat-diff .diff-more { max-width: 100%; }
+.chat-diff ::highlight(chat-diff-syn-keyword) { color: var(--syn-keyword); }
+.chat-diff ::highlight(chat-diff-syn-string) { color: var(--syn-string); }
+.chat-diff ::highlight(chat-diff-syn-number) { color: var(--syn-number); }
+.chat-diff ::highlight(chat-diff-syn-comment) { color: var(--ink-3); }
+.chat-diff ::highlight(chat-diff-syn-fn) { color: var(--syn-fn); }
+.chat-diff ::highlight(chat-diff-syn-type) { color: var(--syn-type); }
+.chat-diff ::highlight(chat-diff-syn-prop) { color: var(--syn-prop); }
+.chat-diff ::highlight(chat-diff-syn-meta) { color: var(--syn-meta); }
+.chat-diff ::highlight(chat-diff-syn-link) { color: var(--signal); }

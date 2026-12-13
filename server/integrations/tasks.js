@@ -133,14 +133,15 @@ const attributeLine = (line) => line.match(/^\s*\*\*(.+?)\*\*\s*(?:\(`([^`]+)`[^
 
 export function parseIssue(text) {
   const lines = text.split(/\r?\n/);
-  const head = lines.find((l) => /^#\s/.test(l))?.match(/^#\s+(\S+)\s+[—–-]\s+(.*)$/);
+  // Only the card heading identifies the issue. The description can contain other issue headings.
+  const head = lines.find(line => line.trim())?.trim().match(/^#{1,2}\s+([A-Z][A-Z0-9_]+-\d+)(?:\s+[—–-]\s+|:\s*)(.*)$/);
   const fields = {};
   const attributes = {};
   const desc = [];
   let section = 'top'; // top -> fields -> description -> attributes
   let attribute = null; // the attribute whose indented lines are being read
   for (const line of lines) {
-    if (/^#\s/.test(line) && section === 'top') continue;
+    if (/^#{1,2}\s/.test(line) && section === 'top') continue;
     if (/^###\s+Attributes/i.test(line)) {
       section = 'attributes';
       continue;
@@ -475,7 +476,8 @@ function discoveredSources(issue) {
 
 async function verifiedIssue(mcp, cfg, key) {
   const issue = parseIssue(await callText(mcp, cfg, toolOf(cfg, 'get'), { key }));
-  if (issue.key !== key || !issue.title) throw Object.assign(new Error('OneWork не подтвердил точный ключ задачи'), { status: 502 });
+  if (issue.key !== key) throw Object.assign(new Error('OneWork не подтвердил точный ключ задачи'), { status: 502 });
+  if (!issue.title) throw Object.assign(new Error('В ответе OneWork нет названия задачи'), { status: 502 });
   const clean = (data) => Object.fromEntries(Object.entries(data).map(([field, value]) => [field, redactHistory(value)]));
   return { ...issue, title: redactHistory(issue.title), description: redactHistory(issue.description),
     fields: clean(issue.fields), attributes: clean(issue.attributes) };

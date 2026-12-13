@@ -5,9 +5,8 @@ import { activeTabOfView, getState, openTab, tabKey, useStore, wtKey, type Tab }
 import { loadPr, PR_STATE, usePr } from '../lib/pr'
 import { parseDiff, type DiffFile, type DiffLine } from '../lib/diff'
 import { fullTime, plural } from '../lib/format'
-import { fileEdit } from '../lib/toolcall'
+import { chatDiff } from '../lib/chatDiff'
 import type { Message } from '../types'
-import { editLines } from '../components/chat/Turn'
 import { Skeleton } from '../components/bits'
 import { DiffLines } from '../components/DiffLines'
 import { Disclosure, IconButton, RefreshButton, Segmented, Select } from '../components/ui'
@@ -167,10 +166,10 @@ export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'r
       let missing = 0
       for (const ref of refs) {
         const m = transcripts.get(ref.sessionId)?.get(ref.messageId)
-        const edit = m?.kind === 'tool' && m.tool?.status !== 'error' ? fileEdit(m.tool?.input) : null
+        const edit = m?.kind === 'tool' && m.tool ? chatDiff(m.tool) : null
         if (!m || !edit) { missing++; continue }
         lines.push({ kind: 'hunk', text: `${titles.get(ref.sessionId) ?? ref.sessionId} · ${fullTime(m.at)}`, old: null, new: null })
-        for (const line of editLines(edit.lines)) lines.push(line)
+        for (const line of edit.lines) lines.push(line)
       }
       setRecord({ lines, count: lines.length - (refs.length - missing), missing })
     })
@@ -193,7 +192,7 @@ export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'r
       {!record ? <Skeleton rows={5} label="Загрузка записанной правки…" />
         : record.lines.length ? <>
           {record.missing > 0 && <p className="muted">Недоступно записей: {record.missing}.</p>}
-          <DiffLines lines={record.lines} limit={FILE_LINES} numbers={false} label={path} review />
+          <DiffLines lines={record.lines} limit={FILE_LINES} numbers={record.lines.some(l => l.old != null || l.new != null)} label={path} review />
         </> : <p className="muted">Запись правки недоступна.</p>}
     </div>
   </div>

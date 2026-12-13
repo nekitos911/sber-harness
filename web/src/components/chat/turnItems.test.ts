@@ -30,3 +30,22 @@ test('inter-chat mail stays visible between grouped calls and outside technical 
   const system = { id: 'out', kind: 'system', text: 'MCP: mock', outgoingMessage: { to: 'peer', targets: ['peer'], subtype: 'info' } }
   assert.deepEqual(buildItems([call, mail, system], null, null).map(row => row.kind), ['tools', 'msg', 'msg'])
 })
+
+test('auto permissions do not split adjacent calls, hide errors or repeat their shields', () => {
+  const name = 'mcp__harness__inspect_context'
+  const approval = { kind: 'system', id: 'notice', systemInfo: 'auto-permission', turn: 1, at: 20,
+    text: 'Разрешено автоматически: ' + name + ' {"include_git":true}' }
+  const first = { ...history.at(-1), id: 'a', at: 10, turn: 1, tool: { id: 'one', name, autoApproved: true, status: 'error' } }
+  const next = { ...first, id: 'b', at: 30, tool: { ...first.tool, id: 'two', status: 'running' } }
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const rows = buildItems([first, approval, next, { ...approval, id: 'second', at: 31 }], 1, null, 0, undefined, undefined, mode)
+    assert.deepEqual(rows.map(row => row.kind), ['tools'])
+    assert.deepEqual(rows[0].msgs, [first, next])
+  }
+  const question = { ...approval, id: 'ask', kind: 'permission', systemInfo: undefined }
+  assert.deepEqual(buildItems([first, approval, question, next], 1, null).map(row => row.kind), ['tools', 'msg', 'tools'])
+  assert.deepEqual(buildItems([approval, { ...next, turn: 2 }], 2, null).map(row => row.kind), ['msg', 'tools'])
+  const other = { ...approval, autoPermissionToolId: 'other' }
+  assert.deepEqual(buildItems([other, next], 1, null).map(row => row.kind), ['msg', 'tools'])
+  assert.deepEqual(buildItems([{ ...other, text: 'Другой формат', autoPermissionToolId: 'two' }, next], 1, null).map(row => row.kind), ['tools'])
+})

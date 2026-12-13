@@ -6,6 +6,7 @@ import { ScrollList } from '../ScrollList'
 import { Button } from '../ui'
 import type { McpEntry } from './McpAccessTable'
 import { mcpCatalogRows, type McpCatalogScope } from '../../lib/mcpPresentation'
+import { opsxStages } from '../../lib/opsx'
 import './ExtensionCatalog.css'
 import './ExtensionSources.css'
 
@@ -36,11 +37,6 @@ const origins: Record<string, string> = {
   agent: 'Профиль CLI', provider: 'Сообщено CLI', 'managed-agent': 'Инструменты агентов',
   'harness-config': 'Настройки Harness', 'harness-imported': 'Импорт из настроек CLI',
 }
-const stages = [
-  ['explore', 'Исследование'], ['propose', 'Новый SDD'], ['continue', 'Следующий артефакт'],
-  ['update', 'Обновление SDD'], ['apply', 'Реализация'],
-  ['validate', 'Валидация артефактов'], ['verify', 'Проверка реализации'],
-]
 const reported: Record<string, string> = {
   connected: 'CLI сообщил о подключении', failed: 'CLI сообщил об ошибке',
   disconnected: 'CLI сообщил об отключении', configured: 'CLI сообщил о конфигурации',
@@ -77,19 +73,23 @@ const empty: Record<Tab, [string, string]> = {
 
 function Procedures({ response, query }: { response: Response; query: string }) {
   const { resources, extensions: catalog } = response
-  const steps = stages.map(([key, title]) => {
+  const steps = opsxStages.map(([key, title]) => {
     const resource = resources[key]
-    const command = resource ? (resource.kind === 'command' ? '/' : '') + resource.name
-      : key === 'validate' && catalog.openSpecCli ? 'OpenSpec CLI' : null
+    const command = resource ? (resource.kind === 'command' ? '/' : '') + resource.name : null
     return { key, title, command, file: resource?.file }
   })
+  const validation = resources.validate
   const count = steps.filter(step => step.command).length
   return <details className="extension-methods" open={/openspec|opsx|спецификац|sdd/i.test(query) || undefined}>
     <summary>Работа со спецификациями (OPSX) <small>{count ? `Этапы · ${count} из ${steps.length}` : 'Нет процедур'}</small></summary>
     {!count && <p className="set-note">Команды и навыки OpenSpec не найдены. Проверьте выбранный проект и рабочее дерево.</p>}
     <dl>{steps.map(({ key, title, command, file }) => <div key={key}><dt>{title}</dt>
       <dd>{command ? <code title={file}>{command}</code> : 'Не найдено'}</dd>
-    </div>)}<div><dt>Хранилище SDD</dt><dd className="mono">{catalog.sddStorage ?? 'Авто'}</dd></div></dl>
+    </div>)}
+      {(validation || catalog.openSpecCli) && <div><dt>Валидация артефактов</dt><dd>
+        {validation ? <code title={validation.file}>{validation.kind === 'command' && '/'}{validation.name}</code> : 'OpenSpec CLI'}
+      </dd></div>}
+      <div><dt>Хранилище SDD</dt><dd className="mono">{catalog.sddStorage ?? 'Авто'}</dd></div></dl>
   </details>
 }
 

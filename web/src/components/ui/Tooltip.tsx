@@ -109,7 +109,8 @@ export function TooltipLayer() {
     if (dock && (right || left)) el.style.maxWidth = `${Math.min(360, (right ? innerWidth - dock.right : dock.left) - 14)}px`
     const w = el.offsetWidth
     const h = el.offsetHeight
-    const above = r.top >= h + 14 || r.top > innerHeight - r.bottom
+    const belowMessage = owner.closest('.msg-actions') && r.bottom + h + 14 <= innerHeight
+    const above = !belowMessage && (r.top >= h + 14 || r.top > innerHeight - r.bottom)
     const list = !right && !left && owner.closest('.sidebar .tree, .wpanel-body, .cq-items, .chat-activity-list, [role="table"]')?.getBoundingClientRect()
     const y = right || left ? r.top + (r.height - h) / 2
       : list && list.top >= h + 14 ? list.top - h - 6
