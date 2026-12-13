@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import ReactMarkdown from 'react-markdown'
 import type { Root } from 'hast'
 import type { Message } from '../../types'
-import { compactionSummary, isContextCompacting, markContextCompactions, quietCompactionTurns, readContextCompaction } from './contextCompaction.ts'
+import { compactionText, compactionView, compactionSummary, isContextCompacting, markContextCompactions, previewAnswer, quietCompactionTurns, readContextCompaction } from './contextCompaction.ts'
 
 const cli = 'IMPORTANT: This conversation approached the input token limit for DeepSeek-V4.1-Flash-1017. A compressed context will be sent for future messages (compressed from: 186462 to 60376 tokens).'
 
@@ -43,8 +43,31 @@ test('only an active server-declared phase shows compaction progress', () => {
   assert.equal(isContextCompacting({ status: 'error', phase: 'compacting' }), false)
 })
 
+test('only actual system compaction paragraphs bypass the information icon', () => {
+  assert.deepEqual(compactionText(cli)?.notice, readContextCompaction(cli))
+  const mixed = cli + '\n\nИзменения проверены.'
+  assert.equal(compactionText(mixed)?.text, mixed)
+  for (const text of ['Обычная заметка', 'Пример: ' + cli, '> ' + cli, '~~~\n\n' + cli + '\n\n~~~', cli.slice(0, 100)]) {
+    assert.equal(compactionText(text), null)
+  }
+})
+
 const msg = (turn: number, kind: Message['kind'], text: string, from?: string): Message =>
   ({ id: kind + turn, sessionId: 'test', at: turn, kind, text, from, turn }) as Message
+
+test('only exact compaction paragraphs leave a preview, with real replies and code preserved', () => {
+  const preview = (text: string) => previewAnswer(msg(4, 'assistant', text))
+  assert.equal(preview(cli + '\r\n'), '')
+  assert.equal(preview(cli + '\r\n\r\nОтвет.'), 'Ответ.')
+  assert.equal(preview('\n' + cli + '\n\n**Ответ.**'), '**Ответ.**')
+  assert.equal(preview('До.\n\n' + cli + '\n\nПосле.').replace(/\s+/g, ' '), 'До. После.')
+  assert.equal(preview('Ответ.\n\n' + cli), 'Ответ.')
+  for (const text of ['> ' + cli, '    ' + cli, '~~~text\n\n' + cli + '\n\n~~~', cli.slice(0, 100),
+    cli.replace('60376', '0'), 'Пример: ' + cli]) assert.equal(preview(text), text)
+  for (const message of [msg(4, 'user', cli), msg(4, 'system', cli, 'worker'),
+    { ...msg(4, 'assistant', cli), link: 'https://example.invalid' }]) assert.equal(compactionView(message), null)
+  assert.equal(previewAnswer({ ...msg(4, 'assistant', cli), displayText: 'Ответ.' }), 'Ответ.')
+})
 
 test('only the isolated explicit compaction turn loses metadata', () => {
   const request = msg(2, 'user', '/compress', 'user')

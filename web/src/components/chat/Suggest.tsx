@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import { File, FileCode, FileImage, FileJson, FileText, Package } from 'lucide-react'
+import { ChevronRight, File, FileCode, FileImage, FileJson, FileText, Package } from 'lucide-react'
 import { api, qs } from '../../api'
 import { useAgentMeta } from '../../lib/agents'
 import { splitPath } from '../../lib/git'
@@ -33,15 +33,16 @@ function fileItem(path: string): Item {
   </> }
 }
 
-function toolItem({ name, description, kind, source }: ComposerEntry & { kind: '/' | '$' }): Item {
+function toolItem({ name, description, kind, source, more }: ComposerEntry & { kind: '/' | '$'; more?: boolean }, nested = false): Item {
   const hint = typeof description === 'string' && safeToolText(description).replace(/https?:\/\/\S+/gi, '[ссылка]').replace(/\s+/g, ' ').trim().slice(0, 240)
   return { kind, name, node: <>
     {kind === '$' && <Package aria-hidden />}
     <span className="option-main">
-      <span className="option-label mono">{kind}{name}</span>
+      <span className="option-label mono">{!nested && kind}{name}</span>
       {hint && <span className="option-hint">{hint}</span>}
     </span>
-    {Object.hasOwn(sourceLabel, source) && <span className="suggest-source">{sourceLabel[source]}</span>}
+    {more && <ChevronRight role="img" aria-label="Есть продолжение" />}
+    {!nested && Object.hasOwn(sourceLabel, source) && <span className="suggest-source">{sourceLabel[source]}</span>}
   </> }
 }
 
@@ -57,23 +58,23 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
   sessionId?: string
   onInsert: (start: number, end: number, value: string) => void
 }) {
-  const tok = tokenAt(text, caret)
+  const tok = useMemo(() => tokenAt(text, caret), [text, caret])
   const [dismissed, setDismissed] = useState<string | null>(null)
   const [response, setResponse] = useState<Results>()
   const searchOn = useFeature('fs-search')
   const catalogOn = useFeature('composer-catalog')
-  const legacy = !catalogOn && tok?.kind === '/'
+  const legacy = !catalogOn && tok?.kind === '/' && !tok.parent
   const meta = useAgentMeta(legacy ? agentId : null)
   const presets = useStore(s => legacy ? s.settings?.agents[agentId]?.taskPromptPresets : undefined)
   const files = tok?.kind === '@'
-  const scope = sessionId || cwd
-  const sig = tok ? JSON.stringify([tok.kind, tok.start, agentId, scope]) : null
+  const sig = tok ? JSON.stringify([tok.kind, tok.start, tok.parent, agentId, sessionId, cwd]) : null
   const active = !!tok && dismissed !== sig
-  const url = !active ? '' : files
+  // Keep the loaded catalogue between words, including the keydown before selection catches up.
+  const url = !tok || (!active && !response?.catalog) ? '' : files
     ? searchOn && cwd ? '/fs/search' + qs({ cwd, q: tok.query, limit: 50 }) : ''
     : catalogOn && agentId ? '/agents/' + encodeURIComponent(agentId) + '/workflow-tools' +
         qs({ composer: 1, sessionId, cwd: sessionId ? undefined : cwd || undefined }) : ''
-  useEffect(() => { if (!sig) setDismissed(null) }, [sig])
+  useEffect(() => { setDismissed(null) }, [sig])
   useEffect(() => {
     setResponse(undefined)
     if (!url) return
@@ -98,19 +99,25 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
     }
     if (legacy) {
       const names = (presets ?? []).map(p => p.split(/\s/)[0]).filter(p => p.startsWith('/'))
-      const commands = [...names, ...(meta?.seen?.slashCommands ?? [])].map(name => ({ name: name.replace(/^\//, ''), source: 'provider' as const }))
-      return catalogEntries({ commands, skills: [] }, '/', tok.query).map(toolItem)
+      const commands = [...names, ...(meta?.seen?.slashCommands ?? [])].filter(name => !/\s/.test(name))
+        .map(name => ({ name: name.replace(/^\//, ''), source: 'provider' as const }))
+      return catalogEntries({ commands, skills: [] }, '/', tok.query).map(entry => toolItem(entry))
     }
-    return result?.catalog ? catalogEntries(result.catalog, tok.kind, tok.query).map(toolItem) : []
-  }, [tok?.kind, tok?.query, active, result, legacy, meta, presets])
+    return result?.catalog ? catalogEntries(result.catalog, tok.kind, tok.query, tok.parent).map(entry => toolItem(entry, !!tok.parent)) : []
+  }, [tok, active, result, legacy, meta, presets])
 
   const id = useId()
   const pending = !!url && !result
-  const open = active && (!!url || items.length > 0)
+  const open = active && (items.length > 0 || pending || (!!url && !tok.parent))
   const pick = (index: number) => {
     const item = items[index]
-    if (!item || !tok) return
+    const el = input.current
+    if (!item || !tok || el?.value !== text || el.selectionStart !== caret || el.selectionEnd !== caret) return
     const { start, end, value } = mentionInsertion(text, caret, { ...tok, kind: item.kind }, item.name)
+    // Close just this word. A space can immediately open the next level.
+    setDismissed(sig)
+    // Choosing an unchanged word still advances the caret, even without a text update.
+    if (text.slice(start, end) === value) el.setSelectionRange(end, end)
     onInsert(start, end, value)
   }
   const nav = useListNav(items.map(item => item.name), () => false, pick)
@@ -125,10 +132,12 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
   }, [input, id, open, nav.active])
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (!open || e.nativeEvent.isComposing || e.keyCode === 229) return false
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return false
+    if (tok?.kind === '/' && e.repeat && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); return true }
+    if (!open) return false
     if (e.key === 'Escape') { e.preventDefault(); setDismissed(sig); return true }
     if (!items.length) {
-      if (pending && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); return true }
+      if (pending && !e.shiftKey && (e.key === 'Enter' || (e.key === 'Tab' && tok?.kind === '/'))) { e.preventDefault(); return true }
       return false
     }
     if (!e.shiftKey && (e.key === 'Tab' || e.key === 'Enter')) { e.preventDefault(); pick(nav.active); return true }
@@ -144,12 +153,15 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
     <Popover anchor={anchor} open={open} onClose={() => setDismissed(sig)} placement="top-start" preferAbove matchWidth={files ? 'exact' : true}
       role="presentation" initialFocus={input} className={files ? 'suggest' : 'suggest suggest-tools'}>
       <div id={id} className="listbox" role="listbox" data-tip-off aria-busy={pending}
-        aria-label={files ? 'Файлы' : tok?.kind === '$' ? 'Навыки' : 'Команды и навыки'}>
+        aria-label={files ? 'Файлы' : tok?.parent ? `Продолжение /${tok.parent}` : tok?.kind === '$' ? 'Навыки' : 'Команды и навыки'}>
         {!items.length && <div className="option-empty" role="status">{pending ? 'Поиск…' : result?.error
           ? 'Не удалось загрузить список' : tok?.query ? 'Ничего не найдено'
           : files ? 'В папке нет доступных файлов' : tok?.kind === '$' ? 'Нет доступных навыков' : 'Нет доступных команд и навыков'}</div>}
+        {tok?.parent && items.length > 0 && <div className="suggest-path" role="presentation">
+          <span className="mono">/{tok.parent}</span>
+        </div>}
         {items.map((it, i) => <Fragment key={it.kind + it.name}>
-          {tok?.kind === '/' && items[i - 1]?.kind !== it.kind &&
+          {tok?.kind === '/' && !tok.parent && items[i - 1]?.kind !== it.kind &&
             <div className="suggest-section" role="presentation">{it.kind === '/' ? 'Команды' : 'Навыки'}</div>}
           <div id={id + '-' + i} role="option" aria-selected={i === nav.active} className="option" data-active={i === nav.active || undefined}
             onPointerMove={() => nav.hover(i)} onPointerDown={(e) => e.preventDefault()} onClick={() => pick(i)}>

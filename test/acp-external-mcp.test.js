@@ -161,7 +161,10 @@ test('routed root grants only the enabled external MCP and rechecks the grant on
   const direct = await finished(await open('auto', 'Validate the schema #mcp-permission'));
   assert.ok(direct.some(m => m.tool?.name === name && m.tool.status === 'ok' && m.tool.autoApproved));
   assert.ok(!direct.some(m => m.permission));
+  const saved = fs.readFileSync(userSettingsPath, 'utf8');
+  fs.writeFileSync(userSettingsPath, JSON.stringify({ ...JSON.parse(saved), tools: { exclude: ['run_shell_command'] } }));
   const local = await finished(await open('auto', 'Inspect a local file #local-permission'));
+  fs.writeFileSync(userSettingsPath, saved);
   assert.ok(!local.some(m => m.permission || m.tool?.autoApproved));
   for (const mode of ['auto-edit', 'default']) {
     const route = await open(mode, 'Check ' + mode + ' rules #mcp-permission');

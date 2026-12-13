@@ -2311,7 +2311,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const node = actor.plan && scheduler.assert({ ...actor.plan, sessionId: actor.id }).node;
     if (node && !['running', 'verifying'].includes(node.state)) fail(409, 'Попытка узла уже завершена или ещё не допущена');
     const ws = findWs(actor.workspaceId);
-    const root = actor.atRoot ? null : actor.worktreePath || actor.cwd;
+    const shared = actor.atRoot && sessions.rootShellAllowed?.(actor);
+    const root = actor.atRoot ? (shared ? actor.cwd : null) : actor.worktreePath || actor.cwd;
+    const selected = actor.workRoute?.workspaceIds ?? [];
+    const readableProjects = shared && db.workspaces.filter(w => isWorkProject(w) && insidePath(root, w.path) &&
+      !samePath(root, w.path) && (!selected.length || selected.includes(w.id)) &&
+      db.prefs?.agentAccessByWorkspace?.[w.id]?.trusted !== false).map(w => w.path);
     const assignee = actor.taskId && tasks.find(actor.taskId)?.assigneeSessionId === actor.id;
     const plain = isPlainProject(ws) && root && samePath(ws.path, root) && actor.writerRoot === wtKey(root) &&
       actor.plainRootId && (node ? node.plainBaseline?.rootId === actor.plainRootId : assignee);
@@ -2325,6 +2330,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return true;
     };
     return { root, write, allows, turn: actor.turnCount, git: !!ws?.isGit, baseline: node?.writerBase,
+      ...(shared && { readableProjects }),
       ...(isPlainProject(ws) && { excludeFromCommit: config.git?.excludeFromCommit ?? [] }),
       ...(plain && write && { plainWorkspace: ws, plainRootId: actor.plainRootId }),
       check: write && (plain || !node?.writePaths), timeoutMs: checkCfg().timeoutMin * 60000 };
@@ -4193,22 +4199,36 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         role: str('future worker role; selecting a role previews that actor', { enum: ['worker','researcher','reviewer'] }),
         profile: str('exact installed profile name in the target workspace'), read_only: { type: 'boolean', description: 'preview a read-only or admitted writer node' },
         known_fact: str('previous facilities.factId; unchanged facts are returned compactly'),
+        full_facilities: { type: 'boolean', description: 'Repeat the same query with true to show unchanged facilities in full, even with known_fact.' },
         mcp_query: str('Filter by server, CLI-advertised tool name or authorized operation ID. A search miss does not establish that a server is unavailable.'),
         skill_query: str('Search installed skill names and descriptions without loading or running them.', { maxLength: 160 }) }),
-      run: async (a, c) => {
+      run: async (a, c, scoped, stillAuthorized) => {
+        // The MCP bridge only forwards safe, structured admission errors for denied requests.
+        const reject = (status, message, hint) => {
+          if (!c?.atRoot) fail(status, message);
+          throw Object.assign(new Error(message), { status, details: {
+            tool: 'inspect_context', code: status === 403 ? 'ACCESS_DENIED' : 'ADMISSION_REJECTED',
+            execution: 'not_executed', retry: status === 403 ? 'no' : 'after_correction', hint,
+          } });
+        };
         if (a.include_procedures) {
           if (!toolAllowed('workflow_procedure', c)) fail(403, 'Процедуры недоступны этому чату');
           if (Object.keys(a).some(key => key !== 'include_procedures')) fail(400, 'Запросите процедуры отдельно для текущего чата');
           return { procedures: procedures.inspect(c) };
         }
         if (a.check_paths && !a.include_checks) fail(400, 'Для выбора проверок укажите include_checks');
-        if (a.include_work && !toolAllowed('assess_work', c)) fail(403, 'Оценка доступна только ведущему чату');
+        if (a.include_work && !toolAllowed('assess_work', c)) reject(403, 'Оценка доступна только ведущему чату',
+          'Для текущего состояния работы запросите inspect_context({}) без include_work.');
         if (a.include_git || a.include_checks) {
-          if (Object.keys(a).some(key => !['include_work', 'include_git', 'include_checks', 'check_paths'].includes(key))) fail(400, 'Для текущего чата совместимы только include_work, include_git, include_checks и check_paths');
+          if (Object.keys(a).some(key => !['include_work', 'include_git', 'include_checks', 'check_paths'].includes(key))) reject(400,
+            'Для текущего чата совместимы только include_work, include_git, include_checks и check_paths',
+            'В общей папке запросите предпросмотр проекта отдельно, без include_git, include_checks и check_paths.');
+          if (c?.atRoot) reject(403, 'У общей папки нет назначенного дерева для Git и проверок.',
+            'Запрашивайте Git и проверки в чате назначенного проекта. Для текущих подключений используйте inspect_context({include_facilities:true}).');
           const cwd = c?.worktreePath || c?.cwd;
           const ws = findWs(c?.workspaceId);
           const plain = isPlainProject(ws);
-          if (!c || !cwd || c.atRoot || c.workflowVerifier || c.blindReview || c.acpRecovery || c.virtual ||
+          if (!c || !cwd || c.workflowVerifier || c.blindReview || c.acpRecovery || c.virtual ||
               c.archived || c.continuedTo || c.stopping || c.investigationOnly || c.sddParticipant || documentationOnly(c) ||
               !c.workspaceId || (plain ? a.include_git || !samePath(ws.path, cwd) : projectSettings?.gitRules?.projectFor(cwd)?.id !== c.workspaceId)) {
             fail(403, 'Сведения Git доступны только для назначенного репозитория этого чата');
@@ -4248,7 +4268,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         if (a.assignment_node !== undefined) {
           const member = teamMembership(c);
-          if (!member || member.node || !teamMayMessage(c, member)) fail(403, 'Подбор доступен координатору плана');
+          if (!member || member.node || !teamMayMessage(c, member)) reject(403, 'Подбор доступен координатору плана',
+            'Для assignment_node нужен принятый план. Проверьте его состояние через inspect_context({}).');
           if (a.plan_revision !== member.plan.revision) fail(409, 'Обновите ревизию плана');
           const node = member.plan.nodes.find(n => n.id === a.assignment_node);
           if (!node || node.kind) fail(404, 'Узел исполнителя отсутствует в плане');
@@ -4259,16 +4280,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             profiles: profileChoices(c, node, cwd, agent, installedProfiles({ agentCfg: config.agents[agent], cwd, projectDirs: [cwd] })),
             agents: Object.keys(config.agents).filter(id => id !== agent && permittedAlternative(c, node, cwd, id)).slice(0, 8) } };
         }
-        const facilities = c && (a.include_facilities || ['workspace_id', 'agent', 'role', 'profile', 'read_only', 'mcp_query', 'known_fact'].some(k => a[k] !== undefined))
-          ? inspectFacilities(c, a, true) : null;
-        if (facilities && !c.parentId && !c.plan) {
-          const target = a.workspace_id ?? c.workspaceId;
-          const area = native.workAreaFor(c, [target]).find(row => row.workspaceId === target);
-          if (area) facilities.workArea = area.workArea;
-        }
-        if (facilities?.unchanged && !a.task_id && !a.skill_query) return { facilities };
+        // A facilities fact says nothing about changes to the task, plan or reports.
         const context = await inspectContext(c, a.task_id, a.team_offset);
-        if (facilities) context.facilities = facilities;
+        if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+        if (c && (a.include_facilities || a.full_facilities ||
+          ['workspace_id', 'agent', 'role', 'profile', 'read_only', 'mcp_query', 'known_fact'].some(k => a[k] !== undefined))) {
+          context.facilities = inspectFacilities(c, a, true, { scoped, reject });
+        }
         if (typeof a.skill_query === 'string' && a.skill_query.trim() && config.agents[c?.agent]?.launcher === 'gigacode') {
           const words = a.skill_query.toLowerCase().trim().slice(0, 160).split(/\s+/u);
           const agentCfg = config.agents[c.agent];

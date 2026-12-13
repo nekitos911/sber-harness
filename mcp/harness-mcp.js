@@ -260,7 +260,8 @@ async function handle(msg, notify = () => {}, signal) {
             ? await askAndWait(args, msg.params?._meta?.progressToken, notify, scope)
             : await callTool(name, args, scope, msg.id);
         const content = [{ type: 'text', text: JSON.stringify(result) }];
-        if (!signal?.aborted && process.env.HARNESS_SESSION_ID && name !== 'ask') {
+        const optionalAsk = name === 'ask' && args.blocking === false && result?.blocking === false;
+        if (!signal?.aborted && process.env.HARNESS_SESSION_ID && (name !== 'ask' || optionalAsk)) {
           // A bounded probe can append a block to this final response without replacing the tool result.
           const steer = await api('POST', '/api/agent/steer_response', {
             tool: name, ...(Buffer.byteLength(JSON.stringify(args)) <= 8192 && { input: args }),

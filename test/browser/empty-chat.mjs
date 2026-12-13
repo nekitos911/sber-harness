@@ -482,15 +482,14 @@ try {
 
 async function verifyLiveSend(server, evaluate, call) {
   const cwd = repos[4];
-  const { body: chat } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'steermock', cwd, prompt: '#steer-flow' });
+  const { body: chat } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'steermock', cwd });
   const route = '/api/sessions/' + chat.id;
   const state = async () => (await server.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
   const messages = async () => (await server.api('GET', route + '/messages')).body;
   const gate = name => fs.writeFile(path.join(cwd, name), '');
   const active = '.tabpanel:not([hidden]) .chat ';
-  await until('first active tool', async () => (await messages()).some(m => m.tool?.id === 'first'));
-  const pid = (await state()).acpConnection.pid;
-  assert.ok(pid, 'the current chat has a live ACP process');
+  await until('fresh chat received', () => evaluate(async id =>
+    (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), chat.id));
   await evaluate(async id => {
     localStorage.setItem('harness.composer.delivery', 'queue');
     (await import('/src/store.ts')).openSession(id);
@@ -519,6 +518,34 @@ async function verifyLiveSend(server, evaluate, call) {
       !!document.querySelector(sel + 'button[aria-label="Режим подтверждений"]'), active));
     for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers });
   };
+  await until('chat ready for first message', () => evaluate((sel, id) =>
+    document.querySelector(sel)?.closest('.tabpanel')?.id.includes(id), active + '.composer-input', chat.id));
+  await evaluate(async (id, sel) => {
+    const root = document.querySelector(sel);
+    window.queueFrames = 0;
+    window.queueObserver = new MutationObserver(changes => {
+      for (const change of changes) for (const el of change.addedNodes) {
+        if (el instanceof Element && (el.matches('.composer-queue') || el.querySelector('.composer-queue'))) window.queueFrames++;
+      }
+    });
+    window.queueObserver.observe(root, { subtree: true, childList: true });
+    const { setState } = await import('/src/store.ts');
+    const queue = [{ id: 'pending', clientMessageId: 'pending-first', from: 'user', text: 'Первое сообщение', at: Date.now() }];
+    setState(s => ({ sessions: s.sessions.map(c => c.id !== id ? c : { ...c, queue, queued: 1, executionQueued: true }) }));
+  }, chat.id, active.trim());
+  await until('first message appears directly in transcript while awaiting admission', () => evaluate(sel =>
+    document.querySelector(sel + '.msg-user')?.textContent.includes('Первое сообщение') &&
+    !document.querySelector(sel + '.composer-queue'), active));
+  await evaluate(async id => {
+    const { setState } = await import('/src/store.ts');
+    setState(s => ({ sessions: s.sessions.map(c => c.id !== id ? c : { ...c, queue: [], queued: 0, executionQueued: false }) }));
+  }, chat.id);
+  await send('#steer-flow', 0);
+  await until('first active tool', async () => (await messages()).some(m => m.tool?.id === 'first'));
+  const pid = (await state()).acpConnection.pid;
+  assert.ok(pid, 'the current chat has a live ACP process');
+  assert.equal(await evaluate(() => { window.queueObserver.disconnect(); return window.queueFrames; }), 0);
+  assert.equal(await evaluate(sel => document.querySelectorAll(sel + '.msg-user').length, active), 1);
   await send('Уточнение до передачи', 0);
   const cancel = active + '.msg-actions button[aria-label="Отменить до передачи"]';
   await until('cancel next to copy under the pending message', () => evaluate(sel =>
@@ -526,13 +553,18 @@ async function verifyLiveSend(server, evaluate, call) {
   const [pending] = (await state()).queue;
   assert.equal(pending.inBandTurn, 1);
   const clock = active + '.msg-actions .delivery-pending';
-  const point = await until('pending delivery clock in view', () => evaluate(sel => {
+  const point = await until('pending delivery clock in view', () => evaluate(async (sel, id) => {
     const badge = document.querySelector(sel);
-    if (!badge) return;
+    if (badge?.closest('[data-mid]')?.dataset.mid !== id) return;
+    // TooltipLayer dismisses on scroll. Wait for the transcript to settle
+    // after the new bubble is added before moving the mouse to its clock.
+    const before = badge.getBoundingClientRect();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const r = badge.getBoundingClientRect();
+    if (before.x !== r.x || before.y !== r.y) return;
     if (!r.width || !badge.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) return;
     return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }, clock));
+  }, clock, pending.id));
   assert.equal(point.text, '');
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
   await until('delivery tooltip below the bubble', () => evaluate(sel => {
@@ -558,11 +590,23 @@ async function verifyLiveSend(server, evaluate, call) {
   await until('normal Enter still steers', async () => (await state()).queue[0]?.inBandTurn === 1);
   await send('Учитывай и эту схему', 0, true);
   await until('both text and image join the same live turn', async () => (await state()).queue[1]?.inBandTurn === 1);
+  const { body: question } = await server.api('POST', '/api/agent/ask',
+    { question: 'Где хранить результат?', blocking: false }, { 'x-harness-session': chat.id });
+  const answer = await server.api('POST', route + '/answer', {
+    questionId: question.questionId, expectedTurn: question.expectedTurn, answer: 'Рядом с проектом',
+  });
+  assert.equal(answer.status, 200);
+  const historyState = label => evaluate((sel, value) =>
+    [...document.querySelectorAll(sel + '.ask-history .step-meta')].some(item => item.textContent === value) &&
+    !document.querySelector(sel + '.composer-queue') && !document.querySelector(sel)?.innerText.includes('[harness] Ответ на'), active, label);
+  await until('answer pending only in question history', () => historyState('Ждёт передачи'));
   assert.equal(await evaluate(sel => !!document.querySelector(sel + '.composer-queue'), active), false);
   assert.equal((await state()).acpConnection.pid, pid);
   await gate('second.open');
+  await until('answer awaiting tool receipt', () => historyState('Передаётся'));
   await gate('second.publish');
   await until('same turn completed', async () => (await state()).status === 'idle');
+  await until('answer delivered only once', () => historyState('Отвечено'));
   assert.equal((await state()).turnCount, 1);
   assert.equal((await messages()).filter(m => m.text === 'После ответа').length, 1);
   assert.equal((await messages()).filter(m => m.deliveryVia === 'mcp' && m.text === 'Продолжай с этим уточнением').length, 1);

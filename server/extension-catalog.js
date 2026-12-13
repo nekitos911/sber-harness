@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
-import { cliReadsMcpFile, composerCommands, describeSkillSources, gigacodeFacilities, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { cliReadsMcpFile, composerCommands, describeSkillSources, gigacodeFacilities, installedCommandPaths, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { credentialScope, loadSecrets, mcpConnectionState, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
 import { parseProfile } from './orchestration.js';
 import { executionPolicy } from './orchestration-policy.js';
@@ -47,9 +47,10 @@ export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
 }
 
 /** No MCP probes, secret loading or full instruction bodies on the typing path. */
-export function composerCatalog({ agentCfg, session, cwd, projectDirs = [], acpCommands }) {
+export async function composerCatalog({ agentCfg, session, cwd, projectDirs = [], acpCommands }) {
   const source = value => value === 'configured' ? 'profile' : value ?? 'user';
-  const commands = composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands }).map(item => ({
+  const installed = await installedCommandPaths(agentCfg);
+  const commands = composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands, installed }).map(item => ({
     name: item.name, source: source(item.source), description: label(item.description) ?? profileMetadata(item).description,
   }));
   const skills = taskSkillCatalog({ cwd, agentCfg, projectDirs, composer: true })

@@ -12,12 +12,13 @@ import { PastedTextChip } from './PastedTextChip'
 import type { Session, MessageReply } from '../../types'
 import { isContextCompacting } from './contextCompaction'
 import { isImagePath, splitAttachments } from '../../lib/attachments'
-import { deliveryCancelled, deliveryWaitLabel, pendingSteer, readDelivery } from '../../lib/outbox'
+import { deliveryCancelled, deliveryWaitLabel, readDelivery } from '../../lib/outbox'
+import { queueLocation } from '../../lib/chatQueue'
 import { useCountdown, useElapsed } from '../../lib/live'
 import { admissionLabel } from '../../lib/admission'
 
 type Queued = NonNullable<Session['queue']>[number] & {
-  answerTo?: string; questionWake?: string; steer?: { checkpoint?: unknown }; planUserInput?: string
+  steer?: { checkpoint?: unknown }; planUserInput?: string
   intent?: string; options?: unknown; modelRetryBatch?: unknown
 }
 type Move = (id: string, targetId: string) => void
@@ -131,7 +132,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
   const sendOne = useFeature('queue-send-one')
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const all = session.queue ?? []
-  const queue = all.filter(item => !pendingSteer(session, item))
+  const queue = all.filter(item => queueLocation(session, item, reason === 'paused') === 'queue')
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
   const [attachments, setAttachments] = useState<string | null>(null)
@@ -251,7 +252,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
           const mine = q.from === 'user'
           const pasted = mine && q.displayText ? showPastes(q.displayText) : null
           const item = mine ? splitAttachments(pasted?.text ?? q.text) : null
-          const preview = pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
+          const preview = q.answerTo ? 'Ответ на вопрос агента' : pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
           const expanded = attachments === q.id
           const selectable = !q.cut || (!running && q.priorityTurn != null)
           const direct = sendOne && mine && selectable && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
@@ -262,7 +263,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
             {queue.length > 1 && <span className="cq-index num">{index + 1}</span>}
             <div className="cq-body">
               {(!item || preview) && <span className="cq-text" data-tip={(preview ?? q.text).slice(0, 600)} data-tip-trunc>
-                {item ? preview : agentLine(q.text, q.from)}
+                {item || q.answerTo ? preview : agentLine(q.text, q.from)}
               </span>}
               {q.cut && wait === 'turn' && <span className="cq-steer muted">{q.priorityTurn != null
                 ? q.inBandTurn === q.priorityTurn ? 'При ближайшем ответе инструмента' : 'Первым после ответа'
@@ -273,7 +274,7 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
               {item && (item.paths.length > 0 || !!pasted?.refs.length) && <AttachmentCounts
                 paths={item.paths} clips={pasted?.refs.length ?? 0} open={expanded}
                 toggle={() => setAttachments(expanded ? null : q.id)} />}
-              {mine && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
+              {mine && !q.answerTo && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
               <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Убрать из очереди" onClick={() => void take(q.id).then(cancelled => {
                 if (cancelled) toast('Сообщение удалено из очереди', 'ok')
               })}><Trash2 /></button>

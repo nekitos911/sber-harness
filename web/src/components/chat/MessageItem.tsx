@@ -29,6 +29,7 @@ import { ErrorDetails } from './ErrorDetails'
 import { HookFailure } from './HookFailure'
 import { CopyTextButton, MessageActions, ReplyPreview } from './MessageActions'
 import { TechnicalMessage } from './TechnicalMessage'
+import { compactionText } from './contextCompaction'
 import { coordinationNotice } from '../../lib/coordinationNotice'
 import { workerPlan } from '../../lib/workerName'
 import { deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
@@ -268,7 +269,9 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
       </div>
     )
   }
-  return <TechnicalMessage source="Системное событие" text={text} contextCompactions={contextCompactions && text.includes('IMPORTANT: This conversation')} />
+  const mayCompact = contextCompactions && text.includes('IMPORTANT: This conversation')
+  if (mayCompact && compactionText(text)) return <Markdown text={text} contextCompactions />
+  return <TechnicalMessage source="Системное событие" text={text} contextCompactions={mayCompact} />
 }
 
 function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m: Message }) {

@@ -45,7 +45,8 @@ import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
 import { MessageNavigator } from '../components/chat/MessageNavigator'
 import { Markdown } from '../components/Markdown'
-import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, pendingSteer, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
+import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
+import { alreadyRecorded, queueLocation } from '../lib/chatQueue'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
@@ -64,6 +65,7 @@ export function ChatView({ id, active }: { id: string; active: boolean }) {
 
 function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const outbox = useOutbox(id)
+  const paused = useStore(st => st.executionBudget?.waitReasons?.[id] === 'paused')
   // Keep reconciling pending deliveries even when their tab is hidden.
   const listen = active || outbox.length > 0
   const session = useStore((s) => s.sessions.find((x) => x.id === id), listen)
@@ -705,14 +707,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               {pageError ? 'Повторить загрузку' : 'Показать следующие сообщения'}
             </button>}
           </div>}
-          {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded).map(q => {
+          {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded && !q.answerTo).map(q => {
             const body = splitAttachments(showPastes(q.displayText ?? q.text).text)
             return <div key={q.id} className="msg-wrap" data-kind="user" data-bubble aria-label="Ожидает окончания сжатия">
               <div className="msg msg-user"><p>{body.text || 'Вложения'}</p></div>
             </div>
           })}
-          {!after && !compacting && session.queue?.filter(q => pendingSteer(session, q) &&
-            !tail.some(m => m.clientMessageId === q.clientMessageId)).map(q =>
+          {!after && !compacting && session.queue?.filter(q => queueLocation(session, q, paused) === 'chat' &&
+            !alreadyRecorded(q, tail)).map(q =>
             <MessageItem key={q.id} m={{ ...q, kind: 'user', sessionId: session.id, turn: session.turnCount ?? 0, tool: null, deliveryState: 'queued' }} />)}
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} cwd={session.cwd} compacting={compacting} />)}
           {!after && compacting && !session.stopping && <div className="chat-compacting" role="status">
@@ -741,7 +743,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             (session.status === 'error' && !session.interrupted && !compactError)) ? (
             <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
-          ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.length) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
+          ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.some(q => queueLocation(session, q, paused) === 'queue')) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
             ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} waitingTeam={waitingTeam} /></div> : null}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}

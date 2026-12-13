@@ -47,6 +47,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
 import { CODE_ROOT, expandHome } from './config.js';
@@ -425,6 +426,27 @@ export function routedCoordinator(session) {
   return !!(session?.routingId && session.role === 'coordinator' && session.readOnly);
 }
 
+// Only the ordinary ACP lead can use the mode shown on its shield. Files and delegated work keep their own policies.
+export function rootShellAllowed(session, agentCfg) {
+  if (!routedCoordinator(session) || !session.atRoot || session.kind !== 'chat' || session.parentId ||
+      agentCfg?.launcher !== 'gigacode' || agentCfg.enabled === false || (session.transport ?? agentCfg.transport) !== 'acp' ||
+      session.virtual || session.archived || session.origin || session.profile || session.taskId ||
+      session.plan || session.orchestrationPlan || session.workRoute?.state !== 'ready' ||
+      session.workRoute.planId || session.workRoute.targets?.length || session.workRoute.executionMode === 'plan' ||
+      session.approvalMode === 'plan' || session.workflow || session.investigationOnly || session.workflowVerifier ||
+      session.sddParticipant || session.sddImplementationOwner || session.targetRepair || session.blindReview ||
+      session.acpRecovery || session.interrupted || session.startBlocked || session.stopping || session.continuedTo ||
+      session.continuityRootId || session.reconciliation || session.workRoute.taskId ||
+      (session.workAssessment?.turn === session.turnCount && session.workAssessment?.result?.state && session.workAssessment.result.state !== 'ready')) return false;
+  const mode = session.delegatedApprovalMode ?? session.approvalMode ?? agentCfg.approvalMode;
+  if (!FULL_ACCESS_MODES.includes(mode) || agentCfg.approvalModes?.length && !agentCfg.approvalModes.includes(mode)) return false;
+  const rules = ['tools.exclude', 'excludeTools', 'permissions.deny', 'permissions.ask'];
+  if (agentCfg.toolsExcludeKey) rules.push(agentCfg.toolsExcludeKey);
+  const layers = [agentCfg.settings, ...inheritedMcpSettings({ agentCfg, cwd: session.cwd })];
+  return !layers.some(layer => rules.some(key => listAt(layer, key).some(rule =>
+    /^(?:\*|run_shell_command(?:$|\s*\())/i.test(rule.trim()))));
+}
+
 export function restrictedMcp(session, agentCfg) {
   // A routed lead cannot edit a non-repository root. That filesystem boundary
   // is independent of its own GigaCode profile's permitted MCP connections.
@@ -575,7 +597,7 @@ function toolExclusion(agentCfg, rest, names, cwd) {
   return { [head]: obj };
 }
 
-export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false }) {
+export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false, rootShell = false }) {
   // `agents` (modelGrades/allowedGrades) is the HARNESS's own grade table: the CLI would validate every id against
   // its account catalogue and refuse to start on a mismatch. The harness picks the sub-agent model itself.
   const { permissions: _own, agents: _grades, mcpServers, ...rest } = agentCfg.settings || {};
@@ -599,7 +621,8 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     : agentCfg, rest, session?.cwd);
   // sub-agents through the harness (orchestration.subagents «harness»): the CLI's own `agent` tool is switched off, so
   // the agent cannot slip past the rule into an invisible, sandboxed built-in sub-agent (agents.<id>.toolsExcludeKey)
-  const denied = session?.workspaceFence ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
+  const shell = rootShell === true && !acpRecovery && rootShellAllowed(session, agentCfg);
+  const denied = session?.workspaceFence ? ['agent', 'fork', ...(shell ? [] : ['run_shell_command']), 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
     : session?.workflowVerifier ? ['agent', 'fork', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
     : coordinator ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory'] : noBuiltinAgent ? ['agent', 'fork'] : [];
   const blocked = denied.length ? toolExclusion((noBuiltinAgent || session?.workspaceFence) && agentCfg.launcher === 'gigacode'
@@ -880,8 +903,45 @@ function facilityNames(locations, { nested = false, observed = [], includeObserv
   return [...found.values()];
 }
 
+// Some CLI versions advertise only top-level commands over ACP. Supplement
+// those entries from the installed distribution, never from project scripts.
+const commandIndexes = new Map();
+export async function installedCommandPaths(agentCfg) {
+  if (agentCfg?.launcher !== 'gigacode' || agentCfg.enabled === false) return [];
+  try {
+    const command = agentCfg.cliEntry || gigacodeCommand(agentCfg).command;
+    const file = !agentCfg.cliEntry && typeof command === 'string' && !/[\\/]/.test(command)
+      ? locate(command) : command;
+    if (typeof file !== 'string' || !path.isAbsolute(file)) return [];
+    const entry = agentCfg.cliEntry ? path.resolve(file) : path.resolve(path.dirname(file), '..', 'lib', 'cli-entry.js');
+    if (!/^cli-entry\.[cm]?js$/i.test(path.basename(entry)) || path.basename(path.dirname(entry)) !== 'lib') return [];
+    const info = fs.lstatSync(entry);
+    if (!info.isFile() || !samePath(fs.realpathSync.native(entry), entry)) return [];
+    const folder = path.join(path.dirname(entry), 'chunks');
+    const revision = [info.size, info.mtimeMs, fs.lstatSync(folder, { throwIfNoEntry: false })?.mtimeMs].join(':');
+    const cached = commandIndexes.get(entry);
+    if (cached?.revision === revision && cached.until > Date.now() && cached.watched.every(row => {
+      const current = fs.lstatSync(row.file, { throwIfNoEntry: false });
+      return current?.isFile() && current.size === row.size && current.mtimeMs === row.mtimeMs;
+    })) return cached.pending;
+    const index = { revision, until: Date.now() + 300000, watched: [] };
+    index.pending = new Promise(resolve => {
+      const worker = new Worker(new URL('./command-index-worker.js', import.meta.url), {
+        workerData: { entry, folder }, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 128 },
+      });
+      const timeout = setTimeout(() => { resolve([]); void worker.terminate(); }, 5000);
+      worker.once('message', result => { index.watched = result.watched; resolve(result.names); });
+      worker.once('error', () => resolve([]));
+      worker.once('exit', () => { clearTimeout(timeout); resolve([]); });
+    }).catch(() => []);
+    if (commandIndexes.size >= 8) commandIndexes.delete(commandIndexes.keys().next().value);
+    commandIndexes.set(entry, index);
+    return index.pending;
+  } catch { return []; }
+}
+
 /** The picker's local commands must use the same search roots as command expansion. */
-export function composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands }) {
+export function composerCommands({ agentCfg, session, cwd, projectDirs, acpCommands, installed = [] }) {
   const defaults = launchers[agentCfg.launcher]?.defaults;
   const names = new Map();
   const add = (value, description) => {
@@ -894,6 +954,13 @@ export function composerCommands({ agentCfg, session, cwd, projectDirs, acpComma
   add(agentCfg.contextCommand ?? defaults?.contextCommand, 'Показать использование контекста');
   if (acpCommands) for (const command of acpCommands) add(command.name, command.description);
   else for (const command of session?.providerCommands?.names ?? []) add(command);
+  const observed = acpCommands ?? session?.providerCommands?.names;
+  for (const path of installed) {
+    const root = path.split(' ', 1)[0];
+    if (observed && !names.has(root)) continue;
+    add(root);
+    add(path);
+  }
   const local = defaults?.commandsHome;
   if (local || agentCfg.commandsDir) {
     const roots = local ? projectSettingRoots(cwd).filter(dir => !projectDirs?.length || projectDirs.some(root => insidePath(root, dir))) : [];

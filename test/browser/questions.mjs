@@ -334,6 +334,88 @@ try {
   await until('routing answer accepted', async () => (await messages(route.session.id)).find((m) =>
     m.id === routeQuestion.id && m.question.answered));
 
+  // One optional ask, even when it is answered through the coordinator's mirrored card.
+  const optionalAsk = async (question, options) => {
+    const request = await app.api('POST', '/api/agent/ask', { question, options, blocking: false }, { 'x-harness-session': workerId });
+    assert.equal(request.status, 200);
+    return until('optional question mirrored', async () => (await messages(chat.id)).find(m =>
+      m.question?.originQuestionId === request.body.questionId && m.question.originSessionId === workerId));
+  };
+  const historyOf = m => 'document.querySelector(' + JSON.stringify('[data-mid="' + m.id + '"] .ask-history') + ')';
+  const answerStep = async text => {
+    await evaluate(field + '.focus()');
+    await call('Input.insertText', { text });
+    await enter();
+  };
+  const intro = 'Нашёл 8 задач. Вопросы по деталям:';
+  const prompts = ['На что опираться, генератор или вручную?',
+    'Куда класть результат, рядом с репозиториями? Так не придётся писать внутрь.',
+    'Проверка уже работает. Оставить контракт без изменений, верно?'];
+  const numbered = [intro, ...prompts.map((text, i) => (i + 1) + '. ' + text)].join('\n');
+  const count = submissions.length;
+  const ask = await optionalAsk(numbered);
+  assert.equal(ask.question.parts, undefined);
+  await width(390);
+  await open(chat.id);
+  await until('numbered first question', () => at('1 из 3'));
+  const promptText = () => evaluate(batch + '.querySelector(".ask-text").innerText');
+  assert.ok((await promptText()).includes(intro) && (await promptText()).includes(prompts[0]));
+  assert.ok(!(await promptText()).includes(prompts[1]));
+  await answerStep('Вручную');
+  await until('explanation on second question', () => at('2 из 3'));
+  assert.equal(await promptText(), prompts[1]);
+  assert.ok(await buttons(batch, 'Пропустить'));
+  await until('skipping one step leaves the ask open', () => at('3 из 3'));
+  assert.equal(await promptText(), prompts[2]);
+  assert.ok(await buttons(batch, 'Назад'));
+  await until('return to skipped question', () => at('2 из 3'));
+  await evaluate(field + '.focus()');
+  await call('Input.insertText', { text: 'Рядом' });
+  await call('Page.reload');
+  await open(chat.id);
+  await until('numbered draft restored after reload', () => at('2 из 3'));
+  assert.equal(await evaluate(field + '.value'), 'Рядом');
+  assert.ok(await fits());
+  assert.ok(await buttons(batch, 'Дальше'));
+  await until('last numbered question', () => at('3 из 3'));
+  assert.equal(submissions.length, count);
+  await answerStep('Да');
+  const combined = prompts.map((text, i) => (i + 1) + '. «' + text + '» — ' + ['Вручную', 'Рядом', 'Да'][i]).join('\n');
+  await until('all three answers recorded together', async () => (await messages(workerId)).some(m =>
+    m.id === ask.question.originQuestionId && m.question?.answer === combined));
+  assert.deepEqual(submissions.slice(count), [{ pathname: '/api/sessions/' + workerId + '/answer', data: {
+    questionId: ask.question.originQuestionId, expectedTurn: ask.question.originTurn, answer: combined,
+  } }]);
+  const history = historyOf(ask);
+  await until('numbered history', () => evaluate(history + '?.textContent.includes("3 вопроса")'));
+  await evaluate(history + '.querySelector("button[aria-expanded]").click()');
+  await until('numbered pairs in history', () => evaluate(history + '.querySelectorAll(".ask-answer-text").length === 3'));
+  const shown = await evaluate(history + '.innerText');
+  for (const text of [intro, ...prompts, 'Вручную', 'Рядом', 'Да']) assert.ok(shown.includes(text), text);
+
+  const choice = await optionalAsk('Что выбираем?\n(1) Генератор\n(2) Вручную\n(3) Без изменений');
+  await until('inline alternatives stay together', () => evaluate(separate + '?.textContent.includes("(3) Без изменений")'));
+  assert.equal(await evaluate(separate + '.querySelector(".ask-progress")'), null);
+  assert.ok(await buttons(separate, 'Пропустить'));
+  await until('single choice skipped', async () => (await messages(workerId)).some(m =>
+    m.id === choice.question.originQuestionId && m.question?.resolved === 'skipped'));
+
+  const longOption = 'Проверить ' + 'все подробности. '.repeat(30) + 'КОНЕЦ ВАРИАНТА';
+  const otherOption = 'длинное'.repeat(65) + 'КОНЕЦ';
+  const listed = await optionalAsk('Какой способ проверки выбрать?', [longOption, 'Другой способ', 'Без проверки', otherOption, 'Позже']);
+  await until('long option available', () => evaluate(separate + '?.querySelectorAll(".ask-choice").length === 5'));
+  await evaluate(separate + '.querySelector("input[type=radio]").click()');
+  assert.ok(await buttons(separate, 'Отправить'));
+  const listedHistory = historyOf(listed);
+  await until('long option in closed history', () => evaluate('!!' + listedHistory + ' && !' + separate));
+  await evaluate(listedHistory + '.querySelector("button[aria-expanded]").click()');
+  await until('entire selected label shown', () => evaluate(listedHistory + '?.innerText.includes("КОНЕЦ ВАРИАНТА · выбрано")'));
+  assert.equal(await evaluate(listedHistory + '.querySelector("li[data-selected]").textContent'), longOption + ' · выбрано');
+  await evaluate(listedHistory + '.querySelector("details > summary").click()');
+  await until('all alternatives visible', () => evaluate(listedHistory + '.innerText.includes(' + JSON.stringify(otherOption) + ')'));
+  assert.ok(await evaluate('[...' + listedHistory + '.querySelectorAll("li")].every(el => el.clientHeight > 0 && ' +
+    'el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)'));
+
   console.log('Question steps, options, drafts after reload, IME, addressing, routing, themes, narrow layout and composer resize passed.');
 } finally {
   socket?.close();

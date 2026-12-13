@@ -99,24 +99,14 @@
 .msg-user p { white-space: pre-wrap; } /* what the person typed keeps its line breaks */
 .msg-from { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; color: var(--ink-3); font-size: 12px; }
 .msg-system { align-self: center; max-width: 85%; color: var(--ink-3); font-size: 12px; text-align: center; }
-.msg-system:has(.msg-compaction) { align-self: stretch; max-width: none; }
-.msg-compaction { margin: 8px 0; color: var(--ink-3); font-size: var(--fs-sm); }
-.msg-compaction summary { display: flex; align-items: center; justify-content: center; gap: 8px; list-style: none; cursor: pointer; min-height: 28px; }
-.msg-compaction summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--r-1); }
-.msg-compaction summary::-webkit-details-marker { display: none; }
-.msg-compaction summary::before, .msg-compaction summary::after { content: ''; width: 24px; height: 1px; min-width: 6px; background: var(--rule-strong); }
-.msg-compaction-label { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 2px 6px; text-align: center; }
-.msg-compaction-value { display: inline-flex; align-items: center; gap: 4px; }
-.msg-compaction-tokens { white-space: nowrap; }
-.msg-compaction-tokens::before { content: '·'; margin-right: 6px; }
-.msg-compaction summary svg { width: 12px; height: 12px; flex: none; }
-.msg-compaction[open] summary svg { transform: rotate(180deg); }
-.msg-compaction dl { width: fit-content; max-width: 100%; margin: 4px auto 0; padding: 6px 10px; text-align: start; border: 1px solid var(--rule); border-radius: var(--r-1); }
-.msg-compaction dl > div { display: flex; flex-wrap: wrap; gap: 2px 12px; }
-.msg-compaction dd { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; min-width: 0; }
+.chat-col .msg-wrap:has(.msg-compaction) { width: 100%; }
+/* Between Markdown blocks there is no 6px chat-column gap. */
+.chat-col .md > .msg-compaction { margin-block: 12px; }
+.chat-col .md > .msg-compaction:first-child { margin-block-start: 6px; }
+.chat-col .md > .msg-compaction:last-child { margin-block-end: 6px; }
 .chat-compacted {
   display: flex; align-items: center; width: 100%; justify-content: center; gap: 6px;
-  min-height: 28px; max-width: 100%; margin: 6px 0; color: var(--ink-2); font-size: var(--fs-sm); text-align: center;
+  min-height: 28px; max-width: 100%; margin: 6px 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.4; text-align: center;
 }
 .chat-compacted::before, .chat-compacted::after { content: ''; width: 24px; height: 1px; background: var(--rule-strong); }
 .chat-compacted > svg { flex: none; width: 13px; height: 13px; }

@@ -1,4 +1,5 @@
-type Mention = { kind: '@' | '/' | '$'; query: string; start: number }
+type Mention = { kind: '@' | '/' | '$'; query: string; start: number; parent?: string }
+const providerName = /^[\w-][\w.-]*(?:[: ][\w-][\w.-]*)*$/
 
 function inCode(before: string) {
   const line = before.slice(before.lastIndexOf('\n') + 1)
@@ -21,6 +22,15 @@ export function tokenAt(text: string, caret: number): Mention | null {
   if (caret < 1 || caret > text.length) return null
   const before = text.slice(0, caret)
   if (/^\/[\w.:-]*$/.test(before)) return { kind: '/', query: before.slice(1), start: 0 }
+  if (before.startsWith('/')) {
+    const start = Math.max(before.lastIndexOf(' '), before.lastIndexOf('\t')) + 1
+    const query = before.slice(start)
+    if (start > 1 && /^[\w.:-]*$/.test(query)) {
+      // Only normalize the lookup key. Positions refer to the unmodified draft.
+      const parent = before.slice(1, start).replace(/[ \t]+/g, ' ').slice(0, -1)
+      if (parent.length + query.length < 160 && providerName.test(parent)) return { kind: '/', parent, query, start }
+    }
+  }
   const match = /(?:^|\s)(@"([^"\r\n]*)|@([^\s@"]*)|\$([\w.:-]*))$/.exec(before)
   if (!match || inCode(before)) return null
   return { kind: match[4] != null ? '$' : '@', query: match[2] ?? match[3] ?? match[4], start: caret - match[1].length }
@@ -30,11 +40,11 @@ export function tokenAt(text: string, caret: number): Mention | null {
 export function mentionInsertion(text: string, caret: number, token: Mention, name: string) {
   const quoted = token.kind === '@' && /^@"(?:[^"\\\r\n]|\\.)*"/.exec(text.slice(token.start))
   const suffix = token.kind === '@' ? /^[^\s@"(),;!?]*/ : /^[\w.:-]*/
-  let end = quoted ? token.start + quoted[0].length : caret + (suffix.exec(text.slice(caret))?.[0].length ?? 0)
-  const value = token.kind === '@' ? fileMention(name) : token.kind + name
+  const end = quoted ? token.start + quoted[0].length : caret + (suffix.exec(text.slice(caret))?.[0].length ?? 0)
+  const value = token.kind === '@' ? fileMention(name) : token.parent ? name : token.kind + name
   if (/^[,;!?)\r\n]/.test(text.slice(end))) return { start: token.start, end, value }
-  if (text[end] === ' ') end++
-  return { start: token.start, end, value: value + ' ' }
+  const spaces = /^[ \t]+/.exec(text.slice(end))?.[0] ?? ''
+  return { start: token.start, end: end + spaces.length, value: value + (spaces || ' ') }
 }
 
 export function fileMention(path: string) {
@@ -49,24 +59,42 @@ export interface ComposerEntry {
 
 export type ComposerCatalog = { commands: ComposerEntry[]; skills: ComposerEntry[] }
 
-export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query: string) {
+export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query: string, parent?: string) {
   const needle = query.toLowerCase()
-  const seen = new Set<string>()
-  const rows: (ComposerEntry & { kind: '/' | '$' })[] = []
+  const path = parent ? parent.toLowerCase() + ' ' : ''
+  const prefixMatch = path + needle
+  const rows = new Map<string, ComposerEntry & { kind: '/' | '$'; more?: boolean }>()
   function add(list: ComposerEntry[], prefix: '/' | '$') {
     if (!Array.isArray(list)) return
     for (const entry of list) {
       const name = entry?.name
-      const valid = prefix === '/' && entry?.source === 'provider' ? /^[\w-][\w.-]*(?:[: ][\w-][\w.-]*)*$/ : /^[\w.-]+(?::[\w.-]+)*$/
-      if (typeof name !== 'string' || name.length > 160 || !valid.test(name) ||
-          !name.toLowerCase().includes(needle) || seen.has(prefix + name)) continue
-      seen.add(prefix + name)
-      rows.push({ name, description: entry.description, source: entry.source, kind: prefix })
+      const valid = prefix === '/' && entry?.source === 'provider' ? providerName : /^[\w.-]+(?::[\w.-]+)*$/
+      if (typeof name !== 'string' || name.length > 160 || !valid.test(name)) continue
+      if (path) {
+        if (!name.toLowerCase().startsWith(prefixMatch)) continue
+        const rest = name.slice(path.length)
+        const word = rest.split(' ', 1)[0]
+        const row = rows.get(word) ?? { name: word, source: entry.source, kind: prefix }
+        if (word !== rest) row.more = true
+        else row.description ??= entry.description
+        rows.set(word, row)
+      } else if (name.toLowerCase().includes(needle) && !rows.has(prefix + name)) {
+        rows.set(prefix + name, { name, description: entry.description, source: entry.source, kind: prefix })
+      }
     }
   }
   if (kind === '/') add(catalog.commands, '/')
-  add(catalog.skills, '$')
-  return rows
+  if (!path) {
+    // Keep a full multi-word command searchable when its root isn't a matching entry.
+    for (const [key, row] of rows) {
+      const space = row.name.indexOf(' ')
+      if (space < 0) continue
+      const root = rows.get('/' + row.name.slice(0, space))
+      if (root) { root.more = true; rows.delete(key) }
+    }
+    add(catalog.skills, '$')
+  }
+  return Array.from(rows.values())
 }
 
 export const PROJECT_FILE = 'application/x-harness-project-file'

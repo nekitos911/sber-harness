@@ -4,7 +4,8 @@ import { ArrowRight, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleH
 import { tryApi } from '../../api'
 import { openSession, useStore } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, readQuestionAnswers, restoreQuestionDraft, selectedAnswers, type QuestionAnswer, type QuestionDraft, type QuestionPart } from '../../lib/questionDraft'
+import { answerDeliveryLabel } from '../../lib/chatQueue'
+import { formatQuestionAnswers, questionAddress, questionAnswerText, questionDraftKey, questionLayout, readQuestionAnswers, restoreQuestionDraft, selectedAnswers, type QuestionAnswer, type QuestionDraft } from '../../lib/questionDraft'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { useMedia } from '../../lib/useMedia'
 import { mcpParts, obj, safeToolInput, safeToolText, shellCommand, toolKind } from '../../lib/toolRun'
@@ -30,8 +31,8 @@ function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => vo
   const q = m.question!
   const address = questionAddress(m)
   const draftKey = questionDraftKey(address)
-  const parts: QuestionPart[] = q.parts?.length ? q.parts : [q]
   const [saved, setSaved] = useState(() => loadDraft<QuestionDraft>(draftKey))
+  const { parts, introduction, numbered } = questionLayout(q, saved)
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(false)
   const sending = useRef(false)
@@ -56,6 +57,7 @@ function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => vo
   const last = step === parts.length - 1
   const responses = draft.answers.map(questionAnswerText)
   const missing = responses.filter((response) => !response).length
+  const skipStep = numbered && !last && !responses[step] && missing < parts.length
   const canSubmit = last ? missing < parts.length : !!responses[step]
   const hasDetails = !routing && !quick && part.options.some((option) => option.description)
 
@@ -141,7 +143,7 @@ function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => vo
     setCustomOpen(true)
     requestAnimationFrame(() => inputRef.current?.focus())
   }
-  if (sent) return <p className="ask-dock-sent" role="status">Решение отправлено</p>
+  if (sent) return <p className="ask-dock-sent" role="status">Ответ сохранён</p>
   return (
     <form className="ask-card ask-wizard" aria-busy={busy || undefined}
       aria-label={routing ? 'Выбор работы' : batch ? 'Вопросы агента' : 'Вопрос агента'}
@@ -162,7 +164,8 @@ function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => vo
           style={narrow && batch ? { gridColumn: '1 / -1', gridRow: 2 } : undefined}>
           {q.deferredUser && <strong className="question-pending">Нужно уточнение</strong>}
           {q.escalation && <p className="muted">{q.escalation}</p>}
-          <Markdown text={part.text} />
+          {step === 0 && introduction && <div className="muted"><Markdown text={introduction} /></div>}
+          <Markdown key={step} text={part.text} />
         </div>
         <div className="ask-dock-nav" style={narrow && batch ? { gridColumn: 3 } : undefined}>
           {batch && <>
@@ -238,8 +241,11 @@ function QuestionCard({ m, collapse, compact }: { m: Message; collapse: () => vo
           {hasDetails && <button className="ask-details" type="button" aria-expanded={details} disabled={busy}
             aria-controls={fieldId + '-choices'} onClick={() => setDetails(!details)}>{details ? 'Скрыть пояснения' : 'Пояснения'}</button>}
         </div>
-        {q.optional && <Button type="button" size="sm" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
-          onClick={() => void submit(true)}>{routing ? 'Отменить' : 'Пропустить'}</Button>}
+        {q.optional && (!numbered || missing === parts.length || skipStep) &&
+          <Button type="button" size="sm" disabled={busy} aria-label={routing ? 'Отменить продолжение' : undefined}
+            onClick={() => skipStep ? go(step + 1) : void submit(true)}>
+            {routing ? 'Отменить' : numbered && !skipStep ? 'Пропустить все' : 'Пропустить'}
+          </Button>}
         {batch && last && missing > 0 && canSubmit && <span className="ask-unanswered muted">Без ответа: {missing}</span>}
         {(canSubmit || busy) && <Button type="submit" size="sm" variant="primary" busy={busy} disabled={!canSubmit}>
           {last ? 'Отправить' : 'Дальше'}
@@ -300,14 +306,14 @@ export function MessageQuestion({ m }: { m: Message }) {
   const author = useStore((s) => q?.answeredBy && s.sessions.find((session) => session.id === q.answeredBy)?.title)
   const origin = useStore((s) => q?.originSessionId && s.sessions.find((session) => session.id === q.originSessionId)?.id)
   if (!q) return <div className="msg">{m.text}</div>
-  const parts: QuestionPart[] = q.parts?.length ? q.parts : [q]
+  const { parts, introduction } = questionLayout(q)
   const batch = parts.length > 1
   const label = batch ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : parts[0].text.split('\n')[0]
   const short = !batch && label.length <= 72 && label === parts[0].text && !/[*_`[\]<>]/.test(label)
-  const result = q.resolved === 'skipped' ? 'Пропущено'
+  const result = answerDeliveryLabel(q.answerDelivery) ?? (q.resolved === 'skipped' ? 'Пропущено'
     : q.resolved === 'cancelled' ? 'Отменено'
       : q.resolved === 'expired' ? 'Срок истёк'
-        : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : q.authority?.kind === 'coordination' ? 'Ждёт координатора' : 'Ждёт ответа'
+        : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : q.authority?.kind === 'coordination' ? 'Ждёт координатора' : 'Ждёт ответа')
   const savedAnswer = !['skipped', 'cancelled', 'expired'].includes(q.resolved ?? '') ? q.answer : null
   const answers = savedAnswer ? readQuestionAnswers(parts, savedAnswer) : null
   const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author || q.answeredBy
@@ -324,6 +330,7 @@ export function MessageQuestion({ m }: { m: Message }) {
     <span className="step-meta" data-tip={q.answeredAt ? fullTime(q.answeredAt) : undefined}>{result}</span>
   </>}>
     <div className="attention-history-body">
+      {introduction && <Markdown text={safeToolText(introduction)} />}
       {parts.map((part, i) => {
         const answer = answers?.[i]
         const selected = answer ? selectedAnswers(part, answer) : null

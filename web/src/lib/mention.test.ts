@@ -51,3 +51,67 @@ test('slash lists both groups and dollar lists only matching skills, with no arb
   const subcommands = ['memory show', 'memory; run', 'memory  show', 'memory\nshow'].map(name => ({ name, source: 'provider' as const }))
   assert.deepEqual(catalogEntries({ commands: subcommands, skills: subcommands }, '/', 'mem').map(row => row.name), ['memory show'])
 })
+
+test('после пробела распознаётся путь команды и начало слова у курсора', () => {
+  const atEnd = (text: string) => tokenAt(text, text.length)
+  assert.deepEqual(atEnd('/orbis '), { kind: '/', parent: 'orbis', query: '', start: 7 })
+  const before = '/org:orbis.v2   sky_map\t  '
+  assert.deepEqual(atEnd(before + '--hi'), { kind: '/', parent: 'org:orbis.v2 sky_map', query: '--hi', start: before.length })
+  for (const text of [' /orbis x', 'note /orbis x', '/orbis\nx', '/orbis  x\ny', '/path/to x',
+    '/orbis "f x', '/orbis --id=foo ', '/orbis; x', '/orbis @file ', '/orbis $skill ']) {
+    assert.equal(atEnd(text), null, text)
+  }
+  assert.equal(atEnd('/orbis  @src')?.kind, '@')
+  assert.equal(atEnd('/orbis $pack')?.kind, '$')
+})
+
+test('продолжения берутся только из явных путей текущего каталога и только на один уровень', () => {
+  const commands = [
+    'orbis sky_map --high', 'orbis sky_map --hidden', 'orbis sky_map', 'orbis sky_map --high',
+    'orbis scan', 'orbis rescan', 'orbis-plus skip', 'other sky_map detail', 'orbis sky_map plugin:show.v2',
+    'orbis  broken', 'orbis skip;run', 'orbis bad\nline', 'orbis /tmp', 'orbis ' + 'x'.repeat(160),
+  ].map(name => ({ name, source: 'provider' as const, description: 'Подсказка ' + name }))
+  const catalog = {
+    commands: [...commands, { name: 'orbis', source: 'provider' as const, description: 'orbis invent' },
+      { name: 'orbis forged', source: 'project' as const }],
+    skills: [{ name: 'sky_skill', source: 'user' as const }],
+  }
+  const next = (parent: string, query = '') => catalogEntries(catalog, '/', query, parent)
+  assert.deepEqual(next('orbis').map(row => row.name), ['sky_map', 'scan', 'rescan'])
+  assert.equal(next('orbis')[0].description, 'Подсказка orbis sky_map')
+  assert.equal(next('orbis')[0].more, true)
+  assert.equal(next('other')[0].description, undefined)
+  assert.deepEqual(next('orbis', 'SC').map(row => row.name), ['scan'])
+  assert.deepEqual(next('orbis sky_map', '--h').map(row => row.name), ['--high', '--hidden'])
+  assert.deepEqual(next('orbis sky_map', 'plugin:').map(row => row.name), ['plugin:show.v2'])
+  assert.deepEqual(next('orbis sky_map --high'), [])
+  assert.deepEqual(next('orbi'), [])
+  assert.deepEqual(next('orbis', 'can'), [])
+  assert.deepEqual(catalogEntries({ commands: [], skills: catalog.skills }, '/', '', 'orbis'), [])
+})
+
+test('объявленная команда с продолжениями занимает одну строку, навык с тем же именем остаётся отдельно', () => {
+  const commands = ['iris lens wide', 'iris lens', 'iris', 'iris quick', 'irises view'].map(name => ({ name, source: 'provider' as const }))
+  const catalog = { commands, skills: [{ name: 'iris', source: 'plugin' as const }] }
+  const roots = catalogEntries(catalog, '/', 'iris')
+  assert.deepEqual(roots.map(row => row.kind + row.name), ['/iris', '/irises view', '$iris'])
+  assert.equal(roots[0].more, true)
+  assert.deepEqual(catalogEntries(catalog, '/', 'quick').map(r => r.name), ['iris quick'])
+  assert.deepEqual(catalogEntries(catalog, '/', '', 'iris').map(r => r.name), ['lens', 'quick'])
+})
+
+test('выбор заменяет только текущее слово, сохраняя пробелы, суффикс и перевод строки', () => {
+  function apply(input: string, choice: string) {
+    const caret = input.indexOf('|')
+    const text = input.replace('|', '')
+    const token = tokenAt(text, caret)
+    assert.ok(token)
+    const { start, end, value } = mentionInsertion(text, caret, token, choice)
+    return text.slice(0, start) + value + '|' + text.slice(end)
+  }
+  assert.equal(apply('/orbis  sk|ip  tail', 'sky_map'), '/orbis  sky_map  |tail')
+  assert.equal(apply('/orbis sky_map   --h|i', '--high'), '/orbis sky_map   --high |')
+  assert.equal(apply('/orbis |wrong\targ', 'scan'), '/orbis scan\t|arg')
+  assert.equal(apply('/orbis s|can, ещё', 'scan'), '/orbis scan|, ещё')
+  assert.equal(apply('/orbis s|ky\nследующая строка', 'scan'), '/orbis scan|\nследующая строка')
+})

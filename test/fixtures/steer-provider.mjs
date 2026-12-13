@@ -98,6 +98,11 @@ async function prompt(text) {
     return;
   }
   const permission = text.endsWith('#steer-permission');
+  if (text.endsWith('#next-question')) {
+    const answers = await tool('next', 'ask', { question: 'Логи приложить?', blocking: false });
+    for (const answer of answers) append('operations.jsonl', answer);
+    return;
+  }
   const files = text.includes('#steer-files');
   if (!permission && !files && !text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
   if (permission) emit({ jsonrpc: '2.0', id: 'grant', method: 'session/request_permission', params: {

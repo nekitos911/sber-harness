@@ -14,7 +14,10 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   const log = path.join(root, 'prompts.jsonl');
   const gate = path.join(root, 'continue');
   const userSettingsPath = path.join(root, 'profile.json');
-  fs.writeFileSync(userSettingsPath, JSON.stringify({ mcpServers: enabled ? { fixture: { command: process.execPath, args: ['--version'] } } : {} }));
+  fs.writeFileSync(userSettingsPath, JSON.stringify({
+    mcpServers: enabled ? { fixture: { command: process.execPath, args: ['--version'] } } : {},
+    ...(directive === '#local-permission' && { tools: { exclude: ['run_shell_command'] } }),
+  }));
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
   const h = await startTestServer({ workspaces: { root, repos: ['repo'] }, recovery: { autoResume: true },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, isolatedHome: true,

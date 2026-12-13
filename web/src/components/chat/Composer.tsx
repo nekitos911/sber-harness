@@ -255,13 +255,15 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const mode = (policy?.scope === 'restricted' ? policy.mode : policy?.requested) ?? session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode ?? ''
     const cliMode = lastLaunch?.runInfo?.cliMode ?? session.effectiveApprovalMode
     const onThisTurn = running && session.phase === 'streaming' && lastLaunch?.turn === session.turnCount
-    const policyNotice = policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
+    const rootShell = policy?.scope === 'delegated' && lastLaunch?.runInfo?.rootShell && (FULL_ACCESS.has(mode) || mode === 'auto-full')
+    const policyNotice = rootShell ? 'Координатор может запускать команды с правами процесса в общей папке'
+      : policy?.scope === 'delegated' ? `Выбор для исполнителей · координатор: ${modeShort(policy.mode ?? 'default')}`
       : policy?.scope === 'restricted' ? `Доступ ограничен ролью или профилем · ${modeShort(policy.mode ?? mode)}` : null
     const questionMode = session.autonomy ? questionModes[session.autonomy] : null
     const autonomy = questionMode?.label
     const AutonomyIcon = questionMode?.Icon ?? ShieldCheck
     const modeDescription = [
-      session.readOnly && 'Доступ к рабочей области: только чтение.',
+      session.readOnly && !rootShell && 'Доступ к рабочей области: только чтение.',
       autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
       policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
       cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',

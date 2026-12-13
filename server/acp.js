@@ -11,7 +11,7 @@ import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { providerMcpName } from './launchers.js';
+import { providerMcpName, rootShellAllowed } from './launchers.js';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
@@ -182,12 +182,25 @@ function usageFrom(update) {
 
 const isEmptyInput = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
 
-// Keep identities on the current turn. Display titles and arguments never establish an MCP origin.
+// Only provider metadata identifies a tool. Arguments can contradict that identity, never establish it.
 function observePermissionTool(calls, update) {
   const { sessionUpdate, toolCallId: id, _meta: meta, status } = update;
   if (!id || !['tool_call', 'tool_call_update'].includes(sessionUpdate)) return;
   if (status === 'completed' || status === 'failed' || (sessionUpdate === 'tool_call' && calls.has(id))) {
     calls.set(id, null);
+    return;
+  }
+  const prior = calls.get(id);
+  const name = providerMcpName(meta?.toolName, meta);
+  if (prior?.shell || (meta?.toolName === 'run_shell_command' && !name)) {
+    const command = update.rawInput?.command;
+    if ((calls.has(id) && !prior?.shell) || (meta?.toolName && meta.toolName !== 'run_shell_command') ||
+        meta?.serverId !== undefined || (meta?.provenance !== undefined && meta.provenance !== 'builtin') ||
+        (prior?.command !== undefined && command !== undefined && prior.command !== command)) {
+      calls.set(id, null);
+    } else {
+      calls.set(id, { shell: true, builtin: prior?.builtin || meta?.provenance === 'builtin', command: command ?? prior?.command });
+    }
     return;
   }
   if (!meta?.toolName) {
@@ -196,7 +209,6 @@ function observePermissionTool(calls, update) {
     return;
   }
   if (meta.toolName === 'tool_call' && meta.phase === 'preparing' && !calls.has(id)) return;
-  const name = providerMcpName(meta.toolName, meta);
   const expected = calls.has(id) ? calls.get(id) : meta.toolName;
   calls.set(id, expected === name ? name : null);
 }
@@ -683,23 +695,35 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               }
               return { outcome: { outcome: 'cancelled' } };
             };
-            if (external) {
-              const permission = () => {
-                if (params.sessionId !== c.sessionId || externalPermissionTool(turn.permissionTools, toolCall)?.name !== external.name) return null;
-                try { return turn.externalMcpPermission?.(external.server); } catch { return null; }
-              };
-              const mode = permission();
+            if (external || meta?.toolName === 'run_shell_command') {
               const options = Array.isArray(params.options) ? params.options.filter(o => typeof o?.optionId === 'string' && o.optionId) : [];
               const once = approvalOption(options);
-              if (!once?.optionId || options.filter(o => o.optionId === once.optionId).length !== 1) return deny();
-              if (mode === 'auto') {
-                turn.emit({ type: 'permission_auto', toolId: toolCall.toolCallId, tool: external.name, why: 'Разрешённый внешний MCP' });
-                return { outcome: { outcome: 'selected', optionId: once.optionId } };
+              if (!once || options.filter(o => o.optionId === once.optionId).length !== 1) return deny();
+              if (external) {
+                const permission = () => {
+                  if (params.sessionId !== c.sessionId || externalPermissionTool(turn.permissionTools, toolCall)?.name !== external.name) return null;
+                  try { return turn.externalMcpPermission?.(external.server); } catch { return null; }
+                };
+                const mode = permission();
+                if (mode === 'auto') {
+                  turn.emit({ type: 'permission_auto', toolId: toolCall.toolCallId, tool: external.name, why: 'Разрешённый внешний MCP' });
+                  return { outcome: { outcome: 'selected', optionId: once.optionId } };
+                }
+                if (mode !== 'ask') return deny();
+                return holdPermission(c, toolCall, external.name, toolCall.rawInput,
+                  options.filter(o => o === once || o.kind === 'reject_once' || !o.kind && rejected(o)),
+                  () => ['auto', 'ask'].includes(permission()));
               }
-              if (mode !== 'ask') return deny();
-              return holdPermission(c, toolCall, external.name, toolCall.rawInput,
-                options.filter(o => o === once || o.kind === 'reject_once' || !o.kind && rejected(o)),
-                () => ['auto', 'ask'].includes(permission()));
+              const id = toolCall.toolCallId;
+              const observed = turn?.permissionTools?.get(id);
+              const command = toolCall.rawInput?.command;
+              if (!observed?.shell || typeof id !== 'string' || params.sessionId !== c.sessionId ||
+                  meta.serverId !== undefined || (meta.provenance === undefined ? !observed.builtin : meta.provenance !== 'builtin') ||
+                  typeof command !== 'string' || !command.trim() || (observed.command !== undefined && observed.command !== command)) return deny();
+              if (once.kind !== 'allow_once' || !turn.rootShellAllowed()) return deny();
+              turn.permissionTools.set(id, null);
+              turn.emit({ type: 'permission_auto', toolId: id, tool: meta.toolName, why: 'Полный доступ в общей папке' });
+              return { outcome: { outcome: 'selected', optionId: once.optionId } };
             }
             if ((meta?.serverId && meta.serverId !== 'harness') || /^mcp__(?!harness__)/.test(meta?.toolName)) return deny();
             const name = call.name?.replace(/^mcp__harness__/, '');
@@ -978,6 +1002,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         c.turn = {
           workspaceFence: !!o.ctx.session?.workspaceFence,
           permissionTools: o.ctx.session?.workspaceFence ? new Map() : null,
+          rootShellAllowed() {
+            if (!prompting || stop || o.readOnly || o.ctx.acpRecovery || o.ctx.rootShell !== true) return false;
+            try { return rootShellAllowed(o.ctx.session, o.ctx.agentCfg) && o.ctx.rootShellAllowed?.() === true; }
+            catch { return false; }
+          },
           externalMcpPermission: server => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server),
           rejectPermission() { res.permissionRejected = true; },
           emit(ev) {

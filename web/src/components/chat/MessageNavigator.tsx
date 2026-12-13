@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } f
 import { Search } from 'lucide-react'
 import { api } from '../../api'
 import type { Message } from '../../types'
+import { previewAnswer } from './contextCompaction'
 import './MessageNavigator.css'
 
 type Entry = { id: string; n: number; at: number; text: string }
@@ -18,18 +19,19 @@ const previewLimit = 12
 // Используем только уже показанный фрагмент, номера до него сообщает user-nav.
 function previewPair(list: Message[], index: number) {
   let request: Message | undefined
-  let answer: Message | undefined
+  let answer: string | undefined
   for (const message of list) {
+    if (request && (message.sessionId !== request.sessionId || message.turn !== request.turn || message.kind === 'user')) break
     if (mine(message)) {
-      if (request) break
       if (index-- === 0) request = message
-    } else if (request && message.kind === 'assistant' && message.text?.trim()) {
-      answer = message
+    } else if (request && message.kind === 'assistant') {
+      const text = previewAnswer(message)
+      if (text.trim()) answer = text
     }
   }
   if (!request) return null
-  const excerpt = (m: Message) => (m.displayText ?? m.text).slice(0, 480).replace(/\s+/gu, ' ').trim()
-  return { id: request.id, text: excerpt(request) || 'Вложения', answer: answer && excerpt(answer) }
+  const excerpt = (text: string) => text.slice(0, 480).replace(/\s+/gu, ' ').trim()
+  return { id: request.id, text: excerpt(request.displayText ?? request.text) || 'Вложения', answer: answer && excerpt(answer) }
 }
 const load = (id: string, params: Record<string, string>, signal: AbortSignal) =>
   api<Page>('GET', '/sessions/' + encodeURIComponent(id) + '/messages?' + new URLSearchParams({ view: 'user-nav', ...params }),
@@ -44,7 +46,7 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
   const [preview, setPreview] = useState<number | null>(null)
   const [failed, setFailed] = useState(false)
   const [open, setOpen] = useState<'hover' | 'pinned' | null>(null)
-  const [summary, setSummary] = useState({ count: 0, before: 0 })
+  const [summary, setSummary] = useState({ count: 0, before: 0, anchor: '' })
   const [current, setCurrent] = useState(1)
   const [box, setBox] = useState({ top: 0, height: 0 })
   const anchor = list[0]?.id ?? ''
@@ -56,7 +58,7 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
     const controller = new AbortController()
     load(id, { anchor, limit: '0' }, controller.signal).then(result => {
       if (controller.signal.aborted) return
-      setSummary(result)
+      setSummary({ count: result.count, before: result.before, anchor })
       if (result.count < 2) setOpen(null)
     }).catch(() => {})
     return () => controller.abort()
@@ -126,7 +128,7 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
       if (controller.signal.aborted) return
       const target = page.items[0]
       if (page.count !== count || target?.n !== n) {
-        setSummary({ count: page.count, before: page.before })
+        setSummary({ count: page.count, before: page.before, anchor })
         setFailed(true)
         return
       }
@@ -170,7 +172,7 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
   const marks = Math.min(count, 19, Math.floor((box.height - 12) / 11))
   const selected = Math.round((current - 1) * (marks - 1) / (count - 1))
   const positions = Array.from({ length: marks }, (_, i) => 1 + Math.round(i * (count - 1) / (marks - 1)))
-  const pair = open === 'hover' && preview && count <= previewLimit && count === marks && preview > before
+  const pair = open === 'hover' && preview && summary.anchor === anchor && count <= previewLimit && count === marks && preview > before
     ? previewPair(list, preview - before - 1) : null
   const previewTop = preview ? (positions.indexOf(preview) - (marks - 1) / 2) * 11 : 0
   return <div className="msg-nav" ref={root} style={{ top: box.top }}

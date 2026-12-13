@@ -310,7 +310,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; priorityTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; priorityTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage; answerTo?: string; questionWake?: string }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   tokenTrackingSince?: number
@@ -389,6 +389,7 @@ export interface Message {
   id: string
   sessionId: string
   clientMessageId?: string
+  queueId?: string
   answerTo?: string
   deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'cancelled'
   deliveryVia?: 'mcp'
@@ -404,10 +405,10 @@ export interface Message {
   link?: string | null // e.g. the GigaCode login URL
   action?: 'pick-model' | null // failure the user fixes by choosing another model
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
-  runInfo?: { cliMode: string | null; sandbox?: string | null }
+  runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
-  question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
+  question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answerDelivery?: Message['deliveryState']; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
   permission?: { id: string; tool: string; name?: string; input: unknown; delegated?: boolean; reason?: string | null; transport?: 'headless' | 'acp'; options: PermissionOption[]; choice?: string | null; resolved?: string | null; resolvedAt?: number; resolvedBy?: string; answered?: boolean; pattern?: string | null } | null
 }
 

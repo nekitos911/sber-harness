@@ -22,7 +22,7 @@ export function scopeHint(ctx, planning = false) {
     (ctx.native ? 'workflow_prepare.' : 'submit_plan.');
 }
 const SEARCH = 'Инструменты Harness ищи через tool_search «harness».';
-const DISCOVERY = SEARCH + ' Для нужного workspace_id проверь inspect_context(include_facilities:true), mcp_query и точную схему observedTools. Учитывай права, профиль и factId. Не повторяй неизменившуюся диагностику. При неизвестном результате сначала сверь факты.';
+const DISCOVERY = SEARCH + ' Свой сервис проверь через inspect_context(mcp_query) без workspace_id и role. Сверь observedTools. При повторе передай known_fact из factId. Не запрашивай снова полученные схемы. При неизвестном результате сначала сверь факты.';
 const PREVIEW = 'Перед делегированием проверь facilities(workspace_id,role,profile,read_only) для исполнителя отдельно от себя. Сверь схему и отклик MCP/REST, включая ошибки элементов. В requiredMcp укажи точный инструмент и expect. Для сервера проекта проверь профиль там. Для отложенного подключения — mcp_enable, для шлюза — mcp_search → mcp_describe → mcp_call. Допуск запрашивай лишь при отсутствии разрешённого маршрута.';
 const REUSE = 'Уточнения направляй прежнему владельцу через send_message после plan_status и worker_inspect. Проверь квитанцию. Критерии меняет revise_plan.';
 const TEAM = 'Сверь inspect_context.team и contracts. Факты соседей: worktree_peers(scope="team",session_id). Передавай совместимость и доказательства через send_message(contract_proposal) координатору, он подтверждает contract_confirmation. Для чтения — read_request с ID и plan_revision. Порядок работ решай через ask(answer_authority:"coordination") и answer_question с ID, ходом и ревизией. Это не меняет прав.';
@@ -90,7 +90,8 @@ export function buildAgentInstructions(s, ctx) {
     ctx.assess ? ASSESS : ctx.route.assessmentPending && 'Оцени объём через assess_work с finding.', scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
-    'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Подтверди проект и его зону через workspace_list и inspect_context(workspace_id). Для одной правки хватит одного исполнителя. В папке без Git связывай записи последовательными зависимостями. Узлы запускает submit_plan, действующий план меняет revise_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
+    'Для простого вопроса ответь сам. Пути проектов узнай через workspace_list. Работай с доступными в этом запуске инструментами. Для правок в проектах используй назначенных исполнителей. Узлы запускает submit_plan, действующий план меняет revise_plan. Сверь результаты с поручением.',
+    'По нескольким задачам сначала получи краткий список. Читай только нужные поля и вложения. Большие файлы сохраняй на диск, если инструмент это позволяет. Не выводи Base64, полные журналы сборки и повторные копии файлов в чат. Заверши доступные шаги, даже если одна проверка недоступна.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
     preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');

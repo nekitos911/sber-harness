@@ -3,6 +3,47 @@ import type { Message } from '../types'
 export type QuestionPart = Pick<NonNullable<Message['question']>, 'text' | 'options' | 'multiSelect'> & { header?: string }
 export interface QuestionAnswer { text: string; selected: string[] }
 export interface QuestionDraft { step: number; answers: QuestionAnswer[] }
+type Question = NonNullable<Message['question']>
+interface QuestionLayout { parts: QuestionPart[]; introduction?: string; numbered?: boolean }
+
+/** Some optional asks carry a list in the prompt instead of structured parts.
+ * Keep the original question intact and prefer a single field for ambiguous lists. */
+export function questionLayout(q: Question, saved?: QuestionDraft | null): QuestionLayout {
+  if (q.parts?.length) return { parts: q.parts }
+  const single = { parts: [q] }
+  if (q.source !== 'harness' || !q.optional || q.options.length || q.multiSelect || q.authority || q.deferredUser ||
+      'attemptId' in q || 'revision' in q || saved?.answers?.length === 1 || (q.answered && !q.answer)) return single
+
+  // An explicit question list can mention service paths and filenames. Code
+  // fences and quoted lists never create steps, even under a question heading.
+  const first = q.text.search(/^ {0,3}1[.)][ \t]+/m)
+  if (first < 0 || /^(?:\s*>|\s*\x60{3}|\s*~{3})/m.test(q.text)) return single
+  const announced = /(?:вопросы|уточнения|\bquestions\b)/iu.test(q.text.slice(0, first))
+  if (!announced && /[\x60~|$@<>=\[\]{}\\/]|\w\.\w|\w\(|\(\d+\)|(?:^|\s)--\S/u.test(q.text)) return single
+  const intro: string[] = []
+  const groups: string[][] = []
+  for (const line of q.text.split(/\r\n?|\n/)) {
+    if (/^(?: {4}|\t)/.test(line)) return single
+    const item = /^ {0,3}(\d+)[.)][ \t]+(.+)/.exec(line)
+    if (!item) {
+      if (/^\s*(?:\d+[.)]|[-+*#])/.test(line) || line.includes('?')) return single
+      const paragraph = groups.at(-1) ?? intro
+      paragraph.push(line)
+      continue
+    }
+    const prompt = item[2].trim()
+    const prose = prompt.replace(/\x60[^\x60]+\x60/g, '…').replace(/\*\*/g, '')
+    if (item[1] !== String(groups.length + 1) || !/^[«“"']?\p{L}[^?]*\?(?:\s|$)/u.test(prose) ||
+        /^[a-z][\w.-]*(?:\s+[\w.-]+)+\?$/.test(prose) || /[\x60|{}]|\]\(|https?:\/\//i.test(prose)) return single
+    groups.push([prompt])
+  }
+  const introduction = intro.join('\n').trim()
+  if (groups.length < 2 || /(?:вариант|выберите|альтернатив|\b(?:options?|choose)\b)/iu.test(introduction)) return single
+  const parts = groups.map(lines => ({ text: lines.join('\n').trim(), options: [] }))
+  // A legacy free-form reply belongs to the whole ask, not to the first numbered prompt.
+  if (q.answer && !readQuestionAnswers(parts, q.answer)) return single
+  return { parts, introduction, numbered: true }
+}
 
 export function questionAddress(m: Message) {
   const { originSessionId, originQuestionId, originTurn } = m.question ?? {}

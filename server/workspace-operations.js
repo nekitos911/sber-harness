@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { samePath } from './workspace-paths.js';
+import { insidePath, samePath } from './workspace-paths.js';
 import { git } from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { runCheck } from './checks.js';
@@ -220,6 +220,16 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const attempt = workspaceAttempt(actor);
     const action = args.action;
     const input = action === 'list' && args.path === '.' ? '' : args.path;
+    const projects = zone === 'workspace' && context.readableProjects;
+    const canRead = (file, listing) => !insidePath(store.dataDir, file) &&
+      projects.some(dir => insidePath(dir, file) || listing && insidePath(file, dir));
+    if (projects) {
+      if (!['list', 'stat', 'read', 'search'].includes(action)) {
+        fail(403, 'Для результатов используйте zone="temp". Сборки запускайте из соответствующего проекта через run_shell_command.');
+      }
+      const target = path.join(root, ...pathParts(input));
+      if (!canRead(target, action === 'list')) fail(403, 'Выберите зарегистрированный проект через workspace_list.');
+    }
     const entry = () => locate(root, input);
     const plain = context.plainWorkspace;
     const plainRootId = context.plainRootId ?? actor.plainRootId;
@@ -313,6 +323,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
           const next = dir.readSync();
           if (!next) break;
           if (next.isSymbolicLink() || deniedName.test(next.name)) continue;
+          if (projects && !canRead(path.join(item.abs, next.name), next.isDirectory())) continue;
           if (scopedPlain) {
             const rel = item.relative ? item.relative + '/' + next.name : next.name;
             if (isPlainExcluded(rel, context.excludeFromCommit)) continue;

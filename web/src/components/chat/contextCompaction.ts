@@ -58,7 +58,7 @@ function errorIdentity(message: Message) {
   return { heading: heading.replace(queueOutcome, ''), details: details || message.runInfo ? JSON.stringify([details, message.runInfo]) : '' }
 }
 
-export type ContextCommandResult = { before: number; after: number } | 'no-report' | 'completed'
+export type ContextCommandResult = { before: number; after: number; model?: string } | 'no-report' | 'completed'
 type QuietCompaction = { request: Message; hasOutcome: boolean; errors: Message[]; repeats: Map<string, Message>; result?: ContextCommandResult }
 
 function groupRepeatedErrors(turn: QuietCompaction) {
@@ -84,6 +84,47 @@ function plainMessage(m: Message) {
   return !m.imported && !m.reply && !m.answerTo && !m.command && !m.deliveryVia && !m.agentMessage && !m.outgoingMessage
     && !m.teamIntent && !m.planTasks?.length && !m.tool && !m.question && !m.permission && !m.action && !m.link
     && !m.options?.length && (!m.errorCode || m.kind === 'error') && (m.displayText == null || m.displayText === m.text)
+}
+
+/** Only complete provider paragraphs count. A preview omits them, the transcript keeps the first copy in place. */
+export function compactionView(m: Message, seen?: Set<string>) {
+  if ((m.kind !== 'assistant' && m.kind !== 'system') || !m.text.includes('IMPORTANT: This conversation') ||
+      (m.from && m.from !== 'harness') || !plainMessage(m)) return null
+  const first = (event: NonNullable<ReturnType<typeof readContextCompaction>>) => {
+    if (!seen) return false
+    if (!m.sessionId || !Number.isSafeInteger(m.turn) || m.turn < 1) return true
+    const key = JSON.stringify([m.sessionId, m.turn, event.model, event.before, event.after])
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  }
+  return compactionText(m.text, first)
+}
+
+export function compactionText(raw: string, first: (event: NonNullable<ReturnType<typeof readContextCompaction>>) => boolean = () => true) {
+  const source = raw.replace(/^(?:\r?\n)+/, '')
+  const standalone = readContextCompaction(source.trimEnd())
+  if (standalone) return { notice: first(standalone) ? standalone : null, text: '' }
+  // Keep the original Markdown and line endings, including examples inside fenced code.
+  let fence = ''
+  let found = false
+  const text = source.split(/((?:\r?\n){2,})/).map(paragraph => {
+    const event = !fence && readContextCompaction(paragraph.trimEnd())
+    if (event) {
+      found = true
+      return first(event) ? paragraph : ''
+    }
+    for (const match of paragraph.matchAll(/^ {0,3}(\x60{3,}|~{3,})/gm)) {
+      if (!fence) fence = match[1]
+      else if (match[1].startsWith(fence)) fence = ''
+    }
+    return paragraph
+  }).join('')
+  return found ? { notice: null, text: text === source ? raw : text } : null
+}
+
+export function previewAnswer(m: Message) {
+  return compactionView(m)?.text.trim() ?? m.displayText ?? m.text
 }
 
 function commandResult(output: Message[], detail: boolean): ContextCommandResult | undefined {

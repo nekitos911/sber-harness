@@ -3,7 +3,7 @@ import type { ChatMode } from './ToolSteps'
 import { toPerson } from '../../lib/toolcall.ts'
 import { chatDiff } from '../../lib/chatDiff.ts'
 import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
-import { compactionModelNote, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
+import { compactionView, compactionModelNote, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
@@ -34,14 +34,28 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     approvals.add(m.turn + ':id:' + m.tool.id)
     approvals.add(m.turn + ':name:' + m.tool.name)
   }
-  const list = messages.filter(m => {
+  const notices = new Map<Message, ContextCommandResult>()
+  const seenNotices = new Set<string>()
+  const list: Message[] = []
+  for (const m of messages) {
+    const view = mode !== 'diagnostic' && compactionView(m, seenNotices)
+    if (view) {
+      if (view.notice) {
+        notices.set(m, view.notice)
+        list.push(m)
+      } else if (view.text.trim()) {
+        // A provider-tagged paragraph with a real answer must survive the routine-note filter.
+        list.push(view.text === m.text && !m.systemInfo ? m : { ...m, text: view.text, systemInfo: undefined })
+      }
+      continue
+    }
     if (m.kind === 'system' && m.systemInfo === 'auto-permission' && !m.action && !m.link && !m.options?.length) {
       const key = m.autoPermissionToolId ? 'id:' + m.autoPermissionToolId : 'name:' + /^Разрешено автоматически: (\S+)/.exec(m.text)?.[1]
-      if (approvals.has(m.turn + ':' + key)) return false
+      if (approvals.has(m.turn + ':' + key)) continue
     }
-    return (mode !== 'normal' || !routineNote(m)) &&
-      (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)
-  })
+    if ((mode !== 'normal' || !routineNote(m)) &&
+      (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)) list.push(m)
+  }
   const out: Item[] = []
   const turns = new Map<number, Message[]>()
   for (const message of list) {
@@ -77,9 +91,12 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     if (mode === 'diagnostic' && !compact && m.kind !== 'user' && prev?.kind === 'user' && prev.deliveryVia !== 'mcp' && prev.turn === m.turn) {
       out.push(...head(list, i - 1, runningTurn, lastActivity))
     }
-    if (routineNote(m)) {
+    const notice = notices.get(m)
+    if (notice) {
+      out.push({ kind: 'compacted', key: `compacted-${m.id}`, id: m.id, result: notice })
+    } else if (routineNote(m)) {
       const first = i
-      while (i + 1 < list.length && list[i + 1].turn === m.turn && routineNote(list[i + 1])) i++
+      while (i + 1 < list.length && list[i + 1].turn === m.turn && !notices.has(list[i + 1]) && routineNote(list[i + 1])) i++
       out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
     } else if (isGroupable(m)) {
       // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.

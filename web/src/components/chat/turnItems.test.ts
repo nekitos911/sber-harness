@@ -54,6 +54,45 @@ test('auto permissions do not split adjacent calls, hide errors or repeat their 
 const request: Message = { id: 'cmd', kind: 'user', from: 'user', text: '/compress', at: 1, turn: 3, sessionId: 'demo', tool: null }
 const output: Message = { ...request, id: 'result', kind: 'assistant', from: null, text: 'Compressing context...Context compressed (~64224 -> ~207).' }
 
+const auto = { ...output, id: 'auto', text: 'IMPORTANT: This conversation approached the input token limit for Example-1. A compressed context will be sent for future messages (compressed from: 45000 to 12000 tokens).' }
+
+test('automatic compaction keeps the original position, identity and replies across a hidden optional answer', () => {
+  const first = { ...request, id: 'first', turn: 1, text: 'Первый запрос' }
+  const reply = { ...output, id: 'first-reply', turn: 1, text: 'Первый ответ' }
+  const hidden = { ...request, id: 'hidden', text: 'Ответ на вопрос', answerTo: 'q' }
+  const provider = { ...auto, id: 'provider', kind: 'system', systemInfo: 'provider' } as Message
+  const after = { ...output, id: 'next', text: 'Результат проверки' }
+  const list = [first, reply, hidden, provider, auto, after]
+  for (const mode of ['normal', 'detailed'] as const) {
+    const items = buildItems(list, 3, null, 0, undefined, undefined, mode)
+    assert.deepEqual(items.map(i => i.kind === 'msg' ? i.m.id : i.kind), ['first', 'first-reply', 'compacted', 'next'])
+    assert.deepEqual(items[2], { kind: 'compacted', id: 'provider', key: 'compacted-provider',
+      result: { model: 'Example-1', before: 45000, after: 12000 } })
+  }
+  const diagnostic = buildItems(list, null, null, 0, undefined, undefined, 'diagnostic')
+  assert.ok(diagnostic.some(i => i.kind === 'msg' && i.m === auto))
+  assert.ok(diagnostic.some(i => i.kind === 'technical' && i.msgs.includes(provider)))
+  assert.ok(!diagnostic.some(i => i.kind === 'msg' && i.m === hidden))
+})
+
+test('different reports and other turns stay distinct, even on a partial page', () => {
+  const next = { ...auto, id: 'next', turn: 4 }
+  const changed = { ...auto, id: 'changed', text: auto.text.replace('12000', '10000') }
+  const mixed = { ...output, id: 'reply', text: auto.text + '\n\nТекст ответа' }
+  const items = buildItems([auto, changed, mixed, next], null, null)
+  assert.deepEqual(items.flatMap(i => i.kind === 'compacted' ? [i.id] : []), ['auto', 'changed', 'next'])
+  assert.ok(items.some(i => i.kind === 'msg' && i.m.id === mixed.id && i.m.text.trim() === 'Текст ответа'))
+  assert.ok(mixed.text.startsWith('IMPORTANT:'), 'diagnostic source stays intact')
+  const embeddedFirst = buildItems([mixed, auto], null, null)
+  assert.equal(embeddedFirst.length, 1)
+  assert.ok(embeddedFirst[0].kind === 'msg' && embeddedFirst[0].m === mixed)
+  const tagged = { ...mixed, kind: 'system', systemInfo: 'provider' } as Message
+  const provider = buildItems([tagged, auto], null, null)
+  assert.equal(provider.length, 1)
+  assert.ok(provider[0].kind === 'msg' && provider[0].m.text === mixed.text)
+  assert.equal(tagged.systemInfo, 'provider')
+})
+
 test('a finished compression replaces both chat bubbles, preserving the original in diagnostic mode', () => {
   const pair = [request, output]
   assert.deepEqual(buildItems(pair, null, null), [

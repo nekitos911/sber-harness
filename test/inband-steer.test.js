@@ -53,6 +53,138 @@ async function fixture(t, transport, { atRoot = false, launcher = 'mock' } = {})
   return { h, chat, route, send, messages, receipt, records, gate, tool, restart };
 }
 
+async function optionalQuestion(f, text) {
+  const q = await f.h.api('POST', '/api/agent/ask', { question: text, blocking: false }, { 'x-harness-session': f.chat.id });
+  assert.equal(q.status, 200);
+  const { questionId, expectedTurn } = q.body;
+  const answer = value => f.h.api('POST', f.route + '/answer', {
+    questionId, expectedTurn, ...(value == null ? { skip: true } : { answer: value }),
+  });
+  const current = async () => (await f.messages()).find(m => m.id === questionId)?.question;
+  return { questionId, expectedTurn, answer, current };
+}
+
+for (const transport of ['acp', 'headless']) test(transport + ' передаёт два ответа в текущем ходе по порядку, без повторного запуска', async t => {
+  const f = await fixture(t, transport);
+  await f.send('#steer-flow', 'optional-start');
+  await f.tool('first');
+  const first = await optionalQuestion(f, 'Куда сохранить?');
+  const second = await optionalQuestion(f, 'Что проверять?');
+  assert.equal((await first.answer('В каталог отчётов')).status, 200);
+  assert.equal((await first.answer('В каталог отчётов')).status, 200);
+  assert.equal((await second.answer('Только YAML')).status, 200);
+  const session = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  assert.deepEqual((await session()).queue.map(item => item.answerTo), [first.questionId, second.questionId]);
+  assert.equal((await first.current()).answerDelivery, 'queued');
+  f.gate('first.open');
+  const reply = await waitFor(() => f.records('mcp')[0]);
+  const addressed = JSON.parse(reply.content[1].text.split('\n').at(-1)).messages;
+  assert.deepEqual(addressed.map(m => [m.role, m.answerTo, m.text]), [
+    ['user', first.questionId, 'В каталог отчётов'], ['user', second.questionId, 'Только YAML'],
+  ]);
+  assert.equal((await first.current()).answerDelivery, 'dispatching');
+  f.gate('first.publish');
+  await f.tool('second');
+  assert.equal((await first.current()).answerDelivery, 'completed');
+  assert.equal((await second.current()).answerDelivery, 'completed');
+  assert.equal((await session()).queue.length, 0);
+  assert.equal((await session()).turnCount, 1);
+  f.gate('second.open');
+  f.gate('second.publish');
+  await waitFor(async () => (await f.receipt('optional-start')).state === 'completed');
+  assert.deepEqual(f.records('operations'), ['A', 'В каталог отчётов', 'Только YAML', 'B', 'C']);
+  assert.equal(f.records('prompts').length, 1);
+  assert.deepEqual((await f.messages()).filter(m => m.answerTo).map(m => m.answerTo), [first.questionId, second.questionId]);
+});
+
+test('если нет ответа Harness, ответ на вопрос ждёт завершения команды и передаётся один раз', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-shell', 'optional-shell');
+  await f.tool('shell');
+  const q = await optionalQuestion(f, 'Куда сохранить?');
+  await q.answer('Рядом с проектом');
+  assert.equal((await q.current()).answerDelivery, 'queued');
+  f.gate('shell.finish');
+  f.gate('shell.end');
+  await waitFor(async () => (await q.current()).answerDelivery === 'completed');
+  assert.deepEqual(f.records('operations'), ['shell effect']);
+  assert.equal(f.records('prompts').length, 2);
+  assert.ok(f.records('prompts')[1].includes(q.questionId));
+  assert.equal((await f.messages()).filter(m => m.answerTo === q.questionId).length, 1);
+});
+
+test('короткий ответ не обгоняет предыдущий, который не поместился в текущий ход', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-flow', 'large-answer');
+  await f.tool('first');
+  const a = await optionalQuestion(f, 'Условия?');
+  const b = await optionalQuestion(f, 'Дополнения?');
+  const large = 'Пункт. '.repeat(750);
+  assert.equal((await a.answer(large)).status, 200);
+  assert.equal((await b.answer('Уточнение к условиям')).status, 200);
+  for (const file of ['first.open', 'first.publish', 'second.open', 'second.publish']) f.gate(file);
+  await waitFor(async () => (await a.current()).answerDelivery === 'completed' && (await b.current()).answerDelivery === 'completed');
+  assert.deepEqual(f.records('operations'), ['A', 'B', 'C']);
+  const prompts = f.records('prompts').join('\n');
+  assert.ok(prompts.includes(large.trim()) && prompts.indexOf(a.questionId) < prompts.indexOf(b.questionId));
+  assert.deepEqual((await f.messages()).filter(m => m.answerTo).map(m => m.answerTo), [a.questionId, b.questionId]);
+});
+
+test('следующий необязательный ask может передать ответ на предыдущий вопрос без повтора', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#next-question', 'ask-next');
+  await f.tool('next');
+  const q = await optionalQuestion(f, 'Где хранить итог?');
+  await q.answer('В отчётах');
+  f.gate('next.open');
+  f.gate('next.publish');
+  await waitFor(async () => (await f.receipt('ask-next')).state === 'completed');
+  assert.deepEqual(f.records('operations'), [
+    { role: 'user', answerTo: q.questionId, expectedTurn: q.expectedTurn, text: 'В отчётах' },
+  ]);
+  assert.equal(f.records('prompts').length, 1);
+  assert.equal((await q.current()).answerDelivery, 'completed');
+  const next = (await f.messages()).find(m => m.question?.text === 'Логи приложить?');
+  assert.ok(next && !next.question.answered);
+});
+
+test('неподтверждённое эхо ответа на вопрос не посылается снова', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-flow', 'lost-answer');
+  await f.tool('first');
+  const q = await optionalQuestion(f, 'Нужны подробности?');
+  await q.answer('Да');
+  for (const file of ['first.drop', 'first.open', 'first.publish', 'second.open', 'second.publish']) f.gate(file);
+  await waitFor(async () => (await f.receipt('lost-answer')).state === 'completed');
+  assert.equal((await q.current()).answerDelivery, 'unknown_delivery');
+  assert.equal(f.records('prompts').length, 1);
+  assert.equal(f.records('mcp').filter(reply => reply.content.length > 1).length, 1);
+  assert.equal((await f.messages()).filter(m => m.answerTo === q.questionId).length, 1);
+});
+
+test('обычный координатор читает зарегистрированный проект через workspace_ops только при полном доступе', async t => {
+  const f = await fixture(t, 'acp', { atRoot: true, launcher: 'gigacode' });
+  const call = (action, path, extra) => f.h.api('POST', '/api/agent/workspace_ops', { action, path, ...extra },
+    { 'x-harness-session': f.chat.id });
+  const select = mode => f.h.api('PATCH', f.route, { approvalMode: mode });
+  assert.equal((await select('auto')).status, 200);
+  fs.writeFileSync(path.join(f.chat.cwd, 'repo', 'contract.txt'), 'demo');
+  await f.send('Собери контракты сервисов #steer-files', 'root-read');
+  await f.tool('first');
+  const listing = await call('list', '.');
+  assert.equal(listing.status, 200, JSON.stringify(listing.body));
+  assert.deepEqual(listing.body.entries.map(x => x.name), ['repo']);
+  assert.equal((await call('read', 'repo/contract.txt')).body.content, 'demo');
+  assert.equal((await call('read', 'repo/.git/config')).status, 403);
+  assert.equal((await call('read', 'profiles/Explore.md')).status, 403);
+  assert.equal((await call('write', 'repo/contract.txt', { text: 'modified' })).status, 403);
+  assert.equal(fs.readFileSync(path.join(f.chat.cwd, 'repo', 'contract.txt'), 'utf8'), 'demo');
+  assert.equal((await select('default')).status, 200);
+  assert.equal((await call('read', 'repo/contract.txt')).status, 403);
+  for (const file of ['first.open', 'first.publish', 'second.open', 'second.publish']) f.gate(file);
+  await waitFor(async () => (await f.receipt('root-read')).state === 'completed');
+});
+
 test('lost advice echo stays unconfirmed and the next MCP reply does not repeat it', async t => {
   const f = await fixture(t, 'headless');
   f.gate('advice.drop');

@@ -23,7 +23,7 @@ import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaMissingToolName, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaMissingToolName, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootShellAllowed, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -536,6 +536,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function teamMessageFields(s, item, turn) {
+    if (item.from === 'user' && item.answerTo) return { answerTo: item.answerTo };
     if (item.from === 'user' && item.reply) return { reply: item.reply };
     if (item.from === 'harness' && item.planTasks) return { planTasks: item.planTasks };
     if (!item.from || item.from === 'user' || item.from === 'harness') return {};
@@ -781,6 +782,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return false;
   }
 
+  function canRunRootCommand(s, profile) {
+    if (!profile || profile.enabled === false || planning() || !rootShellAllowed(s, profile)) return false;
+    const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
+    const run = db.workRuns?.[s.routingId];
+    return !!root && samePath(root.path, s.cwd) && run?.owner === s.id && run.rootId === root.id &&
+      run.state === 'ready' && !run.planId && run.executionMode !== 'plan' && chatAccess(s).trusted;
+  }
+
   function turnCtx(s, agentCfg, prompt, selection = modelSelection(s, agentCfg), accessPolicy) {
     const baseConfig = sandboxed(s, agentCfg, accessPolicy);
     const cfg = documentationOnly(s) || s.readOnly ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
@@ -796,6 +805,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const access = resolveMcpAccess(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s });
     const r = runtime(s.id);
     const turn = r.turn;
+    const rootShell = fence && !r.recoveringAcp && !r.compressing && canRunRootCommand(s, cfg);
     if (r.cur) r.cur.nativeMcpRoutes = hooks.nativeMcpRoutes?.(s, access);
     // The lead's filesystem is read-only. Its own enabled MCP servers still use
     // the requested approval mode. Both the launch and the live policy must agree.
@@ -821,6 +831,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return {
       prompt,
       externalMcpPermission,
+      rootShell,
+      rootShellAllowed: () => {
+        const current = find(s.id);
+        return rootShell && r.turn === turn && r.running && !r.closedEarly && !r.stopRequested && !r.recoveringAcp &&
+          !r.compressing && !!current && current.agent === s.agent && current.cwd === s.cwd &&
+          current.routingId === s.routingId && current.workspaceId === s.workspaceId &&
+          canRunRootCommand(current, config.agents[current.agent]);
+      },
       session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
       autonomy: () => autonomy(find(s.id) ?? s),
       workspaceToolAllowed: (name) => hooks.workspaceToolAllowed?.(find(s.id), name) === true,
@@ -2724,14 +2742,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) &&
     (!workspaceFenced(s) || (routedCoordinator(s) && s.atRoot && s.workRoute?.state === 'ready'));
   function prepareInTurn(s, r, item) {
-    const { text } = item;
+    const text = item.liveAnswer?.text ?? item.text;
     if (item.displayText || item.executionText || !r.running || r.selfTurn || r.closedEarly ||
         r.stopRequested || r.compressing || r.recoveringAcp || s.acpRecovery || s.interrupted ||
         s.startBlocked === 'reconciliation' || /data:(?:image|audio|video)\//i.test(text) ||
         Buffer.byteLength(JSON.stringify(text)) > STEER_REPLY_BYTES ||
         (item.from === 'user' && (s.investigationOnly ? authorizesInvestigationEdit(text) : investigationRequest(text)))) return;
     if (/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) || text.includes(attachmentsDir(s.id))) {
-      if (!r.sentDir || item.from !== 'user' || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
+      if (!r.sentDir || item.from !== 'user' || item.answerTo || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
       try {
         const sent = sentAttachmentText(runDir(s.id), text);
         if (!sent || sent.includes(attachmentsDir(s.id)) || Buffer.byteLength(JSON.stringify(sent)) > STEER_REPLY_BYTES) return;
@@ -2804,9 +2822,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (calls.length !== 1 || r.cur.guard?.flight?.id === calls[0].tool.id) return null;
     let remaining = STEER_REPLY_BYTES;
     const items = [];
+    let earlierAnswerWaiting = false;
     for (const item of s.queue) {
+      // A long reply or a change of mode has to wait for the next turn.
+      // Keep later answers behind it without blocking an explicit interrupt.
+      if (item.answerTo && item.inBandTurn !== r.turn) earlierAnswerWaiting = true;
+      if (earlierAnswerWaiting && item.answerTo) continue;
       if (item.inBandTurn !== r.turn || (target && item !== target)) continue;
-      const bytes = Buffer.byteLength(JSON.stringify(item.reply ? steerInput(item) : item.steerText ?? item.text));
+      // Blocking asks have their own answer channel. An optional ask may
+      // return an earlier addressed decision along with its own question ID.
+      if (tool === 'ask' && (input?.blocking !== false || !item.liveAnswer)) continue;
+      const bytes = Buffer.byteLength(JSON.stringify(item.reply || item.liveAnswer ? steerInput(item) : item.steerText ?? item.text));
       if (bytes > remaining) break;
       if (item.steerText) {
         try {
@@ -2867,6 +2893,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         // Keep the reservation fenced even when disk I/O fails. The journal must never replay it.
         for (const item of flight.items) {
           if (item.clientMessageId) deliveryRecords(s.id)[deliveryKey(item.clientMessageId)].state = 'dispatching';
+          if (item.answerTo) setAnswerDelivery(s.id, item.answerTo, 'dispatching');
         }
         return false;
       }
@@ -2966,11 +2993,29 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
+  // Closing the form records a decision. A separate receipt says when the
+  // source agent actually received it. The parent's mirror follows the source.
+  function setAnswerDelivery(sid, questionId, state) {
+    const s = find(sid);
+    if (!s) return;
+    const original = store.messages(sid).find(m => m.id === questionId);
+    if (!original?.question?.answered || original.question.answerDelivery === state) return;
+    original.question = { ...original.question, answerDelivery: state };
+    updateMessage(s, original);
+    const parent = s.parentId && find(s.parentId);
+    const mirror = parent && store.messages(parent.id).find(m => m.question?.originQuestionId === questionId &&
+      m.question.originSessionId === sid);
+    if (mirror) {
+      mirror.question = { ...mirror.question, answerDelivery: state };
+      updateMessage(parent, mirror);
+    }
+  }
+
   function settleDeliveryItems(sid, items, state) {
     const records = db.deliveryBySession?.[sid];
-    if (!records) return;
     for (const item of items || []) {
-      if (item.clientMessageId) {
+      if (item.answerTo) setAnswerDelivery(sid, item.answerTo, state);
+      if (records && item.clientMessageId) {
         const receipt = records[deliveryKey(item.clientMessageId)];
         if (receipt && receipt.state !== 'cancelled' && receipt.state !== 'completed') receipt.state = state;
       }
@@ -3226,9 +3271,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const routedRun = request && db.workRuns?.[s.routingId];
       const reassess = routedRun && s.workAssessment && request.requestText && !s.orchestrationPlan && smartEnabled(config, 'context') &&
         s.workAssessment.turn !== r.turn && routedRun.strategy !== 'direct' && !s.openQuestionCount;
-      if (routedRun?.owner === s.id && routedRun.state === 'ready' && (reassess || routedRun.preference !== config.orchestration?.strategy)) {
+      const requestedMode = s.delegatedApprovalMode ?? s.approvalMode;
+      const changedPlanMode = routedRun && !s.orchestrationPlan &&
+        (routedRun.executionMode === 'plan') !== (planning() || requestedMode === 'plan');
+      if (routedRun?.owner === s.id && routedRun.state === 'ready' && (reassess || changedPlanMode || routedRun.preference !== config.orchestration?.strategy)) {
         const decision = executionChoice(request.requestText ?? request.displayText ?? request.text, { preference: config.orchestration?.strategy,
-          approvalMode: s.delegatedApprovalMode ?? s.approvalMode, simple: routedRun.strategy === 'direct', investigating: s.investigationOnly,
+          approvalMode: requestedMode, simple: routedRun.strategy === 'direct', investigating: s.investigationOnly,
           workspaceCount: routedRun.workspaceIds.length, targetCount: routedRun.targets?.length ?? s.orchestrationPlan?.nodes.length });
         if (reassess) delete routedRun.assessment;
         decision.assessmentPending &&= !routedRun.assessment && !s.orchestrationPlan;
@@ -3405,6 +3453,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access);
+      if (ctx.rootShell) r.cur.rootShellAllowed = ctx.rootShellAllowed;
       if (r.sentDir && routedCoordinator(s)) ctx.sentReadRoot = input =>
         r.running && r.sentDir && !r.stopRequested && !r.recoveringAcp && find(s.id) === s && acceptsChatFiles(s)
           ? sentReadRoot(runDir(s.id), r.sentFiles, input) : null;
@@ -3412,7 +3461,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const areas = workspaceAreas(store.dataDir, s);
         ctx.workspaceRuntime = areas.runtime;
         if (!r.recoveringAcp && !r.compressing) {
-          prompt += `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.`;
+          const instructions = ctx.rootShell
+            ? 'В workspace_ops доступны чтение зарегистрированных проектов по относительному пути и собственная область zone="temp" для записи и keep. Точные пути проектов узнай через workspace_list.'
+            : s.atRoot
+            ? 'В общей папке workspace_ops работает с zone="temp". Для результатов используй write и keep. Папки проектов определяй по workspace_list.'
+            : 'Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.';
+          prompt += `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. ${instructions}`;
+          if (ctx.rootShell) prompt += ' В этом чате доступен run_shell_command. Для запрошенной сборки и проверок используй его из каталога соответствующего проекта. Сам проверь наличие нужных программ и проектных обёрток. Учитывай запреты пользователя на изменение исходников, не запускай повторно уже выполненные действия.';
           ctx.prompt = prompt;
         }
       }
@@ -3424,7 +3479,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const acpRevision = isAcp && JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd,
         turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!turnSession.investigationOnly, !!ctx.acpRecovery,
-        ctx.session.workspaceAuto, ctx.workspaceRuntime, access, ctx.agentCfg.settings?.disableAllHooks]);
+        ctx.session.workspaceAuto, !!ctx.rootShell, ctx.workspaceRuntime, access, ctx.agentCfg.settings?.disableAllHooks]);
       beginMcpAttempt(s, agentCfg.transport);
       ctx.harnessMcp.env = harnessEnv(s);
       // the session keeps its chosen mode; the UI shows what the CLI really got (e.g. auto -> auto-edit)
@@ -3432,6 +3487,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // «Как запущен агент»: what this turn really ran with, on its user message
       const runInfo = {
         cliMode: s.effectiveApprovalMode, sandbox: ctx.agentCfg.autoSandbox || null, allowedTools: launcher.allowed?.(ctx) ?? [],
+        ...(routedCoordinator(s) && { rootShell: !!ctx.rootShell }),
         model: ctx.session.model || null, transport: agentCfg.transport || 'headless', includeDirs: s.includeDirs || [],
       };
       const carrier = userMsgs.at(-1) || store.messages(s.id).findLast((m) => m.kind === 'user');
@@ -4780,6 +4836,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return applyWorkerMcp(s);
     },
     hooks,
+    rootShellAllowed: s => rt.get(s.id)?.cur?.rootShellAllowed?.() === true,
     find,
     get,
     continuityId,
@@ -5346,13 +5403,14 @@ ${note.trim()}` : text });
       if (s.acpRecovery && !optional && !hooks.planRecoveryOwner?.(s)) fail(409, 'Ход прервался, проверьте состояние восстановления');
       const r = runtime(sid);
       const sameTurn = !optional && msg.question.source === 'harness' && hooks.takeAnswer?.(s, { questionId, text: answer, agentMessage });
-      msg.question = { ...msg.question, answered: true, answer, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: Date.now(),
+      const answerDelivery = sameTurn ? 'completed' : 'queued';
+      msg.question = { ...msg.question, answered: true, answer, answerDelivery, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: Date.now(),
         ...(agentMessage ? { agentMessage } : {}), ...(decision ? { decision } : {}) };
       updateMessage(s, msg);
       const parent = s.parentId && find(s.parentId);
       const mirror = parent && store.messages(parent.id).find((m) => m.question?.originQuestionId === questionId);
       if (mirror) {
-        mirror.question = { ...mirror.question, answered: true, answer, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: msg.question.answeredAt };
+        mirror.question = { ...mirror.question, answered: true, answer, answerDelivery, ...(skip ? { resolved: 'skipped' } : {}), answeredBy: from, answeredAt: msg.question.answeredAt };
         updateMessage(parent, mirror);
         refreshWaiting(parent);
       }
@@ -5363,8 +5421,19 @@ ${note.trim()}` : text });
         const text = skip ? `[harness] Вопрос «${msg.question.text}» пропущен. questionId=${questionId}, turn=${expectedTurn}`
           : optional ? `[harness] Ответ на необязательный вопрос «${msg.question.text}». questionId=${questionId}, turn=${expectedTurn}\n${answer}`
             : `[harness] Ответ на вопрос «${msg.question.text}»:\n${answer}${decision ? `\nПроверено в плане ${decision.planId}, ревизия ${decision.revision}, вопрос ${questionId}.` : ''}`;
-        s.queue.unshift({ id: newId('q'), from, text: agentMessage && !skip ? answer : text, at: Date.now(), answerTo: questionId,
-          ...(agentMessage ? { agentMessage, executionText: text } : {}) });
+        const item = { id: newId('q'), from, text: agentMessage && !skip ? answer : text, at: Date.now(), answerTo: questionId,
+          ...(agentMessage ? { agentMessage, executionText: text } : {}) };
+        if (optional && from === 'user' && msg.question.source === 'harness' && !s.plan && !s.stopping &&
+            !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) && !s.startBlocked && !s.acpRecovery && !r.stopRequested) {
+          // Keep the full addressed fallback for the next turn. The current
+          // provider already has the question, so send just its ID and reply.
+          item.liveAnswer = { expectedTurn, text: answer ?? 'Вопрос пропущен.', ...(skip && { skipped: true }) };
+          prepareInTurn(s, r, item);
+          if (!item.inBandTurn) delete item.liveAnswer;
+        }
+        let at = s.queue[0]?.recoveryReadOnly ? 1 : 0;
+        if (optional) while (s.queue[at]?.answerTo) at++;
+        s.queue.splice(at, 0, item);
         s.queued = s.queue.length;
         endHeldQuestion(s, questionId);
       }
@@ -5697,6 +5766,10 @@ ${note.trim()}` : text });
         s.queue.splice(i, 0, item);
         s.queued = s.queue.length;
         fail(503, 'Отмена пока не сохранена');
+      }
+      if (item.answerTo) {
+        setAnswerDelivery(s.id, item.answerTo, 'cancelled');
+        store.flush();
       }
       return emit(s);
     },

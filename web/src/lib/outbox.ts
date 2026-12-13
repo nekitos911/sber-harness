@@ -5,12 +5,6 @@ import type { Message, MessageReply, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
 
-/** A live correction has a single place in the conversation while it awaits a matching tool response. */
-export function pendingSteer(session: Session, item: NonNullable<Session['queue']>[number]) {
-  return session.status === 'running' && !session.turnClosing && !session.stopping &&
-    item.from === 'user' && !!item.clientMessageId && !item.recorded && !item.agentMessage &&
-    item.inBandTurn != null && item.inBandTurn === session.turnCount
-}
 export type UserMessageIntent = 'info' | 'clarification'
 type State = NonNullable<Message['deliveryState']>
 interface Receipt { id: string; clientMessageId: string; state: State; via?: 'mcp' }
