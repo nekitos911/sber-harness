@@ -9,3 +9,10 @@ test('settings search matches the requested words in labels, help text and techn
   assert.ok(matchesSettingSearch('Процедуры OpenSpec', 'opsx'))
   assert.equal(matchesSettingSearch('Папка проектов', 'MCP timeout'), false)
 })
+
+test('лимиты ресурсов находятся по названию памяти и её сокращениям', () => {
+  for (const q of ['RAM', 'ОЗУ', 'оперативная память', 'бюджет памяти', 'memory']) {
+    assert.ok(matchesSettingSearch('Бюджет памяти Harness', q), q)
+  }
+  assert.equal(matchesSettingSearch('Профиль новых чатов', 'память'), false)
+})

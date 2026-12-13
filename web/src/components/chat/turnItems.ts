@@ -3,7 +3,7 @@ import type { ChatMode } from './ToolSteps'
 import { toPerson } from '../../lib/toolcall.ts'
 import { chatDiff } from '../../lib/chatDiff.ts'
 import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
-import { compactionModelNote, type quietCompactionTurns } from './contextCompaction.ts'
+import { compactionModelNote, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
@@ -14,7 +14,7 @@ export type Item =
   | { kind: 'head'; key: string; start: number; end: number | null }
   | { kind: 'files'; key: string; msgs: Message[] }
   | { kind: 'new'; key: string }
-  | { kind: 'compacted'; key: string }
+  | { kind: 'compacted'; key: string; id: string; result: ContextCommandResult }
 
 const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool) && !toPerson(m.tool)
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
@@ -27,7 +27,7 @@ const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m)
  * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
-export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet: ReturnType<typeof quietCompactionTurns> = new Map(), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
   // ACP can announce permission before or after a call. Older transcripts only recorded its name.
   const approvals = new Set<string>()
   for (const m of messages) if (m.tool?.autoApproved && isGroupable(m)) {
@@ -53,7 +53,17 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
   for (let i = 0; i < list.length; i++) {
     const m = list[i]
-    const compact = quiet.get(m.turn)
+    const compact = mode === 'diagnostic' ? undefined : quiet.get(m.turn)
+    if (compact && mode === 'normal' && m.turn !== runningTurn) {
+      const state = compression?.turn === m.turn ? compression.state : undefined
+      const delivery = compact.request.deliveryState
+      const completed = state === 'completed' || delivery === 'completed'
+      const result = compact.result ?? (!compact.hasOutcome && completed ? 'completed' : null)
+      if (result && (!delivery || delivery === 'completed') && (!state || state === 'completed')) {
+        if (m.id === compact.request.id) out.push({ kind: 'compacted', key: `compacted-${m.id}`, id: m.id, result })
+        continue
+      }
+    }
     if (compact?.repeats.has(m.id)) continue
     if (m.kind === 'system' && compact && compactionModelNote(m)) continue
     if (m.kind === 'user' && m.answerTo) continue
@@ -87,10 +97,6 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m }
       if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)
-      if (compact?.request === m && !compact.hasOutcome && m.turn !== runningTurn
-        && (m.deliveryState === 'completed' || (compression?.turn === m.turn && compression.state === 'completed'))) {
-        out.push({ kind: 'compacted', key: `compacted-${m.id}` })
-      }
     }
     const after = list[i + 1]
     const turnEnds = !after || after.turn !== list[i].turn

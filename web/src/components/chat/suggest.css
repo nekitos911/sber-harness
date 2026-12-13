@@ -3,10 +3,11 @@
   max-width: calc(100vw - 16px);
   overflow: hidden;
 }
-.suggest .listbox {
-  max-height: min(280px, 44vh, var(--list-room, 100vh));
-  scrollbar-gutter: stable;
-}
+.suggest .listbox { scrollbar-gutter: stable; }
+.popover.suggest-tools { max-width: min(960px, calc(100vw - 16px)); }
+.suggest-tools .option-label { white-space: normal; overflow-wrap: anywhere; }
+/* Size the menu from command names, keeping descriptions as single-line previews. */
+.suggest-tools .option-hint { contain: inline-size; }
 .suggest .listbox::-webkit-scrollbar { width: 9px; }
 .suggest .suggest-section {
   margin: 6px 8px 3px;

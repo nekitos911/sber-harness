@@ -253,7 +253,8 @@ function QueueContents({ session, restore }: { session: Session; restore: (body:
           const item = mine ? splitAttachments(pasted?.text ?? q.text) : null
           const preview = pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
           const expanded = attachments === q.id
-          const direct = sendOne && mine && !q.cut && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
+          const selectable = !q.cut || (!running && q.priorityTurn != null)
+          const direct = sendOne && mine && selectable && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
             !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
             !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
           const now = direct || queue.length === 1 && canResume

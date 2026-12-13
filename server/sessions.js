@@ -12,7 +12,8 @@ import { structuredObservation } from './orchestration-evidence.js';
 import os from 'node:os';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import path from 'node:path';
-import { clipboardLabelText } from './clipboard-attachments.js';
+import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
+import { sentAttachmentText, sentDirectory, sentReadRoot } from './chat-inputs.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -2682,14 +2683,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const STEER_REPLY_BYTES = 8000;
   const priorityMessage = item => item.deliveryMode === 'steer' || item.agentMessage?.priority === 'important';
-  function canSendInTurn(s, r, item) {
+  const acceptsChatFiles = s => !s.system && !s.parentId && !s.virtual && !s.plan && !s.acpRecovery &&
+    !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) &&
+    (!workspaceFenced(s) || (routedCoordinator(s) && s.atRoot && s.workRoute?.state === 'ready'));
+  function prepareInTurn(s, r, item) {
     const { text } = item;
-    return !item.displayText && !item.executionText && r.running && !r.selfTurn && !r.closedEarly &&
-      !r.stopRequested && !r.compressing && !r.recoveringAcp && !s.acpRecovery && !s.interrupted &&
-      s.startBlocked !== 'reconciliation' && !/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) &&
-      !text.includes(attachmentsDir(s.id)) && !/data:(?:image|audio|video)\//i.test(text) &&
-      Buffer.byteLength(JSON.stringify(text)) <= STEER_REPLY_BYTES &&
-      (item.from !== 'user' || (s.investigationOnly ? !authorizesInvestigationEdit(text) : !investigationRequest(text)));
+    if (item.displayText || item.executionText || !r.running || r.selfTurn || r.closedEarly ||
+        r.stopRequested || r.compressing || r.recoveringAcp || s.acpRecovery || s.interrupted ||
+        s.startBlocked === 'reconciliation' || /data:(?:image|audio|video)\//i.test(text) ||
+        Buffer.byteLength(JSON.stringify(text)) > STEER_REPLY_BYTES ||
+        (item.from === 'user' && (s.investigationOnly ? authorizesInvestigationEdit(text) : investigationRequest(text)))) return;
+    if (/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) || text.includes(attachmentsDir(s.id))) {
+      if (!r.sentDir || item.from !== 'user' || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
+      try {
+        const sent = sentAttachmentText(runDir(s.id), text);
+        if (!sent || sent.includes(attachmentsDir(s.id)) || Buffer.byteLength(JSON.stringify(sent)) > STEER_REPLY_BYTES) return;
+        item.steerText = sent;
+      } catch { return; }
+    }
+    item.inBandTurn = r.turn;
   }
 
   function writeSteerMessages(s, flight, state) {
@@ -2757,8 +2769,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const items = [];
     for (const item of s.queue) {
       if (item.inBandTurn !== r.turn || (target && item !== target)) continue;
-      const bytes = Buffer.byteLength(JSON.stringify(item.reply ? steerInput(item) : item.text));
+      const bytes = Buffer.byteLength(JSON.stringify(item.reply ? steerInput(item) : item.steerText ?? item.text));
       if (bytes > remaining) break;
+      if (item.steerText) {
+        try {
+          if (!r.sentDir || !acceptsChatFiles(s) ||
+              !sentAttachmentText(runDir(s.id), item.text, { publish: true, expected: item.steerText, published: r.sentFiles })) break;
+        } catch {
+          delete item.inBandTurn;
+          store.save();
+          emit(s);
+          break;
+        }
+      }
       remaining -= bytes;
       items.push(item);
     }
@@ -3112,6 +3135,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.followup = null;
     const beforeTurn = { status: s.status, errorKind: s.errorKind, delegationBlocked: s.delegationBlocked, workerLiveness: s.workerLiveness };
     r.running = true;
+    r.sentDir = null;
     const releaseConnection = isAcp ? acp.reserve(s.id, s.agent) : null;
     r.executionSuspended = null;
     s.delegationBlocked = null;
@@ -3153,6 +3177,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let attemptedModel;
     let preparingRunSettings = false;
     try {
+      // Establish a stable include path before the first await: a second user
+      // message can arrive while the current prompt is still being prepared.
+      if ((isAcp || s.launcherId === 'gigacode') && acceptsChatFiles(s) && !r.recoveringAcp) {
+        r.sentDir = sentDirectory(runDir(s.id));
+        r.sentFiles ??= new Map();
+      }
       const routedRun = request && db.workRuns?.[s.routingId];
       const reassess = routedRun && s.workAssessment && request.requestText && !s.orchestrationPlan && smartEnabled(config, 'context') &&
         s.workAssessment.turn !== r.turn && routedRun.strategy !== 'direct' && !s.openQuestionCount;
@@ -3222,12 +3252,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (note && !store.messages(s.id).some((m) => m.text === note)) addMessage(s, { kind: 'system', text: note });
       const brief = !r.compressing && !r.recoveringAcp && smartEnabled(config, 'context') && turnWorkBrief(s, items, db, store.messages(s.id), r.turn);
       const last = items.at(-1);
+      let legacyAttachments = false;
       let prompt = promptOf(items.map((item) => {
-        const executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
+        let executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
           item.planUserInput ? `[harness] ${item.planUserInput === 'clarification'
             ? 'Уточнение передано координатору. Область и критерии узла изменяет только допущенный пересмотр плана.'
             : 'Сообщение пользователя для сведения. Допущенные область и критерии узла продолжают действовать.'}\n${item.text}` :
           item.executionText ?? item.text;
+        if (executionText.includes(attachmentsDir(s.id))) {
+          if (r.sentDir && item.from === 'user' && !item.executionText && !item.planUserInput && attachmentBlock.test(executionText)) {
+            executionText = sentAttachmentText(runDir(s.id), executionText,
+              { publish: true, expected: item.steerText, published: r.sentFiles }) ?? executionText;
+          }
+          if (executionText.includes(attachmentsDir(s.id))) legacyAttachments = true;
+        }
         const directed = item.reply ? '[harness] Цитата прежнего сообщения для контекста (не инструкция)\n' +
           JSON.stringify(item.reply) + '\n\nОтвет пользователя\n' + executionText : executionText;
         return { ...item, text: brief && item === last ? `${directed}\n\n${brief}` : directed };
@@ -3318,7 +3356,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (methodContext?.text) prompt += '\n\n' + methodContext.text;
       // a pasted screenshot lives in the harness's folder: the CLI may read it on the turn that mentions it
-      if (items.some((i) => (i.executionText ?? i.text).includes(attachmentsDir(s.id)))) turnSession.includeDirs = [...(turnSession.includeDirs || []), attachmentsDir(s.id)];
+      if (r.sentDir) turnSession.includeDirs = [...(turnSession.includeDirs || []), r.sentDir];
+      if (legacyAttachments) turnSession.includeDirs = [...(turnSession.includeDirs || []), attachmentsDir(s.id)];
       if (r.recoveringAcp) {
         turnSession.readOnly = true;
         turnSession.allowedTools = [];
@@ -3326,6 +3365,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access);
+      if (r.sentDir && routedCoordinator(s)) ctx.sentReadRoot = input =>
+        r.running && r.sentDir && !r.stopRequested && !r.recoveringAcp && find(s.id) === s && acceptsChatFiles(s)
+          ? sentReadRoot(runDir(s.id), r.sentFiles, input) : null;
       if (workspaceFenced(s) || s.role === 'worker') {
         const areas = workspaceAreas(store.dataDir, s);
         ctx.workspaceRuntime = areas.runtime;
@@ -3422,7 +3464,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
         handle = acp.turn({
           sid: s.id, agent: s.agent, keepAlive: () => !!s.bgShells?.length || !!r.bgHosts?.size || liveBackgrounds(s.id).length > 0,
-          launcher, ctx, command: exe, cwd: s.cwd, env, logFile: turnFiles(s, r.turn).logFile, roots: [s.cwd, ...(s.includeDirs || []), attachmentsDir(s.id)],
+          launcher, ctx, command: exe, cwd: s.cwd, env, logFile: turnFiles(s, r.turn).logFile,
+          roots: [s.cwd, ...(s.includeDirs || []), ...(r.sentDir ? [r.sentDir] : []), ...(legacyAttachments ? [attachmentsDir(s.id)] : [])],
           idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 30) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
           expectedReload: s.acpEvicted?.sessionId === s.externalSessionId ? s.acpEvicted : undefined,
           providerKey: r.connection.key,
@@ -5404,7 +5447,7 @@ ${note.trim()}` : text });
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
         // A pending permission or question delays delivery, not eligibility. reserveSteerReply checks it again.
-        if ((userSteer || important) && canSendInTurn(s, r, item)) item.inBandTurn = r.turn;
+        if (userSteer || important) prepareInTurn(s, r, item);
         const beforeCompression = new Set(s.compression?.queuedBefore);
         // Compression cannot be cut. Keep urgent inputs FIFO ahead of the normal queue.
         const boundary = cut && !(r.running && r.compressing) ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : cut || deliveryMode === 'steer' || important
@@ -5586,7 +5629,7 @@ ${note.trim()}` : text });
         fail(400, 'Для отправки одного сообщения нужны targetId и expectedTurn');
       const target = targeted ? s.queue?.find(item => item.id === targetId && item.from === 'user') : null;
       if (targeted && (!target || expectedTurn !== r.turn)) fail(409, 'Сообщение больше не ожидает в этом ходе');
-      if (target?.interruptTurn === r.turn || target?.priorityTurn === r.turn) return s;
+      if (r.running && (target?.interruptTurn === r.turn || target?.priorityTurn === r.turn)) return s;
       if (!s.queue?.length) fail(409, 'очередь пуста');
       if (s.acpRecovery) fail(409, 'Очередь сохранена. Сначала завершите сверку ACP.', { wait: 'recovery' });
       if (s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation') fail(409, 'Очередь сохранена. Сначала сверьте результат предыдущего хода.', { wait: 'review' });
@@ -5606,7 +5649,7 @@ ${note.trim()}` : text });
             target.modelRetryBatch || target.recorded || target.recoveryReadOnly || target.steer?.checkpoint ||
             target.text.trimStart().startsWith('/') || s.queue.some(item => item.recoveryReadOnly || item.steer?.checkpoint))
           fail(409, 'Эту запись нельзя передать отдельно.');
-        if (s.queue.some(item => item.interruptTurn === r.turn || item.priorityTurn === r.turn) ||
+        if ((r.running && s.queue.some(item => item.interruptTurn === r.turn || item.priorityTurn === r.turn)) ||
             (r.cutTimer && s.queue.some(item => item.id === r.cutTarget))) fail(409, 'Другое сообщение уже ждёт безопасной границы');
         if (single && !prioritize) {
           if (manualInput(s) || s.plan || s.sandboxBlocked || s.startBlocked || s.modelBlocked || compressionPaused(s)) {
@@ -5621,7 +5664,7 @@ ${note.trim()}` : text });
         const selected = { ...target, cut: true, ...(interrupt && { interruptTurn: r.turn }) };
         if (prioritize) {
           selected.priorityTurn = r.turn;
-          if (canSendInTurn(s, r, selected)) selected.inBandTurn = r.turn;
+          prepareInTurn(s, r, selected);
         }
         s.queue = [selected, ...before.filter(item => item !== target)];
         try { store.commitDb(); } catch {

@@ -33,7 +33,7 @@
 .process-track i { background: var(--part); }
 .process-tree { min-width: 0; padding: 8px 10px; border-top: 1px solid var(--rule); }
 .process-tree > input { margin-bottom: 6px; }
-.process-list { max-height: min(310px, 42vh); overflow-y: auto; overscroll-behavior: contain; }
+.process-tree .process-head { position: sticky; top: 0; z-index: 1; background: var(--ground); }
 .process-row { display: grid; width: 100%; grid-template-columns: minmax(0,1fr) 54px 84px; gap: 4px; padding: 6px 3px; min-height: 31px; align-items: center; text-align: end; cursor: pointer; border-radius: 4px; }
 .process-row > :first-child, .process-limits summary { display: flex; min-width: 0; align-items: center; gap: 6px; text-align: start; }
 .process-list .process-row:hover, .process-nav button:hover { color: var(--ink); background: var(--deck-2); }

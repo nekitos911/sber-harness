@@ -130,6 +130,15 @@ async function until(fn, what) {
     await js('window.harnessDesktop.preferences({close:"tray"})');
     answers.push(0);
     win.close();
+  } else if (phase === 'replace') {
+    await js('window.harnessDesktop.preferences({close:"stop",notifications:false})');
+    fs.writeFileSync(path.join(dir, 'replace-ready'), '');
+    await until(() => fs.existsSync(path.join(dir, 'replace-complete')), 'updated server at the same address');
+    await win.loadURL(win.webContents.getURL());
+    assert.equal(await ready(), win);
+    win.close();
+    await until(() => js('document.querySelector("dialog[open] h2")?.textContent === "Остановить работу и выйти?"'), 'confirmation after update');
+    await js('document.querySelector("dialog[open] button[type=submit]").click()').catch(() => {});
   } else if (phase === 'stop') {
     await js('window.harnessDesktop.preferences({close:"stop"})');
     win.close();

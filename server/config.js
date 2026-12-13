@@ -85,7 +85,9 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
     if (profile?.launcher === 'gigacode') {
       // A waiting parent keeps its ACP process even when it yields the only worker slot.
       if (profile.acpMaxLoaded === undefined) profile.acpMaxLoaded = limits.global * 2;
-      if (profile.acpMaxWarm === undefined) profile.acpMaxWarm = Math.floor(limits.global / 2);
+      // Allow the last chat to stay connected even on a one-worker machine.
+      // Memory pressure and a new chat may still reclaim an idle, reloadable connection.
+      if (profile.acpMaxWarm === undefined) profile.acpMaxWarm = Math.max(1, Math.floor(limits.global / 2));
       profile.maxStarting ??= limits.global === 4 ? 2 : 1;
     }
     if (profile) {

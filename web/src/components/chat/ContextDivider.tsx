@@ -1,7 +1,18 @@
-import { ChevronDown } from 'lucide-react'
-import { compactionSummary, readContextCompaction } from './contextCompaction'
+import { ChevronDown, Minimize2 } from 'lucide-react'
+import { compactionSummary, readContextCompaction, type ContextCommandResult } from './contextCompaction'
 
 const exact = new Intl.NumberFormat('ru-RU')
+
+export function ContextCommandStatus({ id, result }: { id: string; result: ContextCommandResult }) {
+  const tokens = typeof result === 'object' ? result : null
+  return <div className="chat-compacted" data-mid={id} data-bubble role="note">
+    {result === 'no-report' ? 'CLI не вернул данные о контексте' : <>
+      <Minimize2 aria-hidden />
+      {tokens ? <span>Контекст сокращён · <span className="num">{compactionSummary(tokens.before, tokens.after)}</span></span>
+        : <span>Команда сжатия завершена</span>}
+    </>}
+  </div>
+}
 
 export function ContextDivider({ model, before, after }: NonNullable<ReturnType<typeof readContextCompaction>>) {
   return (

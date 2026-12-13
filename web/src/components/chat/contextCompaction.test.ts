@@ -89,3 +89,44 @@ test('a summary without diagnostics never replaces the original compression stde
   assert.equal(turns.get(2)?.repeats.get('summary'), original)
   assert.equal(turns.get(2)?.repeats.has('other'), false)
 })
+
+const command = msg(3, 'user', '/compress', 'user')
+const compressed = 'Compressing context...Context compressed (~64224 -> ~207).'
+
+test('a command result keeps the original token estimates and uses Russian compact notation', () => {
+  const expected = { before: 64224, after: 207 }
+  const note = msg(3, 'system', 'Модель: demo')
+  for (const raw of [compressed, compressed.replace('...Context', '...\nContext'), 'Context compressed (~64224 -> ~207).\n']) {
+    assert.deepEqual(quietCompactionTurns([command, note, msg(3, 'assistant', raw)]).get(3)?.result, expected)
+    assert.deepEqual(tags(raw), ['p'])
+  }
+  const split = [command, msg(3, 'assistant', 'Compressing context...'), msg(3, 'assistant', 'Context compressed (~64224 -> ~207).')]
+  assert.deepEqual(quietCompactionTurns(split).get(3)?.result, expected)
+  assert.equal(compactionSummary(64224, 207), '64,2 тыс. → 207 токенов')
+  assert.equal(compactionSummary(784400, 68400), '784,4 тыс. → 68,4 тыс. токенов')
+  assert.equal(compactionSummary(1001, 1000).replace(/\s/g, ' '), '1 001 → 1 000 токенов')
+})
+
+test('context commands with instructions, quotes, agent mail, unsafe numbers or mixed output stay intact', () => {
+  const answer = msg(3, 'assistant', compressed)
+  for (const request of [{ ...command, text: '/compress ещё' }, { ...command, text: '    /compress' },
+    { ...command, displayText: 'Вопрос' }, { ...command, imported: true }, { ...command, from: 'worker' },
+    { ...command, reply: { id: 'm', text: 'Что это?', author: 'user' as const, turn: 1 } },
+    { ...command, command: { name: 'compress', text: 'Инструкция', file: 'compress.md' } }]) {
+    assert.equal(quietCompactionTurns([request, answer]).size, 0)
+  }
+  for (const raw of ['Compressing context...', '    ' + compressed, '> ' + compressed, compressed + '\nДополнение',
+    '`' + compressed + '`', compressed.replace('207', '0'), compressed.replace('207', '64224'),
+    compressed.replace('64224', '9007199254740992')]) {
+    assert.equal(quietCompactionTurns([command, { ...answer, text: raw }]).size, 0, raw)
+  }
+  for (const other of [answer, msg(3, 'error', 'Сбой'), msg(3, 'tool', ''), msg(3, 'assistant', 'Результаты'),
+    msg(3, 'user', 'Уточнение'), msg(3, 'system', 'Модель: demo', 'other')]) {
+    assert.equal(quietCompactionTurns([command, answer, other]).size, 0)
+  }
+  assert.equal(quietCompactionTurns([command, { ...answer, from: 'agent' }]).size, 0)
+  assert.equal(quietCompactionTurns([command, { ...answer, link: 'https://example.invalid' }]).size, 0)
+  assert.equal(quietCompactionTurns([{ ...command, deliveryState: 'unknown_delivery' }, answer]).size, 0)
+  assert.equal(quietCompactionTurns([command, msg(3, 'system', 'Модель: demo · MCP: cli ✗'), answer]).size, 0)
+  assert.equal(quietCompactionTurns([command, msg(3, 'assistant', 'Compressing context...'), answer]).size, 0)
+})

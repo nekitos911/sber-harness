@@ -11,16 +11,17 @@ import { Diagnostics } from '../components/settings/Diagnostics'
 import { ScopePicker } from '../components/settings/ScopePicker'
 import { ExtensionCatalog } from '../components/settings/ExtensionCatalog'
 import type { McpEntry } from '../components/settings/McpAccessTable'
+import { ResourcePreferences } from '../components/settings/ResourcePreferences'
 import { OrchestrationPreferences } from '../components/settings/OrchestrationPreferences'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
 import { matchesSettingSearch } from '../lib/settingsSearch'
 import { createPortal } from 'react-dom'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { Fragment, createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Modal } from '../components/ui/Dialog'
 import { ChipsInput } from '../components/ChipsInput'
 import { DEFAULT_REWORK } from '../components/board/Rework'
 import { FolderPicker } from '../components/FolderPicker'
-import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, CircleCheck, Folder, GitPullRequest, LoaderCircle, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, CircleCheck, Cpu, Folder, GitPullRequest, LoaderCircle, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../api'
 import { leaveSettings, openScreen, setState, toast, useFeature, useStore } from '../store'
 import { loadWorktrees } from '../ws'
@@ -44,14 +45,15 @@ import { Button, Checkbox, Chip, Disclosure, IconButton, Input, Segmented, Selec
 const MAIN = 'gigacode'
 // `name` is the store id (StatusBar and lib/pr open «Подключения» by it); `label` is what the nav says
 const CATEGORIES = [
-  { name: 'Рабочее место', label: 'Рабочее пространство', Icon: PanelsTopLeft },
-  { name: 'Агенты', label: 'GigaCode', Icon: Bot },
+  { group: 'Приложение', name: 'Рабочее место', label: 'Рабочее пространство', Icon: PanelsTopLeft },
+  { name: 'Ресурсы', label: 'Ресурсы', Icon: Cpu },
+  { group: 'Агенты', name: 'Агенты', label: 'GigaCode', Icon: Bot },
   { name: 'Субагенты', label: 'Оркестрация', Icon: Workflow },
   { name: 'MCP', label: 'Инструменты и расширения', Icon: Cable },
-  { name: 'Проекты', label: 'Проекты', Icon: Folder },
+  { group: 'Работа', name: 'Проекты', label: 'Проекты', Icon: Folder },
   { name: 'Задачи и Git', label: 'Проекты и Git', Icon: SquareKanban },
   { name: 'tasks-connection', label: 'Интеграции', Icon: GitPullRequest },
-  { name: 'Безопасность', label: 'Безопасность', Icon: ShieldCheck },
+  { group: 'Система', name: 'Безопасность', label: 'Безопасность', Icon: ShieldCheck },
   { name: 'Диагностика', label: 'Диагностика', Icon: Activity },
 ] as const
 const VARS = ['{taskUrl}', '{notes}', '{key}', '{title}', '{description}', '{targets}', '{branch}', '{repo}']
@@ -202,18 +204,11 @@ export function SettingsView() {
                 {!query && <kbd>{shortcut('F')}</kbd>}
               </div>
               <div className="settings-links">
-              {q ? (found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
-                : CATEGORIES.map(categoryLink))
-                : <>
-                  <div className="settings-group">Приложение</div>
-                  {CATEGORIES.slice(0, 1).map(categoryLink)}
-                  <div className="settings-group">Агенты</div>
-                  {CATEGORIES.slice(1, 4).map(categoryLink)}
-                  <div className="settings-group">Работа</div>
-                  {CATEGORIES.slice(4, 7).map(categoryLink)}
-                  <div className="settings-group">Система</div>
-                  {CATEGORIES.slice(7).map(categoryLink)}
-                </>}
+              {q && found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
+                : CATEGORIES.map(item => <Fragment key={item.name}>
+                  {!q && 'group' in item && <div className="settings-group">{item.group}</div>}
+                  {categoryLink(item)}
+                </Fragment>)}
               </div>
               <div className="settings-mobile-menu"><Select label="Раздел настроек" value={page.name} display={q ? 'Результаты поиска' : undefined}
                 onChange={(name) => showCategory(name)}
@@ -232,6 +227,7 @@ export function SettingsView() {
                 <TerminalSettings form={form} update={update} />
                 <ChatsSection form={form} update={update} />
               </>}
+              {(q || category === 'Ресурсы') && <ResourcePreferences form={form} update={update} />}
               {(q || category === 'Агенты') && <>
                 {giga ? <><BasicSettings form={form} update={update} fieldError={fieldError} main={giga} />
                   <AgentSection id={giga} form={form} update={update} fieldError={fieldError} primary /></>
@@ -243,7 +239,6 @@ export function SettingsView() {
                     smartFeatures: { ...form.orchestration?.smartFeatures, ...patch } } })} />}
                 <OrchestrationPreferences form={form} update={update} />
                 <RecoverySettings form={form} update={update} />
-                <StartupLimits form={form} update={update} />
                 <OrchestrationSection form={form} update={update} />
                 {!q && modelAgent && !form.agents[modelAgent] && <p className="set-note" role="status">Агент из уведомления больше не настроен.</p>}
                 {profileAgent && <AgentProfiles key={profileAgent} id={profileAgent} form={form} update={update}
@@ -269,11 +264,6 @@ export function SettingsView() {
                 <Diagnostics />
                 <section className="settings-section" data-search="mock demo тестовые профили мастер setup">
                   <h2>Профили запуска</h2>
-                  <div className="set-rows"><Row label="Профиль новых чатов">
-                    <Select label="Агент по умолчанию" value={form.defaultAgent} onChange={(v) => update({ ...form, defaultAgent: v })}
-                      options={Object.keys(form.agents).filter(k => form.agents[k].enabled !== false || k === form.defaultAgent)
-                        .map(k => ({ value: k, label: profileLabel(k, labels) }))} />
-                  </Row></div>
                   {others.map((id) => <Disclosure key={id} className="agent-options" open={q ? true : undefined} summary={profileLabel(id, labels)}>
                     <AgentSection id={id} form={form} update={update} fieldError={fieldError} />
                   </Disclosure>)}
@@ -335,6 +325,7 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
   const goFirst = (query: string) => {
     const anchors: Record<string, string> = {
       mcp: '#set-mcp', hooks: '#set-extensions', хуки: '#set-extensions', openspec: '.extension-methods > summary',
+      ресурсы: '#set-resources', память: '#set-resources', озу: '#set-resources', ram: '#set-resources',
       opsx: '.extension-methods > summary', разрешения: '#set-access', permissions: '#set-access', права: '#set-access',
     }
     const anchor = anchors[query] && body.current?.querySelector<HTMLElement>(anchors[query])
@@ -659,7 +650,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
   const acpOn = useFeature('acp')
   const reworkOn = useFeature('rework')
   return (
-    <section className="settings-section" data-search="Запуск Headless ACP простой таймаут транспорт шаблоны сообщений для задач" id={primary ? 'set-gigacode' : `set-${id}`}>
+    <section className="settings-section" data-search="Запуск GigaCode Headless ACP таймаут транспорт шаблоны сообщений для задач" id={primary ? 'set-gigacode' : `set-${id}`}>
       {primary && <h2>Новые чаты</h2>}
       {!primary && <div className="set-rows">
         <Row label="Модель по умолчанию" hint="Если модель не указана, её выберет агент.">
@@ -673,32 +664,11 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
             <Switch label={`${label} включён`} checked={a.enabled !== false} onChange={(v) => set({ enabled: v })} />
           </Row>
         )}
-        {primary && acpOn && (
-            <Row label="Как запускать агента" hint="Отдельный запуск экономит память между сообщениями. Постоянное подключение помогает быстрее начать следующий ответ. Выбор действует только для новых чатов.">
-              <Segmented label="Запуск новых чатов" value={a.transport ?? 'headless'} onChange={(v) => set({ transport: v })}
-                options={[{ value: 'headless', label: 'На каждое сообщение', hint: 'Headless' }, { value: 'acp', label: 'Держать подключение', hint: 'ACP' }]} />
-            </Row>
-        )}
-      </div>
-      {((acpOn && a.transport === 'acp') || !!a.firstEventTimeoutMs) && <Advanced id={`limits-${id}`} label="Память и ожидание ответа">
-      <div className="set-rows">
-        {acpOn && a.transport === 'acp' && (
-          <>
-          <Row label="Отключать после паузы" hint="Освобождает память, если чат можно восстановить. Если подключиться снова не удастся, сообщение останется в очереди.">
-            <Select label="Отключать после паузы" value={!a.acpIdleMin ? 'never' : String(a.acpIdleMin)}
-              onChange={(v) => set({ acpIdleMin: v === 'never' ? 0 : Number(v) })}
-              options={[{ value: '15', label: '15 мин' }, { value: '30', label: '30 мин' }, { value: '60', label: '60 мин' }, { value: 'never', label: 'никогда' }]} />
+        {(primary || a.launcher === 'gigacode') && acpOn && (
+          <Row label="Как запускать агента" hint="Отдельный запуск экономит память между сообщениями. Постоянное подключение помогает быстрее начать следующий ответ. Выбор действует только для новых чатов.">
+            <Segmented label="Запуск новых чатов" value={a.transport ?? 'headless'} onChange={(v) => set({ transport: v })}
+              options={[{ value: 'headless', label: 'На каждое сообщение', hint: 'Headless' }, { value: 'acp', label: 'Держать подключение', hint: 'ACP' }]} />
           </Row>
-          {(['acpMaxLoaded', 'acpMaxWarm'] as const).map(key => {
-            const loaded = key === 'acpMaxLoaded'
-            const value = a[key] ?? (loaded ? 8 : 2)
-            const label = loaded ? 'Чатов в памяти' : 'Из них без активности'
-            return <Row key={key} label={label} hint={loaded ? 'Когда все подключения заняты, новые чаты ждут в очереди.' : 'Сначала отключаются чаты, которыми дольше всего не пользовались. История сохраняется.'}>
-              <Select label={label} value={String(value)} onChange={v => set({ [key]: Number(v) })}
-                options={[...new Set([...(loaded ? [] : [0]), 1, 2, 4, 8, 12, 20, 50, value])].sort((a,b) => a-b).map(n => ({ value: String(n), label: String(n) }))} />
-            </Row>
-          })}
-          </>
         )}
         {a.firstEventTimeoutMs != null && a.firstEventTimeoutMs > 0 && (
           <Row label="Ожидание первого ответа" hint="Если агент часто не успевает подключить инструменты при запуске, увеличьте время ожидания.">
@@ -709,7 +679,6 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
           </Row>
         )}
       </div>
-      </Advanced>}
       <Advanced id={`agent-${id}`} label="Шаблоны сообщений для задач">
       <div className="set-rows">
         <CommandRow id={id} a={a} set={set} error={fieldError('command')} />
@@ -723,27 +692,6 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
       </Advanced>
     </section>
   )
-}
-
-function StartupLimits({ form, update }: Omit<SectionProps, 'fieldError'>) {
-  const agents = useStore(s => s.agents)
-  const profiles = Object.entries(form.agents).filter(([, a]) => a.maxStarting !== undefined)
-  if (!profiles.length) return null
-  return <section className="settings-section" data-search="нагрузка одновременный запуск процессов параллельность CLI MCP">
-    <Advanced id="startup" label="Одновременный запуск по профилям">
-    <p className="settings-section-note">Уменьшите лимит, если компьютер замедляется. Уже запущенные агенты продолжат работу.</p>
-    <div className="set-rows">
-      {profiles.map(([id, a]) => {
-        const label = agents.find(agent => agent.id === id)?.label ?? id
-        return <Row key={id} label={label}>
-          <Select label={`Одновременных запусков · ${label}`} value={String(a.maxStarting)}
-            onChange={v => update({ ...form, agents: { ...form.agents, [id]: { ...a, maxStarting: Number(v) } } })}
-            options={[...new Set([1, 2, 3, 4, 6, 8, 12, 0, a.maxStarting ?? 0])].map(n => ({ value: String(n), label: n ? String(n) : 'Без ограничения' }))} />
-        </Row>
-      })}
-    </div>
-    </Advanced>
-  </section>
 }
 
 function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Settings; update: (next: Settings) => void; focusModels: boolean }) {
@@ -1535,6 +1483,7 @@ function ProjectsFolder({ value, onChange }: { value: string | null; onChange: (
 /** «Чаты»: where projects live, how long chats stay, what happens after an interruption. */
 function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
   const foldersOn = useFeature('folders')
+  const labels = useStore(s => s.agents)
   const queueFollowups = useStore(s => s.queueFollowups === true)
   const [purge, setPurge] = useState<number | null>(null)
   const purgeDays = form.sessions?.purgeArchivedDays ?? 0
@@ -1543,6 +1492,11 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
     <section className="settings-section" id="set-chats">
       <h2>Папки и чаты</h2>
       <div className="set-rows">
+        <Row label="Агент по умолчанию" hint="Профиль для новых чатов. У открытых чатов агент останется прежним.">
+          <Select label="Профиль новых чатов" value={form.defaultAgent} onChange={v => update({ ...form, defaultAgent: v })}
+            options={Object.keys(form.agents).filter(k => form.agents[k].enabled !== false || k === form.defaultAgent)
+              .map(k => ({ value: k, label: profileLabel(k, labels) }))} />
+        </Row>
         <Row label="Сообщения во время ответа" hint="«Сразу» передаёт уточнение при первой возможности, не прерывая агента. «После ответа» оставляет его в очереди этого чата. Ctrl+Enter отправляет разово другим способом.">
           <Segmented label="Сообщения во время ответа" value={queueFollowups ? 'queue' : 'steer'}
             options={[{ value: 'steer', label: 'Сразу' }, { value: 'queue', label: 'После ответа' }]}

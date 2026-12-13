@@ -46,10 +46,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       if (column) el.style.maxWidth = Math.max(0, column.width - 24) + 'px'
       const vw = window.innerWidth
       const vh = window.innerHeight
-      if (matchWidth) {
-        el.style.minWidth = `${Math.min(a.offsetWidth, vw - 2 * MARGIN)}px`
-        if (matchWidth === 'exact') el.style.width = el.style.minWidth
-      }
+      if (matchWidth) el.style.setProperty('--anchor-width', `${Math.max(0, Math.min(a.offsetWidth, vw - 2 * MARGIN))}px`)
       const beside = placement === 'right-start' || placement === 'beside-parent'
       const above = r.top - GAP - MARGIN
       const below = vh - r.bottom - GAP - MARGIN
@@ -59,7 +56,9 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
       const full = Math.max(el.offsetHeight, el.scrollHeight)
       const flipped = !(preferAbove && wantTop && above >= 80) && preferred < full && preferred < other
       const top = flipped ? !wantTop : wantTop
-      const room = beside ? vh - 2 * MARGIN : Math.max(0, top ? above : below)
+      // The anchor can be partly outside the viewport during a resize.
+      const available = Math.max(0, vh - 2 * MARGIN)
+      const room = beside ? available : Math.min(available, Math.max(0, top ? above : below))
       el.style.maxHeight = `${room}px`
       el.style.setProperty('--list-room', `${Math.max(0, room - 8)}px`)
       const w = el.offsetWidth
@@ -139,7 +138,9 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
     // In <body> (or the open dialog, outside of which everything is inert): fixed positioning must not depend on a
     // transformed ancestor or on a browser without the Popover API.
     createPortal(
-      <div ref={ref} popover="manual" role={role} aria-label={label} className={`popover ${className ?? ''}`} style={style} data-placement={placement} onClick={(e) => e.stopPropagation()}>
+      <div ref={ref} popover="manual" role={role} aria-label={label} className={`popover ${className ?? ''}`}
+        style={matchWidth ? { ...style, minWidth: 'var(--anchor-width)', width: matchWidth === 'exact' ? 'var(--anchor-width)' : style?.width } : style}
+        data-placement={placement} onClick={(e) => e.stopPropagation()}>
         <ErrorBoundary area="это меню">{children}</ErrorBoundary>
       </div>,
       anchor.current?.closest('.popover, dialog') ?? document.body,

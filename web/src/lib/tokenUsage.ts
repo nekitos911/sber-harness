@@ -1,9 +1,22 @@
 import type { Session, Workspace, Worktree } from '../types.ts'
+import { loadDraft, saveDraft } from './draft.ts'
 import { sidebarFamily } from './sidebarAgents.ts'
 import { containingWorktree, wtKey } from './workContext.ts'
 
 export type TokenPeriod = 'day' | 'week' | 'all'
 type TokenRange = { start: number; now: number; days: string[] }
+
+const periodKey = 'tokens:period'
+
+export function readTokenPeriod(): TokenPeriod {
+  const saved = loadDraft<unknown>(periodKey)
+  return saved === 'day' || saved === 'week' ? saved : 'all'
+}
+
+export function saveTokenPeriod(period: TokenPeriod) {
+  saveDraft(periodKey, period)
+  return readTokenPeriod() === period
+}
 
 export function tokenRange(period: TokenPeriod, now = Date.now()): TokenRange | undefined {
   if (period === 'all') return

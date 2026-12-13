@@ -242,7 +242,7 @@ kbd {
   .dialog form:has(.pr-branches) { gap: 10px; padding-block: 12px; }
   .dialog-fields:has(.pr-branches) :is(.textarea, .md-preview) { max-height: clamp(72px, 100dvh - 360px, 132px); }
 }
-.branch-ref-menu .combo { min-width: 0; max-height: min(292px, 48dvh, var(--list-room)); }
+.branch-ref-menu .combo { min-width: 0; }
 .branch-ref-menu .option-label { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .branch-ref-menu .option-label[data-mono] { font: var(--fs-md)/1.4 var(--font-ui); }
 .dialog .field { grid-template-columns: minmax(0, 1fr); }

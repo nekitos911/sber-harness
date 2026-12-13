@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import { Minimize2, Terminal, X } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { Minimize2, X } from 'lucide-react'
 import { useStore } from '../../store'
 import { catalogModel } from '../../lib/models'
 import { modelLoad } from '../../lib/modelLoad'
@@ -11,11 +11,14 @@ import { normModels, useSettings } from '../../lib/agents'
 import type { Session } from '../../types'
 import { Button, Popover } from '../ui'
 import { ContextAnalysis } from './ContextAnalysis'
+import { compactionSummary } from './contextCompaction'
+import { lastCompression } from './contextRingUsage'
 import '../model-context.css'
 
 const R = 7
 const C = 2 * Math.PI * R
 const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
+const smallPercent = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })
 const windowSources = {
   'context-command': 'Команда CLI', catalogue: 'Каталог CLI',
   'catalogue-label': 'Имя в каталоге CLI', configured: 'Настройки модели', 'global-fallback': 'Общие настройки',
@@ -31,42 +34,62 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
-  const compress = agent?.compressCommand
-  const detail = agent?.contextCommand ? agent.contextCommand + ' detail' : null
+  const compress = agent?.compressCommand?.trim()
+  const compression = session.compression
   const cannotSend = blocked || waiting
-  const inChat = async (command: string) => {
-    if (busy || cannotSend) return
+  const compressContext = async () => {
+    if (!compress || busy || cannotSend) return
     setBusy(true)
     setOpen(false)
-    try { await deliver(session.id, command, 'queue') } finally { setBusy(false) }
+    try { await deliver(session.id, compress, 'queue') } finally { setBusy(false) }
   }
   // Prefer the model reported by the CLI over the requested model.
-  const modelId = session.cliModel || session.model || agent?.defaultModel || (grades.default && agent?.models?.some((m) => (typeof m === 'string' ? m : m.id) === grades.default) ? grades.default : null)
-  const model = catalogModel(modelId, normModels(agent?.models))
+  const modelId = session.cliModel || session.model || agent?.defaultModel || session.contextWindow?.model ||
+    (grades.default && agent?.models?.some((m) => (typeof m === 'string' ? m : m.id) === grades.default) ? grades.default : null)
+  const catalog = normModels(agent?.models)
+  const model = catalogModel(modelId, catalog)
   const now = useNow()
   const ctx = session.contextMatchesWindow === false || (session.context?.model && modelId && session.context.model !== modelId)
     ? null : session.context
   const used = ctx?.tokens
   const sessionWindow = session.contextWindow?.model === (model?.id ?? modelId) ? session.contextWindow : null
   const window = model?.available !== false ? sessionWindow ?? model?.contextWindow : null
-  const shownWindow = window ? window.displays?.nominal ?? number.format(window.limit) : null
   const gauge = session.contextGauge
-  const gaugeUsed = gauge ? gauge.used : used
-  const nominal = gauge?.percent == null && window && !window.stale && window.limit > 0 && gaugeUsed != null && gaugeUsed >= 0
-    ? 100 * gaugeUsed / window.limit : null
-  const percent = gauge?.percent ?? nominal
-  const limitLabel = nominal != null ? shownWindow : gauge?.limitDisplay ?? (gauge?.limit ? number.format(gauge.limit) : null)
-  const share = percent == null ? null : Math.max(0, Math.min(1, percent / 100))
-  const pct = percent == null ? null : Math.round(percent * 10) / 10
-  const estimated = gauge?.estimated || (pct != null && (nominal != null ? window?.precision === 'approximate'
+  const measured = gauge?.used ?? used
+  const needEstimate = !running && measured == null && gauge?.percent == null && !session.context
+  const messages = useStore(s => needEstimate ? s.messages[session.id] : undefined)
+  const partial = useStore(s => !!(s.transcripts[session.id]?.before || s.transcripts[session.id]?.offset))
+  const result = useMemo(() => messages && lastCompression(session, messages, partial, compress), [session, messages, partial, compress])
+  // A plain transcript may lack a model note. Keep the result tied to the model that first displayed this turn.
+  const [origin, setOrigin] = useState<{ sessionId: string; requestId: string; model: string | null }>()
+  if (result && (origin?.sessionId !== session.id || origin.requestId !== result.requestId || (!origin.model && modelId))) {
+    setOrigin({ sessionId: session.id, requestId: result.requestId, model: modelId })
+  }
+  const sameModel = (id: string | null | undefined) => !id ||
+    (catalogModel(id, catalog)?.id ?? id).toLowerCase() === (model?.id ?? modelId)?.toLowerCase()
+  const compressed = result && sameModel(result.model ?? origin?.model) && sameModel(session.model) && sameModel(session.contextWindow?.model)
+    ? result : null
+  const compressedThrough = compression?.state === 'completed' ? compression.turn : compressed?.turn
+  const gaugeUsed = measured ?? compressed?.after
+  const fullLimit = window?.limit ?? (compressed && modelId && model?.available !== false ? session.contextLimit : null)
+  const shownWindow = window?.displays?.nominal ?? (fullLimit ? number.format(fullLimit) : null)
+  const nominal = gauge?.percent == null && fullLimit && !window?.stale && fullLimit > 0 && gaugeUsed != null && gaugeUsed >= 0
+    ? 100 * gaugeUsed / fullLimit : null
+  const pct = gauge?.percent ?? nominal
+  const limitLabel = nominal != null ? shownWindow : compressed ? null : gauge?.limitDisplay ?? (gauge?.limit ? number.format(gauge.limit) : null)
+  const share = pct == null ? null : Math.max(0, Math.min(1, pct / 100))
+  const estimated = !!compressed || gauge?.estimated || (pct != null && (nominal != null ? window?.precision === 'approximate'
     : sessionWindow?.policyPrecision === 'approximate' || sessionWindow?.policyScope === 'estimate'))
-  const pctLabel = pct == null ? null : `${estimated ? '≈' : ''}${number.format(pct)}%`
+  const pctLabel = pct == null ? null : pct > 0 && pct < 0.01 ? '<0,01%'
+    : `${estimated ? '≈' : ''}${(pct < 1 ? smallPercent : number).format(pct)}%`
   const basis = nominal != null ? 'Полное окно' : gauge?.basis === 'auto' ? 'Порог автосжатия' : 'Эффективное окно'
-  const remaining = gauge?.basis === 'auto' && gauge.limit && gaugeUsed != null && gaugeUsed > gauge.limit
+  const remaining = compressed ? null : gauge?.basis === 'auto' && gauge.limit && gaugeUsed != null && gaugeUsed > gauge.limit
     ? 'Порог автосжатия превышен на ' + number.format(gaugeUsed - gauge.limit)
     : gauge?.remaining == null ? null : (gauge.basis === 'auto' ? 'До автосжатия' : 'Свободно') + ' · ' + number.format(gauge.remaining)
   const level = nominal != null ? 'nominal' : ({ hard: 'critical', auto: 'high', warn: 'mid', safe: 'low', unknown: 'unknown' } as const)[gauge?.level ?? 'unknown']
-  const usage = gaugeUsed == null ? 'Нет данных о расходе' : `${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''} токенов`
+  const usage = compressed ? `После сжатия ≈${number.format(compressed.after)} токенов`
+    : gaugeUsed == null ? (compressedThrough != null ? 'Сжатие завершено' : 'Нет данных о расходе')
+    : `${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''} токенов`
   const hint = ['Контекст', estimated && 'оценка', pctLabel, usage, pctLabel && basis, remaining,
     window?.stale && 'Размер окна устарел'].filter(Boolean).join(' · ')
   const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
@@ -80,7 +103,11 @@ export function ContextRing({ session, running }: { session: Session; running: b
     {pct != null && <div className="ctx-bar" data-level={level} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,pct)} aria-label={basis} aria-valuetext={hint}>
       <span style={{ width: `${Math.min(100,pct)}%` }} />
     </div>}
-    <div className="ctx-usage"><span className="num">{usage}</span>{limitLabel && <small className="muted">{basis}{pct == null && ' · ' + limitLabel}</small>}</div>
+    {(!open || !compression || gaugeUsed != null) && <div className="ctx-usage">
+      {open && compressed ? <span role="status">Сжатие завершено · ≈ {compactionSummary(compressed.before, compressed.after)}</span>
+        : <span className="num">{usage}</span>}
+      {limitLabel && <small className="muted">{basis}{(compressed || pct == null) && ' · ' + limitLabel}</small>}
+    </div>}
     {remaining && <small className="muted num">{remaining} токенов</small>}
     {window?.stale && <small className="ctx-stale">Размер номинального окна устарел</small>}
     {session.context && !ctx && <small className="muted">Расход другой модели или профиля не учитывается.</small>}
@@ -89,7 +116,7 @@ export function ContextRing({ session, running }: { session: Session; running: b
     <>
       <div className="ctx-anchor" onMouseEnter={() => setPreview(!open)} onMouseLeave={() => setPreview(false)}
         onFocus={() => setPreview(!open)} onBlur={() => setPreview(false)} onKeyDown={e => { if (e.key === 'Escape') setPreview(false) }}>
-      <button ref={btn} type="button" className="ctx-ring" data-level={level} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
+      <button ref={btn} type="button" className="ctx-ring" data-level={level} data-compressed={!!compressed || undefined} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
         onClick={() => { setPreview(false); setOpen(!open) }}>
         <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden>
           <circle cx="9" cy="9" r={R} className="ctx-track" />
@@ -102,12 +129,15 @@ export function ContextRing({ session, running }: { session: Session; running: b
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}
-        <small className="muted">Сколько информации агент учитывает сейчас</small>
+        {compressedThrough != null && !compressed && <small role="status">Сжатие завершено</small>}
+        {compression?.state === 'running' && <small role="status">Идёт сжатие контекста…</small>}
+        {compression?.state === 'stopped' && <small role="status">Сжатие остановлено.</small>}
+        {compression?.state === 'failed' && <small role="status">Не удалось сжать контекст.</small>}
         <details className="ctx-info">
           <summary>Модель и полное окно</summary>
         <dl className="ctx-rows">
           <dt>Полное окно</dt><dd className="num">{window ? `${window.precision === 'approximate' ? '≈' : ''}${shownWindow} · ${windowSources[window.source]}`
-            : 'CLI пока не сообщил размер'}</dd>
+            : shownWindow ?? 'CLI пока не сообщил размер'}</dd>
           <dt>{session.cliModel ? 'Модель CLI' : session.model ? 'Выбрана' : 'По умолчанию'}</dt>
           <dd>{model?.label && model.label !== modelId ? `${model.label} (${modelId})` : modelId ?? 'Не определена'}</dd>
             {(turn.input != null || turn.output != null) && (
@@ -121,17 +151,12 @@ export function ContextRing({ session, running }: { session: Session; running: b
         </details>
         {open && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
           sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked}
-          canReport={!!detail} compressedThrough={session.compression?.state === 'completed' ? session.compression.turn : undefined}
+          canReport={!!agent?.contextCommand?.trim()} compressedThrough={compressedThrough}
           limit={gauge?.limit ?? window?.limit} basis={basis} />}
-        {!session.virtual && (detail || compress) && <footer className="ctx-actions">
-          <div>
-            {detail && <Button size="sm" variant="primary" icon={<Terminal />} disabled={cannotSend || busy}
-              onClick={() => void inChat(detail)}>Запросить отчёт этого чата</Button>}
-            {compress && <Button size="sm" icon={<Minimize2 />} disabled={cannotSend || busy}
-              onClick={() => void inChat(compress)}>Сжать контекст</Button>}
-          </div>
-          {cannotSend ? <small className="muted">{blocked ? 'Команды в этом состоянии чата недоступны.' : 'Команды станут доступны после ответа агента.'}</small>
-            : detail && <small className="muted">Агент получит <code>{detail}</code> и покажет ответ в переписке.</small>}
+        {!session.virtual && compress && <footer className="ctx-actions">
+          <Button size="sm" icon={<Minimize2 />} disabled={cannotSend || busy}
+            onClick={() => void compressContext()}>Сжать контекст</Button>
+          {cannotSend && !compression && <small className="muted">{blocked ? 'Сжатие сейчас недоступно.' : 'Сжатие доступно после ответа агента.'}</small>}
         </footer>}
       </Popover>
     </>

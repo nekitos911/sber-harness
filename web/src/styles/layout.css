@@ -124,7 +124,14 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .spec-catalog-filter input { min-width: 0; flex: 1; background: transparent; border: 0; font: inherit; font-size: 12px; color: var(--ink); }
 .spec-catalog-filter:focus-within { outline: 2px solid var(--focus); outline-offset: -1px; }
 .spec-catalog-filter input:focus { outline: none; }
-.spec-catalog-list { list-style: none; padding: 0; margin: 0; max-height: min(216px, 30vh); overflow: auto; overscroll-behavior: contain; }
+.sb-skills-pop:has(.spec-catalog-list),
+.sb-skills-pop :is(.sb-workflow-tools, .spec-catalog, .spec-catalog-body):has(.spec-catalog-list) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.spec-catalog-list { list-style: none; padding: 0; margin: 0; overflow: auto; overscroll-behavior: contain; }
+.spec-catalog-list:has(> li:nth-child(3)) { min-height: 84px; }
 .spec-catalog-list summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; align-items: baseline; min-height: 28px;
   padding: 5px 6px; border-radius: var(--r-1); cursor: pointer; color: var(--ink); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .spec-catalog-list summary { font-weight: 400; }

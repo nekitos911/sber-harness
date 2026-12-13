@@ -7,17 +7,22 @@ import { startServer } from '../server/index.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const provider = fileURLToPath(new URL('./fixtures/steer-provider.mjs', import.meta.url));
-async function fixture(t, transport, { atRoot = false } = {}) {
+async function fixture(t, transport, { atRoot = false, launcher = 'mock' } = {}) {
   const root = tmpDir();
   const repo = makeRepo(path.join(root, 'repo'));
   const cwd = atRoot ? root : repo;
   const agentsDir = path.join(root, 'profiles');
   fs.mkdirSync(agentsDir);
   fs.writeFileSync(path.join(agentsDir, 'Explore.md'), '---\napprovalMode: plan\n---\nRead only.\n');
+  const shim = path.join(root, 'fixture.cmd');
+  if (launcher === 'gigacode') fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
+  const launch = launcher === 'gigacode'
+    ? { command: shim, node: process.execPath, cliEntry: provider, isolatedHome: true, modelsDiscovery: null, acpClientFs: true }
+    : { command: [process.execPath, provider] };
   const configOverrides = { history: { adopt: false }, recovery: { autoResume: false }, mcpServersFrom: null,
     integrations: { tasks: { enabled: false }, pr: { enabled: false } },
     ...(atRoot ? { workspaces: { root, repos: ['repo'] } } : {}),
-    agents: { fixture: { launcher: 'mock', transport, agentsDir, command: [process.execPath, provider] } } };
+    agents: { fixture: { launcher, transport, agentsDir, ...launch } } };
   const h = await startTestServer(configOverrides);
   let reopened;
   t.after(async () => { await reopened?.close(); await h.close(); rmrf(root); });
@@ -196,6 +201,151 @@ for (const transport of ['acp', 'headless']) test(`${transport} sends a selected
   const neighbour = (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === other.body.id);
   assert.equal(neighbour.turnCount, 0);
   assert.deepEqual(neighbour.queue.map(q => q.text), ['untouched']);
+});
+
+async function uploadImage(f, sid = f.chat.id) {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const res = await fetch(f.h.srv.url + '/api/sessions/' + sid + '/attachments?name=' + encodeURIComponent('Снимок экрана.png'), {
+    method: 'POST', headers: { 'x-harness-token': f.h.srv.token, 'content-type': 'image/png' }, body: png,
+  });
+  assert.equal(res.status, 200);
+  return { file: (await res.json()).path, png };
+}
+
+const imageCases = [['steer', 'acp'], ['queue', 'acp'], ['steer', 'headless']];
+for (const [mode, transport] of imageCases) test(`изображение и уточнение доходят в одном ходе через MCP — ${mode} (${transport})`, async t => {
+  const f = await fixture(t, transport, { atRoot: true, launcher: 'gigacode' });
+  const first = await fetch(f.h.srv.url + f.route + '/attachments?name=work.zip', {
+    method: 'POST', headers: { 'x-harness-token': f.h.srv.token }, body: Buffer.from('archive fixture'),
+  });
+  assert.equal(first.status, 200);
+  const archive = (await first.json()).path;
+  const task = mode === 'queue' ? 'Сравни требования к сервисам' : 'Собери контракты сервисов';
+  const original = task + ' #steer-files [Файл №1]\n\nВложения:\n1. ' + archive;
+  const opened = await f.h.api('POST', f.route + '/messages', { text: original, manualSend: true, clientMessageId: 'image-original' });
+  assert.equal(opened.status, 200);
+  await f.tool('first');
+  const state = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  const lead = await state();
+  assert.ok(lead.atRoot && lead.readOnly && lead.routingId && lead.role === 'coordinator');
+  const providerPid = async () => transport === 'acp' ? (await state()).acpConnection.pid : (await state()).pid;
+  const pid = await providerPid();
+  assert.ok(pid);
+  const { file, png } = await uploadImage(f);
+  const draft = await uploadImage(f);
+  fs.writeFileSync(path.join(f.chat.cwd, 'unpublished.json'), JSON.stringify(draft.file));
+  const sentDir = path.resolve(file, '..', '..', 'sent');
+  const initial = fs.readdirSync(sentDir);
+  assert.equal(initial.length, 1);
+  assert.ok(initial[0].endsWith('-work.zip'));
+  assert.ok(!f.records('prompts')[0].includes(path.dirname(archive)));
+  assert.ok(f.records('prompts')[0].includes(path.join(sentDir, initial[0])));
+  const text = 'Задачи [Изображение №1]\n\nВложения:\n1. ' + file;
+  const item = await f.send(text, 'image-correction', mode);
+  if (mode === 'queue') {
+    assert.equal((await state()).queue[0].inBandTurn, undefined);
+    const choose = () => f.h.api('POST', f.route + '/queue/send',
+      { targetId: item.id, expectedTurn: 1, manualSend: true });
+    assert.equal((await choose()).status, 200);
+    assert.equal((await choose()).status, 200);
+  }
+  assert.equal((await state()).queue[0].inBandTurn, 1);
+  assert.deepEqual(fs.readdirSync(sentDir), initial, 'the CLI cannot see queued files yet');
+  f.gate('first.open');
+  await waitFor(() => f.records('mcp').length);
+  assert.equal((await f.receipt('image-correction')).state, 'dispatching');
+  if (transport === 'acp') fs.writeFileSync(path.join(sentDir, 'extra.txt'), 'not delivered by a user');
+  f.gate('first.publish');
+  await f.tool('second');
+  assert.equal(await providerPid(), pid);
+  if (transport === 'acp') assert.deepEqual(f.records('client-read'), [
+    { sent: 'archive fixture', draftDenied: true, plantedDenied: true },
+  ]);
+  const [a, correction, b] = f.records('operations');
+  assert.deepEqual([a, b], ['A', 'B']);
+  const [intro, deliveredFile] = correction.split('\n\nВложения:\n1. ');
+  assert.equal(intro, 'Задачи [Изображение №1]');
+  assert.deepEqual(f.records('image'), [{ bytes: png.toString('base64'), roots: [sentDir] }]);
+  assert.equal(path.dirname(deliveredFile), sentDir);
+  assert.deepEqual(fs.readdirSync(sentDir).sort(), [...initial, path.basename(deliveredFile), ...(transport === 'acp' ? ['extra.txt'] : [])].sort());
+  assert.ok(!correction.includes(draft.file));
+  assert.deepEqual(fs.readFileSync(deliveredFile), png);
+  assert.equal((await f.receipt('image-correction')).via, 'mcp');
+  const visible = (await f.messages()).filter(m => m.clientMessageId === 'image-correction');
+  assert.deepEqual(visible.map(m => [m.turn, m.text, m.deliveryState]), [[1, text, 'completed']]);
+  f.gate('second.open');
+  f.gate('second.publish');
+  await waitFor(async () => (await f.receipt('image-original')).state === 'completed');
+  assert.equal(f.records('prompts').length, 1);
+  assert.equal(f.records('operations').length, 4);
+});
+
+test('вложения из другого чата, изменённые файлы и отменённый ввод не публикуются в текущем ходе', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-flow', 'scope-original');
+  await f.tool('first');
+  const other = await f.h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: f.h.dataDir });
+  const { file } = await uploadImage(f);
+  const foreign = (await uploadImage(f, other.body.id)).file;
+  const sent = path.resolve(file, '..', '..', 'sent');
+  const body = name => 'Смотри [Изображение №1]\n\nВложения:\n1. ' + name;
+  const state = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  const cancel = async id => assert.equal((await f.h.api('DELETE', f.route + '/queue/' + id)).status, 200);
+  const link = path.join(path.dirname(file), '20260101-000000-link.png');
+  fs.linkSync(foreign, link);
+  for (const [i, name] of [foreign, link, path.join(path.dirname(file), 'absent.png')].entries()) {
+    const item = await f.send(body(name), 'scope-rejected-' + i);
+    assert.equal((await state()).queue[0].inBandTurn, undefined);
+    await cancel(item.id);
+  }
+  const withdrawn = await f.send(body(file), 'scope-cancelled');
+  assert.equal((await state()).queue[0].inBandTurn, 1);
+  await cancel(withdrawn.id);
+  const changed = await f.send(body(file), 'scope-changed');
+  fs.writeFileSync(file, 'changed before delivery');
+  f.gate('first.open');
+  await waitFor(() => f.records('mcp').length);
+  assert.equal(f.records('mcp')[0].content.length, 1);
+  assert.deepEqual(fs.readdirSync(sent), []);
+  assert.equal((await f.receipt('scope-cancelled')).state, 'cancelled');
+  assert.equal((await f.receipt('scope-changed')).state, 'queued');
+  await cancel(changed.id);
+  for (const gate of ['first.publish', 'second.open', 'second.publish']) f.gate(gate);
+  await waitFor(async () => (await f.receipt('scope-original')).state === 'completed');
+  assert.deepEqual(f.records('operations'), ['A', 'B', 'C']);
+});
+
+test('после ручной остановки повторный выбор «Сейчас» отправляет именно отложенное изображение', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-shell', 'photo-original');
+  await f.tool('shell');
+  const { file } = await uploadImage(f);
+  const text = 'Задачи [Изображение №1]\n\nВложения:\n1. ' + file;
+  const target = await f.send(text, 'photo-selected', 'queue');
+  await f.send('Пока в очереди', 'photo-later', 'queue');
+  const state = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  const choose = () => f.h.api('POST', f.route + '/queue/send',
+    { targetId: target.id, expectedTurn: 1, manualSend: true, interrupt: false });
+  assert.equal((await choose()).status, 200);
+  f.gate('shell.finish');
+  await waitFor(() => f.records('operations').includes('shell effect'));
+  await f.h.api('POST', f.route + '/stop');
+  await waitFor(async () => {
+    const s = await state();
+    return s.status === 'stopped' && !s.stopping && !s.pid && !s.turnClosing;
+  });
+  assert.equal((await f.receipt('photo-selected')).state, 'queued');
+  const { instanceId } = (await f.h.api('GET', '/api/runtime/status')).body;
+  await f.h.api('POST', '/api/runtime/pause', { instanceId });
+  const sent = await choose();
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.ok(sent.body.turnCount === 2 || sent.body.executionQueued, 'a successful send must start or wait for admission');
+  await waitFor(async () => (await f.receipt('photo-selected')).state === 'completed');
+  assert.equal((await choose()).status, 409);
+  assert.equal(f.records('prompts').filter(p => p.includes('Задачи [Изображение №1]')).length, 1);
+  assert.equal((await f.messages()).filter(m => m.clientMessageId === 'photo-selected').length, 1);
+  assert.equal((await f.receipt('photo-later')).state, 'queued');
+  assert.equal((await f.h.api('GET', '/api/runtime/status')).body.mode, 'paused');
 });
 
 test('Сейчас не отменяет занятую оболочку и передаёт выбранное сообщение первым после естественного завершения', async t => {

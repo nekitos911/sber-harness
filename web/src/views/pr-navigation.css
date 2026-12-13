@@ -69,6 +69,7 @@
   .pr-merge-bar > .btn { width: 100%; max-width: 100%; }
   .pr-detail .pr-comments .md-preview { padding: 10px 12px; }
 }
+.pr-detail .dp-scroll { container-type: size; }
 .pr-changes { min-width: 0; container: diff-view / inline-size; }
 .pr-diff-toolbar {
   position: sticky;
@@ -85,7 +86,7 @@
 .pr-diff-toolbar .segmented { margin-left: auto; }
 .pr-diff-toolbar .icon-btn[aria-pressed="true"] { color: var(--ink); background: var(--active); }
 .pr-diff-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 12px; }
-.pr-diff-layout[data-tree] { grid-template-columns: clamp(184px, 26%, 280px) minmax(0, 1fr); }
+.pr-diff-layout[data-tree] { grid-template-columns: clamp(184px, 26%, 380px) minmax(0, 1fr); }
 .pr-changes .dp-files {
   position: sticky;
   top: 90px;
@@ -95,7 +96,8 @@
 }
 .pr-changes .dp-files .search { margin: 0; width: 100%; min-width: 0; }
 .pr-changes .dp-files .input { height: 28px; font-size: var(--fs-sm); }
-.pr-tree-scroll { overflow: auto; max-height: max(160px, calc(100dvh - 355px)); min-height: 28px; overscroll-behavior: contain; }
+/* Leave room for the sticky toolbar (90px), the file search and the bottom inset. */
+.pr-tree-scroll { overflow: auto; max-height: max(120px, calc(100cqh - 156px)); min-height: 28px; overscroll-behavior: contain; }
 .pr-tree-scroll details { min-width: 0; }
 .pr-tree-scroll summary { list-style: none; cursor: pointer; }
 .pr-tree-scroll details[open] > summary .chev { transform: rotate(90deg); }
@@ -108,7 +110,7 @@
 @container diff-view (max-width: 605px) {
   .pr-diff-layout[data-tree] { grid-template-columns: minmax(0, 1fr); }
   .pr-changes .dp-files { position: static; }
-  .pr-tree-scroll { max-height: min(24dvh, 175px); }
+  .pr-tree-scroll { max-height: 28cqh; }
 }
 .pr-detail .dp-file[aria-current="location"] {
   color: var(--ink);

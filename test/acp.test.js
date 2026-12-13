@@ -185,7 +185,9 @@ test('a prompt streams text, thought and plan; the next message reuses the same 
   assert.ok(msgs.some((m) => m.kind === 'system' && /^План:\n✓ ответить$/.test(m.text)));
   assert.deepEqual(await said(chat.id), ['ACP mock, turn 1. Done.']);
   const [rec] = records();
-  assert.deepEqual(rec.argv, ['--acp', '--approval-mode', 'auto']);
+  const sent = path.join(dataDir, 'runs', chat.id, 'sent');
+  assert.deepEqual(rec.argv, ['--acp', '--approval-mode', 'auto', '--include-directories', sent]);
+  assert.deepEqual(fs.readdirSync(sent), [], 'draft uploads are outside the provider directory');
   const harnessMcp = rec.mcpServers.find((m) => m.name === 'harness');
   assert.deepEqual([harnessMcp.command, harnessMcp.args], [process.execPath, [path.join(CODE_ROOT, 'mcp', 'harness-mcp.js')]]);
   assert.ok(harnessMcp.env.some((e) => e.name === 'HARNESS_SESSION_ID' && e.value === chat.id));

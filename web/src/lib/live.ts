@@ -3,6 +3,7 @@ import { useStore } from '../store'
 import { ensureMessages } from '../ws'
 import type { Session } from '../types'
 import { cliLive, dur, sessionVisualState, STATE_LABEL } from './sessionState'
+import { turnStartLabel } from './turnStart'
 
 /** Name of the tool the session is running right now (from its transcript, when loaded). */
 export function useCurrentTool(s: Session) {
@@ -77,16 +78,15 @@ export function useStateLine(s: Session) {
   useSecondTick(v === 'running' || v === 'starting' || v === 'stalled')
   const now = Date.now()
   if (v === 'running') return start ? `работает · ${dur(now - start)}` : 'работает'
-  if (v === 'starting') return s.startWait ? `ждёт запуска · ${s.startWait}-й в очереди` : `запуск · ${dur(now - s.lastActivityAt)}`
+  if (v === 'starting') return `${turnStartLabel(s).toLowerCase()} · ${dur(now - (s.turnStartedAt ?? s.lastActivityAt))}`
   if (v === 'stalled') return `нет вывода ${dur(now - (s.lastEventAt ?? s.lastActivityAt))}`
   return v === 'idle' || v === 'terminal' ? '' : STATE_LABEL[v]
 }
 
-/** «Запуск… ждём MCP · 12 с» while the agent process is up but has not said anything yet. */
+/** The current turn can be waiting on an existing ACP connection. */
 export function useStartingLabel(s: Session) {
   const starting = s.status === 'running' && s.phase === 'starting'
-  const sec = useElapsed(s.lastActivityAt, starting)
+  const sec = useElapsed(s.turnStartedAt ?? s.lastActivityAt, starting)
   if (starting && s.startWait) return `Ждёт своей очереди на запуск (${s.startWait}-й): агенты стартуют по очереди, чтобы не перегружать машину`
-  if (starting && s.startNote) return `Запуск · ${sec} с — ${s.startNote}`
-  return starting ? `Запуск агента · ${sec} с` : ''
+  return starting ? `${turnStartLabel(s)} · ${sec} с${s.startNote ? ' — ' + s.startNote : ''}` : ''
 }

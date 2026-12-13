@@ -256,4 +256,11 @@ button.ov-next:hover { background: var(--deck-2); }
 .plan-steps .ov-search { margin: 2px 0 6px; }
 
 .ov-list[data-scroll] { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; align-content: start; }
+/* The work panel scrolls as a whole. Nested file lists keep their own limit. */
+.ov :is(.ov-workers, .ov-repos, .ov-timeline) .ov-list[data-scroll]:not(.ov-list .ov-list) {
+  --list-height: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+}
+.ov-repos .ov-list .ov-list { --list-height: initial; }
 .scroll-more { justify-self: center; }

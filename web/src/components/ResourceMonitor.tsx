@@ -227,9 +227,9 @@ export function ResourceMonitor() {
         <div>
           <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => {
             close()
-            setState({ settingsCategory: 'Субагенты', settingsModelAgent: null })
+            setState({ settingsCategory: 'Ресурсы', settingsModelAgent: null, settingsProject: undefined })
             openScreen('settings')
-          }}>Настроить нагрузку</Button>
+          }}>Настройки ресурсов</Button>
           {canReclaim && <Button size="sm" disabled={!connected} busy={busy} onClick={() => void reclaim()}
             tip="Выгрузить неактивные истории и закрыть простаивающие подключения. Активные процессы продолжат работу.">
             Освободить память

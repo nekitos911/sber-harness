@@ -9,6 +9,7 @@ import { openFile, REVEAL } from '../WorktreeMenu'
 import { basename, fullTime, normPath, plural } from '../../lib/format'
 import { chatDiff } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
+import { turnStartLabel } from '../../lib/turnStart'
 import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
 import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
@@ -117,7 +118,6 @@ export const editLines = (lines: { kind: ' ' | '+' | '-'; text: string }[]): Dif
 function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const [open, setOpen] = useState(false)
   const [limit, setLimit] = useState(8)
-  const [query, setQuery] = useState('')
   const files = useMemo(() => {
     const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }>()
     for (const m of msgs) {
@@ -142,7 +142,6 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   }
   const added = files.reduce((a, [, c]) => a + c.added, 0)
   const removed = files.reduce((a, [, c]) => a + c.removed, 0)
-  const matches = open && query.trim() ? files.filter(([file]) => file.toLowerCase().includes(query.trim().toLowerCase())) : files
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
       <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -152,10 +151,8 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
         <ChevronRight className="chev" aria-hidden />
       </button>
       {open && <>
-        {files.length > 8 && <input className="input turn-file-search" type="search" aria-label="Найти изменённый файл" placeholder="Имя или путь файла" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(8) }} />}
-        {matches.slice(0, limit).map(([f, c]) => <TurnFileRow key={f} f={f} path={rel(f)} c={c} cwd={cwd} />)}
-        {!matches.length && <p className="tree-note">Файлы не найдены.</p>}
-        {matches.length > limit && <button className="btn btn-ghost btn-sm" type="button" onClick={() => setLimit(limit + 20)}>Показать ещё {Math.min(20, matches.length - limit)}</button>}
+        {files.slice(0, limit).map(([f, c]) => <TurnFileRow key={f} f={f} path={rel(f)} c={c} cwd={cwd} />)}
+        {files.length > limit && <button className="btn btn-ghost btn-sm" type="button" onClick={() => setLimit(limit + 20)}>Показать ещё {Math.min(20, files.length - limit)}</button>}
       </>}
     </section>
   )
@@ -269,7 +266,7 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
         : waiting ? session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждёт координатора' : 'Ждёт ответа' : 'Ждёт разрешения'
           : isContextCompacting(session) ? 'Сжимает контекст'
             : unverified ? 'Состояние процесса не подтверждено'
-              : starting ? 'Запуск агента'
+              : starting ? turnStartLabel(session)
                 : session.turnClosing ? 'Завершает ход' : session.stalled && !activity.tool ? 'Нет нового вывода'
                   : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты' : activity.text
   const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle

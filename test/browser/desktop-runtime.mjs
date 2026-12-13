@@ -104,6 +104,21 @@ try {
   await chat({ prompt: '#slow' });
   await shell('drain');
   await waitFor(() => !fs.existsSync(path.join(dataDir, 'server.json')), { what: 'drain finished after work' });
+  // An in-place update replaces Node and reloads the renderer, leaving Electron's main process alive.
+  const updating = shell('replace');
+  updating.catch(() => {});
+  await waitFor(() => fs.existsSync(path.join(dir, 'replace-ready')), { timeout: 60000, what: 'open desktop before update' });
+  const before = await api('runtime/status');
+  assert.equal(before.active, 0);
+  await api('runtime/shutdown', { instanceId: before.instanceId });
+  await waitFor(() => !fs.existsSync(path.join(dataDir, 'server.json')), { what: 'pre-update shutdown' });
+  const next = await prepareDesktopRuntime(CODE_ROOT, ['--port', new URL(before.url).port], env);
+  assert.equal(next.url, before.url);
+  assert.notEqual(next.instanceId, before.instanceId);
+  fs.writeFileSync(path.join(dir, 'replace-complete'), '');
+  await updating;
+  await waitFor(() => !fs.existsSync(path.join(dataDir, 'server.json')), { what: 'shutdown from the original Electron window' });
+  console.log('The original Electron process closed the verified replacement on the same origin after a page reload.');
 } finally {
   if (fs.existsSync(path.join(dataDir, 'server.json'))) {
     const current = await api('runtime/status');

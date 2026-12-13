@@ -16,9 +16,21 @@
   container-type: inline-size;
 }
 
+/* Let expanded tool paths set the width. Keep the compact layout and its container queries on small screens. */
+@media (min-width: 472px) {
+  .popover.ctx-pop[popover]:has(.ctx-category ul) {
+    container-type: normal;
+    width: max-content;
+    min-width: 456px;
+    max-width: min(800px, calc(100vw - 16px));
+  }
+}
+
 .ctx-usage { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; }
 .ctx-anchor .ctx-ring:is([data-level="low"], [data-level="nominal"]) .ctx-fill { stroke: var(--ink-2); }
-.ctx-anchor .ctx-ring[data-level="unknown"] .ctx-track { stroke-dasharray: 2 2; }
+.ctx-anchor .ctx-ring[data-level="unknown"]:not([data-compressed]) .ctx-track { stroke-dasharray: 2 2; }
+/* Rounded ends would turn a tiny fraction after compression into a much larger dot. */
+.ctx-anchor .ctx-ring[data-compressed] .ctx-fill { stroke-linecap: butt; transition: none; }
 :is(.ctx-pop, .ctx-preview) .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }
 .ctx-pop .ctx-info summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-sm); padding-block: 4px; }
 .ctx-pop .ctx-info[open] small { display: block; margin-top: 4px; }
@@ -62,7 +74,11 @@
   .ctx-pop .ctx-category .ctx-share { margin-inline-start: auto; }
 }
 
-.popover.picker.model-picker { width: min(480px, calc(100vw - 16px)); max-width: none; }
+.popover.picker.model-picker {
+  width: max-content;
+  min-width: min(480px, calc(100vw - 16px));
+  max-width: min(960px, calc(100vw - 16px));
+}
 .picker.model-picker .combo { width: 100%; min-width: 0; max-width: none; }
 .model-picker .combo-list, .model-picker .option-main { grid-template-columns: minmax(0, 1fr); }
 .model-picker .option[aria-disabled="true"] { opacity: 1; color: var(--ink-3); }

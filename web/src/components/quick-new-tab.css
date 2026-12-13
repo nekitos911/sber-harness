@@ -1,10 +1,14 @@
 .popover.quick-tab {
-  width: min(316px, calc(100vw - 16px));
+  width: clamp(320px, 30vw, 520px);
+  max-width: calc(100vw - 16px);
+  display: flex;
+  flex-direction: column;
   padding: 8px;
   overflow: auto;
   overscroll-behavior: contain;
   -webkit-app-region: no-drag;
 }
+.quick-tab > :not(.quick-tab-results, .quick-tab-agents) { flex-shrink: 0; }
 .quick-tab .quick-tab-search { width: 100%; }
 .quick-tab-path, .quick-tab p, .quick-tab h3, .quick-tab-results small {
   margin: 0;
@@ -43,8 +47,9 @@
 .quick-tab-agent > button:first-child:enabled:hover, .quick-tab-results [aria-selected="true"] { background: var(--deck-2); }
 .quick-tab-agent > button:first-child:disabled { opacity: var(--control-disabled); cursor: default; }
 .quick-tab-agent > button:first-child svg, .quick-tab-results [role="option"] > svg { width: 15px; height: 15px; flex: none; color: var(--ink-2); }
-.quick-tab-results [role="option"] small { max-width: 42%; margin-left: auto; }
-.quick-tab-results, .quick-tab-agents { max-height: min(34vh, 260px); overflow: auto; }
+.quick-tab-results [role="option"] small { flex: none; max-width: 60%; margin-left: auto; }
+.quick-tab-results [role="option"] > span { white-space: normal; overflow-wrap: anywhere; }
+.quick-tab-results, .quick-tab-agents { overflow: auto; }
 .quick-tab p:not(:empty) { padding: 8px 6px; overflow-wrap: anywhere; }
 .quick-tab :is(.quick-tab-agent, .quick-tab-tools) button:focus-visible { outline-offset: -2px; }
 

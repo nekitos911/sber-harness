@@ -1,5 +1,6 @@
 /* Оставляем место и для рисок, и для области нажатия между текстом и прокруткой. */
-.chat-scroll:has(+ .msg-nav) > .chat-col {
+.chat-scroll:has(+ .msg-nav) > .chat-col,
+.msg-nav + .chat-bottom > .chat-col {
   padding-inline-end: max(clamp(12px, 2.4vw, 24px), 48px - (100cqw - min(100cqw, var(--chat-reading-width, 800px))) / 2);
 }
 .msg-nav {

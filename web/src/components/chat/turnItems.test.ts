@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
 import { buildItems } from './turnItems.ts'
+import type { Message } from '../../types'
 
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
 const history = historyMessages(parseHistoryFile(file, readFileSync(file, 'utf8')), 'mock')
@@ -48,4 +49,46 @@ test('auto permissions do not split adjacent calls, hide errors or repeat their 
   const other = { ...approval, autoPermissionToolId: 'other' }
   assert.deepEqual(buildItems([other, next], 1, null).map(row => row.kind), ['msg', 'tools'])
   assert.deepEqual(buildItems([{ ...other, text: 'Другой формат', autoPermissionToolId: 'two' }, next], 1, null).map(row => row.kind), ['tools'])
+})
+
+const request: Message = { id: 'cmd', kind: 'user', from: 'user', text: '/compress', at: 1, turn: 3, sessionId: 'demo', tool: null }
+const output: Message = { ...request, id: 'result', kind: 'assistant', from: null, text: 'Compressing context...Context compressed (~64224 -> ~207).' }
+
+test('a finished compression replaces both chat bubbles, preserving the original in diagnostic mode', () => {
+  const pair = [request, output]
+  assert.deepEqual(buildItems(pair, null, null), [
+    { kind: 'compacted', key: 'compacted-cmd', id: 'cmd', result: { before: 64224, after: 207 } },
+  ])
+  for (const mode of ['diagnostic', 'detailed'] as const) {
+    const items = buildItems(pair, null, null, 0, undefined, undefined, mode)
+    assert.deepEqual(items.flatMap(item => item.kind === 'msg' ? [item.m] : []), pair)
+  }
+  assert.deepEqual(buildItems(pair, 3, null).map(row => row.kind), ['msg', 'msg'])
+  for (const state of ['running', 'failed', 'stopped'] as const) {
+    const items = buildItems(pair, null, null, 0, undefined, { state, turn: 3 })
+    assert.deepEqual(items.map(row => row.kind), ['msg', 'msg'])
+  }
+  for (const deliveryState of ['queued', 'dispatching', 'cli_activity', 'cancelled', 'unknown_delivery'] as const) {
+    assert.deepEqual(buildItems([{ ...request, deliveryState }, output], null, null).map(row => row.kind), ['msg', 'msg'])
+  }
+})
+
+test('an empty command needs a completion receipt and never invents token counts', () => {
+  const empty = { ...output, text: '' }
+  assert.deepEqual(buildItems([request, empty], null, null).map(row => row.kind), ['msg'])
+  const completed = buildItems([request, empty], null, null, 0, undefined, { state: 'completed', turn: 3 })
+  assert.deepEqual(completed, [{ kind: 'compacted', key: 'compacted-cmd', id: 'cmd', result: 'completed' }])
+  assert.deepEqual(buildItems([{ ...request, deliveryState: 'completed' }], null, null), completed)
+})
+
+test('a context detail placeholder is quiet only for the exact command and exact empty response', () => {
+  const command = { ...request, text: '/context detail' }
+  const response = { ...output, text: 'Command executed successfully.' }
+  assert.deepEqual(buildItems([command, response], null, null), [
+    { kind: 'compacted', key: 'compacted-cmd', id: 'cmd', result: 'no-report' },
+  ])
+  for (const pair of [[{ ...command, text: '/context' }, response], [request, response], [command, output],
+    [command, { ...response, text: response.text + '\nContext window: 128000 tokens' }], [command, { ...response, from: 'worker' }]]) {
+    assert.deepEqual(buildItems(pair, null, null).map(row => row.kind), ['msg', 'msg'])
+  }
 })

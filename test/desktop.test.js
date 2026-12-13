@@ -12,6 +12,7 @@ import { CODE_ROOT } from '../server/config.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
 import { desktopProfile, registerFolderPicker } from '../scripts/desktop-app.js';
 import { desktopLifecycle } from '../scripts/desktop-lifecycle.js';
+import { runtimeProof } from '../server/runtime-control.js';
 import { bundleScript, desktopEntry, infoPlist, makeShortcuts } from '../scripts/shortcut.js';
 process.env.HARNESS_TEST_NO_REAL_CLI = '1'; // the harness these tests start never runs the real agent CLI by itself
 
@@ -316,4 +317,102 @@ test('режим сна общий для окон, зависит от акти
   assert.match((await recovered.call('keep-awake')).warning, /недоступны/);
   await assert.rejects(recovered.call('keep-awake', 'always'), /прочитать настройки/);
   assert.equal(fs.readFileSync(prefs, 'utf8'), '{');
+});
+
+// Keep the Electron main process open while the server behind its renderer is replaced.
+function restartDesktop(t, close) {
+  const dataDir = tmp('harness-desktop-update-');
+  const app = new EventEmitter(), windows = [], errors = [], posts = [], calls = [];
+  let live, token, valid, quits = 0, created = 0;
+  app.quit = () => { quits++; app.emit('will-quit'); };
+  t.after(() => { app.emit('will-quit'); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  const replace = (n, options = {}) => {
+    live = { pid: options.pid ?? 8000 + n, instanceId: 'run-' + n, dataDir: options.dataDir ?? dataDir,
+      url: options.url ?? 'http://127.0.0.1:41000', ready: options.ready ?? true };
+    valid = options.valid ?? true;
+    token = 'token-' + n;
+    fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify({ pid: live.pid, url: live.url }));
+    fs.writeFileSync(path.join(dataDir, 'token'), token);
+    return live;
+  };
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const u = new URL(url);
+    const owner = opts.headers?.['x-harness-token'];
+    calls.push({ path: u.pathname, owner });
+    if (u.pathname === '/api/health') {
+      return Response.json({ ...live, ok: true, proof: valid ? runtimeProof(token, u.searchParams.get('challenge'), live) : 'wrong' });
+    }
+    if (opts.method === 'POST') posts.push({ path: u.pathname, owner, body: JSON.parse(opts.body) });
+    if (owner !== token) return Response.json({}, { status: 401 });
+    if (opts.body && JSON.parse(opts.body).instanceId !== live.instanceId) return Response.json({}, { status: 409 });
+    return Response.json({ ...live, mode: 'running', activeAgents: 0 });
+  });
+  const runtime = replace(1);
+  fs.writeFileSync(path.join(dataDir, 'desktop-preferences.json'), JSON.stringify({ close }));
+  const desktop = desktopLifecycle({ runtime, api: { app, BrowserWindow: { getAllWindows: () => windows },
+    dialog: { showErrorBox: (_, text) => errors.push(text) } }, show() {
+    created++;
+    const actions = new Map(), frame = { origin: runtime.url };
+    const contents = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false,
+      ipc: { handle: (name, fn) => actions.set(name, fn) }, send(name, data) { if (name === 'desktop:close-prompt') this.prompt = data; } });
+    const win = Object.assign(new EventEmitter(), { webContents: contents, show() {}, focus() {}, isMinimized: () => false,
+      isDestroyed: () => !windows.includes(win),
+      call: (name, arg) => actions.get('desktop:' + name)({ sender: contents, senderFrame: frame }, arg),
+      close() {
+        let cancelled = false;
+        win.emit('close', { preventDefault() { cancelled = true; } });
+        if (!cancelled) { windows.splice(windows.indexOf(win), 1); win.emit('closed'); }
+      } });
+    windows.push(win);
+    return win;
+  } });
+  const win = desktop.open();
+  const respond = action => win.call('close-response', { action, id: win.webContents.prompt.id });
+  const settle = async () => {
+    for (let i = 0; i < 50 && !quits && !errors.length; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(errors, []);
+    assert.equal(created, 1, 'never reopen the stale renderer');
+    assert.equal(quits, 1);
+    assert.equal(windows.length, 0);
+  };
+  return { replace, runtime, win, respond, settle, posts, calls };
+}
+
+test('после обновления закрытие из прежнего Electron останавливает подтверждённый сервер того же профиля', async t => {
+  const f = restartDesktop(t, 'stop');
+  f.replace(2);
+  f.win.close();
+  assert.equal(f.win.webContents.prompt.phase, 'stop');
+  await f.respond('confirm-stop');
+  await f.settle();
+  assert.deepEqual(f.posts, [{ path: '/api/runtime/shutdown', owner: 'token-2',
+    body: { confirmed: true, stopActive: true, instanceId: 'run-2' } }]);
+  assert.equal(f.calls[0].path, '/api/health');
+  assert.equal(f.calls[0].owner, undefined);
+});
+
+test('чтение статуса подхватывает проверенный перезапуск, подтверждение не переносится через следующий перезапуск', async t => {
+  const f = restartDesktop(t, 'ask');
+  f.replace(2);
+  assert.equal(await f.win.call('runtime-mode'), 'running');
+  f.win.close();
+  await f.respond('stop');
+  assert.equal(f.win.webContents.prompt.phase, 'stop');
+  f.replace(3);
+  assert.equal(await f.win.call('runtime-mode'), 'running');
+  await f.respond('confirm-stop');
+  await f.settle();
+  assert.deepEqual(f.posts, []);
+});
+
+for (const [label, change] of [
+  ['нет подписи', { valid: false }], ['изменился адрес', { url: 'http://127.0.0.1:41001' }],
+  ['другой профиль', { dataDir: os.tmpdir() }], ['не готов', { ready: false }],
+]) test('закрытие устаревшего окна без управления другим сервером — ' + label, async t => {
+  const f = restartDesktop(t, 'drain');
+  f.replace(2, change);
+  f.win.close();
+  await f.settle();
+  assert.ok(f.calls.every(c => !c.owner));
+  assert.deepEqual(f.posts, []);
 });

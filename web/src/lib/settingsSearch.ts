@@ -10,6 +10,8 @@ const terms = [
   ['headless', 'отдельный запуск', 'на каждое сообщение'],
   ['acp', 'процесс на чат'],
   ['openspec', 'opsx'],
+  ['память', 'памяти', 'оперативная', 'оперативной', 'озу', 'ram', 'memory'],
+  ['ресурсы', 'ресурсов', 'нагрузка', 'нагрузку'],
 ]
 
 export function matchesSettingSearch(text: string, query: string) {

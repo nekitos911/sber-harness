@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError, errorText } from '../../api'
+import { api, ApiError } from '../../api'
 import { getState, useStore, useThrottledStore } from '../../store'
 import { contextBlocked, contextBusy, contextPresentation, estimateChatContext, profileBusy, type ContextRow } from '../../lib/chatContextEstimate'
 import { RefreshCw, Search, X } from 'lucide-react'
@@ -95,68 +95,56 @@ export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, 
 }) {
   const [report, setReport] = useState<Report | null>(null)
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(canReport)
+  const [busy, setBusy] = useState(true)
   const [search, setSearch] = useState(false)
   const [query, setQuery] = useState('')
   const request = useRef<AbortController | null>(null)
   const url = '/sessions/' + encodeURIComponent(sessionId) + '/context'
-  const cacheOnly = running || blocked || !model || !canReport
+  const { local, stale } = contextPresentation(report, liveAt, running)
+  // A separate CLI process can only estimate the startup cost. It cannot update a live chat snapshot.
+  const canRefresh = canReport && !!model && !!report?.model && !running && !blocked && (local || report.scope !== 'active')
   async function load(refresh: boolean) {
-    request.current?.abort()
+    if (request.current) return
+    const available = () => {
+      const { sessions } = getState()
+      const chat = sessions.find(s => s.id === sessionId)
+      return chat && !contextBlocked(chat) && !contextBusy(chat) && !profileBusy(sessions, chat.agent)
+    }
+    if (refresh && (!canRefresh || !available())) return
     const controller = new AbortController()
     request.current = controller
     const { signal } = controller
-    const read = async (suffix: string) => {
-      const data = await api<Report>('GET', url + suffix, undefined, { signal })
-      return model && data.model && data.model.toLowerCase() !== model.toLowerCase() ? null : data
-    }
-    const canMeasure = () => {
-      const { sessions } = getState()
-      const chat = sessions.find(s => s.id === sessionId)
-      return !signal.aborted && !cacheOnly && chat && !contextBlocked(chat) && !contextBusy(chat) && !profileBusy(sessions, chat.agent)
-    }
     setBusy(true)
     setError('')
     try {
-      const cached = await read('?detail=1')
-      if (signal.aborted) return
-      setReport(cached)
-      if (!cached || !canMeasure() || (!refresh && contextPresentation(cached, liveAt, running).reuse)) return
-      if (!refresh) {
-        // Background chat events can spend up to 500 ms in the WebSocket batch.
-        await new Promise(resolve => window.setTimeout(resolve, 500))
-        if (!canMeasure()) return
+      const data = await api<Report>('GET', url + (refresh ? '?detail=1&refresh=1' : '?detail=1'), undefined, { signal })
+      if (signal.aborted || (refresh && !available())) return
+      if (!Array.isArray(data?.items) || (model && data.model && data.model.toLowerCase() !== model.toLowerCase()) ||
+          (refresh && (!data.items.length || data.stale))) {
+        if (refresh) setError('CLI не вернул актуальную разбивку контекста.')
+        return
       }
-      try {
-        const data = await read('?detail=1&refresh=1')
-        if (!signal.aborted) setReport(data)
-      } catch (e) {
-        if (!canMeasure()) return
-        if (e instanceof ApiError && e.status === 502 && e.message.includes('не возвращает чисел')) {
-          if (!cached.items.length) {
-            const brief = await read('?refresh=1')
-            if (!signal.aborted) setReport(brief)
-          }
-          return
-        }
-        throw e
-      }
+      setReport(data)
     } catch (e) {
-      if (!signal.aborted) setError(errorText(e))
-    } finally { if (!signal.aborted) setBusy(false) }
+      if (signal.aborted) return
+      setError(!refresh ? 'Не удалось прочитать сохранённую разбивку.'
+        : e instanceof ApiError && e.status === 409 ? 'Чат изменился или агент занят. Оценка не обновлена.'
+        : 'CLI не вернул разбивку контекста.')
+    } finally {
+      if (request.current === controller) request.current = null
+      if (!signal.aborted) setBusy(false)
+    }
   }
   useEffect(() => {
-    if (!canReport) { setReport(null); setBusy(false); setError(''); return }
     let active = true
     queueMicrotask(() => { if (active) void load(false) })
-    return () => { active = false; request.current?.abort() }
-  }, [url, model, running, blocked, canReport])
+    return () => { active = false; request.current?.abort(); request.current = null }
+  }, [url, model])
 
   const rows = sorted(report?.items ?? [])
-  const { local, stale } = contextPresentation(report, liveAt, running)
   const total = stale ? report?.effective ?? report?.nominal ?? null : limit ?? report?.nominal ?? null
   const estimate = report?.scope === 'estimate'
-  const source = report?.source === 'cli-helper' ? 'Оценка в отдельной сессии' :
+  const source = report?.source === 'cli-helper' ? 'Оценка CLI в отдельной сессии' :
     report?.source === 'cli-session' ? estimate ? 'Оценка CLI при запуске' : 'Снимок чата' : 'Каталог модели'
   const filter = local ? '' : query.trim().toLocaleLowerCase()
   const filtered = filter ? filterRows(rows, filter) : rows
@@ -177,12 +165,11 @@ export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, 
       <strong>{local ? 'Локальная оценка переписки' : 'Расход по категориям'}</strong>
       {!local && <button className="icon-btn icon-btn-sm" type="button" aria-label="Поиск по категориям"
         aria-expanded={search} onClick={() => { setSearch(!search); setQuery('') }}>{search ? <X /> : <Search />}</button>}
-      {!cacheOnly && <Button size="sm" icon={<RefreshCw />} busy={busy} tip="Запросить новый снимок CLI без сообщения в чат"
+      {canRefresh && <Button size="sm" icon={<RefreshCw />} busy={busy} tip="Оценить начальный контекст в отдельном процессе CLI без сообщения в чат"
         onClick={() => void load(true)}>Обновить оценку</Button>}
     </div>
     {local && <LocalContext sessionId={sessionId} compressedThrough={compressedThrough} />}
-    {running && !blocked && canReport && model && <small className="muted">Обновим отчёт CLI, когда агент освободится.</small>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p className="muted" role="status">{error}</p>}
     {local ? breakdown && <details className="ctx-cached"><summary>{caption}</summary>{breakdown}</details>
       : <><small className="muted">{caption}</small>{breakdown}</>}
     {report && !stale && (rows.length > 0 || report.effective != null || report.reserve != null || limits.some(([, n]) => n != null)) && <details className="ctx-thresholds">

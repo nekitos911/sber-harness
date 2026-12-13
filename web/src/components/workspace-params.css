@@ -7,10 +7,15 @@
 .sbp-active { margin: 8px; font-size: var(--fs-sm); color: var(--ink-2); }
 .sbp-tools { padding: 4px 8px; }
 .popover.sbp-sub .input { width: 100%; }
-.popover.sbp-sub .sbp-list { max-height: min(70dvh, calc(var(--list-room) - 90px)); }
+.popover.sbp-sub:has(.sbp-list) { width: clamp(390px, 44vw, 720px); max-width: calc(100vw - 16px); }
+.popover.sbp-sub > [role="group"]:has(.sbp-list) {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr);
+  max-height: calc(var(--list-room, 100dvh) - 4px);
+}
+.popover.sbp-sub .sbp-list { grid-template-columns: minmax(0, 1fr); align-content: start; max-height: none; }
 .sbp-project { padding: 5px 0; border-bottom: 1px solid var(--rule); }
 .sbp-project .checkbox { flex: 1; min-width: 0; }
-.sbp-project .checkbox-label { min-width: 0; overflow-wrap: anywhere; }
+.sbp-project .checkbox-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .sbp-project small { display: block; color: var(--ink-3); font-size: var(--fs-xs); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .sidebar .sb-params[data-dot]::after { display: none; }
 .sidebar .sb-params[data-dot] { grid-auto-flow: column; width: auto; gap: 4px; padding-inline: 5px; background: var(--deck-3); }

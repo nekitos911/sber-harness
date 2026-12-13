@@ -447,6 +447,8 @@ try {
       assert.equal(quoted.text, 'Уточни этот фрагмент');
       await verifyLiveSend(app, evaluate, call);
       await verifyToolTranscript(app, evaluate);
+      await verifyIdleTranscript(app, evaluate, call);
+      await verifyResourceSettings(app, evaluate, until);
       await evaluate(async () => (await import('/src/store.ts')).setState({ conn: 'closed', authExpired: true }));
       await until('reload is focused in the restart warning', () => evaluate(() =>
         document.activeElement?.matches('dialog.auth-card:modal button')));
@@ -487,12 +489,13 @@ async function verifyLiveSend(server, evaluate, call) {
   const gate = name => fs.writeFile(path.join(cwd, name), '');
   const active = '.tabpanel:not([hidden]) .chat ';
   await until('first active tool', async () => (await messages()).some(m => m.tool?.id === 'first'));
-  const pid = (await state()).pid;
+  const pid = (await state()).acpConnection.pid;
+  assert.ok(pid, 'the current chat has a live ACP process');
   await evaluate(async id => {
     localStorage.setItem('harness.composer.delivery', 'queue');
     (await import('/src/store.ts')).openSession(id);
   }, chat.id);
-  const send = async (text, modifiers) => {
+  const send = async (text, modifiers, image = false) => {
     await until('live composer', () => evaluate(sel => {
       const field = document.querySelector(sel);
       field?.focus();
@@ -500,6 +503,18 @@ async function verifyLiveSend(server, evaluate, call) {
     }, active + '.composer-input'));
     await call('Input.insertText', { text });
     await until('draft visible', () => evaluate((sel, t) => document.querySelector(sel + '.composer-input').value === t, active, text));
+    if (image) {
+      await evaluate(sel => {
+        const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+        const input = document.querySelector(sel + 'input[type=file]');
+        const dt = new DataTransfer();
+        dt.items.add(new File([bytes], 'Снимок.png', { type: 'image/png' }));
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      }, active);
+      await until('uploaded image in the live draft', () => evaluate(sel =>
+        document.querySelector(sel + '.composer-input').value.includes('[Изображение'), active));
+    }
     assert.ok(await evaluate(sel => !document.querySelector(sel + '.delivery-menu') &&
       !!document.querySelector(sel + 'button[aria-label="Режим подтверждений"]'), active));
     for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers });
@@ -536,17 +551,25 @@ async function verifyLiveSend(server, evaluate, call) {
   await gate('first.open');
   await gate('first.publish');
   await until('correction delivered', async () => (await messages()).some(m => m.deliveryVia === 'mcp' && m.text === 'После ответа'));
-  assert.equal((await state()).pid, pid);
+  assert.equal((await state()).acpConnection.pid, pid);
   await until('cancel hidden after delivery', () => evaluate(sel => !document.querySelector(sel), cancel));
   await until('second active tool', async () => (await messages()).some(m => m.tool?.id === 'second'));
   await send('Продолжай с этим уточнением', 0);
   await until('normal Enter still steers', async () => (await state()).queue[0]?.inBandTurn === 1);
+  await send('Учитывай и эту схему', 0, true);
+  await until('both text and image join the same live turn', async () => (await state()).queue[1]?.inBandTurn === 1);
+  assert.equal(await evaluate(sel => !!document.querySelector(sel + '.composer-queue'), active), false);
+  assert.equal((await state()).acpConnection.pid, pid);
   await gate('second.open');
   await gate('second.publish');
   await until('same turn completed', async () => (await state()).status === 'idle');
   assert.equal((await state()).turnCount, 1);
   assert.equal((await messages()).filter(m => m.text === 'После ответа').length, 1);
   assert.equal((await messages()).filter(m => m.deliveryVia === 'mcp' && m.text === 'Продолжай с этим уточнением').length, 1);
+  const delivered = (await messages()).filter(m => m.text?.startsWith('Учитывай и эту схему'));
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].deliveryVia, 'mcp');
+  assert.match(delivered[0].text, /\[Изображение №1\][\s\S]*Вложения:\n1\. .*Снимок\.png$/);
 }
 
 async function verifyToolTranscript(server, evaluate) {
@@ -598,4 +621,132 @@ async function verifyToolTranscript(server, evaluate) {
   await bottom();
   await until('open file survives scrolling, no stale arrow or unread marker', () => evaluate(sel =>
     document.querySelector(sel + '.turn-file[data-open=true]') && !document.querySelector(sel + '.to-bottom') && !document.querySelector(sel + '.new-divider'), active));
+}
+
+// Последняя сотня сообщений сворачивается до нескольких строк. Правки хода
+// находятся на предыдущей странице, а её кнопка попадает в область предзагрузки.
+async function verifyIdleTranscript(server, evaluate, call) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  await call('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await until('idle chat fixture', () => evaluate(async id =>
+    (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), id));
+  const result = await evaluate(async id => {
+    const store = await import('/src/store.ts');
+    const { legacyPage, PAGE_SIZE } = await import('/src/lib/transcriptPages.ts');
+    const at = Date.now() - 10000;
+    const message = (id, kind, text, turn = 2) => ({ id, kind, text, at, turn });
+    const commands = Array.from({ length: PAGE_SIZE - 2 }, (_, i) => i === 68 ? message('q3', 'user', 'И ещё проверь файлы') : ({
+      ...message('cmd-' + i, 'tool', ''), tool: { id: 'tool-' + i, name: 'run_shell_command', status: 'ok', input: { command: 'node --test' }, output: 'ok' },
+    }));
+    const rows = [
+      message('q1', 'user', 'Что уже сделано?', 1),
+      message('a1', 'assistant', 'Проверили требования.', 1),
+      message('q2', 'user', 'Сверь правки'),
+      ...Array.from({ length: 12 }, (_, i) => ({ ...message('edit-' + i, 'tool', ''), tool: {
+        id: 'edit-' + i, name: 'edit', status: 'ok', input: { file_path: 'src/report-' + i + '.ts', old_string: 'one', new_string: 'two' },
+      } })),
+      ...commands, message('report', 'assistant', Array.from({ length: 6 }, (_, i) => (i + 1) + '. Проверен компонент').join('\n')),
+      { ...commands[0], id: 'last', tool: { ...commands[0].tool, id: 'last' } },
+    ].map(row => ({ ...row, sessionId: id }));
+    const original = window.fetch;
+    let loads = 0;
+    window.fetch = (input, init) => {
+      const url = new URL(input, location.href);
+      if (url.pathname === '/api/sessions/' + id + '/messages') {
+        const view = url.searchParams.get('view');
+        if (view === 'user-nav') return Promise.resolve(Response.json({ count: 3, before: url.searchParams.get('anchor') === 'q1' ? 0 : 2, items: [] }));
+        if (view === 'page') {
+          const before = url.searchParams.get('before') ?? undefined;
+          if (before) loads++;
+          return Promise.resolve(Response.json({ ...legacyPage(rows, { before }), first: rows[0], refs: [], cursor: 0 }));
+        }
+      }
+      return original(input, init);
+    };
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const find = sel => document.querySelector('.tabpanel:not([hidden]) .chat ' + sel);
+    try {
+      store.openSession(id);
+      for (let i = 0; i < 120 && (!loads || !find('.msg-nav-mark[aria-current]') || !find('.turn-files-head')); i++) await frame();
+      const el = find('.chat-scroll');
+      const measure = () => [el.scrollTop, el.scrollHeight, el.clientHeight, find('.latest-turn-files')?.offsetHeight ?? 0,
+        find('.msg-nav-mark[aria-current]')?.dataset.number];
+      for (let i = 0; i < 10; i++) await frame();
+      const start = measure();
+      let movement = 0;
+      for (let i = 0; i < 36; i++) {
+        await frame();
+        if (measure().some((v, k) => v !== start[k])) movement++;
+      }
+      return { loads, start, movement };
+    } finally { window.fetch = original; }
+  }, id);
+  assert.equal(result.loads, 1, 'the previous page must not be reloaded while idle');
+  assert.equal(result.movement, 0, 'scroll position, size, changes and message navigator remain still');
+  const [top, height, viewport, summary, marker] = result.start;
+  assert.ok(top > 0 && Math.abs(height - viewport - top) <= 1 && summary > 0 && marker === '3', JSON.stringify(result));
+  const files = '.tabpanel:not([hidden]) .chat .latest-turn-files';
+  await evaluate(sel => document.querySelector(sel + ' .turn-files-head').click(), files);
+  await until('changes expand directly to files', () => evaluate(sel => {
+    const body = document.querySelector(sel);
+    return body?.querySelector('.turn-file') && !body.querySelector('input[type=search]');
+  }, files));
+  await evaluate(sel => document.querySelector(sel + ' .turn-files > button:last-child').click(), files);
+  await until('all twelve files available', () => evaluate(sel => document.querySelectorAll(sel + ' .turn-file').length === 12, files));
+  await evaluate(sel => document.querySelector(sel + ' .turn-file .disclosure-toggle').click(), files);
+  await until('expanded diff on the loaded page', () => evaluate(sel => !!document.querySelector(sel + ' .turn-file[data-open=true] .chat-diff'), files));
+}
+
+async function verifyResourceSettings(app, evaluate, until) {
+  const ui = label => '.settings-body button[aria-label="' + label + '"]';
+  const pick = async (label, value) => {
+    const selector = ui(label);
+    await until(label, () => evaluate(s => !!document.querySelector(s), selector));
+    await evaluate(s => document.querySelector(s).click(), selector);
+    const option = '[role="listbox"][aria-label="' + label + '"] [data-value="' + value + '"]';
+    await until(option, () => evaluate(s => !!document.querySelector(s), option));
+    await evaluate(s => document.querySelector(s).click(), option);
+  };
+  const saved = async () => (await app.api('GET', '/api/settings')).body;
+  const before = await saved();
+  const agent = 'acpmock';
+  assert.equal(before.agents[agent].transport, 'acp');
+  await evaluate(async () => {
+    const store = await import('/src/store.ts');
+    store.setState({ settingsCategory: 'Рабочее место' });
+    store.openScreen('settings');
+  });
+  await until('default agent in general settings', () => evaluate(s => !!document.querySelector(s), ui('Профиль новых чатов')));
+  const nav = '.settings-links button[aria-label="Ресурсы"]';
+  await evaluate(s => document.querySelector(s).click(), nav);
+  await pick('Бюджет памяти Harness', '4096');
+  await pick('Лимит исполнителей', '7');
+  await pick('Исполнителей на одну задачу', '5');
+  await pick('Параллельные проверки', '2');
+  await pick('Дополнительный резерв памяти', '512');
+  await pick('Профиль для настройки ресурсов', agent);
+  await pick('Одновременных запусков', '3');
+  await pick('Чатов в памяти', '6');
+  await pick('Из них без активности', '1');
+  await pick('Отключать после простоя', '10');
+  await until('resource limits persisted', async () => {
+    const { orchestration: o, agents } = await saved(), a = agents[agent];
+    return o.memoryBudgetMiB === 4096 && o.minFreeMemoryMiB === 512 && o.maxActiveWorkers === 7 &&
+      o.maxWorkersPerTask === 5 && o.maxConcurrentChecks === 2 && a.maxStarting === 3 &&
+      a.acpMaxLoaded === 6 && a.acpMaxWarm === 1 && a.acpIdleMin === 10;
+  });
+  const result = await saved();
+  assert.equal(result.defaultAgent, before.defaultAgent);
+  assert.equal(result.recovery.autoResume, before.recovery.autoResume);
+  assert.deepEqual(result.orchestration.smartFeatures, before.orchestration.smartFeatures);
+  assert.deepEqual(result.orchestration.workAreaByWorkspace, before.orchestration.workAreaByWorkspace);
+  for (const id of Object.keys(before.agents)) if (id !== agent) assert.deepEqual(result.agents[id], before.agents[id]);
+  await evaluate(() => document.querySelector('.settings-back').click());
+  await until('resource monitoring', () => evaluate(() => !!document.querySelector('.resource-trigger')));
+  await evaluate(() => document.querySelector('.resource-trigger').click());
+  await until('resource settings shortcut', () => evaluate(() => !!document.querySelector('.resource-actions button')));
+  await evaluate(() => document.querySelector('.resource-actions button').click());
+  await until('direct navigation to resources', () => evaluate(s =>
+    !!document.querySelector(s + '[aria-current=page]') && !!document.querySelector('#set-resources'), nav));
+  await evaluate(() => document.querySelector('.settings-back').click());
 }

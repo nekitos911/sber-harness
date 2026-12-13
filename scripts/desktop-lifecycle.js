@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { readJsonFile } from '../server/config.js';
 import { writeAtomic } from '../server/store.js';
+import { inspectRuntime } from './background.js';
 
 export const closeModes = ['background', 'tray', 'drain', 'stop', 'ask'];
 const sleepModes = ['off', 'agent', 'always'];
@@ -15,18 +16,30 @@ function currentRuntime(runtime) {
   } catch { return false; }
 }
 
+class RuntimeChanged extends Error {
+  constructor() { super('Сервер изменился. Обновите состояние перед повтором действия.'); }
+}
+
 export function runtimeClient(runtime) {
   const token = readFileSync(path.join(runtime.dataDir, 'token'), 'utf8').trim();
   return async (action = 'status', body) => {
-    if (!currentRuntime(runtime)) throw new Error('Экземпляр сервера изменился. Откройте Harness снова.');
+    if (!currentRuntime(runtime)) throw new RuntimeChanged();
     const response = await fetch(runtime.url + '/api/runtime/' + action, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(6000),
       headers: { 'x-harness-token': token, 'content-type': 'application/json' },
       body: body && JSON.stringify({ ...body, instanceId: runtime.instanceId }),
     });
-    if (!response.ok) throw new Error('Сервер отклонил запрос (' + response.status + ').');
+    if (!response.ok) {
+      if (response.status === 401 || !currentRuntime(runtime)) throw new RuntimeChanged();
+      // A replacement may reuse the same PID. A 409 on the original instance is a real refusal.
+      if (response.status === 409) {
+        const live = await inspectRuntime(runtime.dataDir).catch(() => null);
+        if (live && live.instanceId !== runtime.instanceId) throw new RuntimeChanged();
+      }
+      throw new Error('Сервер отклонил запрос (' + response.status + ').');
+    }
     const status = await response.json();
-    if (status.instanceId !== runtime.instanceId) throw new Error('Изменился экземпляр сервера.');
+    if (status.instanceId !== runtime.instanceId) throw new RuntimeChanged();
     return status;
   };
 }
@@ -63,7 +76,22 @@ export function desktopResourceMetrics(read, now = () => performance.now()) {
 
 export function desktopLifecycle({ api, runtime, icon, show }) {
   const { app, BrowserWindow, dialog, Menu, Tray, Notification } = api;
-  const request = runtimeClient(runtime);
+  let connection = { runtime, request: runtimeClient(runtime) };
+  // Reloading the page doesn't restart Electron. Authenticate a replacement for this
+  // data directory and origin before using its token, including on the last close.
+  async function reconnect() {
+    const next = await inspectRuntime(runtime.dataDir).catch(() => null);
+    if (!next?.ready || next.url !== runtime.url || !currentRuntime(next)) throw new RuntimeChanged();
+    connection = { runtime: next, request: runtimeClient(next) };
+    return connection;
+  }
+  async function readStatus(action) {
+    try { return await connection.request(action); }
+    catch (e) {
+      if (!(e instanceof RuntimeChanged)) throw e;
+      return (await reconnect()).request(action);
+    }
+  }
   const resourceMetrics = desktopResourceMetrics(() => app.getAppMetrics());
   const file = path.join(runtime.dataDir, 'desktop-preferences.json');
   let stored;
@@ -105,8 +133,9 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
   };
   const error = (e) => dialog.showErrorBox('Harness', e.message);
   const confirmStop = () => dialog.showMessageBoxSync({ type: 'warning', message: 'Остановить агентов, терминалы и сервер?', buttons: ['Отмена', 'Остановить и выйти'], defaultId: 0, cancelId: 0, noLink: true }) === 1;
-  const command = async (action, body = {}) => {
-    status = await request(action, body);
+  const command = async (action, body = {}, target = connection) => {
+    if (target.runtime.instanceId !== connection.runtime.instanceId) throw new RuntimeChanged();
+    status = await target.request(action, body);
     if (action === 'shutdown') { quitting = true; app.quit(); }
     else updateMenu();
   };
@@ -114,11 +143,12 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     if (!tray) return;
     const counts = status ? 'Агенты: ' + (status.activeAgents ?? 'нет данных') + ' · Задачи в очереди: ' + (status.waitingTasks ?? 'нет данных') +
       ' · Чаты ждут ответа: ' + (status.waitingForUser ?? 'нет данных') : 'Подключение к серверу';
-    const key = counts + status?.mode + status?.blockedReason;
+    const key = counts + status?.mode + status?.blockedReason + status?.instanceId;
     if (lastMenu === key) return;
     const draining = status?.mode === 'draining';
     const paused = status?.mode === 'paused';
-    const run = (action, body) => command(action, body).catch(error);
+    const target = connection;
+    const run = (action, body) => command(action, body, target).catch(error);
     tray.setToolTip('Harness — ' + counts);
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Открыть Harness', click: () => open() },
@@ -156,7 +186,9 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     if (refreshing || quitting) return;
     refreshing = true;
     try {
-      status = await request(prefs.notifications ? 'status?notifications=1' : 'status');
+      const latest = await readStatus(prefs.notifications ? 'status?notifications=1' : 'status');
+      if (latest.instanceId !== connection.runtime.instanceId || quitting) return;
+      status = latest;
       updateMenu();
       if (!prefs.notifications || !Array.isArray(status.notifications)) return;
       const notes = status.notifications;
@@ -172,7 +204,7 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
         seen = next; initialized = true; save();
       }
     } catch {
-      if (!windows().length && !currentRuntime(runtime)) app.quit();
+      if (!windows().length && !currentRuntime(connection.runtime)) app.quit();
       else { status = undefined; updateMenu(); }
     } finally { refreshing = false; syncSleep(); }
   }
@@ -212,10 +244,16 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
       return syncSleep();
     });
     handle('destination', () => { const target = links.get(win); links.delete(win); return target; });
-    handle('runtime-mode', async () => (await request()).mode);
+    let modeTarget = connection;
+    handle('runtime-mode', async () => {
+      const current = await readStatus();
+      if (current.instanceId !== connection.runtime.instanceId) throw new RuntimeChanged();
+      modeTarget = connection;
+      return current.mode;
+    });
     handle('resource-metrics', resourceMetrics);
-    handle('cancel-drain', () => command('cancel-drain'));
-    let outcome, approved, pending, timeout, sequence = 0;
+    handle('cancel-drain', () => command('cancel-drain', {}, modeTarget));
+    let outcome, approved, pending, timeout, closeTarget, sequence = 0;
     const clearPrompt = () => { clearTimeout(timeout); pending = undefined; };
     const closeWith = (action, remember = false) => {
       if (remember === true) {
@@ -265,6 +303,9 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
       if (quitting || windows().length > 1) { clearPrompt(); return; }
       if (action) { outcome = action; return; }
       if (pending) { event.preventDefault(); return; }
+      // Pin the server when the user starts closing. An approval must never move
+      // to another instance if the server changes while the chooser is open.
+      if (['ask', 'stop', 'drain'].includes(prefs.close)) closeTarget = reconnect().catch(() => null);
       if (prefs.close === 'ask' || prefs.close === 'stop') {
         event.preventDefault();
         prompt(prefs.close);
@@ -273,14 +314,28 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     win.on('closed', () => setImmediate(async () => {
       if (!outcome || windows().length || quitting) return;
       try {
-        if (outcome === 'stop') return await command('shutdown', { confirmed: true, stopActive: true });
-        if (outcome === 'drain') await command('drain');
+        if (outcome === 'stop' || outcome === 'drain') {
+          const target = await closeTarget;
+          if (windows().length || quitting) return;
+          if (!target) throw new RuntimeChanged();
+          if (outcome === 'stop') return await command('shutdown', { confirmed: true, stopActive: true }, target);
+          await command('drain', {}, target);
+        }
         if (outcome === 'tray' || outcome === 'drain') ensureTray();
         if (outcome === 'background' && tray) { tray.destroy(); tray = undefined; lastMenu = undefined; }
         syncSleep();
         if (!tray && !prefs.notifications) app.quit();
         else watch();
-      } catch (e) { open(); error(e); }
+      } catch (e) {
+        if (e instanceof RuntimeChanged || !currentRuntime(connection.runtime)) {
+          // There is no longer a trusted target for this approval. Never reopen
+          // a blank window against a different listener or retry a mutation.
+          if (!windows().length && !quitting) app.quit();
+          return;
+        }
+        open();
+        error(e);
+      }
     }));
     return win;
   }

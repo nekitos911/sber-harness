@@ -50,7 +50,7 @@ export function McpAccessTable({ help, entries, access, details, refresh, refres
     </div>
     {entries.length > 0 && <>
     <input className="input mcp-table-search" type="search" aria-label="Найти MCP-сервер" placeholder="Имя, источник или состояние" value={query} onChange={e => { setQuery(e.target.value); setLimit(32) }} />
-    <div className="mcp-table-scroll" tabIndex={filtered.length > 6 ? 0 : undefined} role="region" aria-label="Список серверов">
+    <div className="mcp-table-scroll" role="region" aria-label="Список серверов">
     <table aria-label="Доступ к MCP-серверам"><thead><tr>
       <th scope="col">Сервер</th><th scope="col">Чаты</th><th scope="col">Исполнители</th><th scope="col"><span className="sr-only">Параметры</span></th>
     </tr></thead><tbody>

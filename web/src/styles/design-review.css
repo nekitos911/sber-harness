@@ -791,15 +791,19 @@
 .tree-row.tree-more { min-height: 26px; color: var(--ink-2); }
 
 /* Закреплённые доступны и в длинном дереве, но оставляют место проектам. */
-.tree:has(> .attention-pin) { scroll-padding-block-start: min(28vh, 180px); }
+.tree:has(> .attention-pin) { scroll-padding-block-start: 50%; }
+.tree:has(> .attention-pin > #sidebar-pins[hidden]) { scroll-padding-block-start: 36px; }
 .tree > .attention-pin {
   position: sticky;
   top: 0;
   z-index: 1;
   background: var(--ground);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  max-height: 50%;
 }
 .tree > .attention-pin > #sidebar-pins:not([hidden]) {
-  max-height: min(22vh, 144px);
   overflow: auto;
   scroll-padding-block: 4px;
 }
@@ -871,7 +875,6 @@
 
 /* «+» во вкладках. Выбор модели остаётся рядом с агентом, а не поверх его имени. */
 .popover.quick-tab {
-  width: min(320px, calc(100vw - 16px));
   border-radius: var(--r-3);
   font-size: var(--fs-md);
 }

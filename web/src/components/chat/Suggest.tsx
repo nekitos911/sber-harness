@@ -136,13 +136,13 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
     return false
   }
 
-  // Align with the entire composer, including the toolbar and the attachments.
+  // Align with the entire composer. Long command and skill names can use the space beside it.
   const anchor = useMemo(() => ({
     get current() { return input.current?.closest<HTMLElement>('.composer') ?? input.current },
   }), [input])
   const popover = (
-    <Popover anchor={anchor} open={open} onClose={() => setDismissed(sig)} placement="top-start" preferAbove matchWidth="exact"
-      role="presentation" initialFocus={input} className="suggest">
+    <Popover anchor={anchor} open={open} onClose={() => setDismissed(sig)} placement="top-start" preferAbove matchWidth={files ? 'exact' : true}
+      role="presentation" initialFocus={input} className={files ? 'suggest' : 'suggest suggest-tools'}>
       <div id={id} className="listbox" role="listbox" data-tip-off aria-busy={pending}
         aria-label={files ? 'Файлы' : tok?.kind === '$' ? 'Навыки' : 'Команды и навыки'}>
         {!items.length && <div className="option-empty" role="status">{pending ? 'Поиск…' : result?.error

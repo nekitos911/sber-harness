@@ -8,6 +8,7 @@ import { FolderPicker } from '../components/FolderPicker'
 import { Button, Select, Switch } from '../components/ui'
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
 import { opsxStages as stages } from '../lib/opsx'
+import { workerCounts } from '../components/settings/ResourcePreferences'
 import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
 import { WorkAreaEditor, workAreaHelp } from '../components/settings/WorkAreaEditor'
@@ -252,7 +253,7 @@ export function SetupView() {
           <Field label="Агентов одновременно" hint="Остальные дождутся свободного места.">
             <Select label="Лимит исполнителей" value={String(options.maxActiveWorkers ?? settings?.orchestration?.maxActiveWorkers ?? 4)}
               onChange={v => setOptions({ ...options, maxActiveWorkers: Number(v) })}
-              options={Array.from({ length: 50 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))} />
+              options={workerCounts} />
           </Field>
         </div>
       </>}

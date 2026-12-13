@@ -66,7 +66,8 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
     const el = scroller.current
     if (!el || count < 2) return
     const order = new Map(list.filter(mine).map((m, i) => [m.id, before + i + 1]))
-    const rows = [...el.querySelectorAll<HTMLElement>('[data-bubble="true"][data-mid]')]
+    const readRows = () => el.querySelectorAll<HTMLElement>('[data-bubble="true"][data-mid]')
+    let rows = readRows()
     let frame = 0
     const measure = () => {
       frame = 0
@@ -77,6 +78,14 @@ export function MessageNavigator({ id, scroller, list, tail, latest, jump }: Pro
       let lo = 0, hi = rows.length
       while (lo < hi) {
         const mid = (lo + hi) >>> 1
+        // Команда и её краткий итог имеют один и тот же id, но разные узлы.
+        // У удалённого узла top равен нулю, и указатель перескакивает вперёд.
+        if (!el.contains(rows[mid])) {
+          rows = readRows()
+          lo = 0
+          hi = rows.length
+          continue
+        }
         if (rows[mid].getBoundingClientRect().top <= line) lo = mid + 1
         else hi = mid
       }

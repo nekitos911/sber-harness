@@ -78,6 +78,8 @@ interface Prefs {
   drafts: Record<string, string> // unsent composer text per chat session
 }
 
+const settingsCategories = ['Рабочее место', 'Ресурсы', 'Агенты', 'Субагенты', 'MCP', 'Проекты', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'] as const
+
 export interface State extends Prefs {
   closedTabs: Record<string, Tab>
   defaultProjectsDir?: string
@@ -103,7 +105,7 @@ export interface State extends Prefs {
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
-  settingsCategory: 'Рабочее место' | 'Агенты' | 'Субагенты' | 'MCP' | 'Проекты' | 'Задачи и Git' | 'pr-connection' | 'tasks-connection' | 'Безопасность' | 'Диагностика'
+  settingsCategory: typeof settingsCategories[number]
   settingsProject?: { id: string; tool?: 'mcp' | 'hooks' }
   settingsModelAgent: string | null
   settings: Settings | null // loaded on demand (pickers need grades; the settings screen edits it)
@@ -252,7 +254,7 @@ function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAge
   const view = validView(own.view) ? own.view
     : validView(shared.view) && (shared.view.kind === 'wt' || reload) ? shared.view : defaultPrefs.view
   const category = own.settingsCategory
-  const settingsCategory = category && ['Рабочее место', 'Агенты', 'Субагенты', 'MCP', 'Проекты', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'].includes(category)
+  const settingsCategory = category && settingsCategories.includes(category)
     ? category : 'Рабочее место'
   const settingsModelAgent = typeof own.settingsModelAgent === 'string' ? own.settingsModelAgent : null
   const prefs = { ...defaultPrefs, ...shared, view, wt, settingsCategory, settingsModelAgent }

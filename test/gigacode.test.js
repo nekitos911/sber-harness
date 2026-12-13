@@ -117,7 +117,10 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   await waitFor(async () => (await h.api('GET', `/api/sessions/${s.id}/messages`)).body.some((m) => m.kind === 'assistant' && m.text.includes(`resumed ${ext}, turn 2`)), { what: 'turn 2' });
 
   const [first, second] = runs().filter((r) => r.env.HARNESS_SESSION_ID === s.id);
-  const tail = ['--approval-mode', 'auto', '--output-format', 'stream-json']; // auto runs under the workspace sandbox; no partial messages by default
+  // The provider can receive a new attachment through a tool reply on either turn.
+  const sent = path.join(h.dataDir, 'runs', s.id, 'sent');
+  const tail = ['--approval-mode', 'auto', '--output-format', 'stream-json', '--include-directories', sent];
+  assert.deepEqual(fs.readdirSync(sent), [], 'no uploads have been sent to this chat');
   // orchestration.subagents "harness" (default): the sub-agent context block leads the first prompt of a CLI session
   assert.deepEqual(first.argv, ['--max-old-space-size=6144', entry, '-p', `${SUBAGENT_CONTEXT}\n\n${DELEGATION}\n\n${TEMP_FILES}\n\n${WORKTREE_RULE}\n\nhello`, ...tail]);
   assert.deepEqual(second.argv, ['--max-old-space-size=6144', entry, '--resume', ext, '-p', 'again', ...tail]);

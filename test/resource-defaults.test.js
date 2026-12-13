@@ -18,7 +18,7 @@ test('resource defaults use the weaker of available CPUs and constrained or phys
   t.mock.method(os, 'availableParallelism', () => cpu);
   t.mock.method(os, 'totalmem', () => ram * GiB);
   t.mock.method(process, 'constrainedMemory', () => cap * GiB);
-  const low = [1, 1, 1, 0, 2, 1], medium = [2, 2, 1, 1, 4, 1], high = [4, 3, 1, 2, 8, 2];
+  const low = [1, 1, 1, 1, 2, 1], medium = [2, 2, 1, 1, 4, 1], high = [4, 3, 1, 2, 8, 2];
   for (const [cores, host, constrained, expected] of [
     [1, 64, 0, low], [2, 16, 0, low], [16, 4, 0, low], [16, 64, 2, low],
     [4, 32, 0, medium], [8, 32, 8, medium], [8, 8, 64, medium], [8, 16, 0, high], [128, 512, 0, high],
@@ -39,7 +39,8 @@ test('settings expose actual startup limits and preserve explicit overrides incl
   t.after(() => h.close());
   const read = async () => (await h.api('GET', '/api/settings')).body;
   const initial = await read();
-  assert.deepEqual(limits(initial), [1, 1, 1, 0, 2, 1]);
+  assert.deepEqual(limits(initial), [1, 1, 1, 1, 2, 1]);
+  assert.equal(initial.agents.gigacode.acpIdleMin, 30);
   const resources = (await h.api('GET', '/api/runtime/resources')).body;
   assert.equal(resources.workers.limit, initial.orchestration.maxActiveWorkers);
   assert.equal(resources.checks.limit, initial.orchestration.maxConcurrentChecks);

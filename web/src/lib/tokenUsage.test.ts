@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Session, Workspace, Worktree } from '../types.ts'
-import { tokenBreakdown, tokenRange, tokenThreshold, tokenTotals } from './tokenUsage.ts'
+import { readTokenPeriod, saveTokenPeriod, tokenBreakdown, tokenRange, tokenThreshold, tokenTotals } from './tokenUsage.ts'
 
 const chat = (id: string, extra: Partial<Session> = {}) => ({
   id, kind: 'chat', cwd: '/repo', tokensIn: 100, tokensOut: 25, ...extra,
@@ -67,6 +67,42 @@ test('Порог принимает только положительное бе
 const sunday = new Date(2025, 0, 5, 23, 59, 59, 999).getTime()
 const day = tokenRange('day', sunday)!
 const week = tokenRange('week', sunday)!
+
+test('Профиль помнит период отдельно от порога и безопасно читает старые настройки', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  })
+  const entries = new Map([['harness.tokenWarning', '12000']])
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => entries.set(key, value),
+  } })
+  assert.equal(readTokenPeriod(), 'all')
+  for (const period of ['day', 'week', 'all'] as const) {
+    assert.ok(saveTokenPeriod(period))
+    assert.equal(readTokenPeriod(), period)
+    assert.equal(entries.get('harness.tokenWarning'), '12000')
+  }
+  for (const bad of ['"month"', 'null', '{}', '{']) {
+    entries.set('harness.draft.tokens:period', bad)
+    assert.equal(readTokenPeriod(), 'all')
+  }
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked') } })
+  assert.equal(readTokenPeriod(), 'all')
+  assert.equal(saveTokenPeriod('day'), false)
+})
+
+test('Пустой день и новая неделя не подменяются значением порога за всё время', () => {
+  const rows = [chat('old', { createdAt: week.start - 1, tokenTrackingSince: week.start,
+    tokenDays: { '2025-01-05': { input: 7, output: 1 } } })]
+  for (const period of ['day', 'week'] as const) {
+    assert.equal(tokenTotals(rows, tokenRange(period, sunday)).total.value, 8)
+    assert.equal(tokenTotals(rows, tokenRange(period, sunday + 1)).total.value, null)
+    assert.equal(tokenTotals(rows).total.value, 125)
+  }
+})
 
 test('Локальные сутки, неделя на стыке года и переход на понедельник в полночь', () => {
   assert.equal(tokenRange('all', sunday), undefined)

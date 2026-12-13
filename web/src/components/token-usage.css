@@ -1,10 +1,22 @@
-.statusbar .token-trigger { flex: none; gap: 4px; min-width: var(--h-ctl-sm); min-height: var(--h-ctl-sm); justify-content: center; }
-.token-trigger svg { width: 14px; height: 14px; }
-.token-trigger strong { font-weight: 500; }
-.statusbar .token-trigger[data-warning] { color: var(--ink); font-weight: 600; }
-.token-trigger[data-warning] svg, .token-pop [data-warning] { color: var(--full-access); font-weight: 600; }
-@media (max-width: 860px) { .token-trigger span { display: none; } }
-@media (max-width: 540px) { .token-trigger strong { display: none; } }
+.statusbar > .sb-mcp.token-trigger { flex: none; justify-content: center; gap: 5px; width: 15.75em; min-height: var(--h-ctl-sm); }
+.token-trigger svg { flex: none; width: 14px; height: 14px; }
+.token-trigger strong { font-weight: 500; font-variant-numeric: tabular-nums; }
+.token-trigger[data-warning] svg, .token-pop [data-warning] { color: var(--full-access); }
+@media (max-width: 1199px) {
+  .statusbar > .sb-mcp.token-trigger { width: 11.5em; }
+  .token-trigger .token-caption { display: none; }
+}
+@media (min-width: 320px) and (max-width: 1023px) {
+  .statusbar > .sb-mcp.token-trigger > :is(span, strong) {
+    position: static; width: auto; height: auto; overflow: visible; clip-path: none;
+  }
+}
+@media (min-width: 320px) and (max-width: 359px) {
+  .statusbar > .sb-mcp.token-trigger { width: 110px; gap: 3px; padding-inline: 2px; font-size: 11px; }
+}
+@media (max-width: 319px) {
+  .statusbar > .sb-mcp.token-trigger { width: 28px; }
+}
 
 .popover.sb-mcp-pop.token-pop {
   --output: var(--ink-4);

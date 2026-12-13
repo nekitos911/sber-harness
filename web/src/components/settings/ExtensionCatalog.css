@@ -50,7 +50,6 @@
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--sp-2);
-  min-height: min(320px, 42vh);
 }
 .extension-catalog > [role="tabpanel"] > .connection-service { margin: 0; padding: 0; border: 0; min-width: 0; }
 .extension-catalog :is(.extension-catalog-query, .mcp-table-tools) {
@@ -83,7 +82,13 @@
 .extension-empty p { margin: 0; color: var(--ink-2); }
 .extension-catalog-list { min-width: 0; }
 .extension-catalog-list > .ov-search { min-height: 34px; margin-block: 0 var(--sp-2); }
-.extension-catalog-list > .ov-list { border-block: 1px solid var(--rule); gap: 0; }
+/* The settings page scrolls the catalogue, including when it sits between search results. */
+.extension-catalog .extension-catalog-list > .ov-list {
+  --list-height: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+  gap: 0;
+}
 .extension-catalog-item + .extension-catalog-item { border-top: 1px solid var(--rule-soft); }
 .extension-catalog-row {
   display: grid;
@@ -157,10 +162,13 @@
 .mcp-cell-check input:disabled + span { opacity: .7; }
 .mcp-cell-check span svg { width: 13px; height: 13px; stroke-width: 2.5; }
 .mcp-table-add { margin-top: 8px; }
-.mcp-table-search { width: 100%; margin-block: var(--sp-2); }
+.mcp-table-search { width: 100%; }
 .mcp-table-detail-content { display: grid; gap: 5px; padding: 9px 14px; background: var(--well); color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; }
 
 .settings-body:has(#set-extensions:only-child) > .settings-fields { max-width: 1000px; }
+.settings-body:has(#set-extensions:only-child) { padding-block-end: 12px; }
+.settings-body #set-extensions:only-child,
+.settings-body #set-extensions > .extension-catalog { margin-bottom: 0; }
 .extension-catalog .extension-context { align-items: center; padding-bottom: 5px; }
 .extension-context > span, .extension-catalog .extension-tabs button, .extension-catalog-query strong, .mcp-table-tools strong { display: flex; gap: 8px; align-items: center; }
 .extension-catalog .extension-context > span { flex: 1 1 auto; font-size: var(--fs-base); }
@@ -180,7 +188,6 @@
 .extension-methods summary::before { content: ''; width: 6px; height: 6px; border-top: 1px solid; border-right: 1px solid; transform: rotate(45deg); color: var(--ink-3); }
 .extension-methods[open] summary::before { transform: rotate(135deg); }
 .extension-catalog .extension-methods + .extension-methods { border-top: 1px solid var(--rule); }
-.extension-catalog .extension-catalog-list > .ov-list { max-height: clamp(240px, calc(100dvh - 455px), 820px) !important; }
 .extension-catalog .extension-catalog-row { padding-inline: 12px; min-height: 38px; }
 .extension-catalog-row[data-single] .extension-catalog-description { grid-column: 3 / -1; color: var(--ink-3); }
 .extension-catalog .extension-empty { padding: clamp(22px,6vh,60px) 20px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--ground); }

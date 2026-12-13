@@ -6,7 +6,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const bridgeFile = fileURLToPath(new URL('../../mcp/harness-mcp.js', import.meta.url));
-const mode = process.argv.includes('--acp') ? 'acp' : 'headless';
+const mode = process.argv.some(arg => arg === '--acp' || arg === '--experimental-acp') ? 'acp' : 'headless';
 let sessionId = 'steer-fixture-' + process.env.HARNESS_SESSION_ID;
 let cwd = process.cwd();
 let env = process.env;
@@ -14,6 +14,15 @@ let cancelled = false;
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const update = data => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: data } });
 const append = (file, value) => fs.appendFileSync(path.join(cwd, file), JSON.stringify(value) + '\n');
+
+const pending = new Map();
+function readAsClient(id, file) {
+  return new Promise(resolve => {
+    pending.set(id, resolve);
+    emit({ jsonrpc: '2.0', id, method: 'fs/read_text_file', params: { sessionId, path: file } });
+  });
+}
+
 async function gate(name) {
   for (let i = 0; i < 800; i++) {
     if (fs.existsSync(path.join(cwd, name))) return;
@@ -89,16 +98,33 @@ async function prompt(text) {
     return;
   }
   const permission = text.endsWith('#steer-permission');
-  if (!permission && !text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
+  const files = text.includes('#steer-files');
+  if (!permission && !files && !text.endsWith('#steer-flow') && !text.endsWith('#steer-wait')) return;
   if (permission) emit({ jsonrpc: '2.0', id: 'grant', method: 'session/request_permission', params: {
     sessionId, toolCall: { toolCallId: 'write', title: 'write_file', kind: 'edit', rawInput: { path: 'example.txt' } },
     options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
   } });
   append('operations.jsonl', 'A');
-  const first = text.endsWith('#steer-wait')
+  const first = files ? await tool('first', 'workspace_ops', { action: 'areas' }) : text.endsWith('#steer-wait')
     ? await tool('first', 'agent', { subagent_type: 'Explore', prompt: '#linger-child', description: 'Read the fixture' })
     : await tool('first', 'whoami', {});
-  for (const message of first) append('operations.jsonl', message.text);
+  for (const message of first) {
+    append('operations.jsonl', message.text);
+    if (files) {
+      const file = message.text.split('\n\nВложения:\n1. ')[1];
+      const roots = process.argv.flatMap((arg, i) => arg === '--include-directories' ? [process.argv[i + 1]] : []);
+      if (!file || !roots.includes(path.dirname(file))) throw new Error('Attachment not in a granted directory');
+      append('image.jsonl', { bytes: fs.readFileSync(file).toString('base64'), roots });
+      if (mode === 'acp') {
+        const archive = text.split('Вложения:\n1. ')[1].split('\n')[0];
+        const draft = JSON.parse(fs.readFileSync(path.join(cwd, 'unpublished.json'), 'utf8'));
+        const allowed = await readAsClient('sent-copy', archive);
+        const denied = await readAsClient('draft', draft);
+        const planted = await readAsClient('planted', path.join(path.dirname(file), 'extra.txt'));
+        append('client-read.jsonl', { sent: allowed.result?.content, draftDenied: !!denied.error, plantedDenied: !!planted.error });
+      }
+    }
+  }
   if (permission) await gate('permission.done');
   append('operations.jsonl', 'B');
   if (text.endsWith('#steer-wait')) return;
@@ -113,6 +139,11 @@ if (mode === 'headless') {
   emit({ type: 'result', subtype: 'success', result: 'done' });
 } else createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
+  if (pending.has(id) && !method) {
+    pending.get(id)(JSON.parse(line));
+    pending.delete(id);
+    return;
+  }
   if (id === 'grant') return fs.writeFileSync(path.join(cwd, 'permission.done'), '');
   const reply = result => emit({ jsonrpc: '2.0', id, result });
   if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });

@@ -33,6 +33,15 @@
 .wt-home-history .disclosure-toggle:hover { color: var(--ink); }
 .wt-home-empty { color: var(--ink-3); padding-block: 6px; }
 .wt-home-section .ov-list, .history-list .ov-list { gap: 1px; scroll-padding-block: 4px; }
+.wt-home .ov-list[data-scroll] { --list-height: none; overflow: visible; scrollbar-gutter: auto; }
+@container (width > 660px) {
+  .wt-home-section .ov-list:has(> .wt-home-row:not(.wt-home-task)) {
+    grid-template-columns: 24px minmax(0, 1fr) fit-content(12em) max-content;
+    column-gap: 10px;
+  }
+  .wt-home-section .wt-home-row:not(.wt-home-task) { grid-column: 1 / -1; grid-template-columns: subgrid; }
+  .wt-home-section .scroll-more { grid-column: 1 / -1; }
+}
 .wt-home-section .ov-search, .history-list .ov-search { margin-block: 4px 8px; font-size: var(--fs-md); }
 .wt-home-row {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) minmax(0, 12em) 6.5em;

@@ -6,7 +6,7 @@ import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, Ex
 import { api, errorText, tryApi } from '../api'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
-import { isHistoryAsk, mergePages, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
+import { isHistoryAsk, mergePages, PAGE_SIZE, pendingMessage, WINDOW_SIZE, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
 import { useGit } from '../lib/git'
@@ -35,6 +35,7 @@ import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFi
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
+import { ContextCommandStatus } from '../components/chat/ContextDivider'
 import { Composer } from '../components/chat/Composer'
 import { PastedTextChip } from '../components/chat/PastedTextChip'
 import { QuestionDock, questionSettled } from '../components/chat/Attention'
@@ -121,6 +122,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const transcript = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
+  const tail = messages ?? EMPTY
+  const displayedPage = useMemo(() => history && withLiveTail(history, tail, meta?.refs ?? [], atBottom), [history, tail, meta?.refs, atBottom])
+  const list = displayedPage?.items ?? tail
+  const before = displayedPage ? displayedPage.before : meta?.before ?? null
+  const after = displayedPage?.after ?? null
   const syncBottom = useCallback((el: HTMLDivElement) => {
     if (!el.clientHeight) return
     const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
@@ -166,7 +172,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         syncBottom(el)
         return
       }
-      if (stick.current && !history && !initialScroll.current) el.scrollTop = el.scrollHeight
+      if (stick.current && !after && !initialScroll.current) el.scrollTop = el.scrollHeight
       else if (viewportAnchor.current) {
         const { id, offset } = viewportAnchor.current
         const row = el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`)
@@ -180,7 +186,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     ro.observe(el)
     ro.observe(transcript.current)
     return () => { ro.disconnect(); cancelAnimationFrame(frame); expansion.current = null }
-  }, [active, session?.id, history, syncBottom])
+  }, [active, session?.id, after, syncBottom])
   // Sending always goes to the bottom, wherever the user had scrolled.
   useEffect(() => {
     const on = (e: Event) => {
@@ -188,14 +194,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       const el = scroller.current
       operation.current++
       setPaging(false)
-      setHistory(null)
+      if (after) setHistory(null)
       stick.current = true
       setAtBottom(true)
       if (el) el.scrollTop = el.scrollHeight
     }
     window.addEventListener('harness:sent', on)
     return () => window.removeEventListener('harness:sent', on)
-  }, [id])
+  }, [id, after])
 
   const subagentsOn = useFeature('subagents')
   const reviveOn = useFeature('revive')
@@ -207,18 +213,16 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     loadMessages(id).catch((e) => setLoadError(errorText(e)))
   }, [id, messages, active])
 
-  const tail = messages ?? EMPTY
-  const displayedPage = useMemo(() => history && withLiveTail(history, tail, meta?.refs ?? [], atBottom), [history, tail, meta?.refs, atBottom])
-  const list = displayedPage?.items ?? tail
   const questions = useMemo(() => [...new Map([...(meta?.refs ?? []), ...tail]
     .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && m.question.authority?.kind !== 'coordination' && !questionSettled(m.question)), [meta?.refs, tail])
-  const before = displayedPage ? displayedPage.before : meta?.before ?? null
-  const after = displayedPage?.after ?? null
-  // Once the reader reaches the live end, let the socket own the window again. Otherwise
-  // a burst of calls can roll the last shared ID out of the socket's page.
+  // Сотня свёрнутых вызовов может занимать одну строку. Сброс страницы внизу
+  // снова показывает верхний маркер и запускает ту же загрузку по кругу.
   useEffect(() => {
-    if (history && active && atBottom && stick.current && !after && !paging && scroller.current?.scrollTop) setHistory(null)
-  }, [history, active, atBottom, after, paging])
+    if (!active || !history || !displayedPage || !atBottom || !stick.current || paging) return
+    // Сохраняем общую границу с потоком, пока новые сообщения не вытеснили её.
+    if (!after && history.items.at(-1)?.id !== list.at(-1)?.id) setHistory(displayedPage)
+    else if (after && !history.after) setHistory(null)
+  }, [history, displayedPage, list, active, atBottom, after, paging])
   // Keep the composer mounted, but release rendered pages of long transcripts while their tabs are hidden.
   const renderTranscript = active || (!before && !after)
   const idSet = useMemo(() => new Set(list.map((m) => m.id)), [list])
@@ -238,7 +242,15 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const lastText = list.length ? list[list.length - 1].text.length : 0
   const lastAt = tail.at(-1)?.at ?? 0
   const runningTurn = compacting ? session?.compression?.turn ?? tail.at(-1)?.turn ?? null : running ? tail.at(-1)?.turn ?? null : null
-  const quietTurns = useMemo(() => quietCompactionTurns(list, compressCommand), [list, compressCommand])
+  const quietTurns = useMemo(() => {
+    const turns = quietCompactionTurns(list, compressCommand)
+    // У границы страницы может быть видна только часть хода.
+    if (before && list.length) turns.delete(list[0].turn)
+    const last = list.at(-1)
+    const finished = session?.status === 'idle' || session?.status === 'done'
+    if (last && (after || (!finished && !turns.get(last.turn)?.errors.length))) turns.delete(last.turn)
+    return turns
+  }, [list, compressCommand, before, after, session?.status])
   // Messages that arrive while you watch are not «new»: no mark unless something unread was already there.
   const newSince = mark.since !== null && list.some((m) => m.kind !== 'user' && m.at > mark.since! && m.at <= mark.at) ? mark.since : null
   const [mode, setMode] = useState<ChatMode>(() => {
@@ -255,7 +267,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && !cliLive
   const dockedQuestions = useMemo(() => new Set(showQuestions ? questions.map((m) => m.id) : []), [questions, showQuestions])
   const retryPending = !!(session?.startRetryAt || session?.revive?.due)
-  const lastError = !history && session?.status === 'error' ? displayList.findLast((m) => m.kind === 'error') : null
+  const lastError = !after && session?.status === 'error' ? displayList.findLast((m) => m.kind === 'error') : null
   const compactError = !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
     && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryPending
   const errorToDisplay = lastError && (quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError)
@@ -479,25 +491,32 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   // scrolled near the top: the next page comes by itself (the button stays for the keyboard and screen readers)
   const olderBtn = useRef<HTMLButtonElement>(null)
   const newerEdge = useRef<HTMLDivElement>(null)
-  const more = !!before
+  // Граница может не измениться при обновлении инструментов и во время запроса страницы.
+  const pageRef = useRef<MessagePage>(null)
+  pageRef.current = displayedPage ?? { items: list, offset: meta?.offset ?? 0, before, after: null }
+  // При заполненном окне подгрузка вытеснит противоположный край. Если видны
+  // оба края, направление выбирает читатель, иначе страницы сменяют друг друга.
+  const fullWindow = list.length + PAGE_SIZE > WINDOW_SIZE
   useEffect(() => {
     const el = olderBtn.current
     const root = scroller.current
-    if (!active || !more || paging || pageError || !el || !root) return
-    const io = new IntersectionObserver((es) => { if (restored.current && es.some((e) => e.isIntersecting)) olderBtn.current?.click() }, { root, rootMargin: '400px 0px 0px 0px' })
+    if (!active || !before || paging || pageError || !el || !root || (fullWindow && atBottom)) return
+    const io = new IntersectionObserver((es) => {
+      if (restored.current && es.some(e => e.isIntersecting)) void showPage('before', true)
+    }, { root, rootMargin: fullWindow ? '0px' : '400px 0px 0px 0px' })
     io.observe(el)
     return () => io.disconnect()
-  }, [active, more, before, paging, pageError])
+  }, [active, before, paging, pageError, fullWindow, atBottom])
   useEffect(() => {
     const el = newerEdge.current
     const root = scroller.current
     if (!active || !after || paging || pageError || !el || !root) return
     const io = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) void showPage('after')
-    }, { root, rootMargin: '0px 0px 180px' })
+      if (entries.some(entry => entry.isIntersecting) && (!fullWindow || root.scrollTop > 0)) void showPage('after')
+    }, { root, rootMargin: fullWindow ? '0px' : '0px 0px 180px' })
     io.observe(el)
     return () => io.disconnect()
-  }, [active, after, paging, pageError])
+  }, [active, after, paging, pageError, fullWindow])
 
   // the chat's right-click menu (hooks before the early return below)
   const [menuAt, setMenuAt] = useState<{ x: number; y: number; messageId?: string } | null>(null)
@@ -515,7 +534,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     expansion.current = null
     viewportAnchor.current = null
     setPaging(false)
-    setHistory(null)
+    if (after) setHistory(null)
     setPageError(null)
     stick.current = true
     setAtBottom(true)
@@ -556,20 +575,24 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (branch?.id) openSession(branch.id)
   }
 
-  const showPage = async (direction: 'before' | 'after') => {
-    const edge = direction === 'before' ? before : after
+  const showPage = async (direction: 'before' | 'after', automatic = false) => {
+    const edge = pageRef.current?.[direction]
     if (!edge || paging) return
     const token = ++operation.current
     setPaging(true)
     setPageError(null)
     try {
       const page = await fetchMessagePage(id, { [direction]: edge })
-      if (token !== operation.current) return
+      const current = pageRef.current
+      if (token !== operation.current || !current || current[direction] !== edge) return
+      const merged = mergePages(current, page, direction)
+      if (merged[direction] === edge) throw new Error('Не удалось загрузить продолжение истории.')
       const el = scroller.current
-      anchor.current = el ? readAnchor(el) : null
-      stick.current = false
-      setAtBottom(false)
-      setHistory(mergePages(displayedPage ?? { items: list, offset: meta?.offset ?? 0, before, after: null }, page, direction))
+      const follow = automatic && !merged.after && stick.current
+      anchor.current = !follow && el ? readAnchor(el) : null
+      stick.current = follow
+      setAtBottom(follow)
+      setHistory(merged)
     } catch (e) {
       if (token === operation.current) setPageError(errorText(e))
     } finally {
@@ -613,7 +636,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           const rect = button.getBoundingClientRect()
           const box = el.getBoundingClientRect()
           const opening = button.tagName === 'SUMMARY' ? !button.closest('details')?.open : button.ariaExpanded === 'false'
-          const reveal = opening && stick.current && !history
+          const reveal = opening && stick.current && !after
             ? Math.max(0, Math.min(96, el.clientHeight * .25) - (box.bottom - rect.bottom)) : 0
           expansion.current = { button, offset: rect.top - box.top - reveal, until: performance.now() + 320 }
           stick.current = false
@@ -674,12 +697,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               case 'files': return <div key={it.key} className={!after && it.msgs[0].turn === latestTurn ? 'latest-turn-files' : undefined}>
                 <TurnFiles msgs={it.msgs} cwd={session.cwd} /></div>
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
-              case 'compacted': return <div key={it.key} className="chat-compacted">Команда сжатия завершена</div>
+              case 'compacted': return <ContextCommandStatus key={it.key} id={it.id} result={it.result} />
             }
           })}
-          {after && (pageError
-            ? <button type="button" className="btn btn-ghost btn-sm chat-older" onClick={() => void showPage('after')}>Повторить загрузку</button>
-            : <div ref={newerEdge} aria-hidden />)}
+          {after && <div ref={newerEdge} className="chat-older">
+            {(fullWindow || pageError) && <button type="button" className="btn btn-ghost btn-sm" disabled={paging} onClick={() => void showPage('after')}>
+              {pageError ? 'Повторить загрузку' : 'Показать следующие сообщения'}
+            </button>}
+          </div>}
           {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded).map(q => {
             const body = splitAttachments(showPastes(q.displayText ?? q.text).text)
             return <div key={q.id} className="msg-wrap" data-kind="user" data-bubble aria-label="Ожидает окончания сжатия">
@@ -699,7 +724,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 
       {active && !find && messages && <MessageNavigator key={id} id={id} scroller={scroller} list={list} tail={tail} latest={!after} jump={jumpToMessage} />}
       <div className="chat-bottom">
-        {!atBottom && (
+        {(!atBottom || after) && (
           <button type="button" className="to-bottom" aria-label="К последнему сообщению" data-tip="К последнему сообщению" onClick={toBottom}>
             <ArrowDown aria-hidden />
           </button>
