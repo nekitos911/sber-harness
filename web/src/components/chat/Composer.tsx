@@ -23,9 +23,8 @@ import { loadDraft, saveDraft } from '../../lib/draft'
 import { stopSession } from '../../lib/sessionActions'
 import { useActionJob } from '../../lib/jobs'
 import { QueueList } from './QueueList'
-
-/** A file attached to the message being written: its copy at the harness, and a preview for an image. */
-interface Att { path: string; name: string; image: boolean }
+import type { DraftFile as Att } from './composerHistory'
+import { useComposerHistory } from './useComposerHistory'
 
 const dismissedFollowups = new Map<string, string>()
 
@@ -93,14 +92,14 @@ export const Composer = memo(function Composer({ session, active, force = false,
   useLayoutEffect(() => { if (active && !document.activeElement?.closest('.tabbar')) ref.current?.focus() }, [active])
   useLayoutEffect(() => { submitted.current = false }, [text, atts])
 
-  const update = (v: string) => { setRetainedFollowup(null); setDraft(session.id, attachments.current.length ? plainRefs(v) : v) }
+  const history = useComposerHistory(ref, session.id, text, (value, files) => {
+    if (files !== attachments.current) setAttachments(files)
+    setRetainedFollowup(null)
+    setDraft(session.id, files.length ? plainRefs(value) : value)
+  }, setCaret, atts)
   const suggest = useComposerSuggest({
     input: ref, text: active ? text : '', caret, cwd: session.cwd, agentId: session.agent, sessionId: session.id,
-    onInsert: (start, end, value) => {
-      update(text.slice(0, start) + value + text.slice(end))
-      const pos = start + value.length
-      requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(pos, pos); setCaret(pos) })
-    },
+    onInsert: (start, end, value) => history.edit(text.slice(0, start) + value + text.slice(end), start + value.length),
   })
 
   /**
@@ -116,29 +115,36 @@ export const Composer = memo(function Composer({ session, active, force = false,
   }
 
   const uploadAttachments = async (files: File[]) => {
-    let at = ref.current?.selectionStart ?? text.length
+    const uploaded: Att[] = []
     for (const f of files) {
       const r = await tryApi<{ path: string }>('POST', `/sessions/${session.id}/attachments?name=${encodeURIComponent(f.name || 'file')}`, f)
-      if (!r) return
-      const image = isImagePath(r.path)
-      const file = { path: r.path, name: f.name || 'файл', image }
+      if (!r) break
+      uploaded.push({ path: r.path, name: f.name || 'файл', image: isImagePath(r.path) })
+    }
+    if (!uploaded.length) return
+    // Apply one picker/drop operation to the latest draft, including edits made during the upload.
+    let filesNow = attachments.current
+    let cur = displayRefs(getState().drafts[session.id] ?? '', filesNow)
+    let at = ref.current?.selectionStart ?? cur.length
+    for (const file of uploaded) {
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
-      const cur = displayRefs(getState().drafts[session.id] ?? '', attachments.current)
-      const next = insertRef(cur, Math.min(at, cur.length), attRef(attachments.current.length + 1, image))
-      const ordered = numberImagesFirst(next.text, [...attachments.current, file])
-      setAttachments(ordered.files)
-      update(ordered.text)
-      const index = ordered.files.indexOf(file) + 1
-      const span = refSpans(displayRefs(ordered.text, ordered.files)).find(r => r.n === index)
+      const next = insertRef(cur, Math.min(at, cur.length), attRef(filesNow.length + 1, file.image))
+      const ordered = numberImagesFirst(next.text, [...filesNow, file])
+      filesNow = ordered.files
+      cur = displayRefs(ordered.text, filesNow)
+      const index = filesNow.indexOf(file) + 1
+      const span = refSpans(cur).find(r => r.n === index)
       at = span ? span.end + Number(next.text[next.caret - 1] === ' ') : next.caret
     }
-    requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(at, at); setCaret(at) })
+    history.edit(cur, at, filesNow)
   }
   const unattach = (a: Att) => {
     const i = attachments.current.indexOf(a)
-    setAttachments(attachments.current.filter((x) => x !== a))
-    if (i >= 0) update(dropRef(getState().drafts[session.id] ?? '', i + 1)) // its mention goes, the later ones renumber
-    ref.current?.focus()
+    if (i < 0) return
+    const remaining = attachments.current.filter((x) => x !== a)
+    const next = displayRefs(dropRef(text, i + 1), remaining)
+    const at = refSpans(text).find(span => span.n === i + 1)?.start ?? next.length
+    history.edit(next, Math.min(at, next.length), remaining)
   }
   const inlineAttachment = (index: number) => {
     const file = atts[index]
@@ -156,22 +162,11 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const r = deleteRefs(text, range?.start ?? el.selectionStart, range?.end ?? el.selectionEnd, e.key === 'Backspace')
     if (!r) return false
     e.preventDefault()
-    setAttachments(attachments.current.filter((_, i) => !r.refs.includes(i + 1)))
-    update(r.text)
-    requestAnimationFrame(() => { ref.current?.setSelectionRange(r.caret, r.caret); setCaret(r.caret) })
+    history.edit(r.text, r.caret, attachments.current.filter((_, i) => !r.refs.includes(i + 1)))
     return true
   }
   const replaceSelection = (start: number, end: number, inserted: string) => {
-    const input = ref.current
-    if (!input) return
-    input.focus()
-    input.setSelectionRange(start, end)
-    // Keep the browser's undo entry and React's normal input event.
-    if (!document.execCommand(inserted ? 'insertText' : 'delete', false, inserted)) {
-      input.setRangeText(inserted, start, end, 'end')
-      update(input.value)
-    }
-    setCaret(input.selectionStart)
+    history.edit(text.slice(0, start) + inserted + text.slice(end), start + inserted.length)
   }
 
   const send = async (clarification = false, alternate = false) => {
@@ -221,8 +216,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     void deliver(session.id, body, queue ? 'queue' : 'steer', force, false,
       session.plan && clarification ? 'clarification' : undefined, reply)
     if (reply) onReply?.(null)
-    update('')
-    setAttachments([])
+    history.reset()
   }
 
   const restoreQueued = (body: string, previousReply?: MessageReply) => {
@@ -234,9 +228,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
       Number(n) > 0 && Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
     const ordered = numberImagesFirst(previous + (previous && added && !previous.endsWith('\n') ? '\n' : '') + added,
       [...attachments.current, ...paths.map((path) => ({ path, name: attachmentName(path), image: isImagePath(path) }))])
-    setAttachments(ordered.files)
-    update(ordered.text)
-    ref.current?.focus()
+    const value = displayRefs(ordered.text, ordered.files)
+    history.edit(value, value.length, ordered.files)
   }
 
   const [modePending, setModePending] = useState(false)
@@ -382,19 +375,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
         aria-label="Сообщение агенту"
         value={text}
         onChange={(e) => {
-          let value = e.target.value
-          if (value) discardFollowup()
-          if (atts.length) {
-            // Вырезание и замена выделения проходят мимо Backspace и Delete.
-            const kept = new Set(refSpans(value).map(r => r.n))
-            const lost = new Set(refSpans(text).map(r => r.n).filter(n => atts[n - 1] && !kept.has(n)))
-            if (lost.size) {
-              setAttachments(atts.filter((_, i) => !lost.has(i + 1)))
-              value = [...lost].sort((a, b) => b - a).reduce(dropRef, value)
-            }
-          }
-          update(value)
-          setCaret(e.target.selectionStart)
+          if (e.currentTarget.value) discardFollowup()
+          history.onChange(e)
         }}
         onSelect={(e) => {
           // a mention is one token: the caret does not stop inside it (it jumps over in the direction it moved)
@@ -420,10 +402,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
           const range = selectionStart === selectionEnd ? null : pasteDeleteSpan(e.currentTarget.value, selectionStart, selectionEnd, false)
           replaceSelection(range?.start ?? selectionStart, range?.end ?? selectionEnd, pasteTag(slot))
         }}
-        onCompositionStart={() => { composing.current = true; setIme(true) }}
-        onCompositionEnd={() => { composing.current = false; setIme(false) }}
+        onCompositionStart={() => { history.startComposition(); composing.current = true; setIme(true) }}
+        onCompositionEnd={() => { history.endComposition(); composing.current = false; setIme(false) }}
         onKeyDown={(e) => {
-          if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+          if (history.onKeyDown(e)) return
           if (suggest.onKeyDown(e)) return
           const action = followupAction(e, !!followup)
           if (followup && action) {
@@ -431,9 +413,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
             e.stopPropagation()
             discardFollowup()
             if (action === 'accept') {
-              update(followup.text)
-              setCaret(followup.text.length)
-              requestAnimationFrame(() => ref.current?.setSelectionRange(followup.text.length, followup.text.length))
+              history.edit(followup.text)
             }
             // Keep the text area the same height until the next edit, including when Escape hides a wrapped suggestion.
             if (pendingFollowup) setRetainedFollowup({ key: pendingFollowup, text: followup.text })

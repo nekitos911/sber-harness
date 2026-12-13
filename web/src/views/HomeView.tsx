@@ -9,6 +9,7 @@ import { adoptSession, sessionActionKey } from '../lib/actions'
 import { taskProject } from '../lib/taskProjects'
 import { runAction, useActionJob } from '../lib/jobs'
 import { loadDraft, saveDraft } from '../lib/draft'
+import { useComposerHistory } from '../components/chat/useComposerHistory'
 import { ago, basename, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
@@ -169,22 +170,16 @@ function Handoff() {
   // Keep an explicit empty draft so a previously sent legacy input cannot reappear.
   const edit = (v: string) => { setInput(v); saveDraft(inputKey, v); setError(null) }
   const [caret, setCaret] = useState(0)
+  const history = useComposerHistory(box, inputKey, input, edit, setCaret)
   const restoreNote = () => {
     const next = input.trim() ? `${input}\n\n${savedNote}` : savedNote
-    edit(next)
+    history.edit(next)
     if (loadDraft(inputKey) === next) saveDraft('home:notes', null)
     setSavedNote('')
-    setCaret(next.length)
-    requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(next.length, next.length) })
   }
   const suggest = useComposerSuggest({
     input: box, text: input, caret, cwd: cwd ?? '', agentId,
-    onInsert: (start, end, value) => {
-      edit(input.slice(0, start) + value + input.slice(end))
-      const pos = start + value.length
-      setCaret(pos)
-      requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(pos, pos) })
-    },
+    onInsert: (start, end, value) => history.edit(input.slice(0, start) + value + input.slice(end), start + value.length),
   })
   const effectiveMode = mode ?? agent?.approvalMode ?? null
 
@@ -209,7 +204,7 @@ function Handoff() {
       if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
       if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
       setAutonomy(undefined)
-      edit('')
+      history.reset()
       adoptSession(r.session)
     }, { inline: true, confirmOutcome: true, onError: setError })
   }
@@ -231,10 +226,12 @@ function Handoff() {
         <div className="composer-field">
           <textarea ref={box} className="composer-input" rows={2} autoFocus value={input} disabled={!!job}
             placeholder={REQUEST_PLACEHOLDER} aria-label="Запрос агенту"
-            onChange={e => { edit(e.target.value); setCaret(e.currentTarget.selectionStart) }}
+            onChange={history.onChange}
+            onCompositionStart={history.startComposition}
+            onCompositionEnd={history.endComposition}
             onSelect={e => setCaret(e.currentTarget.selectionStart)}
             onKeyDown={e => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (history.onKeyDown(e)) return
               if (!suggest.onKeyDown(e)) onKey(e)
             }} />
           {suggest.popover}
@@ -260,13 +257,7 @@ function Handoff() {
           </div>
         </div>
       </div>
-      {!input && !job && <RequestStarters choose={text => {
-        edit(text)
-        requestAnimationFrame(() => {
-          box.current?.focus()
-          box.current?.setSelectionRange(text.length, text.length)
-        })
-      }} />}
+      {!input && !job && <RequestStarters choose={text => history.edit(text)} />}
       {savedNote && <div className="handoff-note">
         Сохранённая заметка не войдёт в запрос.
         <button type="button" className="link-btn" disabled={!!action} onClick={restoreNote}>Вернуть в запрос</button>

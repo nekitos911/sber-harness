@@ -14,6 +14,7 @@ import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot } from './chat-inputs.js';
+import { failedMutation, mutationTool, recordGitResult } from './turn-mutations.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -22,7 +23,7 @@ import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaMissingToolName, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -794,9 +795,32 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       (s.plan?.access === 'read' && auto.includes(ownerApproval) && ownApproval === 'default' && !s.profile);
     const access = resolveMcpAccess(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s });
     const r = runtime(s.id);
+    const turn = r.turn;
     if (r.cur) r.cur.nativeMcpRoutes = hooks.nativeMcpRoutes?.(s, access);
+    // The lead's filesystem is read-only. Its own enabled MCP servers still use
+    // the requested approval mode. Both the launch and the live policy must agree.
+    const externalMode = (actor, profile) => routedCoordinator(actor)
+      ? actor.delegatedApprovalMode : actor.approvalMode ?? profile.approvalMode;
+    const externalMcpPermission = (server) => {
+      const current = find(s.id);
+      if (!fence || !turn || r.turn !== turn || !r.running || r.closedEarly || r.stopRequested || r.recoveringAcp || r.compressing ||
+          !current || current.archived || current.stopping || current.startBlocked || current.agent !== s.agent ||
+          current.cwd !== s.cwd || current.routingId !== s.routingId || current.role !== s.role ||
+          current.parentId !== s.parentId || current.workspaceId !== s.workspaceId || planning() ||
+          current.plan || current.acpRecovery || current.reconciliation || current.investigationOnly ||
+          current.workflowVerifier || current.sddParticipant || documentationOnly(current) ||
+          !(routedCoordinator(current) && current.atRoot || current.role === 'worker' && !current.readOnly) ||
+          !access.permission(server).available) return null;
+      const profile = config.agents[current.agent];
+      if (!profile || profile.enabled === false || profile.launcher !== cfg.launcher) return null;
+      const live = resolveMcpAccess(config, { session: current, agentCfg: profile, cliReadsFile: cliReadsMcpFile(config, profile) });
+      if (!live.permission(server).available || !isDeepStrictEqual(access.definitionOf(server), live.definitionOf(server))) return null;
+      if (FULL_ACCESS_MODES.includes(externalMode(s, cfg)) && FULL_ACCESS_MODES.includes(externalMode(current, profile))) return 'auto';
+      return autonomy(current) === 'no_questions' ? null : 'ask';
+    };
     return {
       prompt,
+      externalMcpPermission,
       session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
       autonomy: () => autonomy(find(s.id) ?? s),
       workspaceToolAllowed: (name) => hooks.workspaceToolAllowed?.(find(s.id), name) === true,
@@ -854,17 +878,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const toReattach = []; // turns that kept running (or finished) while the harness was down
   const toRespawn = []; // terminals that were alive: PTYs cannot outlive the server
   const startupAt = Date.now();
-  function mutationTool(tool) {
-    if (!tool) return false;
-    const name = String(tool.name ?? '').split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
-    if (/(?:^|_)(?:commit|push|(?:create|merge|close|decline|update)_pull_request|transition|set_status|change_status)(?:_|$)/i.test(name)) return true;
-    return /^(?:run_shell_command|shell|exec)$/i.test(name) &&
-      /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
-  }
-
-  function failedMutation(r) {
-    return [...(r.cur?.tools?.values() ?? [])].some(({ tool }) => tool?.status === 'error' && mutationTool(tool));
-  }
   const recoveringPlanChats = new Set(db.sessions.filter((s) => s.plan ||
     (s.workflowVerifier || s.role === 'reviewer') && find(s.workflowVerifier?.owner ?? s.parentId)?.plan).map((s) => s.id));
   /** session.interrupted { at, reason, lastActivity }: listed by GET /api/recovery until resumed or dismissed. */
@@ -892,11 +905,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
-  function markInterrupted(s, reason) {
+  function markInterrupted(s, reason, cause) {
     const msgs = store.messages(s.id);
-    const tool = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'tool' && m.tool);
+    const tool = cause ?? msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'tool' && m.tool)?.tool;
     const said = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'assistant' && m.text);
-    const lastActivity = tool ? `${tool.tool.name} ${brief(tool.tool.input)}`.trim() : said ? brief(said.text) : null;
+    const lastActivity = tool ? `${tool.name} ${brief(tool.input)}`.trim() : said ? brief(said.text) : null;
     const turn = msgs.filter((m) => m.turn === s.turnCount);
     const tools = turn.flatMap((m) => m.tool ? [m.tool] : []);
     const readOnly = tools.length > 0 && tools.every(({ name, status }) => status === 'ok' &&
@@ -976,7 +989,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // The persisted dispatch checkpoint is written before the first prompt byte.
       const ids = new Set(s.queue.map((item) => item.id));
       const cancelledCompression = stopping && s.compression?.state === 'stopped';
-      const waiting = cancelledCompression ? [] : inFlight.items.filter((item) => !ids.has(item.id) && !deliveryCancelled(s.id, item));
+      const waiting = cancelledCompression ? [] : inFlight.items.filter((item) => !item.afterRefusal && !ids.has(item.id) && !deliveryCancelled(s.id, item));
       const recorded = new Map(store.messages(s.id).filter((m) => m.queueId).map((m) => [m.queueId, m]));
       s.queue.unshift(...waiting.map((item) => recorded.has(item.id) ? { ...item, recorded: true } : item));
       for (const item of inFlight.items) {
@@ -1471,6 +1484,21 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'note': // ACP: e.g. the agent's previous session could not be loaded
         addMessage(s, { kind: 'system', text: ev.text });
         break;
+      case 'workspace_denied': {
+        // GigaCode can describe a policy veto as a user cancellation. Only
+        // attribute it to Harness when we actually rejected this permission.
+        const reason = ev.external
+          ? 'Harness не разрешил вызов внешнего инструмента. Проверьте доступ к сервису в меню MCP этого чата.'
+          : 'Harness отклонил запрос за пределами рабочей области. Для операций с файлами доступен workspace_ops.';
+        const entry = ev.id && c.tools.get(ev.id);
+        c.refusal = ev.external ? 'mcp' : 'workspace';
+        if (entry?.tool?.status === 'running') {
+          (c.deniedTools ??= new Map()).set(entry, reason);
+          entry.tool = { ...entry.tool, status: 'error', output: reason };
+          updateMessage(s, entry);
+        } else addMessage(s, { kind: 'system', text: reason });
+        break;
+      }
       case 'plan': { // ACP plan updates: one message per turn, kept current
         notePlan(s, ev.entries);
         const systemInfo = s.planOpen?.length ? undefined : 'closed-plan';
@@ -1566,6 +1594,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           c[kind] = ev.delta ? m : null;
         }
         if (kind === 'assistant') {
+          if (ev.text?.trim()) c.refusal = null;
           c.gotText = true;
           s.preview = m.text.slice(-200);
           if (Date.now() - r.previewAt > 500) {
@@ -1576,6 +1605,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       }
       case 'tool_call': {
+        c.refusal = null;
         if (c.guard?.collecting) resetBehavior(c.guard);
         c.assistant = c.thought = null;
         const creation = pendingWorktreeCreation(s, ev, db.workspaces);
@@ -1669,6 +1699,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (c.questions?.has(ev.id)) break;
         const m = c.tools.get(ev.id);
         const wasRunning = m?.tool.status === 'running';
+        const deniedByHarness = c.deniedTools?.get(m);
+        if (deniedByHarness) ev = { ...ev, isError: true, output: deniedByHarness };
+        else if (wasRunning && ev.isError && s.launcherId === 'gigacode' && gigaMissingToolName(m.tool, ev.output)) {
+          c.refusal = 'name';
+          ev = { ...ev, output: 'GigaCode не получил имя инструмента. Вызов не выполнялся.' };
+        }
         if (wasRunning && c.guard?.flight) ev = observeAdviceReply(s, r, c, ev, m.tool);
         const reply = observeSteerReply(s, r, ev, m);
         if (reply !== null) {
@@ -1740,6 +1776,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev, m);
           if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall);
+          if (wasRunning) recordGitResult(c, m, !ev.unconfirmed && !sh && !denied && !protectedCall);
         } else {
           addMessage(s, { kind: 'tool', text: 'tool', tool: { id: ev.id, name: 'tool', input: null, output: ev.output, status } });
         }
@@ -1761,7 +1798,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
         emit(s);
         if (ev.isError && (r.compressing || CONTEXT_OVERFLOW.test(ev.text || ''))) r.compressionError = ev.text || 'Команда сжатия завершилась с ошибкой';
-        else if (!r.recoveringAcp && !r.compressing) closeAtResult(s, ev.deliveryCompleted ?? !ev.isError);
+        else if (!r.recoveringAcp && !r.compressing && !ev.workspaceDenied && !c.refusal) closeAtResult(s, ev.deliveryCompleted ?? !ev.isError);
         break;
     }
   }
@@ -2351,7 +2388,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function closeAtResult(s, deliveryCompleted) {
     const r = runtime(s.id);
     if (!r.running || r.closedEarly || r.stopRequested) return;
-    if (failedMutation(r)) return;
+    if (failedMutation(r.cur, deliveryCompleted)) return;
     if (deliveryCompleted === false && db.acpInFlight?.[s.id]) return; // settle the ambiguous ACP result before opening another prompt
     if (deliveryCompleted) {
       if (r.lastItems) finishDeliveryTranscript(s, { items: r.lastItems, turn: r.turn }, 'completed');
@@ -2967,6 +3004,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
     const r = runtime(s.id);
+    const continuation = r.retryItems?.[0]?.afterRefusal;
+    if (continuation && (s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
+        continuation.sessionId !== s.externalSessionId || s.investigationOnly || db.runtimePaused)) r.retryItems = null;
     if (s.plan && hooks.frozenPlanAttempt?.(s)) {
       const inputs = s.queue.filter((item) => item.from === 'user' && item.planUserInput);
       if (inputs.length) {
@@ -3484,6 +3524,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           } } : {}),
           beforePrompt: (providerId) => {
             if (compressionTarget && providerId !== compressionTarget) throw new Error('Исходный контекст недоступен для сжатия');
+            if (retry?.[0]?.afterRefusal && providerId !== retry[0].afterRefusal.sessionId) {
+              throw new Error('Сессия агента сменилась. Автоматическое продолжение не отправлено.');
+            }
             const attempt = db.acpInFlight?.[s.id];
             if (r.stopRequested || attempt?.turn !== deliveryTurn) throw Object.assign(new Error('stopped before prompt'), { stopped: true });
             attempt.stage = 'dispatching';
@@ -3558,6 +3601,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!res.sawResult && res.promptSent && !res.promptFailure) res.sideEffectPossible = true;
     }
     const configForAgent = config.agents[s.agent];
+    // The provider accepted the prompt and requested a permission. Its
+    // cancellation after our refusal is not a Stop pressed by the user.
+    if (isAcp && res.workspaceDenied && res.sawResult && res.promptSent && res.sessionId === s.externalSessionId && !res.permissionRejected &&
+        !r.stopRequested && !s.stopping && !r.recoveringAcp && !r.compressing) {
+      res.stopped = false;
+    }
     const promptFailure = res.promptFailure;
     const quotaMessage = [promptFailure?.message, promptFailure?.details].filter(Boolean).join(' ');
     const rejectedQuota = isAcp && res.promptSent && !res.promptActivity && !res.sideEffectPossible &&
@@ -3646,8 +3695,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.sandboxFailure = phase;
       }
     }
-    const delivered = res.sawResult && !res.error && !res.stopped && !failedMutation(r) && (!r.compressing || !r.stopRequested);
-    if (!recoveryReadOnly && rejectedQuota && res.selectedModel && attemptedModel?.required && !closed && !r.stopRequested && !res.stopped && !r.compressing && !r.recoveringAcp) {
+    const mutationError = failedMutation(r.cur, res.sawResult && !res.error && !res.stopped);
+    const delivered = res.sawResult && !res.error && !res.stopped && !mutationError && (!r.compressing || !r.stopRequested);
+    if (!recoveryReadOnly && !retry?.[0]?.afterRefusal && rejectedQuota && res.selectedModel && attemptedModel?.required && !closed && !r.stopRequested && !res.stopped && !r.compressing && !r.recoveringAcp) {
       rememberRejectedModel(res.selectedModel);
       const remaining = items.filter(item => !deliveryCancelled(s.id, item)).map(item => ({ ...item, recorded: true }));
       const next = remaining.length && attemptedModel.choices && modelSelection(s, configForAgent, remaining.flatMap(item => item.modelTried)).model;
@@ -3673,7 +3723,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const overflowRefused = promptFailure && !res.promptActivity && !res.sideEffectPossible &&
       CONTEXT_OVERFLOW.test(`${promptFailure.message ?? ''}\n${promptFailure.details ?? ''}`);
     // A terminal ACP response confirms delivery independently of turn success.
-    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !failedMutation(r) && (res.sawResult || overflowRefused);
+    const acknowledged = isAcp && !res.stopped && !sandboxFailure && !mutationError && (res.sawResult || overflowRefused);
     const unsent = isAcp ? !res.promptSent : !handle || rejectedAtLaunch || sandboxBeforeSend || !!busy;
     if (isAcp && res.promptSent && !res.stopped && modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
       res.action = 'pick-model';
@@ -3683,7 +3733,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.modelBlocked = true;
       s.modelBlockedBeforePrompt = unsent && !res.sideEffectPossible && !res.promptActivity;
     }
-    const retryableInput = item => !item.recoveryReadOnly && (!r.compressing || item.from === 'user') && !deliveryCancelled(s.id, item);
+    const retryableInput = item => !item.recoveryReadOnly && !item.afterRefusal && (!r.compressing || item.from === 'user') && !deliveryCancelled(s.id, item);
     const state = delivered || acknowledged ? 'completed' : unsent
       ? (r.compressing && !(sandboxBeforeSend && items.some(retryableInput)) ? 'cancelled' : 'queued')
       : 'unknown_delivery';
@@ -4038,7 +4088,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (res.detached) return;
       const currentFlight = db.headlessInFlight?.[s.id];
       if (currentFlight?.turn === n) {
-        const completed = res.sawResult && !res.error && !res.stopped;
+        const completed = res.sawResult && !res.error && !res.stopped && !failedMutation(r.cur);
         finishDeliveryTranscript(s, currentFlight, completed ? 'completed' : 'unknown_delivery');
         if (!completed && !res.stopped && !ours && recoveringPlanChats.has(s.id)) markInterrupted(s, 'unknown_result');
       }
@@ -4196,6 +4246,37 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (config.recovery?.autoResume && state === 'required') queueMicrotask(() => { if (!closed && find(s.id) === s) beginAcpRecovery(s, { automatic: true }); });
   }
 
+  // Only for a refusal BEFORE execution followed by an otherwise silent
+  // provider exit. This budget does not limit the model's own tool calls.
+  function continueAfterRefusal(s, r, res) {
+    if (!r.cur?.refusal || closed || db.runtimePaused || r.flags.reported || r.retryItems ||
+        r.compressing || r.recoveringAcp || s.archived || s.queue.length || s.startBlocked ||
+        s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.acpRecovery || s.plan ||
+        s.investigationOnly || s.workflowVerifier || s.sddParticipant || documentationOnly(s)) return;
+    if (!res.promptSent || !res.sawResult || res.error || res.permissionRejected ||
+        !(res.workspaceDenied || res.stopReason === 'end_turn') ||
+        !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
+    const count = r.lastItems?.[0]?.afterRefusal?.count ?? 0;
+    if (count >= 2) {
+      const text = r.cur.refusal === 'name'
+        ? 'Агент повторно не указал имя инструмента. Вызов не выполнен. Попробуйте другую модель.'
+        : 'Инструмент повторно недоступен. Проверьте права или укажите агенту другой способ продолжить.';
+      addMessage(s, { kind: 'system', text });
+      hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
+      return;
+    }
+    const hint = r.cur.refusal === 'name'
+      ? 'Вызов не выполнен, не указано имя. Проверь схему и укажи поле name при вызове одного инструмента.'
+      : r.cur.refusal === 'mcp'
+        ? 'Harness не разрешил вызов внешнего сервиса. Не повторяй его и не обходи ограничения. Отметь проверку как невыполненную.'
+        : 'Harness не разрешил действие в этой области. Не повторяй его и не обходи ограничения. Для файлов используй доступные операции workspace_ops в назначенной области.';
+    // Never replay the original request, attachments or command. An explicit
+    // message or Stop takes precedence while waiting for admission.
+    r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(),
+      afterRefusal: { sessionId: s.externalSessionId, count: count + 1 },
+      text: '[harness] ' + hint + ' Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.' }];
+  }
+
   function finishTurn(s, res) {
     const r = runtime(s.id);
     // the process of a turn that is already over (followed to its end) exits while the next turn runs: not its business
@@ -4321,8 +4402,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const turnTools = [...(r.cur?.tools?.values() ?? [])].map(m => m.tool);
     const possiblyMutated = turnTools.some(mutationTool);
     const unfinished = turnTools.filter(tool => tool?.status === 'running');
+    const mutationError = failedMutation(r.cur, res.sawResult && !res.error && !res.stopped);
     const unknownResult = !stopped && !steered && !reconnecting && !paused && !s.acpRecovery && !r.compressing &&
-      (failedMutation(r) || (!res.sawResult || status === 'error') &&
+      (mutationError || (!res.sawResult || status === 'error') &&
         (possiblyMutated || unfinished.length > 0));
     settleVirtuals(s);
     // Без result не будет finishLingered. Процесс этого хода уже завершён.
@@ -4338,7 +4420,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (unknownResult) {
       s.status = status = 'error';
       s.errorKind = 'turn';
-      markInterrupted(s, 'unknown_result');
+      markInterrupted(s, 'unknown_result', mutationError ?? unfinished.at(-1));
       hooks.notify?.({ kind: 'recovery', sessionId: s.id, taskId: s.taskId ?? null,
         text: 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.', actions: ['open'] });
     }
@@ -4364,8 +4446,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (res.permanentFailure && status === 'error' && !overflow && !s.acpRecovery && !stopped &&
         res.action !== 'pick-model' && s.startBlocked !== 'reconciliation') s.startBlocked = res.permanentFailure;
     const reason = broke ? (store.messages(s.id).findLast((m) => m.kind === 'error')?.text.split('\n')[0] || 'ошибка хода').slice(0, 200) : null;
-    // the harness also runs it again by itself when the same messages are retried now or its start is retried later:
-    // not over for whoever waits on it (a sub-agent's caller must not get «no_report»/«failed» before that retry)
+    if (status === 'idle' && !stopped && !steered && !paused && !reconnecting && !unknownResult && !unfinished.length) {
+      continueAfterRefusal(s, r, res);
+    }
+    // A sub-agent's caller must not receive no_report/failed before a pending continuation.
     const retrying = recover || !!r.retryItems || (!!r.requeued && s.startRetryAt > Date.now());
     const reviving = unknownResult || !!s.sandboxBlocked || !!cancelledBeforeSend || !!s.acpRecovery || (!!reason && !stopped && revivable(s) && !s.queue.length && scheduleRevive(s, reason)) || retrying;
     if (reason && !r.requeued && s.startFailStreak === START_STREAK_MAX) {
@@ -4654,7 +4738,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   function shellResultMetrics(message, event) {
     const tool = message.tool;
-    if (!/^(run_shell_command|bash|shell|exec_command)$/i.test(tool.name) || tool.status !== 'running') return {};
+    if (!/^(run_shell_command|bash|shell|exec_command|exec)$/i.test(tool.name) || tool.status !== 'running') return {};
     const result = event.observation?.type === 'shell_result' && event.observation.version === 1 ? event.observation : null;
     const code = result?.exitCode ?? gigaShellExitCode(String(event.output ?? ''), tool.input?.command ?? tool.input?.cmd);
     const elapsed = Number.isFinite(result?.durationMs) && result.durationMs >= 0 ? result.durationMs : Date.now() - message.at;
@@ -5117,11 +5201,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!p.options.some((o) => o.id === optionId)) fail(400, `optionId — один из: ${p.options.map((o) => o.id).join(', ')}`);
       if (p.transport === 'acp') {
         // the agent holds its session/request_permission until this answer
-        if (!acp.answer(sid, permissionId, optionId)) fail(409, 'агент больше не ждёт этого ответа');
-        msg.permission = { ...p, resolved: optionId, choice: optionId, resolvedAt: Date.now(), answered: true };
+        const answer = acp.answer(sid, permissionId, optionId);
+        if (!answer) fail(409, 'агент больше не ждёт этого ответа');
+        const revoked = answer === 'workspace_denied';
+        const resolved = revoked ? 'cancelled' : optionId;
+        msg.permission = { ...p, resolved, ...(!revoked && { choice: optionId }), resolvedAt: Date.now(), answered: true };
         updateMessage(s, msg);
         if (s.delegatedPermissionId === permissionId) s.delegatedPermissionId = null;
-        hooks.permissionSettled?.(s, permissionId, optionId);
+        hooks.permissionSettled?.(s, permissionId, resolved);
         refreshWaiting(s);
         return s;
       }
@@ -5698,6 +5785,7 @@ ${note.trim()}` : text });
       if (s.virtual) fail(409, 'внутренний субагент останавливается вместе с родительским чатом');
       const r = runtime(sid);
       r.shutdownStop = shutdown && r.running;
+      if (r.retryItems?.[0]?.afterRefusal) r.retryItems = null;
       const queuedExecution = admission.cancel(sid);
       if (queuedExecution && !r.running) { s.status = 'stopped'; store.commitDb(); }
       hooks.stopRequested?.(s, { shutdown });

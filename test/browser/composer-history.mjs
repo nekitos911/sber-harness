@@ -1,0 +1,293 @@
+// node test/browser/composer-history.mjs (HARNESS_TEST_CHROME may point to a Chromium executable).
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { rmrf, startTestServer, tmpDir, waitFor, waitPidGone } from '../helpers.js';
+
+const root = tmpDir('composer-history-');
+const profile = path.join(root, 'profile');
+const cwd = path.join(root, 'project');
+let chrome, socket, app;
+try {
+  delete process.env.CONSOLE_MCP_SETTINGS;
+  delete process.env.CONSOLE_MCP_SECRETS;
+  delete process.env.HARNESS_MCP_SECRETS;
+  process.env.HARNESS_USER_SETTINGS = path.join(root, 'no-settings.json');
+  await fs.mkdir(cwd);
+  await fs.writeFile(path.join(cwd, 'limit-check.txt'), 'fixture');
+  app = await startTestServer({
+    user: { setupDone: true }, workspaces: { root: cwd, repos: [] },
+    agents: { gigacode: { enabled: false }, mock: { userHooks: false, history: { dirs: [] } } },
+    integrations: { pr: { enabled: false }, tasks: { enabled: false } },
+  }, { dev: true });
+  const create = async title => {
+    const { status, body } = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, title });
+    assert.equal(status, 200);
+    return body.id;
+  };
+  const first = await create('First');
+  const second = await create('Second');
+  chrome = spawn(process.env.HARNESS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
+    '--headless=new', '--disable-background-networking', '--disable-sync', '--disable-extensions', '--disable-component-update',
+    '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+  await once(chrome, 'spawn');
+  const port = await waitFor(async () => {
+    const marker = await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+    return Number(marker.split(/\r?\n/)[0]);
+  }, { what: 'isolated Chromium' });
+  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  socket = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  let sequence = 0;
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timeout = setTimeout(() => reject(new Error(method + ' timed out')), 20000);
+    function receive({ data }) {
+      const reply = JSON.parse(data);
+      if (reply.id !== id) return;
+      clearTimeout(timeout);
+      socket.removeEventListener('message', receive);
+      if (reply.error) reject(new Error(reply.error.message));
+      else resolve(reply.result);
+    }
+    socket.addEventListener('message', receive);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (fn, ...args) => {
+    const expression = '(' + fn.toString() + ')(...' + JSON.stringify(args) + ')';
+    const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  await call('Page.navigate', { url: app.srv.url });
+  await waitFor(() => evaluate(() => !!document.querySelector('.app[data-conn=open] .handoff textarea')).catch(() => false),
+    { what: 'home composer', timeout: 30000 });
+  await evaluate(async () => {
+    window.store = await import('/src/store.ts');
+    window.field = () => document.querySelector('.tabpanel:not([hidden]) textarea.composer-input');
+  });
+  const open = async id => {
+    await evaluate(id => window.store.openSession(id), id);
+    await waitFor(() => evaluate(id => {
+      const el = window.field();
+      if (!el?.closest('.chat') || !decodeURIComponent(el.closest('.tabpanel').id).includes('s:' + id)) return false;
+      el.focus();
+      return document.activeElement === el;
+    }, id), { what: 'chat ' + id });
+  };
+  const key = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
+    for (const type of ['keyDown', 'keyUp']) {
+      await call('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode, modifiers });
+    }
+  };
+  const undo = () => key('я', 'KeyZ', 90, 2);
+  const redo = () => key('Я', 'KeyZ', 90, 10);
+  const insert = text => call('Input.insertText', { text });
+  const select = (a, b = a) => evaluate((a, b) => window.field().setSelectionRange(a, b, 'backward'), a, b);
+  const state = () => evaluate(() => {
+    const el = window.field();
+    return { text: el.value, start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection,
+      files: el.closest('.composer').querySelectorAll('.draft-file').length,
+      pastes: el.closest('.composer').querySelectorAll('.pasted-text-att').length };
+  });
+  const expectText = async (text, start = text.length, end = start) => {
+    const s = await state();
+    assert.deepEqual([s.text, s.start, s.end], [text, start, end]);
+  };
+  const suggestion = async () => {
+    await insert('Проверь @lim');
+    await waitFor(() => evaluate(() => document.querySelector('.suggest .option')?.textContent.includes('limit-check.txt')),
+      { what: 'file completion' });
+    await key('Tab', 'Tab', 9);
+    await expectText('Проверь @limit-check.txt ');
+    await undo();
+    await expectText('Проверь @lim');
+    await redo();
+    await expectText('Проверь @limit-check.txt ');
+  };
+
+  await evaluate(() => window.field().focus());
+  await suggestion();
+  await open(first);
+  await evaluate(() => document.querySelector('.tabpanel:not([hidden]) .chat-starters .handoff-example').click());
+  const starter = await state();
+  assert.ok(starter.text);
+  await undo();
+  await expectText('');
+  await redo();
+  assert.deepEqual(await state(), starter);
+  await undo();
+  await suggestion();
+  await open(second);
+  for (const ch of 'abc') await insert(ch);
+  await key('z', 'KeyZ', 90, 2);
+  await expectText('');
+  await key('н', 'KeyY', 89, 2);
+  await expectText('abc');
+  await select(1, 3);
+  await insert('д');
+  await insert('а');
+  await expectText('aда');
+  await undo();
+  await expectText('abc', 1, 3);
+  assert.equal((await state()).direction, 'backward');
+  await redo();
+  await expectText('aда');
+  await undo();
+  await insert('!');
+  await redo();
+  await expectText('a!');
+  await open(first);
+  await undo();
+  await expectText('Проверь @lim');
+  await redo();
+  await expectText('Проверь @limit-check.txt ');
+
+  // Local File objects and a synthetic paste event leave the system clipboard untouched.
+  const attach = async image => {
+    await evaluate(image => {
+      const file = window.field().closest('.composer').querySelector('input[type=file]');
+      const dt = new DataTransfer();
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      dt.items.add(image ? new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'pixel.png', { type: 'image/png' })
+        : new File(['report'], 'report.txt', { type: 'text/plain' }));
+      file.files = dt.files;
+      file.dispatchEvent(new Event('change', { bubbles: true }));
+    }, image);
+    await waitFor(async () => (await state()).files === (image ? 2 : 1), { what: 'attached file' });
+  };
+  const plain = () => evaluate(id => window.store.getState().drafts[id], first);
+  await attach(false);
+  const withFile = await state();
+  const nativeHistory = inputType => evaluate(type => window.field().dispatchEvent(
+    new InputEvent('beforeinput', { inputType: type, bubbles: true, cancelable: true })), inputType);
+  assert.equal(await nativeHistory('historyUndo'), false);
+  await expectText('Проверь @limit-check.txt ');
+  assert.equal(await nativeHistory('historyRedo'), false);
+  assert.deepEqual(await state(), withFile);
+  await attach(true);
+  const withBoth = await state();
+  assert.match(await plain(), /\[Файл №2\].*\[Изображение №1\]/);
+  await undo();
+  assert.deepEqual(await state(), withFile);
+  await undo();
+  await expectText('Проверь @limit-check.txt ');
+  await redo();
+  await redo();
+  assert.deepEqual(await state(), withBoth);
+  await evaluate(() => window.field().closest('.composer').querySelector('.att-x').click());
+  assert.equal((await state()).files, 1);
+  await undo();
+  assert.deepEqual(await state(), withBoth);
+  const imageEnd = withBoth.text.lastIndexOf(']') + 1;
+  await select(imageEnd);
+  await key('Backspace', 'Backspace', 8);
+  assert.match(await plain(), /\[Файл №1\]/);
+  assert.equal((await state()).files, 1);
+  await undo();
+  await expectText(withBoth.text, imageEnd);
+  assert.equal((await state()).files, 2);
+  await select(0, withBoth.text.length);
+  await insert('замена');
+  assert.equal((await state()).files, 0);
+  await undo();
+  await expectText(withBoth.text, 0, withBoth.text.length);
+  assert.equal((await state()).files, 2);
+  await select(withBoth.text.length);
+  await evaluate(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'б'.repeat(4100));
+    window.field().dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  const pasted = await state();
+  assert.equal(pasted.pastes, 1);
+  assert.ok(pasted.text.endsWith('[Вставленный текст №1]'));
+  await undo();
+  assert.deepEqual(await state(), withBoth);
+  await redo();
+  assert.deepEqual(await state(), pasted);
+  await key('Backspace', 'Backspace', 8);
+  assert.deepEqual(await state(), withBoth);
+  await undo();
+  assert.deepEqual(await state(), pasted);
+  await key('Enter', 'Enter', 13);
+  await waitFor(async () => (await state()).text === '', { what: 'submitted draft' });
+  await undo();
+  await redo();
+  await expectText('');
+  assert.equal((await state()).files + (await state()).pastes, 0);
+  const submitted = await waitFor(async () => {
+    const response = await app.api('GET', '/api/sessions/' + first + '/messages');
+    return response.body.find(m => m.kind === 'user');
+  }, { what: 'delivered message' });
+  assert.match(submitted.displayText, /\[Файл №2\].*\[Изображение №1\].*\[\[harness-paste:.*\]\]\s+Вложения:\s+1\. .*pixel\.png\s+2\. .*report\.txt/);
+  assert.equal(submitted.text, submitted.displayText.replace(/\[\[harness-paste:.*\]\]/, 'б'.repeat(4100)));
+  // Simulate a platform applying its own undo without a cancellable beforeinput.
+  await evaluate(() => {
+    const el = window.field();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'old message');
+    el.dispatchEvent(new InputEvent('input', { inputType: 'historyUndo', bubbles: true }));
+  });
+  await expectText('');
+  await insert('новое');
+  await undo();
+  await undo();
+  await expectText('');
+
+  await open(second);
+  await expectText('a!');
+  const compose = text => call('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+  await compose('に');
+  await compose('日本');
+  assert.equal(await evaluate(() => window.field().dispatchEvent(new KeyboardEvent('keydown', {
+    code: 'KeyZ', key: 'z', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true,
+  }))), true);
+  await insert('日本');
+  await expectText('a!日本');
+  await undo();
+  await expectText('a!');
+  await redo();
+  await expectText('a!日本');
+  // The command palette can update the store after focus has left the composer.
+  await select(1, 3);
+  await evaluate(id => {
+    window.field().blur();
+    window.store.setDraft(id, 'a!日本\n@docs/readme.md ');
+    window.field().focus();
+  }, second);
+  await undo();
+  await expectText('a!日本', 1, 3);
+  await redo();
+  const beforeUpload = await state();
+  assert.equal(beforeUpload.text, 'a!日本\n@docs/readme.md ');
+  assert.equal(await evaluate(() => {
+    const file = window.field().closest('.composer').querySelector('input[type=file]');
+    const dt = new DataTransfer();
+    for (const name of ['a.txt', 'b.txt']) dt.items.add(new File(['hello'], name, { type: 'text/plain' }));
+    file.files = dt.files;
+    file.dispatchEvent(new Event('change', { bubbles: true }));
+    const other = document.body.appendChild(document.createElement('input'));
+    other.id = 'other-editor';
+    other.focus();
+    return other.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }));
+  }), true, 'shortcuts outside the composer are untouched');
+  await waitFor(async () => (await state()).files === 2, { what: 'multi-file upload' });
+  assert.equal(await evaluate(() => document.activeElement.id), 'other-editor');
+  await evaluate(() => { document.getElementById('other-editor').remove(); window.field().focus(); });
+  await undo();
+  assert.deepEqual(await state(), beforeUpload, 'one upload is one edit');
+  await redo();
+  assert.equal((await state()).files, 2);
+  console.log('Composer history passed: Home, chats, typing, replacements, file references, large paste, send, IME and focus.');
+} finally {
+  socket?.close();
+  if (chrome?.pid) {
+    chrome.kill();
+    await waitPidGone(chrome.pid);
+  }
+  await app?.close();
+  rmrf(root);
+}

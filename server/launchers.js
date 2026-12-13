@@ -975,6 +975,12 @@ export function startupNote(stderr) {
   return lines.findLast(line => line && !/^(?:⚠\s*)?Warning:\s*--experimental-acp is deprecated\b/i.test(line))?.slice(0, 300) ?? null;
 }
 
+/** Only the nameless bridge call itself can report that it never reached a tool. */
+export function gigaMissingToolName(tool, output) {
+  return tool?.name === 'tool' && !tool.input &&
+    String(output ?? '').trim() === "[tool_call bridge refused] params must have required property 'name'";
+}
+
 /** Some GigaCode versions report a completed ACP call and put its process status in the text envelope. */
 export function gigaShellExitCode(output, command) {
   if (typeof command !== 'string' || !output.startsWith('Command: ')) return null;

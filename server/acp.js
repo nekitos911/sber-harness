@@ -182,6 +182,59 @@ function usageFrom(update) {
 
 const isEmptyInput = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
 
+// Keep identities on the current turn. Display titles and arguments never establish an MCP origin.
+function observePermissionTool(calls, update) {
+  const { sessionUpdate, toolCallId: id, _meta: meta, status } = update;
+  if (!id || !['tool_call', 'tool_call_update'].includes(sessionUpdate)) return;
+  if (status === 'completed' || status === 'failed' || (sessionUpdate === 'tool_call' && calls.has(id))) {
+    calls.set(id, null);
+    return;
+  }
+  if (!meta?.toolName) {
+    const pinned = calls.get(id);
+    if (pinned && providerMcpName(pinned, meta) !== pinned) calls.set(id, null);
+    return;
+  }
+  if (meta.toolName === 'tool_call' && meta.phase === 'preparing' && !calls.has(id)) return;
+  const name = providerMcpName(meta.toolName, meta);
+  const expected = calls.has(id) ? calls.get(id) : meta.toolName;
+  calls.set(id, expected === name ? name : null);
+}
+
+function externalPermissionTool(calls, { toolCallId: id, _meta: meta }) {
+  if (!calls || typeof id !== 'string' || !id || typeof meta?.toolName !== 'string') return null;
+  const name = providerMcpName(meta.toolName, meta);
+  if (!name || (calls.has(id) ? calls.get(id) !== name : name !== meta.toolName)) return null;
+  const server = name.split('__', 2)[1];
+  if ((meta.serverId !== undefined && meta.serverId !== server) || (meta.provenance !== undefined && meta.provenance !== 'mcp')) return null;
+  return { name, server };
+}
+
+const rejected = option => /^reject(_once|_always)?$/.test(option?.kind) ||
+  !option?.kind && ['reject', 'deny', 'cancel'].includes(option?.optionId);
+
+function holdPermission(c, toolCall, name, input, options, recheck) {
+  const turn = c.turn;
+  const id = `p_${randomBytes(4).toString('hex')}`;
+  const answer = new Promise(resolve => c.held.set(id, response => {
+    if (response.outcome.outcome === 'selected') {
+      const option = options.find(o => o.optionId === response.outcome.optionId);
+      if (rejected(option)) turn.rejectPermission();
+      else if (recheck && (!option || c.turn !== turn || turn.cancelling || !recheck())) {
+        if (c.turn === turn && !turn.cancelling) turn.emit({ type: 'workspace_denied', id: toolCall.toolCallId, tool: name, external: true });
+        resolve({ outcome: { outcome: 'cancelled' } });
+        return 'workspace_denied';
+      }
+    }
+    resolve(response);
+  }));
+  turn.emit({
+    type: 'permission', id, toolId: toolCall?.toolCallId ?? null, tool: recheck ? name : acpToolCall(toolCall, { label: true }).name,
+    permissionName: name, input, options: options.map(x => ({ id: x.optionId, label: x.name, kind: x.kind })),
+  });
+  return answer;
+}
+
 /**
  * An ACP tool call as the harness sees it: `{ name, input }`. GigaCode's `title` is its own card title (`Shell: git
  * status (…)`), so the tool name comes from `_meta.toolName` and the arguments from `rawInput` or, for the ToolCall /
@@ -590,6 +643,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           return;
         }
         if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
+        if (c.turn?.permissionTools && params.update) observePermissionTool(c.turn.permissionTools, params.update);
         const events = acpEvents(params.update);
         // New output after end_turn closes this window; usage telemetry alone does not.
         const invalidatesFollowup = events.some((event) => ['text', 'thought', 'tool_call', 'tool_result', 'init', 'session'].includes(event.type));
@@ -617,20 +671,47 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
-          if (o.ctx.session?.workspaceFence && !c.readOnly && !wantsQuestion) {
+          if ((c.turn?.workspaceFence ?? o.ctx.session?.workspaceFence) && !c.readOnly && !wantsQuestion) {
             const toolCall = params.toolCall;
+            const turn = c.turn;
+            const meta = toolCall?._meta;
+            const external = toolCall && externalPermissionTool(turn?.permissionTools, toolCall);
+            const deny = () => {
+              const tool = external?.name ?? (typeof meta?.toolName === 'string' && /^[\w.-]{1,256}$/.test(meta.toolName) ? meta.toolName : 'tool');
+              if (turn && turn === c.turn && !turn.cancelling && !c.dead) {
+                turn.emit({ type: 'workspace_denied', id: toolCall?.toolCallId, tool, external: !!external });
+              }
+              return { outcome: { outcome: 'cancelled' } };
+            };
+            if (external) {
+              const permission = () => {
+                if (params.sessionId !== c.sessionId || externalPermissionTool(turn.permissionTools, toolCall)?.name !== external.name) return null;
+                try { return turn.externalMcpPermission?.(external.server); } catch { return null; }
+              };
+              const mode = permission();
+              const options = Array.isArray(params.options) ? params.options.filter(o => typeof o?.optionId === 'string' && o.optionId) : [];
+              const once = approvalOption(options);
+              if (!once?.optionId || options.filter(o => o.optionId === once.optionId).length !== 1) return deny();
+              if (mode === 'auto') {
+                turn.emit({ type: 'permission_auto', toolId: toolCall.toolCallId, tool: external.name, why: 'Разрешённый внешний MCP' });
+                return { outcome: { outcome: 'selected', optionId: once.optionId } };
+              }
+              if (mode !== 'ask') return deny();
+              return holdPermission(c, toolCall, external.name, toolCall.rawInput,
+                options.filter(o => o === once || o.kind === 'reject_once' || !o.kind && rejected(o)),
+                () => ['auto', 'ask'].includes(permission()));
+            }
+            if ((meta?.serverId && meta.serverId !== 'harness') || /^mcp__(?!harness__)/.test(meta?.toolName)) return deny();
             const name = call.name?.replace(/^mcp__harness__/, '');
             const approved = c.turn && o.ctx.workspaceToolAllowed?.(name) &&
               autoApprove({ ...params, toolCall: { ...toolCall, fullAccess: false } });
             if (approved) return { outcome: { outcome: 'selected', optionId: approved.optionId } };
-            const turn = c.turn;
             const safe = turn && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
               (!o.ctx.assertPlainRead || await o.ctx.assertPlainRead(call.input?.path ?? call.input?.file_path)
                 .then(() => c.turn === turn && !turn.cancelling && !c.dead, () => false)) &&
               safeNativeRead(o.ctx.sentReadRoot?.(call.input?.path ?? call.input?.file_path) ?? o.cwd, call);
             if (!safe || o.ctx.autonomy?.() === 'no_questions' && !o.ctx.session.workspaceAuto) {
-              c.turn?.emit({ type: 'note', text: 'Запрос вне подтверждённой области исполнения. Используй отдельную операцию workspace_ops.' });
-              return { outcome: { outcome: 'cancelled' } };
+              return deny();
             }
             if (o.ctx.session.workspaceAuto) {
               const option = approvalOption(params.options);
@@ -651,8 +732,6 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             const yes = idleFullAccess(o.sid) && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: true } });
             return yes ? { outcome: { outcome: 'selected', optionId: yes.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
-          // the card's own title: the person decides on «Запись out.txt», while the event line keeps the tool's name
-          const labelled = acpToolCall(params.toolCall, { label: true });
           // the ToolCall wrapper announces {} and carries the real arguments only here: the card may still be pending
           if (params.toolCall?.toolCallId && call.input != null) c.turn.emit({ type: 'tool_input', id: params.toolCall.toolCallId, input: call.input, name: call.name });
           const yes = autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
@@ -660,13 +739,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             c.turn.emit({ type: 'permission_auto', toolId: params.toolCall?.toolCallId, tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
           }
-          const id = `p_${randomBytes(4).toString('hex')}`;
-          const answer = new Promise((resolve) => c.held.set(id, resolve));
-          c.turn.emit({
-            type: 'permission', id, toolId: params.toolCall?.toolCallId ?? null, tool: labelled.name, permissionName: call.name,
-            input: call.input, options: (params.options || []).map((x) => ({ id: x.optionId, label: x.name, kind: x.kind })),
-          });
-          return answer;
+          return holdPermission(c, params.toolCall, call.name, call.input, params.options || []);
         }
         if (method === 'fs/read_text_file') {
           if (o.ctx.assertPlainRead) {
@@ -879,6 +952,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let c = null;
     let stop = false;
     let prompting = false;
+    let workspaceDenied = false;
     let answered = false;
     let stderrStart = 0;
     let cancelTimer;
@@ -902,7 +976,12 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         c.followup = null;
         stderrStart = Math.max(0, sizeOf(c.errFile));
         c.turn = {
+          workspaceFence: !!o.ctx.session?.workspaceFence,
+          permissionTools: o.ctx.session?.workspaceFence ? new Map() : null,
+          externalMcpPermission: server => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server),
+          rejectPermission() { res.permissionRejected = true; },
           emit(ev) {
+            if (ev.type === 'workspace_denied') workspaceDenied = true;
             if (prompting) {
               if (!res.promptActivity) o.onPromptActivity?.();
               res.promptActivity = true;
@@ -945,14 +1024,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.sawResult = true;
         res.stopReason = r?.stopReason;
         // before the result event: the turn closes at result, an error stop reason must already be known then
-        if (r?.stopReason === 'cancelled') res.stopped = true;
-        else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
+        if (r?.stopReason === 'cancelled') {
+          res.stopped = true;
+          if (workspaceDenied && !stop && !res.permissionRejected) res.workspaceDenied = true;
+        } else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
         // GigaCode puts the step's usage in the chunk _meta (already emitted as 'usage'); other agents answer it here
         if (r?.usage && Number.isFinite(r.usage.inputTokens)) {
           emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: r.usage.cachedReadTokens || 0 });
         }
         const total = [...usage].pop();
-        emit({ type: 'result', tokensIn: total?.input ?? 0, tokensOut: total?.output ?? 0, deliveryCompleted: !res.error && !res.stopped });
+        emit({ type: 'result', tokensIn: total?.input ?? 0, tokensOut: total?.output ?? 0, deliveryCompleted: !res.error && !res.stopped,
+          ...(res.workspaceDenied && { workspaceDenied: true }) });
       } catch (e) {
         if (stop || e.stopped) res.stopped = true;
         else {
@@ -1058,8 +1140,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       if (!resolve) return false;
       c.held.delete(permissionId);
       c.turn?.markSideEffect();
-      resolve({ outcome: { outcome: 'selected', optionId } });
-      return true;
+      return resolve({ outcome: { outcome: 'selected', optionId } }) ?? true;
     },
     /** Stop a turn the agent took by itself (no prompt of ours is running): session/cancel on its session. */
     cancelIdle(sid) {
