@@ -45,6 +45,7 @@ function Appearance() {
       input.style.height = 'auto'
       input.style.height = input.scrollHeight + 'px'
       input.style.overflowY = input.scrollHeight > input.clientHeight ? 'auto' : 'hidden'
+      if (input.selectionStart === input.value.length) input.scrollTop = input.scrollHeight
     }
   }, [view])
 

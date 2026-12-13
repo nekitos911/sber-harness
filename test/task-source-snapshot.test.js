@@ -2,12 +2,73 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { readIssueSnapshot } from '../server/integrations/tasks.js';
+import { getExternal, importIssue, readIssueSnapshot } from '../server/integrations/tasks.js';
+import { createTasks } from '../server/tasks.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/onework.sbertrack_getIssue.json', import.meta.url), 'utf8'));
 const config = { integrations: { tasks: { enabled: true, server: 'onework', format: 'onework-markdown',
   urlTemplate: 'https://tracker.example/swtr/units/all/unit/{key}', tools: { get: 'sbertrack_getIssue', links: 'sbertrack_listLinks' } } } };
+
+test('карточка показывает только явно указанные вложения, без запроса содержимого файлов', async () => {
+  const taskStore = createTasks({ store: { db: { tasks: [], seq: { task: 0 } }, save() {} }, bus: { send() {} } });
+  const issue = structuredClone(fixture);
+  const download = 'https://tracker.example/files/17';
+  issue.content[0].text = issue.content[0].text.replace('### Attributes',
+    'Справка [политика](https://wiki.example/rules.pdf).\nВложение: [Схема API.pdf](' + download + ')\n\n### Attributes') +
+    '\n\n**Прикреплённые файлы** (`files`, text)\n  ' + download +
+    '\n  https://tracker.example/files/test%20data.csv\n  Отчёт проверки.xlsx\n  —' +
+    '\n  [Плохая](javascript:alert)\n  https://tracker.example/log.txt?token=hidden-value\n  ..\\outside.txt';
+  let answer = issue;
+  const calls = [];
+  const mcp = { callReadTool: async (_, name) => {
+    calls.push(name);
+    return name === 'sbertrack_getIssue' ? answer : { content: [{ type: 'text', text: '' }] };
+  } };
+  const task = await importIssue({ config, mcp, tasks: taskStore, ref: 'PROJ-14904' });
+  const files = [{ name: 'Схема API.pdf', url: download },
+    { name: 'test data.csv', url: 'https://tracker.example/files/test%20data.csv' }, { name: 'Отчёт проверки.xlsx' }];
+  assert.deepEqual(task.attachments, files);
+  const read = () => getExternal({ config, mcp, tasks: taskStore, task });
+  const card = await read();
+  assert.deepEqual(card.attachments, files);
+  assert.ok(card.externalLinks.some(link => link.url === 'https://wiki.example/rules.pdf'));
+  assert.equal(card.documentSources.length, 0);
+  assert.deepEqual(calls, ['sbertrack_getIssue', 'sbertrack_getIssue', 'sbertrack_listLinks']);
+  taskStore.update(task.id, { attachments: [{ name: 'fake' }] }, 'user');
+  assert.deepEqual(taskStore.get(task.id).attachments, files);
+  answer = fixture;
+  assert.deepEqual((await read()).attachments, []);
+  assert.deepEqual(taskStore.get(task.id).attachments, []);
+});
+
+test('отдельный раздел вложений читается и после атрибутов, примеры кода и посторонние ссылки пропускаются', async () => {
+  const issue = structuredClone(fixture);
+  issue.content[0].text = issue.content[0].text.replace('### Attributes',
+    '```md\nВложение: [пример](https://tracker.example/demo)\n```\n\n### Attributes') +
+    '\n\n### Attachments\n- [Схема.pdf](https://tracker.example/files/17)\n- trace.txt\n\n### Links\nhttps://wiki.example/regular';
+  const mcp = { callReadTool: async (_, name) => name === 'sbertrack_getIssue' ? issue : { content: [{ type: 'text', text: '' }] } };
+  const card = await readIssueSnapshot({ config, mcp, ref: 'PROJ-14904' });
+  assert.deepEqual(card.attachments, [{ name: 'Схема.pdf', url: 'https://tracker.example/files/17' }, { name: 'trace.txt' }]);
+});
+
+test('перепривязка карточки во время чтения не переносит файлы старой задачи', async () => {
+  const taskStore = createTasks({ store: { db: { tasks: [], seq: { task: 0 } }, save() {} }, bus: { send() {} } });
+  const issue = structuredClone(fixture);
+  issue.content[0].text += '\n\n**Attachments**\n  sample.csv';
+  const mcp = { callReadTool: async (_, name) => name === 'sbertrack_getIssue' ? issue : { content: [{ type: 'text', text: '' }] } };
+  const task = await importIssue({ config, mcp, tasks: taskStore, ref: 'PROJ-14904' });
+  assert.deepEqual(task.attachments, [{ name: 'sample.csv' }]);
+  await getExternal({ config, mcp, tasks: taskStore, task });
+  assert.ok(task.externalLinks.length && task.sourceSnapshot);
+  const pending = getExternal({ config, mcp, tasks: taskStore, task });
+  taskStore.update(task.id, { externalId: 'PROJ-14905' });
+  await assert.rejects(pending, { status: 409 });
+  assert.ok(!taskStore.get(task.id).attachments?.length);
+  assert.ok(!task.externalLinks?.length && !task.documentSources?.length);
+  assert.ok(!task.sourceSnapshot && !task.externalFields && !task.externalUrl);
+  assert.equal(task.externalId, 'PROJ-14905');
+});
 
 test('снимок OneWork читает реальную форму и отличает обязательные СА и SDD от ссылок', async () => {
   const calls = [];

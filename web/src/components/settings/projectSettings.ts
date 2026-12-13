@@ -2,6 +2,13 @@ import type { Settings, ShellProfile, Workspace } from '../../types'
 
 type Terminal = NonNullable<Settings['terminal']>
 
+export function toggleWorkArea(value: string, example: string) {
+  const lines = value.split('\n')
+  if (lines.includes(example)) return lines.filter(line => line !== example).join('\n')
+  const next = value + (value && !value.endsWith('\n') ? '\n' : '') + example
+  return next.length <= 1000 ? next : value
+}
+
 export function terminalOptions(terminal: Terminal, profiles: ShellProfile[], workspaceId?: string) {
   const value = (workspaceId ? terminal.byWorkspace[workspaceId] : terminal.defaultProfile) ?? ''
   const inherited = profiles.find(p => p.id === terminal.defaultProfile)?.label

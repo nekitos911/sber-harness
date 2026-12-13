@@ -10,10 +10,15 @@ const PROCEDURES = 'OpenSpec: inspect_context(include_procedures:true) → workf
 const CHECKS = 'По изменениям и правилам проекта выбери и выполни проверки. Подбор: inspect_context(include_checks:true,check_paths). Подтверди, какие тесты реально прошли.';
 const SKILLS = 'Другие разрешённые методики: inspect_context(skill_query) → workflow_skill(name,phase,reason). Не перечитывай полученное.';
 
-function scopeHint(ctx) {
+export function scopeHint(ctx, planning = false) {
   if (!ctx.workAreas?.length) return '';
-  return 'Предпочтения по проектам, без расширения прав: ' + JSON.stringify(ctx.workAreas) +
-    '. Текущее поручение приоритетно. Общая спецификация даёт контекст. Не бери части других задач. Обоснуй необходимые сопутствующие правки. Для плана укажи workScope с workspaceId, access, criteria, reason и точными writePaths при записи в ' +
+  const grouped = Map.groupBy(ctx.workAreas, row => row.workArea);
+  const areas = Array.from(grouped, ([workArea, rows]) => rows.length === 1 ? rows[0]
+    : { workArea, projects: rows.map(({ workspaceId, name }) => ({ workspaceId, name })) });
+  const preference = 'Предпочтения по проектам, без расширения прав: ' + JSON.stringify(areas) +
+    '. Текущее поручение приоритетно. Общая спецификация даёт контекст. Не бери части других задач. Обоснуй необходимые сопутствующие правки.';
+  if (planning) return preference;
+  return preference + ' Для плана укажи workScope с workspaceId, access, criteria, reason и точными writePaths при записи в ' +
     (ctx.native ? 'workflow_prepare.' : 'submit_plan.');
 }
 const SEARCH = 'Инструменты Harness ищи через tool_search «harness».';
@@ -24,7 +29,9 @@ const TEAM = 'Сверь inspect_context.team и contracts. Факты сосе�
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
 const SUPERVISE = 'При worker_checkpoint сверь worker_inspect с поручением и снимком. Отклонение исправляй через send_message(subtype="requirements_clarification",expected_turn,plan_revision). При продолжающемся ущербе — worker_stop с теми же ограничениями. Повтор или тишина не основание для остановки. Учитывай фоновые процессы.';
-export const DELEGATION = 'Простое выполни сам. Сверь plan_status и сделанное. Независимые шаги с teamRole передай в submit_plan. Вопросы решай через question_list и answer_question. В Git-проекте используй inspect_context(include_checks:true), для коммита, push или PR добавь include_git:true. После правок в обычном чате до коммита вызови worker_run(review_changes:true,spec) с целью и критериями. Разбери замечания. После сбоя или таймаута не публикуй. По прямой просьбе пропусти добровольные тесты и отметь это.';
+const TEAM_START = 'Простое выполни сам. Сверь plan_status и сделанное. Независимые шаги с teamRole передай в submit_plan. Вопросы решай через question_list и answer_question.';
+const PLAIN_FOLDER = 'Проект без Git. Работай прямо в папке, не создавай репозиторий. Запись в одной папке планируй последовательно через зависимости. Проверь результат по файлам и назначенным проверкам.';
+export const DELEGATION = TEAM_START + ' В Git-проекте используй inspect_context(include_checks:true), для коммита, push или PR добавь include_git:true. После правок в обычном чате до коммита вызови worker_run(review_changes:true,spec) с целью и критериями. Разбери замечания. После сбоя или таймаута не публикуй. По прямой просьбе пропусти добровольные тесты и отметь это.';
 export const BRIEF_GUIDANCE = 'В goal и acceptance опиши цель и проверку. Предположения вынеси в hypotheses. Для дословных условий укажи sourceRefs на строки исходных сообщений, нужные конкретному исполнителю. inspect_context показывает ID, read_chat_history(scope="requirements") — исходный текст.';
 
 export function turnBriefInstructions(intent, hasWork) {
@@ -62,7 +69,10 @@ const autonomyPreference = {
 const AUTONOMY_SOURCE = 'Если пользователь дал явную инструкцию о смене самостоятельности, проверь текущий режим. При необходимости передай autonomy_propose с ID исходного сообщения и точной инструкцией. Цитаты и обсуждение сами режим не меняют.';
 
 export function buildAgentInstructions(s, ctx) {
-  if (ctx.strategy === 'plan' && !s.parentId) return '[harness] Режим планирования. Изучи цель на чтение и представь пользователю план, зависимости и критерии проверки.';
+  if (ctx.strategy === 'plan' && !s.parentId) return [
+    '[harness] Режим планирования. Изучи цель на чтение и представь пользователю план, зависимости и критерии проверки.',
+    scopeHint(ctx, true),
+  ].filter(Boolean).join('\n\n');
   if (s.workflowVerifier) return [
     '[harness] Независимая финальная проверка. ' + SEARCH, COMMON,
     'Работай только на чтение в назначенном дереве. До проверки зарегистрируй ожидаемое свойство через workflow_expect. Для каждого пункта укажи фактическое наблюдение текущей попытки в workflow_verify_report. Сохрани открытые расхождения. Исполнение задачи и вердикт разработчика не заменяют эту проверку.',
@@ -80,7 +90,7 @@ export function buildAgentInstructions(s, ctx) {
     ctx.assess ? ASSESS : ctx.route.assessmentPending && 'Оцени объём через assess_work с finding.', scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
-    'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Для реализации подтверди репозиторий через workspace_list и inspect_context. Один writer достаточен для одного локального изменения. Узлы запускает submit_plan, действующий план меняет revise_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
+    'Общая папка доступна только для исследования. Для простого вопроса ответь сам. Подтверди проект и его зону через workspace_list и inspect_context(workspace_id). Для одной правки хватит одного исполнителя. В папке без Git связывай записи последовательными зависимостями. Узлы запускает submit_plan, действующий план меняет revise_plan. Не повторяй принятые назначения. Сопоставь результаты команды с требованиями до завершения.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
     preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
@@ -88,13 +98,14 @@ export function buildAgentInstructions(s, ctx) {
   let protocol = s.plan ? [DISCOVERY, ctx.sourceAccess && SOURCE_ACCESS, TEAM, readonly && 'Исследуй назначенную область только на чтение.', COMMON].filter(Boolean).join(' ')
     : ctx.managed || ctx.native ? SUBAGENT_CONTEXT : '';
   if (s.plan) return [protocol, autonomyPreference[ctx.autonomy], ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.mcpOff, TEMP_FILES,
-    !readonly && WORKTREE_RULE, !readonly && ctx.suggestChecks && CHECKS, ctx.skillSelection && SKILLS, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
+    !readonly && ctx.plainProject && PLAIN_FOLDER, !readonly && WORKTREE_RULE, !readonly && ctx.suggestChecks && CHECKS, ctx.skillSelection && SKILLS, ctx.hints, ctx.links].filter(Boolean).join('\n\n');
   if (protocol && ctx.depthLimited) protocol = NO_SUBAGENTS + '. ' + COMMON;
   else if (protocol && readonly) protocol = `[harness] ${DISCOVERY} ${COMMON} Исследуй назначенную область только на чтение.`;
   const autonomy = ctx.native || protocol && ctx.autonomy !== 'independent' ? autonomyPreference[ctx.autonomy] : null;
   return [protocol, preference, autonomy, autonomy && ctx.autonomyProposal && AUTONOMY_SOURCE,
     ctx.assess && ASSESS, scopeHint(ctx),
-    ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && DELEGATION,
+    !readonly && ctx.plainProject && PLAIN_FOLDER,
+    ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && (ctx.plainProject ? TEAM_START : DELEGATION),
     s.role === 'coordinator' && REUSE, s.role === 'coordinator' && SUPERVISE, ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE,
     ctx.canPlan && ASSIGN, ctx.canPrepareGit && GIT, ctx.procedures && PROCEDURES, ctx.suggestChecks && CHECKS,
     ctx.skillSelection && SKILLS, ctx.peers, ctx.hints, ctx.links].filter(Boolean).join('\n\n');

@@ -162,11 +162,19 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
   return { popover, onKeyDown, open }
 }
 /** Behind the textarea: the same text with @path tokens drawn as chips (the sent message stays plain text). */
-export function MentionMirror({ text, scrollTop }: { text: string; scrollTop: number }) {
-  const parts = text.split(/((?<!\S)@(?:"(?:[^"\\\n]|\\.)*"|[^\s@"]+)|\[(?:Изображение|Файл|Вставленный текст) №\d+\])/g)
+export function MentionMirror({ text, scrollTop, attachment }: {
+  text: string; scrollTop: number; attachment?: (index: number) => ReactNode
+}) {
+  const parts = text.split(/((?<!\S)@(?:"(?:[^"\\\n]|\\.)*"|[^\s@"]+)|\[(?:Изображение|Файл|Вставленный текст)[ \u00a0]№\d+\u00a0*\])/g)
   return (
-    <div className="composer-mirror" aria-hidden style={{ transform: `translateY(${-scrollTop}px)` }}>
-      {parts.map((p, i) => (i % 2 && p.startsWith('@') ? <mark key={i}>{p}</mark> : (ATT_REF.test(p) || isPasteTag(p)) ? <mark key={i} className="att-ref">{p}</mark> : <span key={i}>{p}</span>))}
+    <div className="composer-mirror" style={{ transform: `translateY(${-scrollTop}px)` }}>
+      {parts.map((p, i) => {
+        if (!(i % 2)) return <span aria-hidden key={i}>{p}</span>
+        const ref = ATT_REF.exec(p)
+        const chip = ref && attachment?.(Number(ref[2]) - 1)
+        if (chip) return <span className="composer-ref" key={i}><span aria-hidden>{p}</span>{chip}</span>
+        return <mark aria-hidden key={i} className={ref || isPasteTag(p) ? 'att-ref' : undefined}>{p}</mark>
+      })}
       {'​'}
     </div>
   )

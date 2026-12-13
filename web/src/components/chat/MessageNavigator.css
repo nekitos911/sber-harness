@@ -1,3 +1,7 @@
+/* Оставляем место и для рисок, и для области нажатия между текстом и прокруткой. */
+.chat-scroll:has(+ .msg-nav) > .chat-col {
+  padding-inline-end: max(clamp(12px, 2.4vw, 24px), 48px - (100cqw - min(100cqw, var(--chat-reading-width, 800px))) / 2);
+}
 .msg-nav {
   position: absolute;
   inset-inline-end: 12px;
@@ -28,22 +32,24 @@
 }
 .msg-nav-mark::before {
   content: '';
-  width: 8px;
+  width: 20px;
   height: 2px;
   background: var(--ink-4);
   opacity: .65;
   border-radius: 2px;
-  transition: width 150ms ease-out, opacity 150ms ease-out, background-color 150ms ease-out;
+  transform-origin: right;
+  transform: scaleX(.4);
+  transition: transform 150ms ease-out, opacity 150ms ease-out;
 }
-.msg-nav:is(:hover, :focus-within) .msg-nav-mark::before { width: 12px; opacity: 1; }
-.msg-nav .msg-nav-mark[aria-current]::before { width: 18px; background: var(--ink); opacity: 1; }
+.msg-nav:is(:hover, :focus-within) .msg-nav-mark::before { transform: scaleX(.6); opacity: 1; }
+.msg-nav .msg-nav-mark[aria-current]::before { transform: scaleX(.9); background: var(--ink); opacity: 1; }
 .msg-nav-mark:is(:hover, :focus-visible)::before { background: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
   .msg-nav-mark::before { transition: none; }
 }
 .msg-nav-mark:focus-visible { outline: none; }
 .msg-nav .msg-nav-mark:focus-visible::before {
-  width: 20px;
+  transform: none;
   height: 4px;
   background: var(--lamp-wait);
 }

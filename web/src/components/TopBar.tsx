@@ -44,7 +44,7 @@ export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => voi
     <header className="topbar">
       <div className="topbar-left">
         <BrandMark /><span className="topbar-brand">Harness</span>
-        <button type="button" className="icon-btn" aria-pressed={sbOn} aria-label="Боковая панель" data-tip={sbOn ? 'Свернуть до значков' : 'Развернуть боковую панель'} onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
+        <button type="button" className="icon-btn" aria-pressed={sbOn} aria-controls="workspace-sidebar" aria-label="Боковая панель" data-tip={sbOn ? 'Свернуть до значков' : 'Развернуть боковую панель'} onClick={() => setState(rail ? { sbOverlay: !sbOverlay, panelOverlay: false } : { sidebar: !sidebar })}>
           <PanelLeft />
         </button>
         <button type="button" className="icon-btn" disabled={!canBack} aria-label="Назад" aria-keyshortcuts="Alt+ArrowLeft" data-tip="Назад (Alt+←)" onClick={() => navigate('back')}>
@@ -64,7 +64,7 @@ export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => voi
           <kbd>{shortcut('K')}</kbd>
         </button>
         {cwd && (
-          <button type="button" className="icon-btn" aria-pressed={panelOn} aria-label="Панель файлов и изменений" data-tip="Панель файлов и изменений" onClick={() => togglePanel(compact)}>
+          <button type="button" className="icon-btn" aria-pressed={panelOn} aria-controls={panelOn ? 'workspace-panel' : undefined} aria-label="Панель файлов и изменений" data-tip="Панель файлов и изменений" onClick={() => togglePanel(compact)}>
             <PanelRight />
           </button>
         )}
@@ -306,8 +306,12 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
         tabIndex={tabbable && !renamed ? 0 : -1}
         aria-selected={active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
         aria-label={dirty ? `${title}, не сохранено` : title}
-        aria-description={hint} data-tip={tab.kind === 'session' ? title : hint || title} data-tip-trunc={tab.kind === 'session' || undefined}
-        onClick={() => activateTab(cwd, key)}
+        aria-description={[hint, 'Delete закрывает вкладку. Shift+F10 открывает меню.'].filter(Boolean).join(' ')}
+        data-tip={tab.kind === 'session' ? title : hint || title} data-tip-trunc={tab.kind === 'session' || undefined}
+        onClick={(event) => {
+          if ((event.target as Element).closest('.tab-close')) close(key)
+          else activateTab(cwd, key)
+        }}
         onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
         onAuxClick={(e) => { if (e.button === 1) close(key) }}
         onContextMenu={(e) => { e.preventDefault(); setMenu({ key, el: e.currentTarget }) }}
@@ -332,6 +336,7 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
         <span className="tab-title">{title}</span>
         {badge && <span className="gs" data-s={badge}>{badge}</span>}
         {dirty && <span className="tab-dirty" aria-hidden />}
+        <span aria-hidden className="icon-btn icon-btn-sm tab-close" data-tip={`Закрыть (${CLOSE_KEYS})`}><X /></span>
       </button>
       {renamed && <input className="input tab-rename" autoFocus defaultValue={renamed.title} aria-label="Название вкладки"
         onBlur={(e) => { setRenaming(null); void renameSession(renamed, e.currentTarget.value) }}
@@ -343,10 +348,6 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
             tabButton(key)?.focus()
           }
         }} />}
-      <button type="button" tabIndex={-1} className="icon-btn icon-btn-sm tab-close"
-        aria-label={`Закрыть «${title}»`} data-tip={`Закрыть (${CLOSE_KEYS})`} onClick={() => close(key)}>
-        <X />
-      </button>
     </div>
   )
 })

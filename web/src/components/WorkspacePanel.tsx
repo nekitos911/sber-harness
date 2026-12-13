@@ -65,7 +65,7 @@ export function WorkspacePanel() {
   const refreshLabel = { verdicts: 'Обновить планы', files: 'Обновить список файлов', history: 'Обновить историю GigaCode', overview: 'Обновить рабочие деревья', changes: 'Обновить статус Git' }[active] ?? 'Обновить'
 
   return (
-    <aside className="wpanel" aria-label="Файлы и изменения" style={{ '--panel-w': `${panelWidth}px` } as CSSProperties}>
+    <aside id="workspace-panel" className="wpanel" aria-label="Файлы и изменения" style={{ '--panel-w': `${panelWidth}px` } as CSSProperties}>
       <button type="button" className="wpanel-resize" aria-label="Ширина правой панели" data-tip="Потяните, чтобы изменить ширину"
         onPointerDown={(e) => {
           const startX = e.clientX

@@ -11,6 +11,11 @@
   background-image: none !important;
   -webkit-text-fill-color: currentColor !important;
 }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-motion="economy"] :is(.dialog[open], .popover, .drawer, .auth-card, .tooltip, [data-enter]) {
+    animation: none !important;
+  }
+}
 
 /* Let the content below a disclosure move with the opening region. */
 :root[data-motion="smooth"] .disclosure > .collapse { transition: grid-template-rows 190ms var(--ease-out); }

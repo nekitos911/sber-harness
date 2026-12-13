@@ -1,7 +1,10 @@
 import { lazy, Suspense, useRef, useState, type ComponentPropsWithoutRef, type ReactElement } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Check, Copy } from 'lucide-react'
+import { Check, Copy, Image } from 'lucide-react'
+import type { MessageFiles } from './Markdown'
+import { ChatAttachment } from './chat/ChatAttachment'
+import { isImagePath, markMessageFiles } from '../lib/attachments'
 import { ContextDivider } from './chat/ContextDivider'
 import { markContextCompactions, readContextCompaction } from './chat/contextCompaction'
 
@@ -28,6 +31,7 @@ function CodeBlock(props: ComponentPropsWithoutRef<'pre'>) {
 }
 
 const components: Components = {
+  input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled aria-label={checked ? 'Выполнено' : 'Не выполнено'} />,
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   code: ({ className, children }) => {
     const language = /(?:^|\s)language-([^\s]+)/.exec(className ?? '')?.[1]
@@ -63,7 +67,31 @@ const transcriptPlugins = [markContextCompactions]
 const parsed = new Map<string, ReactElement>()
 const plugins = [remarkGfm]
 
-export default function MarkdownBody({ text, contextCompactions }: { text: string; contextCompactions: boolean }) {
+function attachedMessage(text: string, { cwd, paths }: MessageFiles) {
+  const placed = new Set<number>()
+  const body = ReactMarkdown({
+    children: text, remarkPlugins: plugins, rehypePlugins: [() => markMessageFiles(paths, placed)],
+    components: { ...components, span: ({ node, children }) => {
+      const n = Number(node?.properties.attachment)
+      const path = paths[n - 1]
+      if (!path) return <span>{children}</span>
+      return isImagePath(path)
+        ? <span className="chip file-chip" data-inline><span className="message-image-ref"><Image aria-hidden />Изображение №{n}</span></span>
+        : <ChatAttachment cwd={cwd} path={path} message={text} inline />
+    } },
+  })
+  const previews = paths.map((path, i) => ({ path, number: i + 1 })).filter(file => !placed.has(file.number))
+  return <>
+    {!!previews.length && <div className="msg-atts" aria-label="Вложения">
+      {previews.map(({ path, number }) => <ChatAttachment key={number} cwd={cwd} path={path} number={number} message={text} />)}
+    </div>}
+    {body}
+  </>
+}
+
+export default function MarkdownBody({ text, contextCompactions, files }: { text: string; contextCompactions: boolean; files?: MessageFiles }) {
+  // В разных чатах одному и тому же тексту могут соответствовать разные локальные файлы.
+  if (files?.paths.length) return attachedMessage(text, files)
   const decorate = contextCompactions && text.includes('IMPORTANT: This conversation')
   const key = (decorate ? '1' : '0') + text
   let tree = parsed.get(key)

@@ -6,7 +6,8 @@ import { limiter } from './execution-admission.js';
 import { deliveryHash, deliveryKey } from './delivery.js';
 import { FULL_ACCESS_MODES, routedApprovalMode } from './launchers.js';
 import { candidateEvidence } from './orchestration-evidence.js';
-import { expandClipboard, outsideClipboard } from './clipboard-attachments.js';
+import { isPlainExcluded, isPlainProject, plainFolderIdentity, verifyPlainResult } from './plain-folder-evidence.js';
+import { attachmentBlock, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { redactHistory } from './acp-recovery.js';
 import { continuationTail, hasResumeTopics, negatedRequest, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
 import { investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, turnBriefIntent, workControlIntent } from './workflow-intent.js';
@@ -42,18 +43,23 @@ export async function gitIdentity(cwd) {
   return identity;
 }
 
+export const isWorkProject = ws => ws?.isGit === true && !ws.kind || isPlainProject(ws);
+export const projectIdentity = (ws, cwd = ws?.path) => isPlainProject(ws) ? plainFolderIdentity(ws, cwd) : gitIdentity(cwd);
+
 export function assertWorkspaceBinding(run, id, actual) {
   const saved = run?.workspaceBindings?.[id];
   if (saved && (!actual || saved.repo !== actual.repo || saved.tree !== actual.tree)) {
-    fail(409, `Привязка репозитория или рабочего дерева ${id} изменилась. Уточните область работы.`);
+    fail(409, `Привязка проекта или рабочего дерева ${id} изменилась. Уточните область работы.`);
   }
 }
 
-export function createWorkRouting({ store, sessions, config }) {
+export function createWorkRouting({ store, sessions, config, projectSettings }) {
   const { db } = store;
   const records = db.workRuns ||= {};
   const plans = () => Object.values(db.orchestrationPlans ?? {});
-  const workspace = (id) => db.workspaces.find((entry) => entry.id === id && entry.isGit && !entry.kind);
+  const workspace = (id) => db.workspaces.find(entry => entry.id === id && isWorkProject(entry));
+  const plainAt = cwd => cwd && db.workspaces.find(w => isPlainProject(w) && samePath(cwd, w.path));
+  const identityAt = cwd => projectIdentity(plainAt(cwd), cwd).catch(() => null);
   const findTask = (id) => {
     const exact = db.tasks.find((task) => task.id.toUpperCase() === id);
     const external = exact ? [] : db.tasks.filter((task) => task.externalId?.toUpperCase() === id);
@@ -179,10 +185,10 @@ export function createWorkRouting({ store, sessions, config }) {
     if (ref.worktree || ref.workspaceIds.length) {
       const expectedTree = ref.worktree ? await gitIdentity(ref.worktree).catch(() => null) : null;
       if (ref.worktree && !expectedTree) return [];
-      const repos = await Promise.all(ref.workspaceIds.map((id) => gitIdentity(workspace(id)?.path).catch(() => null)));
+      const repos = await Promise.all(ref.workspaceIds.map(id => projectIdentity(workspace(id)).catch(() => null)));
       if (repos.some((identity) => !identity)) return [];
       const checked = await Promise.all(found.slice(0, 32).map(async (candidate) => {
-        const identities = await Promise.all(candidate.trees.slice(0, 16).map((cwd) => gitIdentity(cwd).catch(() => null)));
+        const identities = await Promise.all(candidate.trees.slice(0, 16).map(identityAt));
         return (!expectedTree || identities.some((identity) => identity?.tree === expectedTree.tree && identity.repo === expectedTree.repo))
           && repos.every((repo) => identities.some((identity) => identity?.repo === repo.repo) ||
             Object.values(candidate.run?.workspaceBindings ?? {}).some((identity) => identity.repo === repo.repo));
@@ -199,7 +205,6 @@ export function createWorkRouting({ store, sessions, config }) {
     workspaces: ids.map((id) => ({ id, name: workspace(id)?.name ?? id })), ...(confirmed !== undefined ? { confirmed } : {}),
   });
 
-  const attachmentBlock = /(?:^|\n\n)Вложения:\n((?:\d+\. [^\n]+(?:\n|$))+)$/;
   function prepareResumeAttachments(source, target, input) {
     const sourceDir = canonical(sessions.attachmentsDir(source.id));
     const block = sourceDir && attachmentBlock.exec(input)?.[1];
@@ -226,7 +231,7 @@ export function createWorkRouting({ store, sessions, config }) {
     return copied;
   }
 
-  async function confirmedWorkspace(candidate, identity = (cwd) => gitIdentity(cwd).catch(() => null)) {
+  async function confirmedWorkspace(candidate, identity = identityAt) {
     const trees = (await Promise.all(candidate.trees.slice(0, 12).map(identity))).filter(Boolean);
     return (await Promise.all(candidate.ids.map(async (id) => {
       const repo = await identity(workspace(id)?.path);
@@ -236,10 +241,26 @@ export function createWorkRouting({ store, sessions, config }) {
     }))).every(Boolean);
   }
 
-  async function currentCandidate(candidate) {
-    if (!candidate?.cwd || !candidate.head || !candidate.fingerprint) return false;
-    const actual = await candidateEvidence(candidate.cwd, config.git?.excludeFromCommit).catch(() => null);
-    return actual?.head === candidate.head && actual.fingerprint === candidate.fingerprint;
+  function candidateCheck(plan) {
+    // Sequential writers in a plain folder share one copy. Check that chain once per resume.
+    const plain = new Map();
+    const verify = async ws => {
+      const command = projectSettings?.configuredCheck(ws.id) ?? db.prefs?.checksByWorkspace?.[ws.id];
+      await verifyPlainResult({ ...plan, nodes: plan.nodes.filter(n => n.state === 'accepted') }, ws, command, config.git?.excludeFromCommit);
+      return true;
+    };
+    return async candidate => {
+      if (!candidate?.cwd || !candidate.fingerprint) return false;
+      if (candidate.kind === 'plain') {
+        const ws = plainAt(candidate.cwd);
+        if (!ws) return false;
+        if (!plain.has(ws.id)) plain.set(ws.id, verify(ws).catch(() => false));
+        return plain.get(ws.id);
+      }
+      if (!candidate.head) return false;
+      const actual = await candidateEvidence(candidate.cwd, config.git?.excludeFromCommit).catch(() => null);
+      return actual?.head === candidate.head && actual.fingerprint === candidate.fingerprint;
+    };
   }
 
   async function thematicMatches(root, input, ref) {
@@ -260,7 +281,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const checked = new Map();
     const identity = (cwd) => {
       if (!cwd) return Promise.resolve(null);
-      if (!checked.has(cwd)) checked.set(cwd, gitIdentity(cwd).catch(() => null));
+      if (!checked.has(cwd)) checked.set(cwd, identityAt(cwd));
       return checked.get(cwd);
     };
     const shown = await Promise.all(ranked.slice(0, 5).map(async (row) => ({ ...row, confirmed: await confirmedWorkspace(row.candidate, identity) })));
@@ -271,9 +292,16 @@ export function createWorkRouting({ store, sessions, config }) {
         const paths = [...row.candidate.trees, ...row.candidate.ids.filter((id) => row.candidate.run?.workspaceBindings?.[id])
           .map((id) => workspace(id)?.path)];
         const roots = (await Promise.all([...new Set(paths)].slice(0, 8).map(identity))).filter(Boolean);
-        return (await Promise.all(roots.map(async ({ tree }) =>
-          (await git(tree, ['--literal-pathspecs', 'ls-files', '-z', '--', ...mentionedFiles]).catch(() => null))
-            ?.stdout.split('\0').filter(Boolean).length === mentionedFiles.length))).some(Boolean);
+        return (await Promise.all(roots.map(async ({ tree, kind }) => {
+          if (kind === 'plain') return mentionedFiles.every(name => {
+            if (isPlainExcluded(name, config.git?.excludeFromCommit)) return false;
+            const file = path.join(tree, name);
+            const real = canonical(file);
+            return real && samePath(file, real) && insidePath(tree, real) && lstatSync(real, { throwIfNoEntry: false })?.isFile();
+          });
+          return (await git(tree, ['--literal-pathspecs', 'ls-files', '-z', '--', ...mentionedFiles]).catch(() => null))
+            ?.stdout.split('\0').filter(Boolean).length === mentionedFiles.length;
+        }))).some(Boolean);
       }))).flatMap((matching, index) => matching ? [shown[index]] : []) : [];
     if (fileMatches.length === 1) first = fileMatches[0];
     const exactContext = fileMatches.length === 1 || querySize >= 2 && first?.exact === querySize &&
@@ -287,7 +315,7 @@ export function createWorkRouting({ store, sessions, config }) {
       const writers = (chosen.plan?.nodes ?? []).filter(node => node.state === 'accepted' && node.access === 'write');
       const accepted = writers.flatMap(node => node.evidence?.candidates ?? []);
       if (writers.some(node => node.unknown || !node.evidence?.candidates?.length) || accepted.length > 12 ||
-          !(await Promise.all(accepted.map(currentCandidate))).every(Boolean)) {
+          !(await Promise.all(accepted.map(candidateCheck(chosen.plan)))).every(Boolean)) {
         chosen = null;
         first.confirmed = false;
       }
@@ -511,12 +539,13 @@ export function createWorkRouting({ store, sessions, config }) {
       if (sessions.cliLive(owner.id)) fail(409, 'Существующий чат занят внешним CLI');
       // An exact run ID can bypass thematic matching, but cannot rebind the saved checkout.
       await Promise.all(Object.keys(run?.workspaceBindings ?? {}).map(async id => {
-        assertWorkspaceBinding(run, id, await gitIdentity(workspace(id)?.path).catch(() => null));
+        assertWorkspaceBinding(run, id, await projectIdentity(workspace(id)).catch(() => null));
       }));
       const reuse = run ?? { id: randomUUID(), rootId: root.id, owner: owner.id, taskId, workspaceIds: ids,
         strategy: 'reuse', reason: plan ? 'Совпали точные сведения принятого плана' : 'Подтверждён существующий исполнитель', state: 'ready', revision: 1, requests: [] };
       const last = reuse.revision;
       const planRevision = plan?.revision ?? null;
+      const currentCandidate = candidateCheck(plan);
       const invalid = await Promise.all((plan?.nodes ?? []).filter((node) =>
         node.state === 'accepted' && (node.access === 'write' || admission?.run.selection)).map(async (node) => {
         if (node.unknown || !node.evidence?.candidates?.length) return node.id;
@@ -611,12 +640,12 @@ export function createWorkRouting({ store, sessions, config }) {
     const reason = memory?.choices.length ? 'Уточните, какую работу продолжить'
       : found.length > 1 ? 'Выберите подходящую работу'
       : resuming ? 'Связь с существующей работой не подтверждена; нужен точный ID'
-        : missingTargets ? 'Нет подходящих карточек с подтверждёнными репозиториями' : unresolvedScope ? 'Область задачи не подтверждена'
+        : missingTargets ? 'Нет подходящих карточек с подтверждёнными проектами' : unresolvedScope ? 'Область задачи не подтверждена'
           : decision.reason;
     const blocked = resuming || unresolvedScope;
     const strategy = !blocked && simple ? 'direct' : !blocked && decision.executionMode === 'team' ? 'delegate' : 'inspect';
     const agentOptions = blocked ? {} : configureAgent({ ...options, agent: options.agent ?? current?.agent });
-    const bindings = blocked ? {} : Object.fromEntries(await Promise.all(ref.workspaceIds.map(async (id) => [id, await gitIdentity(workspace(id).path)])));
+    const bindings = blocked ? {} : Object.fromEntries(await Promise.all(ref.workspaceIds.map(async id => [id, await projectIdentity(workspace(id))])));
     if (cancelled()) return cancelledResult();
     const run = { id: randomUUID(), rootId: root.id, owner: null, taskId: ref.taskIds.length === 1 ? findTask(ref.taskIds[0])?.id ?? null : null,
       workspaceIds: ref.workspaceIds.filter((id) => workspace(id)), workspaceBindings: bindings, ...(targets ? { targets } : {}), strategy, ...decision, reason, assessmentPending: !blocked && decision.assessmentPending, state: blocked ? 'selection_required' : 'ready', revision: 1,
@@ -790,6 +819,10 @@ export function createWorkRouting({ store, sessions, config }) {
       const cwd = canonical(s.cwd);
       return !!s.atRoot && !!cwd && cwd === canonical(ws.path);
     }
+    if (isPlainProject(ws)) {
+      const cwd = canonical(s.cwd);
+      return !!cwd && samePath(cwd, ws.path) && !s.worktreePath && !localWorktree(cwd);
+    }
     const actual = localWorktree(s.cwd);
     const repo = localWorktree(ws.path);
     return !!actual && !!repo && samePath(actual.commonDir, repo.commonDir) &&
@@ -825,7 +858,7 @@ export function createWorkRouting({ store, sessions, config }) {
     const root = run && rootFor(s.cwd, s.workspaceId);
     if (run && (!root || run.rootId !== root.id)) return [];
     const scope = new Set(!run ? [s.workspaceId] : run.workspaceIds.length ? run.workspaceIds :
-      db.workspaces.filter(w => w.isGit && !w.kind && insidePath(root.path, w.path)).map(w => w.id));
+      db.workspaces.filter(w => isWorkProject(w) && insidePath(root.path, w.path)).map(w => w.id));
     const mode = s.delegatedApprovalMode ?? s.approvalMode ?? config.agents[s.agent]?.approvalMode ?? 'default';
     const rank = value => FULL_ACCESS_MODES.includes(value) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(value);
     return candidates({ taskIds: [], workspaceIds: [] }, null, true).filter(({ owner, ids, taskId, run: prior }) => {
@@ -854,11 +887,13 @@ export function createWorkRouting({ store, sessions, config }) {
   // Capture only the offered checkout(s), never scan repositories on an ordinary input.
   async function checkoutBinding({ owner, ids, run, taskId, plan }) {
     const checks = await Promise.all(ids.map(id => inspectCheckout(async () => {
-      const repo = await gitIdentity(workspace(id)?.path);
+      const ws = workspace(id);
+      const repo = await projectIdentity(ws);
       assertWorkspaceBinding(run, id, repo);
       const cwd = owner.workspaceId === id ? owner.worktreePath || owner.cwd : repo.tree;
-      const actual = samePath(cwd, repo.tree) ? repo : await gitIdentity(cwd);
+      const actual = samePath(cwd, repo.tree) ? repo : await projectIdentity(ws, cwd);
       if (actual.repo !== repo.repo) fail(409, 'Рабочая копия больше не относится к проекту');
+      if (repo.kind === 'plain') return [id, actual.tree, repo.repo];
       const [head, branch] = (await git(cwd, ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'])).stdout.trim().split(/\r?\n/);
       if (id === owner.workspaceId && owner.branch && branch !== owner.branch) fail(409, 'Сохранённая ветка изменилась');
       return [id, actual.tree, repo.repo, branch, head];

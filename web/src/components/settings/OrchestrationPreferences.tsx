@@ -1,9 +1,10 @@
 ﻿import type { Settings } from '../../types'
 import { useState } from 'react'
 import { useStore } from '../../store'
-import { Select, Textarea } from '../ui'
+import { Button, Select } from '../ui'
 import { MemoryBudgetPicker, budgetHint } from '../MemoryBudgetPicker'
 import { Row } from './Row'
+import { WorkAreaEditor, workAreaHelp } from './WorkAreaEditor'
 
 type Preferences = NonNullable<Settings['orchestration']>
 type Props = { form: Settings; update: (next: Settings) => void }
@@ -16,16 +17,27 @@ export function WorkArea({ form, update, workspaceId }: Props & { workspaceId?: 
   const [selected, select] = useState('')
   const project = projects.find(w => w.id === (workspaceId ?? selected))
   const areas = form.orchestration?.workAreaByWorkspace
-  if (!areas) return null
-  return <Row label="Моя зона работы" wide hint="Подсказка для выбранного проекта. Уточнения и требования текущей задачи важнее. Очистите поле, чтобы убрать подсказку.">
+  const common = form.orchestration?.workAreaDefault
+  if (!areas || workspaceId && !project) return null
+  const local = project ? areas[project.id] : undefined
+  const change = (text: string | null) => {
+    const patch = project ? { workAreaByWorkspace: { ...areas, [project.id]: text } }
+      : { workAreaDefault: text ?? '' }
+    update({ ...form, orchestration: { ...form.orchestration, ...patch } })
+  }
+  return <Row label="Моя зона работы" hint={workAreaHelp} wide>
     {!workspaceId && <Select label="Проект для зоны работы" value={project?.id ?? ''} disabled={!projects.length}
       placeholder={projects.length ? 'Выберите проект' : 'Нет открытых проектов'} onChange={select}
-      options={projects.map(w => ({ value: w.id, label: w.name, hint: w.path }))} />}
-    {project && <Textarea key={project.id} rows={3} maxLength={1000} aria-label="Моя зона работы"
-      placeholder="Что вы обычно меняете сами, а что поручено другим?"
-      value={areas[project.id] ?? ''}
-      onChange={e => update({ ...form, orchestration: { ...form.orchestration,
-        workAreaByWorkspace: { ...areas, [project.id]: e.target.value } } })} />}
+      options={[...(common !== undefined ? [{ value: '', label: 'По умолчанию для всех проектов' }] : []),
+        ...projects.map(w => ({ value: w.id, label: w.name, hint: w.path }))]} />}
+    {project && common !== undefined && <div className="work-area-source">
+      <span>{local === null ? 'Зона работы отключена для этого проекта' : local ? 'Своя зона работы для этого проекта'
+        : 'Общая настройка. Правки сохранятся только в этом проекте.'}</span>
+      {local !== undefined && <Button size="sm" variant="ghost" onClick={() => change('')}>Вернуть общую настройку</Button>}
+      {local !== null && <Button size="sm" variant="ghost" onClick={() => change(null)}>Отключить для проекта</Button>}
+    </div>}
+    {(project || common !== undefined) && <WorkAreaEditor key={project?.id ?? ''} onChange={text => change(project && common && !text.trim() ? null : text)}
+      value={local === undefined ? common ?? '' : local ?? ''} />}
   </Row>
 }
 

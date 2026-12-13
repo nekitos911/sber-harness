@@ -88,6 +88,7 @@ function QueueGroup({ ids, move, children }: { ids: string[]; move: Move; childr
   const started = useRef<Move | null>(null)
   return <DndContext sensors={sensors} collisionDetection={closestCorners}
     accessibility={{
+      container: document.body,
       screenReaderInstructions: { draggable: 'Стрелки вверх и вниз меняют порядок. Пробел начинает и завершает перенос, Escape отменяет.' },
       announcements: {
         onDragStart: () => 'Перенос сообщения.',

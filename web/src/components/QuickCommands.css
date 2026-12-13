@@ -28,7 +28,7 @@
 .quick-fields .field { min-width: 0; }
 .quick-fields .input, .quick-fields .select-trigger { width: 100%; }
 .quick-fields .segmented, .quick-fields .input, .quick-fields .select-trigger { min-height: 32px; }
-.quick-fields textarea { resize: vertical; min-height: 88px; height: clamp(88px, 20vh, 185px); line-height: 1.55; padding: 12px; }
+.quick-fields textarea { field-sizing: content; min-height: 88px; max-height: clamp(88px, 20vh, 185px); line-height: 1.55; padding: 12px; }
 .quick-fields .quick-editor { gap: 0; border-radius: var(--r-2); overflow: hidden; border: 1px solid var(--rule-strong); }
 .quick-fields .quick-editor > span { padding: 8px 12px; background: var(--deck-2); }
 .quick-fields .quick-editor textarea { border: none; border-top: 1px solid var(--rule); border-radius: 0; outline: none; }

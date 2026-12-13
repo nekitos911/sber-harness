@@ -99,8 +99,7 @@ export function DiffLines({ lines, limit = 1500, numbers = true, label, comment,
               {numbers && <span className="dn" role="cell">{l.old ?? ''}</span>}
               {numbers && <span className="dn" role="cell">{l.new ?? ''}</span>}
               <span className="dl-sign" aria-hidden>{SIGN[l.kind]}</span>
-              <span className="dc" role="cell">{text(l, marks.get(i))}</span>
-              {commentButton(l, i)}
+              <span className="dc" role="cell">{text(l, marks.get(i))}{commentButton(l, i)}</span>
             </div>
             {commentForm(i)}
           </div>

@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { loadDraft, saveDraft } from '../lib/draft'
+import { taskProject } from '../lib/taskProjects'
 import { runAction, runJob } from '../lib/jobs'
 import { Skeleton } from '../components/bits'
 import {
@@ -69,7 +70,8 @@ export function BoardView() {
   const [layout, setLayoutState] = useState<'list' | 'board'>(() => loadDraft<'list' | 'board'>('board:layout') ?? 'list')
   const setLayout = (v: 'list' | 'board') => { setLayoutState(v); saveDraft('board:layout', v === 'list' ? null : v) }
   const [savedRepo, setRepoState] = useState(() => loadDraft<string>('board:repo') ?? '')
-  const repo = workspaces.some(w => w.id === savedRepo) ? savedRepo : ''
+  const projects = workspaces.filter(taskProject)
+  const repo = projects.some(w => w.id === savedRepo) ? savedRepo : ''
   const setRepo = (value: string) => { setRepoState(value); saveDraft('board:repo', value || null) }
   const [showHidden, setShowHiddenState] = useState(() => !!loadDraft<boolean>('board:showHidden'))
   const setShowHidden = (value: boolean) => { setShowHiddenState(value); saveDraft('board:showHidden', value || null) }
@@ -273,8 +275,8 @@ export function BoardView() {
   const activeFilters = Number(!!repo) + Number(hiddenStatuses && allStatuses) + Number(showHidden)
   const filters = (
     <>
-      {(workspaces.length > 1 || repo) && (
-        <Select label="Фильтр по репозиторию" value={repo} onChange={setRepo} options={[{ value: '', label: 'Все репозитории' }, ...workspaces.map((w) => ({ value: w.id, label: w.name }))]} />
+      {(projects.length > 1 || repo) && (
+        <Select label="Фильтр по проекту" value={repo} onChange={setRepo} options={[{ value: '', label: 'Все проекты' }, ...projects.map(w => ({ value: w.id, label: w.name, hint: w.path }))]} />
       )}
       {hiddenStatuses && <Checkbox checked={allStatuses} onChange={setAllStatuses}>Все статусы</Checkbox>}
       <Checkbox checked={showHidden} onChange={setShowHidden}>Показать скрытые задачи</Checkbox>

@@ -1,7 +1,54 @@
 // Run: node --test web/src/lib/attachments.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { attachmentName, isImagePath, splitAttachments, withAttachments } from './attachments.ts'
+import type { Element, Root } from 'hast'
+import { attachmentName, deleteRefs, displayRefs, isImagePath, markMessageFiles, numberImagesFirst, plainRefs, refSpans, splitAttachments, withAttachments } from './attachments.ts'
+
+test('файл на месте метки, картинка с миниатюрой, примеры кода и посторонние ссылки не изменяются', () => {
+  const element = (tagName: string, value: string): Element => ({
+    type: 'element', tagName, properties: {}, children: [{ type: 'text', value }],
+  })
+  const paragraph = element('p', 'Сравни [Файл №2] и [Изображение №1].')
+  const sample = element('code', '[Файл №3]')
+  const link = element('a', '[Файл №2]')
+  const text = element('p', '[Файл №1] [Файл №5]')
+  const tree: Root = { type: 'root', children: [paragraph, sample, link, text] }
+  const placed = new Set<number>()
+  markMessageFiles(['пример.png', 'Отчёт [за май].md', 'данные.txt'], placed)(tree)
+  assert.deepEqual(paragraph.children.map(node => node.type === 'element' ? node.properties.attachment : node.value),
+    ['Сравни ', 2, ' и ', 1, '.'])
+  assert.deepEqual([...placed], [2])
+  assert.deepEqual(sample, element('code', '[Файл №3]'))
+  assert.deepEqual(link, element('a', '[Файл №2]'))
+  assert.deepEqual(text, element('p', '[Файл №1] [Файл №5]'))
+})
+
+test('подписи вложений не меняют запрос, положение ссылок и нумерацию после удаления', () => {
+  const files = [{ name: 'отчёт [за май].md', image: false }, { name: 'Снимок.png', image: true },
+    { name: 'длинное название документа о подтверждении перевода.pdf', image: false }]
+  const draft = 'Сравни [Файл №1] с [Изображение №2]\nи [Файл №3] @src'
+  const display = displayRefs(draft, files)
+  assert.ok(!display.includes('отчёт'), 'отображаемое имя не участвует в переносах текста')
+  assert.equal(plainRefs(display), draft)
+  const [first, image, last] = refSpans(display)
+  assert.deepEqual([first.n, image.n, last.n], [1, 2, 3])
+  const removed = deleteRefs(display, first.end, first.end, true)!
+  assert.deepEqual(removed.refs, [1])
+  assert.equal(plainRefs(removed.text), 'Сравни с [Изображение №1]\nи [Файл №2] @src')
+  assert.equal(displayRefs('Текст [Файл №4]', files), 'Текст [Файл №4]')
+  const duplicate = '[Файл №1] [Файл №1]'
+  assert.deepEqual(deleteRefs(duplicate + ' [Файл №2]', 0, duplicate.length, false),
+    { refs: [1], caret: 0, text: '[Файл №1]' })
+})
+
+test('картинки нумеруются с единицы независимо от порядка загрузки документов', () => {
+  const files = ['plan.md', 'a.png', 'table.csv', 'b.jpg'].map(name => ({ name, image: isImagePath(name) }))
+  const text = 'Сравни [Файл №1] [Изображение №2] с [Файл №3] [Изображение №4]'
+  const ordered = numberImagesFirst(displayRefs(text, files), files)
+  assert.equal(ordered.text, 'Сравни [Файл №3] [Изображение №1] с [Файл №4] [Изображение №2]')
+  assert.deepEqual(ordered.files.map(f => f.name), ['a.png', 'b.jpg', 'plan.md', 'table.csv'])
+  assert.deepEqual(numberImagesFirst(ordered.text, ordered.files), ordered)
+})
 
 test('вложения показывают имя без серверной даты, файлы проекта сохраняют исходное имя', () => {
   assert.equal(attachmentName('C:\\data\\runs\\s_1\\attachments\\20261212-120001-отчёт.md'), 'отчёт.md')

@@ -29,7 +29,7 @@ function commentFile(files: Map<string, DiffFile>, path: string) {
 }
 
 export const REVIEW_ICON = { approved: Check, changes: X, pending: Clock }
-export const REVIEW_TIP = { approved: 'одобрил', changes: 'просит изменения', pending: 'ещё не ответил' }
+export const REVIEW_TIP = { approved: 'одобрено', changes: 'нужны правки', pending: 'ждём ответа' }
 export const reviewerStatusKnown = (status: unknown): status is string => typeof status === 'string' &&
   (reviewKind(status) !== 'pending' || /un.?approv|not.?approv|pending|waiting|не одобр/i.test(status))
 export function pendingYourReview(it: PrItem, viewer: string | null | undefined) {
@@ -49,7 +49,7 @@ export function prStanding(it: PrItem): { k: 'conflict' | 'changes' | 'approved'
   if (!kinds.length) return { k: 'none', label: 'Без ревьюеров' }
   if (it.reviewers.some((r) => !reviewerStatusKnown(r.status))) return { k: 'none', label: 'Статусы ревью неполные' }
   if (ok === kinds.length) return { k: 'approved', label: 'Ревьюеры одобрили' }
-  return { k: 'review', label: ok ? `Одобрен ${ok} из ${kinds.length}` : `Ждёт ревью · 0 из ${kinds.length}` }
+  return { k: 'review', label: ok ? `Одобрили ${ok} из ${kinds.length}` : `Ждёт ревью · 0 из ${kinds.length}` }
 }
 
 /** Merge / close (confirmed: on the code host it cannot be taken back here); the lists re-read after. */
@@ -128,6 +128,8 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
     return index
   }, [files])
   const comments = d?.comments.items ?? []
+  const added = files.reduce((total, file) => total + file.added, 0)
+  const removed = files.reduce((total, file) => total + file.removed, 0)
   useLayoutEffect(() => {
     if (!d || restore.current === undefined) return
     if (tab === 'talk' && scroll.current) scroll.current.scrollTop = restore.current
@@ -161,8 +163,8 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
     <div className="detail-page pr-detail" role="region" aria-label={`PR #${it.index}`} tabIndex={-1}>
       <DetailBar back="Пулл-реквесты" crumbs={<span data-tip={it.repo}>{it.repo}</span>}>
         <RefreshButton compact busy={loadingDetail || !!exact?.checking} onClick={refresh} tip="Обновить этот пулл-реквест" />
-        <IconButton label="Копировать ссылку" icon={<Copy />} onClick={() => copy(it.url, 'ссылка на PR')} />
-        <IconButton label="Открыть в браузере" icon={<ExternalLink />} onClick={browse} />
+        {it.url && <IconButton label="Копировать ссылку" icon={<Copy />} onClick={() => copy(it.url, 'ссылка на PR')} />}
+        {it.url && <IconButton label="Открыть в браузере" icon={<ExternalLink />} onClick={browse} />}
         {actionsOn && <MenuButton label="Ещё действия" icon={<Ellipsis />} align="right" items={[
           ...(forYou ? [{ label: `Влить в ${it.base}…`, icon: <GitMerge />, disabled: !!mergeTip, tip: mergeTip, onSelect: () => prAction(it, 'merge') }] : []),
           { label: 'Закрыть PR без вливания…', icon: <XCircle />, danger: true, disabled: !!blocked, tip: blocked ?? undefined, onSelect: () => prAction(it, 'decline') },
@@ -176,11 +178,9 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
               {stateUnknown || !connected ? <Clock aria-hidden /> : <PrGlyph pr={{ index: it.index, state: it.state, url: it.url, updatedAt: it.updatedAt }} />}{statusWord}
             </span>
             {forYou && <span className="pr-review-for-you">Нужно ваше ревью</span>}
-            <span className="dp-pr-meta">
-              {it.author && <strong>{it.author}</strong>}
-              {it.updatedAt > 0 && <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>}
-            </span>
+            {it.author && <strong className="pr-author">{it.author}</strong>}
             <span className="dp-branches"><span className="chip chip-mono" data-tip={`Ветка PR: ${it.head}`}>{it.head}</span><ArrowRight aria-label="в" /><span className="chip chip-mono" data-tip={`Целевая ветка: ${it.base}`}>{it.base}</span></span>
+            {it.updatedAt > 0 && <span className="muted" data-tip={new Date(it.updatedAt).toLocaleString('ru-RU')}>обновлён {ago(it.updatedAt, now)}</span>}
           </div>
         </header>
 
@@ -192,7 +192,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
           document.getElementById(`${tabsId}-${next}`)?.focus()
         }}>
           <button type="button" role="tab" className="dp-tab" id={`${tabsId}-files`} aria-controls={tabsId} aria-selected={tab === 'files'} tabIndex={tab === 'files' ? 0 : -1} onClick={() => selectTab('files')}>
-            <FileDiffIcon aria-hidden />Изменения{files.length > 1 && <span className="count">{files.length}</span>}
+            <FileDiffIcon aria-hidden />Изменения{files.length > 0 && <span className="count">{files.length}</span>}
           </button>
           <button type="button" role="tab" className="dp-tab" id={`${tabsId}-talk`} aria-controls={tabsId} aria-selected={tab === 'talk'} tabIndex={tab === 'talk' ? 0 : -1} onClick={() => selectTab('talk')}>
             <MessageSquare aria-hidden />Обсуждение{comments.length > 0 && <span className="count">{comments.length}</span>}
@@ -200,6 +200,23 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
         </div>
 
         <div className="dp-cols">
+          <section className="pr-merge-bar" aria-label="Слияние" data-state={stateUnknown || !connected ? 'none' : st.k}>
+            <GitMerge aria-hidden />
+            <div className="pr-merge-status">
+              <strong>{stateUnknown || !connected ? statusWord : st.label}</strong>
+              {exact?.error ? <span role="status">{exact.error}</span> : connected && !stateUnknown && it.state === 'open' && (
+                it.mergeable == null ? <span>Возможность слияния пока неизвестна.</span>
+                  : !actionsOn && it.mergeable && it.url ? <span>Чтобы завершить слияние, откройте PR в браузере.</span>
+                  : st.k === 'review' ? <span>Ревью ещё идёт. При слиянии сервер проверит правила проекта.</span> : null
+              )}
+            </div>
+            {!!files.length && <span className="diff-stat num" aria-label={`Добавлено строк: ${added}. Удалено: ${removed}`}>
+              <span className="add">+{added}</span><span className="del">−{removed}</span>
+            </span>}
+            {actionsOn && (forYou ? <Button icon={<ExternalLink />} onClick={browse} disabled={!it.url}>Открыть для ревью</Button>
+              : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}
+                  onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>)}
+          </section>
           <div className="dp-main" id={tabsId} role="tabpanel" aria-labelledby={`${tabsId}-${tab}`} tabIndex={0}>
             {!d && loadingDetail && <Skeleton rows={6} label="Загрузка PR…" />}
             {problem && (
@@ -241,26 +258,6 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
           </div>
 
           <aside className="dp-side">
-            <section className="dp-card">
-              <h3 className="dp-card-head"><GitMerge aria-hidden />Запрос на слияние <span className="pr-standing" data-k={stateUnknown ? 'none' : st.k}>{stateUnknown ? statusWord : st.label}</span></h3>
-              {exact?.error && <p className="muted" role="status">{exact.error}</p>}
-              {it.state === 'open' && !stateUnknown && connected && (it.mergeable === false
-                ? <p className="muted">Сервис кода сообщает, что вливание недоступно.</p>
-                : it.mergeable == null && <p className="muted">Доступность вливания неизвестна.</p>)}
-              {actionsOn ? (
-                <>
-                  {it.mergeable !== false && st.k === 'changes' && <p className="muted">Ревьюеры запросили изменения.</p>}
-                  {it.mergeable !== false && st.k === 'review' && <p className="muted">Ревью не завершено. Перед слиянием сервер проверит правила репозитория.</p>}
-                  <div className="dp-side-actions">
-                    {forYou ? <Button icon={<ExternalLink />} onClick={browse}>Открыть PR для ревью в браузере</Button>
-                      : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}
-                          onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>}
-                  </div>
-                </>
-              ) : (
-                <p className="muted">{it.state === 'open' ? 'Влить и закрыть можно в браузере.' : it.state === 'merged' ? `Влит в ${it.base}.` : 'Закрыт без вливания.'}</p>
-              )}
-            </section>
             <section className="dp-side-block">
               <h3 className="dp-label">Ревьюеры</h3>
               {it.reviewers.length ? (
@@ -270,7 +267,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                     const Icon = REVIEW_ICON[k]
                     const known = reviewerStatusKnown(r.status)
                     return <li key={i} data-k={known ? k : undefined} data-tip={r.status}>
-                      {known && <Icon aria-hidden />}<span className="mono">{r.name}</span> <span className="muted">{known ? REVIEW_TIP[k] : 'статус неизвестен'}</span>
+                      {known && <Icon aria-hidden />}<span>{r.name}</span> <span className="muted">{known ? REVIEW_TIP[k] : 'статус неизвестен'}</span>
                     </li>
                   })}
                 </ul>

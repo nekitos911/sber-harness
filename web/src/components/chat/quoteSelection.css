@@ -1,0 +1,21 @@
+.btn.quote-selection {
+  position: fixed;
+  z-index: 80;
+  height: var(--h-ctl);
+  padding-inline: 10px;
+  background: var(--deck);
+  color: var(--ink);
+  border-color: var(--rule-strong);
+  border-radius: var(--r-2);
+  box-shadow: var(--shadow-pop);
+}
+.btn.quote-selection svg { width: 13px; height: 13px; }
+.reply-preview[data-excerpt], .msg-user .reply-preview[data-excerpt] {
+  border-left: 2px solid var(--rule-strong);
+  border-radius: 0;
+  background: transparent;
+  padding: 0 0 0 10px;
+  margin: 3px 0 10px;
+}
+.reply-preview[data-excerpt] .reply-source { padding: 2px 3px; color: var(--ink-2); }
+.reply-excerpt { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }

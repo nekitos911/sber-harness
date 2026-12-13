@@ -1,10 +1,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { settingsProjects, terminalOptions, withTerminalProfile } from './projectSettings.ts'
+import { settingsProjects, terminalOptions, withTerminalProfile, toggleWorkArea } from './projectSettings.ts'
 import { fields, withField } from '../../lib/settingsQueue.ts'
 
 const profiles = [{ id: 'one', label: 'Первая' }, { id: 'two', label: 'Вторая' }]
 const terminal = { defaultProfile: 'one', byWorkspace: { other: 'two', repo: 'one' } }
+
+test('work area examples combine, preserve custom notes and can leave the field completely empty', () => {
+  const custom = 'Работаю с API.\nБэкенд уточняю у команды.'
+  const both = toggleWorkArea(toggleWorkArea(custom, 'Бэкенд'), 'Фронтенд')
+  assert.equal(both, custom + '\nБэкенд\nФронтенд')
+  assert.equal(toggleWorkArea(both, 'Бэкенд'), custom + '\nФронтенд')
+  assert.equal(toggleWorkArea('Фронтенд', 'Фронтенд'), '')
+  assert.equal(toggleWorkArea('', 'Бэкенд'), 'Бэкенд')
+  assert.equal(toggleWorkArea('а'.repeat(999), 'Бэкенд'), 'а'.repeat(999))
+})
 
 test('directory keeps Git and ordinary projects, skipping the root and transient chat folders', () => {
   const ordinary = { id: 'a', name: 'Common', isGit: false, path: 'D:/a' }

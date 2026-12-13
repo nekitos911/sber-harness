@@ -6,6 +6,7 @@ import { ArrowUp, Check, ChevronDown, FolderOpen, GitCompareArrows, LoaderCircle
 import { api, errorText } from '../api'
 import { getState, openDialog, openScreen, openSession, openWorktree, setState, showPanel, toast, upsert, useFeature, useStore } from '../store'
 import { adoptSession, sessionActionKey } from '../lib/actions'
+import { taskProject } from '../lib/taskProjects'
 import { runAction, useActionJob } from '../lib/jobs'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { ago, basename, normPath } from '../lib/format'
@@ -103,8 +104,8 @@ function Handoff() {
   const root = workspaces.find((w) => w.kind === 'root')
   // where the agent starts: the projects folder; without one (not everyone keeps all projects in one), a project
   const [projectId, setProjectId] = useState(() => loadDraft<string>(`${inputKey}:project`) ?? loadDraft<string>(`${legacyKey}:project`))
-  const repos = workspaces.filter(w => !w.kind || w.kind === 'repo' || (w.kind === 'folder' && w.id === projectId))
-  const where = repos.find(w => w.id === projectId) ?? root ?? (repos.length === 1 ? repos[0] : undefined)
+  const repos = workspaces.filter(taskProject)
+  const where = projectId ? [root, ...repos].find(w => w?.id === projectId) : root ?? (repos.length === 1 ? repos[0] : undefined)
   const cwd = where?.path
   const workspaceId = where?.kind === 'root' ? undefined : where?.id
   const handoff = useFeature('handoff') && !!where
@@ -153,7 +154,7 @@ function Handoff() {
         box.current?.focus({ preventScroll: true })
       }
     })
-    if (existing) { chooseProject(existing.id); return }
+    if (existing && existing.kind !== 'folder') { chooseProject(existing.id); return }
     setOpening(true)
     try {
       const ws = await api<Workspace>('POST', '/workspaces', { path })
@@ -187,7 +188,7 @@ function Handoff() {
   })
   const effectiveMode = mode ?? agent?.approvalMode ?? null
 
-  const needsProject = !where && repos.length > 1
+  const needsProject = !where && (repos.length > 1 || !!projectId)
   const projectPending = !!picking || !!newProject || opening || !!projectError
   const go = async () => {
     const text = input.trim()
@@ -217,7 +218,10 @@ function Handoff() {
   }
   const setRoot = async (path: string) => {
     setPicking(null)
-    try { await api<Settings>('PUT', '/settings', { workspaces: { root: path } }) } catch (e) { toast(`Не удалось сохранить папку: ${errorText(e)}`, 'error') }
+    try {
+      await api<Settings>('PUT', '/settings', { workspaces: { root: path } })
+      chooseProject('')
+    } catch (e) { toast(`Не удалось сохранить папку: ${errorText(e)}`, 'error') }
   }
 
   return (

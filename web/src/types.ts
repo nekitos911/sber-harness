@@ -68,6 +68,7 @@ export interface Task {
   checks?: { round: number; state: 'running' | 'passed' | 'failed' | 'interrupted'; workerSessionId: string; at?: number; startedAt?: number } | null // «Проверка перед готово»
   review?: TaskReview | null // the harness review loop (orchestration.reviewMode "harness")
   externalLinks?: { name: string; url: string }[] // addresses in the tracker task's fields («Внешние ссылки»): the agent reads them first
+  attachments?: { name: string; url?: string }[]
   createdAt: number
   updatedAt: number
 }
@@ -369,7 +370,7 @@ export interface AgentMessage {
   status?: string
 }
 
-export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: number; text: string }
+export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: number; text: string; excerpt?: boolean }
 
 export interface Message {
   outgoingMessage?: { to: string; targets: string[]; subtype: string }
@@ -751,7 +752,8 @@ export interface Settings {
   }
   tasks: { refreshSec: number }
   orchestration?: { defaultAutonomy?: NonNullable<Session['autonomy']>; strategy?: 'adaptive' | 'solo' | 'team' | 'plan'; depthPreference?: 'auto' | 'fast' | 'standard' | 'thorough';
-    workAreaByWorkspace?: Record<string, string>
+    workAreaDefault?: string
+    workAreaByWorkspace?: Record<string, string | null>
     smartFeatures?: SmartFeatures
     reviewPreference?: 'auto' | 'substantial' | 'requested'; maxActiveWorkers?: number; maxWorkersPerTask?: number; maxConcurrentChecks?: number; minFreeMemoryMiB?: number; memoryBudgetMiB?: number; reviewMode?: 'builtin' | 'harness'; subagents?: 'harness' | 'builtin'; workerMayCommit?: boolean; review?: ReviewSettings; showFinishedSubagents?: boolean; subagentRetention?: 'archive' | 'keep'; maxSubagentDepth?: number; subagentMcpExclude?: string[]; planCheck?: boolean; blockBuiltinAgent?: boolean }
   board?: BoardSettings

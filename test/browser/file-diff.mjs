@@ -15,6 +15,13 @@ const target = (change) => Array.from({ length: 7200 }, (_, i) =>
   `row ${i} ${i % 24 < 12 ? change : 'same'} ${'constant suffix '.repeat(7)}\n`).join('');
 const bulk = (change) => Array.from({ length: 120 }, (_, i) => `row ${i} ${change} ${'bulk '.repeat(18)}\n`).join('');
 const write = (name, value) => fs.writeFile(path.join(cwd, name), value);
+// All revisions have the same size. Avoid truncating a Windows fixture while Git is reading it.
+const reviseTarget = async version => {
+  const dst = path.join(cwd, file);
+  const contents = target(version);
+  assert.equal((await fs.stat(dst)).size, Buffer.byteLength(contents));
+  await fs.writeFile(dst, contents, { flag: 'r+' });
+};
 let app;
 let chrome;
 let socket;
@@ -143,15 +150,15 @@ try {
     for (const sample of [cold, warm]) {
       assert.deepEqual(sample.requests.map(({ route }) => route), ['/api/git/diff?path=target.txt']);
     }
-    await write(file, target('v02')); // same paths and counts as v01
+    await reviseTarget('v02');
     await evaluate('fixture.git.refreshGit(fixture.tab.cwd)');
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(visible)})?.textContent.includes('v02')`), { what: 'fresh scoped diff' });
-    await write(file, target('v03'));
+    await reviseTarget('v03');
     await evaluate('fixture.store.openWorktreeOverview(fixture.tab.cwd)');
     await waitFor(() => evaluate('!!document.querySelector(".wt-home")'), { what: 'diff deactivated' });
     await evaluate('fixture.store.openTab(fixture.tab)');
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(visible)})?.textContent.includes('v03')`), { what: 'fresh diff on reopen' });
-    await write(file, target('v04'));
+    await reviseTarget('v04');
     await evaluate(`Array.from(document.querySelectorAll('.tabpanel:not([hidden]) .git-diff-view button'))
       .find(button => button.dataset.tip === 'Обновить изменения').click()`);
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(visible)})?.textContent.includes('v04')`), { what: 'fresh diff on manual refresh' });

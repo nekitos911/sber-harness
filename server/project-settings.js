@@ -77,12 +77,13 @@ export function createProjectSettings({ config, store }) {
     return baseOverride(id) ?? detected?.branch ?? config.git.defaultBase;
   }
   const checkOverride = (id) => db.prefs?.checksByWorkspace?.[id] ?? null;
-  const configuredCheck = (id) => checkOverride(id) ?? config.checks?.byWorkspace?.[id] ?? null;
+  const configuredCheck = (id) => db.workspaces.some(w => w.id === id && !w.kind)
+    ? checkOverride(id) ?? config.checks?.byWorkspace?.[id] ?? null : null;
 
   function recordCheck(id, result, finish) {
     if (!id) return;
     if (finish) finish(result);
-    else if (result.cwd && result.command) beginPublicationCheck(store, result.cwd, result.command, true)(result);
+    else if (result.cwd && result.command && baseProject(id)) beginPublicationCheck(store, result.cwd, result.command, true)(result);
     const previous = db.projectChecks?.[id];
     if (previous?.at > result.at) return;
     (db.projectChecks ||= {})[id] = result;

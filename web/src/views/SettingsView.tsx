@@ -20,7 +20,7 @@ import { Modal } from '../components/ui/Dialog'
 import { ChipsInput } from '../components/ChipsInput'
 import { DEFAULT_REWORK } from '../components/board/Rework'
 import { FolderPicker } from '../components/FolderPicker'
-import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, Folder, GitPullRequest, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowLeft, ArrowUp, Bot, Cable, CircleCheck, Folder, GitPullRequest, LoaderCircle, Pencil, PanelsTopLeft, Plus, Search, ShieldCheck, SquareKanban, TriangleAlert, Workflow, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../api'
 import { leaveSettings, openScreen, setState, toast, useFeature, useStore } from '../store'
 import { loadWorktrees } from '../ws'
@@ -173,7 +173,8 @@ export function SettingsView() {
     <button type="button" key={name} aria-label={label} aria-current={page.name === name ? 'page' : undefined}
       onClick={() => showCategory(name)}><Icon aria-hidden />{name === 'MCP' ? 'Инструменты' : label}</button>
   )
-  const status = saving ? 'Сохраняется…' : recentlySaved && !edits.length ? 'Сохранено' : ''
+  const status = saving ? <><LoaderCircle className="spinner" aria-hidden />Сохраняем…</>
+    : recentlySaved && !edits.length ? <><CircleCheck className="saved" aria-hidden />Настройки сохранены</> : null
   const failures = errors.length > 0 && <Button size="sm" variant="ghost" className="settings-failures" aria-expanded={showFailures}
     aria-controls="settings-failures" onClick={() => {
       if (!showFailures) scroll.current?.scrollTo(0, 0)
@@ -406,7 +407,7 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
 }
 
 function Shell({ children, status, failures, category, projectName }: {
-  children: ReactNode; status?: string; failures?: ReactNode; category?: string; projectName?: string
+  children: ReactNode; status?: ReactNode; failures?: ReactNode; category?: string; projectName?: string
 }) {
   const back = () => { flushSettings(); leaveSettings() }
   useEffect(() => {

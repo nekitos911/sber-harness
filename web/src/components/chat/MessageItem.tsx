@@ -197,14 +197,15 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
   }
   return (
     <><div className={fromHarness ? 'msg msg-harness' : 'msg msg-user'}>
-      {(paths.length > 0 || pasted.refs.length > 0) && (
+      {(fromHarness && paths.length > 0 || pasted.refs.length > 0) && (
         <div className="msg-atts" aria-label="Вложения">
           {pasted.refs.map((clip, i) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} number={pasted.refs.length > 1 ? i + 1 : undefined} />)}
-          {paths.map((p, i) => <ChatAttachment key={p} cwd={cwd} path={p} number={i + 1} message={text} />)}
+          {fromHarness && paths.map((p, i) => <ChatAttachment key={p} cwd={cwd} path={p} number={i + 1} message={text} />)}
         </div>
       )}
       {m.reply && <ReplyPreview sessionId={m.sessionId} reply={m.reply} />}
-      {text && (fromHarness ? <TechnicalMessage source="Harness" text={text} harness tasks={m.planTasks} /> : <Markdown text={text} />)}
+      {fromHarness ? text && <TechnicalMessage source="Harness" text={text} harness tasks={m.planTasks} />
+        : (text || paths.length > 0) && <Markdown text={text} files={paths.length ? { cwd, paths } : undefined} />}
       {m.command && (
         // what the agent got for «/name …»: the command's own text with the arguments in it, as the CLI sends it
         <Disclosure className="msg-command" summary={<span className="muted" data-tip={m.command.file}>Текст команды /{m.command.name} · {m.command.text.split('\n').length} строк</span>}>

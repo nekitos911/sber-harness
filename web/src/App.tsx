@@ -49,6 +49,7 @@ export function App() {
   const rail = useRail()
   const view = useStore((s) => s.view)
   const settingsOpen = view.kind === 'screen' && view.screen === 'settings'
+  const drawer = rail && sbOverlay ? 'workspace-sidebar' : compact && panelOverlay && view.kind === 'wt' ? 'workspace-panel' : null
   const wt = useStore((s) => s.wt)
   const conn = useStore((s) => s.conn)
   const hasDirtyFiles = useStore((s) => Object.values(s.dirty).some(Boolean))
@@ -79,7 +80,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // e.code: Ctrl+K on the Russian layout is e.key «л»
-      if (modKey(e) && e.code === 'KeyK') { e.preventDefault(); setPalette(true) }
+      if (modKey(e) && e.code === 'KeyK' && !document.querySelector('dialog[open]')) { e.preventDefault(); setPalette(true) }
       // Ctrl/⌘+F that the chat or settings did not take: find on the visible screen (the desktop window has no find of its own)
       if (modKey(e) && e.code === 'KeyF' && !e.shiftKey && !e.altKey && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
         e.preventDefault()
@@ -114,14 +115,20 @@ export function App() {
     }
   }, [view])
   useEffect(() => {
-    if (!sbOverlay && !panelOverlay) return
+    if (!drawer) return
+    const pane = document.getElementById(drawer)
+    if (!pane?.contains(document.activeElement)) {
+      pane?.querySelector<HTMLElement>('.sb-search input, .wpanel-tab[aria-selected="true"]')?.focus({ preventScroll: true })
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || document.querySelector('dialog[open], .popover')) return
+      if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open], .popover')) return
+      e.preventDefault()
       setState({ sbOverlay: false, panelOverlay: false })
+      document.querySelector<HTMLElement>(`.topbar [aria-controls="${drawer}"]`)?.focus({ preventScroll: true })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [sbOverlay, panelOverlay])
+  }, [drawer])
 
   // the page-wide find belongs to the screen it was opened on
   useEffect(() => setPageFind(0), [view])
@@ -149,8 +156,8 @@ export function App() {
       data-platform={desktop?.platform}
       style={{ '--sb-w': rail || !sidebar ? '48px' : `${width}px` } as CSSProperties}>
       <ErrorBoundary area="верхнюю панель"><TopBar onCommand={openPalette} /></ErrorBoundary>
-      <div className="workspace-sidebar-slot" hidden={settingsOpen}><ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary></div>
-      <main className="main" ref={mainRef}>
+      <div id="workspace-sidebar" className="workspace-sidebar-slot" hidden={settingsOpen} inert={drawer === 'workspace-panel'}><ErrorBoundary area="боковую панель"><Sidebar /></ErrorBoundary></div>
+      <main className="main" ref={mainRef} inert={!!drawer}>
         {pageFind > 0 && <FindBar root={mainRef} focusKey={pageFind} label="Найти на странице" mark="page-find" className="page-find-anchor" onClose={() => setPageFind(0)} />}
         <ConnectionBanner />
         <div className="panels">
@@ -174,7 +181,7 @@ export function App() {
         </div>
       </main>
       {view.kind === 'wt' && (compact ? panelOverlay : panel) && <ErrorBoundary area="панель файлов и изменений"><WorkspacePanel /></ErrorBoundary>}
-      {((rail && sbOverlay) || (compact && panelOverlay && view.kind === 'wt')) && (
+      {drawer && (
         <div className="overlay-scrim" aria-hidden onClick={() => setState({ sbOverlay: false, panelOverlay: false })} />
       )}
       <AppServices />
@@ -259,20 +266,26 @@ function ConnectionBanner() {
 function AuthExpired() {
   const expired = useStore((s) => s.authExpired)
   const dirty = useStore((s) => Object.values(s.dirty).some(Boolean))
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    if (!expired) return
+    const el = dialog.current
+    el?.showModal()
+    return () => el?.close()
+  }, [expired])
   if (!expired) return null
   return (
-    <div className="auth-scrim" role="alertdialog" aria-modal="true" aria-labelledby="auth-title" aria-describedby="auth-text">
-      <div className="auth-card">
-        <h2 id="auth-title">Сервер перезапущен, обновите страницу</h2>
-        <p id="auth-text">
-          Страница держит ключ доступа прошлого запуска сервера. После обновления всё продолжит работать: вкладки и черновики сохранятся.
-          {dirty && ' Несохранённые правки в открытых файлах будут потеряны.'}
-        </p>
-        <button type="button" className="btn btn-primary" autoFocus onClick={() => window.location.reload()}>
-          <RotateCw />
-          Обновить
-        </button>
-      </div>
-    </div>
+    <dialog ref={dialog} className="auth-card" role="alertdialog" aria-labelledby="auth-title" aria-describedby="auth-text"
+      onCancel={e => e.preventDefault()}>
+      <h2 id="auth-title">Сервер перезапущен</h2>
+      <p id="auth-text">
+        Обновите страницу для подключения. Вкладки и черновики сообщений сохранятся.
+        {dirty && <strong> Несохранённые правки в открытых файлах будут потеряны.</strong>}
+      </p>
+      <button type="button" className="btn" onClick={() => window.location.reload()}>
+        <RotateCw aria-hidden />
+        Обновить
+      </button>
+    </dialog>
   )
 }

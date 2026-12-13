@@ -138,6 +138,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
         ports: [],
         assigneeSessionId: null,
         externalId: f.externalId ?? null,
+        ...(by === 'harness' && f.attachments?.length && { attachments: f.attachments }),
         ...(by === 'harness' && typeof f.trackerMine === 'boolean' ? { trackerMine: f.trackerMine, trackerSpace: f.trackerSpace } : {}),
         externalUrl: f.externalUrl ?? null,
         source: f.source ?? null,
@@ -165,9 +166,16 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       const task = get(id);
       validate(f, id, by);
       const statusChanged = 'status' in f && f.status !== task.status;
+      if (task.externalId && ['externalId', 'source'].some(k => k in f && f[k] !== task[k])) {
+        // The local card survives a rebind. Its cached files and links belong to the old issue.
+        for (const key of ['attachments', 'externalFields', 'externalLinks', 'documentSources', 'sourceSnapshot']) delete task[key];
+        task.externalUrl = null;
+        task.externalStatus = null;
+      }
       if (by === 'harness' && 'trackerMine' in f) task.trackerMine = f.trackerMine;
       if (by === 'harness' && 'trackerSpace' in f) task.trackerSpace = f.trackerSpace;
       if (by === 'harness' && 'documentSources' in f) task.documentSources = f.documentSources;
+      if (by === 'harness' && 'attachments' in f) task.attachments = f.attachments;
       if (by === 'harness' && 'sourceSnapshot' in f) task.sourceSnapshot = f.sourceSnapshot;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
       if ('targets' in f) {

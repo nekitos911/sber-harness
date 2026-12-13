@@ -1,5 +1,5 @@
 import { redactHistory } from './acp-recovery.js';
-import { clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
+import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
 import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
@@ -10,6 +10,32 @@ import { importIssue } from './integrations/tasks.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
 
 const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
+
+const compactQuote = text => text.trim().replace(/\s+/gu, ' ');
+
+function messageReply(source, selected) {
+  const raw = redactHistory(source.displayText || source.text);
+  const block = selected != null && source.kind === 'user' && attachmentBlock.exec(raw);
+  const original = block ? raw.slice(0, block.index) : raw;
+  const text = compactQuote(original);
+  const ref = { id: source.id, author: source.kind, turn: source.turn };
+  if (selected == null) return { ...ref, text: text.length > 960 ? text.slice(0, 960) + '…' : text };
+  const excerpt = compactQuote(redactHistory(selected));
+  if (!text.includes(excerpt)) {
+    // The browser selects rendered prose, without Markdown markers or link destinations.
+    const files = block && block[1].trim().split('\n');
+    const visible = files ? original.replace(/\[(Файл|Изображение) №([1-9]\d*)\]/gu, (tag, kind, n) => {
+      const file = files[Number(n) - 1];
+      return file && /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file) === (kind === 'Изображение') ? ' ' : tag;
+    }) : original;
+    const prose = visible.replace(/^ {0,3}(?:#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '')
+      .replace(/!?\[([^\[\]\n]+)\]\([^\n)]*\)/g, '$1')
+      .replace(/(\*\*?|__|~~|`)([^\n]+?)\1/g, '$2')
+      .replace(/(?<![\p{L}\p{N}_])_([^_\n]+)_(?![\p{L}\p{N}_])/gu, '$1');
+    if (!compactQuote(redactHistory(prose)).includes(excerpt)) fail(409, 'Фрагмент не найден в сообщении. Выделите текст ещё раз.');
+  }
+  return { ...ref, text: excerpt, excerpt: true };
+}
 
 // Порядковый номер остаётся тем же и в отфильтрованном списке. Тексты ответов не читаем.
 function userNavigation(list, query) {
@@ -128,8 +154,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
-    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo } = check(body, {
-      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?', replyTo: 'string?',
+    const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo, replyQuote } = check(body, {
+      text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?', replyTo: 'string?', replyQuote: 'string?',
     });
     const session = sessions.get(params.id);
     const restricted = sessions.userInputRestriction(session);
@@ -142,6 +168,9 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const root = !session.parentId && session.kind === 'chat' && routing.rootFor(session.cwd, session.workspaceId);
     const scope = workScope(body);
     const delivery = { sourceId: session.id, clientMessageId, requestText: displayText ?? text, displayText, deliveryMode, cut: cut === true, force: force === true };
+    if (replyQuote != null && (!replyTo || !replyQuote.trim() || replyQuote.length > 960)) {
+      fail(400, 'Выберите фрагмент сообщения длиной от 1 до 960 символов');
+    }
     if (replyTo != null) {
       if (!replyTo || session.kind !== 'chat' || Object.keys(scope).length || text.trimStart().startsWith('/')) {
         fail(400, 'Ответ на сообщение доступен для обычного текста в этом чате');
@@ -151,8 +180,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
           source.kind === 'user' && (!source.from || source.from === 'user') && !source.options?.length)) {
         fail(409, 'Исходное сообщение не найдено в этом чате.');
       }
-      const quote = redactHistory(source.displayText || source.text).trim().replace(/\s+/gu, ' ');
-      delivery.reply = { id: source.id, author: source.kind, turn: source.turn, text: quote.length > 960 ? quote.slice(0, 960) + '…' : quote };
+      delivery.reply = messageReply(source, replyQuote);
     }
     const deliverHere = () => session.plan
       ? orch.userPlanMessage(session, { ...delivery, text, intent })

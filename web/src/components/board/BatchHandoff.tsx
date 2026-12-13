@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { api } from '../../api'
 import { adoptSession } from '../../lib/actions'
 import { runAction, useActionJob } from '../../lib/jobs'
+import { taskProject } from '../../lib/taskProjects'
 import { useStore } from '../../store'
 import type { Session } from '../../types'
 import { Dialog, Textarea } from '../ui'
@@ -18,7 +19,7 @@ export function BatchHandoff({ ids, ctx, onClose }: { ids: string[]; ctx: BoardC
     if (!task || task.hidden || task.status === 'done' || !task.workspaceId || ctx.owners.has(id)) return false
     const workspace = ctx.workspaces.get(task.workspaceId)
     const assignee = task.assigneeSessionId && ctx.sessions.get(task.assigneeSessionId)
-    return workspace?.isGit && !workspace.kind &&
+    return taskProject(workspace) &&
       (!assignee || assignee.archived || ['done', 'failed', 'stopped'].includes(assignee.status))
   })
   const eligible = new Set(available)
@@ -28,7 +29,10 @@ export function BatchHandoff({ ids, ctx, onClose }: { ids: string[]; ctx: BoardC
   const disabled = !connected || !input.trim() || !selected.length || !!lost.length
   const send = () => runAction('board-batch', 'Передаём задачи координатору', async jobId => {
     setError('')
-    const result = await api<{ session: Session }>('POST', '/handoff', { input, taskIds: selected }, { jobId })
+    if (disabled) throw new Error('Проверьте выбранные задачи и проекты.')
+    const projects = new Set(selected.map(id => ctx.byId.get(id)!.workspaceId))
+    const workspaceId = projects.size === 1 ? [...projects][0] : undefined
+    const result = await api<{ session: Session }>('POST', '/handoff', { input, taskIds: selected, workspaceId }, { jobId })
     onClose()
     adoptSession(result.session)
   }, { inline: true, onError: setError })
@@ -38,7 +42,7 @@ export function BatchHandoff({ ids, ctx, onClose }: { ids: string[]; ctx: BoardC
       <label><input type="checkbox" checked={all} disabled={!available.length}
         ref={el => { if (el) el.indeterminate = !all && selected.some(id => eligible.has(id)) }}
         onChange={() => setSelected(all ? [] : [...available])} /> Все доступные ({available.length})</label>
-      {!available.length && <p role="status">Нет свободных задач с привязанным репозиторием. Проверьте фильтры и проекты в карточках.</p>}
+      {!available.length && <p role="status">Нет свободных задач с привязанным проектом. Проверьте фильтры и проекты в карточках.</p>}
       <div className="batch-list">
         {[...available, ...lost].map(id => {
           const task = ctx.byId.get(id)

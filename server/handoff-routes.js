@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { checkLaunchAutonomy, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey, exactTaskIntent, nativeTemplate } from './task-intent.js';
-import { fullTaskCommand } from './work-routing.js';
+import { fullTaskCommand, isWorkProject } from './work-routing.js';
 import { render } from './orchestration.js';
 import { launchers } from './launchers.js';
 import { codeHints, hintsLine } from './hints.js';
@@ -51,9 +51,9 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       if (initial || explicit?.length || body.dryRun || scope.workRunId || scope.sessionId || scope.taskId || scope.worktree) fail(400, 'Несовместимые параметры групповой передачи');
       const selected = ids.map(id => tasks.get(id));
       const requested = body.workspaceId && (db.workspaces.find(w => w.id === body.workspaceId) || fail(404, 'Проект не найден'));
-      const workspaces = new Set(db.workspaces.filter(w => w.isGit && !w.kind && (!scope.workspaceIds?.length || scope.workspaceIds.includes(w.id)) &&
+      const workspaces = new Set(db.workspaces.filter(w => isWorkProject(w) && (!scope.workspaceIds?.length || scope.workspaceIds.includes(w.id)) &&
         (!requested || requested.kind === 'root' || requested.id === w.id)).map(w => w.id));
-      if (selected.some(task => task.hidden || !workspaces.has(task.workspaceId))) fail(409, 'Каждой карточке нужен доступный Git-репозиторий в выбранной области');
+      if (selected.some(task => task.hidden || !workspaces.has(task.workspaceId))) fail(409, 'Каждой карточке нужен доступный проект в выбранной области');
       const where = requested || db.workspaces.find(w => w.kind === 'root') || db.workspaces.find(w => selected.some(task => task.workspaceId === w.id));
       return { ...(await routing.open(where, [body.input, body.notes].filter(Boolean).join('\n\n'),
         { ...launch, userRequest: true },

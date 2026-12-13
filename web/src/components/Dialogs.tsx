@@ -561,6 +561,7 @@ function StartForm({ task }: { task: Task }) {
   const branch = (settings?.git.branchTemplate || 'feature/{key}').replaceAll('{key}', key)
   const agentLabel = enabled.find((a) => a.id === agent)?.label ?? agent
   const kidRepos = [...new Set(kids.map((k) => workspaces.find((w) => w.id === k.workspaceId)?.name).filter(Boolean))]
+  const gitOnly = kids.every(k => workspaces.some(w => w.id === k.workspaceId && w.isGit && !w.kind))
 
   return (
     <Modal
@@ -586,7 +587,8 @@ function StartForm({ task }: { task: Task }) {
         {waiting.length > 0 ? (
           <span>Ждёт: {waiting.join(', ')}. Сначала закончите зависимости.</span>
         ) : kids.length ? (
-          <span>Координатор раздаст {kids.length} {kids.length === 1 ? 'подзадачу' : kids.length < 5 ? 'подзадачи' : 'подзадач'}{kidRepos.length ? <> по репозиториям: {kidRepos.join(', ')}</> : null}; каждая в своём рабочем дереве на ветке <span className="mono">{branch}</span>.</span>
+          <span>Координатор распределит {kids.length} {kids.length === 1 ? 'подзадачу' : kids.length < 5 ? 'подзадачи' : 'подзадач'} по проектам{kidRepos.length ? <> ({kidRepos.join(', ')})</> : null}.
+            {gitOnly && <> Для каждой подзадачи будет отдельное рабочее дерево на ветке <span className="mono">{branch}</span>.</>}</span>
         ) : needsRepo ? (
           <span>Выберите, где работать.</span>
         ) : (

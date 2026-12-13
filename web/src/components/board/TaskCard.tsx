@@ -6,6 +6,7 @@ import type { AgentInfo, Priority, Session, Task, Workspace } from '../../types'
 import { StatusIcon, statusText } from '../bits'
 import { Button } from '../ui'
 import { batchOwners } from '../../lib/taskBatch'
+import { taskLocation } from '../../lib/taskProjects'
 import { dur, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { taskAttentionChat, taskAttentionLabel } from '../../lib/pending'
 import { useNow } from '../../lib/useNow'
@@ -66,17 +67,17 @@ export function TaskQuickAction({ task, ctx }: { task: Task; ctx: BoardCtx }) {
     const assigned = current.assigneeSessionId ? st.sessions.find(s => s.id === current.assigneeSessionId) : undefined
     const active = assigned ?? batchOwners(st.sessions).get(current.id)?.session
     if (active) { openSession(active.id); return }
-    const root = st.workspaces.some(w => w.kind === 'root')
+    const where = taskLocation(st.workspaces, current.workspaceId)
     const ref = current.externalId
     if (ref && /^[A-Z][A-Z0-9_]*-\d+$/.test(ref) && st.features.includes('handoff') && !st.tasks.some(t => t.id === ref && t.id !== current.id)) {
       const result = await api<{ session: Session; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
-        { input: ref, requestId: jobId, workspaceId: root ? undefined : current.workspaceId ?? undefined }, { jobId })
+        { input: ref, requestId: jobId, workspaceId: where.workspaceId }, { jobId })
       if (result.trackerError) toast(`Трекер не ответил: ${result.trackerError}`, 'info')
       if (result.releaseWarning) toast(result.releaseWarning, 'info')
       adoptSession(result.session, getState().view === st.view)
     } else {
       const result = await api<Session & { releaseWarning?: string }>('POST', `/tasks/${encodeURIComponent(current.id)}/start`,
-        { agent: st.defaultAgent ?? undefined, location: root ? 'root' : undefined }, { jobId })
+        { agent: st.defaultAgent ?? undefined, ...where }, { jobId })
       if (result.releaseWarning) toast(result.releaseWarning, 'info')
       adoptSession(result, getState().view === st.view)
     }

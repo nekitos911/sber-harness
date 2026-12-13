@@ -254,6 +254,13 @@ for (const transport of ['headless', 'acp']) test(`${transport} confirms importa
   assert.deepEqual((await send(finding, 'blocking_finding', 'test-finding')).receipt,
     await f.receipt(important.receipt.clientMessageId));
   assert.equal(f.records('prompts').length, 1);
+  // The queued note must drain even when the child connects before the parent finishes its turn.
+  const [parent, child] = await waitFor(async () => {
+    const { sessions } = (await f.h.api('GET', '/api/state')).body;
+    const ids = [f.chat.id, important.sender].map(id => sessions.find(s => s.id === id)?.externalSessionId);
+    return ids.every(Boolean) && ids;
+  }, { what: 'parent and child provider sessions' });
+  assert.notEqual(parent, child);
   f.gate('second.open');
   f.gate('second.publish');
   await waitFor(async () => (await f.receipt(info.receipt.clientMessageId))?.state === 'completed');

@@ -63,7 +63,7 @@ const MIME = {
 };
 const NO_BUILD_HTML = '<!doctype html><meta charset="utf-8"><title>Harness</title><body style="font-family:sans-serif;padding:2rem"><h1>UI is not built</h1><p>Run <code>npm run build</code> (or start with <code>npm run dev</code>) and reload.</p></body>';
 // optional API groups this server implements (docs/ARCHITECTURE.md "Feature flags"); a flag ships with its route
-export const FEATURES = [...(process.platform === 'win32' ? ['copy-file'] : []), 'queue-send-one', 'agent-access-rules', 'composer-catalog', 'launch-autonomy', 'memory-reclaim', 'assistant-reply', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
+export const FEATURES = [...(process.platform === 'win32' ? ['copy-file'] : []), 'queue-send-one', 'agent-access-rules', 'composer-catalog', 'launch-autonomy', 'memory-reclaim', 'assistant-reply', 'reply-excerpt', 'handoff-task-ids', 'routed-delivery', 'workspace-create', 'branches', 'fs-search', 'pr-status', 'agent-info', 'workflow-tools', 'models-refresh', 'tracker-links', 'board-columns', 'review-loop',
   'subagents', 'virtual-sessions', 'worker-run', 'skills-install', 'demo', 'worktree-meta', 'open', 'sdd', 'health', 'folders', 'include-dirs', 'questions', 'permissions', 'activity', 'rework', 'fs-raw', 'tracker-import', 'pr-decline', 'task-suggest', 'recovery', 'acp', 'worktree-lazy', 'cli-history', 'prs-mine', 'git-generate', 'git-via-agent', 'git-stage', 'handoff', 'release-resolve', 'cli-adopt', 'handoff-dry-run', 'integrations-check', 'pick-folder', 'checks', 'revive', 'bind-task', 'open-file', 'pr-actions', 'pr-detail', 'pin', 'mcp-connections', 'agent-reconnect', 'cli-live', 'review-retry', 'prs-filters', 'pr-exact-status'];
 // titles of operations the UI may follow by sending x-job-id (WS { t: 'job' } frames)
 const JOB_TITLES = {
@@ -190,7 +190,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     opts.onRuntimeShutdown?.();
   } });
   catalog.useAcp((agent, text) => sessions.acpPrompt(agent, text)); // /models on a warm ACP process when there is one
-  const routing = createWorkRouting({ store, sessions, config });
+  const routing = createWorkRouting({ store, sessions, config, projectSettings });
   const mcp = createMcpManager(config);
   const usesOneWork = (task) => {
     const tracker = config.integrations?.tasks;
@@ -198,10 +198,13 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   };
   async function refreshTaskSources(task) {
     if (!usesOneWork(task)) return task;
+    const { source, externalId, sourceSnapshot } = task;
     try {
       await getExternal({ config, mcp, tasks, task });
     } catch (error) {
-      tasks.update(task.id, { sourceSnapshot: { ...task.sourceSnapshot, status: 'unavailable' } }, 'harness');
+      if (task.externalId === externalId && task.source === source && task.sourceSnapshot === sourceSnapshot) {
+        tasks.update(task.id, { sourceSnapshot: { ...sourceSnapshot, status: 'unavailable' } }, 'harness');
+      }
       throw error;
     }
     return tasks.get(task.id);
@@ -346,7 +349,9 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       permissions: { allowedToolsByWorkspace: db.prefs?.allowedToolsByWorkspace || {} },
       // «Проверка перед готово»: what the harness runs in a worker's worktree after it reports; `suggested` from the repo's files
       checks: {
-        byWorkspace: db.prefs?.checksByWorkspace || {}, maxRounds: config.checks?.maxRounds ?? 2, timeoutMin: config.checks?.timeoutMin ?? 15,
+        byWorkspace: Object.fromEntries(db.workspaces.filter(w => !w.kind && db.prefs?.checksByWorkspace?.[w.id])
+          .map(w => [w.id, db.prefs.checksByWorkspace[w.id]])),
+        maxRounds: config.checks?.maxRounds ?? 2, timeoutMin: config.checks?.timeoutMin ?? 15,
         suggested: Object.fromEntries(db.workspaces.filter((w) => !w.kind && w.isGit).map((w) => [w.id, suggestCheck(w.path)]).filter(([, c]) => c)),
       },
       recovery: { autoResume: !!config.recovery.autoResume, message: config.recovery.message },
@@ -359,7 +364,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         maxActiveWorkers: config.orchestration.maxActiveWorkers, maxWorkersPerTask: config.orchestration.maxWorkersPerTask,
         maxConcurrentChecks: config.orchestration.maxConcurrentChecks, minFreeMemoryMiB: config.orchestration.minFreeMemoryMiB,
         memoryBudgetMiB: config.orchestration.memoryBudgetMiB,
-        workAreaByWorkspace: Object.fromEntries(db.workspaces.filter(w => !w.kind && db.prefs?.workAreaByWorkspace?.[w.id])
+        workAreaDefault: db.prefs?.workAreaDefault ?? '',
+        workAreaByWorkspace: Object.fromEntries(db.workspaces.filter(w => !w.kind && db.prefs?.workAreaByWorkspace?.[w.id] !== undefined)
           .map(w => [w.id, db.prefs.workAreaByWorkspace[w.id]])),
         subagentRetention: config.orchestration.subagentRetention,
         showFinishedSubagents: config.orchestration.showFinishedSubagents ?? config.orchestration.subagentRetention === 'keep',
@@ -917,7 +923,9 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (body.checks !== undefined) {
       const c = body.checks;
       const okKeys = isObj(c) && Object.keys(c).every((k) => ['byWorkspace', 'maxRounds', 'timeoutMin', 'suggested'].includes(k));
-      const byOk = c?.byWorkspace === undefined || (isObj(c.byWorkspace) && Object.entries(c.byWorkspace).every(([id, v]) => db.workspaces.some((w) => w.id === id) && (v === null || typeof v === 'string')));
+      const byOk = c?.byWorkspace === undefined || (isObj(c.byWorkspace) && Object.entries(c.byWorkspace).every(([id, v]) =>
+        (v === null || typeof v === 'string') && (db.workspaces.some(w => w.id === id && !w.kind) ||
+          v === null && Object.hasOwn(db.prefs?.checksByWorkspace ?? {}, id))));
       const n = (v, lo, hi) => v === undefined || (Number.isInteger(v) && v >= lo && v <= hi);
       if (!okKeys || !byOk || !n(c.maxRounds, 1, 5) || !n(c.timeoutMin, 1, 180)) fail(400, 'checks: { byWorkspace: { <id проекта>: команда | null }, maxRounds: 1..5, timeoutMin: 1..180 }');
       if (c.byWorkspace) {
@@ -937,12 +945,18 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (body.orchestration !== undefined) {
       const settings = orchestrationPatch(body.orchestration);
       if (Object.keys(settings).length) patch.orchestration = settings;
-      const areas = body.orchestration.workAreaByWorkspace;
+      const { workAreaDefault, workAreaByWorkspace: areas } = body.orchestration;
+      const validArea = value => typeof value === 'string' && value.length <= 1000;
+      if (workAreaDefault !== undefined) {
+        if (!validArea(workAreaDefault)) fail(400, 'Опишите общую зону работы в пределах 1000 символов');
+        prefs.workAreaDefault = workAreaDefault.trim() ? workAreaDefault : '';
+      }
       if (areas !== undefined) {
-        if (!isObj(areas) || Object.entries(areas).some(([id, value]) => typeof value !== 'string' || value.length > 1000 ||
+        if (!isObj(areas) || Object.entries(areas).some(([id, value]) => (value !== null && !validArea(value)) ||
             !db.workspaces.some(w => w.id === id && !w.kind))) fail(400, 'Выберите проект и опишите свою зону работы в пределах 1000 символов');
         const merged = { ...db.prefs?.workAreaByWorkspace, ...areas };
-        prefs.workAreaByWorkspace = Object.fromEntries(Object.entries(merged).filter(([, value]) => value.trim()));
+        // A cleared project inherits again. An explicit null opts out of the profile default.
+        prefs.workAreaByWorkspace = Object.fromEntries(Object.entries(merged).filter(([, value]) => value === null || value.trim()));
       }
     }
     if (body.workspaces !== undefined) {

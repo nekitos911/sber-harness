@@ -171,11 +171,11 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
   border-right: 1px solid var(--rule); background: var(--ground);
 }
 .sb-resize {
-  position: absolute; top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; z-index: 2; border: 0; padding: 0; background: transparent;
+  position: absolute; top: 0; bottom: 0; right: -5px; width: 7px; cursor: col-resize; z-index: 2; border: 0; padding: 0; background: transparent;
 }
-.sb-resize:hover, .sb-resize:focus-visible { background: var(--rule-strong); outline: none; }
+.sb-resize:is(:hover, :focus-visible) { background: var(--focus); outline: none; }
 
-.sb-search { position: relative; display: flex; align-items: center; gap: 4px; padding: 10px 8px 6px; }
+.sb-search { position: relative; display: flex; align-items: center; gap: 4px; padding: 10px 12px 6px 8px; }
 .sb-search > svg { position: absolute; left: 17px; top: 17px; width: 14px; height: 14px; color: var(--ink-4); pointer-events: none; }
 .sb-search .input { flex: 1; min-width: 0; height: 28px; padding-left: 28px; background: var(--well); }
 
@@ -197,8 +197,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-new-chat-place { min-width: 0; color: var(--ink-3); font-size: var(--fs-sm); }
 
 .tree {
-  --tree-row-height: 29px; --tree-indent: 13px; --tree-inset: 6px; --tree-end: 4px; --tree-action-gap: 1px;
-  flex: 1; min-height: 0; overflow: auto; padding: 0 6px 12px;
+  --tree-row-height: 29px; --tree-indent: 13px; --tree-inset: 6px; --tree-end: 6px; --tree-action-gap: 1px;
+  flex: 1; min-height: 0; overflow: auto; padding: 0 8px 12px 6px;
 }
 .tree .sb-head {
   --section-tools: calc(2 * var(--h-ctl-sm) + var(--tree-action-gap));
@@ -291,6 +291,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 /* Session activity rows: status, title - what it is doing, model, time. */
 .tree-sess { height: 26px; gap: 4px; font-size: var(--fs-md); }
 .tree-sess .label { color: var(--ink); }
+.tree-sess > button.label { height: 100%; padding: 0; border: 0; background: transparent; text-align: left; outline-offset: -2px; }
 .tree-sess > .team-issue { color: var(--lamp-fail); }
 .tree-sess .st { width: 14px; height: 14px; flex: none; }
 .sess-doing { color: var(--ink-3); }
@@ -349,10 +350,11 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 
 .tabstrip { display: flex; align-items: stretch; flex: 1; min-width: 0; }
 .tab-window { display: flex; align-items: stretch; flex: 0 1 auto; min-width: 0; }
-.tabbar { display: flex; align-items: stretch; flex: 0 1 auto; min-width: 0; padding-inline-end: 1px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-app-region: no-drag; }
-.tabbar::-webkit-scrollbar { display: none; }
+.tabbar { display: flex; align-items: stretch; flex: 0 1 auto; min-width: 0; padding-inline-end: 1px; overflow-x: auto; overflow-y: hidden; -webkit-app-region: no-drag; }
+.tabbar::-webkit-scrollbar { height: 5px; }
+.tabbar::-webkit-scrollbar-thumb { border-width: 1px 0; }
 .tabstrip > .icon-btn { align-self: center; margin: 0 4px; }
-.tab-scroll { display: grid; place-items: center; flex: 0 0 20px; padding: 0; border: 0; background: var(--ground); color: var(--ink-2); cursor: pointer; }
+.tab-scroll { display: grid; place-items: center; flex: 0 0 24px; padding: 0; border: 0; background: var(--ground); color: var(--ink-2); cursor: pointer; }
 .tab-scroll svg { width: 14px; height: 14px; }
 .tab-scroll:not(:disabled):hover { background: var(--deck-3); color: var(--ink); }
 .tab-scroll:disabled { color: var(--ink-4); cursor: default; }
@@ -380,8 +382,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tab:has(.tab-rename) { min-width: 155px; }
 .tab .gs { width: auto; margin-left: -3px; }
 /* The close control keeps its hit area when the pointer leaves the tab. */
-.tab-close { opacity: 0; flex-shrink: 0; min-width: 24px; min-height: 24px; }
-.tab:hover .tab-close, .tab[data-active] .tab-close, .tab:focus-within .tab-close, .tab-close:focus-visible { opacity: 1; }
+.tab-close { opacity: 0; margin-inline-start: auto; flex-shrink: 0; min-width: 24px; min-height: 24px; }
+.tab:hover .tab-close, .tab[data-active] .tab-close, .tab:focus-within .tab-close { opacity: 1; }
 @media (hover: none) { .tab-close { opacity: 1; } }
 .tab-close:hover { background: var(--deck-3); color: var(--ink); }
 .tab-dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-2); flex-shrink: 0; margin: 0 8px; }

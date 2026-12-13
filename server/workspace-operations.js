@@ -6,6 +6,7 @@ import { git } from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { runCheck } from './checks.js';
 import { candidateEvidence } from './orchestration-evidence.js';
+import { assertPlainPaths, isPlainExcluded, plainFolderIdentity, plainFolderEvidence } from './plain-folder-evidence.js';
 import { beginPublicationCheck } from './project-settings.js';
 import { redactHistory } from './acp-recovery.js';
 import { outsideClipboard } from './clipboard-attachments.js';
@@ -60,7 +61,7 @@ export function workspaceAttempt(actor) {
 }
 
 export const workspaceFenced = (actor) => !!(actor?.plan || actor?.readOnly || actor?.workflowVerifier ||
-  actor?.investigationOnly || actor?.role === 'worker' && actor?.inWorktree);
+  actor?.investigationOnly || actor?.role === 'worker' && (actor.inWorktree || actor.plainRootId));
 export const autonomyModes = new Set(['consult', 'independent', 'no_questions']);
 const taskCommand = /^(?:сделай|выполни|исправь|доработай|доделай|реализуй|продолжай|проверь|закончи|подготовь)\s+[^«»`"'?!,;]+$/iu;
 const modeNames = { 'согласование': 'consult', 'самостоятельно': 'independent', 'без вопросов': 'no_questions' };
@@ -133,6 +134,21 @@ function bytesOf(fd, st) {
   return bytes.subarray(0, n);
 }
 
+// An ACP permission and the later file request must each match the assigned physical folder.
+export async function assertPlainAccess(ws, root, rootId, input, exclude = []) {
+  const identity = await plainFolderIdentity(ws, root);
+  if (identity.rootId !== rootId) fail(409, 'Область проекта изменилась');
+  if (!input) return;
+  const parts = pathParts(typeof input === 'string' && path.isAbsolute(input) ? path.relative(root, input) : input);
+  assertPlainPaths([parts.join('/')], exclude);
+  let target = root;
+  for (const part of parts) {
+    target = path.join(target, part);
+    const st = lstat(target);
+    if (st && realEntry(target, st).isDirectory() && lstat(path.join(target, '.git'))) fail(403, 'Путь принадлежит вложенному репозиторию');
+  }
+}
+
 export function safeNativeRead(root, call) {
   if (!root || !['read_file', 'read_text_file'].includes(call?.name) || !call.input ||
       Object.keys(call.input).some((key) => !['path', 'file_path', 'offset', 'limit', 'line'].includes(key))) return false;
@@ -184,6 +200,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
   return async function operate(actor, args) {
     const context = authorize(actor);
     const zone = args.zone ?? 'workspace';
+    if (zone !== 'temp' && zone !== 'workspace') fail(400, 'Неизвестная область');
     if (args.action === 'artifact_read') {
       const owner = acceptedProducer(actor, args.source_node);
       const temp = workspaceAreas(store.dataDir, owner).temp;
@@ -201,14 +218,28 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const root = zone === 'temp' ? areas.temp : context.root;
     if (!root) fail(403, 'Для сессии не назначено дерево. Доступна собственная временная область');
     const attempt = workspaceAttempt(actor);
-    const entry = () => locate(root, args.path);
     const action = args.action;
+    const input = action === 'list' && args.path === '.' ? '' : args.path;
+    const entry = () => locate(root, input);
+    const plain = context.plainWorkspace;
+    const plainRootId = context.plainRootId ?? actor.plainRootId;
+    const scopedPlain = zone === 'workspace' && (!!plain || !!plainRootId && workspaceFenced(actor));
+    const sameProject = (now) => !plain || (!now.git && now.plainWorkspace === plain && now.plainRootId === context.plainRootId &&
+      plain.id === actor.workspaceId && !plain.kind && !plain.isGit && store.db.workspaces.includes(plain));
+    if (scopedPlain) {
+      const ws = store.db.workspaces.find(w => w.id === actor.workspaceId);
+      await assertPlainAccess(ws, root, plainRootId, input, context.excludeFromCommit);
+      if (!sameProject(authorize(actor)) || workspaceAttempt(actor) !== attempt || !store.db.workspaces.includes(ws)) {
+        fail(409, 'Область проекта изменилась');
+      }
+    }
     if (action === 'git_status') {
       if (zone !== 'workspace' || !context.git) fail(403, 'Git доступен только в назначенном дереве');
       return { stdout: redactHistory((await actualStatus(root)).slice(0, 20000)) };
     }
     if (['check_start', 'check_status', 'check_wait'].includes(action)) {
-      if (zone !== 'workspace' || !context.check) fail(403, 'Проверка с записью требует полномочий на назначенное дерево');
+      if (zone !== 'workspace' || !context.check || !context.git && !plain) fail(403, 'Проверка требует полномочий на назначенный проект');
+      const snapshot = () => plain ? plainFolderEvidence(plain, root, context.excludeFromCommit) : candidateEvidence(root);
       const current = actor.workspaceCheck;
       if (action !== 'check_start' && (!args.id || current?.id !== args.id || current.attempt !== attempt)) {
         fail(404, 'Проверка не принадлежит этой попытке');
@@ -220,7 +251,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       }
       const refresh = async () => {
         if (current.state === 'passed' && (!current.fingerprint || current.commandDigest !== hash(configuredCheck(actor.workspaceId) || '') ||
-            current.fingerprint !== (await candidateEvidence(root).catch(() => null))?.fingerprint)) {
+            current.fingerprint !== (await snapshot().catch(() => null))?.fingerprint)) {
           current.state = 'stale';
           store.commitDb();
         }
@@ -242,28 +273,29 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       if (current?.attempt === attempt && ['queued', 'running'].includes(current.state)) return current;
       const commandDigest = hash(command);
       if (current?.attempt === attempt && current.commandDigest === commandDigest && !args.retry) return refresh();
-      await assertGitRoot(root);
+      if (!plain) await assertGitRoot(root);
       if (actor.workspaceCheck !== current) fail(409, 'Другой вызов уже зарезервировал проверку');
       const check = { id: hash(`${attempt}:${Date.now()}:${process.hrtime.bigint()}`), attempt, commandDigest, state: 'queued' };
       actor.workspaceCheck = check;
-      const finish = beginPublicationCheck(store, root, command, true);
+      const finish = plain ? null : beginPublicationCheck(store, root, command, true);
       store.commitDb();
       const valid = () => {
-        try { const now = authorize(actor); return actor.workspaceCheck === check && now.check && now.root === root &&
+        try { const now = authorize(actor); return actor.workspaceCheck === check && now.check && now.root === root && sameProject(now) &&
           workspaceAttempt(actor) === attempt && configuredCheck(actor.workspaceId) === command; } catch { return false; }
       };
       const pending = sessions.integrationExecution(actor, check.id, valid, async () => {
         check.state = 'running';
         store.commitDb();
-        const before = await candidateEvidence(root);
+        const before = await snapshot();
+        if (!valid() || plain && before.rootId !== context.plainRootId) fail(409, 'Область проверки изменилась');
         const result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
-        const after = await candidateEvidence(root);
+        const after = await snapshot();
         return { ...result, ...before, stale: !valid() || before.fingerprint !== after.fingerprint };
       }).then(({ ok, code, output, timedOut, stale, head, fingerprint }) => {
         Object.assign(check, { state: stale ? 'stale' : ok ? 'passed' : 'failed', head, fingerprint, code, timedOut, output: redactHistory(output) });
       }, () => { check.state = 'interrupted'; }).finally(() => {
         activeChecks.delete(check.id);
-        finish({ ...check, ok: check.state === 'passed', fullTree: true });
+        finish?.({ ...check, ok: check.state === 'passed', fullTree: true });
         store.commitDb();
         sessions.hooks.claimBackgroundSettled?.(actor);
       });
@@ -281,6 +313,10 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
           const next = dir.readSync();
           if (!next) break;
           if (next.isSymbolicLink() || deniedName.test(next.name)) continue;
+          if (scopedPlain) {
+            const rel = item.relative ? item.relative + '/' + next.name : next.name;
+            if (isPlainExcluded(rel, context.excludeFromCommit)) continue;
+          }
           entries.push({ name: next.name, directory: next.isDirectory() });
         }
       } finally { dir.closeSync(); }
@@ -306,9 +342,10 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const key = fileKey(attempt, zone, item.relative);
     const own = actor.workspaceArtifacts?.[key];
     const useTemporary = zone === 'temp' || args.temporary === true || !!own;
+    if (plain && zone === 'workspace' && useTemporary) fail(403, 'Для временных файлов используйте область temp');
     const assertWriteScope = (current) => {
       if (workspaceAttempt(actor) !== attempt || zone === 'workspace' &&
-          (!current.write || current.root !== root || current.turn !== context.turn ||
+          (!current.write || !sameProject(current) || !current.git && !plain || current.root !== root || current.turn !== context.turn ||
             !current.allows(item.relative))) fail(403, 'Путь вне области записи исполнителя');
     };
     assertWriteScope(context);
@@ -335,7 +372,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       }
       const version = hash(bytes);
       if (useTemporary) record(actor, key, { identity: idOf(entry().st), version, directory: false, ...(gitBlob && { gitBlob }) });
-      else recordGitWrite(store, item.abs, version, actor.id);
+      else if (!plain) recordGitWrite(store, item.abs, version, actor.id);
       return { path: item.relative, version };
     }
     if (action === 'mkdir') {

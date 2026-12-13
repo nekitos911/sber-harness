@@ -222,7 +222,8 @@ try {
     }, { dev: true });
 
     await call('Page.navigate', { url: app.srv.url });
-    await until('ready store', () => evaluate(async (origin) => location.origin === origin && (await import('/src/store.ts')).getState().loaded, app.srv.url).catch(() => false));
+    await until('ready store', () => evaluate(async (origin) => location.origin === origin && !!document.querySelector('.app') &&
+      (await import('/src/store.ts')).getState().loaded, app.srv.url).catch(() => false));
     const workspaces = (await app.api('GET', '/api/state')).body.workspaces;
     const ws = workspaces.find((entry) => entry.path === repos[1]);
     const linkedList = (await app.api('GET', '/api/workspaces/' + ws.id + '/worktrees')).body;
@@ -299,7 +300,8 @@ try {
       await evaluate(() => { window.beforeHarnessReload = true; });
       await call('Page.reload');
       await until('same empty chat after reload', () => evaluate(async (id) => {
-        if (window.beforeHarnessReload) return false;
+        // Let the page install React Refresh before importing its modules from the test.
+        if (window.beforeHarnessReload || !document.querySelector('.app')) return false;
         const { getState, wtKey } = await import('/src/store.ts');
         const s = getState();
         const input = document.querySelector('.tabpanel:not([hidden]) textarea.composer-input');
@@ -408,6 +410,50 @@ try {
         await until('closing suggestions keeps the draft', () => evaluate(value =>
           !document.querySelector('.suggest') && document.querySelector('.handoff .composer-input').value === value, text));
       }
+      await evaluate(async id => (await import('/src/store.ts')).openSession(id), lastId);
+      await until('message to quote', () => evaluate(() => {
+        const chat = document.querySelector('.tabpanel:not([hidden]) .chat');
+        if (!chat?.querySelector('.msg-user > .md p')) return false;
+        chat.querySelector('.composer-input').focus();
+        return true;
+      }));
+      await call('Input.insertText', { text: 'Уточни этот фрагмент' });
+      await evaluate(() => {
+        const line = document.querySelector('.tabpanel:not([hidden]) .msg-user > .md p');
+        line.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const start = line.textContent.indexOf('real message');
+        getSelection().setBaseAndExtent(line.firstChild, start, line.firstChild, start + 12);
+      });
+      const point = await until('selection action', () => evaluate(() => {
+        const box = document.querySelector('.quote-selection')?.getBoundingClientRect();
+        return box && { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      }));
+      assert.equal(await evaluate(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', ctrlKey: true, cancelable: true }));
+        return document.activeElement?.matches('.quote-selection');
+      }), false, 'a tab switch must not focus the quote button');
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await call('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...point });
+      }
+      await until('excerpt above unchanged draft', () => evaluate(() =>
+        document.querySelector('.composer .reply-excerpt')?.textContent === 'real message' &&
+        document.activeElement?.value === 'Уточни этот фрагмент'));
+      await key('Enter', 13);
+      const quoted = await until('quoted response', async () =>
+        (await app.api('GET', '/api/sessions/' + lastId + '/messages')).body.find(m => m.reply));
+      assert.equal(quoted.reply.text, 'real message');
+      assert.equal(quoted.text, 'Уточни этот фрагмент');
+      await evaluate(async () => (await import('/src/store.ts')).setState({ conn: 'closed', authExpired: true }));
+      await until('reload is focused in the restart warning', () => evaluate(() =>
+        document.activeElement?.matches('dialog.auth-card:modal button')));
+      await key('Escape', 27);
+      assert.equal(await evaluate(() => {
+        const reload = document.querySelector('dialog.auth-card:modal button');
+        let received = false;
+        reload?.addEventListener('click', event => { event.stopPropagation(); received = true; }, { once: true });
+        reload?.click();
+        return received;
+      }), true, 'the offline guard must let the local reload action through');
     }
     await app.close();
     app = null;

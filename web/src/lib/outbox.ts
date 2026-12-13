@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { getState, sessionContinuityId } from '../store'
-import type { Message, Session } from '../types'
+import type { Message, MessageReply, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
 export type UserMessageIntent = 'info' | 'clarification'
@@ -25,6 +25,7 @@ export interface Outgoing {
   deliveryMode?: DeliveryMode
   intent?: UserMessageIntent
   replyTo?: string
+  replyQuote?: string
   force?: boolean
   error: string | null
   checking: boolean
@@ -121,7 +122,7 @@ async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>): Promise<DeliveryRe
 
 async function post(o: Outgoing) {
   const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
-    text: o.text, replyTo: o.replyTo, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
+    text: o.text, replyTo: o.replyTo, replyQuote: o.replyQuote, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', ...(o.cut ? { cut: true } : {}),
     ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
   }, requestOptions)
   observed(o, response)
@@ -162,8 +163,9 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
   }
 }
 
-export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent, replyTo?: string) {
-  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent, replyTo, checking: true, error: null }
+export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent, reply?: MessageReply | null) {
+  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent,
+    replyTo: reply?.id, replyQuote: reply?.excerpt ? reply.text : undefined, checking: true, error: null }
   put([...list, o])
   window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
   return reconcile(o, false, true)

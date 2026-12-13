@@ -196,8 +196,10 @@ try {
   await app.api('POST', '/api/agent/ask', { question: 'Отдельный вопрос субагента', blocking: false }, { 'x-harness-session': workerId });
   const mirrored = await until('question mirrored from worker', async () => (await messages(chat.id)).find((m) =>
     m.question?.originSessionId === workerId && m.question.text === 'Отдельный вопрос субагента'));
+  await until('open the question picker', () => clickAria('Открытые вопросы'));
   await until('independent question available in the question picker', () => evaluate(
-    '[...document.querySelectorAll(".ask-dock-picker option")].some(option => option.value === ' + JSON.stringify(mirrored.id) + ' && option.textContent.includes("Отдельный вопрос субагента"))'));
+    '[...document.querySelectorAll(\'.listbox [role="option"]\')].some(option => option.textContent.includes(' + JSON.stringify(mirrored.question.text) + '))'));
+  await key('Escape', 27);
   assert.equal(await at('3 из 3'), true);
   assert.equal(await evaluate(field + '.value'), '日本語\nвторая строка');
   assert.equal(await evaluate('document.querySelectorAll("form.ask-wizard").length'), 1);

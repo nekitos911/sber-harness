@@ -8,7 +8,7 @@ import { attachmentName, isImagePath } from '../../lib/attachments'
 import { isAbsolutePath } from '../../lib/format'
 import { safeToolText } from '../../lib/toolRun'
 import { copy, openFile, REVEAL } from '../WorktreeMenu'
-import { IconButton, isMenuKey, Menu, type MenuItem } from '../ui'
+import { IconButton, isMenuKey, PointMenu, type MenuItem } from '../ui'
 
 export async function copyFile(cwd: string, path: string) {
   const ok = await tryApi<{ ok: boolean }>('POST', '/open', { target: 'copy-file', cwd, path })
@@ -41,13 +41,15 @@ interface Props {
   cwd: string
   path: string
   number?: number
+  inline?: boolean
   draft?: { name: string; image: boolean }
   message?: string
 }
 
 /** One interaction for draft files, sent attachments and images from the agent's work. */
-export function ChatAttachment({ cwd, path, number, draft, message }: Props) {
+export function ChatAttachment({ cwd, path, number, draft, message, inline }: Props) {
   const name = draft?.name || attachmentName(path)
+  const suffix = /\.[\p{L}\p{N}]{1,7}$/u.exec(name)?.[0] ?? ''
   const image = (draft?.image || isImagePath(path)) && !!cwd
   const canOpen = useFeature('open-file')
   const canCopyFile = useFeature('copy-file')
@@ -55,11 +57,10 @@ export function ChatAttachment({ cwd, path, number, draft, message }: Props) {
   const [failed, setFailed] = useState(false)
   const [large, setLarge] = useState(false)
   const [zoom, setZoom] = useState(false)
-  const [menu, setMenu] = useState(false)
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const thumb = useRef<HTMLImageElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const box = useRef<HTMLDialogElement>(null)
-  const point = useRef<HTMLSpanElement>(null)
   useEffect(() => {
     if (!image) return
     let live = true
@@ -90,16 +91,10 @@ export function ChatAttachment({ cwd, path, number, draft, message }: Props) {
   }
   const absolute = isAbsolutePath(path) ? path : cwd.replace(/[\\/]+$/, '') + (cwd.includes('\\') ? '\\' : '/') + path
   const clipboard = () => { if (thumb.current) void copyImage(thumb.current) }
-  const showMenu = (x: number, y: number) => {
-    const el = point.current!
-    el.style.left = x + 'px'
-    el.style.top = y + 'px'
-    setMenu(true)
-  }
   const context = (e: MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    showMenu(e.clientX, e.clientY)
+    setMenu({ x: e.clientX, y: e.clientY })
   }
   const items: MenuItem[] = menu ? [
     ...(!large ? [{ label: image ? 'Открыть изображение' : 'Открыть в Harness', icon: image ? <Image /> : <FileText />,
@@ -114,13 +109,10 @@ export function ChatAttachment({ cwd, path, number, draft, message }: Props) {
       { label: 'Открыть в другом приложении', icon: <ExternalLink />, onSelect: () => void openFile(path, 'file', cwd) },
     ] : []),
   ] : []
-  const popup = <>
-    <span ref={point} aria-hidden className="att-menu-point" />
-    {menu && <Menu anchor={point} open onClose={() => {
-      setMenu(false)
-      if (!large) trigger.current?.focus({ preventScroll: true })
-    }} label={'Вложение ' + name} items={items} />}
-  </>
+  const popup = menu && <PointMenu at={menu} dialog={large ? box.current : null} onClose={() => {
+    setMenu(null)
+    if (!large) trigger.current?.focus({ preventScroll: true })
+  }} label={'Вложение ' + name} items={items} />
   const button = <button type="button" ref={trigger} className={draft ? 'att-open' : image ? 'thumb' : 'file-chip-open'}
     aria-label={'Открыть ' + name} data-tip={!image ? name : undefined} data-tip-trunc aria-haspopup={image ? 'dialog' : undefined} aria-keyshortcuts="Shift+F10"
     onContextMenu={context} onKeyDown={e => {
@@ -128,22 +120,23 @@ export function ChatAttachment({ cwd, path, number, draft, message }: Props) {
       e.preventDefault()
       e.stopPropagation()
       const rect = e.currentTarget.getBoundingClientRect()
-      showMenu(rect.left, rect.bottom)
+      setMenu({ x: rect.left, y: rect.bottom })
     }} onClick={browse}>
     {image ? <>
       {failed ? <span className="thumb-error">Нет превью</span> : url ? <img ref={thumb} src={url} alt={name} onError={() => setFailed(true)} /> : <span className="thumb-wait" aria-hidden />}
       {number && <span className="att-num">#{number}</span>}
-    </> : <><FileText aria-hidden />{number && <span className="att-n num">#{number}</span>}<span className="att-name ellipsis">{name}</span></>}
+    </> : <><FileText aria-hidden />{number && <span className="att-n num">#{number}</span>}
+      <span className="att-name"><span className="ellipsis">{name.slice(0, name.length - suffix.length)}</span>{suffix}</span></>}
   </button>
   return <>
-    {draft || image ? button : <span className="chip file-chip">
+    {draft || image ? button : <span className="chip file-chip" data-inline={inline || undefined} onContextMenu={context}>
       {button}
-      {canOpen && <button type="button" className="file-chip-dir" aria-label={'Показать ' + name + ' в папке'} data-tip={REVEAL}
+      {!inline && canOpen && <button type="button" className="file-chip-dir" aria-label={'Показать ' + name + ' в папке'} data-tip={REVEAL}
         onClick={() => void openFile(path, 'reveal', cwd)}><FolderOpen aria-hidden /></button>}
     </span>}
     {large ? createPortal(
       <dialog ref={box} className="lightbox" aria-label={name} onClose={e => {
-        if (!e.currentTarget.open) { setLarge(false); setMenu(false) }
+        if (!e.currentTarget.open) { setLarge(false); setMenu(null) }
       }} onClick={e => { if (e.target === e.currentTarget) box.current?.close() }}>
         <div className="lightbox-view" data-zoom={zoom || undefined} onContextMenu={context}>
           <img src={url} alt={name} onClick={() => setZoom(v => !v)} />

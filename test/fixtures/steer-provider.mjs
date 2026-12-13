@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const bridgeFile = fileURLToPath(new URL('../../mcp/harness-mcp.js', import.meta.url));
 const mode = process.argv.includes('--acp') ? 'acp' : 'headless';
-const sessionId = 'steer-fixture-session';
+let sessionId = 'steer-fixture-' + process.env.HARNESS_SESSION_ID;
 let cwd = process.cwd();
 let env = process.env;
 let cancelled = false;
@@ -120,6 +120,7 @@ if (mode === 'headless') {
     cwd = params.cwd;
     const bridge = params.mcpServers.find(server => server.name === 'harness');
     env = { ...process.env, ...Object.fromEntries((bridge?.env ?? []).map(({ name, value }) => [name, value])) };
+    sessionId = params.sessionId ?? 'steer-fixture-' + env.HARNESS_SESSION_ID;
     return reply({ sessionId });
   }
   if (method === 'session/prompt') {

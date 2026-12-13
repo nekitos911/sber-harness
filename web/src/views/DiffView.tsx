@@ -116,10 +116,8 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
           value={query} onChange={(e) => setQuery(e.target.value)} />
         <IconButton size="sm" label="Предыдущий файл" icon={<ChevronLeft />} disabled={fileIndex <= 0}
           onClick={() => selectFile(matches[fileIndex - 1].path)} />
-        <select className="input git-diff-select" aria-label="Изменённый файл" value={fileIndex >= 0 ? selected : ''} onChange={(e) => selectFile(e.target.value)}>
-          <option value="">Все файлы ({matches.length})</option>
-          {matches.map((f, i) => <option key={f.path + i} value={f.path}>{f.path}</option>)}
-        </select>
+        <Select className="git-diff-select" label="Изменённый файл" value={fileIndex >= 0 ? selected : ''} onChange={selectFile}
+          options={[{ value: '', label: `Все файлы (${matches.length})` }, ...matches.map(f => ({ value: f.path, label: f.path }))]} />
         <IconButton size="sm" label="Следующий файл" icon={<ChevronRight />} disabled={fileIndex >= matches.length - 1}
           onClick={() => selectFile(matches[fileIndex + 1].path)} />
       </div>}

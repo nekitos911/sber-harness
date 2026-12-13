@@ -17,11 +17,13 @@ function useSettled(value: string, ms: number): string {
   return shown
 }
 
-export const Markdown = memo(function Markdown({ text: live, contextCompactions = false }: { text: string; contextCompactions?: boolean }) {
+export type MessageFiles = { cwd: string; paths: string[] }
+
+export const Markdown = memo(function Markdown({ text: live, contextCompactions = false, files }: { text: string; contextCompactions?: boolean; files?: MessageFiles }) {
   const text = useSettled(live, 300)
   return (
     <div className="md">
-      <Suspense fallback={text}><MarkdownBody text={text} contextCompactions={contextCompactions} /></Suspense>
+      <Suspense fallback={text}><MarkdownBody text={files ? live : text} files={files} contextCompactions={contextCompactions} /></Suspense>
     </div>
   )
 })

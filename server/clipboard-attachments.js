@@ -5,6 +5,7 @@ import { RAW_MAX, resolveInside } from './fs.js';
 
 const CLIP_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const CLIP_REF = /\[\[harness-paste:([\w-]+):([a-f0-9-]{36}):([a-f0-9]{64})\]\]/g;
+export const attachmentBlock = /(?:^|\n\n)Вложения:\n((?:\d+\. [^\n]+(?:\n|$))+)$/;
 export const isClipboardPath = (file) => /(?:^|[\\/])attachments[\\/]clipboard[\\/][a-f0-9-]{36}[\\/]Вставленный текст\.txt$/.test(file);
 export const clipboardLabelText = (wire) => wire.replace(CLIP_REF, 'Вставленный текст');
 export const outsideClipboard = (wire) => wire.replace(CLIP_REF, '');

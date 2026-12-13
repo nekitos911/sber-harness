@@ -23,7 +23,13 @@ export function useIntegrationsCheck() {
       const result = await api<Check>('GET', '/integrations/check?' + (kind ? 'kind=' + kind : 'passive=1'))
       if (request.current !== id) return
       setR((previous) => kind && previous ? { ...previous, [kind]: result[kind], servers: result.servers } : result)
-    } catch { if (request.current === id) setR(null) }
+    } catch (error) {
+      if (request.current !== id) return
+      setR(previous => kind && previous ? {
+        ...previous,
+        [kind]: { ...previous[kind], checked: false, checkedAt: undefined, ok: false, missing: [], error: errorText(error) },
+      } : null)
+    }
     finally { if (request.current === id) setPending(null) }
   }
   useEffect(() => {

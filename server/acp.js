@@ -475,7 +475,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     const provider = acpProviderId(o.agent, o.cwd, key, o.ctx.agentCfg?.isolatedHome);
     if (o.expectedReload && (o.expectedReload.sessionId !== o.externalSessionId || o.expectedReload.provider !== provider))
       throw new Error('Исходный провайдер ACP изменился. Автоматическая загрузка сессии остановлена.');
-    const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude, o.ctx.session?.allowedTools]);
+    const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude,
+      o.ctx.session?.allowedTools, o.ctx.session?.workspaceFence && o.ctx.session?.plainRootId]);
     if (cur && !cur.dead) {
       if (cur.policy === policy) return cur;
       if (cur.keepAlive?.() || cur.helperCalls || cur.rpc.pending()) throw new Error('ACP: изменение режима ожидает завершения фоновой работы');
@@ -616,8 +617,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             const approved = c.turn && o.ctx.workspaceToolAllowed?.(name) &&
               autoApprove({ ...params, toolCall: { ...toolCall, fullAccess: false } });
             if (approved) return { outcome: { outcome: 'selected', optionId: approved.optionId } };
-            const safe = c.turn && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
-              safeNativeRead(o.cwd, call);
+            const turn = c.turn;
+            const safe = turn && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
+              (!o.ctx.assertPlainRead || await o.ctx.assertPlainRead(call.input?.path ?? call.input?.file_path)
+                .then(() => c.turn === turn && !turn.cancelling && !c.dead, () => false)) && safeNativeRead(o.cwd, call);
             if (!safe || o.ctx.autonomy?.() === 'no_questions' && !o.ctx.session.workspaceAuto) {
               c.turn?.emit({ type: 'note', text: 'Запрос вне подтверждённой области исполнения. Используй отдельную операцию workspace_ops.' });
               return { outcome: { outcome: 'cancelled' } };
@@ -659,6 +662,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           return answer;
         }
         if (method === 'fs/read_text_file') {
+          if (o.ctx.assertPlainRead) {
+            const turn = c.turn;
+            await o.ctx.assertPlainRead(params.path);
+            if (!turn || turn !== c.turn || turn.cancelling || c.dead) throw Object.assign(new Error('ACP: запрос устарел'), { code: -32600 });
+          }
           const text = o.ctx.session?.workspaceFence ? readWorkspaceText(o.cwd, params.path) : fs.readFileSync(guard(params.path), 'utf8');
           if (!params.line && !params.limit) return { content: text };
           const lines = text.split('\n');

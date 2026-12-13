@@ -85,7 +85,7 @@
 .quick-agent-panel > .row > .muted { max-width: 44%; font-size: var(--fs-sm); }
 .quick-agent-panel > .row:last-child { justify-content: flex-end; }
 .quick-agent-panel > .search, .quick-agent-panel > .textarea { width: 100%; }
-.quick-agent-panel > .textarea { min-height: 72px; resize: vertical; font: inherit; }
+.quick-agent-panel > .textarea { min-height: 72px; font: inherit; }
 .quick-agent-models { max-height: min(32vh, 236px); overflow: auto; overscroll-behavior: contain; }
 .quick-agent-models button {
   display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;

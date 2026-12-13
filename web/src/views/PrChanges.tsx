@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, File, Folder, FolderTree, Search } from 'luc
 import { IconButton, Input } from '../components/ui'
 import type { DiffFile } from '../lib/diff'
 import { splitPath } from '../lib/git'
+import { useMedia } from '../lib/useMedia'
 import { DiffMode, FileDiff } from './DiffView'
 
 type FolderNode = { name: string; entries: (FolderNode | DiffFile)[] }
@@ -92,12 +93,13 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
 }) {
   const [query, setQuery] = useState('')
   const [drafts, setDrafts] = useState(() => new Map<DiffFile, number>())
-  const [treeOpen, setTreeOpen] = useState(true)
+  const narrow = useMedia('(max-width: 860px)')
+  const [treeOpen, setTreeOpen] = useState<boolean>()
   const { root, ordered } = useMemo(() => fileTree(files, query), [files, query])
   const file = files.find(f => f.path === target?.path) ?? files[0]
   const index = ordered.indexOf(file)
   const multiple = files.length > 1
-  const tree = multiple && treeOpen
+  const tree = multiple && (treeOpen ?? !narrow)
   const destination = useRef<HTMLDivElement>(null)
   const line = file.path === target?.path ? target.line : undefined
   const row = useMemo(() => line ? commentRow(file, line) : -1, [file, line])

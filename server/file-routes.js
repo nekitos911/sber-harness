@@ -7,6 +7,7 @@ import * as wfs from './fs.js';
 import { pickFolder } from './pick-folder.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { candidateEvidence } from './orchestration-evidence.js';
+import { plainFolderEvidence, plainFolderIdentity } from './plain-folder-evidence.js';
 import { beginPublicationCheck } from './project-settings.js';
 import { registerProjectHooks } from './project-hooks.js';
 import { readSdd } from './sdd.js';
@@ -81,15 +82,20 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
     const ws = db.workspaces.find((w) => w.id === body.workspaceId && !w.kind) || fail(404, `проект ${body.workspaceId} не найден`);
     const configured = projectSettings.configuredCheck(ws.id);
     const command = (body.command === undefined ? configured ?? suggestCheck(ws.path) : body.command.trim()) || fail(400, 'нужна команда проверки');
-    const snapshot = () => ws.isGit ? candidateEvidence(ws.path, config.git.excludeFromCommit).catch(() => null) : null;
-    const finish = beginPublicationCheck(store, ws.path, command, !!configured && configured === command);
+    const plain = ws.isGit ? null : await plainFolderIdentity(ws);
+    const snapshot = () => plain ? plainFolderEvidence(ws, ws.path, config.git.excludeFromCommit)
+      : candidateEvidence(ws.path, config.git.excludeFromCommit).catch(() => null);
+    const finish = !plain && beginPublicationCheck(store, ws.path, command, !!configured && configured === command);
+    const valid = () => db.workspaces.includes(ws) && !ws.kind &&
+      (body.command !== undefined || projectSettings.configuredCheck(ws.id) === configured);
     const { before, r, after } = await sessions.integrationExecution({ kind: 'chat', id: ws.id }, newId('check'),
-      () => db.workspaces.includes(ws) && (body.command !== undefined || projectSettings.configuredCheck(ws.id) === configured), async () => {
+      valid, async () => {
         const before = await snapshot();
+        if (!valid() || plain && before.rootId !== plain.rootId) fail(409, 'Проект или команда проверки изменились');
         const r = await runCheck({ cwd: ws.path, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
-        return { before, r, after: await snapshot() };
-      }).catch(error => { finish({ state: 'interrupted' }); throw error; });
-    const stale = ws.isGit && (!before || before.fingerprint !== after?.fingerprint);
+        return { before, r, after: await snapshot().catch(() => null) };
+      }).catch(error => { if (finish) finish({ state: 'interrupted' }); throw error; });
+    const stale = !valid() || !before || before.fingerprint !== after?.fingerprint;
     const result = { ...r, ok: r.ok && !stale, state: stale ? 'stale' : r.ok ? 'passed' : r.timedOut ? 'cancelled' : 'failed',
       command, cwd: ws.path, scope: 'repository', at: Date.now(), head: before?.head ?? null, output: r.output.slice(-6000) };
     projectSettings.recordCheck(ws.id, { ...result, fingerprint: before?.fingerprint, output: undefined }, finish);

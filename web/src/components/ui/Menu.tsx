@@ -1,4 +1,5 @@
 import { useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
 import { ChevronRight } from 'lucide-react'
 import { useStore } from '../../store'
 import { Popover, type Placement } from './Popover'
@@ -154,13 +155,17 @@ export function MenuButton({ label, icon, items, placement = 'bottom-start', up 
 }
 
 /** A right-click menu where the pointer is: a zero-size point anchors the same Menu. `at` null = closed. */
-export function PointMenu({ at, onClose, items, label }: { at: { x: number; y: number } | null; onClose: () => void; items: MenuItem[]; label: string }) {
-  const point = useRef<HTMLSpanElement>(null)
+export function PointMenu({ at, onClose, items, label, dialog }: { at: { x: number; y: number } | null; onClose: () => void; items: MenuItem[]; label: string; dialog?: HTMLDialogElement | null }) {
+  const [point, setPoint] = useState<HTMLSpanElement | null>(null)
+  const anchor = useMemo(() => ({ current: point }), [point])
   if (!at) return null
-  return (
+  // Координаты мыши относятся к окну. Transform и content-visibility внутри чата смещают fixed-потомков.
+  return createPortal(
     <>
-      <span ref={point} aria-hidden style={{ position: 'fixed', left: at.x, top: at.y, width: 0, height: 0 }} />
-      <Menu anchor={point} open onClose={onClose} items={items} label={label} />
-    </>
+      <span ref={setPoint} aria-hidden style={{ position: 'fixed', left: at.x, top: at.y, width: 0, height: 0 }} />
+      {point && <Menu anchor={anchor} open onClose={onClose} items={items} label={label}
+        placement={at.x > innerWidth / 2 ? 'bottom-end' : 'bottom-start'} />}
+    </>,
+    dialog ?? document.body,
   )
 }

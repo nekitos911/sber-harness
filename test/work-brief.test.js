@@ -165,6 +165,31 @@ test('ambiguous routed assignment asks once before planning and sends no worker'
   t.diagnostic(JSON.stringify({ baseline: !!baseline, compulsoryQuestionsAccepted: baseline ? 2 : 1, workerLaunches: 0 }));
 });
 
+test('a warm ACP chat receives a changed area or its removal once, without changing user text', { skip: !!baseline }, async t => {
+  const { h, alpha, beta, idle, messages, stateDir, records } = await setup(t, 'acp');
+  const res = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: alpha.path, prompt: 'Проверь заказ' });
+  const owner = await idle(res.body.id);
+  const external = owner.externalSessionId.replace(/[^\w-]/g, '_');
+  const next = async (text, orchestration) => {
+    if (orchestration) assert.equal((await h.api('PUT', '/api/settings', { orchestration })).status, 200);
+    const sent = await h.api('POST', `/api/sessions/${owner.id}/messages`, { text, clientMessageId: crypto.randomUUID(), deliveryMode: 'queue' });
+    assert.equal(sent.status, 200);
+    await waitFor(async () => (await messages(owner.id)).some(m => m.kind === 'user' && m.text === text && m.deliveryState === 'completed'));
+    return JSON.parse(fs.readFileSync(path.join(stateDir, `acp-${external}.json`), 'utf8')).history.at(-1);
+  };
+  const explicit = await next('Поправь фронтенд', { workAreaDefault: 'Серверная логика', workAreaByWorkspace: { [beta.id]: 'Чужая зона' } });
+  assert.match(explicit, /Серверная логика/);
+  assert.match(explicit, /Поправь фронтенд/);
+  assert.doesNotMatch(explicit, /Чужая зона/);
+  assert.doesNotMatch(await next('Проверить форму'), /Серверная логика/);
+  assert.match(await next('Сверь контракт', { workAreaByWorkspace: { [alpha.id]: 'Аналитика' } }), /Аналитика/);
+  const removed = await next('Проверь сценарий', { workAreaByWorkspace: { [alpha.id]: null } });
+  assert.match(removed, /зон[уаы] работ/iu);
+  assert.doesNotMatch(removed, /Аналитика|Серверная логика/);
+  assert.doesNotMatch(await next('Посмотри результат'), /зон[уаы] работ/iu);
+  assert.equal(records().length, 1);
+});
+
 test('paired ACP runtime delivers the full original in one coordinator prompt', async (t) => {
   const { h, open, alpha, beta, idle, messages, records, stateDir } = await setup(t, 'acp');
   const res = await open(INPUT, [alpha.id, beta.id]);

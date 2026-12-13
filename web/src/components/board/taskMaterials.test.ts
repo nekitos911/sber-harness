@@ -2,6 +2,20 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { materialUrl, taskMaterials, type TrackerCard } from './taskMaterials.ts'
 
+test('вложения не дублируют ссылки и документы, недоступный адрес оставляет имя', () => {
+  const url = 'https://tracker.example/files/1'
+  const data = taskMaterials({
+    attachments: [{ name: 'План.pdf', url }, { name: 'План.pdf', url },
+      { name: 'Недоступный.xlsx', url: 'https://tracker.example/private?access_token=hidden' }, { name: 'Архив.zip' }],
+    externalLinks: [{ name: 'План', url }, { name: 'Макет', url: 'https://design.example/mock' }],
+    documentSources: [{ kind: 'SDD', path: url }, { kind: 'СА', path: 'docs/requirements.md' }],
+  })
+  assert.deepEqual(data.attachments, [{ name: 'План.pdf', href: url }, { name: 'Недоступный.xlsx', href: null }, { name: 'Архив.zip', href: null }])
+  assert.deepEqual(data.docs.map(doc => doc.label), ['СА', 'Макет'])
+  assert.deepEqual(taskMaterials({}).attachments, [])
+  assert.deepEqual(taskMaterials({}, { attachments: [null, { name: '  ' }] } as unknown as TrackerCard).attachments, [])
+})
+
 test('СА и SDD определяются по данным трекера, обычная ссылка не становится SDD', () => {
   const url = 'https://wiki.example/page/7'
   const { docs } = taskMaterials({ externalLinks: [

@@ -1,4 +1,5 @@
 import { ExecutionDetails } from '../components/chat/ExecutionDetails'
+import { QuoteSelection } from '../components/chat/QuoteSelection'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MessageReply } from '../types'
 import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
@@ -46,7 +47,6 @@ import { Markdown } from '../components/Markdown'
 import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
-import { ChatAttachment } from '../components/chat/ChatAttachment'
 import { modKey } from '../lib/keys'
 import { useCompact } from '../lib/useMedia'
 import { chatDisplayTitle, descendants } from '../lib/overview'
@@ -71,6 +71,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const messages = useStore((s) => s.messages[id], listen)
   const hasDraft = useStore(s => !!s.drafts[id])
   const repliesOn = useFeature('assistant-reply')
+  const excerptsOn = useFeature('reply-excerpt')
   const [reply, setReply] = useState<MessageReply | null>(() => loadDraft('reply:' + id))
   const changeReply = useCallback((value: MessageReply | null) => {
     saveDraft('reply:' + id, value)
@@ -451,6 +452,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const openOn = useFeature('open-file')
 
   if (!session) return <Loading label="Загрузка сессии…" />
+  const canReply = repliesOn && !session.archived && !session.virtual && !session.continuedTo && !session.userInputRestriction
   // sent from this chat and not in it yet (or refused): shown at the end at once
   const outgoing = outbox.filter((o) => outboxSessionId(o) === id && (o.cancelling || !arrived(o, tail, session)))
 
@@ -545,6 +547,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       {/* its own row above the find bar's anchor: the bar never covers the find bar or the messages */}
       {active && find > 0 && <FindBar root={transcript} focusKey={find} search={findInHistory} jump={jumpToMessage} onClose={closeFind} />}
       <PointMenu at={menuAt} onClose={() => setMenuAt(null)} items={menuAt ? chatMenu() : []} label="Чат" />
+      {active && canReply && excerptsOn && !menuAt && <QuoteSelection root={transcript} messages={list} onReply={changeReply} />}
       {/* right click in the chat (as in Orca): an inner card with its own menu (a file) has handled it already */}
       <div className="chat-scroll" ref={scroller} tabIndex={-1}
         onWheelCapture={() => { expansion.current = null }}
@@ -605,7 +608,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m}
-                  reply={repliesOn && !session.archived && !session.virtual && !session.continuedTo && !session.userInputRestriction ? changeReply : undefined} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
+                  reply={canReply ? changeReply : undefined} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
               case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
                 reveal={it.msgs.some((m) => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               case 'thoughts': return <div key={it.key} data-mid={it.key}>
@@ -697,15 +700,17 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 /** Above the transcript: the chat's original task in one line; unfolded (remembered per chat) its whole text. */
 function FirstMessage({ sessionId }: { sessionId: string }) {
   const first = useStore(s => s.transcripts[sessionId]?.first)
+  const cwd = useStore(s => s.sessions.find(session => session.id === sessionId)?.cwd ?? '')
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   if (!first) return null
+  const body = open && splitAttachments(showPastes(first.displayText ?? first.text).text)
   return <>
     <IconButton ref={button} size="sm" label="Первое сообщение" icon={<MessageSquareText />}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)} />
-    {open && <Popover anchor={button} open onClose={() => setOpen(false)} placement="bottom-start" role="dialog" label="Первое сообщение" className="chat-first">
+    {body && <Popover anchor={button} open onClose={() => setOpen(false)} placement="bottom-start" role="dialog" label="Первое сообщение" className="chat-first">
       <header><strong>Первое сообщение</strong><span className="grow" /><CopyTextButton text={first.displayText ?? first.text} /><IconButton size="sm" label="Закрыть" icon={<X />} onClick={() => setOpen(false)} /></header>
-      <div className="chat-first-text" tabIndex={0}><Markdown text={showPastes(first.displayText ?? first.text).text} /></div>
+      <div className="chat-first-text" tabIndex={0}><Markdown text={body.text} files={{ cwd, paths: body.paths }} /></div>
     </Popover>}
   </>
 }
@@ -760,10 +765,8 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
-        {paths.length > 0 && <div className="msg-atts" aria-label="Вложения">{paths.map((path, i) =>
-          <ChatAttachment key={path} path={path} cwd={cwd} number={i + 1} message={text} />)}</div>}
         {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
-        {text && <Markdown text={text} />}
+        {(text || paths.length > 0) && <Markdown text={text} files={paths.length ? { cwd, paths } : undefined} />}
       </div>
       {(o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
         {o.checking || o.cancelling ? <LoaderCircle className="spinner" aria-hidden /> : o.error && <TriangleAlert aria-hidden />}

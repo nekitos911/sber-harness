@@ -41,7 +41,7 @@ export function ScrollList<T>({ items, render, search, size = 12, older }: {
       }} />
     </label>}
     {total ? <div className="ov-list" key={query} data-scroll={total > size || undefined} tabIndex={total > size ? 0 : undefined}
-      style={{ maxHeight: total > size ? 'min(' + Math.min(size * 36, 380) + 'px, 42vh)' : undefined }}>
+      style={{ maxHeight: total > size ? 'var(--list-height, min(' + Math.min(size * 36, 380) + 'px, 42vh))' : undefined }}>
       {rows.map(render)}
       {rows.length < total && <MoreRows onMore={() => setLimit(n => n + 32)} />}
     </div> : !hidden && <p className="muted" role="status">{items.length ? 'Совпадений нет.' : 'Записей пока нет.'}</p>}

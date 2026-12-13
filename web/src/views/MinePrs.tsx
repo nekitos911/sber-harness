@@ -233,8 +233,8 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
       <span role="cell" className="pr-row-main">
         <span className="pr-row-title ellipsis"><strong>{it.title}</strong></span>
         <span className="pr-row-meta">
-          {it.author && <span>{it.author}</span>}
-          <span>{it.repo}</span>
+          {it.author && <span data-tip={it.author} data-tip-trunc>{it.author}</span>}
+          <span data-tip={it.repo} data-tip-trunc>{it.repo}</span>
           <span className="mono" data-tip={`${it.head} → ${it.base}`} data-tip-trunc>{it.head} → {it.base}</span>
           {it.taskId && <button type="button" className="chip chip-mono" onClick={(e) => { stop(e); openTask(it.taskId!) }} data-tip="Открыть задачу">{it.taskKey ?? it.taskId}</button>}
           {it.sessionId && <span className="chip pr-agent" data-tip="С этим PR связан чат"><Bot aria-hidden />чат</span>}
@@ -246,7 +246,7 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
           const Icon = REVIEW_ICON[k]
           const known = reviewerStatusKnown(r.status)
           return <span key={i} className="chip pr-reviewer" data-k={known ? k : undefined} data-tip={`${r.name ?? 'Ревьюер'}: ${known ? REVIEW_TIP[k] : 'статус неизвестен'}`}>
-            {known && <Icon aria-hidden />}{r.name ?? '—'}
+            {known && <Icon aria-hidden />}<span className="ellipsis">{r.name ?? '—'}</span>
           </span>
         }) : <span className="muted">нет</span>}
       </span>

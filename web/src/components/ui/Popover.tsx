@@ -86,8 +86,7 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
     target?.focus({ preventScroll: true })
     // Resizing an observed popover to its anchor inside the same notification can loop.
     let frame: number | undefined
-    const ro = new ResizeObserver(entries => {
-      if (matchWidth !== 'exact' || !entries.some(entry => entry.target === a)) return place()
+    const ro = new ResizeObserver(() => {
       if (frame === undefined) frame = requestAnimationFrame(() => { frame = undefined; place() })
     })
     ro.observe(el)

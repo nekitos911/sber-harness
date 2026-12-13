@@ -1,6 +1,6 @@
 import { memo, useMemo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
-import { ArrowUp, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { ArrowUp, Image, Plus, ShieldCheck, Square, X } from 'lucide-react'
 import { api, errorText, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useStore, upsertSession } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -15,7 +15,7 @@ import { MentionMirror, REQUEST_PLACEHOLDER, useComposerSuggest } from './Sugges
 import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
-import { attachmentName, attRef, deleteRefs, dropRef, insertRef, isImagePath, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
+import { attachmentName, attRef, deleteRefs, displayRefs, dropRef, insertRef, isImagePath, numberImagesFirst, plainRefs, refSpans, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver, type DeliveryMode } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
@@ -47,7 +47,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const settings = useSettings()
   const agentSettings = settings?.agents[session.agent]
   // Draft lives in the store: survives tab switches, remounts and reloads.
-  const text = useStore((s) => s.drafts[session.id] ?? '')
+  const draftText = useStore((s) => s.drafts[session.id] ?? '')
   const submitted = useRef(false)
   const [deliveryMode, setDeliveryMode] = useState(readDeliveryMode)
   const [interrupt, setInterrupt] = useState(false)
@@ -67,6 +67,9 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const fileInput = useRef<HTMLInputElement>(null) // «+»: the system's file dialog
   const attDraftKey = `chat-attachments:${session.id}`
   const [atts, setAtts] = useState(() => loadDraft<Att[]>(attDraftKey) ?? [])
+  const text = useMemo(() => displayRefs(draftText, atts), [draftText, atts])
+  const previews = atts.length ? atts.map((file, i) => ({ file, number: i + 1 }))
+    .filter(({ file, number }) => file.image || !draftText.includes(attRef(number, false))) : []
   const attachments = useRef(atts)
   const setAttachments = (next: Att[]) => {
     attachments.current = next
@@ -119,7 +122,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   useLayoutEffect(() => { if (active && !document.activeElement?.closest('.tabbar')) ref.current?.focus() }, [active])
   useLayoutEffect(() => { submitted.current = false }, [text, atts])
 
-  const update = (v: string) => { setRetainedFollowup(null); setDraft(session.id, v) }
+  const update = (v: string) => { setRetainedFollowup(null); setDraft(session.id, attachments.current.length ? plainRefs(v) : v) }
   const suggest = useComposerSuggest({
     input: ref, text: active ? text : '', caret, cwd: session.cwd, agentId: session.agent, sessionId: session.id,
     onInsert: (start, end, value) => {
@@ -131,8 +134,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
 
   /**
    * «+» (the system's own file dialog), Ctrl+V with an image, a file dropped on the input: the browser gives the bytes,
-   * never the path, so a copy is saved in the chat's folder at the harness. It shows as a card above the input (a thumbnail
-   * for an image); the agent gets the paths as a list at the end of the message. Project files are mentioned with @.
+   * never the path, so a copy is saved in the chat's folder. Only images need a separate preview.
    */
   const attach = async (files: File[]) => {
     if (!files.length) return
@@ -148,12 +150,16 @@ export const Composer = memo(function Composer({ session, active, force = false,
       const r = await tryApi<{ path: string }>('POST', `/sessions/${session.id}/attachments?name=${encodeURIComponent(f.name || 'file')}`, f)
       if (!r) return
       const image = isImagePath(r.path)
-      setAttachments([...attachments.current, { path: r.path, name: f.name || 'файл', image }])
+      const file = { path: r.path, name: f.name || 'файл', image }
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
-      const cur = getState().drafts[session.id] ?? ''
-      const next = insertRef(cur, Math.min(at, cur.length), attRef(attachments.current.length, image))
-      update(next.text)
-      at = next.caret
+      const cur = displayRefs(getState().drafts[session.id] ?? '', attachments.current)
+      const next = insertRef(cur, Math.min(at, cur.length), attRef(attachments.current.length + 1, image))
+      const ordered = numberImagesFirst(next.text, [...attachments.current, file])
+      setAttachments(ordered.files)
+      update(ordered.text)
+      const index = ordered.files.indexOf(file) + 1
+      const span = refSpans(displayRefs(ordered.text, ordered.files)).find(r => r.n === index)
+      at = span ? span.end + Number(next.text[next.caret - 1] === ' ') : next.caret
     }
     requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(at, at); setCaret(at) })
   }
@@ -161,6 +167,17 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const i = attachments.current.indexOf(a)
     setAttachments(attachments.current.filter((x) => x !== a))
     if (i >= 0) update(dropRef(getState().drafts[session.id] ?? '', i + 1)) // its mention goes, the later ones renumber
+    ref.current?.focus()
+  }
+  const inlineAttachment = (index: number) => {
+    const file = atts[index]
+    if (!file) return null
+    return <span className="draft-file">
+      {file.image ? <span className="draft-image" aria-hidden><Image />Изображение №{index + 1}</span> : <>
+        <ChatAttachment cwd={session.cwd} path={file.path} draft={file} />
+        <button type="button" className="icon-btn" aria-label={`Убрать ${file.name}`} onClick={() => unattach(file)}><X /></button>
+      </>}
+    </span>
   }
   /** Backspace / Delete at a mention takes it whole, and its file with it (the later ones renumber). */
   const deleteKey = (e: KeyboardEvent<HTMLTextAreaElement>, range?: { start: number; end: number }) => {
@@ -233,7 +250,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
       !current.turnClosing && !current.stopping && !current.waitingFor && !current.acpRecovery && !isContextCompacting(current)
     const mode = slashCommand ? 'queue' : nextMode === 'interrupt' && !canInterrupt ? 'steer' : nextMode
     void deliver(session.id, body, mode === 'interrupt' ? 'steer' : mode, force, mode === 'interrupt',
-      session.plan && clarification ? 'clarification' : undefined, reply?.id)
+      session.plan && clarification ? 'clarification' : undefined, reply)
     if (reply) onReply?.(null)
     setInterrupt(false)
     update('')
@@ -247,8 +264,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const offset = attachments.current.length
     const added = draft.replace(/\[(Файл|Изображение) №(\d+)\]/g, (tag, kind, n) =>
       Number(n) > 0 && Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
-    setAttachments([...attachments.current, ...paths.map((path) => ({ path, name: attachmentName(path), image: isImagePath(path) }))])
-    update(previous + (previous && added && !previous.endsWith('\n') ? '\n' : '') + added)
+    const ordered = numberImagesFirst(previous + (previous && added && !previous.endsWith('\n') ? '\n' : '') + added,
+      [...attachments.current, ...paths.map((path) => ({ path, name: attachmentName(path), image: isImagePath(path) }))])
+    setAttachments(ordered.files)
+    update(ordered.text)
     ref.current?.focus()
   }
 
@@ -360,7 +379,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
         }
       }}>
       {reply && <ReplyPreview sessionId={session.id} reply={reply} remove={() => onReply?.(null)} />}
-      {(atts.length > 0 || pastes.length > 0) && (
+      {(previews.length > 0 || pastes.length > 0) && (
         <div className="composer-atts" role="list" aria-label="Вложения">
           {pastes.map((clip) => (
             <div key={clip.id} className="att pasted-text-att" role="listitem">
@@ -371,16 +390,16 @@ export const Composer = memo(function Composer({ session, active, force = false,
               }}><X /></button>
             </div>
           ))}
-          {atts.map((a, i) => (
-            <div key={`${a.path}:${i}`} className="att" role="listitem" data-img={a.image || undefined}>
-              <ChatAttachment cwd={session.cwd} path={a.path} number={i + 1} draft={a} />
+          {previews.map(({ file: a, number }) => (
+            <div key={a.path} className="att" role="listitem" data-img={a.image || undefined}>
+              <ChatAttachment cwd={session.cwd} path={a.path} number={number} draft={a} />
               <button type="button" className="att-x" aria-label={`Убрать ${a.name}`} onClick={() => unattach(a)}><X /></button>
             </div>
           ))}
         </div>
       )}
       <div className="composer-field" data-ghost={!!ghostText || undefined}>
-      <MentionMirror text={text} scrollTop={scroll} />
+      <MentionMirror text={text} scrollTop={scroll} attachment={inlineAttachment} />
       {ghostText && <div className="composer-ghost" aria-hidden="true" data-visible={!!followup}>
         {ghostText.trimEnd()}{'\u00a0'}<kbd>Tab</kbd>
       </div>}
@@ -394,7 +413,21 @@ export const Composer = memo(function Composer({ session, active, force = false,
         placeholder={followup ? undefined : (compacting ? 'Сообщение дождётся конца сжатия' : session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждём решения координатора' : 'Ответьте в карточке вопроса' : session.status === 'stopped' ? 'Остановлено. Следующее сообщение продолжит работу' : REQUEST_PLACEHOLDER)}
         aria-label="Сообщение агенту"
         value={text}
-        onChange={(e) => { if (e.target.value) discardFollowup(); update(e.target.value); setCaret(e.target.selectionStart) }}
+        onChange={(e) => {
+          let value = e.target.value
+          if (value) discardFollowup()
+          if (atts.length) {
+            // Вырезание и замена выделения проходят мимо Backspace и Delete.
+            const kept = new Set(refSpans(value).map(r => r.n))
+            const lost = new Set(refSpans(text).map(r => r.n).filter(n => atts[n - 1] && !kept.has(n)))
+            if (lost.size) {
+              setAttachments(atts.filter((_, i) => !lost.has(i + 1)))
+              value = [...lost].sort((a, b) => b - a).reduce(dropRef, value)
+            }
+          }
+          update(value)
+          setCaret(e.target.selectionStart)
+        }}
         onSelect={(e) => {
           // a mention is one token: the caret does not stop inside it (it jumps over in the direction it moved)
           const el = e.currentTarget

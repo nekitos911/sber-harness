@@ -10,6 +10,8 @@ import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
 import { workflowStageNames } from '../components/WorkflowTools'
 import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
+import { WorkAreaEditor, workAreaHelp } from '../components/settings/WorkAreaEditor'
+import { SettingHelp } from '../components/settings/Row'
 import { agentModeTone, approvalOption, questionModes, questionOptions } from '../components/AgentModes'
 import { AgentStatus } from '../components/AgentConnection'
 
@@ -209,6 +211,13 @@ export function SetupView() {
         </div>
       </>}
       {step === 1 && <>
+        {settings?.orchestration?.workAreaDefault !== undefined && <>
+          <h2 className="work-area-heading">Моя зона работы во всех проектах <SettingHelp label="Моя зона работы">{workAreaHelp}</SettingHelp></h2>
+          <div className="setup-block">
+            <WorkAreaEditor value={options.workAreaDefault ?? settings.orchestration.workAreaDefault}
+              onChange={workAreaDefault => setOptions({ ...options, workAreaDefault })} />
+          </div>
+        </>}
         <h2>По умолчанию для новых чатов</h2>
         <div className="setup-block">
           {!!agent?.approvalModes.length && <Field label="Режим подтверждений" hint={access}>

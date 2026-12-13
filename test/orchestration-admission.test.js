@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createOrchestration } from '../server/orchestration.js';
+import { rmrf, tmpDir } from './helpers.js';
 
-function setup() {
-  const workspace = { id: 'ws', name: 'project', path: process.cwd(), isGit: false };
+function setup(cwd = process.cwd()) {
+  const workspace = { id: 'ws', name: 'project', path: cwd, isGit: false };
   const task = { id: 't', status: 'todo', deps: [], workspaceId: workspace.id, targets: ['main'], title: 'Task', description: 'Spec', ports: [] };
-  const caller = { id: 'c', role: 'coordinator', kind: 'chat', agent: 'mock', workspaceId: workspace.id, cwd: process.cwd() };
+  const caller = { id: 'c', role: 'coordinator', kind: 'chat', agent: 'mock', workspaceId: workspace.id, cwd };
   const reviewer = { id: 'r', role: 'reviewer', kind: 'chat', title: 'Reviewer', taskId: task.id };
   const records = [caller, reviewer];
   const find = (id) => records.find((s) => s.id === id);
@@ -34,8 +35,10 @@ function setup() {
   return { orchestration, caller, reviewer, task, sessions, records, db };
 }
 
-test('simultaneous worker_start claims the task before awaiting workspace lookup', async () => {
-  const { orchestration, caller, task, records } = setup();
+test('simultaneous worker_start claims the task before awaiting workspace lookup', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const { orchestration, caller, task, records } = setup(dir);
   const start = () => orchestration.call('worker_start', { task_id: task.id, workspace: 'project', worktree: 'current' }, caller.id);
   const results = await Promise.allSettled([start(), start()]);
   assert.equal(results.filter((x) => x.status === 'fulfilled').length, 1);

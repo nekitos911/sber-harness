@@ -99,7 +99,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
     value={accepted} max={plan.nodes.length} aria-valuetext={progress} />
   const content = <div className="plan-node-list">
     {goal && <div className="plan-goal"><span>Цель</span>
-      {goal.length > 150 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
+      {goal.length > 80 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
     </div>}
     {plan && groups.length > 0 && <>
       {!connected && !plan.settledAt && remaining > 0 && <p className="plan-totals">Нет связи</p>}

@@ -38,10 +38,9 @@ const CHAT_PREVIEW = 4
 const CHAT_PAGE = 20
 const isFolder = (ws: Workspace) => !ws.isGit || ws.kind === 'folder' || ws.kind === 'root'
 
-const activate = (fn: () => void, menu?: () => void) => (e: KeyboardEvent) => {
+const activate = (fn: () => void) => (e: KeyboardEvent) => {
   if (e.target !== e.currentTarget) return
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn() }
-  if (menu && isMenuKey(e)) { e.preventDefault(); menu() }
 }
 
 export function Sidebar() {
@@ -1236,6 +1235,8 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const [menu, setMenu] = useState(false)
   const [worktreeMenu, setWorktreeMenu] = useState(false)
   const worktreeAnchor = useRef<HTMLButtonElement>(null)
+  const menuAnchor = useRef<HTMLButtonElement>(null)
+  const openMenu = (anchor: HTMLButtonElement | null) => { menuAnchor.current = anchor; setMenu(true) }
   const [editing, setEditing] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const row = useRef<HTMLDivElement>(null)
@@ -1293,22 +1294,16 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
     <div
       ref={row}
       className="tree-row tree-sess" data-session-id={s.id}
-      role="button"
-      aria-label={[`${role}${title}`, teamIssue].filter(Boolean).join('. ')}
-      aria-description={details}
+      role="group"
       data-s={v}
       data-unseen={(v === 'idle' && unseenReply(s)) || undefined}
       data-seen={(v === 'done' && !unseenDone(s)) || undefined}
       data-nested={nested || !!s.parentId || undefined}
       data-enter={s.createdAt > APP_START || undefined}
       data-leaving={leaving || (s.archived && !isLegacyArchivedSubagent(s)) || undefined}
-      tabIndex={0}
       aria-current={current ? 'true' : undefined}
-      data-tip={editing ? undefined : [title, name.secondary].filter(Boolean).join(' · ')}
-      data-tip-trunc
       onClick={editing ? undefined : open}
-      onKeyDown={editing ? undefined : activate(open, () => setMenu(true))}
-      onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}
+      onContextMenu={editing ? undefined : (e) => { e.preventDefault(); openMenu(e.currentTarget.querySelector('button.label')) }}
       style={depth(Math.min(5, level))}
     >
       {/* folds on the left, like projects and worktrees; in a tree an empty slot keeps the icons in one column */}
@@ -1333,10 +1328,12 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
           onBlur={(e) => { setEditing(false); void renameSession(s, e.currentTarget.value) }}
           onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { e.currentTarget.value = s.title; setEditing(false) } }} />
       ) : (
-        <span className="label">
+        <button type="button" className="label" aria-label={[`${role}${title}`, teamIssue].filter(Boolean).join('. ')}
+          data-tip={[title, name.secondary].filter(Boolean).join(' · ')} data-tip-trunc
+          aria-description={details} onKeyDown={e => { if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) } }}>
           {s.origin === 'cli' && <CliGlyph />}
           <span className="sess-title">{title}</span>{name.secondary && <span className="sess-doing"> · {name.secondary}</span>}
-        </span>
+        </button>
       )}
       {cards.teamView && <button className="icon-btn icon-btn-sm sess-link" type="button" data-tip={`${placeName}\n${place}`}
         aria-label={`Открыть рабочее место ${placeName}`} onClick={e => { e.stopPropagation(); openWorktree(place) }}><FolderGit2 aria-hidden /></button>}
@@ -1353,10 +1350,10 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
       <span className="actions">
         {from && <button className="icon-btn icon-btn-sm sess-link sess-parent" type="button" aria-label={`К чату «${from.title}»`} data-tip={`К чату «${from.title}»`}
           onClick={e => { e.stopPropagation(); openSession(from.id) }}><CornerLeftUp aria-hidden /></button>}
-        <RowAction label="Действия с чатом" icon={<Ellipsis />} expanded={menu} onClick={() => setMenu(true)} />
+        <RowAction label="Действия с чатом" icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
       </span>
     </div>
-    <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={items} label={`Чат ${s.title}`} placement="bottom-end" />
+    <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)} items={items} label={`Чат ${s.title}`} placement="bottom-end" />
     {worktreeMenu && <Menu anchor={worktreeAnchor} open onClose={() => setWorktreeMenu(false)} label={madeTip} placement="bottom-end"
       items={made.map(w => ({ label: worktreeCaption(w), hint: w.path, onSelect: () => openWorktree(w.path) }))} />}
     </>

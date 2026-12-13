@@ -1,16 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Copy, Ellipsis, FileText, GitBranch, ExternalLink, EyeOff, GitMerge, History, Link2, Lock, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
+import { Bot, ChevronDown, Copy, Ellipsis, FileText, GitBranch, ExternalLink, EyeOff, GitMerge, History, Link2, Lock, Paperclip, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
 import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
 import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
 import { loadDraft, saveDraft } from '../../lib/draft'
+import { openChatFile } from '../../lib/git'
 import type { Session, Task, TaskPort, TaskStatus } from '../../types'
 import { Branch, Skeleton, StatusIcon, statusText } from '../bits'
 import { Markdown } from '../Markdown'
 import { ChipsInput } from '../ChipsInput'
-import { Button, Checkbox, Disclosure, IconButton, MenuButton, Segmented, Select, SuggestInput } from '../ui'
+import { Button, Checkbox, Disclosure, IconButton, MenuButton, Popover, Segmented, Select, SuggestInput } from '../ui'
 import { useSettings } from '../../lib/agents'
 import { HandoffPopover, ReworkPopover, StartPopover } from './Rework'
 import { TargetsLine } from '../ReleaseTargets'
@@ -23,6 +24,7 @@ import { AgentBadge, chipChat, TaskQuickAction, type BoardCtx } from './TaskCard
 import { Modal } from '../ui/Dialog'
 import { agentChip, chipStates } from '../../lib/agentChip'
 import { batchTargets } from '../../lib/taskBatch'
+import { taskProject } from '../../lib/taskProjects'
 import { PLAN_STATE, dur, sessionVisualState } from '../../lib/sessionState'
 import { runAction, useActionJob } from '../../lib/jobs'
 import { deliver } from '../../lib/outbox'
@@ -76,16 +78,21 @@ export function TaskPage({ task, ctx, openTracker }: { task: Task | undefined; c
       </div>
     )
   }
-  return <TaskBody key={task.id} task={task} ctx={ctx} openTracker={openTracker} />
+  // Перепривязка сохраняет местный id, но меняет документы и допустимые переходы статуса.
+  return <TaskBody key={JSON.stringify([task.id, task.source, task.externalId])} task={task} ctx={ctx} openTracker={openTracker} />
 }
 
 function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCtx; openTracker?: boolean }) {
   const titleId = useId()
+  const details = useRef<HTMLElement>(null)
   const now = useNow()
   const board = useStore(s => s.settings?.board)
   const trackerOn = useStore((s) => s.integrations.tasks)
   const connected = useStore((s) => s.conn === 'open')
-  const [panel, setPanel] = useState<'assign' | 'send' | 'link' | 'remove' | null>(null)
+  const [panel, setPanel] = useState<'assign' | 'send' | 'link' | 'remove' | 'edit' | 'launch' | null>(null)
+  const { card, loading, failure, retry } = useTrackerCard(task, trackerOn && !!task.externalId)
+  const materials = taskMaterials(task, card)
+  const resources = materials.docs.length + materials.attachments.length
   const [trackerOpen, setTrackerOpen] = useState(openTracker)
   const closePanel = () => {
     panelRef.current?.closest('.detail-page')?.querySelector<HTMLButtonElement>('.task-menu')?.focus()
@@ -108,6 +115,8 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
   const handoffRef = useRef<HTMLButtonElement>(null)
   const reworkOn = useFeature('rework')
   const gitRoot = useStore(s => reportGitRoot(task, session, s.workspaces))
+  const project = task.workspaceId ? ctx.workspaces.get(task.workspaceId) : undefined
+  const gitTargets = !task.workspaceId || taskProject(project) && project.isGit
   const hasReport = !!taskReports(task, session).current
   const reworkable = reworkOn && !!session && (!hasReport || task.status === 'done') && (session.status !== 'running' || task.status === 'review')
   const [pop, setPop] = useState<'start' | 'rework' | 'handoff' | null>(null)
@@ -152,6 +161,8 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
           </>
         )}
         <MenuButton className="task-menu" label="Ещё действия" icon={<Ellipsis />} align="right" items={[
+          { label: 'Изменить задачу', icon: <Pencil />, onSelect: () => setPanel('edit') },
+          { label: 'Параметры запуска', icon: <Settings2 />, onSelect: () => setPanel('launch') },
           { label: 'Назначить агенту…', icon: <UserPlus />, disabled: !!owner, onSelect: () => setPanel('assign') },
           ...(trackerUrl ? [
             { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
@@ -175,14 +186,19 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             {imported && (trackerOn && task.externalId ?
               <Button size="sm" className="task-status-trigger" onClick={() => setTrackerOpen((open) => !open)}
                 aria-haspopup="dialog" aria-label={`Изменить статус в трекере · ${task.externalStatus ?? 'Неизвестен'}`}>
-                Статус в трекере <strong>{task.externalStatus || 'Неизвестен'}</strong> <Pencil aria-hidden />
+                В трекере <strong>{task.externalStatus || 'Неизвестен'}</strong> <ChevronDown aria-hidden />
               </Button>
               : <span className="muted">Трекер не подключён{task.externalStatus && ` · Последний статус — ${task.externalStatus}`}</span>)}
-            {!imported && column}
+            {imported && <span className="muted">На доске</span>}{column}
+            {project && <span className="task-project-name ellipsis" data-tip={project.path}>{project.name}</span>}
             {task.hidden && <span className="chip">скрыта с доски</span>}
             <span className="muted" data-tip={`обновлено ${fullTime(task.updatedAt)}`}>
               {task.takenAt ? `в работе с ${relTime(task.takenAt, now)}` : `обновлено ${relTime(task.updatedAt, now)}`}
             </span>
+            <Button className="task-details-jump" size="sm" variant="ghost" onClick={() => {
+              details.current?.focus({ preventScroll: true })
+              details.current?.scrollIntoView({ block: 'start' })
+            }}>{resources ? `Материалы · ${resources}` : 'Сведения о задаче'}</Button>
           </div>
         </header>
 
@@ -201,87 +217,110 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             </div>}
           </div>
         )}
-        <div className="dp-body">
-          {trackerOpen && trackerOn && task.externalId && <TrackerStatus task={task} onClose={() => setTrackerOpen(false)} />}
-          <TaskReport task={task} session={session} rework={!attention} />
-          {owner && <Disclosure className="batch-plan drawer-more dp-fold" summary={<h3>Задачи координатора</h3>}>
-            {batchTargets(owner.session).map(target => {
-              const card = ctx.byId.get(target.taskId)
-              const project = target.workspaceId && ctx.workspaces.get(target.workspaceId)
-              return <div key={target.taskId}>
-                <button type="button" className="link" disabled={!card || card.id === task.id} onClick={() => ctx.onOpen(target.taskId)}>
-                  {target.externalId || target.taskId} {card?.title}
-                </button>
-                <span className="muted">{project && project.name} · {PLAN_STATE[target.state]}</span>
-              </div>
-            })}
-          </Disclosure>}
-          {task.hidden && (
-            <div className="drawer-note">
-              Задача скрыта с доски.
-              <button type="button" className="btn btn-sm" onClick={() => void patch({ hidden: false })}>Вернуть на доску</button>
-            </div>
-          )}
-          {task.snapshot && (task.snapshot.title !== task.title || task.snapshot.description !== task.description) && (
-            <div className="drawer-note" data-tip={task.snapshot.title}>
-              После взятия в работу задача изменилась в трекере (снимок от {fullTime(task.snapshot.at)}).
-            </div>
-          )}
-          {!session && !owner && <UnboundChat task={task} taskKey={key} />}
-          {panel && <div ref={panelRef} tabIndex={-1} onKeyDown={e => {
-            if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              e.stopPropagation()
-              closePanel()
-            }
-          }} role="group" aria-label={panel === 'remove' ? 'Подтверждение' : 'Передача задачи'}>
-            {panel === 'remove' && (
-              <div className="drawer-note drawer-confirm">
-                <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
-                <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={closePanel}>Отмена</button>
+        <div className="task-layout">
+          <div className="dp-body">
+            {trackerOpen && trackerOn && task.externalId && <TrackerStatus task={task} onClose={() => setTrackerOpen(false)} />}
+            <TaskReport task={task} session={session} rework={!attention} />
+            {owner && <Disclosure className="batch-plan drawer-more dp-fold" summary={<h3>Задачи координатора</h3>}>
+              {batchTargets(owner.session).map(target => {
+                const card = ctx.byId.get(target.taskId)
+                const project = target.workspaceId && ctx.workspaces.get(target.workspaceId)
+                return <div key={target.taskId}>
+                  <button type="button" className="link" disabled={!card || card.id === task.id} onClick={() => ctx.onOpen(target.taskId)}>
+                    {target.externalId || target.taskId} {card?.title}
+                  </button>
+                  <span className="muted">{project && project.name} · {PLAN_STATE[target.state]}</span>
+                </div>
+              })}
+            </Disclosure>}
+            {task.hidden && (
+              <div className="drawer-note">
+                Задача скрыта с доски.
+                <button type="button" className="btn btn-sm" onClick={() => void patch({ hidden: false })}>Вернуть на доску</button>
               </div>
             )}
-            {!owner && panel === 'assign' && <AssignForm task={task} onDone={closePanel} />}
-            {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={closePanel} />}
-          </div>}
-          <TaskDescription task={task} enabled={trackerOn && !!task.externalId} />
-          <Disclosure className="task-more" summary="Дополнительно">
-            {imported && <div className="task-local-column"><span>На доске</span>{column}</div>}
-            {session && <div className="row"><TaskAgent task={task} session={session} ctx={ctx} />
-              <span className="muted" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>
-            </div>}
-            {owner && <span className="chip">Координатор · {PLAN_STATE[owner.state]}</span>}
-            {!!task.worktrees?.length && <TaskWorktrees task={task} />}
-            {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
-            {(task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
-            <Disclosure className="drawer-more" summary="Ветки и запуск">
-              <WorkSummary task={task} />
-              <TargetsLine targets={task.targets} workspaceId={task.workspaceId} onChange={(targets) => void patch({ targets })} />
-              {!session && !owner && (
-                <div className="row">
-                  {!chatTarget && <>
-                    <Button ref={handoffRef} size="sm" disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}>Передать с уточнениями…</Button>
-                    <HandoffPopover task={task} anchor={handoffRef} open={pop === 'handoff'} onClose={() => setPop(null)} />
-                  </>}
-                  <button ref={startRef} type="button" className="btn btn-sm" disabled={blocked.length > 0} onClick={() => setPop('start')}><Play />Взять в работу в репозитории…</button>
-                  <StartPopover task={task} anchor={startRef} open={pop === 'start'} onClose={() => setPop(null)} />
+            {task.snapshot && (task.snapshot.title !== task.title || task.snapshot.description !== task.description) && (
+              <div className="drawer-note" data-tip={task.snapshot.title}>
+                После взятия в работу задача изменилась в трекере (снимок от {fullTime(task.snapshot.at)}).
+              </div>
+            )}
+            {!session && !owner && <UnboundChat task={task} taskKey={key} />}
+            {panel && <div ref={panelRef} tabIndex={-1} onKeyDown={e => {
+              if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                e.stopPropagation()
+                closePanel()
+              }
+            }} role="group" aria-label={panel === 'remove' ? 'Подтверждение' : panel === 'edit' ? 'Изменить задачу' : panel === 'launch' ? 'Параметры запуска' : 'Передача задачи'}>
+              {panel === 'remove' && (
+                <div className="drawer-note drawer-confirm">
+                  <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
+                  <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
+                  <button type="button" className="btn btn-sm btn-ghost" onClick={closePanel}>Отмена</button>
                 </div>
               )}
-            </Disclosure>
-            <Disclosure className="drawer-more" summary="Изменить задачу">
-              <TitleField id={titleId} task={task} />
-              {!imported && <DescriptionField task={task} />}
-              <div className="props">
-                <Prop label="Приоритет"><Select size="sm" label="Приоритет" value={task.priority ?? ''} onChange={(v) => void patch({ priority: (v || null) as Task['priority'] })}
-                  options={[{ value: '', label: 'Без приоритета' }, ...(['high', 'medium', 'low'] as const).map((p) => ({ value: p, label: PRIORITY[p] }))]} /></Prop>
-                <Prop label="Зависимости"><DepsField task={task} ctx={ctx} onChange={(deps) => void patch({ deps })} /></Prop>
-                <Prop label="Метки"><ChipsInput values={task.labels} label="метку" onChange={(labels) => void patch({ labels })} /></Prop>
-              </div>
-            </Disclosure>
-            <Subtasks task={task} ctx={ctx} />
+              {!owner && panel === 'assign' && <AssignForm task={task} onDone={closePanel} />}
+              {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={closePanel} />}
+              {panel === 'edit' && <section className="task-edit-panel dp-card">
+                <h2 className="dp-card-head">Изменить задачу <Button size="sm" onClick={closePanel}>Готово</Button></h2>
+                <label htmlFor={titleId}>Название</label>
+                <TitleField id={titleId} task={task} />
+                {!imported && <DescriptionField task={task} />}
+                <div className="props">
+                  <Prop label="Приоритет"><Select size="sm" label="Приоритет" value={task.priority ?? ''} onChange={(v) => void patch({ priority: (v || null) as Task['priority'] })}
+                    options={[{ value: '', label: 'Без приоритета' }, ...(['high', 'medium', 'low'] as const).map((p) => ({ value: p, label: PRIORITY[p] }))]} /></Prop>
+                  <Prop label="Зависимости"><DepsField task={task} ctx={ctx} onChange={(deps) => void patch({ deps })} /></Prop>
+                  <Prop label="Метки"><ChipsInput values={task.labels} label="метку" onChange={(labels) => void patch({ labels })} /></Prop>
+                </div>
+              </section>}
+              {panel === 'launch' && <section className="task-edit-panel dp-card">
+                <h2 className="dp-card-head">Параметры запуска <Button size="sm" onClick={closePanel}>Готово</Button></h2>
+                <WorkSummary task={task} />
+                {gitTargets && <TargetsLine targets={task.targets} workspaceId={task.workspaceId} onChange={(targets) => void patch({ targets })} />}
+                {!session && !owner && (
+                  <div className="row">
+                    {!chatTarget && <>
+                      <Button ref={handoffRef} size="sm" disabled={!connected || blocked.length > 0} onClick={() => setPop('handoff')}>Передать с уточнениями…</Button>
+                      <HandoffPopover task={task} anchor={handoffRef} open={pop === 'handoff'} onClose={() => setPop(null)} />
+                    </>}
+                    <button ref={startRef} type="button" className="btn btn-sm" disabled={blocked.length > 0} onClick={() => setPop('start')}><Play />Взять в работу в проекте…</button>
+                    <StartPopover task={task} anchor={startRef} open={pop === 'start'} onClose={() => setPop(null)} />
+                  </div>
+                )}
+              </section>}
+            </div>}
+            {(panel !== 'edit' || imported) && <TaskDescription task={task} card={card} loading={loading} />}
+            <Subtasks task={task} ctx={ctx} editing={panel === 'edit'} />
+            {!!task.worktrees?.length && <TaskWorktrees task={task} />}
+            {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
+            {gitTargets && (task.targets.length > 1 || !!task.publishTargets?.length) && <Ports task={task} />}
             <Activity task={task} sessions={ctx.sessions} />
-          </Disclosure>
+          </div>
+          <aside className="task-facts" aria-label="Сведения о задаче" tabIndex={-1} ref={details}>
+            <TaskMaterials task={task} data={materials} cwd={project?.path} trackerUrl={trackerUrl} />
+            {(failure || card?.linksStatus === 'unavailable') && <div className="task-source-error" role="status">
+              <span>{failure ? 'Не удалось обновить материалы.' : 'Не удалось загрузить связи.'}</span>
+              <button type="button" className="link" onClick={retry}>Повторить</button>
+              {failure && <details><summary>Подробности</summary>{failure}</details>}
+            </div>}
+            <section>
+              <h2>Сведения о задаче</h2>
+              <div className="props">
+                <Prop label="Исполнитель">
+                  {session ? <><span className="ellipsis" data-tip={session.title}>{ctx.agents.get(session.agent)?.label ?? session.agent}</span>
+                    <TaskAgent task={task} session={session} ctx={ctx} /></>
+                    : owner ? <span>Координатор · {PLAN_STATE[owner.state]}</span> : 'Не назначен'}
+                </Prop>
+                <Prop label="Приоритет">{task.priority ? PRIORITY[task.priority] : 'Не указан'}</Prop>
+                {task.branch && <Prop label="Ветка"><span className="mono">{task.branch}</span></Prop>}
+                {task.labels.length > 0 && <Prop label="Метки">{task.labels.join(', ')}</Prop>}
+                {task.deps.length > 0 && <Prop label="Зависимости">{task.deps.map(id =>
+                  <button key={id} type="button" className="link" disabled={!ctx.byId.has(id)} data-tip={ctx.byId.get(id)?.title} onClick={() => ctx.onOpen(id)}>{id}</button>)}</Prop>}
+                <Prop label="Создана">{fullTime(task.createdAt)}</Prop>
+              </div>
+            </section>
+            {materials.links.length > 0 && <TrackerLinks task={task} links={materials.links} />}
+          </aside>
         </div>
       </div>
     </div>
@@ -355,27 +394,14 @@ function BranchField({ task }: { task: Task }) {
   )
 }
 
-/** Local task description: rendered; a click turns it into the editor, leaving it saves. */
 function DescriptionField({ task }: { task: Task }) {
   const [v, setV] = useDraft(task.description, `task:${task.id}:description`)
-  const [edit, setEdit] = useState(v !== task.description) // an unsaved draft reopens in the editor (unfocused: no blur-save)
-  const [focus, setFocus] = useState(false)
-  return edit ? (
-    <textarea
-      className="textarea"
-      rows={8}
-      autoFocus={focus}
-      aria-label="Описание задачи (markdown)"
-      placeholder="Что сделать, критерии готовности, ссылки. Поддерживается markdown."
-      value={v}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={() => { setEdit(false); if (v !== task.description) void patchTask(task.id, { description: v }) }}
-    />
-  ) : (
-    <button type="button" className="md-preview drawer-desc drawer-desc-edit" onClick={() => { setEdit(true); setFocus(true) }} data-tip="Нажмите, чтобы изменить">
-      {v.trim() ? <Markdown text={v} /> : <span className="muted">Добавить описание…</span>}
-    </button>
-  )
+  return <label className="field">Описание
+    <textarea className="textarea" rows={8} aria-label="Описание задачи (markdown)" value={v}
+      placeholder="Что сделать, критерии готовности, ссылки. Поддерживается Markdown."
+      onChange={e => setV(e.target.value)}
+      onBlur={() => { if (v !== task.description) void patchTask(task.id, { description: v }) }} />
+  </label>
 }
 
 /**
@@ -390,7 +416,8 @@ function WorkSummary({ task }: { task: Task }) {
   const tasks = useStore((s) => s.tasks)
   const [open, setOpen] = useState(false)
   // Only the task's own repository is shown as its repository: a guess is not a choice.
-  const repo = workspaces.find((w) => w.id === task.workspaceId)
+  const repo = workspaces.find(w => taskProject(w) && w.id === task.workspaceId)
+  const branches = !task.workspaceId || repo?.isGit
   const key = taskKey(task, new Map(tasks.map((t) => [t.id, t])))
   const branch = task.branch ?? (settings?.git.branchTemplate || 'feature/{key}').replaceAll('{key}', key)
   const agent = agents.find((a) => a.id === defaultAgent)?.label ?? defaultAgent ?? ''
@@ -398,21 +425,21 @@ function WorkSummary({ task }: { task: Task }) {
   return (
     <div className="work-summary">
       <div className="work-line">
-        <span>{repo ? repo.name : <span className="muted">{task.worktrees?.length ? 'По рабочим деревьям' : 'Репозиторий выберет агент'}</span>}</span>
-        <span className="muted">·</span>
-        <span className="mono" data-tip={task.branch ? undefined : 'создастся при запуске'}>{branch}</span>
+        <span>{repo ? repo.name : <span className="muted">{task.workspaceId ? 'Проект недоступен' : task.worktrees?.length ? 'По рабочим деревьям' : 'Проект выберет агент'}</span>}</span>
+        {branches && <><span className="muted">·</span>
+          <span className="mono" data-tip={task.branch ? undefined : 'создастся при запуске'}>{branch}</span></>}
         {agent && <><span className="muted">·</span><span>{agent}</span></>}
-        <IconButton size="sm" label={open ? 'Скрыть поля' : 'Изменить репозиторий и ветку'} icon={<Pencil />} onClick={() => setOpen(!open)} aria-expanded={open} />
+        <IconButton size="sm" label={open ? 'Скрыть поля' : 'Изменить проект'} icon={<Pencil />} onClick={() => setOpen(!open)} aria-expanded={open} />
       </div>
       <div className="collapse" data-open={open}>
         <div>
           {open && (
             <div className="props work-fields">
-              <Prop label="Репозиторий">
-                <Select label="Репозиторий" value={task.workspaceId ?? ''} onChange={(v) => void patch({ workspaceId: v || null })}
-                  options={[{ value: '', label: 'Не выбран (агент решит)' }, ...workspaces.filter((w) => w.kind !== 'root' && w.kind !== 'folder').map((w) => ({ value: w.id, label: w.name, hint: task.suggestedWorkspace?.id === w.id ? (task.suggestedWorkspace.reason ?? 'возможно') : undefined }))]} />
+              <Prop label="Проект">
+                <Select label="Проект задачи" value={task.workspaceId ?? ''} onChange={(v) => void patch({ workspaceId: v || null })}
+                  options={[{ value: '', label: 'Не выбран (агент решит)' }, ...workspaces.filter(taskProject).map(w => ({ value: w.id, label: w.name, hint: task.suggestedWorkspace?.id === w.id ? (task.suggestedWorkspace.reason ?? 'возможно') : w.path }))]} />
               </Prop>
-              <Prop label="Ветка"><BranchField task={task} /></Prop>
+              {branches && <Prop label="Ветка"><BranchField task={task} /></Prop>}
             </div>
           )}
         </div>
@@ -446,21 +473,14 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
   const board = useStore(s => s.settings?.board)
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
-  const box = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const onDown = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false) }
-    document.addEventListener('mousedown', onDown)
-    return () => document.removeEventListener('mousedown', onDown)
-  }, [open])
+  const button = useRef<HTMLButtonElement>(null)
 
   const toggle = (id: string) => onChange(task.deps.includes(id) ? task.deps.filter((d) => d !== id) : [...task.deps, id])
   const needle = q.trim().toLowerCase()
   const options = [...ctx.byId.values()].filter((t) => t.id !== task.id && (!needle || `${t.id} ${t.title}`.toLowerCase().includes(needle)))
 
   return (
-    <div className="deps" ref={box}>
+    <div className="deps">
       <div className="chips">
         {task.deps.map((d) => {
           const dep = ctx.byId.get(d)
@@ -473,16 +493,12 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
             </span>
           )
         })}
-        <button type="button" className="chip" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button ref={button} type="button" className="chip" aria-label="Добавить зависимость" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}>
           <Plus aria-hidden />
-          добавить
+          Добавить
         </button>
       </div>
-      {open && (
-        <div
-          className="menu deps-menu"
-          onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setOpen(false) } }}
-        >
+      <Popover anchor={button} open={open} onClose={() => setOpen(false)} placement="bottom-end" label="Зависимости задачи" className="deps-menu">
           <input className="input" autoFocus placeholder="Поиск задачи" aria-label="Поиск задачи" value={q} onChange={(e) => setQ(e.target.value)} />
           <div className="deps-list">
             {options.map((t) => (
@@ -494,8 +510,7 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
             ))}
             {options.length === 0 && <p className="muted" style={{ padding: 8 }}>Нет задач</p>}
           </div>
-        </div>
-      )}
+      </Popover>
     </div>
   )
 }
@@ -592,11 +607,10 @@ function TaskReference({ task, code, title }: { task?: Task; code: string; title
   return href ? <a href={href} target="_blank" rel="noopener noreferrer">{text} <ExternalLink aria-hidden /></a> : <strong>{text}</strong>
 }
 
-function TaskDescription({ task, enabled }: { task: Task; enabled: boolean }) {
+function useTrackerCard(task: Task, enabled: boolean) {
   const [card, setCard] = useState<TrackerCard>()
   const [failure, setFailure] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const tasks = useStore(st => st.tasks)
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
@@ -613,31 +627,63 @@ function TaskDescription({ task, enabled }: { task: Task; enabled: boolean }) {
     })
     return () => controller.abort()
   }, [task.id, enabled, attempt])
-  const { docs, related, links } = taskMaterials(task, card)
+  return { card, failure, loading: enabled && !card && !failure, retry: () => setAttempt(n => n + 1) }
+}
+
+function TaskDescription({ task, card, loading }: { task: Task; card?: TrackerCard; loading: boolean }) {
   const trackerDescription = typeof card?.description === 'string' && card.description.trim()
   const description = trackerDescription || task.description?.trim()
   const fields = card?.fields && typeof card.fields === 'object' ? Object.entries(card.fields).filter(([, v]) => v != null && v !== '') : []
-  const loading = enabled && !card && !failure
-  return <section className="dp-card task-description">
-    <h3 className="dp-card-head">Описание{isImported(task) && description && <span className="muted">{trackerDescription ? 'Из трекера' : 'Сохранённая копия'}</span>}</h3>
-    {description ?
-      <div className="md-preview drawer-desc"><Markdown text={description} /></div>
-      : loading ? <Skeleton rows={2} label="Загрузка описания…" /> : <p className="muted">Описание недоступно.</p>}
-    {(docs.length > 0 || related.length > 0) && <section className="task-materials" aria-label="Материалы задачи">
-      <h4>Материалы <span className="num">{docs.length + related.length}</span></h4>
+  return <section className="task-description">
+    <h2><FileText aria-hidden />Описание{isImported(task) && description && <span>{trackerDescription ? 'Из трекера' : 'Сохранённая копия'}</span>}</h2>
+    <div className="task-document">
+      {description ? <Markdown text={description} />
+        : loading ? <Skeleton rows={2} label="Загрузка описания…" /> : <p className="muted">{isImported(task) ? 'Описание недоступно.' : 'Описание пока не добавлено.'}</p>}
+      {fields.length > 0 && <Disclosure summary="Данные из трекера">
+        <div className="props">{fields.map(([k, v]) =>
+          <Prop key={k} label={k}><span className="prop-text">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span></Prop>)}</div>
+      </Disclosure>}
+    </div>
+  </section>
+}
+
+function TaskMaterials({ task, data, cwd, trackerUrl }: {
+  task: Task; data: ReturnType<typeof taskMaterials>; cwd?: string; trackerUrl: string | null
+}) {
+  const tasks = useStore(st => st.tasks)
+  const { attachments, docs, related } = data
+  return <>
+    {attachments.length > 0 && <section className="task-materials" aria-label="Вложения">
+      <h2>Вложения <span className="num">{attachments.length}</span></h2>
+      {attachments.map(({ name, href }) => <div className="task-material" key={href ?? name}>
+        <Paperclip aria-hidden />
+        <div className="task-material-main">
+          {href ? <a href={href} target="_blank" rel="noreferrer noopener">{name} <ExternalLink aria-hidden /></a>
+            : <><strong>{name}</strong>{trackerUrl ? <a href={trackerUrl} target="_blank" rel="noreferrer noopener">Открыть задачу в трекере <ExternalLink aria-hidden /></a>
+              : <small>Адрес файла недоступен</small>}</>}
+        </div>
+      </div>)}
+    </section>}
+    {docs.length > 0 && <section className="task-materials" aria-label="Ссылки и документы">
+      <h2>Ссылки и документы <span className="num">{docs.length}</span></h2>
       {docs.map(doc => {
         const source = doc.ticket && doc.ticket !== task.externalId ? `Из задачи ${doc.ticket}`
           : doc.href ? (isImported(task) ? 'Ссылка из трекера' : 'Ссылка из задачи') : 'Файл проекта'
         return <div className="task-material" key={doc.href ?? doc.path}>
-          <FileText aria-hidden />
+          {doc.href ? <Link2 aria-hidden /> : <FileText aria-hidden />}
           <div className="task-material-main">
             {doc.href ? <a href={doc.href} target="_blank" rel="noreferrer noopener" data-tip={doc.path}>
               {doc.label} <ExternalLink aria-hidden />
-            </a> : <strong>{doc.label}</strong>}
-            <small>{source} · {doc.href ? doc.path : <code>{doc.path}</code>}</small>
+            </a> : cwd && !/(?:^|[\\/])\.\.(?:[\\/]|$)|^[\\/]/.test(doc.path)
+              ? <button className="link" type="button" onClick={() => void openChatFile(cwd, doc.path)}>{doc.label}</button>
+              : <strong>{doc.label}</strong>}
+            <small data-tip={doc.path} data-tip-trunc>{source} · {doc.href ? new URL(doc.href).hostname : doc.path}</small>
           </div>
         </div>
       })}
+    </section>}
+    {related.length > 0 && <section className="task-materials" aria-label="Связанные задачи">
+      <h2>Связанные задачи <span className="num">{related.length}</span></h2>
       {related.map(item => {
         const match = tasks.find(t => t.externalId === item.key)
         return <div key={item.key} className="task-material">
@@ -649,17 +695,7 @@ function TaskDescription({ task, enabled }: { task: Task; enabled: boolean }) {
         </div>
       })}
     </section>}
-    {(failure || card?.linksStatus === 'unavailable') && <div className="task-source-error" role="status">
-      <span>{failure ? 'Не удалось обновить материалы.' : 'Не удалось загрузить связи.'}</span>
-      <button type="button" className="link" onClick={() => setAttempt(n => n + 1)}>Повторить</button>
-      {failure && <details><summary>Подробности</summary>{failure}</details>}
-    </div>}
-    {links.length > 0 && <TrackerLinks task={task} links={links} />}
-    {fields.length > 0 && <Disclosure summary="Данные из трекера">
-      <div className="props">{fields.map(([k, v]) =>
-        <Prop key={k} label={k}><span className="prop-text">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span></Prop>)}</div>
-    </Disclosure>}
-  </section>
+  </>
 }
 
 /** «Связи» from the tracker: decomposition children first (with titles when they are on the board), then the rest. */
@@ -774,21 +810,23 @@ function Ports({ task }: { task: Task }) {
   )
 }
 
-function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
+function Subtasks({ task, ctx, editing }: { task: Task; ctx: BoardCtx; editing: boolean }) {
   const board = useStore(s => s.settings?.board)
-  const workspaces = useStore((s) => s.workspaces)
+  const workspaces = useStore((s) => s.workspaces).filter(taskProject)
   const kids = ctx.kids.get(task.id) ?? []
   const done = kids.filter((k) => k.status === 'done').length
   const [adding, setAdding] = useState(false)
   const [title, setTitle] = useState('')
-  const [repo, setRepo] = useState(task.workspaceId ?? '')
+  const [picked, setRepo] = useState<string>()
+  const repo = picked ?? task.workspaceId ?? ''
+  const missing = !!repo && !workspaces.some(w => w.id === repo)
 
   const actionKey = `create-subtask:${task.id}`
   const job = useActionJob(actionKey)
   const busy = !!job && !job.error
   const composing = useRef(false)
   const add = () => {
-    if (!title.trim() || composing.current) return
+    if (!title.trim() || composing.current || missing) return
     return runAction(actionKey, 'Создаём подзадачу', async () => {
       const t = await api<Task>('POST', '/tasks', { title: title.trim(), parentId: task.id, workspaceId: repo || undefined })
       setState((s) => ({ tasks: upsert(s.tasks, t) }))
@@ -797,15 +835,16 @@ function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
     }, { inline: true, confirmOutcome: true })
   }
 
+  if (!kids.length && !editing) return null
   return (
     <section className="dp-card">
       <h3 className="dp-card-head">
         Подзадачи
         {kids.length > 0 && <span className="muted num" style={{ fontWeight: 400 }}>{done}/{kids.length}</span>}
-        <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setAdding(!adding)} aria-expanded={adding}>
+        {editing && <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setAdding(!adding)} aria-expanded={adding}>
           <Plus />
           Добавить подзадачу
-        </button>
+        </button>}
       </h3>
       {kids.length > 0 && (
         <>
@@ -817,20 +856,20 @@ function Subtasks({ task, ctx }: { task: Task; ctx: BoardCtx }) {
               <button key={k.id} type="button" className="subtask" onClick={() => ctx.onOpen(k.id)}>
                 <span className="col-mark" data-s={k.status} aria-label={statusLabel(k.status, board)} />
                 <span className="mono muted">{k.id}</span>
-                <span className="ellipsis grow">{k.title}</span>
+                <span className="ellipsis grow" data-tip={k.title} data-tip-trunc>{k.title}</span>
                 {k.workspaceId && <span className="chip">{ctx.workspaces.get(k.workspaceId)?.name ?? k.workspaceId}</span>}
               </button>
             ))}
           </div>
         </>
       )}
-      {kids.length === 0 && !adding && <p className="field-hint">Одна подзадача на репозиторий, если спецификация затрагивает несколько сервисов.</p>}
-      {adding && (
+      {kids.length === 0 && !adding && <p className="field-hint">Для каждой подзадачи можно выбрать свой проект.</p>}
+      {editing && adding && (
         <form className="subtask-form" onSubmit={(e) => { e.preventDefault(); void add() }}>
           <input className="input" autoFocus placeholder="Название подзадачи" aria-label="Название подзадачи" value={title} readOnly={busy} onChange={(e) => setTitle(e.target.value)}
             onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} />
-          <Select label="Репозиторий подзадачи" value={repo} onChange={setRepo} placeholder="Репозиторий…" options={workspaces.map((w) => ({ value: w.id, label: w.name }))} />
-          <Button type="submit" size="sm" busy={busy} disabled={!title.trim() || !!job?.error}>{busy ? "Создаём…" : job?.error ? "Проверьте результат" : "Добавить"}</Button>
+          <Select label="Проект подзадачи" value={repo} onChange={setRepo} placeholder="Проект…" options={workspaces.map(w => ({ value: w.id, label: w.name, hint: w.path }))} />
+          <Button type="submit" size="sm" busy={busy} disabled={!title.trim() || missing || !!job?.error}>{busy ? "Создаём…" : job?.error ? "Проверьте результат" : "Добавить"}</Button>
         </form>
       )}
     </section>
@@ -870,16 +909,21 @@ function Activity({ task, sessions }: { task: Task; sessions: Map<string, Sessio
 
 function AssignForm({ task, onDone }: { task: Task; onDone: () => void }) {
   const agents = useStore((s) => s.agents)
-  const workspaces = useStore((s) => s.workspaces)
+  const workspaces = useStore((s) => s.workspaces).filter(taskProject)
   const enabled = agents.filter((a) => a.enabled)
   const [agent, setAgent] = useState(enabled[0]?.id ?? '')
   const [worktree, setWorktree] = useState<'new' | 'current'>('new')
-  const [repo, setRepo] = useState(task.workspaceId ?? workspaces[0]?.id ?? '')
+  const [picked, setRepo] = useState<string>()
+  const repo = picked ?? task.workspaceId ?? (workspaces.length === 1 ? workspaces[0].id : '')
+  const selected = workspaces.find(w => w.id === repo)
   const actionKey = `start:${task.id}`
   const job = useActionJob(actionKey)
   const busy = !!job && !job.error
   const submit = () => runAction(actionKey, 'Назначаем агента', async () => {
-    const s = await api<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, { agent, workspaceId: repo || undefined, worktree })
+    if (!selected) return
+    const s = await api<Session>('POST', `/tasks/${encodeURIComponent(task.id)}/assign`, {
+      agent, workspaceId: selected.id, worktree: selected.isGit ? worktree : 'current',
+    })
     setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
     onDone()
     openSession(s.id)
@@ -891,15 +935,15 @@ function AssignForm({ task, onDone }: { task: Task; onDone: () => void }) {
         <Select label="Агент" value={agent} onChange={setAgent} options={enabled.map((a) => ({ value: a.id, label: a.label }))} />
       </label>
       <label className="field">
-        <span>Репозиторий</span>
-        <Select label="Репозиторий" value={repo} onChange={setRepo} options={workspaces.map((w) => ({ value: w.id, label: w.name }))} />
+        <span>Проект</span>
+        <Select label="Проект" value={repo} onChange={setRepo} options={workspaces.map(w => ({ value: w.id, label: w.name, hint: w.path }))} />
       </label>
-      <div className="field">
+      {selected?.isGit && <div className="field">
         <span>Рабочая копия</span>
         <Segmented label="Рабочая копия" value={worktree} onChange={setWorktree} options={[{ value: 'new', label: 'Новая ветка' }, { value: 'current', label: 'Текущая' }]} />
-      </div>
+      </div>}
       <div className="row">
-        <Button variant="primary" busy={busy} disabled={!agent || !!job?.error} onClick={() => void submit()}>
+        <Button variant="primary" busy={busy} disabled={!agent || !selected || !!job?.error} onClick={() => void submit()}>
           {busy ? 'Назначаем…' : job?.error ? 'Проверьте результат' : 'Назначить'}
         </Button>
         <Button variant="ghost" disabled={busy} onClick={onDone}>Отмена</Button>

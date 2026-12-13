@@ -98,7 +98,7 @@ function canShare(plan, node, other) {
     plan.nodes.some((n) => n.kind === 'integration' && n.dependencies.includes(node.id) && n.dependencies.includes(other.id)));
 }
 
-export function validatePlan(nodes, workspaceExists) {
+export function validatePlan(nodes, workspaceExists, baselines) {
   if (!Array.isArray(nodes) || !nodes.length) fail(400, 'План должен содержать хотя бы один узел');
   if (nodes.length > 50 && !nodes.every(node => node?.taskId)) fail(400, 'Для плана свыше 50 узлов привяжите существующие карточки');
   const ids = new Set();
@@ -176,6 +176,12 @@ export function validatePlan(nodes, workspaceExists) {
     return false;
   };
   for (const node of cleaned) {
+    // Two changes to the same live directory need an explicit order, even for disjoint filenames.
+    if (baselines?.[node.workspaceId]?.kind === 'plain' && node.access === 'write' &&
+        cleaned.some(other => other !== node && other.workspaceId === node.workspaceId && other.access === 'write' &&
+          !dependsOn(node, other.id) && !dependsOn(other, node.id))) {
+      fail(409, 'Свяжите шаги записи в одну папку без Git через dependencies');
+    }
     if (node.checkpointPaths && (!node.writePaths ||
       node.dependencies.map((id) => byId.get(id)).filter((dep) => dep.workspaceId === node.workspaceId && dep.access === 'write').length !== 1)) {
       fail(400, 'checkpointPaths требует writePaths и одну зависимость записи из этого workspace');
@@ -314,7 +320,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
 
   return {
     submit(owner, input, baselines, targets, goalConditions = [], workScope) {
-      const nodes = validatePlan(input, allowedWorkspace);
+      const nodes = validatePlan(input, allowedWorkspace, baselines);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
       checkWorkScope(existing?.workScope ?? workScope, nodes);
@@ -336,7 +342,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
     revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding, workScope) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
-      const nodes = validatePlan(input, allowedWorkspace);
+      const nodes = validatePlan(input, allowedWorkspace, baselines);
       checkWorkScope(plan.workScope ?? workScope, nodes);
       const signature = JSON.stringify(nodes);
       if (retryMcp !== undefined) {

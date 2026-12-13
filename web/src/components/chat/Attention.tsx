@@ -11,7 +11,7 @@ import { mcpParts, obj, safeToolInput, safeToolText, shellCommand, toolKind } fr
 import { gotoMessage } from '../../lib/overview'
 import type { Message, PermissionOption } from '../../types'
 import { Markdown } from '../Markdown'
-import { Button, Disclosure } from '../ui'
+import { Button, Disclosure, Select } from '../ui'
 import { CopyTextButton } from './MessageActions'
 
 /** Settled per the server: permission.resolved / choice / answered (the server's word over this browser's memory). */
@@ -284,12 +284,11 @@ export function QuestionDock({ sessionId, questions, ref, compact }: { sessionId
       <CircleHelp aria-hidden /><span className="sr-only">Развернуть вопрос. </span>
       <span className="ellipsis">{questions.length === 1 ? (current.question?.parts?.[0]?.text || current.question?.text) : 'Открытые вопросы · ' + questions.length}</span><ChevronDown aria-hidden />
     </button> : <div ref={root}>
-      {questions.length > 1 && <label className="ask-dock-picker">
+      {questions.length > 1 && <div className="ask-dock-picker">
         <span>Открытые вопросы</span>
-        <select className="input" value={current.id} onChange={(event) => setSelected(event.currentTarget.value)}>
-          {questions.map((m) => <option key={m.id} value={m.id}>{(m.question?.parts?.[0]?.text || m.question?.text || '').split('\n')[0]}</option>)}
-        </select>
-      </label>}
+        <Select label="Открытые вопросы" value={current.id} onChange={setSelected} placement="top-start"
+          options={questions.map(m => ({ value: m.id, label: (m.question?.parts?.[0]?.text || m.question?.text || '').split('\n')[0] }))} />
+      </div>}
       <QuestionCard key={questionDraftKey(questionAddress(current))} m={current} compact={compact} collapse={() => fold(true)} />
     </div>}
   </section>

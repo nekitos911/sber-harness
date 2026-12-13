@@ -112,8 +112,8 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
   })
 
   const appAccess = (server: Connection, key: string) => <div className="connection-scope">
-    {pending.has(key) && <span>Сохраняется…</span>}
-    <Switch label={server.name + ': подключение к приложению'} checked={server.enabled} disabled={pending.has(key) || server.backendEditable === false}
+    <span>{pending.has(key) ? 'Сохраняется…' : 'Сервер'}</span>
+    <Switch label={'Сервер ' + server.name + ' для приложения'} checked={server.enabled} disabled={pending.has(key) || server.backendEditable === false}
       onChange={(v) => write(key, server, { backendEnabled: v })} />
   </div>
 
@@ -143,8 +143,8 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     const state = checking === role ? 'Проверяем…'
       : server?.enabled === false ? 'Сервер выключен'
       : absent ? 'Сервер не найден'
-      : !enabled ? (role === 'tasks' ? 'Импорт выключен' : 'Пулл-реквесты выключены')
       : !server ? servers ? 'Не выбрано' : errors.list ? 'Нет данных' : 'Загружаем…'
+      : result?.error && !result.checked ? 'Проверка не удалась'
       : !result?.checked ? 'Не проверено'
       : result.ok ? 'Доступен' : result.error ? 'Не отвечает' : 'Нет нужных инструментов'
     const verify = !!server && server.enabled
@@ -154,10 +154,13 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
         summary={<span className="connection-copy">
           <span className="integration-title"><Icon aria-hidden />{ROLE_LABEL[role]}</span>
           <span className="connection-state" role="status"
-            data-ready={enabled && verify && result?.checked && result.ok || undefined}
-            data-issue={absent || (verify && result?.checked && !result.ok) || undefined}
+            data-ready={checking !== role && verify && result?.checked && result.ok || undefined}
+            data-issue={checking !== role && (absent || (verify && (result?.checked || !!result?.error) && !result.ok)) || undefined}
             data-tip={result?.checkedAt ? 'Проверено ' + new Date(result.checkedAt).toLocaleString() : undefined}>{state}</span>
-          <span className="integration-source">{source ? <>Источник · <code>{source}</code></> : 'Выберите источник'}</span>
+          <span className="integration-source">
+            {source ? <code>{source}</code> : 'Выберите источник'}
+            {!enabled && (role === 'tasks' ? ' · Импорт выключен' : ' · Пулл-реквесты выключены')}
+          </span>
         </span>}
         actions={<div className="connection-scopes">
           {verify && <Button size="sm" icon={<RefreshCw />} busy={checking === role} disabled={checking !== null} aria-label={'Проверить ' + ROLE_LABEL[role]} onClick={() => void recheck(role)}>Проверить</Button>}

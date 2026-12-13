@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
 import { api, qs } from '../../api'
 import { getState, openDialog, openTab, showPanel, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
@@ -513,7 +513,6 @@ function FileGroup({ label, files, total, stats, groupedByFolder, cwd, staged = 
 
 const ICONS: [RegExp, typeof File][] = [[/\.(tsx?|jsx?|java|kt|py|go|rs|cs|sql|sh|ps1)$/i, FileCode], [/\.(json|ya?ml|toml|xml)$/i, FileJson], [/\.(md|txt|adoc)$/i, FileText]]
 const iconOf = (path: string) => ICONS.find(([re]) => re.test(path))?.[1] ?? File
-const stop = (fn: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn() }
 
 /** A changed file: type icon, name strong + dir muted, +N −M, the coloured status letter; a click opens its diff. */
 function ChangeName({ name }: { name: string }) {
@@ -538,7 +537,8 @@ function ChangeRow({ cwd, f, staged = false, stageOn = false, blocked = false, s
   const { dir, name } = splitPath(f.path)
   const Icon = iconOf(f.path)
   const [menu, setMenu] = useState(false)
-  const row = useRef<HTMLDivElement>(null)
+  const menuAnchor = useRef<HTMLButtonElement>(null)
+  const openMenu = (anchor: HTMLButtonElement | null) => { menuAnchor.current = anchor; setMenu(true) }
   const canOpen = useFeature('open-file')
   const sep = cwd.includes('\\') ? '\\' : '/'
   const abs = `${cwd.replace(/[\\/]+$/, '')}${sep}${f.path.replace(/[\\/]/g, sep)}`
@@ -561,25 +561,24 @@ function ChangeRow({ cwd, f, staged = false, stageOn = false, blocked = false, s
   }
   return (
     <li className="change">
-      <div ref={row} className="change-row" data-file-state={f.status} role="button" tabIndex={0} aria-label={`Показать изменения: ${f.path}`} data-tip={`${f.path}: ${STATUS_LABEL[f.status]}`}
-        onClick={show} onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); show() }
-          if (isMenuKey(e)) { e.preventDefault(); setMenu(true) }
-        }}>
-        <Icon className="change-icon" aria-hidden />
-        <ChangeName name={name} />
-        {showDir && dir && <span className="change-dir" data-deep={dir.split('/').length > 2 || undefined}>
-          {dir.includes('/') ? <><span>{dir.slice(0, dir.indexOf('/') + 1)}</span><bdi>{dir.slice(dir.indexOf('/') + 1)}</bdi></> : <bdi>{dir}</bdi>}
-        </span>}
+      <div className="change-row" data-file-state={f.status}
+        onClick={show} onContextMenu={(e) => { e.preventDefault(); openMenu(e.currentTarget.querySelector('button')) }}>
+        <button type="button" className="change-open" aria-label={`Показать изменения: ${f.path}`} aria-description={STATUS_LABEL[f.status]} data-tip={`${f.path}: ${STATUS_LABEL[f.status]}`}
+          onKeyDown={(e) => { if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) } }}>
+          <Icon className="change-icon" aria-hidden />
+          <ChangeName name={name} />
+          {showDir && dir && <span className="change-dir" data-deep={dir.split('/').length > 2 || undefined}>
+            {dir.includes('/') ? <><span>{dir.slice(0, dir.indexOf('/') + 1)}</span><bdi>{dir.slice(dir.indexOf('/') + 1)}</bdi></> : <bdi>{dir}</bdi>}
+          </span>}
+        </button>
         <span className="change-actions">
-          <button type="button" className="icon-btn icon-btn-sm" aria-haspopup="menu" aria-expanded={menu} aria-label={`Действия с файлом ${f.path}`} data-tip="Действия с файлом" onClick={stop(() => setMenu(true))}><Ellipsis /></button>
+          <button type="button" className="icon-btn icon-btn-sm" aria-haspopup="menu" aria-expanded={menu} aria-label={`Действия с файлом ${f.path}`} data-tip="Действия с файлом"
+            onClick={e => { e.stopPropagation(); openMenu(e.currentTarget) }}><Ellipsis /></button>
         </span>
         <LineCounts added={f.added} removed={f.removed} />
         <span className="gs" data-s={f.status} aria-label={STATUS_LABEL[f.status]}>{gsLetter(f.status)}</span>
       </div>
-      <Menu anchor={row} open={menu} onClose={() => setMenu(false)} items={items} label={`Файл ${name}`} placement="bottom-end" />
+      <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)} items={items} label={`Файл ${name}`} placement="bottom-end" />
     </li>
   )
 }

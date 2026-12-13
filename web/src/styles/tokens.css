@@ -37,7 +37,7 @@
   --lamp-run: #f0a33a;    /* working */
   --lamp-wait: #6aa7f5;   /* waiting for input */
   --lamp-done: #4fbf78;
-  --lamp-fail: #ef6060;
+  --lamp-fail: #fa7272;
   --lamp-off: #6e6e6e;
   --lamp-ask: #b18cff;    /* waiting for the person's answer */
   --lamp-stall: #ff7a3d;  /* running but silent */
@@ -151,10 +151,10 @@
   --active: var(--signal-soft);
   --active-ink: var(--signal);
 
-  --lamp-run: #9a5a00;    /* amber dark enough for text: 5.5:1 */
+  --lamp-run: #854e00;
   --lamp-wait: #2a64c0;
   --lamp-done: #1b7a40;   /* 5.3:1 */
-  --lamp-fail: #d33b3b;
+  --lamp-fail: #bb3038;
   --lamp-off: #8f8f8f;
   --lamp-ask: #7a4fe0;
   --lamp-stall: #c2470f;  /* 5.0:1 */

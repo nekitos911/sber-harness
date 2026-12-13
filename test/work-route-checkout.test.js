@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
 import { createStore } from '../server/store.js';
 import { createWorkRouting } from '../server/work-routing.js';
+import { plainFolderEvidence } from '../server/plain-folder-evidence.js';
 import { createOrchestration } from '../server/orchestration.js';
 import { turnWorkBrief, TURN_BRIEF_BYTES } from '../server/work-brief.js';
-import { tmpDir, rmrf, makeRepo, gitIn } from './helpers.js';
+import { tmpDir, rmrf, makeRepo, gitIn, startTestServer } from './helpers.js';
 
 function fixture(t) {
   const dir = tmpDir();
@@ -51,6 +53,92 @@ test('root questions, local edits and multi-repo delegation keep separate admiss
   assert.equal(both.routing.executionMode, 'team');
   assert.equal(both.routing.strategy, 'delegate');
   assert.equal(h.sent.length, 3);
+});
+
+test('a registered plain project keeps its physical binding across restart and refuses a replacement folder', async t => {
+  const h = fixture(t);
+  const dir = path.join(h.root.path, 'manual');
+  fs.mkdirSync(dir);
+  const ws = { id: 'w_manual', name: 'manual', path: dir, isGit: false };
+  h.store.db.workspaces.push(ws, { ...ws, id: 'w_transient', kind: 'folder' });
+  const router = h.router();
+  const { session, routing } = await router.open(h.root, 'Обнови документацию', {}, { workspaceIds: [ws.id] }, h.add('plain-lead'));
+  assert.equal(routing.state, 'ready');
+  assert.ok(router.writerApproval(session, ws.id));
+  assert.equal(router.writerApproval(session, 'w_transient'), null);
+  assert.equal(fs.existsSync(path.join(dir, '.git')), false);
+  session.turnCount = 1;
+  h.restart();
+  const resume = text => h.router().open(h.root, text, {}, { workRunId: routing.id });
+  assert.equal((await resume('Продолжи работу')).session.id, session.id);
+  fs.renameSync(dir, dir + '-original');
+  fs.mkdirSync(dir);
+  await assert.rejects(resume('Продолжи исправление'), { status: 409 });
+  assert.equal(h.sent.length, 2);
+});
+
+test('resume verifies the last linked plain snapshot without declaring the first author stale', async t => {
+  const h = fixture(t);
+  const cwd = path.join(h.root.path, 'manual');
+  fs.mkdirSync(cwd);
+  const ws = { id: 'w_manual', name: 'manual', path: cwd, isGit: false };
+  h.store.db.workspaces.push(ws);
+  const router = h.router();
+  const { session, routing } = await router.open(h.root, 'Обнови документацию', {}, { workspaceIds: [ws.id] }, h.add('lead'));
+  session.turnCount = 1;
+  const file = path.join(cwd, 'doc.md');
+  const snapshot = async () => ({ cwd, ...await plainFolderEvidence(ws, cwd) });
+  const before = await snapshot();
+  fs.writeFileSync(file, 'One');
+  const first = await snapshot();
+  fs.writeFileSync(file, 'Two');
+  const second = await snapshot();
+  const writer = (id, dependencies, plainBaseline, candidate) => ({
+    id, workspaceId: ws.id, access: 'write', state: 'accepted', acceptance: [id], dependencies,
+    plainBaseline, evidence: { candidates: [candidate] },
+  });
+  h.store.db.orchestrationPlans = { docs: { id: 'docs', owner: session.id, revision: 1,
+    baselines: h.store.db.workRuns[routing.id].workspaceBindings,
+    nodes: [writer('one', [], before, first), writer('two', ['one'], first, second)] } };
+  const resume = async text => {
+    await router.open(h.root, text, {}, { workRunId: routing.id });
+    return router.inspect(routing.id).reconciliation.invalidated;
+  };
+  assert.deepEqual(await resume('Продолжи работу'), []);
+  h.store.db.prefs = { checksByWorkspace: { [ws.id]: 'node -v' } };
+  assert.deepEqual(await resume('Сверь актуальность проверок'), ['one', 'two']);
+  h.store.db.prefs = {};
+  fs.writeFileSync(file, 'Drift');
+  assert.deepEqual(await resume('Ещё раз сверь результат'), ['one', 'two']);
+});
+
+test('Home accepts a mixed group of Git and plain project cards, never a transient chat folder', async t => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'git'));
+  const dir = path.join(root, 'plain');
+  fs.mkdirSync(dir);
+  const h = await startTestServer({ workspaces: { root, repos: [repo, dir] } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const projects = (await h.api('GET', '/api/state')).body.workspaces.filter(w => !w.kind);
+  assert.equal(projects.length, 2);
+  const taskIds = [];
+  for (const ws of projects) {
+    const task = await h.api('POST', '/api/tasks', { title: 'Проверить ' + ws.name, workspaceId: ws.id });
+    assert.equal(task.status, 200);
+    taskIds.push(task.body.id);
+  }
+  const send = extra => h.api('POST', '/api/handoff', { input: 'Выполни обе задачи', taskIds, ...extra });
+  const result = await send({});
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.routing.executionMode, 'team');
+  assert.deepEqual(result.body.routing.workspaceIds, projects.map(w => w.id));
+  assert.equal((await send({ workspaceId: projects[0].id })).status, 409);
+  const temp = path.join(root, 'temp');
+  fs.mkdirSync(temp);
+  const ws = (await h.api('POST', '/api/workspaces', { path: temp, kind: 'folder' })).body;
+  const blocked = await h.api('POST', '/api/handoff', { input: 'Проверь папку', workspaceIds: [ws.id] });
+  assert.equal(blocked.body.routing.state, 'selection_required');
+  assert.equal(fs.existsSync(path.join(dir, '.git')), false);
 });
 
 test('restart keeps solo steps and rejects a different checkout even under an exact run ID', async t => {

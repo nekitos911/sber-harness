@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import * as git from './git.js';
 import { canRequestMcp, mcpSessionRole, routedCoordinator } from './launchers.js';
 import { candidateEvidence } from './orchestration-evidence.js';
+import { isPlainProject, plainFolderEvidence } from './plain-folder-evidence.js';
+import { isWorkProject } from './work-routing.js';
 import { nativeWork } from './native-workflow.js';
 import { executionPolicy } from './orchestration-policy.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
@@ -33,7 +35,9 @@ export function createContextInspection({
     const related = candidates.filter((session) => !session.virtual && (!caller || !session.blindReview) &&
       (session.id === caller?.id || (task && session.taskId === task.id))).slice(-12);
     const treeInfo = await Promise.all(entries.map(async (tree) => {
-      const snapshot = await candidateEvidence(tree.path, gitCfg().excludeFromCommit).catch(() => null);
+      const project = findWs(tree.workspaceId);
+      const snapshot = await (isPlainProject(project) ? plainFolderEvidence(project, tree.path, config.git?.excludeFromCommit)
+        : candidateEvidence(tree.path, gitCfg().excludeFromCommit)).catch(() => null);
       const owners = candidates.filter((session) => !session.archived && (!caller || !session.blindReview) &&
         (isActive(session) || sessions.cliLive?.(session.id)) &&
         (session.worktreePath || session.cwd) && samePath(session.worktreePath || session.cwd, tree.path)).map((session) => session.id);
@@ -58,7 +62,7 @@ export function createContextInspection({
     if (known_fact !== undefined && !/^[a-f0-9]{64}$/.test(known_fact)) fail(400, 'Неверная версия сведений о MCP');
     if (mcp_query?.length > 96) fail(400, 'Запрос MCP не должен превышать 96 символов');
     const workspace = workspace_id && findWs(workspace_id);
-    if (workspace_id && (!workspace?.isGit || ['folder', 'root'].includes(workspace.kind))) fail(404, 'Репозиторий не найден');
+    if (workspace_id && !isWorkProject(workspace)) fail(404, 'Проект не найден');
     const member = teamMembership(caller);
     if (caller.plan && !member) fail(403, 'Попытка больше не входит в план');
     const routeScope = caller.workRoute?.workspaceIds ?? [];
@@ -173,7 +177,7 @@ export function createContextInspection({
       // Use the ordinary prospective-worker policy, including workspace-specific writer approval.
       for (const target of workspace_id ? [workspace_id] : targets) {
         const ws = findWs(target);
-        if (!ws?.isGit || ['folder', 'root'].includes(ws.kind) || routedCoordinator(caller) && !routing?.writerApproval(caller, target)) continue;
+        if (!isWorkProject(ws) || routedCoordinator(caller) && !routing?.writerApproval(caller, target)) continue;
         const preview = inspectFacilities(caller, { workspace_id: target, role: 'worker', mcp_query });
         const servers = preview.mcp.filter(row => row.permitted).map(row => row.name);
         if (servers.length) {

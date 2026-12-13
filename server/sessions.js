@@ -40,7 +40,7 @@ import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
 import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
-import { autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
+import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
 import { recordGitWrite } from './commit-scope.js';
@@ -773,6 +773,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const cfg = documentationOnly(s) || s.readOnly ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
     const { model, required, candidates, choices } = selection ?? modelSelection(s, cfg);
     const fence = workspaceFenced(s);
+    const { plainRootId, workspaceId, cwd } = s;
     const parent = s.parentId && find(s.parentId);
     const ownerApproval = parent && (parent.delegatedApprovalMode ?? parent.approvalMode) || s.approvalMode;
     const ownApproval = s.approvalMode;
@@ -787,6 +788,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
       autonomy: () => autonomy(find(s.id) ?? s),
       workspaceToolAllowed: (name) => hooks.workspaceToolAllowed?.(find(s.id), name) === true,
+      ...(fence && plainRootId && { assertPlainRead: async input => {
+        const ws = db.workspaces.find(w => w.id === workspaceId);
+        await assertPlainAccess(ws, cwd, plainRootId, input, config.git?.excludeFromCommit);
+        const current = find(s.id);
+        if (!current || current.archived || current.plainRootId !== plainRootId || current.workspaceId !== workspaceId ||
+            current.cwd !== cwd || !db.workspaces.includes(ws)) fail(403, 'Область чтения изменилась');
+      } }),
       nativeHookScope: cfg.launcher === 'gigacode' && nativeHookScope(s),
       agentCfg: { ...cfg, model: null },
       acpModel: cfg.launcher === 'gigacode' ? null : model,
@@ -3176,6 +3184,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const documentation = (!s.externalSessionId || s.sddProcedurePending) && documentationOnly(s) && !r.compressing && !r.recoveringAcp ? s.workflow : null;
       const cmd = !documentationOnly(s) && !s.sddParticipant && !r.compressing && agentCfg.expandCommands !== false
         ? launcher.expandCommand?.(prompt, { cwd: s.cwd, agentCfg }) ?? null : null;
+      const area = !r.compressing && !r.recoveringAcp && !cmd && !prompt.startsWith('/') &&
+        items.some(item => item.from === 'user') ? hooks.workAreaUpdate?.(s) : null;
       if (documentation) {
         const resource = documentation.documentFormat === 'markdown' ? null : readSddWorkflow(discoverSddWorkflows({
           cwd: documentation.changeDirectory ?? s.cwd, agentCfg, projectDirs: db.workspaces.filter((w) => !w.kind).map((w) => w.path),
@@ -3201,6 +3211,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const peers = hooks.peerContext?.(s);
         if (peers) prompt += '\n\n' + peers;
       }
+      // New chats already receive the project preference in their preamble.
+      if (area && (documentation || s.externalSessionId && !attachContract)) prompt += '\n\n[harness] ' + area.text;
       if (!cmd && !documentation && !documentationOnly(s) && !s.sddParticipant && !s.workflowVerifier && !s.blindReview &&
           !r.compressing && !r.recoveringAcp && items.some(item => item.from === 'user' && item.text?.includes('$'))) {
         const selected = selectedSkills(items, { cwd: s.cwd, agentCfg, projectDirs: [s.worktreePath || s.cwd] });
@@ -3298,6 +3310,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!(agentCfg.transport === 'acp' && s.warm)) await spawnSlot(s.agent, r, s); // a warm ACP process starts nothing
       if (!r.stopRequested && !closed && s.sddImplementationOwner && !s.sddImplementationStarted) await hooks.beforeProviderStart?.(s);
       const confirmContext = () => {
+        area?.confirm();
         methodContext?.confirm?.();
         if (documentation && s.sddProcedurePending) {
           delete s.sddProcedurePending;

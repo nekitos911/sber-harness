@@ -15,6 +15,8 @@ import { runCheck, suggestCheck } from './checks.js';
 import { locate } from './runner.js';
 import { assertGoalResults, coverPlan, explicitGoalConditions, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
+import { assertPlainPaths, isPlainProject, plainChangedPaths, plainFolderEvidence, plainFolderIdentity, verifyPlainResult } from './plain-folder-evidence.js';
+import { samePath } from './workspace-paths.js';
 import { assertTransferablePaths } from './work-integration.js';
 import { checkWorkScope, prepareWorkScope } from './orchestration-plan.js';
 import { workControlIntent } from './workflow-intent.js';
@@ -80,6 +82,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   };
   const planProof = (plan) => plan?.id ? { id: plan.id, revision: plan.revision } : undefined;
   const compatibilityCommand = (workspaceId) => config.checks?.compatibility?.[workspaceId];
+  const checkPlainPaths = (root, paths) => assertPlainPaths(paths.map(file =>
+    path.relative(root, path.resolve(root, file)).split(path.sep).join('/')), config.git?.excludeFromCommit);
+  function checkPlainObservation(root, input) {
+    for (const [key, value] of Object.entries(input ?? {})) {
+      if (/^(?:path|file|file_path|filepath|filename|cwd|directory|paths|absolute_path|relative_path|dir_path|workspace_path)$/i.test(key)) {
+        checkPlainPaths(root, [value].flat().filter(item => typeof item === 'string' && !/^https?:\/\//i.test(item)));
+      } else if (value && typeof value === 'object') checkPlainObservation(root, value);
+    }
+  }
   const compatibilityTrees = (trees) => sha(JSON.stringify(trees.map(({ workspaceId, cwd, head, fingerprint }) =>
     JSON.stringify([workspaceId, cwd, head, fingerprint])).sort()));
   async function contractFiles(comparisons, trees) {
@@ -87,6 +98,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const pair = await Promise.all([left, right].map(async (side) => {
         const matches = trees.filter((tree) => tree.workspaceId === side.workspaceId);
         if (matches.length !== 1) fail(409, 'Нужен один итоговый снимок для ' + side.workspaceId);
+        if (matches[0].kind === 'plain') checkPlainPaths(matches[0].cwd, [side.path]);
         assertTransferablePaths([side.path], config.git?.excludeFromCommit ?? []);
         const { abs, real } = resolveInside(matches[0].cwd, side.path);
         if (path.relative(abs, real)) fail(409, 'Файл контракта должен находиться в своём итоговом дереве');
@@ -108,6 +120,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     }));
   }
   function specificationOnly(verification, input) {
+    if (verification.candidate?.kind === 'plain') checkPlainObservation(verification.candidate.cwd, input);
     if (isOpenSpecValidate(input?.command)) return true;
     if (!verification.candidate?.cwd) return false;
     const filename = input?.path ?? input?.absolute_path ?? input?.file_path ?? input?.filePath;
@@ -158,7 +171,37 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     if (!nativeWork(s)) fail(403, 'Нужен нативный workflow Harness');
     return v(s) ?? blank();
   };
-  const snapshot = (cwd) => candidateEvidence(cwd, config.git?.excludeFromCommit).catch(() => null);
+  const gitSnapshot = (cwd) => candidateEvidence(cwd, config.git?.excludeFromCommit).catch(() => null);
+  function plainWorkspace(s) {
+    const ws = workspaces().find(item => item.id === s.workspaceId);
+    if (isPlainProject(ws)) {
+      if (!s.cwd || !path.isAbsolute(s.cwd) || !samePath(s.cwd, ws.path)) fail(409, 'Папка чата не совпадает с зарегистрированным проектом');
+      return ws;
+    }
+    if (s.plainRootId || s.plan?.plainRootId || v(s)?.baseline?.kind === 'plain') fail(409, 'Регистрация проекта без Git изменилась');
+    if (ws?.isGit === false) fail(403, 'Для управляемой работы выберите зарегистрированный проект');
+    return null;
+  }
+  async function snapshot(s, files = false) {
+    const record = v(s);
+    try {
+      const ws = plainWorkspace(s);
+      if (!ws) return gitSnapshot(s.cwd);
+      if (s.writerRoot && !samePath(s.writerRoot, ws.path)) fail(409, 'Папка исполнителя не совпадает с проектом');
+      const result = await plainFolderEvidence(ws, s.cwd, config.git?.excludeFromCommit, { files, lines: files });
+      const expected = [s.plainRootId, s.plan?.plainRootId, s.plan?.baseline?.rootId, record?.baseline?.rootId];
+      if (expected.some(id => id && id !== result.rootId)) fail(409, 'Физический корень проекта без Git изменился');
+      return result;
+    } catch (error) {
+      if (record?.verification && v(s) === record) {
+        publish(s, { ...record, phase: 'blocked', reason: error.message, verification: null, review: null, carried: null });
+      }
+      throw error;
+    }
+  }
+  // Only the private baseline needs the per-file hashes.
+  const proofOf = candidate => candidate?.kind === 'plain'
+    ? { kind: 'plain', head: null, rootId: candidate.rootId, fingerprint: candidate.fingerprint } : candidate;
   const pendingFiles = async (root) => (await gitStatus(root, config.git?.excludeFromCommit)).files.filter((item) => !item.service);
   // Keep only digests for existing edits. An unprovable match must not hide a changed file.
   async function pendingVersion(root, file) {
@@ -173,10 +216,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     if (record.verification?.checking || record.verification?.verifier) fail(409, 'Финальная проверка уже выполняется');
     const root = record.method.guidance.scope.root;
     const sameTree = candidate.fingerprint === record.baseline?.fingerprint;
-    const before = new Map((sameTree ? [] : record.pendingVersions ?? []).map(([name, version, lines]) => [name, { version, lines }]));
+    const plain = candidate.kind === 'plain';
+    if (plain && !sameTree && (s.readOnly || s.plan?.access === 'read' || s.approvalMode === 'plan')) {
+      fail(409, 'Снимок папки изменился во время работы на чтение');
+    }
+    const before = new Map((sameTree || plain ? [] : record.pendingVersions ?? []).map(([name, version, lines]) => [name, { version, lines }]));
     const files = [];
     let priorLines = 0;
-    for (const file of sameTree ? [] : await pendingFiles(root)) {
+    for (const file of sameTree || plain ? [] : await pendingFiles(root)) {
       const prior = before.get(file.path);
       before.delete(file.path);
       if (prior?.version && prior.version === await pendingVersion(root, file)) continue;
@@ -185,14 +232,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       files.push(file);
     }
     const paths = [...before.keys()];
-    const moved = record.baseline?.head && record.baseline.head !== candidate.head;
+    const moved = !plain && record.baseline?.head && record.baseline.head !== candidate.head;
     const renamed = files.some((file) => file.status === 'R');
     if (moved || renamed) {
       const { stdout } = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z',
         record.baseline?.head ?? candidate.head, ...(renamed ? [] : [candidate.head]), '--']);
       paths.push(...stdout.split('\0').filter((file) => file && !isService(file, config.git?.excludeFromCommit)));
     }
-    const changes = await lineStats(root, { files });
+    // Unversioned files have no HEAD. Count both full versions as a conservative upper bound.
+    if (plain) for (const name of plainChangedPaths(record.baseline, candidate)) {
+      if (Object.hasOwn(record.baseline.files, name)) priorLines += record.baseline.lines?.[name] ?? Infinity;
+      files.push({ path: name, status: Object.hasOwn(candidate.files, name) ? '?' : 'D',
+        added: candidate.lines[name] ?? null, removed: 0 });
+    }
+    const changes = plain ? { files } : await lineStats(root, { files });
     // Both numstats must share a base. The estimate alone cannot waive a review after a rename, commit or revert.
     const known = sameTree || files.length > 0 && !moved && !renamed && !before.size;
     const mode = record.method.guidance.mode;
@@ -238,17 +291,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
 
   const successfulTools = (s, after = 0) => sessions.messages(s.id).filter((m) =>
     m.kind === 'tool' && m.at >= after && m.tool?.status === 'ok' && typeof m.tool.output === 'string' && m.tool.output.trim());
-  const projects = () => workspaces().filter((w) => w.isGit && !w.kind);
+  const projects = () => workspaces().filter(w => !w.kind && (w.isGit || isPlainProject(w)));
   function workAreaFor(s, selected = []) {
-    const areas = store.db.prefs?.workAreaByWorkspace;
-    if (!areas || !s || s.virtual || s.blindReview || s.workflowVerifier || s.role === 'reviewer') return [];
+    const { workAreaDefault, workAreaByWorkspace: areas } = store.db.prefs ?? {};
+    if ((!areas && !workAreaDefault) || !s || s.virtual || s.blindReview || s.workflowVerifier || s.role === 'reviewer') return [];
     const ids = new Set([s.workspaceId]);
     if (!s.parentId && !s.plan) {
       if (s.taskId) ids.add(taskFor(s)?.workspaceId);
       for (const id of [...(s.workRoute?.workspaceIds ?? []), ...(v(s)?.workspaceIds ?? []), ...selected]) ids.add(id);
     }
-    return workspaces().filter(w => !w.kind && ids.has(w.id) && areas[w.id]?.trim())
-      .map(w => ({ workspaceId: w.id, name: w.name, workArea: areas[w.id] }));
+    return workspaces().flatMap(w => {
+      if (w.kind || !ids.has(w.id)) return [];
+      const workArea = areas?.[w.id] === undefined ? workAreaDefault : areas[w.id];
+      return workArea?.trim() ? [{ workspaceId: w.id, name: w.name, workArea }] : [];
+    });
   }
   const offerMethod = createWorkflowSkillDelivery({ lookup: v,
     publish: (s, record) => {
@@ -417,6 +473,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (relative === undefined) continue;
       scoped = true;
       const checked = resolveInside(actual, relative);
+      for (const project of registered) if (isPlainProject(project) && inside(path.relative(project.path, checked.abs))) {
+        checkPlainPaths(project.path, [checked.abs, checked.real]);
+      }
       if (forbidden(checked.real) || (!directory && !textFile.test(checked.real))) fail(400, 'Нужен безопасный текстовый источник СА или SDD');
       const stat = await fs.stat(checked.real).catch(() => null);
       if (directory ? stat?.isDirectory() : stat?.isFile()) found.set(checked.real, { ...checked, relative, stat });
@@ -640,7 +699,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           (!!checked?.passed && !treeProof(checked.candidate, checked.trees));
         if (!drift) drift = !await unchanged(s, previous).then(() => true, () => false);
         if (!drift && checked?.candidate) {
-          baseline = await snapshot(s.cwd);
+          baseline = await snapshot(s, true);
           drift = checked.candidate.cwd !== s.cwd || !baseline || baseline.fingerprint !== checked.candidate.fingerprint;
         } else if (!drift && checked?.trees?.length) {
           const trees = await this.acceptedTrees(s).catch(() => null);
@@ -651,7 +710,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           return local && (onlyStatus || ['done', 'verifying', 'reviewing'].includes(previous.phase)) ? statusReply(previous) : undefined;
         }
       }
-      if (!nativeLead(s) && baseline === undefined) baseline = await snapshot(s.cwd);
+      if (!nativeLead(s) && baseline === undefined) baseline = await snapshot(s, true);
       if (v(s) !== previous || sessionScope(s) !== scope) return this.beginTurn(s, items);
       const prior = previousVerification(previous);
       const record = {
@@ -727,10 +786,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (retiringInTurn && JSON.stringify([...ids].sort()) !== JSON.stringify([...record.workspaceIds].sort())) {
         fail(409, 'Отмена пункта в текущем ходе сохраняет область плана');
       }
-      if (nativeLead(s) && (!ids.length || ids.some((id) => !projects().some((ws) => ws.id === id)))) fail(400, 'Выберите точные ID зарегистрированных репозиториев');
+      if (nativeLead(s) && (!ids.length || ids.some((id) => !projects().some((ws) => ws.id === id)))) fail(400, 'Выберите точные ID зарегистрированных проектов');
+      if (!nativeLead(s)) {
+        if (plainWorkspace(s) && record.baseline?.kind !== 'plain') fail(409, 'Нет исходного снимка проекта без Git');
+        if (!record.baseline && !projects().some(ws => ws.id === s.workspaceId)) fail(403, 'Нужен зарегистрированный проект');
+      }
       const scoped = s.workRoute?.workspaceIds ?? [];
       if (scoped.length && ids.some((id) => !scoped.includes(id))) fail(403, 'Репозиторий вне выбранной области');
       if (!nativeLead(s) && ids.some((id) => id !== s.workspaceId)) fail(403, 'Чужой репозиторий вне области исполнителя');
+      const plainRoots = {};
+      if (nativeLead(s)) {
+        for (const ws of projects().filter(ws => ids.includes(ws.id) && isPlainProject(ws))) {
+          plainRoots[ws.id] = (await plainFolderIdentity(ws)).rootId;
+        }
+      }
       if (!Array.isArray(args.sources) || args.sources.length > Math.max(12, s.workflow.requiredSources?.length ?? 0) || !Array.isArray(args.criteria) || !args.criteria.length ||
         args.criteria.length > 48 || args.criteria.some((item) => typeof item !== 'string' || !item.trim() || item.length > 360)) fail(400, 'Нужны источники и непустые поштучные критерии');
       const cwd = nativeLead(s) && ids.length === 1 ? projects().find((ws) => ws.id === ids[0]).path : s.cwd;
@@ -806,6 +875,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }))) fail(409, 'Подтвердите каждый указанный источник SDD');
         if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
       const planNode = planNodeFor(s);
+      if (planNode?.plainBaseline && !record.followUp && record.baseline?.fingerprint !== planNode.plainBaseline.fingerprint) {
+        fail(409, 'Входной снимок папки изменился до начала работы узла');
+      }
       const admittedCriteria = planNode?.acceptance ?? [];
       const goalConditions = explicitGoalConditions(sessions.messages(s.id).filter((m) =>
         !m.queueId || record.user?.includes(m.queueId)), authority?.description, args.criteria, record.goalConditions, nativeLead(s) ? planFor(s.id) : undefined);
@@ -826,6 +898,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const workScope = boundaries && prepareWorkScope(boundaries, ids,
         [...criteria, ...(coverage?.requirements ?? []).map(item => item.criterion)], priorScope);
       if (workScope) assertTransferablePaths(workScope.flatMap(row => row.writePaths ?? []), config.git?.excludeFromCommit ?? []);
+      for (const area of workScope ?? []) if (plainRoots[area.workspaceId]) {
+        assertPlainPaths(area.writePaths ?? [], config.git?.excludeFromCommit);
+      }
       const selectedNames = new Set([record.verifyProcedure, args.verifyProcedure].filter((value) => value != null));
       const validations = new Set([record.validateProcedure, args.validateProcedure].filter((value) => value != null));
       for (const message of sessions.messages(s.id)) {
@@ -861,6 +936,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const validateRequired = !!validateProcedure || record.validateRequired === true || args.validateRequired === true;
       const openSpec = verifyRequired || validateRequired || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
       const paths = [...new Set([...(planNode?.writePaths ?? []), ...(args.paths ?? [])])];
+      if (record.baseline?.kind === 'plain' || ids.length === 1 && plainRoots[ids[0]]) checkPlainPaths(cwd, paths);
       const method = taskMethod({ cwd, paths, risks: [...(record.risks ?? record.method?.guidance?.risks ?? []), ...(args.risks ?? [])],
         firstCritical: record.firstCritical === true,
         requestedCrossReview: args.independentModel === true, preferences: config.orchestration,
@@ -872,7 +948,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           independentTracks: nativeLead(s) ? ids.length : 0, obvious: args.obvious, estimatedLines: args.estimatedLines }) });
       if (method.guidance.scope.confirmExpansion) fail(409, 'Пути реализации требуют согласования области');
       let pendingVersions;
-      if (!nativeLead(s) && record.baseline) {
+      if (!nativeLead(s) && record.baseline?.kind === 'plain') {
+        if ((await snapshot(s)).fingerprint !== record.baseline.fingerprint) fail(409, 'Файлы проекта изменились до фиксации источников');
+      } else if (!nativeLead(s) && record.baseline) {
         const root = method.guidance.scope.root;
         const pending = (await pendingFiles(root)).slice(0, 200);
         const tracked = pending.filter(file => file.x !== '?' && file.status !== 'R');
@@ -883,7 +961,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           const version = await pendingVersion(root, file);
           pendingVersions.push([file.path, version, version && counts.get(file.path)]);
         }
-        if ((await snapshot(s.cwd))?.fingerprint !== record.baseline.fingerprint) {
+        if ((await snapshot(s))?.fingerprint !== record.baseline.fingerprint) {
           fail(409, 'Рабочее дерево изменилось до фиксации источников');
         }
       }
@@ -906,7 +984,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const prior = record.previousVerification;
       let carried;
       if (prior?.tree && prior.scope === preparedScope && prior.sources === sourceProof(entries)) {
-        const candidate = !nativeLead(s) && await snapshot(s.cwd);
+        const candidate = !nativeLead(s) && await snapshot(s);
         const trees = nativeLead(s) && await this.acceptedTrees(s).catch(() => null);
         const tree = treeProof(candidate ? { ...candidate, cwd: s.cwd } : null, trees);
         if (tree === prior.tree) carried = Object.fromEntries(prior.items.filter(({ id }) =>
@@ -922,7 +1000,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         reason: undefined, warning: undefined, missingResource: undefined, profile, method,
         risks: method.guidance.risks, methodPaths: paths, pendingVersions, reviewAmbiguous: args.obvious === false,
         methodFingerprint: method.reviewCount ? undefined : record.baseline?.fingerprint,
-        reviewRequested: record.reviewRequested || args.reviewRequired === true,
+        reviewRequested: record.reviewRequested || args.reviewRequired === true, plainRoots,
         reviewCount: method.reviewCount, reviewRequired: method.reviewCount > 0, independentModel: method.reviewCount > 1, workspaceIds: ids,
         requirements: required, sources: entries, sourceInventory, sourceFloor, authority: authority?.id ?? 'user', authorityProof: provedAuthority, verification: null, preparedScope, requirementKeys, carried,
         sessionScope: sessionScope(s) };
@@ -945,6 +1023,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           }
           if (!decisions.has(entry.decision) || typeof entry.reason !== 'string' || !entry.reason.trim() ||
             typeof entry.code !== 'string' || !entry.code.trim() || entry.code.length > 500) fail(400, `Нужно решение и привязка к коду: ${id}`);
+          if (record.baseline?.kind === 'plain' || ids.length === 1 && plainRoots[ids[0]]) checkPlainPaths(cwd, [entry.code]);
           const address = resolveInside(cwd, entry.code).real;
           const stat = await fs.stat(address).catch(() => null);
           if (!stat?.isFile() || stat.size > 2000000) fail(409, `Не подтверждён файл исходного кода: ${id}`);
@@ -984,7 +1063,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, 'Нет подготовленного результата для независимого ревью');
       }
       await unchanged(s, record);
-      const candidate = await snapshot(s.cwd);
+      const candidate = await snapshot(s, true);
       if (!candidate) fail(409, 'Не удалось зафиксировать дерево для независимого ревью');
       if (v(s) !== record) fail(409, 'Ревизия изменилась');
       record = await riskFloor(s, record, candidate);
@@ -996,7 +1075,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (record.phase === 'verifying' && (record.verification?.checking || record.verification?.verifier)) {
         fail(409, 'Финальная проверка уже выполняется');
       }
-      const review = { revision: record.revision, policy, candidate, approved: false, completed: same ? record.review.completed : [] };
+      const review = { revision: record.revision, policy, candidate: proofOf(candidate), approved: false, completed: same ? record.review.completed : [] };
       publish(s, { ...record, reviewRequested: record.reviewRequested || requested, reviewRequired: true,
         reviewCount: count, phase: 'reviewing', review, verification: null });
       return { pending: false };
@@ -1007,7 +1086,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, 'Ревью не подтвердило каждый пункт текущей ревизии');
       }
       await unchanged(s, record);
-      if ((await snapshot(s.cwd))?.fingerprint !== record.review.candidate.fingerprint || v(s) !== record) {
+      if ((await snapshot(s))?.fingerprint !== record.review.candidate.fingerprint || v(s) !== record) {
         fail(409, 'Снимок изменился после назначения ревью');
       }
       const reviewer = readReviewer();
@@ -1058,6 +1137,24 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const repositories = new Set();
         for (const [workspaceId, nodes] of groups) {
           const workspace = projects().find((item) => item.id === workspaceId);
+          if (isPlainProject(workspace)) {
+            const command = checkFor(workspaceId);
+            const result = await verifyPlainResult(plan, workspace, command, config.git?.excludeFromCommit);
+            const prepared = v(s)?.plainRoots;
+            if ((prepared && prepared[workspaceId] !== result.rootId) || repositories.has(result.rootId)) {
+              fail(409, 'Папка проекта не совпадает с выбранной при подготовке');
+            }
+            repositories.add(result.rootId);
+            if (checkFor(workspaceId) !== command) fail(409, 'Команда проверки проекта изменилась');
+            if (!command) for (const node of nodes.filter(n => n.access === 'write')) {
+              if (!node.evidence.trust || !node.evidence.checks?.some(check => check.id && check.evidence)) {
+                fail(409, 'Нет доказательств проверки узла ' + node.id);
+              }
+            }
+            trees.push({ ...result, workspaceId });
+            continue;
+          }
+          if (plan.baselines?.[workspaceId]?.kind === 'plain' || v(s)?.plainRoots?.[workspaceId]) fail(409, 'Изменилась регистрация проекта без Git');
           const repo = workspace && await gitIdentity(workspace.path).catch(() => null);
           if (!repo || repositories.has(repo.repo)) fail(409, 'Неоднозначная регистрация Git-репозитория ' + workspaceId);
           repositories.add(repo.repo);
@@ -1071,7 +1168,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
                 if (writerTrees.has(identity.tree)) fail(409, 'У принятых writers совпадает рабочее дерево');
                 writerTrees.add(identity.tree);
               }
-              if (!tree.fingerprint || (await snapshot(tree.cwd))?.fingerprint !== tree.fingerprint) fail(409, 'Снимок результата изменился после приёмки');
+              if (!tree.fingerprint || (await gitSnapshot(tree.cwd))?.fingerprint !== tree.fingerprint) fail(409, 'Снимок результата изменился после приёмки');
             }
           }
           if (writers.some((node) => node.evidence?.candidates?.length !== 1)) fail(409, 'У принятого исполнителя нет однозначного снимка');
@@ -1110,7 +1207,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         }
       } else {
         trees = children.length === 1 && children[0].nativeWorkflow?.phase === 'done' ? [v(children[0])?.verification?.candidate].filter(Boolean) : [];
-        for (const tree of trees) if (!tree.fingerprint || (await snapshot(tree.cwd))?.fingerprint !== tree.fingerprint) fail(409, 'Снимок результата изменился после приёмки');
+        for (const tree of trees) if (!tree.fingerprint || (await snapshot(children[0]))?.fingerprint !== tree.fingerprint) fail(409, 'Снимок результата изменился после приёмки');
       }
       if (!trees.length) fail(409, 'Не все результаты исполнения приняты');
       return trees;
@@ -1126,7 +1223,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const planStamp = nativeLead(s) ? planProof(planFor(s.id)) : undefined;
       const trees = nativeLead(s) ? await this.acceptedTrees(s) : null;
       if (planStamp && JSON.stringify(planProof(planFor(s.id))) !== JSON.stringify(planStamp)) fail(409, 'План изменился при снятии снимков');
-      const candidate = trees ? null : await snapshot(s.cwd);
+      const candidate = trees ? null : await snapshot(s, true);
       if (!candidate && !trees) fail(409, 'Не удалось зафиксировать проверяемое рабочее дерево');
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
       if (attempt && (candidate ? candidate.fingerprint === attempt.candidate?.fingerprint :
@@ -1139,7 +1236,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (record.reviewRequired && !trees && (!record.review?.approved || record.review.policy !== reviewPolicy(s, record) || record.review.candidate.fingerprint !== candidate.fingerprint)) {
         fail(409, 'Финальную проверку нужно выполнить после независимого ревью этого снимка');
       }
-      let verifyTree = candidate && { cwd: s.cwd, ...candidate };
+      let verifyTree = candidate && { cwd: s.cwd, ...proofOf(candidate) };
       if (!record.change && (record.verifyRequired || record.validateRequired || record.sources.some(entry => entry.mentionedChange))) {
         publish(s, { ...record, phase: 'blocked', missingResource: undefined, reason: 'Не подтверждён ID OpenSpec change для обязательной проверки' });
         fail(409, 'Сначала подтвердите ID OpenSpec change для обязательной проверки');
@@ -1290,7 +1387,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (verification.plan && JSON.stringify(verification.plan) !== JSON.stringify(planProof(planFor(s.id)))) fail(409, 'План изменился после начала проверки');
       if (nativeLead(s)) {
         if (treeProof(null, await this.acceptedTrees(s)) !== treeProof(null, verification.trees)) fail(409, 'Снимки результатов изменились во время проверки');
-      } else if ((await snapshot(s.cwd))?.fingerprint !== verification.candidate?.fingerprint) {
+      } else if ((await snapshot(s))?.fingerprint !== verification.candidate?.fingerprint) {
         if (v(s) === record) publish(s, { ...record, phase: 'blocked', verification: null, reason: 'Снимок изменился во время проверки' });
         fail(409, 'Снимок изменился во время проверки');
       }
@@ -1389,9 +1486,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (outcomes.some((item) => item.state === 'unknown')) return failure(s, record, verification, outcomes, actor, 'Часть проверок не дала интерпретируемого результата', findings);
       const checking = { ...record, verification: { ...verification, checking: true } };
       publish(s, checking);
+      const active = () => v(s) === checking && !s.stopping && s.status !== 'stopped' && !actor.stopping && actor.status !== 'stopped';
       const runProjectCheck = (args) => sessions.withWorkerWait(actor.id, () => sessions.integrationExecution(s, 'native-check:' + verification.id,
-        () => v(s) === checking && !s.stopping && s.status !== 'stopped' && !actor.stopping && actor.status !== 'stopped',
-        () => runCheck({ ...args, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 })));
+        active, async () => {
+          // A queued check must not start in a replacement folder, even when its files have identical contents.
+          const target = nativeLead(s) ? verification.trees?.find(tree => samePath(tree.cwd, args.cwd)) : verification.candidate;
+          if (target?.kind === 'plain') {
+            const id = target.workspaceId ?? s.workspaceId;
+            const ws = workspaces().find(item => item.id === id);
+            const live = await plainFolderEvidence(ws, args.cwd, config.git?.excludeFromCommit);
+            if (!active() || live.fingerprint !== target.fingerprint ||
+                args.command !== (nativeLead(s) ? compatibilityCommand(id) : checkFor(id))) fail(409, 'Папка или команда изменились до запуска проверки');
+          }
+          return runCheck({ ...args, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
+        }));
       let result;
       try {
         result = check && await runProjectCheck({ cwd: s.cwd, command: check });
@@ -1425,7 +1533,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           const trees = await this.acceptedTrees(s);
           if (verification.plan && JSON.stringify(verification.plan) !== JSON.stringify(planProof(planFor(s.id)))) fail(409, 'План изменился во время проверки');
           if (treeProof(null, trees) !== scope.tree) fail(409, 'Снимки результатов изменились во время проверки');
-        } else if ((await snapshot(s.cwd))?.fingerprint !== verification.candidate?.fingerprint) fail(409, 'Снимок изменился во время проверки');
+        } else if ((await snapshot(s))?.fingerprint !== verification.candidate?.fingerprint) fail(409, 'Снимок изменился во время проверки');
         if (check && checkFor(s.workspaceId) !== check) fail(409, 'Настроенная проверка проекта изменилась во время выполнения');
         await unchanged(s, record);
       } catch (error) {
@@ -1444,7 +1552,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const trust = procedures.some(p => p.stage === 'verify') ? 'observed-verify' : specificationValidation ? 'spec-validation-and-observed-tools' : verification.compatibility ? 'compatibility-check' : result ? 'local-check' : nativeLead(s) ? 'accepted-results' : 'observed-tools';
       publish(s, { ...record, phase: 'verified', reason: undefined, issues, repair: null, lastVerification: { ...scope, outcome: 'passed' },
         verification: { ...verification, passed: true, trust, evidenceVersion: 1, items: evidence,
-          ...(result && planNodeFor(s)?.integration?.outcome && { integrationCheck: {
+          ...(result && (verification.candidate?.kind === 'plain' || planNodeFor(s)?.integration?.outcome) && { integrationCheck: {
             ...verification.candidate, commandDigest: sha(check), ok: true, code: result.code, ms: result.ms, state: 'passed' } }),
           ...(verification.resource ? { openspecProof: 1 } : {}), ...(specificationValidation ? { specificationValidation } : {}) } });
       return { ...this.detail(s), outcome: 'passed', trust, ...(specificationValidation ? { specificationValidation } : {}), method: verification.resource ? 'installed' : contract ? 'compatibility' : 'checklist' };
@@ -1525,7 +1633,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           fail(409, 'Файлы контракта изменились после проверки');
         }
       }
-      const drift = !nativeLead(s) && (await snapshot(s.cwd))?.fingerprint !== record.verification.candidate?.fingerprint;
+      const drift = !nativeLead(s) && (await snapshot(s))?.fingerprint !== record.verification.candidate?.fingerprint;
       if (v(s) !== record) fail(409, 'Ревизия изменилась после проверки');
       if (drift) {
         const reason = 'Снимок изменился после проверки';

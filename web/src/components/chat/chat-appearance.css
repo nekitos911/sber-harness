@@ -1,6 +1,6 @@
 .chat[data-reading-width="comfortable"] { --chat-reading-width: 800px; }
 .chat[data-reading-width="wide"] { --chat-reading-width: 1120px; }
-.chat[data-reading-width="full"] { --chat-reading-width: none; }
+.chat[data-reading-width="full"] { --chat-reading-width: 100cqw; }
 .chat > :is(.chat-scroll, .chat-bottom) > .chat-col { max-width: var(--chat-reading-width, 800px); }
 
 .chat .chat-scroll .chat-col {

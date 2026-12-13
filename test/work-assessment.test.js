@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
 import test from 'node:test';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { canCallTool } from '../server/orchestration-policy.js';
@@ -68,6 +69,22 @@ test('a live unbound lead can assess paraphrased scope once using the current so
   assert.deepEqual(await assess(args), accepted);
   assert.equal((await assess({ action: 'new', finding: 'answer' })).status, 409);
   assert.equal((await x.session(id)).turnCount, 1);
+});
+
+test('a registered plain project can assess work, and a new Git boundary invalidates a proposed continuation', async t => {
+  const x = await setup(t);
+  const folder = path.join(x.root, 'plain');
+  fs.mkdirSync(folder);
+  const ws = (await x.h.api('POST', '/api/workspaces', { path: folder })).body;
+  const old = await x.prior('Ограничение времени хранения', ws);
+  const id = await x.open('У прежнего решения остался один крайний случай #hang 12000', ws);
+  const { assess, candidates } = await x.agent(id);
+  assert.deepEqual(candidates.map(c => c.sessionId), [old]);
+  const proposal = await assess({ action: 'rework', target_session_id: old });
+  assert.equal(proposal.status, 200, JSON.stringify(proposal.body));
+  gitIn(folder, 'init', '-q');
+  assert.equal((await x.answer(id, proposal.body.questionId, old)).status, 409);
+  assert.equal((await x.session(old)).turnCount, 1);
 });
 
 test('manual chat proposals are project-scoped and require an exact user click before one delivery', async t => {

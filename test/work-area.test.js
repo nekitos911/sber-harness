@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { createNativeWorkflow } from '../server/native-workflow.js';
+import { buildAgentInstructions } from '../server/agent-instructions.js';
 import { checkWorkScope, prepareWorkScope, validatePlan } from '../server/orchestration-plan.js';
 import { nativeWorkflowSessions } from './fixtures/native-workflow-sessions.js';
 import { makeRepo, rmrf, startTestServer, tmpDir } from './helpers.js';
@@ -59,6 +60,119 @@ test('work area is a per-project profile preference; clearing one cannot change 
   const db = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8'));
   assert.deepEqual(db.prefs.workAreaByWorkspace, { [b.id]: second });
   assert.equal(config(), before);
+});
+
+test('one optional profile area covers new and existing projects without copying over local exceptions', async t => {
+  const { h, a, b, open, call, patch, areas } = await setup(t);
+  const settings = async () => (await h.api('GET', '/api/settings')).body.orchestration;
+  const setDefault = workAreaDefault => h.api('PUT', '/api/settings', { orchestration: { workAreaDefault } });
+  const current = async ws => {
+    const result = await call((await open(ws)).id, 'inspect_context', ws.isGit ? { workspace_id: ws.id } : { include_facilities: true });
+    assert.equal(result.status, 200);
+    return result.body.facilities.workArea;
+  };
+  assert.equal((await settings()).workAreaDefault, '');
+  assert.equal(await current(a), undefined);
+  await patch({ [a.id]: 'Интерфейс' });
+  assert.equal((await setDefault('Бэкенд')).status, 200);
+  assert.equal(await current(a), 'Интерфейс');
+  assert.equal(await current(b), 'Бэкенд');
+  const folder = path.join(path.dirname(a.path), 'plain');
+  fs.mkdirSync(folder);
+  const added = await h.api('POST', '/api/workspaces', { path: folder });
+  assert.equal(added.status, 200);
+  assert.equal(await current(added.body), 'Бэкенд');
+  assert.deepEqual(await areas(), { [a.id]: 'Интерфейс' });
+  assert.equal((await patch({ [a.id]: null })).status, 200);
+  await setDefault('Бэкенд и тестирование');
+  assert.equal(await current(a), undefined);
+  assert.deepEqual(await areas(), { [a.id]: null });
+  await patch({ [a.id]: '' });
+  assert.equal(await current(a), 'Бэкенд и тестирование');
+  for (const bad of [false, null, [], {}, 'я'.repeat(1001)]) assert.equal((await setDefault(bad)).status, 400);
+  assert.equal((await settings()).workAreaDefault, 'Бэкенд и тестирование');
+  await setDefault('   ');
+  assert.equal((await settings()).workAreaDefault, '');
+  assert.equal(await current(a), undefined);
+  assert.deepEqual(await areas(), {});
+});
+
+test('a blank role adds nothing to the agent prompt and plain writers get the in-place protocol', () => {
+  const project = { id: 'plain', name: 'Docs', path: process.cwd(), isGit: false };
+  const store = { db: { prefs: {} } };
+  const flow = createNativeWorkflow({ store, workspaces: () => [project] });
+  const owner = { id: 'owner', workspaceId: project.id, role: 'solo' };
+  const ctx = { managed: true, plainProject: true, strategy: 'adaptive' };
+  const prompt = () => buildAgentInstructions(owner, { ...ctx, workAreas: flow.workAreaFor(owner) });
+  const blank = prompt();
+  store.db.prefs.workAreaDefault = '  ';
+  assert.equal(prompt(), blank);
+  assert.doesNotMatch(blank, /workScope|include_git|review_changes/);
+  assert.match(blank, /submit_plan/);
+  assert.match(blank, /worktree_claim/);
+  store.db.prefs.workAreaDefault = 'Обычно сервер';
+  assert.match(prompt(), /Обычно сервер/);
+  const planning = buildAgentInstructions(owner, { ...ctx, strategy: 'plan', workAreas: flow.workAreaFor(owner) });
+  assert.match(planning, /Обычно сервер/);
+  assert.doesNotMatch(planning, /worktree_claim|submit_plan|worker_run/);
+});
+
+test('a multi-project request includes each inherited preference once, with every affected project', () => {
+  const workAreas = [
+    { workspaceId: 'w_front', name: 'client', workArea: 'Клиентская часть' },
+    { workspaceId: 'w_app', name: 'service', workArea: 'Серверная логика' },
+    { workspaceId: 'w_api', name: 'api', workArea: 'Серверная логика' },
+  ];
+  const prompt = buildAgentInstructions({ role: 'coordinator' }, { managed: true, workAreas });
+  assert.equal(prompt.match(/Серверная логика/g)?.length, 1);
+  assert.equal(prompt.match(/Клиентская часть/g)?.length, 1);
+  for (const ws of workAreas) assert.ok(prompt.includes(ws.workspaceId));
+});
+
+test('a plain project with an inherited area accepts a scoped plan directly in its folder', async t => {
+  const { h, a, call, open } = await setup(t);
+  const folder = path.join(path.dirname(a.path), 'docs');
+  fs.mkdirSync(folder);
+  const ws = (await h.api('POST', '/api/workspaces', { path: folder })).body;
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Бэкенд', smartFeatures: { context: false } } });
+  const owner = await open(ws);
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const workScope = [row(ws.id, 'Обновить документацию', 'guide.md')];
+  const nodes = workScope.map(node);
+  assert.equal((await call(owner.id, 'submit_plan', { nodes })).status, 409);
+  const result = await call(owner.id, 'submit_plan', { nodes, workScope });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(result.body.workScope, workScope);
+  assert.equal(fs.existsSync(path.join(folder, '.git')), false);
+});
+
+test('a blank area leaves an ordinary plan free to write without an extra scope', async t => {
+  const { h, a, call, open } = await setup(t);
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: '  ', smartFeatures: { context: false } } });
+  const owner = await open(a);
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const result = await call(owner.id, 'submit_plan', { nodes: [node(row(a.id, 'Исправить форму', 'ui/form.ts'), 0)] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.workScope, undefined);
+});
+
+test('a backend preference allows an explicit frontend assignment and excludes independent reviewers', async t => {
+  const { h, a, call, open } = await setup(t);
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Бэкенд', smartFeatures: { context: false } } });
+  const owner = await open(a);
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const workScope = [row(a.id, 'Поправь фронтенд', 'ui/form.ts')];
+  const nodes = workScope.map(node);
+  assert.equal((await call(owner.id, 'submit_plan', { nodes })).status, 409);
+  assert.equal((await call(owner.id, 'submit_plan', { nodes, workScope })).status, 200);
+  assert.equal((await h.api('GET', '/api/settings')).body.orchestration.workAreaDefault, 'Бэкенд');
+  const flow = createNativeWorkflow({ store: { db: { prefs: { workAreaDefault: 'Бэкенд' } } }, workspaces: () => [a] });
+  assert.deepEqual(flow.workAreaFor({ parentId: 'owner', workspaceId: a.id, role: 'reviewer' }), []);
+  assert.deepEqual(flow.workAreaFor({ parentId: 'owner', workspaceId: a.id, role: 'worker' }),
+    [{ workspaceId: a.id, name: a.name, workArea: 'Бэкенд' }]);
 });
 
 test('ordinary plans pin exact related files, reject new writers on revision and stop a direct bypass', async t => {

@@ -24,6 +24,7 @@ test('each feature flag has a working route (not 404/405)', async () => {
       'agent-access-rules': ['GET', '/api/agents/mock/access-rules', b => b.state === 'unsupported'],
       'queue-send-one': ['POST', `/api/sessions/${chat.id}/queue/send`, b => /больше не ожидает/.test(b.error), { targetId: 'missing', expectedTurn: 1 }],
       'assistant-reply': ['POST', `/api/sessions/${chat.id}/messages`, b => /Исходное сообщение/.test(b.error), { text: 'reply', replyTo: 'missing' }],
+      'reply-excerpt': ['POST', `/api/sessions/${chat.id}/messages`, b => /фрагмент/.test(b.error), { text: 'reply', replyQuote: 'missing' }],
       'handoff-task-ids': ['POST', '/api/handoff', b => typeof b.error === 'string', { input: 'batch', taskIds: [] }],
       'routed-delivery': ['DELETE', `/api/sessions/${chat.id}/delivery/feature-cancel-probe`, (b) => b.receipt?.state === 'cancelled'],
       'workspace-create': ['POST', '/api/workspaces/create', null, { name: '' }],

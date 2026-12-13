@@ -308,7 +308,10 @@ button.link:hover { text-decoration: underline; }
 .dialog:has(.workspace-form) { width: min(544px, calc(100vw - 32px)); }
 .workspace-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .workspace-form > .segmented { display: flex; width: 100%; }
-.workspace-form > .segmented > button { flex: 1 1 0; min-width: 0; white-space: normal; }
+.workspace-form > .segmented > button { flex: 1 1 0; min-width: 0; white-space: normal; text-wrap: balance; }
+@media (max-width: 440px) {
+  .workspace-form > .segmented > button { padding: 3px; min-height: 36px; }
+}
 .workspace-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .workspace-path .input { min-width: 0; width: 100%; }
 .workspace-path .btn svg { width: 14px; height: 14px; }

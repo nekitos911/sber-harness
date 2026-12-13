@@ -5,7 +5,7 @@
  *
  *  Contract (all throw an Error with status 501 when not enabled/configured):
  *    importTasks({ config, mcp, tasks }) -> { imported, updated }
- *    getExternal({ config, mcp, tasks, task }) -> { key, title, fields, description, attributes, links }   (lazy details)
+ *    getExternal({ config, mcp, tasks, task }) -> { key, title, fields, description, attributes, links, attachments }   (lazy details)
  *    importChildren({ config, mcp, tasks, task }) -> { imported, updated, failed? }   decomposition children as subtasks
  *    getTransitions({ config, mcp, tasks, task }) -> { current, transitions: [{ id, label }] }
  *    transitionTask({ config, mcp, tasks, task, transition?, status?, comment? }) -> Task       (explicit user action)
@@ -167,7 +167,8 @@ export function parseIssue(text) {
       desc.push(line);
     }
   }
-  return { key: head?.[1] ?? null, title: head?.[2]?.trim() ?? null, fields, description: desc.join('\n').trim(), attributes };
+  return { key: head?.[1] ?? null, title: head?.[2]?.trim() ?? null, fields, description: desc.join('\n').trim(), attributes,
+    attachments: issueAttachments(lines, attributes) };
 }
 
 export function parseLinks(text) {
@@ -207,6 +208,7 @@ function upsert(config, tasks, source, externalId, fields, closed, createExtra =
   const existing = tasks.all().find((t) => t.source === source && t.externalId === externalId);
   if (existing) {
     const patch = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+    if (patch.attachments && JSON.stringify(existing.attachments ?? []) === JSON.stringify(patch.attachments)) delete patch.attachments;
     if (!existing.statusManual && STATUSES.includes(mapped) && !(mapped === 'done' && managedDelivery(existing))) patch.status = mapped;
     let changed = null;
     if (Object.entries(patch).some(([k, v]) => existing[k] !== v)) {
@@ -310,6 +312,7 @@ export async function importIssue({ config, mcp, tasks, ref }) {
   upsert(config, tasks, source, key, {
     title: issue.title || key,
     description: issue.description,
+    attachments: issue.key === key ? issue.attachments : undefined,
     externalStatus: issue.fields.Status ?? null,
     priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
     externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key }) : /^https?:\/\//i.test(text) ? text : null,
@@ -398,6 +401,53 @@ function safeAddress(address) {
   } catch { return false; }
 }
 
+// Only explicit attachment fields and labelled description lines. No download or extra tracker call.
+function issueAttachments(lines, attributes) {
+  const label = /^(?:вложени[ея]|прикрепл[ёе]нные файлы|вложенные файлы|файлы|attachments?|attached files)$/iu;
+  const files = new Map();
+  function add(line) {
+    line = line.trim().replace(/^[-*]\s+/, '');
+    const addresses = urlsIn(line);
+    if (!addresses.length) {
+      if (/^[^\\/:*?"<>|\[\]\x00-\x1f]{1,240}\.[\p{L}\d]{1,12}$/u.test(line) && redactHistory(line) === line) {
+        files.set(line, { name: line });
+      }
+      return;
+    }
+    for (const url of addresses) {
+      if (files.has(url) || url.length > 2000 || url.includes('\\') || !safeAddress(url)) continue;
+      const before = line.slice(0, line.indexOf(url));
+      const caption = /\[([^\[\]]{1,240})\]\(<?$/.exec(before)?.[1].trim();
+      let name = caption;
+      if (!name) {
+        try { name = decodeURIComponent(new URL(url).pathname.split('/').at(-1)); } catch { continue; }
+      }
+      if (!name || /^\d+$/.test(name)) name = 'Вложение';
+      if (/[\\/\x00-\x1f\u202a-\u202e\u2066-\u2069]/u.test(name) || redactHistory(name) !== name) continue;
+      files.set(url, { name: name.slice(0, 240), url });
+    }
+  }
+  let section = false, fence = '';
+  for (const line of lines) {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) { section = label.test(heading[1].trim()); continue; }
+    const field = /^\s*(?:[-*]\s+)?\*{0,2}([^:*]{1,50})\*{0,2}:\s*(.*)$/.exec(line);
+    if (field && label.test(field[1].trim())) add(field[2]);
+    else if (section) add(line);
+  }
+  for (const [field, value] of Object.entries(attributes)) {
+    if (label.test(field.trim())) value.split(/\r?\n/).forEach(add);
+  }
+  return [...files.values()];
+}
+
 function discoveredSources(issue) {
   const sources = new Map();
   const add = (kind, sourcePath, label) => {
@@ -483,7 +533,12 @@ export async function readIssueSnapshot({ config, mcp, ref }) {
 }
 
 export async function getExternal({ config, mcp, tasks, task }) {
-  const snapshot = await readIssueSnapshot({ config, mcp, ref: trackerKey(task) });
+  const ref = trackerKey(task);
+  const source = task.source;
+  const snapshot = await readIssueSnapshot({ config, mcp, ref });
+  if (task.externalId !== ref || task.source !== source) {
+    throw Object.assign(new Error('Привязка задачи изменилась во время загрузки. Откройте её ещё раз.'), { status: 409 });
+  }
   const tracker = config.integrations.tasks;
   const imported = task.source === (tracker.source || tracker.server);
   const related = snapshot.linksStatus === 'unavailable' && task.sourceSnapshot?.related?.length
@@ -492,6 +547,7 @@ export async function getExternal({ config, mcp, tasks, task }) {
     ...(imported ? { title: snapshot.title, description: snapshot.description, externalStatus: snapshot.fields.Status ?? null }
       : !task.description && snapshot.description ? { description: snapshot.description } : {}),
     externalFields: { ...snapshot.attributes, ...snapshot.fields }, externalLinks: snapshot.externalLinks, documentSources: snapshot.documentSources,
+    attachments: snapshot.attachments,
     sourceSnapshot: { digest: snapshot.digest, authorityDigest: snapshot.authorityDigest,
       readAt: snapshot.readAt, status: snapshot.status, related, referenceLinks: snapshot.referenceLinks },
   }, 'harness');
@@ -521,6 +577,7 @@ export async function importChildren({ config, mcp, tasks, task }) {
     const fields = {
       title: issue.title || child,
       description: issue.description,
+      attachments: issue.key === child ? issue.attachments : undefined,
       externalStatus: issue.fields.Status ?? null,
       priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
       externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: child }) : null,

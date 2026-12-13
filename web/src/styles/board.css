@@ -143,9 +143,11 @@
 
 .targets { display: grid; gap: 6px; }
 .deps { position: relative; }
-.deps-menu { top: calc(100% + 4px); left: 0; width: min(340px, 100%); display: grid; gap: 6px; padding: 6px; }
-.deps-list { max-height: 240px; overflow-y: auto; }
-.deps-option { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: var(--r-1); cursor: pointer; font-size: 12.5px; }
+.popover.deps-menu { width: min(380px, calc(100vw - 16px)); display: grid; gap: 6px; padding: 8px; }
+.deps-list { max-height: min(280px, var(--list-room) - 48px); overflow-y: auto; }
+.deps-option { padding: 5px 6px; border-radius: var(--r-1); font-size: var(--fs-md); }
+.deps-option .checkbox { width: 100%; }
+.deps-option .checkbox-label { white-space: normal; overflow-wrap: anywhere; }
 .deps-option:hover { background: var(--deck-2); }
 
 .drawer-section { display: grid; gap: 8px; }
@@ -211,10 +213,14 @@
 
 .inbox-view > .view-head { padding-inline: max(16px, calc((100% - 840px) / 2 + 16px)); }
 .inbox-scroll { flex: 1; min-height: 0; overflow-y: auto; }
-.inbox-column { max-width: 840px; margin-inline: auto; padding: 0 16px 32px; }
+.inbox-column { max-width: 840px; margin-inline: auto; padding: 0 16px 32px; container: inbox / inline-size; }
 .inbox-view .inbox-filters { width: auto; padding: 0; margin: 0 0 16px; gap: 2px 12px; border-bottom: 1px solid var(--rule); }
 .inbox-filters button { min-height: 36px; padding: 2px 2px 0; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink-2); font: inherit; font-size: 12px; cursor: pointer; }
 .inbox-filters button[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); }
+@container inbox (max-width: 360px) {
+  .inbox-view .inbox-column .inbox-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; }
+  .inbox-filters button:not([aria-pressed]) { grid-column: 1 / -1; }
+}
 .inbox-column :is(.inbox-waiting,.inbox-feed) { width: auto; margin: 0 0 18px; padding: 0; gap: 0; }
 .inbox-column :is(.inbox-waiting,.inbox-feed) h2 { margin: 0; padding-block: 4px; color: var(--ink-2); font-size: 12px; font-weight: 500; }
 .inbox-action-row { display: block; min-width: 0; padding: 9px 0; border-bottom: 1px solid var(--rule-soft); }
@@ -226,7 +232,7 @@
 .inbox-row-toggle[aria-expanded="true"] .inbox-row-action svg { transform: rotate(180deg); }
 .inbox-row-toggle:hover .inbox-row-action, .inbox-row-source button:hover, .inbox-source-link:hover { color: var(--ink); text-decoration: underline; }
 .inbox-row-source { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding-inline-start: 25px; color: var(--ink-3); font-size: 12px; }
-.inbox-row-source button, .inbox-source-link { border: 0; padding: 0; background: transparent; color: var(--ink-2); font: inherit; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
+.inbox-row-source button, .inbox-source-link { min-height: var(--h-ctl-sm); border: 0; padding: 0; background: transparent; color: var(--ink-2); font: inherit; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
 .inbox-row-body:not([hidden]) { margin: 8px 0 3px 25px; display: grid; gap: 8px; }
 .inbox-row-body .inbox-actions { flex-wrap: wrap; margin: 0; }
 .inbox-feed .inbox-list { padding: 0; overflow: visible; }
