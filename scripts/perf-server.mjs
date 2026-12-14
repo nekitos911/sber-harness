@@ -83,7 +83,7 @@ async function run() {
 // Interleave revisions on identical files so the project hash order and the OS cache match.
 async function compareHistory(revision) {
   const root = tmpDir('harness-history-pair-');
-  const source = execFileSync('git', ['show', revision + ':server/history.js'], { encoding: 'utf8' });
+  const source = execFileSync('git', ['show', revision + ':server/history.js'], { encoding: 'utf8', windowsHide: true });
   const historyUrl = new URL('../server/history.js', import.meta.url);
   const absolute = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_, quote, spec) => 'from ' + JSON.stringify(new URL(spec, historyUrl).href));
   const baseline = await import('data:text/javascript;base64,' + Buffer.from(absolute).toString('base64'));

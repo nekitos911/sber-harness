@@ -71,7 +71,7 @@ test('three independent worktrees can edit two lines of one TypeScript method an
     { start: 4, count: 1 }, { start: 7, count: 1 }, { start: 15, count: 1 },
   ]);
   assert.equal(outcome.contributors.length, 3);
-  assert.equal(spawnSync(process.execPath, [file], { cwd: target }).status, 0);
+  assert.equal(spawnSync(process.execPath, [file], { windowsHide: true, cwd: target }).status, 0);
   const child = addTree('dependent');
   await applyIntegration(child, (await readTarget()).changes);
   assert.equal(fs.readFileSync(path.join(child, file), 'utf8'), fs.readFileSync(path.join(target, file), 'utf8'));
@@ -135,8 +135,8 @@ test('textually clean candidate can fail a combined functional contract that pas
     (s) => s.replace('count() < 0', 'count() !== 0'),
   ]);
   assert.equal(outcome.kind, 'merged');
-  for (const { source } of captured.parts) assert.equal(spawnSync(process.execPath, [file], { cwd: source.cwd }).status, 0);
-  assert.equal(spawnSync(process.execPath, [file], { cwd: target }).status, 1);
+  for (const { source } of captured.parts) assert.equal(spawnSync(process.execPath, [file], { windowsHide: true, cwd: source.cwd }).status, 0);
+  assert.equal(spawnSync(process.execPath, [file], { windowsHide: true, cwd: target }).status, 1);
 });
 
 test('incompatible assertions require accepted observed equality contracts for the exact same requirement and input', () => {

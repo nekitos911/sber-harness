@@ -23,7 +23,7 @@ export function rememberChecks(session, checks) {
   proposed.set(session, { turn: session.turnCount, commands: [...commands].slice(-32) });
 }
 
-function isCheck(cmd, planned) {
+export function isCheck(cmd, planned) {
   if (planned?.includes(cmd) || build.test(cmd)) return true;
   const [runner, ...args] = cmd.split(/\s+/);
   return ['mvn', 'mvn.cmd', 'mvnw', 'mvnw.cmd', './mvnw', '.\\mvnw.cmd'].includes(runner) &&

@@ -29,9 +29,9 @@ test('isolated user and project GigaCode compatibility', { timeout: 175000 }, ()
     put(path.join(project, 'GIGACODE.md'), 'Synthetic project context');
     put(path.join(tmp, 'included', 'GIGACODE.md'), 'Synthetic included context');
     put(path.join(project, 'nested', '.keep'), '');
-    execFileSync('git', ['init', '-q', '--initial-branch=main'], { cwd: project, env, timeout: 10000 });
+    execFileSync('git', ['init', '-q', '--initial-branch=main'], { windowsHide: true, cwd: project, env, timeout: 10000 });
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'Fixture'],
-      { cwd: project, env, timeout: 10000 });
+      { windowsHide: true, cwd: project, env, timeout: 10000 });
     const mcp = { command: process.execPath, args: [path.join(current, 'scripts', 'mock-mcp.js')] };
     const hooks = names => ({ UserPromptSubmit: [{ hooks: names.map(name => ({ name, type: 'command', command: 'fixture-only', timeout: 5000 })) }] });
     put(path.join(user, 'settings.json'), { hooks: hooks(['user-security', 'native-hint']), mcpServers: { 'user-service': mcp, 'disabled-service': mcp } });
@@ -60,7 +60,7 @@ test('isolated user and project GigaCode compatibility', { timeout: 175000 }, ()
     const run = (label, root) => {
       const output = path.join(tmp, label);
       execFileSync(process.execPath, [path.join(import.meta.dirname, 'probe.mjs'), root, tmp, output, path.join(tmp, label + '-data')],
-        { cwd: root, env, timeout: 85000, stdio: 'pipe' });
+        { windowsHide: true, cwd: root, env, timeout: 85000, stdio: 'pipe' });
       return JSON.parse(fs.readFileSync(output + '.json', 'utf8'));
     };
     const results = { ...(before ? { baseline: run('baseline', before) } : {}), integration: run('integration', current) };

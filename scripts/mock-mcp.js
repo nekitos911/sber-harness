@@ -114,7 +114,7 @@ function pullRequests(name, value, args) {
     if (action === 'get') {
       if (!gitDir) return pr;
       const headAt = (name) => {
-        try { return execFileSync('git', ['--git-dir=' + gitDir, 'rev-parse', '--verify', 'refs/heads/' + name], { encoding: 'utf8' }).trim(); }
+        try { return execFileSync('git', ['--git-dir=' + gitDir, 'rev-parse', '--verify', 'refs/heads/' + name], { encoding: 'utf8', windowsHide: true }).trim(); }
         catch { return undefined; }
       };
       return { ...pr, head: { ...pr.head, sha: hideHead && fs.existsSync(hideHead) ? '0'.repeat(40) : headAt(pr.head.name) },

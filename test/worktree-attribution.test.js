@@ -25,7 +25,7 @@ test('only a successful observed Git creation in the registered repository estab
       if (!fs.existsSync(${JSON.stringify(gate)})) return;
       clearInterval(timer);
       emit({type:'tool_result', tool_id:'failed', status:'error', output:'already exists'});
-      require('node:child_process').execFileSync('git', ['-C', ${JSON.stringify(repo)}, 'worktree', 'add', '-qb', 'checked', ${JSON.stringify(dir)}]);
+      require('node:child_process').execFileSync('git', ['-C', ${JSON.stringify(repo)}, 'worktree', 'add', '-qb', 'checked', ${JSON.stringify(dir)}], { windowsHide: true });
       emit({type:'tool_result', tool_id:'create', status:'success', output:'Command: '+command+'\\nDirectory: (root)\\nOutput: OK\\nError: (none)\\nExit Code: 0\\nSignal: (none)\\nProcess Group PGID: 1'});
       emit({type:'result', status:'success'});
     }, 40);

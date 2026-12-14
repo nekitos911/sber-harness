@@ -193,6 +193,7 @@ test('worker_run over MCP: progress notifications while waiting; past its wait t
   const caller = await chat('caller');
   await waitFor(async () => (await state()).sessions.find((s) => s.id === caller.id).status === 'idle');
   const mcp = spawn(process.execPath, [path.join(CODE_ROOT, 'mcp', 'harness-mcp.js')], {
+    windowsHide: true,
     // the harness's own env would override URL and token: this child talks to the test server
     env: { HARNESS_URL: h.srv.url, HARNESS_TOKEN: h.srv.token, HARNESS_SESSION_ID: caller.id },
     stdio: ['pipe', 'pipe', 'inherit'],

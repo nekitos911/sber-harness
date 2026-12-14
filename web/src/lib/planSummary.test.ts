@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
-import { openPlanItems, planAlert, planSummary } from './planSummary.ts'
+import { nativePlan, openPlanItems, planAlert, planSummary } from './planSummary.ts'
 
 test('кнопка плана различает вопросы, сбои и неизвестный статус', () => {
   assert.equal(planAlert('attention'), 'ask')
@@ -54,4 +54,74 @@ test('native plan preserves repeated and long entries without inferring an activ
   assert.equal(planSummary([], items.length, true, null).progress, 'Осталось 153')
   assert.equal(planSummary([], items.length, true, null).current, undefined)
   assert.deepEqual(openPlanItems(), [])
+})
+
+const published: NonNullable<Session['planProgress']> = {
+  revision: 2, turn: 4, updatedAt: 123,
+  steps: [
+    { text: 'Проверить список', status: 'completed' },
+    { text: 'Проверить список', status: 'pending' },
+    { text: 'Сверить ' + 'результаты'.repeat(65), status: 'in_progress' },
+    { text: 'Изменить формат', status: 'cancelled' },
+  ],
+}
+const chat = { status: 'running', turnCount: 4, planOpen: ['Устаревший фрагмент'], planProgress: published } as Session
+
+test('native counts only completed steps, preserving the full ordered list, including repeats and cancellations', () => {
+  const view = nativePlan(chat, true)!
+  assert.deepEqual(view.items.map(item => item.text), published.steps.map(step => step.text))
+  assert.deepEqual(view.items.map(item => item.status), ['completed', 'pending', 'in_progress', 'cancelled'])
+  assert.equal(view.progress, 'Готово 1 из 4')
+  assert.equal(view.revision, 2)
+  assert.equal(view.current, published.steps[2].text)
+  assert.equal(view.remaining, 2)
+})
+
+test('a status update at the same revision moves the current marker, and a closed plan wins over stale open text', () => {
+  const steps = published.steps.map(step => ({ ...step }))
+  steps[1].status = 'in_progress'
+  steps[2].status = 'completed'
+  const updated = { ...chat, planProgress: { ...published, steps } }
+  assert.equal(nativePlan(updated, true)?.current, steps[1].text)
+  assert.equal(nativePlan(updated, true)?.progress, 'Готово 2 из 4')
+  steps[1].status = 'cancelled'
+  assert.equal(nativePlan(updated, true), null)
+  assert.equal(nativePlan({ ...chat, planProgress: { ...published, steps: [] } }, true), null)
+})
+
+test('unconfirmed plans retain their entries without claiming work in progress', () => {
+  const pending = { ...chat, planProgress: { ...published, needsReview: true } }
+  assert.match(nativePlan(pending, true)!.notice, /после уточнения/)
+  for (const view of [nativePlan(pending, true), nativePlan(chat, false), nativePlan({ ...chat, status: 'stopped' }, true),
+    nativePlan({ ...chat, turnClosing: true }, true), nativePlan({ ...chat, waitingFor: 'answer' }, true)]) {
+    assert.equal(view?.current, undefined)
+    assert.equal(view?.items.length, 4)
+    assert.ok(view?.items.every(step => step.status !== 'in_progress'))
+  }
+})
+
+test('legacy plans show only the known remainder and both representations mask secrets', () => {
+  const legacy = nativePlan({ ...chat, planProgress: undefined, planOpen: ['A', 'A', 'token=secret'] }, true)!
+  assert.equal(legacy.progress, 'Осталось 3')
+  assert.equal(legacy.current, undefined)
+  assert.ok(legacy.items.every(step => step.status === 'open'))
+  assert.doesNotMatch(JSON.stringify(legacy), /secret/)
+  const view = nativePlan({ ...chat, planProgress: { ...published, revision: 1, steps: [
+    { text: 'Проверить token=secret и ghp_abcdefghijklmnopqrstuvwxyz', status: 'in_progress' },
+  ] } }, true)!
+  assert.doesNotMatch(JSON.stringify(view), /secret|ghp_/)
+  assert.equal(view.revision, undefined)
+})
+
+test('a legacy remainder marked for review stays a remainder until the agent publishes its own steps', () => {
+  const steps = [{ text: 'Проверить фильтр', status: 'pending' as const }]
+  const legacy = { ...published, steps, needsReview: true, legacy: true, revision: 1 }
+  const view = nativePlan({ ...chat, planProgress: legacy }, true)!
+  assert.equal(view.count, 'Осталось 1')
+  assert.equal(view.progress, 'Осталось 1')
+  assert.match(view.notice, /после уточнения/)
+  assert.equal(view.items[0].status, 'open')
+  const confirmed = nativePlan({ ...chat, planProgress: { ...published, steps } }, true)!
+  assert.equal(confirmed.progress, 'Готово 0 из 1')
+  assert.equal(confirmed.notice, '')
 })

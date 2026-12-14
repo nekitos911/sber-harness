@@ -25,7 +25,7 @@ const SEARCH = 'Инструменты Harness ищи через tool_search «h
 const DISCOVERY = SEARCH + ' Свой сервис проверь через inspect_context(mcp_query) без workspace_id и role. Сверь observedTools. При повторе передай known_fact из factId. Не запрашивай снова полученные схемы. При неизвестном результате сначала сверь факты.';
 const PREVIEW = 'Перед делегированием проверь facilities(workspace_id,role,profile,read_only) для исполнителя отдельно от себя. Сверь схему и отклик MCP/REST, включая ошибки элементов. В requiredMcp укажи точный инструмент и expect. Для сервера проекта проверь профиль там. Для отложенного подключения — mcp_enable, для шлюза — mcp_search → mcp_describe → mcp_call. Допуск запрашивай лишь при отсутствии разрешённого маршрута.';
 const REUSE = 'Уточнения направляй прежнему владельцу через send_message после plan_status и worker_inspect. Проверь квитанцию. Критерии меняет revise_plan.';
-const TEAM = 'Сверь inspect_context.team и contracts. Факты соседей: worktree_peers(scope="team",session_id). Передавай совместимость и доказательства через send_message(contract_proposal) координатору, он подтверждает contract_confirmation. Для чтения — read_request с ID и plan_revision. Порядок работ решай через ask(answer_authority:"coordination") и answer_question с ID, ходом и ревизией. Это не меняет прав.';
+const TEAM = 'Сверь inspect_context.team и contracts. Адреса коллег — worker_list(scope="contacts"). Нужный факт сообщи через send_message по ID, без пересылки переписки. В плане сверяй worktree_peers(scope="team",session_id), для чтения — read_request с ID и plan_revision. Изменения контракта предложи через send_message(contract_proposal) координатору, он подтверждает contract_confirmation. Порядок работ решай через ask(answer_authority:"coordination") и answer_question с ID, ходом и ревизией.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
 const SUPERVISE = 'При worker_checkpoint сверь worker_inspect с поручением и снимком. Отклонение исправляй через send_message(subtype="requirements_clarification",expected_turn,plan_revision). При продолжающемся ущербе — worker_stop с теми же ограничениями. Повтор или тишина не основание для остановки. Учитывай фоновые процессы.';
@@ -68,6 +68,20 @@ const autonomyPreference = {
 };
 const AUTONOMY_SOURCE = 'Если пользователь дал явную инструкцию о смене самостоятельности, проверь текущий режим. При необходимости передай autonomy_propose с ID исходного сообщения и точной инструкцией. Цитаты и обсуждение сами режим не меняют.';
 
+function routedWork(s, ctx) {
+  if (s.investigationOnly) return 'Исследуй только на чтение.';
+  if (s.orchestrationPlan || ctx.route.planId) return 'Сверь plan_status. Действующий план меняй через revise_plan, не дублируй принятые узлы.';
+  const local = ctx.rootEditors?.length ? 'Простую локальную правку выполни сам доступным редактором.'
+    : ctx.rootShell ? 'Простые команды выполни сам. Не обходи запреты на правку.'
+      : 'Поручи правки назначенным исполнителям.';
+  if (ctx.canPlan === false) return local;
+  const strategy = ctx.strategy ?? ctx.route.preference;
+  if (strategy === 'solo') return local + ' ' + executionPreference.solo;
+  const assess = strategy === 'adaptive' && ctx.route.assessmentPending ? ' Если части независимы, укажи independent_parts в assess_work.' : '';
+  return local + ' После разведки оцени независимость результатов до серии действий в разных проектах.' + assess +
+    ' Даже при одинаковой процедуре поручи независимые части разным исполнителям в одном submit_plan. Для каждого узла укажи workspaceId, результат, критерии и зависимости. Неделимую правку не дроби. Не выполняй принятые узлы сам. План меняй через revise_plan.';
+}
+
 export function buildAgentInstructions(s, ctx) {
   if (ctx.strategy === 'plan' && !s.parentId) return [
     '[harness] Режим планирования. Изучи цель на чтение и представь пользователю план, зависимости и критерии проверки.',
@@ -83,18 +97,18 @@ export function buildAgentInstructions(s, ctx) {
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
     ctx.hints, ctx.links,
   ].filter(Boolean).join('\n\n');
-  const preference = !s.parentId && (ctx.native || ctx.managed) && executionPreference[ctx.strategy];
   if (ctx.route) return [
     `[harness] Координатор WorkRun ${ctx.route.id}. Сервер выбрал ${ctx.route.strategy}: ${ctx.route.reason}.`,
     COMMON, DISCOVERY, PREVIEW, ctx.sourceAccess && SOURCE_ACCESS, ctx.hints,
     ctx.assess ? ASSESS : ctx.route.assessmentPending && 'Оцени объём через assess_work с finding.', scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
-    'Для простого вопроса ответь сам. Пути проектов узнай через workspace_list. Работай с доступными в этом запуске инструментами. Для правок в проектах используй назначенных исполнителей. Узлы запускает submit_plan, действующий план меняет revise_plan. Сверь результаты с поручением.',
-    'По нескольким задачам сначала получи краткий список. Читай только нужные поля и вложения. Большие файлы сохраняй на диск, если инструмент это позволяет. Не выводи Base64, полные журналы сборки и повторные копии файлов в чат. Заверши доступные шаги, даже если одна проверка недоступна.',
+    'Сверь workspace_list и границы допуска. ' + routedWork(s, ctx),
+    'Сверь уже запущенное, не повторяй фоновые команды. Начни с task_list(brief:true), если нужны карточки Harness, затем task_get по ID. Собери краткие сводки и доказательства. Читай нужные фрагменты, не копируй целые файлы, Base64 и журналы в чат. При блокере заверши доступные шаги.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
-    preference, ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
+    ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
+  const preference = !s.parentId && (ctx.native || ctx.managed) && executionPreference[ctx.strategy];
   const readonly = s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
   let protocol = s.plan ? [DISCOVERY, ctx.sourceAccess && SOURCE_ACCESS, TEAM, readonly && 'Исследуй назначенную область только на чтение.', COMMON].filter(Boolean).join(' ')
     : ctx.managed || ctx.native ? SUBAGENT_CONTEXT : '';

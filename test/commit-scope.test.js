@@ -147,7 +147,7 @@ test('agent with a valid RESULT for another tree cannot publish; pending approva
     import fs from 'node:fs';
     import { execFileSync } from 'node:child_process';
     import { setTimeout as sleep } from 'node:timers/promises';
-    const run = (...args) => execFileSync('git', args, { encoding:'utf8' }).trim();
+    const run = (...args) => execFileSync('git', args, { windowsHide: true, encoding:'utf8' }).trim();
     fs.writeFileSync(process.env.READY, JSON.stringify({ cwd:process.cwd(), remote:run('remote'), indexed:run('diff','--cached','--name-only') }));
     while (!fs.existsSync(process.env.GATE)) await sleep(20);
     const action = fs.readFileSync(process.env.GATE,'utf8');

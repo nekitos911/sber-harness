@@ -184,6 +184,14 @@ export interface ResumeChoice {
 export interface Session {
   shellProfile?: string
   planOpen?: string[]
+  planProgress?: {
+    revision: number
+    turn: number
+    updatedAt: number
+    legacy?: boolean
+    needsReview?: boolean
+    steps: { text: string; status: 'pending' | 'in_progress' | 'completed' | 'cancelled' }[]
+  }
   deferredQuestionCount?: number
   ownership?: { state: 'harness' | 'external_active' | 'external_idle' | 'unknown' | 'handoff'; provider: string;
     externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
@@ -405,7 +413,7 @@ export interface Message {
   link?: string | null // e.g. the GigaCode login URL
   action?: 'pick-model' | null // failure the user fixes by choosing another model
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
-  runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean }
+  runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean; rootEditors?: string[] }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
   question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answerDelivery?: Message['deliveryState']; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null

@@ -1852,7 +1852,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   const { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
-    mailMetadata, countMail, queueAgentMail, relatedMail, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops } = createAgentMail({
+    mailMetadata, countMail, queueAgentMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops } = createAgentMail({
     config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
     notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants,
   });
@@ -1964,7 +1964,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   const runWaiters = new Map(); // sessionId -> [resolve]
   const READ_ONLY_TOOLS = new Set(['inspect_context', 'mcp_search', 'mcp_describe', 'mcp_call', 'workflow_read_source',
-    'read_chat_history', 'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report']);
+    'read_chat_history', 'whoami', 'check_in', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list', 'send_message', 'ask', 'worker_done', 'sdd_read', 'sdd_report']);
   const questionTimers = new Map();
   const QUESTION_PICKUP_MS = 60000; // a waiting parent polls every ≤25 s (harness-mcp WAIT_SLICE_MS)
 
@@ -2046,6 +2046,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const worker = await startWorker(task, { workspaceId: task.workspaceId, agent, model, approvalMode: mode,
         worktree: a.worktree ?? (elsewhere && other.isGit ? 'new' : 'current'), name: a.name, agentProfile: a.profile,
         notes: [profile?.body, a.spec].filter(Boolean).join('\n\n'), helper: {
+          ...(independent && { independentReview: true }),
           ...(background ? { askedParent: true } : { awaitedBy: caller.id }), ...(a.mcp?.length ? { mcpInclude: a.mcp } : {}),
         } }, caller);
       if (worker.parentId !== caller.id) fail(409, `Проверенный результат у ${worker.id}. Откройте его через worker_start с этой карточкой.`);
@@ -2107,7 +2108,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       // `mcp`: servers the caller knows this task needs, on even when they are off for sub-agents (subagentMcpExclude)
       checkWait();
       const mcp = Array.isArray(a.mcp) ? a.mcp.filter((x) => typeof x === 'string' && (!caller.readOnly || caller.mcpInclude?.includes(x))) : [];
-      sessions.update(s.id, { ...(dispatchKey ? { dispatchKey } : {}), ...(writerRoot ? { writerRoot } : {}), ...(background ? { awaitedBy: null, askedParent: true } : { awaitedBy: caller.id }), ...(readOnly ? { readOnly: true } : {}), ...(mcp.length ? { mcpInclude: mcp } : {}) });
+      sessions.update(s.id, { ...(independent && { independentReview: true }),
+        ...(dispatchKey ? { dispatchKey } : {}), ...(writerRoot ? { writerRoot } : {}), ...(background ? { awaitedBy: null, askedParent: true } : { awaitedBy: caller.id }), ...(readOnly ? { readOnly: true } : {}), ...(mcp.length ? { mcpInclude: mcp } : {}) });
       const readOnlyNote = readOnly ? 'Работай только на чтение: ничего не создавай и не меняй (кроме отчёта через worker_done).' : null;
       sessions.deliver(s.id, { from: caller.id, text: [profile?.body, readOnlyNote, `## Задание\n${a.spec}`].filter(Boolean).join('\n\n') });
     } catch (e) {
@@ -3126,6 +3128,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   function preamble(s) {
     const plainProject = isPlainProject(findWs(s.workspaceId));
     const routed = routedCoordinator(s);
+    const rootTools = routed ? sessions.rootToolsFor?.(s) ?? [] : [];
     const assigned = routed || nativeWork(s) || s.plan || s.taskId || s.role === 'coordinator';
     const deferred = s.parentId && toolAllowed('mcp_enable', s) ? config.orchestration?.subagentMcpExclude : null;
     const access = deferred?.length && resolveMcpAccess(config, { session: s, cwd: s.cwd, agentCfg: config.agents[s.agent] });
@@ -3133,6 +3136,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const mcpOff = off.length ? `По запросу подключаются MCP: ${off.join(', ')}. Когда понадобится сервер, вызови inspect_context с mcp_query по его имени, затем передай enableRequest в mcp_enable. При отложенном перезапуске заверши ход.` : null;
     const instructions = buildAgentInstructions(s, {
       plainProject,
+      rootShell: rootTools.includes('run_shell_command'),
+      rootEditors: rootTools.filter(name => name !== 'run_shell_command'),
       native: nativeWork(s), strategy: config.orchestration?.strategy === 'plan' || s.approvalMode === 'plan' ? 'plan'
         : s.workRoute?.executionMode === 'team' ? 'team' : config.orchestration?.strategy, documentation: documentationOnly(s) ? workflowContext(s.workflow) : null,
       route: routed ? s.workRoute : null,
@@ -4024,8 +4029,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       inputSchema: obj({ action: str('operation', { enum: ['areas', 'list', 'stat', 'read', 'search', 'git_status', 'write', 'mkdir', 'keep', 'artifact_read', 'remove', 'check_start', 'check_status', 'check_wait'] }),
         zone: str('assigned workspace or own temp', { enum: ['workspace', 'temp'] }), path: str('exact relative path'), text: str('text content or literal search needle'),
         source_node: str('accepted plan node ID for artifact_read'), encoding: str('file data encoding', { enum: ['utf8', 'base64'] }),
+        if_read: str('read only: "new" for readId, then that ID to skip unchanged content. Omit for full content.', { pattern: '^(?:new|[a-f0-9]{64})$' }),
         version: str('version returned by read'), temporary: { type: 'boolean' }, retry: { type: 'boolean' }, id: str('check receipt id') }, ['action']),
-      run: (args, caller) => workspaceOperation(caller, args),
+      run: (args, caller, _scoped, stillAuthorized) => workspaceOperation(caller, args, stillAuthorized),
     },
     {
       name: 'workflow_prepare',
@@ -4397,13 +4403,27 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         taskKey: c.taskId && tasks.find(c.taskId) ? tasks.key(tasks.find(c.taskId)) : null } : { id: null, role: 'user' }),
     },
     {
+      name: 'check_in',
+      description: 'Call once between actions. Apply any messages in the extra reply block before proceeding. Never poll.',
+      inputSchema: obj({}),
+      run: (_, c) => {
+        if (!sessions.isRunning(c.id) || !sessions.mcpAttempt(c.id)?.id) fail(403, 'Нужна активная попытка MCP этого чата');
+        // Only the stdio bridge can reserve a correction and attach it to the result.
+        const next = sessions.projectBatchAdvice?.(c);
+        return { ok: true, ...(next && { next }) };
+      },
+    },
+    {
       name: 'task_list',
       description: 'List tasks on the board. ready=true returns todo/backlog tasks whose deps are all done.',
-      inputSchema: obj({ status: str('backlog | todo | in_progress | review | done', { enum: ['backlog', 'todo', 'in_progress', 'review', 'done'] }), ready: { type: 'boolean', description: 'only ready tasks' } }),
+      inputSchema: obj({ status: str('backlog | todo | in_progress | review | done', { enum: ['backlog', 'todo', 'in_progress', 'review', 'done'] }),
+        ready: { type: 'boolean', description: 'only ready tasks' },
+        brief: { type: 'boolean', description: 'Only id, key, title, workspaceId and status. Use task_get(id) for details.' } }),
       run: (a, c) => {
         const ids = agentPlanTaskIds(c);
         return tasks.list({ status: a.status, ready: a.ready }).filter((task) => !ids || ids.has(task.id))
-          .map((task) => agentTaskView(task, c));
+          .map((task) => a.brief ? { id: task.id, key: task.externalId || task.id, title: task.title,
+            workspaceId: task.workspaceId ?? null, status: task.status } : agentTaskView(task, c));
       },
     },
     {
@@ -4620,9 +4640,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'worker_list',
-      description: 'Your workers (direct children, also in other worktrees): status, task, worktree, persistent flag and last output. Do not poll it in a loop: the harness wakes you.',
-      inputSchema: obj({}),
-      run: (_, c) => (c ? sessions.children(c.id).filter((child) => !blindRoundOpen(child)) : sessions.list().filter((s) => s.role === 'worker')).map(sessionInfo),
+      description: 'Direct workers by default. For short peer messages use scope="contacts" to find live session IDs in this work. Pass nextOffset as offset for the next page. Do not poll.',
+      inputSchema: obj({ scope: str('Available recipients for info messages', { enum: ['contacts'] }),
+        offset: { type: 'integer', minimum: 0 } }),
+      run: (a, c) => {
+        if (a.scope === 'contacts') {
+          if (!c || c.acpRecovery || !toolAllowed('send_message', c)) fail(403, 'Обмен сообщениями недоступен этому чату');
+          return mailContacts(c, a.offset);
+        }
+        if (a.offset != null) fail(400, 'Укажите scope="contacts" для списка адресатов');
+        return (c ? sessions.children(c.id).filter(child => !blindRoundOpen(child)) : sessions.list().filter(s => s.role === 'worker')).map(sessionInfo);
+      },
     },
     sendMessageTool,
     {
@@ -5256,16 +5284,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (name === 'mcp_enable' && !args.action && !args.session_id && !canRequestMcp(config, actor, args.server)) fail(403, 'MCP server is unavailable for this session');
     if (name === 'send_message' && args.to === 'affected' && args.subtype === 'contract_confirmation' && teamMembership(actor)?.plan.owner === actor.id) return;
     if (name === 'send_message' && !['parent', 'user', '@all', '@idle'].includes(args.to) && !args.to.startsWith('@worktree:')) {
-      if (teamMembership(actor) || actor.plan) {
-        if (relatedMail(actor, sessions.find(args.to))) return;
-        fail(403, 'MCP recipient is outside this team');
-      }
-      const recipients = descendants(actor);
-      const parent = actor.parentId && sessions.find(actor.parentId);
-      if (!(args.to === parent?.id || recipients.some((child) => child.id === args.to) ||
-        (parent && sessions.children(parent.id).some((peer) => peer.id === args.to)))) {
-        fail(403, 'MCP recipient is outside this team');
-      }
+      if (args.to === actor.id) fail(400, 'нельзя написать самому себе');
+      if (!mayAddress(actor, sessions.find(args.to), args.subtype)) fail(403, 'MCP recipient is outside this team');
     }
   }
 

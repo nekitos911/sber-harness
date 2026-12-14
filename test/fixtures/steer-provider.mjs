@@ -68,6 +68,21 @@ async function tool(id, name, args) {
 async function prompt(text) {
   if (env.HARNESS_PARENT_SESSION_ID && text.includes('#linger-child')) return gate('child.finish');
   append('prompts.jsonl', text);
+  if (text.includes('#project-batch')) {
+    for (const [index, subdir] of ['repo', 'repo', 'other'].entries()) {
+      const id = 'build-' + index;
+      const folder = path.join(cwd, subdir);
+      const rawInput = index === 2 ? { command: 'cd /d "' + folder + '" && npm run build' }
+        : { cwd: folder, command: 'npm run build' };
+      update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'Shell', status: 'in_progress', rawInput,
+        _meta: { toolName: 'run_shell_command', provenance: 'builtin' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed',
+        rawOutput: { type: 'shell_result', version: 1, exitCode: 0, output: 'done' } });
+      await tool('after-' + index, 'check_in', {});
+    }
+    await tool('again', 'check_in', {});
+    return;
+  }
   const successfulReads = text.endsWith('#guard-success');
   if (successfulReads || text.endsWith('#guard-flow') || text.endsWith('#guard-no-reply')) {
     const args = { path: successfulReads ? 'README.md' : '' };
@@ -85,6 +100,30 @@ async function prompt(text) {
     if (text.endsWith('#guard-no-reply')) return;
     await tool('advice', 'send_message', { to: 'user', body: 'Fixture side effect' });
     if (fs.existsSync(path.join(cwd, 'advice.drop'))) await tool('retry', 'whoami', {});
+    return;
+  }
+  if (text.includes('#steer-native-batch')) {
+    const begin = id => update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'Shell', status: 'in_progress',
+      rawInput: { command: 'append ' + id }, _meta: { toolName: 'run_shell_command', provenance: 'builtin' } });
+    const finish = id => {
+      append('operations.jsonl', id);
+      update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed',
+        rawOutput: { type: 'shell_result', version: 1, exitCode: 0, output: 'done' } });
+    };
+    update({ sessionUpdate: 'plan', entries: [{ content: 'Проверить первый вариант', status: 'in_progress' }] });
+    begin('native-a');
+    begin('native-b');
+    await gate('a.done');
+    finish('native-a');
+    await gate('b.done');
+    finish('native-b');
+    while (!cancelled && !fs.existsSync(path.join(cwd, 'native.end'))) await pause(25);
+    return;
+  }
+  if (text.includes('#native-correction')) {
+    append('operations.jsonl', 'new decision');
+    update({ sessionUpdate: 'plan', entries: [{ content: 'Сверить новое условие', status: 'completed' }] });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Уточнение учтено' } });
     return;
   }
   if (text.endsWith('#steer-shell')) {

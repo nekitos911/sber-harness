@@ -163,7 +163,7 @@ test('a clean text merge breaks the HTTP contract only on the combined candidate
   for (const file of ['api.cjs', 'consumer.cjs']) {
     assert.equal(gitIn(repo, 'show', mergedTree + ':' + file), fs.readFileSync(path.join(candidate, file), 'utf8'));
   }
-  const combined = spawnSync(process.execPath, ['check.cjs'], { cwd: candidate, encoding: 'utf8', timeout: 10000 });
+  const combined = spawnSync(process.execPath, ['check.cjs'], { windowsHide: true, cwd: candidate, encoding: 'utf8', timeout: 10000 });
   assert.equal(combined.status, 1);
   assert.match(combined.stderr, /undefined/);
   assert.match(combined.stderr, /17/);

@@ -119,7 +119,7 @@ test('the desktop path answers --check and --print-config without taking a live 
   const dataDir = tmp('harness-desktop-check-');
   // a running harness holds its data dir through server.json: reporting on this machine must not fight it for the lock
   fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify({ pid: process.pid, port: 4777 }));
-  const run = (flag) => spawnSync(process.execPath, [path.join(CODE_ROOT, 'scripts', 'desktop.js'), flag, '--data-dir', dataDir], { cwd: CODE_ROOT, encoding: 'utf8', timeout: 60000 });
+  const run = (flag) => spawnSync(process.execPath, [path.join(CODE_ROOT, 'scripts', 'desktop.js'), flag, '--data-dir', dataDir], { windowsHide: true, cwd: CODE_ROOT, encoding: 'utf8', timeout: 60000 });
   try {
     const printed = run('--print-config');
     assert.equal(printed.status, 0, printed.stderr);

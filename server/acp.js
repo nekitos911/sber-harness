@@ -11,11 +11,12 @@ import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { providerMcpName, rootShellAllowed } from './launchers.js';
+import { editorTargets, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
+import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
-import { safeNativeRead, readWorkspaceText } from './workspace-operations.js';
+import { nativeWritePath, safeNativeRead, readWorkspaceText } from './workspace-operations.js';
 import { acpFailureDisposition } from './acp-recovery.js';
 import { acpModelCatalogue, catalogueHit } from './models.js';
 
@@ -192,6 +193,15 @@ function observePermissionTool(calls, update) {
   }
   const prior = calls.get(id);
   const name = providerMcpName(meta?.toolName, meta);
+  if (prior?.editor || ROOT_EDITORS.includes(meta?.toolName)) {
+    const editor = prior?.editor ?? meta.toolName;
+    const input = isEmptyInput(update.rawInput) ? null : update.rawInput;
+    if ((calls.has(id) && !prior?.editor) || (meta?.toolName && meta.toolName !== editor) ||
+        meta?.serverId !== undefined || (meta?.provenance !== undefined && meta.provenance !== 'builtin') ||
+        (input && prior?.input && !isDeepStrictEqual(prior.input, input))) calls.set(id, null);
+    else calls.set(id, { editor, builtin: prior?.builtin || meta?.provenance === 'builtin', input: input ?? prior?.input });
+    return;
+  }
   if (prior?.shell || (meta?.toolName === 'run_shell_command' && !name)) {
     const command = update.rawInput?.command;
     if ((calls.has(id) && !prior?.shell) || (meta?.toolName && meta.toolName !== 'run_shell_command') ||
@@ -381,6 +391,7 @@ export function acpEvents(update) {
       return out;
     }
     case 'plan':
+      if (!Array.isArray(update.entries) || update.entries.some(e => typeof e?.content !== 'string' || !e.content.trim())) return [];
       return [{ type: 'plan', entries: update.entries || [], text: `План:\n${(update.entries || []).map((e) => `${e.status === 'completed' ? '✓' : e.status === 'in_progress' ? '…' : '·'} ${e.content}`).join('\n')}` }];
     default:
       return []; // user_message_chunk, current_mode_update, ...
@@ -546,7 +557,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     const provider = acpProviderId(o.agent, o.cwd, key, o.ctx.agentCfg?.isolatedHome);
     if (o.expectedReload && (o.expectedReload.sessionId !== o.externalSessionId || o.expectedReload.provider !== provider))
       throw new Error('Исходный провайдер ACP изменился. Автоматическая загрузка сессии остановлена.');
+    const rootClientWrite = !!(o.clientFs && !o.readOnly && !o.ctx.acpRecovery && o.ctx.rootEditors?.length);
     const policy = JSON.stringify([o.policy, o.command.file, o.cwd, args, o.roots, !!o.ctx.session?.readOnly, o.ctx.session?.mcpInclude,
+      rootClientWrite, o.ctx.rootEditors,
       o.ctx.session?.allowedTools, o.ctx.session?.workspaceFence && o.ctx.session?.plainRootId]);
     if (cur && !cur.dead) {
       if (cur.policy === policy) return cur;
@@ -656,6 +669,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
         if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
         if (c.turn?.permissionTools && params.update) observePermissionTool(c.turn.permissionTools, params.update);
+        if (c.turn?.editorWrites?.size && ['completed', 'failed'].includes(params.update?.status)) {
+          for (const [file, grant] of c.turn.editorWrites) {
+            if (grant.id === params.update.toolCallId) c.turn.editorWrites.delete(file);
+          }
+        }
         const events = acpEvents(params.update);
         // New output after end_turn closes this window; usage telemetry alone does not.
         const invalidatesFollowup = events.some((event) => ['text', 'thought', 'tool_call', 'tool_result', 'init', 'session'].includes(event.type));
@@ -683,6 +701,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
+          if (c.turn?.yielding) return { outcome: { outcome: 'cancelled' } };
           if ((c.turn?.workspaceFence ?? o.ctx.session?.workspaceFence) && !c.readOnly && !wantsQuestion) {
             const toolCall = params.toolCall;
             const turn = c.turn;
@@ -695,7 +714,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               }
               return { outcome: { outcome: 'cancelled' } };
             };
-            if (external || meta?.toolName === 'run_shell_command') {
+            if (external || meta?.toolName === 'run_shell_command' || ROOT_EDITORS.includes(meta?.toolName)) {
               const options = Array.isArray(params.options) ? params.options.filter(o => typeof o?.optionId === 'string' && o.optionId) : [];
               const once = approvalOption(options);
               if (!once || options.filter(o => o.optionId === once.optionId).length !== 1) return deny();
@@ -716,6 +735,21 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               }
               const id = toolCall.toolCallId;
               const observed = turn?.permissionTools?.get(id);
+              if (ROOT_EDITORS.includes(meta?.toolName)) {
+                if (!observed?.editor || observed.editor !== meta.toolName || typeof id !== 'string' ||
+                    params.sessionId !== c.sessionId || once.kind !== 'allow_once' || meta.serverId !== undefined ||
+                    (meta.provenance === undefined ? !observed.builtin : meta.provenance !== 'builtin')) return deny();
+                const raw = toolCall.rawInput;
+                const files = turn.editorPaths(observed.editor, raw);
+                if (!files || (observed.input && !isDeepStrictEqual(observed.input, raw)) ||
+                    (rootClientWrite && observed.editor === 'write_file' && typeof raw.content !== 'string')) return deny();
+                turn.permissionTools.set(id, null);
+                if (rootClientWrite) for (const file of files) {
+                  turn.editorWrites.set(file, { id, editor: observed.editor, input: raw });
+                }
+                turn.emit({ type: 'permission_auto', toolId: id, tool: observed.editor, why: 'Полный доступ в общей папке' });
+                return { outcome: { outcome: 'selected', optionId: once.optionId } };
+              }
               const command = toolCall.rawInput?.command;
               if (!observed?.shell || typeof id !== 'string' || params.sessionId !== c.sessionId ||
                   meta.serverId !== undefined || (meta.provenance === undefined ? !observed.builtin : meta.provenance !== 'builtin') ||
@@ -780,10 +814,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           return { content: lines.slice(from, params.limit ? from + params.limit : undefined).join('\n') };
         }
         if (method === 'fs/write_text_file') {
-          if (o.ctx.session?.workspaceFence) throw Object.assign(new Error('Запись выполняется через workspace_ops в допущенных путях'), { code: -32602 });
           if (c.readOnly) throw Object.assign(new Error('ACP: восстановление разрешает только чтение'), { code: -32600 });
-          if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
           const file = guard(params.path);
+          if (o.ctx.session?.workspaceFence) {
+            const turn = c.turn;
+            const grant = rootClientWrite && turn?.editorWrites?.get(file);
+            if (!grant || params.sessionId !== c.sessionId || !turn.editorPaths(grant.editor, grant.input)?.includes(file) ||
+                typeof params.content !== 'string' || (grant.editor === 'write_file' && grant.input.content !== params.content)) {
+              throw Object.assign(new Error('Запись выполняется через workspace_ops в допущенных путях'), { code: -32602 });
+            }
+            turn.editorWrites.delete(file);
+          } else if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
           fs.mkdirSync(path.dirname(file), { recursive: true });
           if (c.turn) c.turn.markSideEffect();
           const content = String(params.content ?? '');
@@ -799,7 +840,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       const init = await Promise.race([
         // files stay the agent's own business by default: with the harness as its file system, GigaCode's «read before
         // edit» guard never saw the reads and refused every edit (agents.<id>.acpClientFs: true brings it back)
-        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: !!o.clientFs && !o.ctx.session?.workspaceFence && !o.ctx.session?.readOnly && o.ctx.session?.workflow?.intent !== 'draft-sdd' }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
+        patientRequest(c.rpc, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: !!o.clientFs, writeTextFile: rootClientWrite || (!!o.clientFs && !o.ctx.session?.workspaceFence && !o.ctx.session?.readOnly && o.ctx.session?.workflow?.intent !== 'draft-sdd') }, terminal: false } }, { idleMs: o.initTimeoutMs || ACP_INIT_TIMEOUT_MS, errFile }),
         exited.then(({ code }) => { throw new Error(`ACP-агент завершился при запуске (код ${exitCodeText(code)})`); }),
       ]);
       if (o.startup) o.startup.initializeMs = Math.round(performance.now() - initializingAt);
@@ -1002,6 +1043,14 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         c.turn = {
           workspaceFence: !!o.ctx.session?.workspaceFence,
           permissionTools: o.ctx.session?.workspaceFence ? new Map() : null,
+          editorWrites: o.clientFs && o.ctx.rootEditors?.length ? new Map() : null,
+          editorPaths(name, input) {
+            if (!prompting || stop || this.cancelling || o.readOnly || o.ctx.acpRecovery || !o.ctx.rootEditors?.includes(name)) return null;
+            try {
+              const files = editorTargets(name, input).map(file => nativeWritePath(o.cwd, file));
+              return files.length && o.ctx.rootEditorAllowed?.(name, files) === true ? files : null;
+            } catch { return null; }
+          },
           rootShellAllowed() {
             if (!prompting || stop || o.readOnly || o.ctx.acpRecovery || o.ctx.rootShell !== true) return false;
             try { return rootShellAllowed(o.ctx.session, o.ctx.agentCfg) && o.ctx.rootShellAllowed?.() === true; }
@@ -1044,7 +1093,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.selectedModel = c.models?.currentModelId ?? null;
         res.sessionId = c.sessionId;
         const r = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] }, undefined, (result) => {
-          if (result?.stopReason !== 'end_turn' || stop || c.dead || !o.launcher.acpFollowup) return;
+          if (result?.stopReason !== 'end_turn' || stop || c.dead || c.turn?.yielding || !o.launcher.acpFollowup) return;
           if (!o.onFollowup || !answered || c.held.size) return;
           c.followup = { publish: o.onFollowup, promptId: o.launcher.acpFollowupPromptId?.(result),
             expiresAt: performance.now() + FOLLOWUP_WINDOW_MS, delivered: false };
@@ -1054,7 +1103,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.stopReason = r?.stopReason;
         // before the result event: the turn closes at result, an error stop reason must already be known then
         if (r?.stopReason === 'cancelled') {
-          res.stopped = true;
+          // A cooperative yield between finished calls keeps this session and
+          // its transport. An explicit Stop or a rejected permission wins.
+          res.yielded = !!c.turn?.yielding && !stop && !workspaceDenied && !res.permissionRejected;
+          res.stopped = !res.yielded;
           if (workspaceDenied && !stop && !res.permissionRejected) res.workspaceDenied = true;
         } else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
         // GigaCode puts the step's usage in the chunk _meta (already emitted as 'usage'); other agents answer it here
@@ -1094,6 +1146,16 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     return {
       get pid() { return c?.child.pid ?? null; },
       startedAt: null, // not re-attachable: the process cannot outlive the harness (stdio pipes)
+      yieldForInput() {
+        if (!prompting || stop || workspaceDenied || res.permissionRejected || res.sawResult || !c?.turn ||
+            c.dead || conns.get(o.sid) !== c || c.turn.yielding || c.turn.cancelling || c.loading ||
+            c.held.size || c.turn.editorWrites?.size || !c.sessionId || c.sessionId !== res.sessionId) return false;
+        // No kill deadline and no connection drop. Only the response to this
+        // prompt can allow the next prompt on the same connection.
+        c.turn.yielding = true;
+        c.rpc.notify('session/cancel', { sessionId: c.sessionId });
+        return true;
+      },
       stop() {
         if (stop) return;
         stop = true;

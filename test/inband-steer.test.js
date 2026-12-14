@@ -7,9 +7,10 @@ import { startServer } from '../server/index.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const provider = fileURLToPath(new URL('./fixtures/steer-provider.mjs', import.meta.url));
-async function fixture(t, transport, { atRoot = false, launcher = 'mock' } = {}) {
+async function fixture(t, transport, { atRoot = false, launcher = 'mock', secondRepo = false } = {}) {
   const root = tmpDir();
   const repo = makeRepo(path.join(root, 'repo'));
+  if (secondRepo) makeRepo(path.join(root, 'other'));
   const cwd = atRoot ? root : repo;
   const agentsDir = path.join(root, 'profiles');
   fs.mkdirSync(agentsDir);
@@ -21,7 +22,7 @@ async function fixture(t, transport, { atRoot = false, launcher = 'mock' } = {})
     : { command: [process.execPath, provider] };
   const configOverrides = { history: { adopt: false }, recovery: { autoResume: false }, mcpServersFrom: null,
     integrations: { tasks: { enabled: false }, pr: { enabled: false } },
-    ...(atRoot ? { workspaces: { root, repos: ['repo'] } } : {}),
+    ...(atRoot ? { workspaces: { root, repos: secondRepo ? ['repo', 'other'] : ['repo'] } } : {}),
     agents: { fixture: { launcher, transport, agentsDir, ...launch } } };
   const h = await startTestServer(configOverrides);
   let reopened;
@@ -95,6 +96,51 @@ for (const transport of ['acp', 'headless']) test(transport + ' передаёт
   assert.deepEqual(f.records('operations'), ['A', 'В каталог отчётов', 'Только YAML', 'B', 'C']);
   assert.equal(f.records('prompts').length, 1);
   assert.deepEqual((await f.messages()).filter(m => m.answerTo).map(m => m.answerTo), [first.questionId, second.questionId]);
+});
+
+test('после обнаружения двух проектов ведущий один раз пересматривает самостоятельную работу', async t => {
+  const f = await fixture(t, 'acp', { atRoot: true, launcher: 'gigacode', secondRepo: true });
+  for (const name of ['after-0', 'after-1', 'after-2', 'again']) {
+    f.gate(name + '.open');
+    f.gate(name + '.publish');
+  }
+  await f.send('Собери результаты в сервисах из списка #project-batch', 'projects');
+  await waitFor(async () => (await f.receipt('projects')).state === 'completed');
+  const replies = f.records('mcp').map(row => JSON.parse(row.content[0].text));
+  assert.deepEqual(replies.map(r => !!r.next), [false, false, true, false]);
+  assert.match(replies[2].next, /independent_parts.*submit_plan/);
+  assert.match(f.records('prompts')[0], /check_in/);
+  assert.equal(f.records('prompts').length, 1);
+});
+
+test('обычный Enter после нативных команд передаёт уточнение в той же ACP-сессии, не обрывая ни одну команду', async t => {
+  const f = await fixture(t, 'acp', { launcher: 'gigacode', atRoot: true });
+  const current = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  await f.send('Проверь два результата #steer-native-batch', 'native-start');
+  await f.tool('native-b');
+  const before = await current();
+  await f.send('Уточняю условие #native-correction', 'native-fix');
+  f.gate('a.done');
+  await waitFor(() => f.records('operations').length);
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  assert.deepEqual(f.records('operations'), ['native-a']);
+  assert.equal((await f.receipt('native-fix')).state, 'queued');
+  f.gate('b.done');
+  await waitFor(async () => (await f.receipt('native-fix')).state === 'completed', { timeout: 6000, what: 'native-only clarification' });
+  const after = await current();
+  assert.ok(before.acpConnection.pid);
+  assert.equal(after.acpConnection.pid, before.acpConnection.pid);
+  assert.equal(after.externalSessionId, before.externalSessionId);
+  assert.deepEqual(f.records('operations'), ['native-a', 'native-b', 'cancel', 'new decision']);
+  const prompts = f.records('prompts');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /уточнение/i);
+  assert.equal(prompts[1].split('#native-correction').length, 2);
+  assert.equal((await f.receipt('native-start')).state, 'completed');
+  assert.ok(!(await f.messages()).some(m => /Остановлено пользователем/.test(m.text)));
+  assert.equal(after.planProgress.revision, 2);
+  assert.equal(after.planProgress.steps[0].status, 'completed');
+  assert.equal(after.queued, 0);
 });
 
 test('если нет ответа Harness, ответ на вопрос ждёт завершения команды и передаётся один раз', async t => {

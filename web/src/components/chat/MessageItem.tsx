@@ -134,6 +134,8 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
       {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
     </div>}
     <MessageActions at={m.at} status={state && labels[state]}>
+      {canCancel && state === 'queued' && m.turn > 0 &&
+        <span className="delivery-wait-label" aria-hidden>Ждёт передачи</span>}
       {canCancel && <span className="delivery-pending" role="status" tabIndex={0}
         aria-label={busy ? 'Отменяем…' : labels.queued} data-tip={busy ? 'Отменяем…' : labels.queued}>
         <Clock3 aria-hidden />

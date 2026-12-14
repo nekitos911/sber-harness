@@ -716,6 +716,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .msg-wrap > .msg-actions { opacity: 0; transition: opacity 140ms ease; }
 .msg-wrap:has(> .msg-actions .delivery-pending) { gap: 2px; }
 .msg-wrap > .msg-actions:has(.delivery-pending) { opacity: 1; flex-wrap: nowrap; margin-top: 0; }
+.delivery-wait-label { min-width: 0; font-size: var(--fs-sm); line-height: 1.2; text-align: right; overflow-wrap: anywhere; }
 .delivery-pending { display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: var(--r-1); cursor: help; }
 .delivery-pending svg { width: 14px; height: 14px; }
 .msg-wrap:has(:focus-visible) > .msg-actions { opacity: 1; }

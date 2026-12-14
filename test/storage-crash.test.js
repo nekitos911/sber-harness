@@ -140,7 +140,7 @@ test('kill during a DB write preserves a committed queue and journal; concurrent
   const dir = directory(t);
   function child(code) {
     const imports = `import fs from 'node:fs'; import { createStore } from ${JSON.stringify(new URL('../server/store.js', import.meta.url).href)}; const dir = process.argv[1];`;
-    const proc = spawn(process.execPath, ['--input-type=module', '-e', imports + code, dir], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', imports + code, dir], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     const exit = once(proc, 'exit');
     t.after(async () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill(); await exit; });
     return { proc, exit, message: once(proc, 'message').then(([value]) => value) };

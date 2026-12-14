@@ -19,11 +19,13 @@ import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
 import { turnWorkBrief } from './work-brief.js';
+import { notePlan, markPlanForReview } from './agent-plan.js';
+import { projectBatchHint, recordProjectAction } from './project-batch.js';
 import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaMissingToolName, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootShellAllowed, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaMissingToolName, gigaShellExitCode, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -782,12 +784,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return false;
   }
 
-  function canRunRootCommand(s, profile) {
-    if (!profile || profile.enabled === false || planning() || !rootShellAllowed(s, profile)) return false;
+  function rootToolsFor(s, profile = config.agents[s.agent]) {
+    if (!profile || profile.enabled === false || planning() || !routedCoordinator(s) || !s.atRoot) return [];
     const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
     const run = db.workRuns?.[s.routingId];
-    return !!root && samePath(root.path, s.cwd) && run?.owner === s.id && run.rootId === root.id &&
-      run.state === 'ready' && !run.planId && run.executionMode !== 'plan' && chatAccess(s).trusted;
+    if (!root || !samePath(root.path, s.cwd) || run?.owner !== s.id || run.rootId !== root.id ||
+        run.state !== 'ready' || run.planId || run.executionMode === 'plan' || !chatAccess(s).trusted) return [];
+    return rootNativeTools(s, profile);
   }
 
   function turnCtx(s, agentCfg, prompt, selection = modelSelection(s, agentCfg), accessPolicy) {
@@ -805,9 +808,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const access = resolveMcpAccess(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s });
     const r = runtime(s.id);
     const turn = r.turn;
-    const rootShell = fence && !r.recoveringAcp && !r.compressing && canRunRootCommand(s, cfg);
+    const rootTools = fence && !r.recoveringAcp && !r.compressing ? rootToolsFor(s, cfg) : [];
+    const rootEditors = rootTools.filter(name => name !== 'run_shell_command');
+    const grantEpoch = r.rootGrantEpoch;
+    const rootToolAllowed = (name, files = []) => {
+      if (!rootTools.includes(name) || !turn || r.rootGrantEpoch !== grantEpoch || r.turn !== turn ||
+          !r.running || r.closedEarly || r.stopRequested || r.recoveringAcp || r.compressing) return false;
+      const current = find(s.id);
+      if (!current || current.agent !== s.agent || current.cwd !== s.cwd || current.routingId !== s.routingId ||
+          current.workspaceId !== s.workspaceId || !rootToolsFor(current).includes(name)) return false;
+      const selected = current.workRoute?.workspaceIds;
+      return files.every(file => !insidePath(store.dataDir, file) && !db.workspaces.some(w =>
+        w.kind !== 'root' && w.path && insidePath(w.path, file) &&
+        (db.prefs?.agentAccessByWorkspace?.[w.id]?.trusted === false || hooks.worktreeReserved?.(w.path) ||
+          selected?.length && !selected.includes(w.id))));
+    };
     if (r.cur) r.cur.nativeMcpRoutes = hooks.nativeMcpRoutes?.(s, access);
-    // The lead's filesystem is read-only. Its own enabled MCP servers still use
+    // Managed operations keep their own policy. Enabled MCP servers still use
     // the requested approval mode. Both the launch and the live policy must agree.
     const externalMode = (actor, profile) => routedCoordinator(actor)
       ? actor.delegatedApprovalMode : actor.approvalMode ?? profile.approvalMode;
@@ -831,14 +848,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return {
       prompt,
       externalMcpPermission,
-      rootShell,
-      rootShellAllowed: () => {
-        const current = find(s.id);
-        return rootShell && r.turn === turn && r.running && !r.closedEarly && !r.stopRequested && !r.recoveringAcp &&
-          !r.compressing && !!current && current.agent === s.agent && current.cwd === s.cwd &&
-          current.routingId === s.routingId && current.workspaceId === s.workspaceId &&
-          canRunRootCommand(current, config.agents[current.agent]);
-      },
+      rootShell: rootTools.includes('run_shell_command'),
+      rootShellAllowed: () => rootToolAllowed('run_shell_command'),
+      rootEditors,
+      rootEditorAllowed: (name, files) => rootEditors.includes(name) && files.length > 0 && rootToolAllowed(name, files),
       session: { ...s, model, ...(fence ? { workspaceFence: true, workspaceAuto, approvalMode: ownApproval === 'plan' ? 'plan' : 'default' } : {}) },
       autonomy: () => autonomy(find(s.id) ?? s),
       workspaceToolAllowed: (name) => hooks.workspaceToolAllowed?.(find(s.id), name) === true,
@@ -1518,13 +1531,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       }
       case 'plan': { // ACP plan updates: one message per turn, kept current
-        notePlan(s, ev.entries);
+        if (!notePlan(s, ev.entries)) break;
+        const text = 'План:\n' + (s.planProgress?.steps ?? []).map(step =>
+          (step.status === 'completed' ? '✓ ' : step.status === 'in_progress' ? '… ' : step.status === 'cancelled' ? '× ' : '· ') + step.text).join('\n');
         const systemInfo = s.planOpen?.length ? undefined : 'closed-plan';
         if (c.plan) {
-          c.plan.text = ev.text;
+          c.plan.text = text;
           c.plan.systemInfo = systemInfo;
           updateMessage(s, c.plan);
-        } else c.plan = addMessage(s, { kind: 'system', text: ev.text, systemInfo });
+        } else c.plan = addMessage(s, { kind: 'system', text, systemInfo });
+        emit(s);
         break;
       }
       case 'permission': { // ACP session/request_permission: the agent waits for this answer
@@ -1640,7 +1656,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           }
           break;
         }
-        if (TODO_TOOL.test(ev.name)) notePlan(s, ev.input?.todos);
         const sub = delegationProjection(s, ev, c);
         const planMcp = (s.plan?.requiredMcp || s.requiredMcp) && s.mcpLease?.id;
         const evidenceLease = (nativeWork(s) || s.workflowVerifier || planMcp) && s.mcpLease?.id;
@@ -1690,7 +1705,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
         const input = protectedCall ? null : ev.input ?? m.tool.input;
         if (name === m.tool.name && input === m.tool.input && ev.provenance !== 'builtin' && !ev.mcpCall) break;
-        if (TODO_TOOL.test(name)) notePlan(s, input?.todos);
         const sub = m.tool.subSessionId ?? delegationProjection(s, { ...ev, name, input }, c);
         m.text = m.text === m.tool.name ? name : m.text; // the card shows the tool it really was (not the wrapper)
         m.tool = { ...m.tool, input, name, ...(sub && !m.tool.subSessionId ? { subSessionId: sub } : {}) };
@@ -1733,6 +1747,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const mutationExit = mutationTool(m?.tool) && (ev.observation?.type === 'shell_result'
           ? ev.observation.exitCode : gigaShellExitCode(String(ev.output ?? ''), m.tool.input?.command ?? m.tool.input?.cmd));
         const status = ev.isError || (Number.isInteger(mutationExit) && mutationExit !== 0) ? 'error' : 'ok';
+        if (wasRunning && status === 'ok' && !ev.unconfirmed && TODO_TOOL.test(m.tool.name) && notePlan(s, m.tool.input?.todos)) emit(s);
         const observation = (nativeWork(s) || s.workflowVerifier) && structuredObservation(ev.observation);
         const protectedCall = m?.tool?.mcpArtifact || artifactMcpCall(s, m?.tool?.mcpCall);
         const denied = denialOf(config.agents[s.agent], ev, m?.tool?.name);
@@ -1795,6 +1810,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev, m);
           if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall);
           if (wasRunning) recordGitResult(c, m, !ev.unconfirmed && !sh && !denied && !protectedCall);
+          if (wasRunning) {
+            c.canYield = status === 'ok' && !ev.unconfirmed && !denied && !sh && !protectedCall &&
+              !/^(?:mcp__harness__|harness\.)/.test(m.tool.name) && !m.tool.subSessionId;
+            if (s.atRoot && routedCoordinator(s) && s.workRoute?.executionMode === 'solo' && !s.orchestrationPlan &&
+                config.orchestration?.strategy === 'adaptive' && smartEnabled(config, 'advice') && s.mcpLease?.id &&
+                status === 'ok' && !denied && !protectedCall && !ev.unconfirmed) {
+              const attemptId = s.mcpLease.id;
+              if (c.projects?.attemptId !== attemptId) c.projects = { attemptId, targets: new Map() };
+              try { recordProjectAction(c.projects.targets, m.tool, s.cwd, db.workspaces); }
+              catch { /* Missing or changing local metadata is not evidence of another project. */ }
+            }
+            if (c.canYield && s.queue.length) scheduleInputBoundary(s, r);
+          }
         } else {
           addMessage(s, { kind: 'tool', text: 'tool', tool: { id: ev.id, name: 'tool', input: null, output: ev.output, status } });
         }
@@ -2472,6 +2500,29 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * text paused CUT_QUIET_MS, the running tool answered). A pending question or permission retains its own flow.
    */
   const CUT_QUIET_MS = 2500;
+  // A native CLI tool does not return through the Harness MCP bridge. Give
+  // check_in first chance, then yield only between confirmed foreground steps.
+  function scheduleInputBoundary(s, r) {
+    const c = r.cur, item = s.queue[0];
+    if (!c?.canYield || c.yielding || !r.running || !r.handle?.yieldForInput || r.selfTurn || r.closedEarly ||
+        r.stopRequested || r.compressing || r.recoveringAcp || s.launcherId !== 'gigacode' || s.parentId ||
+        s.virtual || s.plan || s.workflowVerifier || s.sddParticipant || s.acpRecovery || s.interrupted ||
+        s.startBlocked || s.stopping || s.archived || s.waitingFor || s.status !== 'running' ||
+        item?.from !== 'user' || item.inBandTurn !== r.turn || (item.deliveryMode !== 'steer' && !item.liveAnswer) ||
+        item.priorityTurn || item.interruptTurn || item.cut || item.steer?.checkpoint) return;
+    clearTimeout(c.inputTimer);
+    c.inputTimer = setTimeout(() => {
+      if (closed || r.cur !== c || c.yielding || !c.canYield || find(s.id) !== s || r.closedEarly || !r.running ||
+          r.stopRequested || r.compressing || r.recoveringAcp || s.interrupted || s.acpRecovery || s.stopping || s.archived ||
+          s.queue[0] !== item || s.status !== 'running' || s.waitingFor || s.startBlocked || admission.isPaused() ||
+          r.cutTimer || db.steerInFlight?.[s.id] || c.guard?.flight || liveBackgrounds(s.id).length ||
+          s.lastEventKind !== 'tool_done' && s.lastEventKind !== 'thought' ||
+          [...c.tools.values()].some(m => m.tool.status === 'running') || failedMutation(c, true)) return;
+      if (r.handle?.yieldForInput?.()) c.yielding = item.id;
+    }, Math.max(100, item.at + 1800 - Date.now()));
+    c.inputTimer.unref?.();
+  }
+
   function cutStep(sid, itemId) {
     const s = find(sid);
     const r = runtime(sid);
@@ -2636,12 +2687,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // same race — the second process cannot write there, so waiting and starting again is the whole fix.
   // the agent's own plan: ACP `plan` updates and the CLI's todo tool (Qwen/GigaCode todo_write { todos: [{ content, status }] })
   const TODO_TOOL = /(^|__|\.)todo_?write$/i;
-  const OPEN_STEP = (e) => e && typeof e.content === 'string' && e.content.trim() && !['completed', 'cancelled', 'done'].includes(String(e.status ?? '').toLowerCase());
-  /** session.planOpen: the plan steps the agent has not closed yet (its latest plan wins). */
-  function notePlan(s, entries) {
-    if (!Array.isArray(entries)) return;
-    s.planOpen = entries.filter(OPEN_STEP).map((e) => e.content.trim().slice(0, 200));
-  }
   // Only a completed turn can receive a reminder. A reminder cannot schedule another one.
   function planCheck(s, { res, status, stopped, reviving, tools, r }) {
     if (stopped || reviving || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
@@ -2653,7 +2698,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (flow && ['reviewing', 'verifying', 'blocked', 'failed', 'done'].includes(flow.phase)) return false;
     const prior = r.lastItems?.find(item => item.followThrough)?.followThrough;
     const checks = unfinishedChecks(tools ?? [...(r.cur?.tools?.values() ?? [])].map(m => m.tool), s.cwd, checkCommands(s, db), prior?.checks);
-    const open = s.planOpen || [];
+    // After a correction, the old checklist must not restart superseded work.
+    const open = s.planProgress?.needsReview ? [] : s.planOpen || [];
     const sig = open.join('\n');
     const report = !r.flags.communicated && !s.workerMcpRequest && !r.lastItems?.some(item => item.agentMessage?.subtype === 'info') &&
       (s.plan && s.autoReport || nativeWork(s) && flow?.required > 0 &&
@@ -2814,7 +2860,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const r = rt.get(sid);
     const lease = api.mcpAttempt(sid)?.id;
     if (!s || !r?.running || !lease || r.closedEarly || r.selfTurn || r.compressing || r.recoveringAcp ||
-        s.waitingFor || s.interrupted || s.acpRecovery || db.steerInFlight?.[sid]) return null;
+        s.waitingFor || s.interrupted || s.acpRecovery || r.cur?.yielding || db.steerInFlight?.[sid]) return null;
     const target = s.queue.find(item => item.interruptTurn === r.turn || item.priorityTurn === r.turn);
     if (r.cutTimer && target?.id !== r.cutTarget) return null;
     const calls = [...(r.cur?.tools?.values() ?? [])].filter(m => m.tool.status === 'running' &&
@@ -2913,6 +2959,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const suffix = steerReply(flight.token, flight.items);
     if (typeof ev.output !== 'string' || !ev.output.endsWith(suffix)) return null;
     if (!settleSteerReply(s, 'completed')) return null;
+    if (flight.items.some(item => item.from === 'user' && !item.liveAnswer?.skipped) && markPlanForReview(s)) emit(s);
     const output = ev.output.slice(0, -suffix.length);
     return sessionTransport(s) === 'acp' ? output.replace(/\n$/, '') : output;
   }
@@ -2941,6 +2988,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (previous?.state === 'cancelled') return previous;
     const previousQueue = s.queue;
     const r = runtime(s.id);
+    if (r.running && r.cur?.yielding && s.queue[index]?.id === r.cur.yielding) {
+      fail(409, 'Сообщение уже передаётся агенту.');
+    }
     const flight = db.acpInFlight?.[s.id];
     const preparing = flight?.stage === 'preparing' && r.running && flight.turn === r.turn && flight.items.some((item) => item.clientMessageId === id);
     if (previous && (!preparing && (previous.state !== 'queued' || index < 0))) {
@@ -3237,7 +3287,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const userMsgs = retry ? [] : items.filter((it) => !it.recorded && !answeredLocally?.has(it.id)).map((it) => addMessage(s, { kind: 'user', text: it.text, ...(it.displayText ? { displayText: it.displayText } : {}), ...(it.requestText ? { requestText: it.requestText } : {}), from: it.from, ...teamMessageFields(s, it, r.turn), queueId: it.id, ...(it.answerTo ? { answerTo: it.answerTo } : {}), ...((it.deliveryMode === 'steer' || it.clientMessageId) ? { deliveryState: 'dispatching' } : {}), ...(it.clientMessageId ? { clientMessageId: it.clientMessageId } : {}), ...(it.options ? { options: it.options } : {}) }));
     const steering = items.filter((it) => it.deliveryMode === 'steer' || it.clientMessageId);
     const steerMessages = steering.length ? store.messages(s.id).filter((m) => steering.some((it) => it.id === m.queueId)) : [];
+    let checkPlan = !!s.planOpen?.length && items.some(item => item.from === 'user' && !item.liveAnswer?.skipped &&
+      !item.text.trimStart().startsWith('/'));
     const steerState = (state) => {
+      if (checkPlan && (state === 'cli_activity' || state === 'completed')) {
+        checkPlan = false;
+        if (markPlanForReview(s)) { store.save(); emit(s); }
+      }
       settleDeliveryItems(s.id, items, state);
       for (const msg of steerMessages) {
         if (msg.deliveryState === state || msg.deliveryState === 'cancelled' || msg.deliveryState === 'completed') continue;
@@ -3410,6 +3466,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (items[0]?.executionText && !prompt.includes(items[0].text)) prompt += `\n\nИсходное поручение пользователя:\n${items[0].text}`;
       // the message that ended the previous step's long wait: the agent knows why its calls ended (a slash command stays first)
       const notice = (s.externalSessionId && !items[0]?.steer?.person) ? '' : steerNotice(items[0], r);
+      if (items.some(item => item.afterNativeStep)) {
+        prompt = '[harness] Уточнение пользователя к текущей работе. Продолжи в этом же контексте с учётом сообщения ниже. Сохрани выполненное, сверь результаты и обнови план. Не повторяй завершённые действия и запущенные фоновые команды.\n\n' + prompt;
+      }
       if (notice) prompt = cmd ? `${prompt}\n\n${notice}` : prompt.startsWith('/') ? `${prompt.split('\n', 1)[0]}\n\n${notice}\n\n${prompt.slice(prompt.indexOf('\n') + 1)}` : `${notice}\n\n${prompt}`;
       const assignment = !r.compressing && !r.recoveringAcp && !s.investigationOnly && !planning() &&
         !documentation && !cmd && hooks.assignmentHint?.(s, items);
@@ -3453,6 +3512,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access);
+      if (launcher.id === 'gigacode' && agentCfg.transport === 'acp' && !cmd && !prompt.startsWith('/') &&
+          (!s.externalSessionId || !r.mcpRevision) && !r.recoveringAcp && !r.compressing && !s.virtual && !s.parentId &&
+          !s.plan && !s.workflowVerifier && !s.sddParticipant && ctx.workspaceToolAllowed('check_in')) {
+        prompt = '[harness] Между сериями команд и перед итогом вызови check_in({}), если не было ответа инструмента Harness. Учти уточнения и обнови план. Не повторяй выполненное. Если сообщений нет, продолжай без опроса в цикле.\n\n' + prompt;
+        ctx.prompt = prompt;
+      }
       if (ctx.rootShell) r.cur.rootShellAllowed = ctx.rootShellAllowed;
       if (r.sentDir && routedCoordinator(s)) ctx.sentReadRoot = input =>
         r.running && r.sentDir && !r.stopRequested && !r.recoveringAcp && find(s.id) === s && acceptsChatFiles(s)
@@ -3467,7 +3532,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             ? 'В общей папке workspace_ops работает с zone="temp". Для результатов используй write и keep. Папки проектов определяй по workspace_list.'
             : 'Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.';
           prompt += `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. ${instructions}`;
-          if (ctx.rootShell) prompt += ' В этом чате доступен run_shell_command. Для запрошенной сборки и проверок используй его из каталога соответствующего проекта. Сам проверь наличие нужных программ и проектных обёрток. Учитывай запреты пользователя на изменение исходников, не запускай повторно уже выполненные действия.';
+          if (ctx.rootShell) prompt += ' Для сборки и проверок доступен run_shell_command. Проверь программы и обёртки в проекте. Служебные команды запускай в фоне без отдельных окон. Учитывай ограничения пользователя и уже выполненные действия.';
+          if (ctx.rootEditors.length) prompt += ' Для файлов текущей рабочей области доступны ' + ctx.rootEditors.join(', ') + '. Используй их в пределах поручения, учитывай уже сделанные правки.';
           ctx.prompt = prompt;
         }
       }
@@ -3479,7 +3545,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const acpRevision = isAcp && JSON.stringify([launcher.mcpRevision?.(ctx), launcher.acpArgs?.(ctx), exe.file, exe.args, s.cwd,
         turnSession.includeDirs, turnSession.allowedTools, turnSession.grantsOnce, !!turnSession.readOnly, !!turnSession.investigationOnly, !!ctx.acpRecovery,
-        ctx.session.workspaceAuto, !!ctx.rootShell, ctx.workspaceRuntime, access, ctx.agentCfg.settings?.disableAllHooks]);
+        ctx.session.workspaceAuto, !!ctx.rootShell, ctx.rootEditors, !!agentCfg.acpClientFs, ctx.workspaceRuntime, access, ctx.agentCfg.settings?.disableAllHooks]);
       beginMcpAttempt(s, agentCfg.transport);
       ctx.harnessMcp.env = harnessEnv(s);
       // the session keeps its chosen mode; the UI shows what the CLI really got (e.g. auto -> auto-edit)
@@ -3487,7 +3553,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // «Как запущен агент»: what this turn really ran with, on its user message
       const runInfo = {
         cliMode: s.effectiveApprovalMode, sandbox: ctx.agentCfg.autoSandbox || null, allowedTools: launcher.allowed?.(ctx) ?? [],
-        ...(routedCoordinator(s) && { rootShell: !!ctx.rootShell }),
+        ...(routedCoordinator(s) && { rootShell: !!ctx.rootShell, rootEditors: ctx.rootEditors }),
         model: ctx.session.model || null, transport: agentCfg.transport || 'headless', includeDirs: s.includeDirs || [],
       };
       const carrier = userMsgs.at(-1) || store.messages(s.id).findLast((m) => m.kind === 'user');
@@ -3628,6 +3694,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (agentCfg.transport !== 'acp') store.flush();
       peekStart(s, r, agentCfg.transport === 'acp' ? path.join(runDir(s.id), 'acp.err.txt') : turnFiles(s, r.turn).errFile);
       res = await handle.done;
+      if (res.yielded && !r.stopRequested && r.cur?.yielding) {
+        const next = s.queue.find(item => item.id === r.cur.yielding);
+        if (next) next.afterNativeStep = true;
+      }
       if (!res.stopped && !r.stopRequested && (res.error || res.timedOut || res.authTimedOut || !res.eventCount && !res.sawResult)) {
         observeConnection(s, { state: 'error', reason: res.credentials ? 'managed-credentials' : res.timedOut || res.authTimedOut ? 'timeout' : 'turn' });
       }
@@ -4837,6 +4907,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     hooks,
     rootShellAllowed: s => rt.get(s.id)?.cur?.rootShellAllowed?.() === true,
+    rootToolsFor,
+    projectBatchAdvice(s) {
+      const state = rt.get(s.id)?.cur?.projects;
+      if (!state || state.targets.size < 2 || state.attemptId !== api.mcpAttempt(s.id)?.id || db.steerInFlight?.[s.id]) return;
+      return projectBatchHint(state, s, { attemptId: state.attemptId, targets: [...state.targets.values()],
+        strategy: config.orchestration?.strategy, canPlan: hooks.workspaceToolAllowed?.(s, 'submit_plan'),
+        adviceEnabled: smartEnabled(config, 'advice') });
+    },
     find,
     get,
     continuityId,
@@ -5416,7 +5494,10 @@ ${note.trim()}` : text });
       }
       if (s.pendingQuestion?.id === questionId) s.pendingQuestion = null;
       hooks.questionAnswered?.(s, questionId);
-      if (sameTurn) addMessage(s, { kind: 'user', text: answer, from, answerTo: questionId, ...(agentMessage ? { agentMessage } : {}) });
+      if (sameTurn) {
+        if (from === 'user' && !skip) markPlanForReview(s);
+        addMessage(s, { kind: 'user', text: answer, from, answerTo: questionId, ...(agentMessage ? { agentMessage } : {}) });
+      }
       else {
         const text = skip ? `[harness] Вопрос «${msg.question.text}» пропущен. questionId=${questionId}, turn=${expectedTurn}`
           : optional ? `[harness] Ответ на необязательный вопрос «${msg.question.text}». questionId=${questionId}, turn=${expectedTurn}\n${answer}`
@@ -5436,6 +5517,7 @@ ${note.trim()}` : text });
         s.queue.splice(at, 0, item);
         s.queued = s.queue.length;
         endHeldQuestion(s, questionId);
+        if (item.liveAnswer) scheduleInputBoundary(s, r);
       }
       refreshWaiting(s);
       store.flush();
@@ -5654,6 +5736,7 @@ ${note.trim()}` : text });
         delete s.autoTitle;
       }
       const item = enqueue();
+      if (item.inBandTurn && from === 'user') scheduleInputBoundary(s, r);
       if (manualSend === true && admission.isPaused() && (!sourceId || sourceId === sid) && from === 'user' &&
           !report && !question && !agentMessage && !planUserInput && !internalDeliveryId) manualSends.add(item);
       if (from === 'user' && !internalDeliveryId && s.startBlocked === 'manual' && s.startFailStreak < START_STREAK_MAX && isDir(s.cwd)) {
@@ -6196,6 +6279,11 @@ ${note.trim()}` : text });
         s.approvalMode = delegated ? effective : p.approvalMode || null;
         if (delegated) s.delegatedApprovalMode = requested;
         try { store.commitDb(); } catch (error) { Object.assign(s, prior); throw error; }
+        // A later upgrade must not resurrect a request started under a revoked grant.
+        if (delegated && FULL_ACCESS_MODES.includes(policy.requested) && !FULL_ACCESS_MODES.includes(requested)) {
+          const r = rt.get(sid);
+          if (r?.running) r.rootGrantEpoch = (r.rootGrantEpoch ?? 0) + 1;
+        }
       }
       // «Убрать из «Ждут вас»»: its error / cut turn is seen; a newer one brings it back (lastActivityAt moves past it)
       if ('dismissed' in p) s.dismissedAt = p.dismissed ? Date.now() : null;

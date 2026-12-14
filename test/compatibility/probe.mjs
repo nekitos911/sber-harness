@@ -19,7 +19,8 @@ const agentCfg = {
   commandsDir: path.join(custom, 'commands'), agentsDir: path.join(custom, 'agents'), skillsDir: path.join(custom, 'skills'),
   mcpExclude: ['disabled-service'],
   modelsDiscovery: null, approvalMode: 'default', approvalModes: ['default', 'plan', 'auto'],
-  settings: { agents: { modelGrades: { review: 'Fixture-Review-128k' } } },
+  settings: { agents: { modelGrades: { default: 'Fixture-Default', review: 'Fixture-Review-128k',
+    project: 'Fixture-project-128k', user: 'Fixture-user-128k' } } },
   env: { COMPAT_OUTPUT: output, HARNESS_USER_SETTINGS: process.env.HARNESS_USER_SETTINGS },
 };
 const server = await startServer({

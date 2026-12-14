@@ -32,7 +32,7 @@ export function steerInput({ text, steerText, agentMessage, planUserInput, reply
 }
 
 export function steerReply(token, items) {
-  return `\n\n[harness] Сообщения к текущему ходу. Поле role определяет автора. Учти сообщения перед следующим действием.\n${JSON.stringify({ delivery: token, messages: items.map(steerInput) })}`;
+  return `\n\n[harness] Сообщения к текущему ходу. Поле role определяет автора. Учти сообщения перед следующим действием. Сохрани выполненное и при необходимости обнови план.\n${JSON.stringify({ delivery: token, messages: items.map(steerInput) })}`;
 }
 
 // Advice can ride a successful final MCP reply. A question and explicit completion have their own turn semantics.

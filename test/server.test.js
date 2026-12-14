@@ -155,6 +155,7 @@ test('REST rejects malformed assignments and missing IDs before writing a task o
 
 test('harness-mcp stdio server proxies tools/list and tools/call', async () => {
   const child = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'mcp', 'harness-mcp.js')], {
+    windowsHide: true,
     env: { ...process.env, HARNESS_URL: h.srv.url, HARNESS_TOKEN: h.srv.token, HARNESS_SESSION_ID: '' },
     stdio: ['pipe', 'pipe', 'inherit'],
   });
@@ -590,7 +591,7 @@ test('ops: one harness per data dir, a clear message for a busy port; models in 
   const busy = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-lock-'));
   try {
     // a live harness answers /api/health as the pid in server.json: the data dir is taken
-    const other = spawn(process.execPath, ['-e', "require('http').createServer((q, r) => r.end(JSON.stringify({ ok: true, pid: process.pid }))).listen(0, '127.0.0.1', function () { console.log(this.address().port) })"]);
+    const other = spawn(process.execPath, ['-e', "require('http').createServer((q, r) => r.end(JSON.stringify({ ok: true, pid: process.pid }))).listen(0, '127.0.0.1', function () { console.log(this.address().port) })"], { windowsHide: true });
     try {
       const port = await new Promise((resolve) => other.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
       fs.writeFileSync(path.join(busy, 'server.json'), JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: other.pid }));

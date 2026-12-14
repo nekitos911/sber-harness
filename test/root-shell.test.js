@@ -9,21 +9,23 @@ import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const peer = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
 const shell = 'run_shell_command';
+const editors = ['write_file', 'edit', 'replace', 'apply_patch'];
 const rootLead = cwd => ({ id: 'root', cwd, kind: 'chat', agent: 'fixture', role: 'coordinator',
   routingId: 'run', atRoot: true, readOnly: true, workspaceFence: true, workRoute: { state: 'ready', executionMode: 'solo' },
   approvalMode: 'default', delegatedApprovalMode: 'auto', transport: 'acp' });
 const profile = cwd => ({ launcher: 'gigacode', transport: 'acp', approvalMode: 'auto', userSettingsPath: path.join(cwd, 'profile.json') });
 
-test('only an unrestricted root lead may request the shell, without widening file or team permissions', t => {
+test('full access exposes shell and file tools together for the ordinary lead only', t => {
   const cwd = tmpDir();
   t.after(() => rmrf(cwd));
   const lead = rootLead(cwd), cfg = profile(cwd);
-  const excludes = (session = lead, agentCfg = cfg, extra) => sessionSettings({ session, agentCfg, rootShell: true,
+  const excludes = (session = lead, agentCfg = cfg, extra) => sessionSettings({ session, agentCfg, rootShell: true, rootEditors: editors,
     harnessMcp: { command: process.execPath }, ...extra }).tools.exclude;
   for (const mode of ['auto', 'auto-full']) {
     const list = excludes({ ...lead, delegatedApprovalMode: mode });
     assert.ok(!list.includes(shell));
-    for (const name of ['write_file', 'edit', 'replace', 'apply_patch', 'agent', 'fork']) assert.ok(list.includes(name));
+    for (const name of editors) assert.ok(!list.includes(name), name);
+    for (const name of ['agent', 'fork', 'save_memory']) assert.ok(list.includes(name));
   }
   for (const patch of [
     { delegatedApprovalMode: 'default' }, { delegatedApprovalMode: 'auto-edit' }, { delegatedApprovalMode: 'plan' },
@@ -32,7 +34,12 @@ test('only an unrestricted root lead may request the shell, without widening fil
     { workRoute: { state: 'selection_required' } }, { workRoute: { state: 'ready', executionMode: 'plan' } },
     { workflow: { harness: true } }, { workflow: { intent: 'draft-sdd' } }, { investigationOnly: true },
     { workflowVerifier: {} }, { sddParticipant: {} }, { acpRecovery: {} }, { stopping: true }, { transport: 'headless' },
-  ]) assert.ok(excludes({ ...lead, ...patch }).includes(shell), JSON.stringify(patch));
+  ]) {
+    const list = excludes({ ...lead, ...patch });
+    for (const name of [shell, ...editors]) assert.ok(list.includes(name), JSON.stringify(patch) + ' ' + name);
+  }
+  assert.ok(editors.every(name => excludes(lead, cfg, { acpRecovery: true }).includes(name)));
+  assert.ok(editors.every(name => excludes(lead, cfg, { rootEditors: [] }).includes(name)));
   assert.ok(excludes(lead, cfg, { acpRecovery: true }).includes(shell));
   assert.ok(excludes(lead, cfg, { rootShell: false }).includes(shell));
   assert.ok(excludes(lead, { ...cfg, approvalModes: ['default'] }).includes(shell));
@@ -40,6 +47,9 @@ test('only an unrestricted root lead may request the shell, without widening fil
   assert.ok(excludes(lead, { ...cfg, settings: { permissions: { deny: ['run_shell_command(node)'] } } }).includes(shell));
   fs.writeFileSync(cfg.userSettingsPath, JSON.stringify({ tools: { exclude: [shell] } }));
   assert.equal(rootShellAllowed(lead, cfg), false);
+  assert.ok(editors.every(name => !excludes().includes(name)));
+  fs.writeFileSync(cfg.userSettingsPath, JSON.stringify({ tools: { exclude: ['write_file', 'custom'] } }));
+  assert.ok(['write_file', 'custom'].every(name => excludes().includes(name)));
   fs.writeFileSync(cfg.userSettingsPath, '{}');
   fs.mkdirSync(path.join(cwd, '.gigacode'));
   fs.writeFileSync(path.join(cwd, '.gigacode', 'settings.json'), JSON.stringify({ tools: { exclude: [shell] } }));
@@ -120,7 +130,8 @@ test('ordinary GigaCode root respects inherited full access and shield changes o
     assert.equal(session.workRoute.executionMode === 'plan', session.approvalMode === 'plan');
     const excluded = JSON.parse(fs.readFileSync(session.settingsPath, 'utf8')).tools.exclude;
     assert.equal(excluded.includes(shell), !allowed);
-    assert.ok(excluded.includes('write_file') && excluded.includes('agent'));
+    for (const name of editors) assert.equal(excluded.includes(name), !allowed, name);
+    assert.ok(excluded.includes('agent'));
     const messages = (await api('GET', route + '/messages')).filter(m => m.turn === turn);
     assert.ok(!messages.some(m => m.kind === 'permission'));
     const tool = messages.find(m => m.tool?.name === shell)?.tool;
@@ -139,6 +150,8 @@ test('ordinary GigaCode root respects inherited full access and shield changes o
   const starts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(starts.length, 5);
   assert.match(starts[0].text, /run_shell_command/);
+  assert.match(starts[0].text, /write_file/);
+  assert.doesNotMatch(starts[1].text, /\bwrite_file\b/);
   assert.doesNotMatch(starts[0].text, /Общая папка доступна только для исследования/);
   assert.match(starts[0].text, /zone="temp"/);
   assert.notEqual(starts[0].pid, starts[1].pid);

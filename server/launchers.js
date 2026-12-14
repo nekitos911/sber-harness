@@ -426,8 +426,33 @@ export function routedCoordinator(session) {
   return !!(session?.routingId && session.role === 'coordinator' && session.readOnly);
 }
 
-// Only the ordinary ACP lead can use the mode shown on its shield. Files and delegated work keep their own policies.
-export function rootShellAllowed(session, agentCfg) {
+export const ROOT_EDITORS = Object.freeze(['write_file', 'edit', 'replace', 'apply_patch']);
+
+// Do not accept conflicting aliases: providers and transcript renderers prefer
+// different names for the same path. A patch can affect several files.
+export function editorTargets(name, input) {
+  if (!ROOT_EDITORS.includes(name) || !input || typeof input !== 'object' || Array.isArray(input)) return [];
+  const paths = ['path', 'file_path', 'absolute_path', 'filePath'].filter(k => Object.hasOwn(input, k)).map(k => input[k]);
+  if (paths.some(p => typeof p !== 'string' || !p.trim() || p !== paths[0])) return [];
+  if (name !== 'apply_patch') return paths.length ? [paths[0]] : [];
+  const bodies = ['patch', 'input', 'patchText'].filter(k => Object.hasOwn(input, k)).map(k => input[k]);
+  if (!bodies.length) return paths.length ? [paths[0]] : [];
+  if (bodies.length !== 1 || typeof bodies[0] !== 'string') return [];
+  const lines = bodies[0].trim().split(/\r?\n/);
+  if (lines.shift() !== '*** Begin Patch' || lines.pop() !== '*** End Patch') return [];
+  const targets = new Set();
+  for (const line of lines) {
+    if (!line.startsWith('***')) continue;
+    const header = /^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/.exec(line);
+    if (!header || !header[1].trim() || (paths.length && paths[0] !== header[1])) return [];
+    targets.add(header[1]);
+  }
+  return [...targets];
+}
+
+// The ordinary lead can work directly until a managed plan takes over.
+// The shell and the editors have independent user and project rules.
+export function rootNativeTools(session, agentCfg) {
   if (!routedCoordinator(session) || !session.atRoot || session.kind !== 'chat' || session.parentId ||
       agentCfg?.launcher !== 'gigacode' || agentCfg.enabled === false || (session.transport ?? agentCfg.transport) !== 'acp' ||
       session.virtual || session.archived || session.origin || session.profile || session.taskId ||
@@ -437,14 +462,20 @@ export function rootShellAllowed(session, agentCfg) {
       session.sddParticipant || session.sddImplementationOwner || session.targetRepair || session.blindReview ||
       session.acpRecovery || session.interrupted || session.startBlocked || session.stopping || session.continuedTo ||
       session.continuityRootId || session.reconciliation || session.workRoute.taskId ||
-      (session.workAssessment?.turn === session.turnCount && session.workAssessment?.result?.state && session.workAssessment.result.state !== 'ready')) return false;
+      (session.workAssessment?.turn === session.turnCount && session.workAssessment?.result?.state && session.workAssessment.result.state !== 'ready')) return [];
   const mode = session.delegatedApprovalMode ?? session.approvalMode ?? agentCfg.approvalMode;
-  if (!FULL_ACCESS_MODES.includes(mode) || agentCfg.approvalModes?.length && !agentCfg.approvalModes.includes(mode)) return false;
+  if (!FULL_ACCESS_MODES.includes(mode) || agentCfg.approvalModes?.length && !agentCfg.approvalModes.includes(mode)) return [];
   const rules = ['tools.exclude', 'excludeTools', 'permissions.deny', 'permissions.ask'];
   if (agentCfg.toolsExcludeKey) rules.push(agentCfg.toolsExcludeKey);
   const layers = [agentCfg.settings, ...inheritedMcpSettings({ agentCfg, cwd: session.cwd })];
-  return !layers.some(layer => rules.some(key => listAt(layer, key).some(rule =>
-    /^(?:\*|run_shell_command(?:$|\s*\())/i.test(rule.trim()))));
+  const restricted = new Set(layers.flatMap(layer => rules.flatMap(key => listAt(layer, key)))
+    .map(rule => rule.trim().toLowerCase().split(/[\s(:]/, 1)[0]));
+  if (restricted.has('*')) return [];
+  return ['run_shell_command', ...ROOT_EDITORS].filter(name => !restricted.has(name));
+}
+
+export function rootShellAllowed(session, agentCfg) {
+  return rootNativeTools(session, agentCfg).includes('run_shell_command');
 }
 
 export function restrictedMcp(session, agentCfg) {
@@ -597,7 +628,7 @@ function toolExclusion(agentCfg, rest, names, cwd) {
   return { [head]: obj };
 }
 
-export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false, rootShell = false }) {
+export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false, rootShell = false, rootEditors = [] }) {
   // `agents` (modelGrades/allowedGrades) is the HARNESS's own grade table: the CLI would validate every id against
   // its account catalogue and refuse to start on a mismatch. The harness picks the sub-agent model itself.
   const { permissions: _own, agents: _grades, mcpServers, ...rest } = agentCfg.settings || {};
@@ -621,8 +652,11 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     : agentCfg, rest, session?.cwd);
   // sub-agents through the harness (orchestration.subagents «harness»): the CLI's own `agent` tool is switched off, so
   // the agent cannot slip past the rule into an invisible, sandboxed built-in sub-agent (agents.<id>.toolsExcludeKey)
-  const shell = rootShell === true && !acpRecovery && rootShellAllowed(session, agentCfg);
-  const denied = session?.workspaceFence ? ['agent', 'fork', ...(shell ? [] : ['run_shell_command']), 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
+  const native = session?.workspaceFence && !acpRecovery ? rootNativeTools(session, agentCfg) : [];
+  const shell = rootShell === true && native.includes('run_shell_command');
+  // GigaCode also applies write_file exclusions to shell commands that write.
+  const excludedEditors = ROOT_EDITORS.filter(name => !native.includes(name) || !rootEditors.includes(name));
+  const denied = session?.workspaceFence ? ['agent', 'fork', ...(shell ? [] : ['run_shell_command']), ...excludedEditors, 'save_memory']
     : session?.workflowVerifier ? ['agent', 'fork', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory']
     : coordinator ? ['agent', 'fork', 'run_shell_command', 'write_file', 'replace', 'edit', 'apply_patch', 'save_memory'] : noBuiltinAgent ? ['agent', 'fork'] : [];
   const blocked = denied.length ? toolExclusion((noBuiltinAgent || session?.workspaceFence) && agentCfg.launcher === 'gigacode'

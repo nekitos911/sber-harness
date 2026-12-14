@@ -69,6 +69,11 @@ const scopedGateway = new Set(['mcp_search', 'mcp_describe', 'mcp_call']);
 export const isScopedGateway = name => scopedGateway.has(name);
 
 export function canCallTool(name, caller, { owner = false, planning = false } = {}) {
+  // Only an agent's own MCP connection can carry an in-turn reply.
+  if (name === 'check_in') {
+    if (owner || caller?.kind !== 'chat' || caller.acpRecovery) return false;
+    name = 'whoami';
+  }
   if (isScopedGateway(name)) name = 'workflow_read_source';
   if (planning && caller && !PLANNING_TOOLS.has(name)) return false;
   const proposal = caller?.workAssessment;

@@ -565,6 +565,7 @@ async function verifyLiveSend(server, evaluate, call) {
     if (!r.width || !badge.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) return;
     return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }, clock, pending.id));
+  assert.equal(await evaluate(sel => document.querySelector(sel)?.parentElement.querySelector('.delivery-wait-label')?.textContent, clock), 'Ждёт передачи');
   assert.equal(point.text, '');
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
   await until('delivery tooltip below the bubble', () => evaluate(sel => {

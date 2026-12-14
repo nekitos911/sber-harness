@@ -73,6 +73,27 @@ test('a repeated heavy catalogue is compact within one MCP turn, with full expan
   assert.equal(latest.briefSources.at(-1).messageId, 'later');
 });
 
+test('ordinary chats and workers can expand the unchanged catalogue without losing tools', async t => {
+  const { inspect, lead, db } = fixture(t);
+  const query = { include_facilities: true };
+  for (const role of ['solo', 'worker']) {
+    Object.assign(lead, { atRoot: false, routingId: null, workRoute: null, role, workspaceId: 'api',
+      cwd: db.workspaces[1].path, readOnly: false, mcpLease: { id: 'attempt-' + role } });
+    const first = (await inspect(query)).facilities;
+    const second = (await inspect({ ...query, known_fact: first.factId })).facilities;
+    assert.equal(first.mcp.length, 9);
+    assert.equal(second.unchanged, true);
+    assert.equal(second.factId, first.factId);
+    assert.match(second.expand, /full_facilities/);
+    const full = (await inspect({ ...query, full_facilities: true })).facilities;
+    assert.deepEqual(full, first);
+    assert.equal((await inspect(query, false)).facilities.mcp.length, 9);
+    assert.equal((await inspect({ mcp_query: 'validateSpec' })).facilities.mcp[0].name, 'catalog0');
+    lead.turnCount++;
+    assert.deepEqual((await inspect(query)).facilities.mcp, first.mcp);
+  }
+});
+
 test('catalogue changes, scopes, attempts and turns invalidate compact replies', async t => {
   const { inspect, lead, config, db } = fixture(t);
   const query = { include_facilities: true };

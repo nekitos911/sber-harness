@@ -47,6 +47,7 @@ export async function ensureRuntime({ dataDir, root = CODE_ROOT, node = process.
       const args = argv.slice();
       const at = args.indexOf('--data-dir');
       if (at >= 0) args.splice(at, 2);
+      // The Runtime must survive the launcher's exit. On Windows unref() alone did not keep it alive.
       child = spawn(node, [path.join(root, 'server', 'index.js'), '--data-dir', dataDir, ...args], {
         cwd: root, detached: true, windowsHide: true, stdio: ['ignore', output, output], env,
       });

@@ -16,7 +16,7 @@ if (!run.disableAllHooks) {
   for (const { name } of handlers) {
     const outcome = spawnSync(process.execPath, ['-e',
       'process.stdout.write(process.argv[1] === "native-hint" && process.env.GIGACODE_FULL_TASK_HINT === "1" ? "" : process.argv[1])', name],
-    { encoding: 'utf8', timeout: 5000 });
+    { windowsHide: true, encoding: 'utf8', timeout: 5000 });
     if (outcome.status !== 0) process.exit(1);
     if (outcome.stdout) hooks.push(outcome.stdout);
   }
@@ -33,7 +33,7 @@ const mcpResponded = mcp.filter(name => {
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
   ].map(JSON.stringify).join('\n') + '\n';
-  const child = spawnSync(definition.command, definition.args, { input: request, encoding: 'utf8', timeout: 5000 });
+  const child = spawnSync(definition.command, definition.args, { windowsHide: true, input: request, encoding: 'utf8', timeout: 5000 });
   return child.status === 0 && child.stdout.trim().split('\n').map(JSON.parse).some(row => row.id === 2 && Array.isArray(row.result?.tools));
 });
 const promptHas = ['project-command', 'custom-command', 'user-command', 'project-profile', 'custom-profile', 'user-profile']
@@ -41,7 +41,9 @@ const promptHas = ['project-command', 'custom-command', 'user-command', 'project
 const model = args.includes('--model') ? args[args.indexOf('--model') + 1] : null;
 const mode = args.includes('--approval-mode') ? args[args.indexOf('--approval-mode') + 1] : null;
 const extra = args.flatMap((arg, index) => arg === '--include-directories' ? [args[index + 1]] : []);
-const contextFiles = [cwd, ...extra].map(root => fs.readFileSync(path.join(root, 'GIGACODE.md'), 'utf8'));
+// The attachment directory is an additional root without a project context file.
+const contextFiles = [cwd, ...extra].map(root => path.join(root, 'GIGACODE.md'))
+  .filter(file => fs.existsSync(file)).map(file => fs.readFileSync(file, 'utf8'));
 const session_id = 'fixture-' + process.env.HARNESS_SESSION_ID;
 const record = value => process.stdout.write(JSON.stringify({ session_id, ...value }) + '\n');
 record({ type: 'system', subtype: 'init', model, slash_commands: ['fixture-action'], agents: ['fixture-profile'],

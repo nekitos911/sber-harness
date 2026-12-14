@@ -113,6 +113,25 @@ function ordinaryFile(st) {
   if (!st?.isFile() || st.nlink !== 1n) fail(403, 'Нужен обычный файл без дополнительных ссылок');
 }
 
+/** Validate existing ancestors without creating anything during a permission request. */
+export function nativeWritePath(root, input) {
+  const parts = pathParts(path.isAbsolute(input) ? path.relative(root, input) : input);
+  if (!parts.length) fail(403, 'Укажите файл внутри рабочей области');
+  let current = path.resolve(root);
+  let st = lstat(current);
+  if (!st?.isDirectory()) fail(403, 'Папка недоступна');
+  realEntry(current, st);
+  for (const [index, part] of parts.entries()) {
+    current = path.join(current, part);
+    st = lstat(current);
+    if (!st) break;
+    realEntry(current, st);
+    if (index === parts.length - 1) ordinaryFile(st);
+    else if (!st.isDirectory()) fail(403, 'Родитель не является папкой');
+  }
+  return path.join(root, ...parts);
+}
+
 function opened(root, relative, mode, perform) {
   const item = locate(root, relative);
   ordinaryFile(item.st);
@@ -197,8 +216,9 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     store.commitDb();
   }
 
-  return async function operate(actor, args) {
+  return async function operate(actor, args, stillAuthorized) {
     const context = authorize(actor);
+    if (args.if_read !== undefined && args.action !== 'read') fail(400, 'if_read доступен только для read');
     const zone = args.zone ?? 'workspace';
     if (zone !== 'temp' && zone !== 'workspace') fail(400, 'Неизвестная область');
     if (args.action === 'artifact_read') {
@@ -221,8 +241,8 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const action = args.action;
     const input = action === 'list' && args.path === '.' ? '' : args.path;
     const projects = zone === 'workspace' && context.readableProjects;
-    const canRead = (file, listing) => !insidePath(store.dataDir, file) &&
-      projects.some(dir => insidePath(dir, file) || listing && insidePath(file, dir));
+    const canRead = (file, listing, allowed = projects) => !insidePath(store.dataDir, file) &&
+      allowed.some(dir => insidePath(dir, file) || listing && insidePath(file, dir));
     if (projects) {
       if (!['list', 'stat', 'read', 'search'].includes(action)) {
         fail(403, 'Для результатов используйте zone="temp". Сборки запускайте из соответствующего проекта через run_shell_command.');
@@ -341,11 +361,24 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       if (action === 'search' && (typeof args.text !== 'string' || !args.text.length || args.text.length > 500)) fail(400, 'Нужна строка поиска до 500 символов');
       return opened(root, args.path, fs.constants.O_RDONLY, (fd, st) => {
         const bytes = bytesOf(fd, st);
-        if (action === 'read' && args.encoding === 'base64') return { content: bytes.toString('base64'), version: hash(bytes) };
-        if (bytes.includes(0)) fail(400, 'Файл содержит бинарные данные');
-        const content = bytes.toString('utf8');
-        return action === 'read' ? { content, version: hash(bytes) } :
-          { matches: content.split('\n').flatMap((line, index) => line.includes(args.text) ? [{ line: index + 1, text: line.slice(0, 1000) }] : []).slice(0, 100) };
+        const encoding = action === 'read' && args.encoding === 'base64' ? 'base64' : 'utf8';
+        if (encoding === 'utf8' && bytes.includes(0)) fail(400, 'Файл содержит бинарные данные');
+        if (action === 'search') return { matches: bytes.toString('utf8').split('\n')
+          .flatMap((line, index) => line.includes(args.text) ? [{ line: index + 1, text: line.slice(0, 1000) }] : []).slice(0, 100) };
+        const version = hash(bytes);
+        if (args.if_read === undefined) return { content: bytes.toString(encoding), version };
+        // A read ID only suppresses delivery. It never grants access or replaces the write version.
+        if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+        const now = authorize(actor);
+        if (!sameProject(now) || now.root !== context.root || now.turn !== context.turn || workspaceAttempt(actor) !== attempt) {
+          fail(409, 'Область чтения изменилась');
+        }
+        if (projects && !canRead(path.join(root, ...pathParts(input)), false, now.readableProjects || [])) {
+          fail(403, 'Проект больше недоступен для чтения');
+        }
+        const readId = hash(JSON.stringify([attempt, actor.workspaceId, plainRootId, root, zone, args.path, encoding, version]));
+        if (args.if_read === readId) return { unchanged: true, version };
+        return { content: bytes.toString(encoding), version, readId };
       });
     }
     const item = locate(root, args.path, { missing: true });

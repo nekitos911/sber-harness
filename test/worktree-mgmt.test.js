@@ -190,7 +190,7 @@ test('reads never touch the index; an old worktree stays old after enrichment; a
   const month = new Date(Date.now() - 30 * 86400000);
   fs.writeFileSync(path.join(wt.path, 'old.txt'), 'old\n');
   gitIn(wt.path, 'add', 'old.txt');
-  execFileSync('git', ['commit', '-q', '-m', 'old work'], { cwd: wt.path, env: { ...process.env, GIT_COMMITTER_DATE: month.toISOString(), GIT_AUTHOR_DATE: month.toISOString() } });
+  execFileSync('git', ['commit', '-q', '-m', 'old work'], { windowsHide: true, cwd: wt.path, env: { ...process.env, GIT_COMMITTER_DATE: month.toISOString(), GIT_AUTHOR_DATE: month.toISOString() } });
   for (const f of ['index', path.join('logs', 'HEAD'), 'HEAD']) fs.utimesSync(path.join(gitDir, f), month, month);
   fs.writeFileSync(path.join(wt.path, 'untracked.txt'), 'x'); // makes git status want to refresh the index
   const indexBefore = fs.statSync(path.join(gitDir, 'index')).mtimeMs;

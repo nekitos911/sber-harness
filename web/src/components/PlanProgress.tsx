@@ -1,13 +1,15 @@
 import { memo, useMemo, useRef, useState } from 'react'
-import { ChevronRight, ChevronUp, Clock, FolderGit2, GitCompare, ListTree, MessageCircle, TriangleAlert, X } from 'lucide-react'
-import { StateIcon, statusText } from './bits'
+import { ChevronRight, ChevronUp, Circle, CircleCheck, CircleDot, CircleMinus, Clock, FolderGit2, GitCompare, ListChecks, ListTree, MessageCircle, TriangleAlert, X } from 'lucide-react'
+import { StateIcon } from './bits'
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes, type nodeFacts } from '../lib/planProgress'
-import { openPlanItems, planAlert, planSummary } from '../lib/planSummary'
+import { nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
 import { planCaption } from '../lib/planCaption'
 import { planRole, workerName } from '../lib/workerName'
 import { safeToolText, toolRunSummary } from '../lib/toolRun'
-import { taskHead } from '../lib/overview'
+import { firstTask, taskHead, taskText } from '../lib/overview'
+import { splitAttachments } from '../lib/attachments'
+import { showPastes } from '../lib/pastedText'
 import { openSession, openWorktreeOverview, showPanel, useStore } from '../store'
 import { ScrollList } from './ScrollList'
 import { Button, Disclosure, IconButton, Popover, Select } from './ui'
@@ -74,62 +76,102 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number }
   </div>
 })
 
+const nativeStates = {
+  completed: { icon: CircleCheck, label: 'Выполнено' },
+  in_progress: { icon: CircleDot, label: 'В работе' },
+  pending: { icon: Circle, label: 'Ожидает' },
+  cancelled: { icon: CircleMinus, label: 'Отменён' },
+  open: { icon: Circle, label: 'Открытый шаг' },
+}
+
+function NativeSteps({ data, mixed }: { data: NonNullable<ReturnType<typeof nativePlan>>; mixed: boolean }) {
+  const { items, notice, progress, revision, current } = data
+  return <section className="plan-native" aria-label="Шаги GigaCode">
+    {mixed && <h4>План GigaCode · {progress}{revision && ` · Версия ${revision}`}</h4>}
+    {notice && <p className="plan-notice" role="status"><Clock aria-hidden />{notice}</p>}
+    <ScrollList items={items} size={8} search={items.length > 12 ? { label: 'Поиск по пунктам', text: item => item.text } : undefined}
+      render={item => {
+        const { icon: Marker, label } = nativeStates[item.status]
+        const active = item.status === 'in_progress'
+        return <div key={item.index} className="plan-native-row" data-state={item.status}
+          aria-current={active && current ? 'step' : undefined}>
+          <Marker aria-hidden />
+          <span className="plan-native-text">{item.text}</span>
+          <span className={active || item.status === 'cancelled' ? 'plan-native-state' : 'sr-only'}>{label}</span>
+        </div>
+      }} />
+  </section>
+}
+
 export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan; owner?: Session; live?: boolean }) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const sessions = useStore(st => st.sessions)
   const waits = useStore(st => st.executionBudget?.waitReasons)
   const connected = useStore(st => st.conn === 'open')
-  const task = useStore(st => owner?.taskId ? st.tasks.find(t => t.id === owner.taskId)?.title : undefined)
-  const request = useStore(st => owner && st.transcripts[owner.id]?.first)
+  const task = useStore(st => plan && owner?.taskId ? st.tasks.find(t => t.id === owner.taskId)?.title : undefined)
+  const request = useStore(st => {
+    if (!live || !open || !owner) return
+    const meta = st.transcripts[owner.id]
+    return meta?.first ?? (!meta?.before && !meta?.offset ? firstTask(st.messages[owner.id] ?? []) : null)
+  })
   const groups = useMemo(() => plan ? groupPlanNodes(plan, sessions, waits, connected) : [], [plan, sessions, waits, connected])
-  const items = useMemo(() => openPlanItems(owner?.planOpen), [owner?.planOpen])
-  if (!groups.length && !items.length) return null
-  const { progress, status, current, remaining } = planSummary(groups, items.length, connected, plan?.settledAt)
+  const native = useMemo(() => nativePlan(owner, connected), [owner, connected])
+  const team = groups.length > 0
+  const original = useMemo(() => {
+    if (team || !request) return ''
+    const { text } = splitAttachments(request.displayText || request.text)
+    return safePlanText(taskText(showPastes(text).text))
+  }, [team, request])
+  if (!team && !native) return null
+  const summary = planSummary(groups, native?.remaining ?? 0, connected, plan?.settledAt)
+  const { progress, status, current } = !team && native
+    ? { progress: native.progress, status: native.notice, current: native.current } : summary
   const accepted = groups.find(g => g.key === 'accepted')?.rows.length ?? 0
   const alerts = groups.map(g => planAlert(g.key))
   const alert = alerts.includes('error') ? 'error' : alerts.includes('ask') ? 'ask' : alerts.includes('unknown') ? 'unknown' : undefined
-  const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : ListTree
-  const label = groups.length ? 'План команды' : 'План GigaCode'
-  const chatStatus = owner && connected ? `Чат · ${statusText(owner)}` : ''
-  const preview = [status || (!groups.length && chatStatus), current].filter(Boolean).join(' · ')
-  const goal = live && open ? safeToolText(task || (request && taskHead(request.displayText || request.text)) || owner?.title || '') : ''
-  const count = <span className="plan-count num">{progress}</span>
+  const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : team ? ListTree : ListChecks
+  const label = team ? 'План команды' : 'План GigaCode'
+  const preview = [status, current].filter(Boolean).join(' · ')
+  const goal = team && live && open ? safeToolText(task || (request && taskHead(request.displayText || request.text)) || owner?.title || '') : ''
+  const heading = <strong>{label}{!team && native?.revision && <span className="plan-revision">Версия {native.revision}</span>}</strong>
+  const count = <span className="plan-count num" aria-live={live ? 'polite' : undefined}>{progress}</span>
   const meter = plan && groups.length > 0 && <progress className="plan-meter" aria-label="Принято шагов"
     value={accepted} max={plan.nodes.length} aria-valuetext={progress} />
-  const content = <div className="plan-node-list">
+  const content = <div className="plan-node-list" tabIndex={live && !team ? 0 : undefined}>
     {goal && <div className="plan-goal"><span>Цель</span>
       {goal.length > 80 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
     </div>}
     {plan && groups.length > 0 && <>
-      {!connected && !plan.settledAt && remaining > 0 && <p className="plan-totals">Нет связи</p>}
+      {!connected && !plan.settledAt && summary.remaining > 0 && <p className="plan-totals">Нет связи</p>}
       <PlanSteps groups={groups} plan={plan} />
       <PlanDependencies plan={plan} />
     </>}
-    {items.length > 0 && <section className="plan-native">
-      {!!groups.length && <h4>Открытые пункты GigaCode · {items.length}</h4>}
-      <p className="plan-totals">{chatStatus || 'Нет связи'}</p>
-      <ScrollList items={items} size={8} search={items.length > 12 ? { label: 'Поиск по пунктам', text: item => item.text } : undefined}
-        render={item => <div key={item.index} className="plan-native-row"><span className="plan-number num">{item.index + 1}.</span>{item.text}</div>} />
-    </section>}
+    {native && <NativeSteps data={native} mixed={team} />}
+    {original && <details className="plan-request" onToggle={event => {
+      if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: 'start', inline: 'nearest' })
+    }}>
+      <summary><ChevronRight className="chev" aria-hidden />Исходный запрос</summary>
+      <p>{original}</p>
+    </details>}
   </div>
   if (!live) return <Disclosure className="ov-plan plan-progress" open={open} onToggle={setOpen} summary={<>
-    <strong>{label}</strong>{count}{meter}
+    {heading}{count}{meter}
     {!open && status && <span className="plan-preview">{status}</span>}
     {!open && current && <span className="plan-current">{current}</span>}
   </>}>{open && content}</Disclosure>
   return <>
-    <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert}
+    <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert} data-native={!team || undefined}
       aria-label={[label, progress, preview].filter(Boolean).join(' · ')}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}
-      tip={preview || undefined}>
-      <Icon aria-hidden /><span>План</span><span className="plan-count num">{plan?.nodes.length ? `${accepted} из ${plan.nodes.length}` : progress}</span>
+      tip={open ? undefined : preview || undefined}>
+      <Icon aria-hidden /><span>План</span><span className="plan-count num">{team && plan ? `${accepted} из ${plan.nodes.length}` : native?.count}</span>
       <ChevronUp aria-hidden className="chat-activity-chevron" />
     </Button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-center" preferAbove
-      className="chat-activity-pop plan-pop" label={label}>
+      className={team ? 'chat-activity-pop plan-pop' : 'chat-activity-pop plan-pop plan-native-pop'} label={label}>
       <div className="plan-pop-head">
-        <strong>{label}</strong>{count}
+        {heading}{count}
         <IconButton size="sm" label="Закрыть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
       </div>
       {meter}

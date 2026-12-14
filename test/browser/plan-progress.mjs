@@ -1,0 +1,281 @@
+// node test/browser/plan-progress.mjs (HARNESS_TEST_CHROME may point to a Chromium executable).
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { rmrf, startTestServer, tmpDir, waitFor, waitPidGone } from '../helpers.js';
+
+const root = tmpDir('plan-progress-');
+const profile = path.join(root, 'profile');
+const cwd = path.join(root, 'project');
+let chrome, socket, app;
+try {
+  delete process.env.CONSOLE_MCP_SETTINGS;
+  delete process.env.CONSOLE_MCP_SECRETS;
+  delete process.env.HARNESS_MCP_SECRETS;
+  process.env.HARNESS_USER_SETTINGS = path.join(root, 'no-settings.json');
+  await fs.mkdir(cwd);
+  // The peer pauses after each ACP frame. A missing session update must not be masked by a
+  // later message, a reconnect, or the end of the turn.
+  const peer = path.join(root, 'plan-peer.mjs');
+  await fs.writeFile(peer, String.raw`
+    import fs from 'node:fs';
+    import { randomUUID } from 'node:crypto';
+    import { createInterface } from 'node:readline';
+    import { setTimeout as pause } from 'node:timers/promises';
+    const send = frame => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+    let cancelled = false;
+    let frame = 0;
+    createInterface({ input: process.stdin }).on('line', async line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'session/cancel') { cancelled = true; return; }
+      if (id == null) return;
+      const reply = result => send({ id, result });
+      if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (method === 'session/new') return reply({ sessionId: randomUUID() });
+      if (method !== 'session/prompt') return reply(null);
+      const update = update => send({ method: 'session/update', params: { sessionId: params.sessionId, update } });
+      for (;;) {
+        const file = new URL('./frame-' + frame++, import.meta.url);
+        for (let tries = 0; !fs.existsSync(file); tries++) {
+          if (cancelled || tries > 1500) return reply({ stopReason: 'cancelled' });
+          await pause(30);
+        }
+        const events = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!events) break;
+        for (const event of events) update(event);
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Готово.' } });
+      reply({ stopReason: 'end_turn' });
+    });
+  `);
+  let frame = 0;
+  const sendFrame = async events => {
+    const file = path.join(root, 'frame-' + frame++);
+    await fs.writeFile(file + '.tmp', JSON.stringify(events));
+    await fs.rename(file + '.tmp', file);
+  };
+  const entries = steps => steps.map(({ text, status }) => ({ content: text, status, priority: 'medium' }));
+  const publish = steps => sendFrame([{ sessionUpdate: 'plan', entries: entries(steps) }]);
+  app = await startTestServer({
+    user: { setupDone: true }, workspaces: { root: cwd, repos: [] },
+    orchestration: { planCheck: false },
+    agents: { gigacode: { enabled: false }, mock: { userHooks: false, history: { dirs: [] } },
+      peer: { launcher: 'mock', transport: 'acp', userHooks: false, command: [process.execPath, peer] } },
+    integrations: { pr: { enabled: false }, tasks: { enabled: false } },
+  }, { dev: true });
+  const { body: chat, status } = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'peer', cwd, title: 'Поиск по каталогу' });
+  assert.equal(status, 200);
+  const { body: fixture } = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, title: 'План команды' });
+  assert.ok(fixture.id);
+  chrome = spawn(process.env.HARNESS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
+    '--headless=new', '--disable-background-networking', '--disable-sync', '--disable-extensions', '--disable-component-update',
+    '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+  await once(chrome, 'spawn');
+  const port = await waitFor(async () => {
+    const marker = await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+    return Number(marker.split(/\r?\n/)[0]);
+  }, { what: 'isolated Chromium' });
+  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  socket = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  let sequence = 0;
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timeout = setTimeout(() => reject(new Error(method + ' timed out')), 20000);
+    function receive({ data }) {
+      const reply = JSON.parse(data);
+      if (reply.id !== id) return;
+      clearTimeout(timeout);
+      socket.removeEventListener('message', receive);
+      if (reply.error) reject(new Error(reply.error.message));
+      else resolve(reply.result);
+    }
+    socket.addEventListener('message', receive);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (fn, ...args) => {
+    const expression = '(' + fn.toString() + ')(...' + JSON.stringify(args) + ')';
+    const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  await call('Page.navigate', { url: app.srv.url });
+  await waitFor(() => evaluate(() => !!document.querySelector('.app[data-conn=open] .handoff textarea')).catch(() => false),
+    { what: 'home composer', timeout: 30000 });
+  const resize = (width, height, deviceScaleFactor = 1) =>
+    call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: false });
+  const key = async (key, windowsVirtualKeyCode) => {
+    for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', {
+      type, key, code: key, windowsVirtualKeyCode, text: key === 'Enter' && type === 'keyDown' ? '\r' : undefined,
+    });
+  };
+  await resize(1366, 768);
+  await evaluate(async id => {
+    window.store = await import('/src/store.ts');
+    window.store.setState({ sidebar: false, panel: false });
+    window.store.openSession(id);
+  }, chat.id);
+  await waitFor(() => evaluate(id => window.store.getState().messages[id] &&
+    !!document.querySelector('.chat textarea.composer-input'), chat.id), { what: 'loaded chat' });
+
+  // Client fixtures for legacy transcripts and team state.
+  const update = (plan, patch = {}) => evaluate(async (id, planProgress, extra) => {
+    const planOpen = planProgress?.steps.filter(s => ['pending', 'in_progress'].includes(s.status)).map(s => s.text) ?? [];
+    window.store.setState(s => ({
+      sessions: s.sessions.map(row => row.id === id ? { ...row, status: 'running', turnCount: 1, phase: 'streaming',
+        planOpen, planProgress, ...extra } : row),
+    }));
+    for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame);
+  }, fixture.id, plan, patch);
+  const open = async () => {
+    await evaluate(() => document.querySelector('.chat-activity .plan-trigger').focus());
+    await key('Enter', 13);
+    await waitFor(() => evaluate(() => !!document.querySelector('.plan-pop:popover-open')), { what: 'plan dialog' });
+  };
+  const read = () => evaluate(() => {
+    const el = document.querySelector('.plan-pop:popover-open');
+    const list = el.querySelector('.plan-node-list');
+    const box = el.getBoundingClientRect();
+    return {
+      title: el.querySelector('.plan-pop-head').innerText,
+      text: el.innerText,
+      items: [...el.querySelectorAll('.plan-native-text')].map(e => e.textContent),
+      current: el.querySelector('[aria-current=step] .plan-native-text')?.textContent,
+      expanded: !!el.querySelector('.plan-request[open]'),
+      fits: box.top >= 7 && box.left >= 7 && box.bottom <= innerHeight - 7 && box.right <= innerWidth - 7 &&
+        el.scrollWidth <= el.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1,
+    };
+  });
+
+  const steps = [
+    { text: 'Проверить структуру каталога', status: 'completed' },
+    { text: 'Добавить поиск по названию и автору', status: 'in_progress' },
+    { text: 'Обработать пустой результат', status: 'pending' },
+    { text: 'Проверить навигацию с клавиатуры', status: 'pending' },
+  ];
+  const initial = { turn: 1, revision: 1, updatedAt: Date.now(), steps };
+  await publish(steps);
+  assert.equal((await app.api('POST', '/api/sessions/' + chat.id + '/messages', {
+    text: 'Добавить поиск по каталогу.\nСохранить управление с клавиатуры. token=secret',
+  })).status, 200);
+  await waitFor(() => evaluate(() => !!document.querySelector('.plan-trigger')), { what: 'initial ACP plan' });
+  await open();
+  const first = await read();
+  assert.ok(first.fits);
+  assert.deepEqual(first.items, steps.map(s => s.text));
+  assert.equal(first.current, steps[1].text);
+  assert.match(first.title, /Готово 1 из 4/);
+  assert.doesNotMatch(first.text, /Цель|Чат ·|Версия 1|Сохранить управление/);
+  await key('Tab', 9);
+  await key('Tab', 9);
+  assert.ok(await evaluate(() => document.activeElement.matches('.plan-request summary')));
+  await key('Enter', 13);
+  assert.match((await read()).text, /Сохранить управление/);
+  assert.doesNotMatch((await read()).text, /secret/);
+
+  const changed = structuredClone(initial);
+  changed.steps[1].status = 'completed';
+  changed.steps[2].status = 'in_progress';
+  await publish(changed.steps);
+  await waitFor(async () => (await read()).current === steps[2].text, { what: 'status-only ACP update in the same turn' });
+  const next = await read();
+  assert.equal(next.current, steps[2].text);
+  assert.match(next.title, /Готово 2 из 4/);
+  assert.doesNotMatch(next.title, /Версия/);
+  assert.ok(next.expanded);
+  assert.ok(await evaluate(() => document.activeElement.matches('.plan-request summary')));
+  await key('Enter', 13);
+  const revised = { ...changed, revision: 2, steps: [...changed.steps, { text: 'Сверхдлинноеназвание'.repeat(32), status: 'cancelled' }] };
+  await publish(revised.steps);
+  await waitFor(async () => (await read()).items.length === 5, { what: 'new ACP revision before the turn ends' });
+  assert.match((await read()).title, /Версия 2/);
+  assert.match((await read()).title, /Готово 2 из 5/);
+  for (const [width, height, scale] of [[320, 640, 1], [720, 480, 1.25], [320, 560, 1.25], [1366, 768, 1]]) {
+    await resize(width, height, scale);
+    await waitFor(async () => (await read()).fits, { what: 'plan fits ' + width });
+    assert.deepEqual((await read()).items, revised.steps.map(s => s.text));
+    if (width === 320 && scale === 1.25) {
+      await evaluate(() => document.querySelector('.plan-request summary').focus());
+      await key('Enter', 13);
+      await waitFor(() => evaluate(() => {
+        const request = document.querySelector('.plan-request[open] p')?.getBoundingClientRect();
+        const list = document.querySelector('.plan-pop .plan-node-list').getBoundingClientRect();
+        return request && request.top >= list.top - 1 && request.bottom <= list.bottom + 1;
+      }), { what: 'revealed request is visible at 125%' });
+      await key('Enter', 13);
+    }
+  }
+  await sendFrame(null);
+  const waitIdle = turn => waitFor(() => evaluate((id, turn) => {
+    const session = window.store.getState().sessions.find(s => s.id === id);
+    return session?.turnCount === turn && !session.turnClosing && session.status === 'idle';
+  }, chat.id, turn), { what: 'peer completed turn ' + turn });
+  await waitIdle(1);
+  assert.equal((await read()).current, undefined);
+  assert.equal((await app.api('POST', '/api/sessions/' + chat.id + '/messages', {
+    text: 'Уточнение: проверьте также пустую строку.',
+  })).status, 200);
+  await sendFrame([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверяю уточнение.' } }]);
+  await waitFor(async () => (await read()).text.includes('после уточнения'), { what: 'clarification invalidates the plan' });
+  assert.equal((await read()).current, undefined);
+  const tool = { toolCallId: 'todos', title: 'TodoWrite', kind: 'other', _meta: { toolName: 'todo_write', provenance: 'builtin' } };
+  const todos = entries(revised.steps).map((step, index) => ({ ...step, id: String(index + 1) }));
+  await sendFrame([
+    { ...tool, sessionUpdate: 'tool_call', status: 'pending', rawInput: {} },
+    { ...tool, sessionUpdate: 'tool_call_update', status: 'completed', rawInput: { todos }, rawOutput: 'OK' },
+  ]);
+  await waitFor(async () => (await read()).current === steps[2].text, { what: 'todo_write confirms the updated plan' });
+  assert.doesNotMatch((await read()).text, /после уточнения/);
+  assert.match((await read()).title, /Версия 2/);
+  await publish(revised.steps.map(s => s.status === 'cancelled' ? s : { ...s, status: 'completed' }));
+  await waitFor(() => evaluate(() => !document.querySelector('.plan-trigger, .plan-pop')), { what: 'no open steps' });
+  await sendFrame(null);
+  await waitIdle(2);
+
+  // Keep the synthetic states separate from the peer's final session notifications.
+  await evaluate(id => window.store.openSession(id), fixture.id);
+  await waitFor(() => evaluate(id => !!window.store.getState().messages[id], fixture.id), { what: 'fixture chat' });
+  await update({ ...initial, legacy: true, needsReview: true, steps: steps.slice(2) });
+  await open();
+  assert.match((await read()).text, /после уточнения/);
+  assert.match((await read()).title, /Осталось 2/);
+  assert.doesNotMatch((await read()).text, /Готово|В работе/);
+  await update(null, { planOpen: ['Проверить', 'Проверить'] });
+  assert.deepEqual((await read()).items, ['Проверить', 'Проверить']);
+  assert.equal((await read()).current, undefined);
+  const many = Array.from({ length: 60 }, (_, i) => 'Проверка ' + (i + 1));
+  await update(null, { planOpen: many });
+  await evaluate(() => document.querySelector('.plan-native .ov-search input').focus());
+  await call('Input.insertText', { text: many.at(-1) });
+  await waitFor(async () => (await read()).items.length === 1, { what: 'search beyond the first page' });
+  assert.deepEqual((await read()).items, [many.at(-1)]);
+  await key('Escape', 27);
+  assert.ok(await evaluate(() => document.activeElement.matches('.plan-trigger')));
+
+  const team = { id: 'team', revision: 1, nodes: [
+    { id: 'a', goal: 'Проверить каталог', state: 'accepted' },
+    { id: 'b', goal: 'Добавить фильтр', state: 'pending', dependencies: ['a'] },
+  ] };
+  await update(initial, { orchestrationPlan: team });
+  await open();
+  assert.match((await read()).title, /План команды[\s\S]*Принято 1 из 2/);
+  assert.equal(await evaluate(() => document.querySelectorAll('.plan-pop .plan-node').length), 2);
+  assert.equal((await read()).items.length, 4);
+  await key('Escape', 27);
+  await evaluate(() => window.store.showPanel('overview'));
+  await waitFor(() => evaluate(() => !!document.querySelector('.ov .plan-progress .disclosure-toggle')), { what: 'overview plan' });
+  await evaluate(() => document.querySelector('.ov .plan-progress .disclosure-toggle').click());
+  await waitFor(() => evaluate(() => document.querySelectorAll('.ov .plan-native-row').length === 4), { what: 'overview steps' });
+  console.log('Plan progress passed: native and team steps, live revision, stale and legacy plans, keyboard, 320px and 125%.');
+} finally {
+  socket?.close();
+  if (chrome?.pid) {
+    chrome.kill();
+    await waitPidGone(chrome.pid);
+  }
+  await app?.close();
+  rmrf(root);
+}

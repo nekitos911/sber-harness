@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'check-platform.mjs');
-const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8' });
+const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { windowsHide: true, cwd: ROOT, encoding: 'utf8' });
 
 const trees = [];
 after(() => {

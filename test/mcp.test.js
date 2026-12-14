@@ -316,7 +316,7 @@ test('scripts/mcp-call.js lists tools, calls a tool, fails clearly', async () =>
   const cfgFile = path.join(dir, 'cli config.json');
   fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: dir, mcpServersFrom: null, mcpServers: { tracker: { ...MOCK, enabled: false } } }));
   const run = (...args) => new Promise((resolve) => {
-    execFile(process.execPath, [path.join(CODE_ROOT, 'scripts', 'mcp-call.js'), ...args], { cwd: CODE_ROOT, env: { ...process.env, HARNESS_CONFIG: cfgFile } },
+    execFile(process.execPath, [path.join(CODE_ROOT, 'scripts', 'mcp-call.js'), ...args], { windowsHide: true, cwd: CODE_ROOT, env: { ...process.env, HARNESS_CONFIG: cfgFile } },
       (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr }));
   });
   const list = await run('tracker', '--list');

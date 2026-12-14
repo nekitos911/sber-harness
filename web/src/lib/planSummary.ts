@@ -1,14 +1,43 @@
-import type { SessionPlan } from '../types'
+import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
 import { plural } from './format.ts'
 import { safeToolText } from './toolRun.ts'
 
-// GigaCode reports remaining text only. Position does not imply execution or completion.
+export const safePlanText = (text: string) => safeToolText(text).replace(/\b(?:gh[pousr]_|github_pat_)[\w-]+/g, '[скрыто]')
+
+// Older sessions report remaining text only. Position does not imply execution or completion.
 export function openPlanItems(entries?: string[]) {
   return (entries ?? []).flatMap((entry, index) => {
     const text = typeof entry === 'string' ? entry.trim() : ''
-    return text ? [{ index, text: safeToolText(text).replace(/\b(?:gh[pousr]_|github_pat_)[\w-]+/g, '[скрыто]') }] : []
+    return text ? [{ index, text: safePlanText(text) }] : []
   })
+}
+
+type NativeStatus = NonNullable<Session['planProgress']>['steps'][number]['status'] | 'open'
+
+/** Counts come from one snapshot. The legacy remainder is neither a denominator nor a list of active steps. */
+export function nativePlan(owner: Session | undefined, connected: boolean) {
+  const plan = owner?.planProgress
+  const full = plan && !plan.legacy
+  const live = connected && !plan?.needsReview && owner?.status === 'running' && !owner.turnClosing &&
+    !owner.stopping && !owner.interrupted && !owner.stalled && !owner.waitingFor && !owner.executionQueued
+  const items = openPlanItems(plan ? plan.steps.map(step => step.text) : owner?.planOpen).map(item => {
+    let status: NativeStatus = full ? plan.steps[item.index].status : 'open'
+    if (status === 'in_progress' && !live) status = 'open'
+    return { ...item, status }
+  })
+  const completed = items.filter(item => item.status === 'completed').length
+  const remaining = items.length - completed - items.filter(item => item.status === 'cancelled').length
+  if (!remaining) return null
+  const active = items.filter(item => item.status === 'in_progress')
+  const count = full ? `${completed} из ${items.length}` : `Осталось ${remaining}`
+  return {
+    items, remaining, count,
+    progress: full ? `Готово ${count}` : count,
+    current: active.length === 1 ? active[0].text : undefined,
+    revision: full && plan.revision > 1 ? plan.revision : undefined,
+    notice: plan?.needsReview ? 'План ещё не обновлён после уточнения' : !connected ? 'Нет связи' : '',
+  }
 }
 
 type Groups = ReturnType<typeof groupPlanNodes>

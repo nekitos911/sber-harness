@@ -242,6 +242,87 @@ export function createAgentMail({
       sender.taskId && sender.taskId === target.taskId));
   }
 
+  // Only for ordinary addressed mail. A matching folder, branch or task ID is
+  // never enough. Both parent chains must end at the same live chat.
+  function branchContacts(sender) {
+    const byId = new Map(db.sessions.map(s => [s.id, s]));
+    const owners = new Set(Object.values(db.orchestrationPlans ?? {}).map(plan => plan.owner));
+    const scopes = new Map();
+    function scope(s) {
+      const path = [];
+      // Memoize only during this call. A cycle or missing ancestor leaves the path closed.
+      while (s && !scopes.has(s)) {
+        scopes.set(s, null);
+        if (mailClosed(s) || !sharesActivity(s) || s.system || s.origin || s.independentReview ||
+            s.workflow?.intent === 'draft-sdd' || s.workRoute?.planId ||
+            s.plan || s.orchestrationPlan || owners.has(s.id) || s.report || s.interrupted || s.acpRecovery ||
+            s.startBlocked || !['idle', 'running'].includes(s.status) ||
+            s.workRoute?.state && s.workRoute.state !== 'ready') return null;
+        if (!s.parentId) {
+          scopes.set(s, { root: s, taskId: s.taskId ?? s.workRoute?.taskId ?? null });
+          break;
+        }
+        path.push(s);
+        s = byId.get(s.parentId);
+      }
+      let work = scopes.get(s);
+      if (!work) return null;
+      for (const child of path.reverse()) {
+        if (child.taskId && work.taskId && child.taskId !== work.taskId) return null;
+        if (child.taskId && !work.taskId) work = { root: work.root, taskId: child.taskId };
+        scopes.set(child, work);
+      }
+      return work;
+    }
+    const from = scope(sender);
+    return target => {
+      if (!from || !target || target === sender) return false;
+      const to = scope(target);
+      return to?.root === from.root && to.taskId === from.taskId;
+    };
+  }
+
+  // Direct supervision (including independent reports and retasking) has
+  // separate permissions, but still requires a rooted, acyclic lineage.
+  function directLink(child, parent) {
+    const seen = new Set([child.id]);
+    while (parent && !seen.has(parent.id)) {
+      if (!parent.parentId) return true;
+      seen.add(parent.id);
+      parent = sessions.find(parent.parentId);
+    }
+    return false;
+  }
+
+  function mayAddress(sender, target, subtype = 'info') {
+    if (!target) return false;
+    if (sender.plan || target.plan || teamMembership(sender) || teamMembership(target)) return relatedMail(sender, target);
+    if (sender.parentId === target.id) return directLink(sender, target);
+    if (sender.role === 'reviewer' || sender.independentReview) return false;
+    if (target.parentId === sender.id && !sender.readOnly) return directLink(target, sender);
+    if (sender.readOnly && subtype !== 'info') return false;
+    if (!branchContacts(sender)(target)) return false;
+    // Only info can use a new edge. Typed mail still needs its previous route
+    // and the independent relatedMail check in send().
+    return subtype === 'info' || sender.parentId === target.parentId || descendants(sender).includes(target);
+  }
+
+  function mailContacts(caller, offset = 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0) fail(400, 'Неверное смещение');
+    const team = planTeam(caller, { offset });
+    if (team) return { contacts: team.members.filter(m => m.canMessage).map(({ sessionId, role, status }) =>
+      ({ sessionId, role, status })), nextOffset: team.nextOffset };
+    const eligible = branchContacts(caller);
+    const contacts = [];
+    let skipped = 0;
+    for (const target of db.sessions) {
+      if (!eligible(target) || skipped++ < offset) continue;
+      if (contacts.length === 12) return { contacts, nextOffset: offset + contacts.length };
+      contacts.push({ sessionId: target.id, role: target.role, status: target.status });
+    }
+    return { contacts, nextOffset: null };
+  }
+
   function queueAgentMail(target, sender, text, metadata, id, fields = {}) {
     return sessions.deliver(target.id, { from: sender?.id ?? 'user', text, agentMessage: metadata,
       internalDeliveryId: id, ...fields });
@@ -510,7 +591,7 @@ export function createAgentMail({
 
   const sendMessageTool = {
     name: 'send_message',
-    description: 'Queue an agent message or publish to the user inbox. Returns acceptance and current receipts, one per broadcast target. Informational messages follow FIFO. Structured findings, dependencies and proposals in the same work can reach the next safe boundary. This does not grant write or decision authority. To answer a question use answer_question with its origin session, question and turn.',
+    description: 'Queue a message or publish to the user inbox. For a peer use worker_list(scope="contacts"), then send a short fact to its exact session ID with subtype info. Do not relay conversations or exchange acknowledgements. Info follows FIFO. A receipt grants no write or decision authority. Use answer_question for addressed answers.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
       expected_turn: { type: 'number', description: 'Only correct this live turn of your direct worker. Never reopen a finished assignment.' },
@@ -582,7 +663,9 @@ export function createAgentMail({
         if (c && (member || recipient || target.plan) && (!member || !recipient || member.plan !== recipient.plan)) {
           fail(403, 'Адресат вне действующего плана');
         }
-        if (!member && (c?.role === 'reviewer' || c?.readOnly) && target.id !== c.parentId) fail(403, 'адресат вне области текущей работы');
+        // readPendingOutput may have closed a branch since tool admission.
+        if (scoped && !group && !member && !mayAddress(c, target, subtype)) fail(403, 'Адресат вне области текущей работы');
+        if (!scoped && !member && (c?.role === 'reviewer' || c?.readOnly) && target.id !== c.parentId) fail(403, 'адресат вне области текущей работы');
         if (subtype !== 'info' && !relatedMail(c, target)) fail(403, 'Служебное сообщение должно относиться к общей работе');
         const id = idFor(target.id);
         const previous = sessions.readDelivery(target.id, id);
@@ -612,9 +695,10 @@ export function createAgentMail({
       if (a.to.startsWith('@')) {
         if (c?.plan || c?.role === 'reviewer' || c?.readOnly && !member) fail(403, 'групповые сообщения запрещены в этой роли');
         const team = scoped && !member && a.to.startsWith('@worktree:') ? new Set(descendants(c).map(session => session.id)) : null;
+        const eligible = scoped && !member ? branchContacts(c) : null;
         const current = groupTargets(a.to, c).filter((target) => {
           if (c && target.blindReview) return false;
-          if (!member) return !team || team.has(target.id);
+          if (!member) return (!team || team.has(target.id)) && (!eligible || eligible(target));
           const recipient = teamMembership(target);
           return recipient?.plan === member.plan && teamMayMessage(target, recipient);
         });
@@ -650,5 +734,5 @@ export function createAgentMail({
 
   return { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
-    mailMetadata, countMail, queueAgentMail, relatedMail, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
+    mailMetadata, countMail, queueAgentMail, relatedMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
 }

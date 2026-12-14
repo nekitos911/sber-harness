@@ -48,3 +48,36 @@ test('discovery prompts separate projected worker permissions, trusted validatio
   const text = buildAgentInstructions({ readOnly:true, role:'coordinator' }, { route:{ id:'r', strategy:'inspect' }, sourceAccess:true });
   for (const word of ['workspace_id','profile','read_only','factId','workflow_read_source','passed','alternatives']) assert.ok(text.includes(word),word);
 });
+
+test('routed instructions distinguish direct tools from deciding whether independent work merits a plan', () => {
+  const lead = { role: 'coordinator', readOnly: true, atRoot: true };
+  const route = { id: 'r', strategy: 'inspect', reason: 'scope', assessmentPending: true };
+  const context = { strategy: 'adaptive', managed: true, canPlan: true, route, assess: true,
+    sourceAccess: true, procedures: true, skillSelection: true, autonomy: 'independent', autonomyProposal: true };
+  for (const grants of [{}, { rootShell: true }, { rootEditors: ['edit'] }, { rootShell: true, rootEditors: ['edit'] }]) {
+    const text = buildAgentInstructions(lead, { ...context, ...grants });
+    assert.equal(text.includes('локальную правку выполни сам'), !!grants.rootEditors?.length);
+    assert.equal(text.includes('Простые команды выполни сам'), !!grants.rootShell && !grants.rootEditors);
+    assert.match(text, /После разведки.*независимость.*independent_parts.*одинаковой процедуре.*разным исполнителям.*submit_plan/);
+    assert.match(text, /workspaceId, результат, критерии и зависимости/);
+    assert.match(text, /не повторяй фоновые команды.*краткие сводки/);
+    assert.doesNotMatch(text, /worker_start|worker_run/);
+    assert.ok(Buffer.byteLength(text) < 7000);
+  }
+});
+
+test('explicit strategy, read-only investigation and an accepted plan take priority over batching', () => {
+  const lead = { role: 'coordinator', atRoot: true, readOnly: true };
+  const ctx = { managed: true, rootShell: true, rootEditors: ['edit'], canPlan: true, route: { id: 'r', strategy: 'inspect' } };
+  const prompt = (strategy, extra = {}) => buildAgentInstructions(lead, { ...ctx, strategy, ...extra });
+  assert.match(prompt('solo'), /одним исполнителем/);
+  assert.doesNotMatch(prompt('solo'), /разным исполнителям|independent_parts/);
+  assert.doesNotMatch(prompt('plan'), /правку выполни сам|submit_plan|assess_work/);
+  assert.match(prompt('team'), /разным исполнителям.*submit_plan/);
+  assert.doesNotMatch(prompt('team'), /assess_work/);
+  assert.doesNotMatch(prompt('adaptive', { canPlan: false }), /submit_plan/);
+  assert.doesNotMatch(buildAgentInstructions({ ...lead, investigationOnly: true }, ctx), /выполни сам|submit_plan/);
+  const admitted = prompt('team', { route: { ...ctx.route, planId: 'p' } });
+  assert.match(admitted, /revise_plan/);
+  assert.doesNotMatch(admitted, /submit_plan|правку выполни сам/);
+});

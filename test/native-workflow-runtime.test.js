@@ -31,7 +31,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
   const gate = path.join(temp, 'gate');
   fs.mkdirSync(gate);
   const verify = path.join(temp, 'verify.mjs');
-  fs.writeFileSync(verify, 'import fs from "node:fs"; import {execFileSync} from "node:child_process"; const [log,change] = process.argv.slice(2); fs.appendFileSync(log, JSON.stringify({change,cwd:process.cwd(),head:execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),pid:process.pid})+"\\n"); process.stdout.write(JSON.stringify({retained:fs.readFileSync("README.md","utf8").includes("Actual TTL fixed")}));');
+  fs.writeFileSync(verify, 'import fs from "node:fs"; import {execFileSync} from "node:child_process"; const [log,change] = process.argv.slice(2); fs.appendFileSync(log, JSON.stringify({change,cwd:process.cwd(),head:execFileSync("git",["rev-parse","HEAD"],{windowsHide:true,encoding:"utf8"}).trim(),pid:process.pid})+"\\n"); process.stdout.write(JSON.stringify({retained:fs.readFileSync("README.md","utf8").includes("Actual TTL fixed")}));');
   const command = `node "${verify}" "${witness}" chosen`;
   if (cli) {
     const dir = path.join(temp, 'cli');
@@ -114,7 +114,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
         row({type:'tool_result',tool_id:'fixture-code',status:'success',output:fs.readFileSync('README.md', 'utf8')});
       }
       if (mode === 'business') {
-        const result = spawnSync(process.execPath,[${JSON.stringify(verify)},${JSON.stringify(witness)},'chosen'],{cwd:process.cwd(),encoding:'utf8'});
+        const result = spawnSync(process.execPath,[${JSON.stringify(verify)},${JSON.stringify(witness)},'chosen'],{windowsHide:true,cwd:process.cwd(),encoding:'utf8'});
         row({type:'tool_use',tool_name:'run_shell_command',tool_id:'fixture-verify',parameters:{command:${JSON.stringify(command)}}});
         row({type:'tool_result',tool_id:'fixture-verify',status:'success',output:JSON.stringify({type:'shell_result',version:1,directory:process.cwd(),exitCode:result.status,signal:result.signal,error:null,outcome:'completed',truncated:false,output:'Synthetic verification for chosen',report:JSON.parse(result.stdout || '{}')})});
       }
