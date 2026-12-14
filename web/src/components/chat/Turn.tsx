@@ -1,13 +1,13 @@
 import { admissionLabel } from '../../lib/admission'
-import { memo, useContext, useMemo, useRef, useState } from 'react'
-import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { hasFeature, toast, useFeature, useStore } from '../../store'
 import { copyFile } from './ChatAttachment'
 import { openFile, REVEAL } from '../WorktreeMenu'
 import { basename, fullTime, normPath, plural } from '../../lib/format'
-import { chatDiff } from '../../lib/chatDiff'
+import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import { turnStartLabel } from '../../lib/turnStart'
 import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
@@ -15,10 +15,11 @@ import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
-import { Disclosure, IconButton, Menu, type MenuItem } from '../ui'
+import { Disclosure, IconButton, MenuButton, PointMenu, type MenuItem } from '../ui'
+import { CopyTextButton } from './MessageActions'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
@@ -49,15 +50,16 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const [previous, setPrevious] = useState(reveal)
   if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
   const connected = useStore((s) => s.conn === 'open')
-  const { tools, pendingShells, foregroundLive, failed, uncertain, cancelled, summary } = useMemo(() => {
+  const { tools, pendingShells, foregroundLive, failed, skipped, uncertain, cancelled, summary } = useMemo(() => {
     const tools = msgs.filter((m) => m.tool)
     const shells = tools.flatMap((m) => m.tool?.bgShell ? [m.tool.bgShell] : [])
     const foreground = tools.filter((m) => !m.tool!.bgShell)
     return {
       tools, pendingShells: shells.filter((s) => s.state === 'running'),
       foregroundLive: live ? foreground.filter((m) => m.tool!.status === 'running') : [],
+      skipped: foreground.filter(m => m.tool!.status === 'skipped').length,
       failed: foreground.filter((m) => !missingToolResult(m.tool!, live) && toolStatus(m.tool!) === 'error').length +
-        shells.filter((s) => s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0)).length,
+        shells.filter((s) => !backgroundDifference(s) && (s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0))).length,
       uncertain: foreground.filter((m) => missingToolResult(m.tool!, live)).length + shells.filter((s) => s.state === 'lost').length,
       cancelled: shells.some((s) => ['killed', 'cancelled', 'canceled'].includes(s.state)),
       summary: toolRunSummary(tools, live, cwd, true),
@@ -98,7 +100,8 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
             {liveCalls > 0 && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
             {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
             {failed > 0 && <OperationStatus state="error" label={`${failed} ${plural(failed, 'ошибка', 'ошибки', 'ошибок')}`} />}
-            {!running && !failed && !unknown && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
+            {skipped > 0 && <OperationStatus state="skipped" label={`Пропущено: ${skipped}`} />}
+            {!running && !failed && !unknown && !skipped && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
           </span>
         </>}
       >
@@ -114,45 +117,94 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
 export const editLines = (lines: { kind: ' ' | '+' | '-'; text: string }[]): DiffLine[] =>
   lines.map((l) => ({ kind: l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : 'ctx', text: safeToolText(l.text), old: null, new: null }))
 
-/** «Изменено 2 файла +12 −3»: every file the turn's edit tools touched; each expands to its diff. */
+const FILES_PER_PAGE = 20
+interface TurnFile {
+  file: string
+  added: number
+  removed: number
+  edits: Message[]
+}
+
+function collectEdit(map: Map<string, TurnFile>, message: Message, cwd: string) {
+  const edit = message.tool && chatEditSummary(message.tool)
+  if (!edit || SERVICE_FILE.test(edit.file)) return
+  const key = toolFileKey(edit.file, cwd)
+  const file: TurnFile = map.get(key) ?? { file: edit.file, added: 0, removed: 0, edits: [] }
+  file.edits.push(message)
+  file.added += edit.added
+  file.removed += edit.removed
+  map.set(key, file)
+}
+
+// A long turn can include hundreds of edits. Bound each slice of work and
+// publish one complete summary. No previews or merged lines are built here.
+function useTurnFiles(msgs: Message[], cwd: string) {
+  const [ready, setReady] = useState<{ cwd: string; msgs: Message[]; files: TurnFile[] } | null>(null)
+  const small = useMemo(() => {
+    if (msgs.length > FILES_PER_PAGE) return null
+    const map = new Map<string, TurnFile>()
+    for (const msg of msgs) collectEdit(map, msg, cwd)
+    return Array.from(map.values())
+  }, [msgs, cwd])
+  useEffect(() => {
+    if (small || (ready?.cwd === cwd && sameMsgs(ready.msgs, msgs))) return
+    const map = new Map<string, TurnFile>()
+    let index = 0, frame = 0
+    const collect = () => {
+      const until = performance.now() + 5
+      const end = Math.min(msgs.length, index + FILES_PER_PAGE)
+      do { collectEdit(map, msgs[index++], cwd) } while (index < end && performance.now() < until)
+      if (index < msgs.length) frame = requestAnimationFrame(collect)
+      else setReady({ cwd, msgs, files: Array.from(map.values()) })
+    }
+    frame = requestAnimationFrame(collect)
+    return () => cancelAnimationFrame(frame)
+  }, [small, msgs, cwd, ready])
+  if (small) return small
+  // Keep the last complete list visible only for append-only updates.
+  return ready?.cwd === cwd && ready.msgs.every((m, i) => m === msgs[i]) ? ready.files : []
+}
+
 function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const [open, setOpen] = useState(false)
-  const [limit, setLimit] = useState(8)
-  const files = useMemo(() => {
-    const map = new Map<string, { file: string; added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }>()
-    for (const m of msgs) {
-      const e = m.kind === 'tool' && m.tool?.status === 'ok' ? chatDiff(m.tool) : null
-      if (!e || SERVICE_FILE.test(e.file)) continue
-      const key = toolFileKey(e.file, cwd)
-      const cur = map.get(key) ?? { file: e.file, added: 0, removed: 0, lines: [], refs: [] }
-      cur.refs.push({ sessionId: m.sessionId, messageId: m.id })
-      cur.added += e.added
-      cur.removed += e.removed
-      if (cur.lines.length) cur.lines.push({ kind: 'hunk', text: '…', old: null, new: null })
-      for (const line of e.lines) cur.lines.push(line)
-      map.set(key, cur)
-    }
-    return [...map.values()].map((item) => [item.file, item] as const)
-  }, [cwd, msgs])
+  const [selected, setSelected] = useState<string | null>(null)
+  const [page, setPage] = useState(0)
+  const [query, setQuery] = useState('')
+  const files = useTurnFiles(msgs, cwd)
+  const paged = files.length > FILES_PER_PAGE
+  const needle = paged ? query.trim().toLowerCase().replaceAll('\\', '/') : ''
+  const filtered = useMemo(() => needle
+    ? files.filter(row => row.file.toLowerCase().replaceAll('\\', '/').includes(needle)) : files, [files, needle])
   if (!files.length) return null
+  const last = Math.max(0, Math.ceil(filtered.length / FILES_PER_PAGE) - 1)
+  const current = Math.min(page, last)
+  const start = current * FILES_PER_PAGE
+  const end = Math.min(filtered.length, start + FILES_PER_PAGE)
+  const move = (next: number) => { setSelected(null); setPage(next) }
   const rel = (f: string) => {
     const a = normPath(f)
     const root = normPath(cwd)
     return a.startsWith(`${root}/`) ? f.slice(cwd.replace(/[\\/]+$/, '').length + 1) : f
   }
-  const added = files.reduce((a, [, c]) => a + c.added, 0)
-  const removed = files.reduce((a, [, c]) => a + c.removed, 0)
+  const added = files.reduce((a, file) => a + file.added, 0)
+  const removed = files.reduce((a, file) => a + file.removed, 0)
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
       <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <FileText className="chev-static" aria-hidden />
-        Изменения за ход · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}
+        <span>Изменения за ход · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
         <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>
         <ChevronRight className="chev" aria-hidden />
       </button>
       {open && <>
-        {files.slice(0, limit).map(([f, c]) => <TurnFileRow key={f} f={f} path={rel(f)} c={c} cwd={cwd} />)}
-        {files.length > limit && <button className="btn btn-ghost btn-sm" type="button" onClick={() => setLimit(limit + 20)}>Показать ещё {Math.min(20, files.length - limit)}</button>}
+        {paged && <div className="turn-files-nav">
+          <input type="search" className="input" value={query} aria-label="Найти изменённый файл" placeholder="Имя или путь"
+            onChange={event => { setQuery(event.target.value); move(0) }} />
+          <span className="num" role="status">{filtered.length ? `${start + 1}–${end} из ${filtered.length}` : 'Нет совпадений'}</span>
+          <IconButton size="sm" label="Предыдущие файлы" icon={<ChevronLeft />} disabled={!current} onClick={() => move(current - 1)} />
+          <IconButton size="sm" label="Следующие файлы" icon={<ChevronRight />} disabled={current >= last} onClick={() => move(current + 1)} />
+        </div>}
+        {filtered.slice(start, end).map(file => <TurnFileRow key={file.file} path={rel(file.file)} file={file} cwd={cwd}
+          open={selected === file.file} onSelect={setSelected} />)}
       </>}
     </section>
   )
@@ -176,33 +228,61 @@ export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuIte
   ]
 }
 
-/** One file of «Изменено N файлов»: the name opens it, the row folds its lines out, «…» / right click — the rest (as in Orca). */
-function TurnFileRow({ f, path, c, cwd }: { f: string; path: string; c: { added: number; removed: number; lines: DiffLine[]; refs: { sessionId: string; messageId: string }[] }; cwd: string }) {
-  const [menu, setMenu] = useState(false)
-  const more = useRef<HTMLButtonElement>(null)
+/** The whole file row toggles its diff. Opening the file is a separate action. */
+const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSelect }: {
+  path: string; file: TurnFile; cwd: string; open: boolean; onSelect: (file: string | null) => void
+}) {
+  const f = c.file
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
   const canOpen = useFeature('open-file')
-  const dir = path.includes('/') || path.includes('\\') ? path.slice(0, path.length - basename(path).length) : ''
-  const items: MenuItem[] = !menu ? [] : fileMenuItems(cwd, f, canOpen)
+  const name = basename(path)
+  const dir = path.slice(0, -name.length)
+  const extension = name.match(/.\.([a-z0-9]{1,8})$/i)?.[1]?.toUpperCase()
+  const items = open || at ? fileMenuItems(cwd, f, canOpen) : []
   return (
-    <div onContextMenu={(e) => { e.preventDefault(); setMenu(true) }}>
+    <div onContextMenu={e => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }) }}>
+      <PointMenu at={at} onClose={() => setAt(null)} items={items} label={`Действия с ${name}`} />
       <Disclosure
-        className="turn-file"
+        open={open} onToggle={value => onSelect(value ? f : null)}
+        className="turn-file" chevron="end" label={`Изменения в ${path}, +${c.added} −${c.removed}`}
         summary={<>
-          {/* a click on the name opens the file; elsewhere on the row it folds the lines out (keyboard: «…») */}
-          <span className="turn-file-name ellipsis" data-tip={`Открыть ${f}`} onClick={(e) => { e.stopPropagation(); void openChatFile(cwd, f) }}>{basename(f)}</span>
+          <FileCode className="turn-file-icon" aria-hidden />
+          <span className="turn-file-name ellipsis" data-tip={f}>{name}</span>
           {dir && <span className="muted ellipsis turn-file-dir" data-tip={dir}>{dir}</span>}
           <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>
-        </>}
-        actions={<>
-          <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void openRecordedFileDiff(cwd, f, c.refs)} />
-          <IconButton ref={more} size="sm" label="Действия с файлом" icon={<Ellipsis />} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)} />
-          <Menu anchor={more} open={menu} onClose={() => setMenu(false)} items={items} label={`Действия с ${basename(f)}`} placement="bottom-end" />
+          {extension && <span className="turn-file-ext" aria-hidden>· {extension}</span>}
         </>}
       >
-        <ChatDiff file={f} lines={c.lines} />
+        {open && <TurnFilePreview file={c} cwd={cwd} items={items} />}
       </Disclosure>
     </div>
   )
+}, (a, b) => a.open === b.open && a.cwd === b.cwd && a.path === b.path && a.onSelect === b.onSelect &&
+  sameMsgs(a.file.edits, b.file.edits))
+
+function TurnFilePreview({ file, cwd, items }: { file: TurnFile; cwd: string; items: MenuItem[] }) {
+  const lines = useMemo(() => {
+    const merged: DiffLine[] = []
+    for (const msg of file.edits) {
+      const edit = msg.tool && chatDiff(msg.tool)
+      if (!edit) continue
+      if (file.edits.length === 1) return edit.lines
+      if (merged.length) merged.push({ kind: 'hunk', text: '…', old: null, new: null })
+      for (const line of edit.lines) merged.push(line)
+    }
+    return merged
+  }, [file])
+  const recorded = () => openRecordedFileDiff(cwd, file.file, file.edits.map(m => ({ sessionId: m.sessionId, messageId: m.id })))
+  return <div className="turn-file-preview">
+    <div className="turn-file-actions">
+      <button type="button" className="link-btn ellipsis" data-tip={file.file} onClick={() => void openChatFile(cwd, file.file)}>Открыть {basename(file.file)}</button>
+      <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void recorded()} />
+      <CopyTextButton label="Копировать дифф" what="дифф" text={() => lines.map(line =>
+        (line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : line.kind === 'ctx' ? ' ' : '') + line.text).join('\n')} />
+      <MenuButton label="Действия с файлом" icon={<Ellipsis />} items={items} placement="bottom-end" className="icon-btn-sm" />
+    </div>
+    <ChatDiff file={file.file} lines={lines} />
+  </div>
 }
 
 // ---------- live activity of a running turn ----------

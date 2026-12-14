@@ -308,8 +308,10 @@ export function MessageQuestion({ m }: { m: Message }) {
   if (!q) return <div className="msg">{m.text}</div>
   const { parts, introduction } = questionLayout(q)
   const batch = parts.length > 1
-  const label = batch ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : parts[0].text.split('\n')[0]
-  const short = !batch && label.length <= 72 && label === parts[0].text && !/[*_`[\]<>]/.test(label)
+  const first = safeToolText(parts[0].text.trim())
+  const inline = !batch && !/[\n*_\x60[\]<>]/.test(first)
+  const heading = batch ? parts.length + ' ' + plural(parts.length, 'вопрос', 'вопроса', 'вопросов') : 'Вопрос агента'
+  const preview = (batch ? heading + ' · ' : '') + (first.split('\n')[0] || heading)
   const result = answerDeliveryLabel(q.answerDelivery) ?? (q.resolved === 'skipped' ? 'Пропущено'
     : q.resolved === 'cancelled' ? 'Отменено'
       : q.resolved === 'expired' ? 'Срок истёк'
@@ -317,8 +319,7 @@ export function MessageQuestion({ m }: { m: Message }) {
   const savedAnswer = !['skipped', 'cancelled', 'expired'].includes(q.resolved ?? '') ? q.answer : null
   const answers = savedAnswer ? readQuestionAnswers(parts, savedAnswer) : null
   const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author || q.answeredBy
-  const separate = batch && (parts.length > 3 || parts.some((part, i) =>
-    part.text.length + (answers?.[i]?.length ?? 0) + part.options.reduce((n, o) => n + o.label.length + (o.description?.length ?? 0), 0) > 400))
+  const answerLabel = q.answeredBy === 'user' ? 'Ваш ответ' : 'Ответ'
   const openOrigin = () => {
     if (!origin) return
     openSession(origin)
@@ -326,7 +327,7 @@ export function MessageQuestion({ m }: { m: Message }) {
   }
   return <Disclosure className="ask-history" chevron="end" open={expanded} onToggle={setExpanded} summary={<>
     <CircleHelp className="ask-history-icon" aria-hidden />
-    <span className={expanded && short ? 'ask-answer-text' : 'ellipsis'} data-tip={label} data-tip-trunc>{expanded && !batch && !short ? 'Вопрос агента' : label}</span>
+    <span className="ask-history-title">{expanded && !inline ? heading : preview}</span>
     <span className="step-meta" data-tip={q.answeredAt ? fullTime(q.answeredAt) : undefined}>{result}</span>
   </>}>
     <div className="attention-history-body">
@@ -335,36 +336,33 @@ export function MessageQuestion({ m }: { m: Message }) {
         const answer = answers?.[i]
         const selected = answer ? selectedAnswers(part, answer) : null
         const options = part.options.map((option, index) => <li key={index} data-selected={selected?.has(index) || undefined}>
-          {safeToolText(option.label)}{selected?.has(index) && ' · выбрано'}
-          {option.description && <div className="muted">{safeToolText(option.description)}</div>}
+          {safeToolText(option.label)}{selected?.has(index) && <span className="ask-choice-caption"> · выбрано</span>}
+          {option.description && <div className="ask-history-description">{safeToolText(option.description)}</div>}
         </li>)
-        const compact = !!answer && (part.options.length > 4 || separate)
-        const content = <section key={i}>
-          {batch && !separate && <strong>Вопрос {i + 1} из {parts.length}</strong>}
-          {!short && <Markdown text={safeToolText(part.text)} />}
-          {answer && !selected && <div className="ask-answer-text"><strong>{q.answeredBy === 'user' ? 'Ваш ответ' : 'Ответ'}</strong>{answer.length > 80 || answer.includes('\n') ? '\n' : ' · '}{safeToolText(answer)}</div>}
-          {options.length > 0 && (!compact || selected) && <ul>{compact ? options.filter((_, i) => selected?.has(i)) : options}</ul>}
-          {compact && options.length > (selected?.size ?? 0) && <details>
-            <summary>{selected ? 'Другие варианты' : 'Варианты ответа'}</summary>
-            <ul>{options.filter((_, i) => !selected?.has(i))}</ul>
-          </details>}
+        const other = options.filter((_, n) => !selected?.has(n))
+        return <section className="ask-history-part" key={i}>
+          {batch && <div className="ask-history-index">Вопрос {i + 1} из {parts.length}{part.header && ' · ' + safeToolText(part.header)}</div>}
+          {!inline && <Markdown text={safeToolText(part.text)} />}
+          {answer && <div className="ask-history-reply">
+            <div className="ask-history-label">{answerLabel}</div>
+            {selected ? <ul>{options.filter((_, n) => selected.has(n))}</ul>
+              : <div className="ask-answer-text">{safeToolText(answer)}</div>}
+          </div>}
+          {other.length > 0 && (answer || savedAnswer
+            ? <details className="ask-history-options">
+              <summary>{selected ? 'Другие варианты' : 'Варианты ответа'} · {other.length}<ChevronRight aria-hidden /></summary>
+              <ul>{other}</ul>
+            </details>
+            : <ul>{other}</ul>)}
         </section>
-        if (!separate) return content
-        return <HistoryPair key={i} index={i} title={part.header || part.text.split('\n')[0]}>{content}</HistoryPair>
       })}
-      {savedAnswer && !answers && <div><strong>Ответ</strong><div className="ask-answer-text">{safeToolText(savedAnswer)}</div></div>}
-      {(!short || q.answeredBy !== 'user') && (answeredBy || q.answeredAt) && <div className="muted">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
+      {savedAnswer && !answers && <div className="ask-history-reply">
+        <div className="ask-history-label">{answerLabel}</div><div className="ask-answer-text">{safeToolText(savedAnswer)}</div>
+      </div>}
+      {(answeredBy || q.answeredAt) && <div className="ask-history-meta">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
       {origin && <Button size="sm" variant="ghost" onClick={openOrigin}>Открыть исходный вопрос</Button>}
     </div>
   </Disclosure>
-}
-
-function HistoryPair({ index, title, children }: { index: number; title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false)
-  return <Disclosure open={open} onToggle={setOpen} summary={<>
-    {open ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-    <span className="ellipsis">{open ? 'Вопрос ' + (index + 1) : `${index + 1}. ${safeToolText(title)}`}</span>
-  </>}>{children}</Disclosure>
 }
 
 // ---------- permissions ----------

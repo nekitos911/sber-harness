@@ -565,7 +565,7 @@ async function verifyLiveSend(server, evaluate, call) {
     if (!r.width || !badge.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) return;
     return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }, clock, pending.id));
-  assert.equal(await evaluate(sel => document.querySelector(sel)?.parentElement.querySelector('.delivery-wait-label')?.textContent, clock), 'Ждёт передачи');
+  assert.equal(await evaluate(sel => document.querySelector(sel)?.parentElement.innerText.includes('Ждёт передачи'), clock), false);
   assert.equal(point.text, '');
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
   await until('delivery tooltip below the bubble', () => evaluate(sel => {
@@ -736,8 +736,7 @@ async function verifyIdleTranscript(server, evaluate, call) {
     const body = document.querySelector(sel);
     return body?.querySelector('.turn-file') && !body.querySelector('input[type=search]');
   }, files));
-  await evaluate(sel => document.querySelector(sel + ' .turn-files > button:last-child').click(), files);
-  await until('all twelve files available', () => evaluate(sel => document.querySelectorAll(sel + ' .turn-file').length === 12, files));
+  await until('all twelve files available on the first page', () => evaluate(sel => document.querySelectorAll(sel + ' .turn-file').length === 12, files));
   await evaluate(sel => document.querySelector(sel + ' .turn-file .disclosure-toggle').click(), files);
   await until('expanded diff on the loaded page', () => evaluate(sel => !!document.querySelector(sel + ' .turn-file[data-open=true] .chat-diff'), files));
 }

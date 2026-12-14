@@ -54,7 +54,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .statusbar > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .statusbar .end { margin-inline-start: auto; }
 .statusbar .sleep-trigger + .resource-trigger { margin-inline-start: 0; }
-.statusbar .sleep-trigger[data-active] { color: var(--ink); background: var(--active); }
+.statusbar .sleep-trigger:not([data-bad]):is([data-active], :hover, [aria-expanded="true"]) > span { color: var(--ink); }
+.statusbar .sleep-trigger:not([data-bad])[data-active] > span { font-weight: 550; }
 .popover.sleep-pop { width: min(292px, calc(100vw - 20px)); padding: 5px; font-size: var(--fs-md); }
 .sleep-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; justify-content: space-between; padding: 8px 10px 12px; margin-bottom: 4px; border-bottom: 1px solid var(--rule); color: var(--ink-2); font-size: var(--fs-sm); }
 .sleep-head strong { text-wrap: balance; color: var(--ink); }
@@ -75,10 +76,11 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .statusbar .conn::after { flex: none; }
 .statusbar > button:focus-visible { outline-offset: -2px; }
 .sb-mcp { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-1); background: none; padding: 0 6px; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
-.sb-mcp:hover, .sb-mcp[aria-expanded="true"] { color: var(--ink); background: var(--deck-2); }
+.sb-mcp:where(:not(.sleep-trigger)):is(:hover, [aria-expanded="true"]) { color: var(--ink); background: var(--deck-2); }
 .statusbar .sb-mcp[data-bad] { color: color-mix(in srgb, var(--lamp-fail) 85%, var(--ink)); }
 @media (max-width: 1023px) {
   .statusbar { padding-inline: 6px; }
+  .statusbar .sleep-trigger:not([data-bad]):is([data-active], :hover, [aria-expanded="true"]) > svg { color: var(--ink); }
   .statusbar > .sb-version { display: none; }
   .statusbar > .sb-mcp { justify-content: center; width: 28px; }
   .statusbar > :is(.sb-mcp, .conn) > :is(span, strong) {

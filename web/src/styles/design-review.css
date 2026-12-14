@@ -24,7 +24,7 @@
 @media (max-width: 1150px) {
   .statusbar .sb-skills-detail { display: none; }
 }
-.statusbar .sb-mcp[aria-expanded="true"],
+.statusbar .sb-mcp:where(:not(.sleep-trigger))[aria-expanded="true"],
 .icon-btn.setting-info[aria-expanded="true"] {
   color: var(--ink);
   background: var(--active);

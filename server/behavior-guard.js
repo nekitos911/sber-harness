@@ -3,6 +3,7 @@ import path from 'node:path';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { samePath } from './workspace-paths.js';
 import { localWorktree } from './git.js';
+import { testCommand } from './check-policy.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const transient = /timed?\s*out|timeout|retry.after|temporar|rate.limit|\b429\b|ECONN|unknown.delivery|unknown.result|ожида|таймаут/i;
@@ -37,11 +38,18 @@ export function checkCommands(session, db) {
     ...(method?.checks ?? []).filter(row => Array.isArray(row.command)).map(row => row.command.join(' '))];
 }
 
-export function unfinishedChecks(tools, cwd, planned, previous = []) {
+export function unfinishedChecks(tools, cwd, planned, previous = [], skipTests = false) {
   const pending = new Set(previous);
+  if (skipTests) {
+    for (const command of planned || []) if (testCommand(command, cwd)) pending.delete(digest(command.trim()));
+  }
   for (const t of tools) {
     if (!t || !shell.test(t.name) || !localBuild(t, cwd, t.observation?.directory, planned)) continue;
     const cmd = digest((t.input.command ?? t.input.cmd).trim());
+    if (t.status === 'skipped' || skipTests && testCommand(t.input.command ?? t.input.cmd, cwd)) {
+      pending.delete(cmd);
+      continue;
+    }
     const code = t.observation?.exitCode ?? t.exitCode;
     if (t.timedOut || t.observation?.timedOut || t.observation?.outcome && t.observation.outcome !== 'completed' || t.observation?.signal) pending.add(cmd);
     else if (t.status === 'ok' && code === 0) pending.delete(cmd);

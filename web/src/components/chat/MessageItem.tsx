@@ -1,5 +1,5 @@
 import { memo, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -134,8 +134,6 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
       {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
     </div>}
     <MessageActions at={m.at} status={state && labels[state]}>
-      {canCancel && state === 'queued' && m.turn > 0 &&
-        <span className="delivery-wait-label" aria-hidden>Ждёт передачи</span>}
       {canCancel && <span className="delivery-pending" role="status" tabIndex={0}
         aria-label={busy ? 'Отменяем…' : labels.queued} data-tip={busy ? 'Отменяем…' : labels.queued}>
         <Clock3 aria-hidden />
@@ -288,6 +286,7 @@ function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m
 }
 
 function ToolStatus({ status }: { status: ToolCall['status'] }) {
+  if (status === 'skipped') return <CircleMinus className="tool-st" data-s="skipped" aria-label="пропущено" />
   if (status === 'running') return <LoaderCircle className="tool-st spinner" data-s="running" aria-label="выполняется" />
   if (status === 'error') return <X className="tool-st" data-s="error" aria-label="ошибка" />
   return <Check className="tool-st" data-s="ok" aria-label="готово" />

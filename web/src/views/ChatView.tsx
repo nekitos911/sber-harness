@@ -633,13 +633,15 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         onClickCapture={e => {
           const el = e.currentTarget
           expansion.current = null
-          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, summary')
-          if (!button || !el.contains(button) || button.closest('.latest-turn-files')) return
+          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .turn-files-head, summary')
+          if (!button || !el.contains(button)) return
           const rect = button.getBoundingClientRect()
           const box = el.getBoundingClientRect()
           const opening = button.tagName === 'SUMMARY' ? !button.closest('details')?.open : button.ariaExpanded === 'false'
-          const reveal = opening && stick.current && !after
-            ? Math.max(0, Math.min(96, el.clientHeight * .25) - (box.bottom - rect.bottom)) : 0
+          const reading = button.closest('.turn-files, .ask-history')
+          const room = reading ? Math.min(350, el.clientHeight * .65) : Math.min(96, el.clientHeight * .25)
+          const reveal = opening && !after && (reading || stick.current)
+            ? Math.max(0, room - (box.bottom - rect.bottom)) : 0
           expansion.current = { button, offset: rect.top - box.top - reveal, until: performance.now() + 320 }
           stick.current = false
           viewportAnchor.current = readAnchor(el)

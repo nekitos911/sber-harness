@@ -3,6 +3,7 @@ import { ArrowRight, Bot, Check, ChevronRight, Circle, CircleHelp, ExternalLink,
 import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, wtKey, type RecordedEditRef } from '../../store'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } from '../../lib/format'
+import { checkStatusLabels } from '../../lib/agentChip'
 import { api, errorText, qs } from '../../api'
 import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
 import { fileEdit, fileEditPath } from '../../lib/toolcall'
@@ -83,7 +84,7 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
           return dep ? <button className="link-file" key={id} onClick={() => openTask(id)}>{dep.title} · {dep.status === 'done' ? 'готово' : 'ожидается'}</button>
             : <span key={id}>{id} · нет данных</span>
         })}</div>}
-        {task?.checks && <p>Проверки задачи · {{ passed: 'пройдены', failed: 'не пройдены', running: 'выполняются', interrupted: 'прерваны' }[task.checks.state]} · раунд {task.checks.round}</p>}
+        {task?.checks && <p>Проверки задачи · {checkStatusLabels[task.checks.state]} · раунд {task.checks.round}</p>}
         {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
         {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}

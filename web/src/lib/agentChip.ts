@@ -1,5 +1,10 @@
 import type { Task } from '../types'
 
+export const checkStatusLabels = {
+  running: 'выполняются', passed: 'пройдены', failed: 'не пройдены',
+  interrupted: 'прерваны', skipped: 'пропущены по просьбе пользователя',
+} satisfies Record<NonNullable<Task['checks']>['state'], string>
+
 /** A chat as the chip needs it; `state`/`label` are sessionVisualState / STATE_LABEL (kept out: this module has no runtime imports). */
 export interface ChipChat { id: string; title: string; state: string; label: string; since: number | null; archived?: boolean; queued?: number }
 
@@ -28,6 +33,9 @@ export function agentChip(task: Pick<Task, 'agentState' | 'review' | 'checks'>, 
   const toWorker = `открыть чат агента «${worker.title}»`
   const ToWorker = `Открыть чат агента «${worker.title}»`
   const base = { spin: false, stalled: false, retry: false }
+  if (task.agentState === 'waiting' && task.checks?.state === 'skipped') {
+    return { ...base, text: 'тесты пропущены', tone: 'wait', open: worker.id, tip: `Проверка пропущена по вашей просьбе. ${ToWorker}` }
+  }
   switch (task.agentState) {
     case 'reviewing': {
       const started = rv?.startedAt ?? now

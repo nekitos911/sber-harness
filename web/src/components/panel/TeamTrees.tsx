@@ -5,6 +5,7 @@ import { Changes } from './OverviewTab'
 import { useGit, useGitWatch, useRelatedWorktrees } from '../../lib/git'
 import { PR_STATE, usePr } from '../../lib/pr'
 import type { Session, Task, Workspace, Worktree } from '../../types'
+import { checkStatusLabels } from '../../lib/agentChip'
 import { filePosition, FilesTab } from './FilesTab'
 import { workerName, workerPlan } from '../../lib/workerName'
 import { worktreeCaption } from '../../lib/workContext'
@@ -102,7 +103,7 @@ function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { r
         {status && <span>{status.upstream ? status.upstream + ' · ↑' + status.ahead + ' ↓' + status.behind : 'Нет upstream'}</span>}
         {pr && typeof pr === 'object' && 'state' in pr && <a href={pr.url} target="_blank" rel="noopener noreferrer">PR #{pr.index} · {PR_STATE[pr.state]}</a>}
         {workers.map(w => <WorkerLink key={w.id} worker={w} />)}
-        {checks.map(t => <span key={t.id}>Проверки · {{ passed: 'пройдены', failed: 'не пройдены', running: 'выполняются', interrupted: 'прерваны' }[t.checks!.state]}</span>)}
+        {checks.map(t => <span key={t.id}>Проверки · {checkStatusLabels[t.checks!.state]}</span>)}
       </div>
     </details>
   </div>

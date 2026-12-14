@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import { ACP_POOL_DEFAULTS } from './config.js';
 import { connectionKey } from './agent-connection.js';
+import { turnTokenUsage } from './token-usage.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -682,7 +683,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           onIdleEvents(o.sid, events, invalidatesFollowup);
           return;
         }
-        if (c.turn.usage) c.turn.usage.push(...usageFrom(params.update));
+        // Some providers attach their only sample to a non-message update.
+        // Do not count such telemetry as another model step.
+        if (params.update?.sessionUpdate !== 'agent_message_chunk' && params.update?._meta?.usage) {
+          c.turn.fallbackUsage?.(usageFrom(params.update)[0]);
+        }
         for (const ev of events) c.turn.emit(ev);
       },
       async onRequest(method, params) {
@@ -701,7 +706,32 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             c.turn?.emit({ type: 'delegation_blocked', reason: source === 'native' ? 'builtin_permission' : 'unverified_permission' });
             return { outcome: { outcome: 'cancelled' } };
           }
-          if (c.turn?.yielding) return { outcome: { outcome: 'cancelled' } };
+          const turn = c.turn;
+          const id = params.toolCall?.toolCallId;
+          const meta = params.toolCall?._meta;
+          const native = !wantsQuestion && !meta?.serverId && meta?.provenance !== 'mcp';
+          const shell = native && /^(?:run_shell_command|bash|shell|exec_command|exec)$/i.test(call.name);
+          if (shell || native && ROOT_EDITORS.includes(call.name)) {
+            const check = turn ? turn.skipTestCommand : o.ctx.skipTestCommand;
+            const tests = shell && check?.(call.input?.command ?? call.input?.cmd, id) === true;
+            const yielding = turn?.yielding || (id && turn?.beforeNativeCall(id));
+            if (tests || yielding) {
+              // Refuse the entire invocation before either full-access path
+              // can grant it. Never rewrite a command or approve a fragment.
+              const event = { type: 'tool_skipped', id, name: call.name, input: call.input, tests };
+              if (turn) {
+                if (id) turn.permissionTools?.set(id, null);
+                turn.emit(event);
+              } else onIdleEvents(o.sid, [event], true);
+              const options = Array.isArray(params.options) ? params.options : [];
+              const reject = options.find(opt => opt?.kind === 'reject_once' && typeof opt.optionId === 'string' && opt.optionId);
+              if (!yielding && reject && options.filter(opt => opt?.optionId === reject.optionId).length === 1) {
+                return { outcome: { outcome: 'selected', optionId: reject.optionId } };
+              }
+              return { outcome: { outcome: 'cancelled' } };
+            }
+          }
+          if (turn?.yielding) return { outcome: { outcome: 'cancelled' } };
           if ((c.turn?.workspaceFence ?? o.ctx.session?.workspaceFence) && !c.readOnly && !wantsQuestion) {
             const toolCall = params.toolCall;
             const turn = c.turn;
@@ -1022,7 +1052,12 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let stderrStart = 0;
     let cancelTimer;
     let settle;
-    const usage = []; // per-step usage from the chunk _meta: the turn's totals for the counter
+    const usage = turnTokenUsage();
+    let fallback;
+    const spend = (final, partial) => {
+      if (!usage.reported && fallback) usage.observe(fallback);
+      return usage.total(final, partial);
+    };
     const done = new Promise((resolve) => { settle = resolve; });
     const emit = (ev) => {
       res.eventCount++;
@@ -1056,11 +1091,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             try { return rootShellAllowed(o.ctx.session, o.ctx.agentCfg) && o.ctx.rootShellAllowed?.() === true; }
             catch { return false; }
           },
+          skipTestCommand: (command, id) => !stop && o.ctx.skipTestCommand?.(command, id) === true,
+          beforeNativeCall: id => prompting && !stop && o.ctx.beforeNativeCall?.(id) === true,
           externalMcpPermission: server => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server),
           rejectPermission() { res.permissionRejected = true; },
+          fallbackUsage(sample) { if (prompting && sample) fallback = sample; },
           emit(ev) {
             if (ev.type === 'workspace_denied') workspaceDenied = true;
+            if (ev.type === 'tool_skipped' && ev.tests) res.testSkipped = true;
+            if (ev.type === 'tool_call') res.testSkipped = false;
             if (prompting) {
+              usage.observe(ev);
               if (!res.promptActivity) o.onPromptActivity?.();
               res.promptActivity = true;
               if (ev.type === 'text' && typeof ev.text === 'string' && ev.text.trim()) answered = true;
@@ -1069,7 +1110,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             emit(ev);
           },
           markSideEffect: () => { res.sideEffectPossible = true; },
-          roots: o.roots, usage, fullAccess: !!o.fullAccess,
+          roots: o.roots, fullAccess: !!o.fullAccess,
         };
         // Check the configured candidates against the session's catalogue before sending the prompt.
         await fitModel({ ...o, cancelled: () => stop || o.cancelled?.() }, c);
@@ -1106,15 +1147,14 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           // A cooperative yield between finished calls keeps this session and
           // its transport. An explicit Stop or a rejected permission wins.
           res.yielded = !!c.turn?.yielding && !stop && !workspaceDenied && !res.permissionRejected;
-          res.stopped = !res.yielded;
+          res.stopped = !res.yielded && !(res.testSkipped && !stop && !workspaceDenied && !res.permissionRejected);
           if (workspaceDenied && !stop && !res.permissionRejected) res.workspaceDenied = true;
         } else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
-        // GigaCode puts the step's usage in the chunk _meta (already emitted as 'usage'); other agents answer it here
-        if (r?.usage && Number.isFinite(r.usage.inputTokens)) {
+        // A whole-turn total must not replace the last step in the context ring.
+        if (!usage.reported && r?.usage && Number.isFinite(r.usage.inputTokens)) {
           emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: r.usage.cachedReadTokens || 0 });
         }
-        const total = [...usage].pop();
-        emit({ type: 'result', tokensIn: total?.input ?? 0, tokensOut: total?.output ?? 0, deliveryCompleted: !res.error && !res.stopped,
+        emit({ type: 'result', ...spend(r?.usage, !!res.error || res.stopped), deliveryCompleted: !res.error && !res.stopped,
           ...(res.workspaceDenied && { workspaceDenied: true }) });
       } catch (e) {
         if (stop || e.stopped) res.stopped = true;
@@ -1135,6 +1175,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
       } finally {
         clearTimeout(cancelTimer);
+        // The prompt may have failed after paid steps. A usage receipt is
+        // not a successful result and must not acknowledge or replay input.
+        if (prompting && !res.sawResult && (usage.reported || fallback || res.promptActivity)) {
+          emit({ type: 'token_usage', ...spend(null, true) });
+        }
         if (c) {
           c.turn = null;
           if (prompting && stop && conns.get(o.sid) === c && !c.keepAlive?.()) drop(o.sid);

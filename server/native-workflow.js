@@ -12,6 +12,7 @@ import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 import { smartEnabled } from './smart-features.js';
 import { createWorkflowSkillDelivery, presentMethod, workflowSkillPhase } from './workflow-skills.js';
 import { runCheck, suggestCheck } from './checks.js';
+import { TESTS_REQUIRED } from './check-policy.js';
 import { locate } from './runner.js';
 import { assertGoalResults, coverPlan, explicitGoalConditions, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
@@ -1499,7 +1500,10 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             if (!active() || live.fingerprint !== target.fingerprint ||
                 args.command !== (nativeLead(s) ? compatibilityCommand(id) : checkFor(id))) fail(409, 'Папка или команда изменились до запуска проверки');
           }
-          return runCheck({ ...args, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
+          const outcome = await runCheck({ ...args, skipTests: sessions.skipTests?.(s) || sessions.skipTests?.(actor),
+            timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
+          if (outcome.skipped) fail(409, TESTS_REQUIRED);
+          return outcome;
         }));
       let result;
       try {

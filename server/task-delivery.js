@@ -4,6 +4,7 @@ import { gitIdentity } from './work-routing.js';
 import { samePath } from './workspace-paths.js';
 import { candidateEvidence, makeEvidenceProbe, outcomeOfProbes } from './orchestration-evidence.js';
 import { runCheck } from './checks.js';
+import { TESTS_REQUIRED, testCommand } from './check-policy.js';
 import { assertPrBranches, createPullRequest, findOpenPr, prEnabled, readPullRequest, repoPulls } from './integrations/pr.js';
 import { mutationReceipt, reconcileMutation, runMutation } from './integrations/mutations.js';
 import { managedDelivery } from './tasks.js';
@@ -121,6 +122,10 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     }
     const command = checkFor(row.workspaceId);
     const policy = verificationPolicy(task, run, row);
+    if (sessions.skipTests?.(sessions.find(run.owner)) && testCommand(command, row.cwd)) {
+      savePort(task, { ...row, check: { state: 'awaiting', head: row.head, reason: TESTS_REQUIRED } });
+      return false;
+    }
     if (row.repair?.state === 'pending') {
       await queueRepair(task, run, source, row, retry);
       return false;
@@ -147,7 +152,8 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       const outcome = await sessions.integrationExecution(owner, 'delivery-check:' + task.id + ':' + source.repoId + ':' + row.target, valid, async () => {
         await assertSource(task, run, source);
         const before = await localState(row);
-        const result = await runCheck({ cwd: row.cwd, command, timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
+        const result = await runCheck({ cwd: row.cwd, command, skipTests: sessions.skipTests?.(owner), timeoutMs: (config.checks?.timeoutMin ?? 15) * 60000 });
+        if (result.skipped) fail(TESTS_REQUIRED);
         const after = await localState(row);
         await assertSource(task, run, source);
         if (after.fingerprint !== before.fingerprint || checkFor(row.workspaceId) !== command) fail('Снимок или команда изменились во время проверки');

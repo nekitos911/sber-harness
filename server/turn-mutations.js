@@ -1,7 +1,7 @@
 // Tool errors stay in the transcript. Only a later, independently confirmed retry
 // of the same Git operation can settle a failed attempt for this turn.
 export function mutationTool(tool) {
-  if (!tool) return false;
+  if (!tool || tool.status === 'skipped') return false;
   const name = String(tool.name ?? '').split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
   if (/(?:^|_)(?:commit|push|(?:create|merge|close|decline|update)_pull_request|transition|set_status|change_status)(?:_|$)/i.test(name)) return true;
   return /^(?:run_shell_command|shell|exec)$/i.test(name) &&

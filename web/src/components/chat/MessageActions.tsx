@@ -5,8 +5,8 @@ import { copy } from '../WorktreeMenu'
 import { IconButton } from '../ui'
 import { safeToolText } from '../../lib/toolRun'
 
-export function CopyTextButton({ text, what = 'текст', label = 'Скопировать текст' }: { text: string; what?: string; label?: string }) {
-  return <IconButton size="sm" label={label} icon={<Copy />} onClick={() => void copy(safeToolText(text), what)} />
+export function CopyTextButton({ text, what = 'текст', label = 'Скопировать текст' }: { text: string | (() => string); what?: string; label?: string }) {
+  return <IconButton size="sm" label={label} icon={<Copy />} onClick={() => void copy(safeToolText(typeof text === 'function' ? text() : text), what)} />
 }
 
 const clockTime = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' })

@@ -27,6 +27,10 @@
 .token-pop .sb-mcp-head { padding: 0; font-size: 14px; }
 .token-pop .segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 10px 7px; }
 .token-pop .segmented button { padding-inline: 4px; }
+.token-pop .token-scope { width: 100%; margin-bottom: 6px; justify-content: space-between; }
+.token-pop .token-scope .select-value { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.token-pop .token-settings > summary { flex-wrap: wrap; }
+.token-pop #token-limit-status { overflow-wrap: anywhere; }
 .token-pop small { display: block; font-size: 12px; color: var(--ink-3); line-height: 1.45; }
 .token-total { padding-block: 10px 6px; }
 .token-number { display: flex; justify-content: space-between; align-items: baseline; color: var(--ink-2); }

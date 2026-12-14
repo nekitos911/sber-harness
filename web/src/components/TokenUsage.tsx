@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bell, ChartNoAxesColumn, ChevronDown, X } from 'lucide-react'
 import { activeTabOfView, useActiveCwd, useStore, useThrottledStore } from '../store'
-import type { Session } from '../types'
-import { readTokenPeriod, saveTokenPeriod, tokenBreakdown, tokenRange, tokenThreshold, tokenTotals, type TokenPeriod, type TokenTotals } from '../lib/tokenUsage'
-import { Popover, Segmented } from './ui'
+import { readTokenPeriod, readTokenScope, saveTokenPeriod, saveTokenScope, tokenBreakdown, tokenRange, tokenThreshold, tokenTotals, tokenWarningKey, type TokenPeriod, type TokenScope, type TokenTotals } from '../lib/tokenUsage'
+import { Popover, Segmented, Select } from './ui'
 import './token-usage.css'
 
-const storageKey = 'harness.tokenWarning'
 const labels = { day: 'День', week: 'Неделя', all: 'Всего' }
+const periods = { day: 'за день', week: 'за неделю', all: 'за всё время' }
+const starts = { day: 'с 00:00', week: 'с понедельника', all: 'вся история' }
 const number = new Intl.NumberFormat('ru-RU')
 const dates = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' })
 const compact = new Intl.NumberFormat('ru-RU', { notation: 'compact', maximumFractionDigits: 1, roundingMode: 'floor' })
@@ -25,24 +25,17 @@ function UsageRow({ label, usage }: { label: string; usage: TokenTotals }) {
   </div>
 }
 
-function Breakdown({ usage, sessions, period, range }: {
-  usage: TokenTotals; sessions: Session[]; period: TokenPeriod; range: ReturnType<typeof tokenRange>
+function Breakdown({ usage, data, period, scope, range }: {
+  usage: TokenTotals; data: ReturnType<typeof tokenBreakdown>; period: TokenPeriod; scope: TokenScope; range: ReturnType<typeof tokenRange>
 }) {
-  const spaces = useStore(s => s.workspaces)
-  const trees = useStore(s => s.worktrees)
-  const tab = useStore(activeTabOfView)
-  const cwd = useActiveCwd()
-  const { active, team, projects } = useMemo(() =>
-    tokenBreakdown(sessions, tab?.startsWith('s:') ? tab.slice(2) : null, cwd, spaces, trees, range),
-  [sessions, tab, cwd, spaces, trees, range])
-
+  const { active, team, projects } = data
   const measured = projects.filter(p => p.usage.total.value != null)
   const total = usage.total.value
   const chat = active && !active.virtual ? tokenTotals([active], range) : null
   const pct = total && usage.input.value && usage.output.value ? 100 * usage.input.value / total : null
   return <>
-    <small>{range ? <>{dates.formatRange(range.start, range.now)} · {period === 'day' ? 'с 00:00' : 'с понедельника'}<br />
-      Все чаты, включая архив · местное время</> : 'Все сохранённые чаты, включая архив.'}</small>
+    <small>{range ? <>{dates.formatRange(range.start, range.now)} · {starts[period]} · местное время</> : 'Вся сохранённая история'}
+      {scope !== 'chat' && ' · включая архив'}</small>
     <div className="token-total" aria-live="polite">
       {total != null ? <>
         <div className="token-number"><span>{usage.total.partial ? 'Учтено' : 'Итого'}</span><strong className="num">{display(usage.total)}</strong></div>
@@ -52,10 +45,10 @@ function Breakdown({ usage, sessions, period, range }: {
           <span>Выход <b className="num">{usage.output.value == null ? 'Нет данных' : display(usage.output)}</b></span>
         </div>
       </> : <p>{range ? 'Нет данных за период.' : 'Нет данных. Агент ещё не сообщил расход токенов.'}</p>}
-      {usage.incompleteHistory ? <small>История неполная. Для части чатов нет разбивки по дням за весь период.</small>
+      {usage.incompleteHistory ? <small>История неполная. Учтены только полученные данные о расходе за период.</small>
         : usage.total.partial && <small>Не все чаты передали полную статистику.</small>}
     </div>
-    {total != null && <>
+    {total != null && scope === 'all' && <>
       {chat && <UsageRow label="Текущий чат" usage={chat} />}
       {(team.length > 1 || active?.virtual) && <details>
         <summary>Чат с командой <span>{display(tokenTotals(team, range).total)}</span><ChevronDown /></summary>
@@ -69,18 +62,23 @@ function Breakdown({ usage, sessions, period, range }: {
   </>
 }
 
-function readThreshold() {
+function readThreshold(storageKey: string) {
   try { return tokenThreshold(localStorage.getItem(storageKey) ?? '') } catch { return null }
 }
 
 export function TokenUsage() {
   const sessions = useThrottledStore(s => s.sessions, 500)
   const connected = useStore(s => s.conn === 'open')
-  const all = useMemo(() => tokenTotals(sessions), [sessions])
+  const spaces = useStore(s => s.workspaces)
+  const trees = useStore(s => s.worktrees)
+  const tab = useStore(activeTabOfView)
+  const cwd = useActiveCwd()
   const anchor = useRef<HTMLButtonElement>(null)
   const field = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
   const [period, setPeriod] = useState(readTokenPeriod)
+  const [scope, setScope] = useState(readTokenScope)
+  const [scopeUnsaved, setScopeUnsaved] = useState(false)
   const [periodUnsaved, setPeriodUnsaved] = useState(false)
   const [tick, setTick] = useState(0)
   useEffect(() => {
@@ -92,28 +90,48 @@ export function TokenUsage() {
     return () => { window.clearTimeout(timer); window.removeEventListener('focus', refresh) }
   }, [period, tick])
   const range = useMemo(() => tokenRange(period), [period, tick, sessions])
-  const usage = useMemo(() => range ? tokenTotals(sessions, range) : all, [range, sessions, all])
-  const [limit, setLimit] = useState(readThreshold)
-  const [localOnly, setLocalOnly] = useState(false)
-  const warning = limit != null && all.total.value != null && all.total.value >= limit
-  const hint = `Токены · ${labels[period]} · ${usage.total.value == null ? 'нет данных за период' : display(usage.total)}` +
-    (warning ? ' · порог за всё время достигнут' : '') + (connected ? '' : ' · нет связи')
+  const data = useMemo(() => open || scope !== 'all'
+    ? tokenBreakdown(sessions, tab?.startsWith('s:') ? tab.slice(2) : null, cwd, spaces, trees, range) : null,
+  [open, scope, sessions, tab, cwd, spaces, trees, range])
+  const chat = data?.active && !data.active.virtual ? data.active : undefined
+  const project = data?.project
+  const selected: TokenScope = scope === 'project' && project ? 'project' : scope === 'chat' && chat ? 'chat' : 'all'
+  const target = selected === 'chat' ? chat : selected === 'project' ? project : null
+  const name = selected === 'project' ? project!.name : selected === 'chat' ? chat!.title || chat!.agent : 'Все чаты'
+  const usage = useMemo(() => selected === 'project' ? project!.usage
+    : tokenTotals(selected === 'chat' ? [chat!] : sessions, range), [selected, project, chat, sessions, range])
+  const storageKey = tokenWarningKey(period, selected, target?.id)!
+  const [overrides, setOverrides] = useState<Record<string, number | null>>({})
+  const [revision, refreshLimits] = useState(0)
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key == null || event.key.startsWith('harness.tokenWarning')) refreshLimits(value => value + 1)
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [])
+  const localOnly = Object.hasOwn(overrides, storageKey)
+  const limit = useMemo(() => localOnly ? overrides[storageKey] : readThreshold(storageKey),
+    [overrides, storageKey, localOnly, revision])
+  const warning = limit != null && usage.total.value != null && usage.total.value >= limit
+  const hint = ['Токены', labels[period], name, usage.total.value == null ? 'нет данных за период' : display(usage.total),
+    warning && 'порог достигнут', !connected && 'нет связи'].filter(Boolean).join(' · ')
   const save = (next: number | null) => {
-    setLimit(next)
     try {
       if (next == null) localStorage.removeItem(storageKey)
       else localStorage.setItem(storageKey, String(next))
-      setLocalOnly(false)
-    } catch { setLocalOnly(true) }
+      if (localOnly) setOverrides(previous => { const updated = { ...previous }; delete updated[storageKey]; return updated })
+      refreshLimits(value => value + 1)
+    } catch { setOverrides(previous => ({ ...previous, [storageKey]: next })) }
   }
   return <>
     <button className="sb-mcp token-trigger" type="button" ref={anchor} data-tip={open ? undefined : hint} aria-label={hint}
       aria-haspopup="dialog" aria-expanded={open} data-warning={warning || undefined} onClick={() => setOpen(!open)}>
       <ChartNoAxesColumn aria-hidden />
-      <span><span className="token-caption">Токены · </span>{labels[period]}</span>
+      <span><span className="token-caption">{selected === 'all' ? 'Токены' : selected === 'project' ? 'Проект' : 'Чат'} · </span>{labels[period]}</span>
       <strong className="num">{display(usage.total, compact)}</strong>
     </button>
-    <span role="status" className="sr-only">{warning ? 'Достигнут порог расхода токенов за всё время' : ''}</span>
+    <span role="status" className="sr-only">{warning ? 'Достигнут порог расхода токенов ' + periods[period] + ' · ' + name : ''}</span>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-end" label="Расход токенов" className="sb-mcp-pop token-pop">
       <div className="sb-mcp-head"><strong>Расход токенов</strong>
         <button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); anchor.current?.focus() }}><X /></button>
@@ -126,18 +144,31 @@ export function TokenUsage() {
         { value: 'day', label: labels.day }, { value: 'week', label: labels.week }, { value: 'all', label: labels.all },
       ]} />
       {periodUnsaved && <small role="status">Не удалось сохранить период. Выбор действует до перезагрузки окна.</small>}
-      {open && <Breakdown usage={usage} sessions={sessions} period={period} range={range} />}
+      {open && data && <>
+        <Select<TokenScope> size="sm" label="Область расхода и порога" className="token-scope" placement="top-start" value={selected}
+          options={[
+            { value: 'all', label: 'Все чаты' },
+            { value: 'project', label: 'Текущий проект', hint: project?.name, disabled: !project },
+            { value: 'chat', label: 'Текущий чат', hint: chat?.title || chat?.agent, disabled: !chat },
+          ]}
+          display={selected === 'all' ? 'Все чаты' : (selected === 'chat' ? 'Чат · ' : 'Проект · ') + name}
+          onChange={next => { setScope(next); setScopeUnsaved(!saveTokenScope(next)) }} />
+        {scopeUnsaved && <small role="status">Область выбрана до перезагрузки окна.</small>}
+        <Breakdown usage={usage} data={data} period={period} scope={selected} range={range} />
+      </>}
       <details className="token-settings">
-      <summary><Bell />{limit == null ? 'Задать порог за всё время' : warning ? 'Порог за всё время достигнут' : 'Порог за всё время'}
-        <span>{limit != null && number.format(limit)}</span><ChevronDown /></summary>
-      <form className="token-limit" onSubmit={e => {
+      <summary data-warning={warning || undefined}><Bell aria-hidden />
+        {limit == null ? 'Задать порог ' + periods[period] : 'Порог ' + periods[period] + (warning ? ' достигнут' : '')}
+        <span className="num">{limit != null && number.format(limit)}</span><ChevronDown aria-hidden /></summary>
+      <form className="token-limit" key={storageKey} onSubmit={e => {
         e.preventDefault()
-        const next = tokenThreshold(String(field.current?.valueAsNumber))
+        const next = tokenThreshold(field.current?.value ?? '')
         if (next != null) { save(next); const details = e.currentTarget.closest('details'); if (details) details.open = false }
       }}>
-        <label htmlFor="token-limit">Предупредить при расходе токенов за всё время</label>
-        <input id="token-limit" ref={field} className="input num" type="number" min="1" max={Number.MAX_SAFE_INTEGER}
-          required defaultValue={limit ?? ''} aria-describedby="token-limit-status" placeholder="Например, 100000" />
+        <label htmlFor="token-limit">Предупредить при расходе токенов {periods[period]}</label>
+        <input id="token-limit" key={limit ?? 'off'} ref={field} className="input num" type="number" min="1" max={Number.MAX_SAFE_INTEGER}
+          required defaultValue={limit ?? ''} aria-describedby="token-limit-status" placeholder="Например, 100000"
+          onChange={e => e.currentTarget.setCustomValidity(!e.currentTarget.value || tokenThreshold(e.currentTarget.value) ? '' : 'Введите целое положительное число.')} />
         <button className="btn btn-sm" type="submit">Сохранить</button>
         {limit != null && <button className="btn btn-sm btn-ghost" type="button" onClick={() => {
           save(null)
@@ -145,7 +176,8 @@ export function TokenUsage() {
         }}>Отключить</button>}
       </form>
       <small id="token-limit-status" role="status" data-warning={warning || undefined}>
-        Расход за всё время · {display(all.total)}. Уведомление не останавливает работу.
+        {name} · {display(usage.total)} {periods[period]}. {period === 'day' ? 'Отсчёт с местной полуночи. ' : period === 'week' ? 'Отсчёт с понедельника. ' : ''}
+        Предупреждение не останавливает работу.
       </small>
       </details>
       {localOnly && <small role="alert">Настройка действует до перезагрузки окна.</small>}

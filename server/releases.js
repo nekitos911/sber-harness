@@ -98,6 +98,27 @@ function requestedRefs(text) {
     .filter((r, i, all) => all.findIndex((other) => other.index === r.index) === i);
 }
 
+// A branch mentioned as the baseline of a task does not select a repository.
+// Only bind an action to a target in its own clause. If there is no such
+// action, leave the original text, files and project scope to normal routing.
+function targetIntent(text, refs, directive) {
+  let edit = false, transfer = false, narrow = false, additional = false;
+  for (const ref of refs) {
+    const before = text.slice(0, ref.index).split(/[,;\r\n]|[.!?](?=\s|$)/u).at(-1).trimStart();
+    const address = before.replace(/(?:ветк[а-яё]*|branch)\s*[:=—-]?\s*[`"«]?$/iu, '');
+    if (PRIMARY.test(before) || FROM.test(address) || NEGATED_BRANCH.test(before)) continue;
+    const directed = /(?:^|\s)(?:в|на|для|to|into|in|on|for|against)\s+[`"«]?$/iu.test(address);
+    const named = !!(ref.version || ref.family || ref.exact?.includes('/') || address !== before);
+    if (directed && /(?:^|\s)(?:только|only)\s+\S+\s+[`"«]?$/iu.test(address)) narrow = true;
+    if (directed && /^(?:ещ[её]|также|also)\s+\S+\s+[`"«]?$/iu.test(address)) additional = true;
+    if (TRANSFER.test(before) && (directed || named || TRANSFER.test(before.trim().split(/\s+/u).at(-1)))) transfer = true;
+    if ((EDIT_LEAD.test(before) && (directed || named)) ||
+        (directive && (directed || !address.trim())) ||
+        (directed && named && ACTION.test(before))) edit = true;
+  }
+  return { edit, transfer, narrow, additional };
+}
+
 function publicationIntent(text, refs, directive) {
   const mentioned = new Set();
   const commands = [];
@@ -167,7 +188,6 @@ export function targetRequest(text, { explicit = null, directive = false, previo
   if (!explicit && (publishNow || updateBoth)) return { refs: [], ordered: false, operation: publishNow ? 'publish' : 'update',
     publication: [{ action: publishNow ? 'create' : 'update', scope: 'all', count: updateBoth ? 2 : null, refs: [] }] };
   const question = /\?\s*$/u.test(clean) || /^(?:(?:пожалуйста|please)[\s,]+)?(?:как|зачем|почему|что|how|why|what|can\s+i|should\s+i)\s/iu.test(clean);
-  const clauses = clean.split(/[;,\r\n]|[.!](?=\s|$)/u);
   const allRefs = requestedRefs(clean);
   for (const match of clean.matchAll(/(?<![\p{L}\p{N}])девелоп(?:е|а)?(?![\p{L}\p{N}_/-])/giu)) {
     allRefs.push({ phrase: match[0], exact: 'develop', index: match.index });
@@ -183,13 +203,15 @@ export function targetRequest(text, { explicit = null, directive = false, previo
   const publication = question ? [] : commands;
   const prefix = (r) => clean.slice(0, r.index);
   if (explicit) return { refs: distinct(explicit.map(branchName)).map((exact) => ({ phrase: exact, exact })), ordered: true, publication, explicit: true };
-  const additional = /^(?:ещ[её]|также|also)\s+(?:в|на|to|into)\s+/iu.test(clean);
-  const narrow = /(?:^|[\s,])(?:только|only)\s+(?:в|на|in|on|to|into)\s+/iu.test(clean) && refs.length > 0;
-  if (/^[\/!$]|^#[\p{L}\p{N}_]/u.test(clean) || !directive && !publication.length && !additional && !narrow && !ACTION.test(clean) || question) return null;
-  const transfer = additional || clauses.some((part) => TRANSFER.test(part) && !NEGATED_BRANCH.test(part)) &&
-    (refs.length > 0 || /^(?:(?:please|пожалуйста)[\s,]+)?(?:перенеси|портируй|port|backport|forward-port|cherry-pick)(?=\s|$)/iu.test(clean));
-  const hotfix = /(?:^|\s)(?:hotfix|хотфикс)(?=$|[\s,.;])/iu.test(clean);
+  if (/^[\/!$]|^#[\p{L}\p{N}_]/u.test(clean) || question) return null;
+  const { edit, transfer: addressed, narrow, additional } = targetIntent(clean, refs, directive);
+  const port = /^(?:(?:please|пожалуйста)[\s,]+)?(?:backport|forward-port|cherry-pick)(?=\s|$)/iu.test(clean);
+  if (!directive && !publication.length && !port && !additional && !narrow && !ACTION.test(clean)) return null;
+  const transfer = addressed || additional || port ||
+    (TRANSFER.test(clean) && !NEGATED_BRANCH.test(clean) && (PR_TWO.test(clean) || publication.some(p => ['all', 'context'].includes(p.scope))));
+  const hotfix = /^(?:(?:пожалуйста|please|сделай|подготовь|создай|make|prepare|create|a)\s+)*(?:hotfix|хотфикс)(?=$|[\s,.;])/iu.test(clean);
   if (!refs.length && !transfer && !hotfix && !publication.length) return null;
+  if (!edit && !transfer && !narrow && !hotfix && !publication.length) return null;
   const primary = refs.find((r) => PRIMARY.test(prefix(r)) || /^\s*[`"»]?\s*(?:как\s+основн[а-яё]*|as\s+(?:the\s+)?primary)(?![\p{L}])/iu.test(clean.slice(r.index + r.phrase.length)))
     ?? refs.find((r) => FROM.test(prefix(r)));
   const mentioned = primary ? [primary, ...refs.filter((r) => r !== primary)] : refs;

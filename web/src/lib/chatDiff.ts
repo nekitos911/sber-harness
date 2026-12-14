@@ -10,6 +10,7 @@ export interface ChatEdit {
   lines: DiffLine[]
   replacesOutput: boolean
 }
+export type ChatEditSummary = Omit<ChatEdit, 'lines' | 'replacesOutput'>
 
 const MAX_TEXT = 512 * 1024
 const MAX_LINES = 20_000
@@ -97,13 +98,18 @@ function matches(a: string[], b: string[]): Match[] | null {
   return b.slice(prefix, endB).some(line => remaining.has(line)) ? null : [start, last]
 }
 
-function compare(before: string, after: string, whole: boolean): DiffLine[] | null {
+function compare(before: string, after: string, whole: boolean, preview: boolean) {
   if (before.length + after.length > MAX_TEXT || before.includes('\0') || after.includes('\0')) return null
   const a = rowsOf(before), b = rowsOf(after)
   if (a.length + b.length > MAX_LINES) return null
   const runs = matches(a, b)
   if (!runs) return null
+  const common = runs.reduce((n, run) => n + run.count, 0)
   const lines: DiffLine[] = []
+  const result = { added: b.length - common, removed: a.length - common, size: a.length + b.length - common, lines }
+  // Counting a large edit for the collapsed summary must not allocate a
+  // DiffLine for every unchanged row or retain either unmasked text.
+  if (!preview) return result
   let i = 0, j = 0
   for (const run of runs) {
     for (; i < run.a; i++) lines.push({ kind: 'del', text: a[i], old: whole ? i + 1 : null, new: null })
@@ -112,7 +118,7 @@ function compare(before: string, after: string, whole: boolean): DiffLine[] | nu
       lines.push({ kind: 'ctx', text: a[i], old: whole ? i + 1 : null, new: whole ? j + 1 : null })
     }
   }
-  return lines
+  return result
 }
 
 // Mask each complete side before omitting context. A private key can start outside the preview.
@@ -199,58 +205,70 @@ function unified(output: string, path: string | null) {
     }
   }
   if (old || next) return
-  return { file: path || f.path, created: left === '--- /dev/null' || f.status === 'added', lines: f.lines,
+  return { file: path || f.path, created: left === '--- /dev/null' || f.status === 'added', change: f,
     replacesOutput: onlyPatch && first + f.lines.length === raw.length }
 }
 
-function fromInput(input: Record<string, unknown>, file: string) {
+function fromInput(input: Record<string, unknown>, file: string, preview: boolean) {
   const edits = Array.isArray(input.edits) ? input.edits : [input]
   if (!edits.length || edits.length > 200) return
   const lines: DiffLine[] = []
-  let length = 0
+  let length = 0, size = 0, added = 0, removed = 0
   for (const edit of edits) {
     const { old_string, new_string } = obj(edit)
     if (typeof old_string !== 'string' || typeof new_string !== 'string') {
       if (edit !== input || typeof input.content !== 'string') return
-      return { file, created: true, lines: compare('', input.content, true) }
+      return { file, created: true, change: compare('', input.content, true, preview) }
     }
     length += old_string.length + new_string.length
     if (length > MAX_TEXT) return
-    const block = compare(old_string, new_string, false)
-    if (!block || block.length + lines.length > MAX_LINES) return
-    if (lines.length) lines.push(gap())
-    for (const line of block) lines.push(line)
+    const block = compare(old_string, new_string, false, preview)
+    if (!block || size + block.size > MAX_LINES) return
+    size += block.size + (size ? 1 : 0)
+    added += block.added
+    removed += block.removed
+    if (preview) {
+      if (lines.length) lines.push(gap())
+      for (const line of block.lines) lines.push(line)
+    }
   }
-  return { file, created: false, lines }
+  return { file, created: false, change: { lines, added, removed } }
 }
 
-function compute(tool: ToolCall): ChatEdit | null {
+function compute(tool: ToolCall, preview: true): ChatEdit | null
+function compute(tool: ToolCall, preview: false): ChatEditSummary | null
+function compute(tool: ToolCall, preview: boolean): ChatEdit | ChatEditSummary | null {
   const path = pathOf(tool.input)
   const output = tool.status === 'ok' && !tool.outputTruncated && tool.output && tool.output.length <= MAX_TEXT &&
     !tool.output.includes('\0') ? tool.output.replaceAll('\r\n', '\n').replace(/\n$/, '') : ''
   const pair = output && snapshot(output, path)
-  const patch = pair ? { file: pair.file, created: pair.created, lines: compare(pair.before, pair.after, true), replacesOutput: true }
+  const patch = pair ? { file: pair.file, created: pair.created, change: compare(pair.before, pair.after, true, preview), replacesOutput: true }
     : output ? unified(output, path) : null
-  const edit = patch?.lines ? patch : path && fromInput(obj(tool.input), path)
-  if (!edit || !edit.lines || !edit.file || edit.file.length > MAX_COLUMN || /[\r\n\0]/.test(edit.file)) return null
-  const added = edit.lines.filter(l => l.kind === 'add').length
-  const removed = edit.lines.filter(l => l.kind === 'del').length
+  const edit = patch?.change ? patch : path && fromInput(obj(tool.input), path, preview)
+  if (!edit || !edit.change || !edit.file || edit.file.length > MAX_COLUMN || /[\r\n\0]/.test(edit.file)) return null
+  const { added, removed } = edit.change
   if (!added && !removed) return null
-  const lines = compact(edit.lines)
+  const summary = { file: safeToolText(edit.file), created: edit.created, added, removed }
+  if (!preview) return summary
+  const lines = compact(edit.change.lines)
   const clipped = lines.length > MAX_PREVIEW || lines.some(line => line.text.length > MAX_COLUMN)
-  mask(edit.lines)
+  mask(edit.change.lines)
   if (clipped) {
     lines.length = Math.min(lines.length, MAX_PREVIEW)
     lines.push({ kind: 'note', text: 'Показана часть изменений', old: null, new: null })
   }
-  return { file: safeToolText(edit.file), created: edit.created, added, removed, lines,
+  return { ...summary, lines,
     replacesOutput: !clipped && edit === patch && patch.replacesOutput }
 }
 
 // Messages are replaced on updates. Never share results by tool ID across sessions.
-const cache = new WeakMap<ToolCall, Pick<ToolCall, 'id' | 'name' | 'input' | 'output' | 'outputTruncated'> & { result: ChatEdit | null }>()
+type EditCache = Pick<ToolCall, 'id' | 'name' | 'input' | 'output' | 'outputTruncated'> & {
+  summary?: ChatEditSummary | null
+  preview?: WeakRef<ChatEdit>
+}
+const cache = new WeakMap<ToolCall, EditCache>()
 
-export function chatDiff(tool: ToolCall): ChatEdit | null {
+function cachedEdit(tool: ToolCall): EditCache | null {
   const { id, name, input, output, outputTruncated } = tool
   if (tool.status !== 'ok' || tool.exitCode || tool.stillRunning || toolKind(name) !== 'edit') {
     cache.delete(tool)
@@ -258,8 +276,33 @@ export function chatDiff(tool: ToolCall): ChatEdit | null {
   }
   const hit = cache.get(tool)
   if (hit && hit.id === id && hit.name === name && hit.input === input && hit.output === output &&
-      hit.outputTruncated === outputTruncated) return hit.result
-  const result = compute(tool)
-  cache.set(tool, { id, name, input, output, outputTruncated, result })
-  return result
+      hit.outputTruncated === outputTruncated) return hit
+  const entry = { id, name, input, output, outputTruncated }
+  cache.set(tool, entry)
+  return entry
+}
+
+// Keep only the path and counts for closed edits. The preview is masked,
+// compacted and retained only when someone actually asks for the lines.
+export function chatEditSummary(tool: ToolCall): ChatEditSummary | null {
+  const entry = cachedEdit(tool)
+  if (!entry) return null
+  if (entry.summary === undefined) entry.summary = compute(tool, false)
+  return entry.summary
+}
+
+export function chatDiff(tool: ToolCall): ChatEdit | null {
+  const entry = cachedEdit(tool)
+  if (!entry || entry.summary === null) return null
+  const cached = entry.preview?.deref()
+  if (cached) return cached
+  const edit = compute(tool, true)
+  // Keeping the transcript alive must not pin every previously expanded
+  // preview. The original tool data remains available for reconstruction.
+  if (edit) {
+    const { file, created, added, removed } = edit
+    entry.summary = { file, created, added, removed }
+    entry.preview = new WeakRef(edit)
+  } else entry.summary = null
+  return edit
 }

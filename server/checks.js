@@ -4,11 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { killTree } from './runner.js';
+import { TESTS_SKIPPED, testCommand } from './check-policy.js';
 
 const OUTPUT_MAX = 20000; // the tail is what tells why it failed
 
 /** Runs `command` in `cwd` → { ok, code, output (tail), ms, timedOut }; never throws. */
-export function runCheck({ cwd, command, timeoutMs = 15 * 60000, env = {} }) {
+export function runCheck({ cwd, command, timeoutMs = 15 * 60000, env = {}, skipTests = false }) {
+  if (skipTests && testCommand(command, cwd)) {
+    return Promise.resolve({ skipped: true, ok: false, code: null, output: TESTS_SKIPPED, ms: 0, timedOut: false });
+  }
   return new Promise((resolve) => {
     const t0 = Date.now();
     const win = process.platform === 'win32';

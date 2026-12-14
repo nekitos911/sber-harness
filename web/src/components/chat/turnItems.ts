@@ -1,7 +1,6 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import { toPerson } from '../../lib/toolcall.ts'
-import { chatDiff } from '../../lib/chatDiff.ts'
 import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
@@ -57,11 +56,12 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)) list.push(m)
   }
   const out: Item[] = []
-  const turns = new Map<number, Message[]>()
+  const edits = new Map<number, Message[]>()
   for (const message of list) {
-    const turn = turns.get(message.turn)
+    if (message.kind !== 'tool' || message.tool?.status !== 'ok' || toolKind(message.tool.name) !== 'edit') continue
+    const turn = edits.get(message.turn)
     if (turn) turn.push(message)
-    else turns.set(message.turn, [message])
+    else edits.set(message.turn, [message])
   }
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
@@ -118,8 +118,8 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     const after = list[i + 1]
     const turnEnds = !after || after.turn !== list[i].turn
     if (turnEnds) {
-      const turn = turns.get(list[i].turn)!
-      if (turn.some((x) => x.kind === 'tool' && x.tool?.status === 'ok' && chatDiff(x.tool))) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
+      const turn = edits.get(list[i].turn)
+      if (turn) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
     }
   }
   return out

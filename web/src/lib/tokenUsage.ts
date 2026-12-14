@@ -4,9 +4,28 @@ import { sidebarFamily } from './sidebarAgents.ts'
 import { containingWorktree, wtKey } from './workContext.ts'
 
 export type TokenPeriod = 'day' | 'week' | 'all'
+export type TokenScope = 'all' | 'project' | 'chat'
 type TokenRange = { start: number; now: number; days: string[] }
 
 const periodKey = 'tokens:period'
+const scopeKey = 'tokens:scope'
+
+export function readTokenScope(): TokenScope {
+  const saved = loadDraft<unknown>(scopeKey)
+  return saved === 'chat' || saved === 'project' ? saved : 'all'
+}
+
+export function saveTokenScope(scope: TokenScope) {
+  saveDraft(scopeKey, scope)
+  return readTokenScope() === scope
+}
+
+/** Existing installations stored just the all-chat, lifetime threshold. */
+export function tokenWarningKey(period: TokenPeriod, scope: TokenScope, id?: string | null) {
+  if (scope === 'all' && period === 'all') return 'harness.tokenWarning'
+  if (scope !== 'all' && !id) return null
+  return ['harness.tokenWarning', period, scope, ...(scope === 'all' ? [] : [id])].join(':')
+}
 
 export function readTokenPeriod(): TokenPeriod {
   const saved = loadDraft<unknown>(periodKey)
@@ -44,6 +63,8 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
     let sent = reported(s.tokensOut) ? s.tokensOut : 0
     let hasIn = received > 0, hasOut = sent > 0
     const createdInPeriod = range && Number.isSafeInteger(s.createdAt) && s.createdAt >= range.start && s.createdAt <= range.now
+    const partial = range ? range.days.some(day => s.tokenDays?.[day]?.partial) : s.tokenUsagePartial
+    if (partial) incompleteHistory = true
     if (range && !createdInPeriod) {
       const hadUsage = hasIn || hasOut
       received = sent = 0

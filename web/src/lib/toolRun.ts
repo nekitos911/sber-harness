@@ -1,5 +1,5 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
-import type { Message, ToolCall } from '../types'
+import type { BackgroundShell, Message, ToolCall } from '../types'
 
 const plural = (n: number, [one, few, many]: [string, string, string]) =>
   n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many
@@ -73,10 +73,41 @@ export function shellPreview(input: unknown): string {
   return first.length > 100 ? first.slice(0, 99) + '…' : first
 }
 
-const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: ([^\r\n]+)\r?\nOutput: ?([\s\S]*?)\r?\nError: ?([\s\S]*?)\r?\nExit Code: (-?\d+|\(none\))\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/
+const SHELL_FRAME = /^Command: ([^\r\n]+)\r?\nDirectory: ([^\r\n]+)\r?\nOutput: ?([\s\S]*?)\r?\nError: ?([\s\S]*?)\r?\nExit Code: (-?\d+|\(none\))\r?\nSignal: ([^\r\n]+)\r?\nProcess Group PGID: [^\r\n]+\s*$/
+
+// Only git diff with explicit difference reporting gives exit 1 this
+// meaning. Keep the actual process code, including on historical calls.
+function gitDifference(command: unknown, output: string, stderr?: unknown): boolean {
+  if (typeof command !== 'string' || command.length > 16384 || /[\r\n\x60^]|\$\(/.test(command)) return false
+  if (typeof stderr === 'string' && stderr.split(/\r?\n/).some(line =>
+    line.trim() && !/^(?:\(none\)|warning:)/i.test(line))) return false
+  if (/^[ \t]*(?:fatal:|error:|usage:\s*git|git:\s|ошибка:|permission denied|access denied|no such file or directory)/im.test(output)) return false
+  const flat = command.replace(/"[^"]*"|'[^']*'/g, quoted => quoted.slice(1, -1).replace(/[\s&;|<>]/g, '_'))
+  const parts = flat.split('&&').map(part => part.trim())
+  if (parts.some(part => !part || /[&;|<>"']/.test(part))) return false
+  const diff = /^(?:\S*[\\/])?git(?:\.exe)?\s+(?:(?:-C\s+\S+|--no-pager|--(?:git-dir|work-tree)=\S+)\s+)*diff(?:\s+|$)/i
+  // An unrelated failing command, pipeline or trailing action owns its own
+  // exit code. Accept only simple diff listings and their separators.
+  for (const [index, part] of parts.entries()) {
+    const last = index === parts.length - 1
+    if (!last && /^echo(?:\s|$)/i.test(part)) continue
+    if (!diff.test(part)) return false
+    const args = part.replace(diff, '').split(/\s+/)
+    const separator = args.indexOf('--')
+    const flags = separator < 0 ? args : args.slice(0, separator)
+    if (flags.some(arg => ['--check', '--no-exit-code', '--no-quiet', '--ext-diff'].includes(arg))) return false
+    if (last) return flags.some(arg => ['--no-index', '--exit-code', '--quiet'].includes(arg))
+  }
+  return false
+}
+
+export function backgroundDifference(shell: BackgroundShell) {
+  return shell.exitCode === 1 && ['completed', 'exited', 'failed'].includes(shell.state) &&
+    gitDifference(shell.command, shell.tail ?? '')
+}
 
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; difference?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
   if (tool.status === 'running' && tool.liveOutput) return { output: safeToolText(tool.liveOutput), status: 'running' }
   const raw = tool.output ?? ''
   const frame = raw.startsWith('Command: ') ? SHELL_FRAME.exec(raw) : null
@@ -102,8 +133,13 @@ export function shellDetails(tool: ToolCall): { output: string; status: ToolCall
   const result = confirmed ? [stdout, separate ? stderr : ''].filter(Boolean).join('\n')
     : typeof structured.output === 'string' ? [structured.output, separate ? stderr : ''].filter(Boolean).join('\n')
       : typeof structured.text === 'string' ? structured.text : raw
+  const signal = confirmed?.[6] ?? structured.signal
+  const difference = exitCode === 1 && (tool.status === 'ok' || tool.status === 'error') &&
+    (!signal || signal === '(none)') && !structured.timedOut && (!frame || !!confirmed) &&
+    gitDifference(command, result, stderr)
   return {
-    output: safeToolText(result), status: tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    output: safeToolText(result), status: difference ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    ...(difference && { difference }),
     ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
     ...(typeof directory === 'string' && directory !== '(root)' ? { directory: safeToolText(directory) } : {}),
     ...(separate ? { stdout: safeToolText(stdout), stderr: safeToolText(stderr) } : {}),
@@ -136,6 +172,19 @@ export const missingToolResult = (tool: ToolCall, live: boolean) =>
   (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')
 
 export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool).status : tool.status
+
+// Only an explicit no-op from Harness can explain this operation. Historical
+// access denials and other MCP failures retain their original status.
+export function keepNotice(tool: ToolCall): string | null {
+  if (tool.status !== 'ok' || !tool.output || tool.outputTruncated ||
+      !/^(?:mcp__harness__|harness\.)workspace_ops$/i.test(tool.name)) return null
+  const input = obj(tool.input)
+  if (input.action !== 'keep' || (input.zone ?? 'workspace') !== 'workspace') return null
+  try {
+    const data = obj(JSON.parse(tool.output))
+    return data.kept === false && data.reason === 'not_temporary' && typeof data.hint === 'string' ? safeToolText(data.hint) : null
+  } catch { return null }
+}
 
 export function toolFileKey(path: string, cwd: string) {
   const absolute = (p: string) => /^(?:[a-z]:)?[\\/]/i.test(p)

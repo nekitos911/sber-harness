@@ -121,7 +121,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       const task = existingTask(taskId) || fail(404, 'Сохранённая задача не найдена');
       if (task.workspaceId && task.workspaceId !== root.id) fail(409, 'Задача относится к другому проекту');
       const session = await sessions.create({ ...launch, kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model });
-      sessions.deliver(session.id, { from: 'user', text: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
+      sessions.deliver(session.id, { from: 'user', text: original, requestText: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
       return { session, task: null };
     }
     if (!releaseRequested && atRoot && (routing.selectsContinuation(input, scope) || scope.taskId || scope.worktree)) {
@@ -166,7 +166,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
-      kind: 'chat', agent, cwd: root.path, ...(atRoot ? {} : { workspaceId: root.id, promptUserText: original }),
+      kind: 'chat', agent, cwd: root.path, promptUserText: original, ...(atRoot ? {} : { workspaceId: root.id }),
       title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy, manualSend,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
     });
@@ -284,7 +284,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       const where = getWs(pending.whereId);
       const task = pending.taskId ? tasks.get(pending.taskId) : null;
       const choice = pending.choices.find((item) => item.label === text);
-      const typed = text.match(/^([^:·]+)\s*[:·]\s*(.+)$/u);
+      const typed = choice ? null : text.match(/^([^:·]+)\s*[:·]\s*(.+)$/u);
       const repo = typed?.[1].trim();
       const selectedRepos = repo ? gitRepos(where).filter((ws) => ws.id === repo || ws.name === repo) : [];
       if (repo && selectedRepos.length !== 1) fail(422, 'Укажите точное имя или ID одного репозитория');
@@ -316,7 +316,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       sessions.completeRouteQuestion(session.id, pending.questionId, text);
       sessions.update(session.id, { releaseIntake: null, ...(next.id === session.id ? {} : { continuedTo: next.id }) });
       store.flush();
-      if (next === session) sessions.deliver(session.id, { from: 'user', text: pending.text, executionText: targetNotes(pending.text, plan) });
+      if (next === session) sessions.deliver(session.id, { from: 'user', text: pending.text, requestText: pending.text, executionText: targetNotes(pending.text, plan) });
       return { answered: true, questionId: pending.questionId, sessionId: next.id };
     })().finally(() => releaseAnswers.delete(session.id));
     releaseAnswers.set(session.id, result);

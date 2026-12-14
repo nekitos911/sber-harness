@@ -1,14 +1,14 @@
 import { StopCommand } from './StopActivity'
 import { ChatMail } from './ChatMail'
 import { createContext, memo, useContext, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, CircleHelp, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
+import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
 import { emptyInput, summarizeInput } from '../../lib/toolcall'
-import { chatDiff } from '../../lib/chatDiff'
+import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import type { Message, ToolCall } from '../../types'
 import { ChatDiff } from './ChatDiff'
@@ -65,7 +65,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
     }
     case 'read': return { icon: <Eye />, text: <>{now ? 'Читает' : t.status === 'error' ? 'Чтение' : 'Прочитано'} <span className="mono">{file ? safeToolText(basename(file)) : safeToolText(summarizeInput(t.input))}</span></> }
     case 'edit': {
-      const e = chatDiff(t)
+      const e = chatEditSummary(t)
       const path = e?.file ?? file
       return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'error' ? 'Правка' : 'Изменено'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
@@ -89,14 +89,14 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
 const subChat = (t: ToolCall) => t.subSessionId
   ?? (/(^|__)(worker_run|worker_start|agent)$/.test(t.name) && t.output ? /"sessionId"\s*:\s*"([^"]+)"/.exec(t.output)?.[1] ?? null : null)
 
-const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
+const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', skipped: 'Пропущено', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
 
 export function AutoApproval() {
   return <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>
 }
 
 export function OperationStatus({ state, label }: { state: keyof typeof STATUS; label?: string }) {
-  const Icon = { running: LoaderCircle, error: CircleX, ok: Check, unknown: CircleHelp, stopped: Square }[state]
+  const Icon = { running: LoaderCircle, error: CircleX, ok: Check, skipped: CircleMinus, unknown: CircleHelp, stopped: Square }[state]
   return <span className="step-status" data-status={state}>
     <Icon className={state === 'running' ? 'spinner' : undefined} aria-hidden />{label || STATUS[state]}
   </span>
@@ -193,6 +193,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
   const mode = useContext(ChatModeContext)
   const mcp = toolKind(t.name) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
+  const notice = mcp ? keepNotice(t) : null
   const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question
   const running = live && status === 'running'
   const unknown = missingToolResult(t, live)
@@ -217,8 +218,8 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
           <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <AutoApproval />}
-            {(!shell || exitCode === undefined || status === 'error' || unknown) &&
-              <OperationStatus state={unknown ? 'unknown' : status} label={!unknown && failure?.status ? `Ошибка ${failure.status}` : undefined} />}
+            {notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
+              <OperationStatus state={unknown ? 'unknown' : status} label={unknown ? undefined : shellResult?.difference ? 'Есть различия' : failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
             {duration && <span className="num">{duration}</span>}
@@ -229,7 +230,8 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
         {mcp ? <div className="step-details">
           {typeof question === 'string' && <p className="step-question">{safeToolText(question)}</p>}
           {failure && <strong>{failure.reason}</strong>}
-          {(detail.output || t.outputTruncated) && <ToolOutput message={m} output={safeToolText(detail.output)} failed={!!failure} />}
+          {notice && <p>{notice}</p>}
+          {(!notice || mode === 'diagnostic') && (detail.output || t.outputTruncated) && <ToolOutput message={m} output={safeToolText(detail.output)} failed={!!failure} />}
           {!detail.output && !t.outputTruncated && !failure && typeof question !== 'string' && mode !== 'diagnostic' &&
             <p className="muted">{running ? 'Ожидаем ответ инструмента…' : 'Нет вывода'}</p>}
           {mode === 'diagnostic' && <>
@@ -261,8 +263,9 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const elapsed = useElapsed(sh.startedAt, sh.state === 'running')
   const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
   const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
-  const failed = sh.state === 'failed' || (sh.exitCode != null && sh.exitCode !== 0)
-  const state = failed ? 'error' : running ? 'running' : ['cancelled', 'canceled', 'killed'].includes(sh.state) ? 'stopped'
+  const difference = backgroundDifference(sh)
+  const failed = !difference && (sh.state === 'failed' || (sh.exitCode != null && sh.exitCode !== 0))
+  const state = difference ? 'ok' : failed ? 'error' : running ? 'running' : ['cancelled', 'canceled', 'killed'].includes(sh.state) ? 'stopped'
     : sh.state === 'completed' || sh.state === 'exited' && sh.exitCode === 0 ? 'ok' : 'unknown'
   const detail = shellActivityDetail(message)!
   const invocation = safeToolText(detail.invocation)
@@ -275,7 +278,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
     <Disclosure open={open} onToggle={setOpen} chevron="end" summary={<>
       <span className="step-icon"><SquareTerminal aria-hidden /><span className="sr-only">Фоновая команда</span></span>
       <span className="step-text step-command">{invocation || 'Фоновая команда'}</span>
-      <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={running ? 'В фоне' : undefined} />
+      <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={running ? 'В фоне' : difference ? 'Есть различия' : undefined} />
         {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>код {sh.exitCode}</span>}
         {(running || observedDuration) && <span className="num">{running ? longDur(elapsed * 1000) : observedDuration}</span>}
       </span>

@@ -66,10 +66,12 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
       return { label: `${label} · ${row.targets.join(' → ')}`, workspaceId: row.workspaceId, targets: row.targets, publishTargets: row.publishTargets };
     });
     const alternatives = [...new Set(refs.flatMap((ref) => ref.candidates))];
+    const multi = request.transfer || valid.some(row => row.targets.length > 1) || request.refs.length > 1;
     const releaseWarning = lockedBase && rows.some((row) => row.targets?.[0] !== lockedBase && row.targets?.length)
       ? `Рабочее дерево задачи основано на ${lockedBase}. Какие целевые ветки использовать, начиная с ${lockedBase}?`
-      : choices.length ? 'В каком репозитории выполнить работу и перенос?' :
-        `Какой репозиторий и какие существующие ветки использовать${alternatives.length ? ` (${alternatives.join(', ')})` : ''}? Формат ответа: \`репозиторий: основная, перенос\`.`;
+      : choices.length ? (multi ? 'В каком репозитории выполнить работу и перенос?' : 'В каком репозитории выполнить работу?')
+        : `Какие существующие ветки использовать${alternatives.length ? ` (${alternatives.join(', ')})` : ''}? ` +
+          (multi ? 'Укажите `репозиторий: основная, перенос`.' : 'Укажите `репозиторий: ветка`.');
     const withdrawTargets = [...new Set(rows.flatMap((row) => row.withdrawTargets))];
     const publishExclusions = rows.length === 1 ? rows[0].publishExclusions : undefined;
     return { notes, base, refs, targets: null, releaseWarning, choices, withdrawTargets, publishExclusions };
@@ -336,7 +338,7 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
       nativeStart: !fullTaskCommand(input) });
     if (!s.jumped) await trackerOnStart(tasks.get(task.id));
     else if (initial) initial.send(s, [input, targetNotes(notes, plan)].filter(Boolean).join('\n\n'));
-    else if (!fullTaskCommand(input)) sessions.deliver(s.id, { from: 'user', text: input, executionText: [input, targetNotes(notes, plan)].filter(Boolean).join('\n\n') });
+    else if (!fullTaskCommand(input)) sessions.deliver(s.id, { from: 'user', text: input, requestText: input, executionText: [input, targetNotes(notes, plan)].filter(Boolean).join('\n\n') });
     return { session: s, task: tasks.get(task.id) };
   }
   function releaseScopeTask(text, scope, session) {

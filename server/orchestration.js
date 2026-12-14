@@ -19,6 +19,7 @@ import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
 import { GRADES, catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
 import { runCheck, suggestCheck } from './checks.js';
+import { TESTS_REQUIRED, TESTS_SKIPPED, testCommand } from './check-policy.js';
 import { reviewForChanges, taskMethod } from './task-method.js';
 import { rememberChecks } from './behavior-guard.js';
 import { createWorkspaceOperations } from './workspace-operations.js';
@@ -803,7 +804,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (s.requiredMcp) text += '\n\nОбязательная проверка MCP до worker_done: ' + s.requiredMcp.map(mcpRequirementLabel).join(', ');
         if (s.optionalMcp) text += '\nДополнительные ресурсы MCP: ' + s.optionalMcp.map((r) => r.server + '/' + (r.tool ?? '*')).join(', ');
         if (o.initial) o.initial.send(s, text);
-        else sessions.deliver(s.id, { from: by, text });
+        else sessions.deliver(s.id, { from: by, text, ...(by === 'user' && { requestText: o.reworkNotes ?? o.notes }) });
       } catch (e) {
         // never an orphan: no worker session or worktree stays behind a failed start
         if (task?.assigneeSessionId === s.id) tasks.update(task.id, { assigneeSessionId: null }, by);
@@ -1464,7 +1465,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           node.integration.phase = 'checking';
           store.commitDb();
           const before = await candidateEvidence(cwd, exclude);
-          const checked = await runCheck({ cwd, command, timeoutMs: checkCfg().timeoutMin * 60000 });
+          const checked = await runCheck({ cwd, command, skipTests: sessions.skipTests?.(owner), timeoutMs: checkCfg().timeoutMin * 60000 });
+          if (checked.skipped) fail(409, TESTS_REQUIRED);
           if ((await candidateEvidence(cwd, exclude)).fingerprint !== before.fingerprint) fail(409, 'Настроенная проверка изменила общий снимок');
           node.integration.phase = 'checked';
           node.integration.initialCheck = { ...before, cwd, ok: checked.ok, code: checked.code, ms: checked.ms,
@@ -1498,7 +1500,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
       await applyIntegration(cwd, snapshot.changes);
       const before = await candidateEvidence(cwd, exclude);
-      const checked = await runCheck({ cwd, command, timeoutMs: checkCfg().timeoutMin * 60000 });
+      const checked = await runCheck({ cwd, command, skipTests: sessions.skipTests?.(owner), timeoutMs: checkCfg().timeoutMin * 60000 });
+      if (checked.skipped) fail(409, TESTS_REQUIRED);
       const after = await candidateEvidence(cwd, exclude);
       if (before.head !== base || before.fingerprint !== after.fingerprint) fail(409, 'Снимок изменился за время обязательной проверки');
       if (!checked.ok) fail(409, checked.timedOut ? 'Обязательная проверка объединения не уложилась в срок' : `Обязательная проверка объединения не прошла (код ${checked.code})`);
@@ -1954,7 +1957,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           sessions.remove(s.id, { force: true });
           throw error;
         }
-      } else sessions.deliver(s.id, { from: 'user', text });
+      } else sessions.deliver(s.id, { from: 'user', text, requestText: notes });
       return s;
     })();
     return run;
@@ -2265,8 +2268,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const checkOf = (wsId) => (wsId && (projectSettings?.configuredCheck(wsId) ?? db.prefs?.checksByWorkspace?.[wsId])) || null;
   // Discovery is demand-driven. A candidate is data for the agent, never a command to execute on the server.
   async function projectCheckOptions(actor, cwd, requested) {
-    const required = !!checkOf(actor.workspaceId);
-    const status = { required, ...(required && { instruction: 'Проверь назначенную команду проекта. Если доступно, используй workspace_ops(check_start), затем check_wait с полученным id.' }) };
+    const command = checkOf(actor.workspaceId);
+    const required = !!command;
+    const skipTests = sessions.skipTests?.(actor);
+    const blocked = skipTests && required && testCommand(command, cwd);
+    const status = { required, ...(skipTests && { skipTests: true, instruction: blocked ? TESTS_REQUIRED : TESTS_SKIPPED }) };
+    if (required && !blocked) status.instruction = 'Проверь назначенную команду проекта. Если доступно, используй workspace_ops(check_start), затем check_wait с полученным id.';
     if (!smartEnabled(config, 'advice')) return status;
     if (requested?.some(p => !p.trim() || p.length > 500 || path.isAbsolute(p) || !insidePath(cwd, path.resolve(cwd, p)))) {
       fail(400, 'Нужны относительные пути текущего проекта');
@@ -2274,8 +2281,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const paths = requested?.length ? requested : isPlainProject(findWs(actor.workspaceId)) ? [] :
       (await git.status(cwd, gitCfg().excludeFromCommit)).files.filter(f => !f.service).map(f => f.path);
     const method = taskMethod({ cwd, paths: paths.slice(0, 40) });
-    rememberChecks(actor, method.checks);
-    const options = method.checks.filter(row => row.name !== 'diff');
+    const allowed = skipTests ? method.checks.filter(row => !testCommand(row.command?.join(' '), row.cwd)) : method.checks;
+    rememberChecks(actor, allowed);
+    const options = allowed.filter(row => row.name !== 'diff');
     let partial = paths.length > 40 || options.length > 8;
     let remaining = 2400;
     const candidates = options.slice(0, 8).map(row => {
@@ -2291,7 +2299,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return { ...candidate, argv: row.command };
     });
     const fallback = !required && method.domain !== 'docs' && !candidates.some(row => row.argv) && suggestCheck(cwd);
-    return { ...status, candidates, ...(fallback && { fallback }), ...(partial && { partial: true }) };
+    return { ...status, candidates, ...(fallback && !(skipTests && testCommand(fallback, cwd)) && { fallback }), ...(partial && { partial: true }) };
   }
 
   const workspaceOperationSession = (actor) => actor?.kind === 'chat' && !actor.archived && !actor.virtual && !actor.continuityRootId && !actor.acpRecovery;
@@ -2615,11 +2623,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
                 return { ok: false, code: null, ms: 0, output: 'Изменилась папка или команда проверки' };
               }
             }
-            return runCheck({ cwd: t.cwd, command: t.command, timeoutMs: checkCfg().timeoutMin * 60000 });
+            return runCheck({ cwd: t.cwd, command: t.command, skipTests: sessions.skipTests?.(worker), timeoutMs: checkCfg().timeoutMin * 60000 });
           });
       } catch { return interrupt(); }
       if (stopped()) return interrupt();
       if (!currentRound()) return;
+      if (result.skipped) {
+        tasks.update(task.id, { checks: { ...tasks.get(task.id).checks, state: 'skipped', at: Date.now() }, agentState: 'waiting' }, 'harness');
+        sessions.note(worker.id, TESTS_REQUIRED);
+        settlePlan(worker, 'blocked', null, TESTS_REQUIRED);
+        return;
+      }
       const current = await projectEvidence(findWs(t.wsId), t.cwd).catch(() => null);
       const stable = current?.fingerprint === evidence.fingerprint && checkOf(t.wsId) === t.command;
       results.push({ ...t, ...result, ok: result.ok && stable, evidence, state: !stable ? 'stale' : result.ok ? 'passed' : result.timedOut ? 'cancelled' : 'failed', output: stable ? result.output : 'Снимок изменился за время проверки' });
@@ -4025,12 +4039,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   const TOOLS = [
     {
       name: 'workspace_ops',
-      description: 'Bound operations in the current assigned tree or your private temp area. Use areas for scope, list/stat/read/search instead of shell, and git_status for Git status. For edits pass the read version. Keep final artifacts, then remove only owned temporary files and empty folders. artifact_read reads a kept file from an accepted source_node of your plan or dependency. check_start runs only the configured project check; use its id with check_status or check_wait.',
+      description: 'Use areas for scope, list/stat/read/search for files and git_status for Git status. For edits pass the read version. Only keep files created by workspace_ops write in temp or with temporary:true in this attempt. Project files need no keep, including new or untracked files. It does not stage or commit. Remove only owned temporary files and empty folders. artifact_read reads a kept file from an accepted source_node. check_start runs the configured check; use its id with check_status or check_wait.',
       inputSchema: obj({ action: str('operation', { enum: ['areas', 'list', 'stat', 'read', 'search', 'git_status', 'write', 'mkdir', 'keep', 'artifact_read', 'remove', 'check_start', 'check_status', 'check_wait'] }),
         zone: str('assigned workspace or own temp', { enum: ['workspace', 'temp'] }), path: str('exact relative path'), text: str('text content or literal search needle'),
         source_node: str('accepted plan node ID for artifact_read'), encoding: str('file data encoding', { enum: ['utf8', 'base64'] }),
         if_read: str('read only: "new" for readId, then that ID to skip unchanged content. Omit for full content.', { pattern: '^(?:new|[a-f0-9]{64})$' }),
-        version: str('version returned by read'), temporary: { type: 'boolean' }, retry: { type: 'boolean' }, id: str('check receipt id') }, ['action']),
+        version: str('version returned by read'), temporary: { type: 'boolean', description: 'Only for scratch files created with write. Omit for project edits.' }, retry: { type: 'boolean' }, id: str('check receipt id') }, ['action']),
       run: (args, caller, _scoped, stillAuthorized) => workspaceOperation(caller, args, stillAuthorized),
     },
     {

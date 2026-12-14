@@ -65,7 +65,7 @@ export interface Task {
   log: TaskLogEntry[]
   pr?: TaskPr | null // newer servers: PR of task.branch, refreshed in the background
   agentState?: AgentState | null // what the assigned agent (and the harness review) is doing
-  checks?: { round: number; state: 'running' | 'passed' | 'failed' | 'interrupted'; workerSessionId: string; at?: number; startedAt?: number } | null // «Проверка перед готово»
+  checks?: { round: number; state: 'running' | 'passed' | 'failed' | 'interrupted' | 'skipped'; workerSessionId: string; at?: number; startedAt?: number } | null // «Проверка перед готово»
   review?: TaskReview | null // the harness review loop (orchestration.reviewMode "harness")
   externalLinks?: { name: string; url: string }[] // addresses in the tracker task's fields («Внешние ссылки»): the agent reads them first
   attachments?: { name: string; url?: string }[]
@@ -322,7 +322,8 @@ export interface Session {
   tokensIn: number
   tokensOut: number
   tokenTrackingSince?: number
-  tokenDays?: Record<string, { input: number; output: number }>
+  tokenUsagePartial?: boolean
+  tokenDays?: Record<string, { input: number; output: number; partial?: boolean }>
   preview: string
   command: string | null
   pid: number | null
@@ -343,7 +344,7 @@ export interface ToolCall {
   output: string | null
   liveOutput?: string
   outputTruncated?: boolean
-  status: 'running' | 'ok' | 'error'
+  status: 'running' | 'ok' | 'error' | 'skipped'
   durationMs?: number | null // measured by the tool provider when available
   exitCode?: number | null // explicitly reported subprocess exit code
   progress?: string[] // built-in sub-agent activity under this call (agent tool), last lines

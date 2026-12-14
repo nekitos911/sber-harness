@@ -5,6 +5,7 @@ import { insidePath, samePath } from './workspace-paths.js';
 import { git } from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { runCheck } from './checks.js';
+import { TESTS_REQUIRED, testCommand } from './check-policy.js';
 import { candidateEvidence } from './orchestration-evidence.js';
 import { assertPlainPaths, isPlainExcluded, plainFolderIdentity, plainFolderEvidence } from './plain-folder-evidence.js';
 import { beginPublicationCheck } from './project-settings.js';
@@ -244,7 +245,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const canRead = (file, listing, allowed = projects) => !insidePath(store.dataDir, file) &&
       allowed.some(dir => insidePath(dir, file) || listing && insidePath(file, dir));
     if (projects) {
-      if (!['list', 'stat', 'read', 'search'].includes(action)) {
+      if (!['list', 'stat', 'read', 'search', 'keep'].includes(action)) {
         fail(403, 'Для результатов используйте zone="temp". Сборки запускайте из соответствующего проекта через run_shell_command.');
       }
       const target = path.join(root, ...pathParts(input));
@@ -301,6 +302,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       const command = configuredCheck(actor.workspaceId);
       if (!command) fail(409, 'Для проекта не настроена разрешённая проверка');
       if (current?.attempt === attempt && ['queued', 'running'].includes(current.state)) return current;
+      if (sessions.skipTests?.(actor) && testCommand(command, root)) return { state: 'skipped', reason: TESTS_REQUIRED };
       const commandDigest = hash(command);
       if (current?.attempt === attempt && current.commandDigest === commandDigest && !args.retry) return refresh();
       if (!plain) await assertGitRoot(root);
@@ -318,11 +320,12 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         store.commitDb();
         const before = await snapshot();
         if (!valid() || plain && before.rootId !== context.plainRootId) fail(409, 'Область проверки изменилась');
-        const result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
+        const result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, skipTests: sessions.skipTests?.(actor),
+          env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
         const after = await snapshot();
         return { ...result, ...before, stale: !valid() || before.fingerprint !== after.fingerprint };
-      }).then(({ ok, code, output, timedOut, stale, head, fingerprint }) => {
-        Object.assign(check, { state: stale ? 'stale' : ok ? 'passed' : 'failed', head, fingerprint, code, timedOut, output: redactHistory(output) });
+      }).then(({ ok, code, output, timedOut, stale, skipped, head, fingerprint }) => {
+        Object.assign(check, { state: skipped ? 'skipped' : stale ? 'stale' : ok ? 'passed' : 'failed', head, fingerprint, code, timedOut, output: redactHistory(output) });
       }, () => { check.state = 'interrupted'; }).finally(() => {
         activeChecks.delete(check.id);
         finish?.({ ...check, ok: check.state === 'passed', fullTree: true });
@@ -385,6 +388,15 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     if (!item.relative) fail(403, 'Корень области защищён');
     const key = fileKey(attempt, zone, item.relative);
     const own = actor.workspaceArtifacts?.[key];
+    // A project file already exists independently of the artifact registry.
+    // This is a read-only explanation, never a claim, Git operation or proof
+    // that a final artifact has been stored. Owned files still require all
+    // write-scope, identity and version checks below.
+    if (action === 'keep' && zone === 'workspace' && !own && item.st?.isFile() && !args.temporary) {
+      return { kept: false, reason: 'not_temporary',
+        hint: 'Файл не зарегистрирован как временный в этой попытке. Для обычных файлов проекта keep не нужен. Если готовите коммит, сверьте статус Git.' };
+    }
+    if (projects) fail(403, 'Сохранять артефакты можно только в собственной временной области');
     const useTemporary = zone === 'temp' || args.temporary === true || !!own;
     if (plain && zone === 'workspace' && useTemporary) fail(403, 'Для временных файлов используйте область temp');
     const assertWriteScope = (current) => {

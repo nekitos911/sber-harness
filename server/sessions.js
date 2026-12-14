@@ -20,6 +20,7 @@ import { discoverSddWorkflows, readSddWorkflow, selectedSkills } from './sdd-wor
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
 import { turnWorkBrief } from './work-brief.js';
 import { notePlan, markPlanForReview } from './agent-plan.js';
+import { NO_TESTS, TESTS_SKIPPED, testCommand, testPreference } from './check-policy.js';
 import { projectBatchHint, recordProjectAction } from './project-batch.js';
 import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
@@ -43,7 +44,7 @@ import { continuationCheckpoint, continuationEvidence, inspectContinuationTree }
 import { deliveryHash, deliveryKey, deliveryReceipt } from './delivery.js';
 import { acpFailureDisposition, acpRecoveryContext, acpRecoveryReason, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
-import { addTokenUsage } from './token-usage.js';
+import { addTokenUsage, turnTokenUsage } from './token-usage.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
 import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, workspaceAreas, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
@@ -784,6 +785,37 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return false;
   }
 
+  // Only direct user input can change this work's test preference. Inherit
+  // restrictions from a live parent, not from task descriptions or tool output.
+  function skipTests(s) {
+    const seen = new Set();
+    for (let actor = s; actor && !seen.has(actor.id); actor = actor.parentId && find(actor.parentId)) {
+      seen.add(actor.id);
+      if (actor.skipTests) return true;
+      const current = rt.get(actor.id);
+      if (current?.running) {
+        const pending = actor.queue?.findLast(q => q.from === 'user' && q.skipTests !== undefined &&
+          (q.inBandTurn === current.turn || q.deliveryMode === 'steer'));
+        const inFlight = db.steerInFlight?.[actor.id]?.items.findLast(q => q.from === 'user' && q.skipTests !== undefined);
+        if ((pending ?? inFlight)?.skipTests) return true;
+      }
+    }
+    return false;
+  }
+
+  function updateTestPreference(s, items, continuation = false) {
+    let preference;
+    for (const item of items) {
+      if (item.from !== 'user' || item.agentMessage || item.report) continue;
+      const value = item.skipTests ?? testPreference(item.requestText);
+      if (value !== undefined) preference = value;
+      else if (preference === undefined && !continuation && !item.inBandTurn && !item.answerTo && !item.afterNativeStep &&
+          item.requestText && !s.taskId && !s.plan && !s.orchestrationPlan && !workControlIntent(item.requestText)) preference = false;
+    }
+    if (preference === true) s.skipTests = true;
+    else if (preference === false) delete s.skipTests;
+  }
+
   function rootToolsFor(s, profile = config.agents[s.agent]) {
     if (!profile || profile.enabled === false || planning() || !routedCoordinator(s) || !s.atRoot) return [];
     const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
@@ -848,6 +880,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return {
       prompt,
       externalMcpPermission,
+      skipTestCommand(command, id) {
+        if (!skipTests(find(s.id))) return false;
+        const input = id && r.cur?.tools.get(id)?.tool?.input;
+        return testCommand(command ?? input?.command ?? input?.cmd, cwd);
+      },
+      beforeNativeCall: id => r.turn === turn && yieldForCorrection(s.id, r, id),
       rootShell: rootTools.includes('run_shell_command'),
       rootShellAllowed: () => rootToolAllowed('run_shell_command'),
       rootEditors,
@@ -1404,7 +1442,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.lastEventAt = s.lastActivityAt;
       s.everStarted ||= true; // some turn of this session produced output: an error later is not «не запустился»
     }
-    const kind = { text: ev.delta ? 'text_delta' : 'assistant_final', thought: 'thought', tool_call: 'tool_running', tool_result: 'tool_done', result: 'result' }[ev.type];
+    const kind = { text: ev.delta ? 'text_delta' : 'assistant_final', thought: 'thought', tool_call: 'tool_running', tool_result: 'tool_done', tool_skipped: 'tool_done', result: 'result' }[ev.type];
     if (kind && s.lastEventKind !== kind) {
       s.lastEventKind = kind; // «Пишет ответ» vs «Завершает ход…» in the UI
       emit(s);
@@ -1500,6 +1538,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         else store.save();
         break;
       }
+      case 'token_usage':
+        addTokenUsage(s, ev);
+        emit(s);
+        break;
       case 'usage': {
         // the context after the latest step (overwritten per step); the session frame is throttled to 1/s
         s.context = { tokens: ev.contextTokens, at: Date.now(), turn: r.turn, model: s.cliModel ?? null, profile: catalog?.windowProfile(s.agent),
@@ -1515,6 +1557,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'note': // ACP: e.g. the agent's previous session could not be loaded
         addMessage(s, { kind: 'system', text: ev.text });
         break;
+      case 'tool_skipped': {
+        const entry = ev.id && c.tools.get(ev.id);
+        const reason = ev.tests ? TESTS_SKIPPED : 'Операция пропущена до передачи уточнения.';
+        if (ev.tests) c.refusal = 'tests';
+        if (entry?.tool?.status === 'running') {
+          if (entry.text === entry.tool.name) entry.text = ev.name;
+          entry.tool = { ...entry.tool, name: ev.name, input: ev.input ?? entry.tool.input, status: 'skipped', output: reason };
+          delete entry.tool.liveOutput;
+          c.worktreeCreations?.delete(ev.id);
+          updateMessage(s, entry);
+        } else addMessage(s, { kind: 'system', text: reason });
+        break;
+      }
       case 'workspace_denied': {
         // GigaCode can describe a policy veto as a user cancellation. Only
         // attribute it to Harness when we actually rejected this permission.
@@ -1730,6 +1785,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         c.assistant = c.thought = null;
         if (c.questions?.has(ev.id)) break;
         const m = c.tools.get(ev.id);
+        if (m?.tool.status === 'skipped') break;
         const wasRunning = m?.tool.status === 'running';
         const deniedByHarness = c.deniedTools?.get(m);
         if (deniedByHarness) ev = { ...ev, isError: true, output: deniedByHarness };
@@ -1811,7 +1867,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall);
           if (wasRunning) recordGitResult(c, m, !ev.unconfirmed && !sh && !denied && !protectedCall);
           if (wasRunning) {
-            c.canYield = status === 'ok' && !ev.unconfirmed && !denied && !sh && !protectedCall &&
+            // A failed command with a final result is still a delivery boundary.
+            // Unresolved writes and background activity retain their own lifecycle.
+            if (ev.unconfirmed || m.tool.stillRunning) c.unsettledStep = true;
+            c.canYield = (status === 'ok' || !mutationTool(m.tool)) && !c.unsettledStep && !denied && !sh && !protectedCall &&
               !/^(?:mcp__harness__|harness\.)/.test(m.tool.name) && !m.tool.subSessionId;
             if (s.atRoot && routedCoordinator(s) && s.workRoute?.executionMode === 'solo' && !s.orchestrationPlan &&
                 config.orchestration?.strategy === 'adaptive' && smartEnabled(config, 'advice') && s.mcpLease?.id &&
@@ -2024,7 +2083,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.shellWakes = s.shellWakes.filter((w) => !w.deferUntil || w.at > r.lastSelfAt);
       store.save();
     }
-    for (const ev of evs) applyEvent(s, ev);
+    for (const ev of evs) {
+      if (ev.type === 'usage') r.cur.selfUsage ??= turnTokenUsage();
+      r.cur.selfUsage?.observe(ev);
+      applyEvent(s, ev);
+    }
     clearTimeout(r.selfTimer);
     r.selfTimer = setTimeout(() => endSelfTurn(sid), SELF_IDLE_MS);
     r.selfTimer.unref?.();
@@ -2036,6 +2099,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     clearTimeout(r.selfTimer);
     Object.assign(r, { selfTurn: false, running: false, selfTimer: null });
     if (!s) return;
+    if (r.cur?.selfUsage?.reported) addTokenUsage(s, r.cur.selfUsage.total(null, s.status === 'stopped'));
     revokeMcpAttempt(s, r);
     settleVirtuals(s);
     Object.assign(s, { status: s.status === 'stopped' ? 'stopped' : 'idle', phase: null, finishedAt: Date.now(), lastActivityAt: Date.now() });
@@ -2500,27 +2564,35 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * text paused CUT_QUIET_MS, the running tool answered). A pending question or permission retains its own flow.
    */
   const CUT_QUIET_MS = 2500;
-  // A native CLI tool does not return through the Harness MCP bridge. Give
-  // check_in first chance, then yield only between confirmed foreground steps.
+  // Give an MCP reply in the same event batch a chance to deliver the input.
+  // Do not race the next command against a fixed delay.
   function scheduleInputBoundary(s, r) {
-    const c = r.cur, item = s.queue[0];
-    if (!c?.canYield || c.yielding || !r.running || !r.handle?.yieldForInput || r.selfTurn || r.closedEarly ||
+    const c = r.cur;
+    if (!c?.canYield || c.inputScheduled || c.yielding || !r.handle?.yieldForInput) return;
+    c.inputScheduled = true;
+    setImmediate(() => {
+      c.inputScheduled = false;
+      if (r.cur === c && c.canYield && ['tool_done', 'thought'].includes(s.lastEventKind)) yieldForCorrection(s.id, r);
+    }).unref();
+  }
+
+  function yieldForCorrection(sid, r, pendingId) {
+    const s = find(sid), c = r.cur, item = s?.queue?.[0];
+    if (closed || !s || !c || c.yielding || c.unsettledStep || !r.running || !r.handle?.yieldForInput || r.selfTurn || r.closedEarly ||
         r.stopRequested || r.compressing || r.recoveringAcp || s.launcherId !== 'gigacode' || s.parentId ||
         s.virtual || s.plan || s.workflowVerifier || s.sddParticipant || s.acpRecovery || s.interrupted ||
-        s.startBlocked || s.stopping || s.archived || s.waitingFor || s.status !== 'running' ||
+        s.startBlocked || s.stopping || s.archived || s.waitingFor || s.status !== 'running' || admission.isPaused() ||
         item?.from !== 'user' || item.inBandTurn !== r.turn || (item.deliveryMode !== 'steer' && !item.liveAnswer) ||
-        item.priorityTurn || item.interruptTurn || item.cut || item.steer?.checkpoint) return;
-    clearTimeout(c.inputTimer);
-    c.inputTimer = setTimeout(() => {
-      if (closed || r.cur !== c || c.yielding || !c.canYield || find(s.id) !== s || r.closedEarly || !r.running ||
-          r.stopRequested || r.compressing || r.recoveringAcp || s.interrupted || s.acpRecovery || s.stopping || s.archived ||
-          s.queue[0] !== item || s.status !== 'running' || s.waitingFor || s.startBlocked || admission.isPaused() ||
-          r.cutTimer || db.steerInFlight?.[s.id] || c.guard?.flight || liveBackgrounds(s.id).length ||
-          s.lastEventKind !== 'tool_done' && s.lastEventKind !== 'thought' ||
-          [...c.tools.values()].some(m => m.tool.status === 'running') || failedMutation(c, true)) return;
-      if (r.handle?.yieldForInput?.()) c.yielding = item.id;
-    }, Math.max(100, item.at + 1800 - Date.now()));
-    c.inputTimer.unref?.();
+        item.priorityTurn || item.interruptTurn || item.cut || item.steer?.checkpoint || r.cutTimer ||
+        db.steerInFlight?.[sid] || c.guard?.flight || liveBackgrounds(sid).length || failedMutation(c, true)) return false;
+    // At request_permission this operation has not started yet. Never interrupt
+    // any other operation, including another member of a parallel batch.
+    const pending = pendingId && c.tools.get(pendingId);
+    if (pendingId && pending?.tool?.status !== 'running') return false;
+    if ([...c.tools.values()].some(m => m !== pending && m.tool.status === 'running')) return false;
+    if (!r.handle.yieldForInput()) return false;
+    c.yielding = item.id;
+    return true;
   }
 
   function cutStep(sid, itemId) {
@@ -2697,7 +2769,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const flow = s.nativeWorkflow;
     if (flow && ['reviewing', 'verifying', 'blocked', 'failed', 'done'].includes(flow.phase)) return false;
     const prior = r.lastItems?.find(item => item.followThrough)?.followThrough;
-    const checks = unfinishedChecks(tools ?? [...(r.cur?.tools?.values() ?? [])].map(m => m.tool), s.cwd, checkCommands(s, db), prior?.checks);
+    const checks = unfinishedChecks(tools ?? [...(r.cur?.tools?.values() ?? [])].map(m => m.tool), s.cwd, checkCommands(s, db), prior?.checks, skipTests(s));
     // After a correction, the old checklist must not restart superseded work.
     const open = s.planProgress?.needsReview ? [] : s.planOpen || [];
     const sig = open.join('\n');
@@ -2959,6 +3031,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const suffix = steerReply(flight.token, flight.items);
     if (typeof ev.output !== 'string' || !ev.output.endsWith(suffix)) return null;
     if (!settleSteerReply(s, 'completed')) return null;
+    updateTestPreference(s, flight.items, true);
     if (flight.items.some(item => item.from === 'user' && !item.liveAnswer?.skipped) && markPlanForReview(s)) emit(s);
     const output = ev.output.slice(0, -suffix.length);
     return sessionTransport(s) === 'acp' ? output.replace(/\n$/, '') : output;
@@ -3265,6 +3338,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.role = lead ? 'coordinator' : 'solo';
     }
     r.compressing = compressing;
+    if (!compressing && !r.recoveringAcp) updateTestPreference(s, items, !!retry);
     if (r.compressing) s.compressedAtHighUsage = true;
     r.lastItems = items;
     r.followup = null;
@@ -3527,17 +3601,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         ctx.workspaceRuntime = areas.runtime;
         if (!r.recoveringAcp && !r.compressing) {
           const instructions = ctx.rootShell
-            ? 'В workspace_ops доступны чтение зарегистрированных проектов по относительному пути и собственная область zone="temp" для записи и keep. Точные пути проектов узнай через workspace_list.'
+            ? 'Через workspace_ops читай зарегистрированные проекты по относительному пути. Для временных файлов используй zone="temp". Точные пути проектов узнай через workspace_list.'
             : s.atRoot
-            ? 'В общей папке workspace_ops работает с zone="temp". Для результатов используй write и keep. Папки проектов определяй по workspace_list.'
+            ? 'В общей папке workspace_ops работает с zone="temp". Папки проектов определяй по workspace_list.'
             : 'Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.';
           prompt += `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. ${instructions}`;
+          prompt += ' keep применяй только к собственным временным файлам, созданным через workspace_ops write. Для исходников и коммита keep не нужен.';
           if (ctx.rootShell) prompt += ' Для сборки и проверок доступен run_shell_command. Проверь программы и обёртки в проекте. Служебные команды запускай в фоне без отдельных окон. Учитывай ограничения пользователя и уже выполненные действия.';
           if (ctx.rootEditors.length) prompt += ' Для файлов текущей рабочей области доступны ' + ctx.rootEditors.join(', ') + '. Используй их в пределах поручения, учитывай уже сделанные правки.';
           ctx.prompt = prompt;
         }
       }
       r.turnSandbox = ctx.agentCfg.autoSandbox;
+      if (!r.compressing && !r.recoveringAcp && skipTests(s)) {
+        prompt = prompt.startsWith('/') ? prompt + '\n\n' + NO_TESTS : NO_TESTS + '\n\n' + prompt;
+        ctx.prompt = prompt;
+      }
       attemptedModel = { ...selected, model: ctx.session.model };
       if (r.recoveringAcp) {
         ctx.acpRecovery = true;
@@ -4380,18 +4459,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.acpRecovery || s.plan ||
         s.investigationOnly || s.workflowVerifier || s.sddParticipant || documentationOnly(s)) return;
     if (!res.promptSent || !res.sawResult || res.error || res.permissionRejected ||
-        !(res.workspaceDenied || res.stopReason === 'end_turn') ||
+        !(res.workspaceDenied || res.testSkipped || res.stopReason === 'end_turn') ||
         !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
     const count = r.lastItems?.[0]?.afterRefusal?.count ?? 0;
     if (count >= 2) {
-      const text = r.cur.refusal === 'name'
+      const text = r.cur.refusal === 'tests' ? 'Повторный запрос тестов пропущен по вашему указанию.' : r.cur.refusal === 'name'
         ? 'Агент повторно не указал имя инструмента. Вызов не выполнен. Попробуйте другую модель.'
         : 'Инструмент повторно недоступен. Проверьте права или укажите агенту другой способ продолжить.';
       addMessage(s, { kind: 'system', text });
       hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
       return;
     }
-    const hint = r.cur.refusal === 'name'
+    const hint = r.cur.refusal === 'tests' ? 'Команда с тестами не запускалась. Выполни остальные действия без тестов. Если в строке было несколько команд, сверь текущее состояние и выполни только оставшиеся разрешённые действия.' : r.cur.refusal === 'name'
       ? 'Вызов не выполнен, не указано имя. Проверь схему и укажи поле name при вызове одного инструмента.'
       : r.cur.refusal === 'mcp'
         ? 'Harness не разрешил вызов внешнего сервиса. Не повторяй его и не обходи ограничения. Отметь проверку как невыполненную.'
@@ -4907,7 +4986,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     hooks,
     rootShellAllowed: s => rt.get(s.id)?.cur?.rootShellAllowed?.() === true,
-    rootToolsFor,
+    rootToolsFor, skipTests,
     projectBatchAdvice(s) {
       const state = rt.get(s.id)?.cur?.projects;
       if (!state || state.targets.size < 2 || state.attemptId !== api.mcpAttempt(s.id)?.id || db.steerInFlight?.[s.id]) return;
@@ -4953,7 +5032,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     hasUnconfirmedCheck(s) {
       const r = runtime(s.id);
       const previous = r.lastItems?.find(item => item.followThrough)?.followThrough?.checks;
-      return unfinishedChecks([...(r.cur?.tools?.values() ?? [])].map(m => m.tool), s.cwd, checkCommands(s, db), previous).length > 0;
+      return unfinishedChecks([...(r.cur?.tools?.values() ?? [])].map(m => m.tool), s.cwd, checkCommands(s, db), previous, skipTests(s)).length > 0;
     },
     messages: (sid) => (get(sid), store.messages(continuityId(sid))),
     stopBackgroundShell,
@@ -5495,6 +5574,7 @@ ${note.trim()}` : text });
       if (s.pendingQuestion?.id === questionId) s.pendingQuestion = null;
       hooks.questionAnswered?.(s, questionId);
       if (sameTurn) {
+        if (from === 'user' && !skip) updateTestPreference(s, [{ from, requestText: answer }], true);
         if (from === 'user' && !skip) markPlanForReview(s);
         addMessage(s, { kind: 'user', text: answer, from, answerTo: questionId, ...(agentMessage ? { agentMessage } : {}) });
       }
@@ -5504,6 +5584,7 @@ ${note.trim()}` : text });
             : `[harness] Ответ на вопрос «${msg.question.text}»:\n${answer}${decision ? `\nПроверено в плане ${decision.planId}, ревизия ${decision.revision}, вопрос ${questionId}.` : ''}`;
         const item = { id: newId('q'), from, text: agentMessage && !skip ? answer : text, at: Date.now(), answerTo: questionId,
           ...(agentMessage ? { agentMessage, executionText: text } : {}) };
+        if (from === 'user' && !skip) item.skipTests = testPreference(answer);
         if (optional && from === 'user' && msg.question.source === 'harness' && !s.plan && !s.stopping &&
             !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) && !s.startBlocked && !s.acpRecovery && !r.stopRequested) {
           // Keep the full addressed fallback for the next turn. The current
@@ -5577,6 +5658,7 @@ ${note.trim()}` : text });
       const message = { kind: 'user', from: 'user', text, requestText: requestText ?? displayText ?? text,
         ...(displayText ? { displayText } : {}), ...(reply && { reply }), queueId, deliveryState: 'completed' };
       if (clientMessageId == null) {
+        updateTestPreference(s, [message], true);
         addMessage(s, message);
         store.flush();
         return { queued: false };
@@ -5591,6 +5673,7 @@ ${note.trim()}` : text });
       }
       const receipt = { key, hash, id: queueId, clientMessageId, at: Date.now(), state: 'completed', ...(routeKey ? { routeKey } : {}) };
       records[key] = receipt;
+      updateTestPreference(s, [message], true);
       addMessage(s, { ...message, clientMessageId });
       store.flush();
       return api.readDelivery(sid, clientMessageId, routeKey);
@@ -5678,7 +5761,11 @@ ${note.trim()}` : text });
         if (mode) Object.assign(s, { autonomy: mode, autonomySetAt: Date.now() });
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
-        if (from === 'user' && requestText) item.requestText = requestText;
+        if (from === 'user' && requestText) {
+          item.requestText = requestText;
+          const preference = testPreference(requestText);
+          if (preference !== undefined) item.skipTests = preference;
+        }
         if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
         if (planUserInput) item.planUserInput = planUserInput;

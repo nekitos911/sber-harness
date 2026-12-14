@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { api } from '../../api'
 import { getState, openDialog, openSession, setState, toast, upsert, useFeature, useStore } from '../../store'
 import { fullTime, statusLabel } from '../../lib/format'
+import { checkStatusLabels } from '../../lib/agentChip'
 import { runAction, useActionJob } from '../../lib/jobs'
 import { safeToolText } from '../../lib/toolRun'
 import type { Session, Task } from '../../types'
@@ -70,7 +71,7 @@ export function TaskReport({ task, session, rework = true }: { task: Task; sessi
     {current && <>
       <h3>{current.failed ? 'Исполнитель сообщил об ошибке' : 'Отчёт исполнителя'}</h3>
       <ReportBody report={current} />
-      {task.checks && <div>Проверка проекта · {{ running: 'идёт', failed: 'не пройдена', passed: 'пройдена', interrupted: 'прервана' }[task.checks.state]}</div>}
+      {task.checks && <div>Проверки проекта · {checkStatusLabels[task.checks.state]}</div>}
       {task.review && <div>Ревью · {{ reviewing: 'идёт', approved: 'одобрено', changes_requested: 'есть замечания', review_stopped: 'остановлено' }[task.review.state]}
         {task.review.findings && <p>{safeToolText(task.review.findings)}</p>}</div>}
       {!current.evidence.length && !task.checks && !task.review && <small className="muted">Отдельных результатов проверок в журнале нет.</small>}
