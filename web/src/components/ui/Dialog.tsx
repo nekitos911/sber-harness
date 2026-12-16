@@ -4,7 +4,7 @@ import { Button, IconButton } from './controls'
 
 interface Props {
   title: string
-  submitLabel: string
+  submitLabel: ReactNode
   cancelLabel?: string | null
   extraAction?: ReactNode
   onSubmit: () => void

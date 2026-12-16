@@ -273,6 +273,31 @@ test('ordinary project plans can be closed from the owning chat and a new reques
   assert.equal((await call('plan_status', {})).body.nextAction, 'submit_plan');
 });
 
+test('a live full-access shared chat can verify an exact change in an allowed child repository', async t => {
+  const { h, ws, state, call, lead, root, repo, log } = await routedFixture(t, { prompt: 'Как устроен проект?' });
+  const commands = path.join(root, '.gigacode', 'commands');
+  fs.mkdirSync(commands, { recursive: true });
+  fs.writeFileSync(path.join(commands, 'opsx-verify.md'), 'PROCEDURE {{args}}');
+  const dir = path.join(repo, 'openspec', 'changes', 'trace-events');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'proposal.md'), 'Check the route');
+  const message = 'Проверь требования по проекту и реализацию. #hold-result';
+  const sent = await h.api('POST', '/api/sessions/' + lead.id + '/messages', {
+    text: message, clientMessageId: 'inspect-change-in-repo' });
+  assert.equal(sent.status, 200);
+  await waitFor(() => fs.readFileSync(log, 'utf8').includes('#hold-result'), { what: 'active ACP prompt' });
+  const current = (await state()).find(s => s.id === lead.id);
+  assert.equal(current.cwd, root);
+  const args = { stage: 'verify', kind: 'command', name: 'opsx-verify', change: 'trace-events' };
+  const res = await call('workflow_procedure', args);
+  assert.equal(res.status, 200, res.body.error);
+  assert.equal(res.body.workspaceId, ws.id);
+  assert.equal(res.body.changeDir, fs.realpathSync.native(dir));
+  assert.equal(res.body.state, 'inline');
+  assert.equal(res.body.execution, 'unconfirmed');
+  assert.equal(fs.readFileSync(path.join(dir, 'proposal.md'), 'utf8'), 'Check the route');
+});
+
 test('a shared-folder conversation that starts with a question can delegate a subsequent assignment', async t => {
   const { h, state, call, lead } = await routedFixture(t, { prompt: 'Как устроен проект?' });
   const sent = await h.api('POST', '/api/sessions/' + lead.id + '/messages', {

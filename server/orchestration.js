@@ -241,13 +241,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     } catch { return null; }
   }
 
-  function worktreeMeta(p) {
+  function worktreeMeta(p, display = false) {
     const meta = db.worktreeMeta?.[wtKey(p)];
     if (!meta) return meta;
-    const { creatorIdentity, ...view } = meta;
-    if (creatorIdentity ? creatorIdentity === directoryIdentity(p) : meta.createdBy !== 'agent') return view;
-    const { createdBy, createdBySession, createdAt, parentWorktree, ...rest } = view;
-    return { ...rest, unconfirmedCreator: true };
+    const { creatorIdentity, checkoutOrigin, checkoutIdentity, ...view } = meta;
+    const identity = (creatorIdentity || (display && checkoutIdentity)) ? directoryIdentity(p) : null;
+    // Agent checkout provenance is for display. Retention and orphan cleanup keep their existing evidence.
+    const origin = display && checkoutIdentity && checkoutIdentity === identity ? { createdFrom: checkoutOrigin } : {};
+    if (creatorIdentity ? creatorIdentity === identity : meta.createdBy !== 'agent') return { ...view, ...origin };
+    const { createdBy, createdBySession, createdAt, parentWorktree, createdFrom, ...rest } = view;
+    return { ...rest, ...origin, unconfirmedCreator: true };
   }
 
   /** db.worktreeMeta[path] (label, createdBy, parentWorktree, lastError, …), broadcast as { t: 'worktree.meta' }. */
@@ -255,15 +258,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     db.worktreeMeta ||= {};
     const key = wtKey(p);
     const meta = { ...db.worktreeMeta[key], ...patch };
+    if (patch.checkoutOrigin || patch.createdBy) {
+      const identity = directoryIdentity(p);
+      if (patch.checkoutOrigin) meta.checkoutIdentity = identity;
+      if (patch.createdBy) meta.creatorIdentity = identity;
+    }
     if (patch.createdBy) {
-      meta.creatorIdentity = directoryIdentity(p);
       meta.createdBySession = patch.createdBySession;
     }
     if (patch.createdBy && !meta.createdAt) meta.createdAt = Date.now(); // «новое» in the sidebar survives a reload
     for (const [k, v] of Object.entries(meta)) if (v === undefined) delete meta[k];
     db.worktreeMeta[key] = meta;
     store.save();
-    const view = worktreeMeta(p);
+    const view = worktreeMeta(p, true);
     bus.send({ t: 'worktree.meta', path: path.resolve(p), meta: view });
     return view;
   }
@@ -297,7 +304,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   /** worktree placement: current | new-child (a new worktree of the caller's repo) | new-top-level (another repo) */
   const PLACEMENTS = { current: 'current', new: 'new-child', 'new-child': 'new-child', 'new-top-level': 'new-top-level' };
 
-  async function taskWorktree(task, cwd, explicitBranch, name = null, parent = false, base = null) {
+  async function taskWorktree(task, cwd, explicitBranch, name = null, parent = false, base = null, baseRef = '') {
     if (!(await git.isRepo(cwd))) fail(400, `нельзя создать рабочее дерево: ${cwd} — не git-репозиторий`);
     let branch;
     if (explicitBranch) branch = git.sanitizeBranch(explicitBranch);
@@ -317,12 +324,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const anchor = primaryRef && await git.resolveCommit(cwd, primaryRef);
     if (newBranch && !anchor && managedDelivery(task)) fail(409, `Основная целевая ветка ${primary} недоступна.`);
     const start = base || (parent && newBranch ? await parentBaseline(cwd, gitCfg().excludeFromCommit) : anchor);
-    const wt = await git.addWorktree(cwd, { branch, start, worktreeRoot: config.worktreeRoot, dirName: name || tasks.key(task), requireNew: !!base });
+    const startRef = base ? baseRef : anchor ? primaryRef : '';
+    const wt = await git.addWorktree(cwd, { branch, start, startRef, worktreeRoot: config.worktreeRoot, dirName: name || tasks.key(task), requireNew: !!base });
     if (newBranch && anchor && wt.head === anchor) {
       const { repo, tree } = await gitIdentity(wt.path);
       rememberPortSource(task, repo, { branch, primary, cwd: tree, anchor });
     }
-    return { wt, created: !existed, repo: cwd };
+    return { wt, created: !!wt.createdFrom, repo: cwd };
   }
 
   /** includeDirs of a subtask worker: the other subtasks' repos (their task worktree when it exists) + the parent's own. */
@@ -743,14 +751,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         made = await serializePlacement(cwd, () => {
           if (config.orchestration?.strategy === 'plan' && !policy.readOnly) fail(409, 'Планирование не допускает рабочее дерево для записи');
           if (!policy.readOnly) assertWorkUnblocked(caller);
-          return task ? taskWorktree(task, cwd, o.branch, name, placement === 'new-child' && !!caller, o.base)
+          return task ? taskWorktree(task, cwd, o.branch, name, placement === 'new-child' && !!caller, o.base, o.baseRef)
             : specWorktree(cwd, o.branch, name, placement === 'new-child' && !!caller);
         });
         cwd = made.wt.path;
         recordPlacement(claimId, cwd);
         branch = made.wt.branch;
         if (made.created) {
-          markWorktree(cwd, { ...madeBy(caller), ...(name ? { label: name } : {}), ...(placement === 'new-child' && caller ? { parentWorktree: caller.worktreePath || caller.cwd } : {}), lastError: undefined });
+          markWorktree(cwd, { ...madeBy(caller), checkoutOrigin: made.wt.createdFrom, createdFrom: undefined, ...(name ? { label: name } : {}), ...(placement === 'new-child' && caller ? { parentWorktree: caller.worktreePath || caller.cwd } : {}), lastError: undefined });
         }
       } else if (!isPlainProject(ws)) {
         branch = await git.currentBranch(cwd);
@@ -865,7 +873,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const existed = !!existing;
     const start = parent && !existed && !await git.branchExists(cwd, branch) ? await parentBaseline(cwd, gitCfg().excludeFromCommit) : null;
     const wt = await git.addWorktree(cwd, { branch, start, worktreeRoot: config.worktreeRoot, dirName: name });
-    return { wt, created: !existed, repo: cwd };
+    return { wt, created: !!wt.createdFrom, repo: cwd };
   }
 
   const { port, savePort, capturePortManifest, verifyPortResult, resumePorts, recordPortCommit, hasUpdateActivity: portBusy,
@@ -1276,7 +1284,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   const sdd = createSddCycle({ store, sessions, config });
-  const procedures = createSddProcedures({ sessions, config, db, native, assertWorkUnblocked });
+  function readableRootProjects(actor) {
+    if (!actor.atRoot || !sessions.rootShellAllowed?.(actor)) return [];
+    const selected = actor.workRoute?.workspaceIds ?? [];
+    return db.workspaces.filter(w => isWorkProject(w) && insidePath(actor.cwd, w.path) &&
+      !samePath(actor.cwd, w.path) && (!selected.length || selected.includes(w.id)) &&
+      db.prefs?.agentAccessByWorkspace?.[w.id]?.trusted !== false);
+  }
+  const procedures = createSddProcedures({ sessions, config, db, native, assertWorkUnblocked, readableRootProjects });
   sessions.hooks.nativeSteerDelivered = (s, items) => native.noteSteer(s, items);
   if (db.steerInFlight) sessions.restoreSteerReceipts();
   sessions.hooks.nativeBeginTurn = async (s, items) => {
@@ -1403,9 +1418,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       : !cwd && plan.baselines?.[ws.id];
     if (isolatedDependency && !checkpoint && base !== source.head) fail(409, 'HEAD принятой зависимости изменился перед созданием дерева');
     if (!isolatedDependency && base && await parentBaseline(ws.path, gitCfg().excludeFromCommit) !== base) fail(409, 'HEAD изменился после допуска плана; нужен пересмотр базы');
+    let baseRef = '';
     if (base && !source && task && !task.targetsAuto && !plan.nodes.some(n => n.kind === 'integration' && n.dependencies.includes(node.id))) {
       const targets = await verifiedTargets(task, ws.id, ws.path);
-      if (targets.length) base = await git.resolveCommit(ws.path, 'refs/heads/' + targets[0]);
+      if (targets.length) {
+        baseRef = 'refs/heads/' + targets[0];
+        base = await git.resolveCommit(ws.path, baseRef);
+      }
     }
     const previousWriter = task?.assigneeSessionId && sessions.find(task.assigneeSessionId);
     // Removing a chat releases the assignee but keeps the task, branch and
@@ -1426,7 +1445,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       store.commitDb();
     }
     const session = await startWorker(task, {
-      spec, workspaceId: ws.id, base, ...(rework ? { retryOf: retained ? previousWriter.id : former.sessionId } : {}), ...(rework && base && task.branch ? {
+      spec, workspaceId: ws.id, base, baseRef, ...(rework ? { retryOf: retained ? previousWriter.id : former.sessionId } : {}), ...(rework && base && task.branch ? {
         branch: await git.uniqueBranch(ws.path, git.sanitizeBranch(task.branch + '-r' + node.attemptRevision)),
       } : {}), nativeStart: nativeWork(owner) && node.access === 'write', worktree: cwd ? 'current' : 'new-top-level', cwd, plan: { ...scope, baseline: start },
       agent: node.agent ?? owner.agent, agentProfile: node.profile,
@@ -1555,6 +1574,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (owner) sessions.update(owner.id, { orchestrationPlan: planView(plan, true) });
     try {
       await git.addDetachedWorktree(ws.path, { cwd, base });
+      markWorktree(cwd, { checkoutOrigin: { ref: '', commit: base }, createdFrom: undefined });
       node.integration.created = true;
       store.commitDb();
       if (await parentBaseline(cwd) !== base) fail(409, 'Интеграционное дерево не соответствует чистой базе');
@@ -2275,7 +2295,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       cwd = wt.path;
       branch = wt.branch;
       madeWorktree = created;
-      if (created) markWorktree(cwd, { ...madeBy(caller), label: tasks.key(callerTask) });
+      if (created) markWorktree(cwd, { ...madeBy(caller), checkoutOrigin: wt.createdFrom, createdFrom: undefined, label: tasks.key(callerTask) });
       const linked = callerTask.worktrees || [];
       if (!linked.some((w) => samePath(w.path, cwd))) {
         tasks.update(callerTask.id, { worktrees: [...linked, { workspaceId: other.id, path: cwd, branch }], ...(callerTask.branch ? {} : { branch }) }, 'harness');
@@ -2287,7 +2307,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const wt = await serializePlacement(base, async () => git.addWorktree(base, { branch: await git.uniqueBranch(base, wantBranch), start, worktreeRoot: config.worktreeRoot, dirName: name }));
       cwd = wt.path;
       branch = wt.branch;
-      markWorktree(cwd, { ...madeBy(caller), ...(name ? { label: name } : {}), parentWorktree: caller.worktreePath || caller.cwd });
+      madeWorktree = !!wt.createdFrom;
+      if (madeWorktree) markWorktree(cwd, { ...madeBy(caller), checkoutOrigin: wt.createdFrom, createdFrom: undefined, ...(name ? { label: name } : {}), parentWorktree: caller.worktreePath || caller.cwd });
     }
     let s = null;
     let writerRoot;
@@ -2551,10 +2572,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const ws = findWs(actor.workspaceId);
     const shared = actor.atRoot && sessions.rootShellAllowed?.(actor);
     const root = actor.atRoot ? (shared ? actor.cwd : null) : actor.worktreePath || actor.cwd;
-    const selected = actor.workRoute?.workspaceIds ?? [];
-    const readableProjects = shared && db.workspaces.filter(w => isWorkProject(w) && insidePath(root, w.path) &&
-      !samePath(root, w.path) && (!selected.length || selected.includes(w.id)) &&
-      db.prefs?.agentAccessByWorkspace?.[w.id]?.trusted !== false).map(w => w.path);
+    const readableProjects = shared && readableRootProjects(actor).map(w => w.path);
     const assignee = actor.taskId && tasks.find(actor.taskId)?.assigneeSessionId === actor.id;
     const plain = isPlainProject(ws) && root && samePath(ws.path, root) && actor.writerRoot === wtKey(root) &&
       actor.plainRootId && (node ? node.plainBaseline?.rootId === actor.plainRootId : assignee);
@@ -4410,25 +4428,63 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_procedure',
-      description: 'Select one installed OpenSpec procedure from inspect_context(include_procedures:true) for the current tree. Supply the exact change ID. Sync/archive also require source_message_id and explicit user authority. Delivery is not execution or verification.',
+      description: 'Select an installed OpenSpec procedure from inspect_context(include_procedures:true). Supply the exact change ID. Shared-folder verify can locate a unique change in readable projects. Follow the returned cwd for OpenSpec only and check the actual implementation trees separately. Sync/archive require source_message_id and explicit user authority. Delivery is not execution or verification.',
       inputSchema: obj({ stage: str('exact catalog stage'), kind: str('catalog kind', { enum: ['command', 'skill'] }),
-        name: str('exact catalog name'), change: str('OpenSpec change ID in this tree'),
+        name: str('exact catalog name'), change: str('exact OpenSpec change ID'),
+        workspace_id: str('Shared-folder verify only. Exact ID from workspace_list of the project containing the change, required for duplicate IDs.'),
         source_message_id: str('current genuine user request from procedures.sourceMessageId'),
         delivery: str('inline if the native invocation is unavailable', { enum: ['inline'] }) }, ['stage', 'kind', 'name']),
       run: (args, caller) => procedures.select(caller, args),
     },
     {
       name: 'workflow_skill',
-      description: 'Load an installed method for this stage. In ordinary chats select its exact name from inspect_context(skill_query) and explain the reason. Use invocation when supplied, or read text and request nextOffset with the same digest until null. Use delivery=inline if the native skill is unavailable. The assigned OpenSpec verifier can read its exact procedure here.',
+      description: 'Load an installed method for this stage. In ordinary chats select its exact name from inspect_context(skill_query) and explain the reason. Use invocation when supplied. For each next page use nextAction, passing offset equal to the returned nextOffset with the same phase, name and digest. Stop when nextOffset is null. Use delivery=inline if the native skill is unavailable. The assigned OpenSpec verifier can read its exact procedure here.',
       inputSchema: obj({ phase: str('requirements, implementation, review, completion or profile for a startup method'), name: str('method skill name'),
         reason: str('For an exact installed skill outside recommendations: explain how it helps with this task stage.', { maxLength: 360 }),
-        offset: { type: 'integer', minimum: 0 }, digest: str('digest returned with the previous part'),
+        offset: { type: 'integer', minimum: 0, description: 'Byte offset, equal to nextOffset from the previous page' },
+        nextOffset: { type: 'integer', minimum: 0, description: 'Compatibility alias for offset' },
+        digest: str('digest returned with the previous part'),
         delivery: { type: 'string', enum: ['inline'] } }, ['phase', 'name']),
-      run: (args, caller) => caller?.workflowVerifier?.target
-        ? fail(409, 'Для этой цели назначена проверка наблюдениями')
-        : caller?.workflowVerifier
-        ? native.verifierMethod(sessions.get(caller.workflowVerifier.owner), { ...args, id: caller.workflowVerifier.id }, caller)
-        : native.skill(caller, args),
+      cursors: new WeakMap(),
+      run(args, caller) {
+        if (caller?.workflowVerifier?.target) fail(409, 'Для этой цели назначена проверка наблюдениями');
+        const { nextOffset, ...request } = args;
+        if (nextOffset !== undefined && request.offset !== undefined && nextOffset !== request.offset) {
+          fail(400, 'offset и nextOffset расходятся. Передайте offset, равный nextOffset из предыдущего ответа.');
+        }
+        request.offset ??= nextOffset;
+        const attempt = sessions.mcpAttempt(caller?.id)?.id;
+        const scope = attempt && JSON.stringify([attempt, caller.turnCount, caller.providerAliases?.at(-1)?.retiredAt,
+          caller.plan?.attemptId, caller.workflowVerifier?.id]);
+        let receipt = scope && this.cursors.get(caller);
+        if (scope && receipt?.scope !== scope) {
+          receipt = { scope, pages: new Map() };
+          this.cursors.set(caller, receipt);
+        }
+        const key = name => JSON.stringify([request.phase, name]);
+        if (request.offset > 0 && request.digest === undefined) {
+          const previous = receipt?.pages.get(key(request.name));
+          if (previous?.offset !== request.offset) {
+            fail(400, 'Для продолжения скопируйте вызов workflow_skill из nextAction или промпта. Передайте те же phase, name и digest, а значение nextOffset — в поле offset. Сохраните delivery="inline", если оно указано.');
+          }
+          request.digest = previous.digest;
+        }
+        const result = caller?.workflowVerifier
+          ? native.verifierMethod(sessions.get(caller.workflowVerifier.owner), { ...request, id: caller.workflowVerifier.id }, caller)
+          : native.skill(caller, request);
+        if (result.available !== true || !result.text || typeof result.digest !== 'string') return result;
+        const pageKey = key(result.name);
+        if (result.nextOffset === null) receipt?.pages.delete(pageKey);
+        if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= result.offset) return result;
+        const continuation = { phase: request.phase, name: result.name, offset: result.nextOffset, digest: result.digest,
+          ...(request.phase !== 'profile' || request.delivery === 'inline' ? { delivery: 'inline' } : {}) };
+        if (receipt) {
+          receipt.pages.delete(pageKey);
+          receipt.pages.set(pageKey, { offset: continuation.offset, digest: continuation.digest });
+          if (receipt.pages.size > 48) receipt.pages.delete(receipt.pages.keys().next().value);
+        }
+        return { ...result, nextAction: 'Вызови workflow_skill(' + JSON.stringify(continuation) + ').' };
+      },
     },
     {
       name: 'workflow_begin_verify',

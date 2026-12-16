@@ -44,7 +44,7 @@ import { acpProviderId, createAcp } from './acp.js';
 import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, holdsAcpReceipt } from './delivery.js';
-import { acpFailureDisposition, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, redactHistory } from './acp-recovery.js';
+import { acpFailureDisposition, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
 import { addTokenUsage, turnTokenUsage } from './token-usage.js';
 import { ASSESS, capabilityHint, SKILLS, teamPlanGuide } from './agent-instructions.js';
@@ -292,6 +292,8 @@ const brief = (input) => {
 export function createSessions({ config, store, bus, getUrl, catalog = null, crashed = false, issueAgentToken }) {
   const db = store.db;
   const rt = new Map(); // sid -> runtime state (not persisted)
+  const admissionEpoch = newId('admission', 12);
+  let admissionRevision = 0;
   const contextProbes = new Map();
   let backgroundUpdates = 0;
   async function trackBackgroundUpdate(operation) {
@@ -577,6 +579,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function addMessage(s, fields) {
+    if (fields.kind === 'user' || fields.kind === 'question') runtime(s.id).admissionRevision = ++admissionRevision;
     const msg = { id: newId('m', 5), sessionId: s.id, at: Date.now(), kind: 'system', text: '', from: null, tool: null, turn: runtime(s.id).turn, ...fields };
     if (msg.kind === 'question' && msg.question && !msg.question.originSessionId) {
       if (!msg.question.optional && !msg.question.deferredUser) msg.questionDeadlineAt = questionDeadline(msg);
@@ -768,6 +771,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return { source, receipt };
   }
 
+  function steerAdmissionVersion(s) {
+    const r = rt.get(s.id);
+    if (s.kind !== 'chat' || !s.turnCount || !['idle', 'done'].includes(s.status) ||
+        s.virtual || s.archived || s.parentId || s.plan || s.orchestrationPlan || s.workflow ||
+        s.taskId || s.routingId || s.workRoute || s.releaseIntake || s.releaseProposal ||
+        s.peerChoice || s.continuedTo || s.continuityRootId || s.turnClosing || s.stopping || s.waitingFor ||
+        s.openQuestionCount || s.pendingQuestion || s.interrupted || s.acpRecovery ||
+        s.startBlocked || s.queue?.length || s.queued || s.origin === 'cli' || s.startRetryAt ||
+        r?.running || r?.continuing || r?.stopRequested || r?.cutAt || admission.waiting(s.id) ||
+        admission.isPaused() || userInputRestriction(s)) {
+      if (r?.admissionVersionIssued) {
+        r.admissionVersionIssued = false;
+        r.admissionRevision = ++admissionRevision;
+      }
+      return undefined;
+    }
+    runtime(s.id).admissionVersionIssued = true;
+    return [admissionEpoch, s.id, s.turnCount, s.lastActivityAt ?? 0, r?.admissionRevision ?? 0].join(':');
+  }
+
   function sessionView(s, batch) {
     if (s.kind !== 'chat' || s.virtual) return s;
     const r = rt.get(s.id);
@@ -787,7 +810,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const preparing = db.acpInFlight?.[s.id];
     const cancellable = preparing?.stage === 'preparing' && !s.stopping && preparing.turn === rt.get(s.id)?.turn
       ? preparing.items.filter(item => item.clientMessageId && !deliveryCancelled(s.id, item)).map(item => item.clientMessageId) : [];
-    return { ...s, ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
+    return { ...s, steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
       ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
       ...(s.acpRecovery && s.launcherId === 'gigacode' && gigaContextTooLarge(s.acpRecovery.detail) &&
         { acpRecovery: { ...s.acpRecovery, contextTooLarge: true } }),
@@ -1940,6 +1963,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       }
       case 'plan': { // ACP plan updates: one message per turn, kept current
+        if (r.flags.recoveryOnly) break;
         if (!notePlan(s, ev.entries)) break;
         const text = 'План:\n' + (s.planProgress?.steps ?? []).map(step =>
           (step.status === 'completed' ? '✓ ' : step.status === 'in_progress' ? '… ' : step.status === 'cancelled' ? '× ' : '· ') + step.text).join('\n');
@@ -3310,7 +3334,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // Only a completed turn can receive a reminder. Another one requires
   // confirmed, strictly decreasing work in the same revision.
   function planCheck(s, { res, status, stopped, reviving, tools, r }) {
-    if (isPeerQuestion(r.lastItems?.[0])) return false;
+    // A read-only recovery has its own completion receipt. It cannot
+    // continue a previous plan or request a worker report on its behalf.
+    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly) || isPeerQuestion(r.lastItems?.[0])) return false;
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
         s.ephemeral || s.workflowVerifier || s.sddParticipant || s.targetRepair || s.role === 'reviewer' || s.investigationOnly ||
@@ -3752,6 +3778,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       else delete records[key];
       fail(503, 'Отмена пока не сохранена. Проверьте сообщение и повторите отмену.');
     }
+    r.admissionRevision = ++admissionRevision;
     if (isPeerQuestion(previousQueue[index])) hooks.peerCancelled?.(id);
     if (preparing) {
       r.cancelPrepared = true;
@@ -3896,6 +3923,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
     const r = runtime(s.id);
+    const inspected = r.retryItems?.[0]?.resumeAfterInspection;
+    if (inspected && (s.queue.length || !canKeepWorking(s, r, inspected))) r.retryItems = null;
+    if (r.retryItems?.[0]?.backgroundInspection && !acpInspectionAllowed(s, r)) {
+      s.acpRecovery = { ...s.acpRecovery, state: 'exhausted' };
+      r.retryItems = null;
+      r.recoveringAcp = false;
+      store.flush();
+      emit(s);
+      return;
+    }
     const continuation = r.retryItems?.[0]?.afterRefusal;
     if (continuation && (s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
         continuation.sessionId !== s.externalSessionId || s.investigationOnly || admission.isPaused())) r.retryItems = null;
@@ -4266,8 +4303,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         prompt = '[harness] Предыдущий ход сверки завершён. Для текущей работы проверь фактический набор разрешённых инструментов. Не повторяй выполненные операции и запросы с неизвестным результатом.\n\n' + prompt;
       }
       if (r.recoveringAcp) {
-        const summary = s.acpRecovery.idleTimeout
-          ? 'Прочитай исходную цель и все уточнения в read_chat_history(scope="requirements"), сверку хода — в read_chat_history(scope="all"). Продолжи только ту часть работы, которую можно достоверно закончить чтением. Не считай неизвестный исход подтверждённым.'
+        const summary = s.acpRecovery.idleTimeout || s.acpRecovery.backgroundInspection
+          ? 'Цель, ответы, план и отметки инструментов переданы отдельным блоком истории. Опирайся на них и факты из файлов. Если доступен read_chat_history(scope="requirements"), используй его только для недостающих сведений. Не меняй файлы и не считай неизвестный исход подтверждённым.'
           : acpRecoveryContext(store.messages(s.id), s.acpRecovery.turn, s.parentId);
         const tree = await inspectContinuationTree(s.cwd);
         s.acpRecoveryCheckpoint = { ...s.acpRecoveryCheckpoint, turn: s.acpRecovery.turn, tree };
@@ -4663,7 +4700,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
                 r.cur.assistant = r.cur.thought = null;
                 s.context = null;
                 s.compressedAtHighUsage = false;
-                addMessage(s, { kind: 'system', text: 'Повторы сжатия не помогли. Продолжаю в новом контексте этого чата со сверки сохранённых результатов.' });
+                addMessage(s, { kind: 'system', recoveryInfo: { status: 'completed', cause: 'compression', continued: true, confirmationRequired: false },
+                  text: 'Повторы сжатия не помогли. Продолжаю в новом контексте этого чата со сверки сохранённых результатов.' });
               } else {
                 const state = r.compressing ? 'running' : r.stopRequested ? 'stopped' : 'failed';
                 s.compression = { ...s.compression, state, freshContext: r.compressing };
@@ -4698,6 +4736,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           expectedReload: s.acpEvicted?.sessionId === s.externalSessionId ? s.acpEvicted : undefined,
           providerKey: r.connection.key,
           externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || recoveryReadOnly || !!r.recoveringAcp,
+          inspectOnDisconnect: config.recovery?.autoResume && !r.recoveringAcp,
+          recoveryReference: r.recoveringAcp || retry?.[0]?.resumeAfterInspection
+            ? recoveryReference(store.messages(s.id), s.acpRecovery?.turn ?? retry[0].resumeAfterInspection.turn, s,
+              retry?.[0]?.resumeAfterInspection && s.lastRecovery?.turn) : undefined,
           policy: JSON.stringify([turnSession.approvalMode || agentCfg.approvalMode, turnSession.allowedTools, turnSession.grantsOnce, turnSession.includeDirs, !!r.recoveringAcp]),
           onEvent, startup,
           observeModels: catalog && (source => catalog.observe(s.agent, source)),
@@ -4711,6 +4753,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             if (!r.running) publishSession(s);
           } } : {}),
           beforePrompt: (providerId) => {
+            if (retry?.[0]?.backgroundInspection && !acpInspectionAllowed(s, r)) {
+              throw new Error('Состояние чата изменилось до сверки ACP');
+            }
             if (compressionTarget && providerId !== compressionTarget) throw new Error('Исходный контекст недоступен для сжатия');
             if (nativeContinuation && providerId !== nativeContinuation.afterNativeStep) {
               delete nativeContinuation.afterNativeStep;
@@ -4735,7 +4780,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             if (attempt.items.some(item => item.clientMessageId)) publishSession(s);
           },
           // its CLI session would not load: the new one gets the harness's rules and what this chat was about
-          recap: r.compressing || (r.recoveringAcp && s.acpRecovery.idleTimeout) ? undefined
+          recap: r.compressing || retry?.[0]?.resumeAfterInspection || (r.recoveringAcp && (s.acpRecovery.idleTimeout || s.acpRecovery.backgroundInspection)) ? undefined
             : () => [hooks.preamble(s), recapText(store.messages(s.id), r.turn)].filter(Boolean).join('\n\n'),
         });
       } else {
@@ -5002,23 +5047,35 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       finishTurn(s, res);
       return;
     }
-    if (find(s.id) && (acpRecoveryReason(res) || r.recoveringAcp)) {
-      if (acpRecoveryReason(res) || !acpRecoveryVerified(res) || sandboxFailure || r.stopRequested) {
-        failAcpRecovery(s, r, res, { idleTimeout });
+    const interruptedPrompt = isAcp && !closed && !idleTimeout && !sandboxFailure && !r.stopRequested &&
+      !s.stopping && !r.compressing && !r.recoveringAcp && !peerQuestion && state === 'unknown_delivery' &&
+      res.sessionId === s.externalSessionId && (acpTransportInterrupted(res) ||
+        res.compressionInspection && res.compressionFailure && res.promptSent && !res.stopped && !res.cancelUnsettled &&
+        !res.permissionRejected && !res.workspaceDenied && !res.credentials && !res.detached);
+    if (find(s.id) && (interruptedPrompt || acpRecoveryReason(res) || r.recoveringAcp)) {
+      if (interruptedPrompt || acpRecoveryReason(res) || !acpRecoveryVerified(res) || sandboxFailure || r.stopRequested) {
+        failAcpRecovery(s, r, res, { idleTimeout, interruptedPrompt });
         return;
       }
       r.recoveringAcp = false;
-      const { attemptId, reason, at } = s.acpRecovery;
-      // The ACP idle timeout marks a sent prompt as potentially effectful.
-      // A completed read-only inspection has no authority to clear that hold.
-      const needsIdleConfirmation = s.acpRecovery.idleTimeout;
+      const { attemptId, reason, at, turn: interruptedTurn } = s.acpRecovery;
+      const cause = s.acpRecovery.idleTimeout ? 'idle' : s.acpRecovery.contextTooLarge ? 'compression' : 'connection';
+      const resume = { attemptId, turn: interruptedTurn, providerId: s.externalSessionId };
+      const continued = !!(s.acpRecovery.backgroundInspection && s.acpRecovery.settledCalls &&
+        !s.queue.length && !closed && acpInspectionAllowed(s, r) && !r.cur?.unsettledStep &&
+        !asksForDecision(store.messages(s.id).findLast(m => m.turn === r.turn && m.kind === 'assistant')?.text));
+      const needsConfirmation = !!(s.acpRecovery.idleTimeout || s.acpRecovery.holdForReconciliation) && !continued;
       s.lastRecovery = { attemptId, reason, turn: r.turn, startedAt: at, verifiedAt: Date.now(), providerId: s.externalSessionId };
-      if (needsIdleConfirmation) {
+      if (needsConfirmation) {
         s.startBlocked = 'reconciliation';
-        addMessage(s, { kind: 'system', text: 'Сверка ACP завершена. Проверьте исход незавершённых действий и подтвердите продолжение. Очередь сохранена.' });
       } else {
         detachRetiredReceipts(s, db.deliveryBySession?.[s.id], store.messages(s.id));
       }
+      addMessage(s, { kind: 'system', recoveryInfo: { status: 'completed', cause, continued, confirmationRequired: needsConfirmation },
+        text: needsConfirmation ? 'Сверка ACP завершена. Проверьте исход незавершённых действий и подтвердите продолжение. Очередь сохранена.'
+          : continued ? 'Контекст восстановлен. Продолжаю работу.' : 'Сверка завершена. Контекст восстановлен.' });
+      if (continued) r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(), resumeAfterInspection: resume,
+        text: '[harness] Продолжение после сверки в том же чате. Проверь план, результат сверки и сохранённые файлы. Сохрани ограничения пользователя. Продолжи с первого подтверждённо незавершённого шага. Не повторяй выполненные операции. При неясном результате записи сначала проверь его. Если задача уже выполнена, сообщи итог.' }];
       if (s.lastCompression?.turn === s.acpRecovery.turn && s.compression?.turn === s.acpRecovery.turn && s.compression.state === 'failed') {
         s.compression = null;
       }
@@ -5442,7 +5499,61 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     s.externalSessionId = null;
   }
 
-  function beginAcpRecovery(s, { automatic = false, expectedAttemptId, liveIdleRecovery } = {}) {
+  function acpInspectionWorkIdle(s) {
+    return acpIdleWorkScope(s, db.orchestrationPlans?.[s.orchestrationPlan?.id ?? s.workRoute?.planId] ??
+      s.orchestrationPlan, db.nativeWorkflows?.[s.id]) &&
+      !api.children(s.id).some(child => !child.archived && (child.status === 'running' || child.turnClosing || child.queued));
+  }
+
+  function acpInspectionAllowed(s, r) {
+    if (!config.recovery?.autoResume || admission.isPaused() || s.stopping || s.status === 'stopped' ||
+        s.startBlocked || s.startRetryAt > Date.now() || s.startRetryNotBefore > Date.now() ||
+        s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.archived || s.continuityRootId ||
+        s.interrupted || s.bgShells?.length || liveBackgrounds(s.id).length || recoveringPlanChats.has(s.id) ||
+        !acpInspectionWorkIdle(s) || s.system || s.taskId || s.workRoute?.taskId || s.readOnly || s.investigationOnly || s.workflow ||
+        s.role === 'reviewer' || s.role === 'worker' || s.modelBlocked || s.sandboxBlocked || s.continuedTo ||
+        s.pendingContinuityIds?.length || s.reconciliation || s.deferredQuestionCount || s.shellWakes?.length ||
+        r.bgHosts?.size || r.selfTurn || s.turnClosing || s.workerMcpRequest || externalCli(s) || providerReserved(s) ||
+        worktreeReserved(s) || db.steerInFlight?.[s.id]) return false;
+    if (api.children(s.id).some(child => !child.archived && (child.stopping || child.pid || child.acpRecovery ||
+        child.interrupted || child.workerLiveness?.state === 'unverifiable' || child.bgShells?.length ||
+        runtime(child.id).running || runtime(child.id).bgHosts?.size))) return false;
+    try { return !pendingMutations(config).some(receipt => receipt.active); }
+    catch { return false; }
+  }
+
+  function canKeepWorking(s, r, source) {
+    return s.lastRecovery?.attemptId === source.attemptId && s.lastRecovery.turn === s.turnCount &&
+      source.providerId && source.providerId === s.externalSessionId && !s.acpRecovery && acpInspectionAllowed(s, r);
+  }
+
+  function settledForContinuation(s, r, res) {
+    if (!res.closedReadCount || r.cur?.unsettledStep || r.cur?.refusal || failedMutation(r.cur) ||
+        s.queue.length || r.stopRequested || r.flags.reported || r.flags.communicated) return false;
+    const rows = store.messages(s.id).filter(m => m.kind === 'tool' && m.turn === r.turn);
+    return rows.length === res.closedReadCount && rows.every(({ tool }) => {
+      if (!tool || tool.stillRunning || tool.bgShell || tool.subSessionId || tool.mcpIdentityConflict ||
+          tool.exitCode || mutationTool(tool)) return false;
+      // Only a failed read without a write channel has a known effect.
+      if (tool.status === 'error') return /^(?:mcp__harness__|harness\.)(?:inspect_context|workflow_skill|read_chat_history|whoami|question_list)$/.test(tool.name);
+      return tool.status === 'ok';
+    });
+  }
+
+  function unconfirmedUserDelivery(s, item) {
+    if (item.cut || item.recoveryReadOnly || item.liveAnswer || item.inBandTurn) return false;
+    if (!item.answerTo) return !!item.clientMessageId &&
+      db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)]?.state === 'unknown_delivery';
+    // Answers from the question card have a receipt on the original
+    // question instead of a clientMessageId on the submitted item.
+    const history = store.messages(s.id);
+    const q = history.find(m => m.id === item.answerTo && m.kind === 'question')?.question;
+    return q?.answered && q.answeredBy === 'user' && !q.originSessionId && !q.resolved &&
+      q.answerDelivery === 'unknown_delivery' && history.some(m => m.turn === s.turnCount &&
+        m.kind === 'user' && m.from === 'user' && m.queueId === item.id && m.answerTo === item.answerTo);
+  }
+
+  function beginAcpRecovery(s, { automatic = false, expectedAttemptId, liveRecovery } = {}) {
     const r = runtime(s.id);
     const previous = s.acpRecovery;
     // The attempt is already durable while admission is paused or waiting
@@ -5459,22 +5570,26 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fail(409, 'Дождитесь окончания хода и фоновых операций');
     }
     if (sessionTransport(s) !== 'acp') fail(409, 'Для восстановления нужен запуск в режиме ACP');
-    const idleInspection = liveIdleRecovery === previous && previous.idleTimeout === true && previous.reason === 'unknown_delivery' &&
+    const liveInspection = liveRecovery === previous &&
+      previous.reason === 'unknown_delivery' &&
       previous.state === 'required' && !previous.attemptId && config.recovery?.autoResume &&
       !s.startBlocked && !s.waitingFor && !s.openQuestionCount && !s.pendingQuestion && !admission.isPaused() &&
-      acpIdleWorkScope(s, db.orchestrationPlans?.[s.orchestrationPlan?.id ?? s.workRoute?.planId] ??
-        s.orchestrationPlan, db.nativeWorkflows?.[s.id]) &&
-      !api.children(s.id).some(child => !child.archived && (child.status === 'running' || child.turnClosing || child.queued)) &&
-      r.lastItems?.length && r.lastItems.every(item => item.from === 'user' && !item.answerTo && !item.agentMessage &&
+      acpInspectionWorkIdle(s) &&
+      r.lastItems?.length && r.lastItems.every(item => item.from === 'user' && !item.agentMessage &&
         !item.text.trimStart().startsWith('/')) &&
       !s.queue.some(item => item.recoveryReadOnly);
+    const idleInspection = liveInspection && previous.idleTimeout && r.lastItems.every(item => !item.answerTo);
+    const backgroundInspection = liveInspection && !previous.idleTimeout && acpInspectionAllowed(s, r) &&
+      r.lastItems.every(item => unconfirmedUserDelivery(s, item));
     const resumePreparing = previous.state === 'required' && previous.resumePreparing && preparingAcpRecovery(previous);
     const ordinaryInspection = !previous.idleTimeout && previous.state === 'required' &&
       previous.reason === 'session_terminated' && !previous.attemptId;
     if (automatic && (s.status === 'stopped' || s.stopping || previous.cancelled ||
-        !(idleInspection || ordinaryInspection || resumePreparing))) return null;
+        !(idleInspection || backgroundInspection || ordinaryInspection || resumePreparing))) return null;
     s.acpRecovery = {
       ...previous, state: 'running', stage: 'preparing', cancelled: false, resumePreparing: false,
+      backgroundInspection: !!backgroundInspection,
+      ...(backgroundInspection && { holdForReconciliation: true }),
       attemptId: resumePreparing ? previous.attemptId : newId('acpr', 8),
     };
     try {
@@ -5485,14 +5600,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fail(503, 'Не удалось сохранить попытку восстановления');
     }
     r.recoveringAcp = true;
-    r.retryItems = [{ id: newId('q'), from: 'harness', text: RECOVERY_PROMPT, at: Date.now() }];
+    r.retryItems = [{ id: newId('q'), from: 'harness', text: RECOVERY_PROMPT, at: Date.now(),
+      ...(backgroundInspection && { backgroundInspection: true }) }];
     startTurn(s);
     return { queued: false, attemptId: s.acpRecovery?.attemptId };
   }
 
-  function failAcpRecovery(s, r, res, { idleTimeout } = {}) {
+  function failAcpRecovery(s, r, res, { idleTimeout, interruptedPrompt } = {}) {
     const previous = s.acpRecovery;
-    const reason = acpRecoveryReason(res) || previous?.reason;
+    const reason = interruptedPrompt ? 'unknown_delivery' : acpRecoveryReason(res) || previous?.reason;
     const state = r.recoveringAcp ? 'exhausted' : 'required';
     r.recoveringAcp = false;
     r.retryItems = null;
@@ -5503,6 +5619,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     Object.assign(s, {
       acpRecovery: { ...previous, state, reason, at: Date.now(), turn: previous?.turn ?? r.turn,
         ...(idleTimeout && !previous && { idleTimeout: true }),
+        ...(interruptedPrompt && !previous && settledForContinuation(s, r, res) && { settledCalls: true }),
         ...(res.compressionFailure && { contextTooLarge: true }), detail: recoveryDiagnostic(res), cancelled: !!(previous?.cancelled || r.stopRequested && !r.cutAt) },
       externalSessionId: null, revive: null, startRetryAt: null, interrupted: null, context: null,
     });
@@ -5511,7 +5628,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const recovery = s.acpRecovery;
     if (config.recovery?.autoResume && state === 'required') queueMicrotask(() => {
       if (!closed && find(s.id) === s && s.acpRecovery === recovery) {
-        beginAcpRecovery(s, { automatic: true, ...(idleTimeout && { liveIdleRecovery: recovery }) });
+        beginAcpRecovery(s, { automatic: true, ...((idleTimeout || interruptedPrompt) && { liveRecovery: recovery }) });
       }
     });
   }
@@ -7001,6 +7118,7 @@ ${note.trim()}` : text });
     },
 
     userInputRestriction,
+    steerAdmissionVersion,
 
     recordUserRequest(sid, { text, reply, requestText, displayText, clientMessageId, deliveryMode = 'steer', routeKey, cut = false,
       replayOnly = false, stagePlanNote = false, planReceiptFields, commitPlanInput }) {
@@ -7169,6 +7287,7 @@ ${note.trim()}` : text });
           ? s.queue.findIndex((q) => !q.answerTo && !q.cut && !q.steer?.checkpoint &&
             (!priorityMessage(q) || beforeCompression.has(q.id))) : -1;
         s.queue.splice(boundary < 0 ? s.queue.length : Math.max(boundary, s.queue[0]?.recoveryReadOnly ? 1 : 0), 0, item);
+        r.admissionRevision = ++admissionRevision;
         if (questionWake) {
           (s.questionWakes ||= {})[questionWake] = true;
         }
@@ -7419,9 +7538,15 @@ ${note.trim()}` : text });
       if (s.virtual) fail(409, 'внутренний субагент останавливается вместе с родительским чатом');
       const r = runtime(sid);
       r.shutdownStop = shutdown && r.running;
-      if (r.retryItems?.[0]?.afterRefusal) r.retryItems = null;
+      r.admissionRevision = ++admissionRevision;
+      if (r.retryItems?.[0]?.afterRefusal || r.retryItems?.[0]?.resumeAfterInspection) r.retryItems = null;
       const queuedExecution = admission.cancel(sid);
       if (queuedExecution && !r.running) { s.status = 'stopped'; store.commitDb(); }
+      if (!r.running && r.retryItems?.[0]?.backgroundInspection) {
+        r.retryItems = null;
+        r.recoveringAcp = false;
+        s.acpRecovery = { ...s.acpRecovery, state: 'exhausted' };
+      }
       hooks.stopRequested?.(s, { shutdown });
       revokeMcpAttempt(s, r);
       r.resumeAfterStop = false;

@@ -107,7 +107,9 @@ test('compression details retain real failure reasons, count and status without 
   assert.equal(compressionDetail({ ...result, reason: 'exhausted', httpStatus: 503 }), 'Повторы исчерпаны · 2 из 2 · HTTP 503')
   assert.equal(compressionDetail({ ...result, attempts: 0, reason: 'interrupted' }), 'Повтор пропущен · требуется сверка')
   assert.equal(compressionDetail({ ...result, attempts: 0, reason: 'interrupted', blocker: 'pending_tool' }),
-    'Нет результата вызова инструмента · 0 из 2')
+    'Нет результата вызова инструмента')
+  assert.equal(compressionDetail({ ...result, attempts: 0, reason: 'interrupted', blocker: 'tool_failed', httpStatus: 503 }),
+    'Инструмент завершился с ошибкой. Нужно сверить результат · HTTP 503')
   assert.equal(compressionDetail({ ...result, attempts: 1, reason: 'interrupted', blocker: 'session_changed' }),
     'Сеанс изменился или остановлен · 1 из 2')
   assert.equal(compressionDetail({ ...result, freshContext: true }), 'Повторов сжатия: 2 · работа продолжена в новом контексте')

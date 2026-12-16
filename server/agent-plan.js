@@ -14,7 +14,8 @@ export function asksForDecision(text) {
   const end = String(text ?? '').slice(-4000)
     .replace(/^\s*(```|~~~)[^\n]*\n[\s\S]*?^\s*\1.*$/gm, '')
     .replace(/^\s*>.*$/gm, '').replace(/[*_`]/g, '');
-  const lines = end.split(/\n|[.!?]\s+/u).map(line => line.trim().replace(/^(?:\d+[.)]|[-•])\s+/, ''));
+  const lines = end.split(/\n|[.!?]\s+|\s[—–-]\s+(?=(?:жду|ожидаю|дождусь)\s)/iu)
+    .map(line => line.trim().replace(/^(?:\d+[.)]|[-•])\s+/, ''));
   return lines.some(line =>
     /^(?:жду|ожидаю|дождусь) (?:от (?:тебя|вас) |(?:вашего|твоего) )?(?:подтверждения|разрешения|решения|выбора)(?!\p{L})/iu.test(line) ||
     /^(?:жду|ожидаю) (?:вашего|твоего) ответа(?!\p{L})/iu.test(line) ||

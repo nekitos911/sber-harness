@@ -5,12 +5,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
+import { setTimeout as sleep } from 'node:timers/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
-import { desktopProfile, registerFolderPicker } from '../scripts/desktop-app.js';
+import { desktopProfile, registerFolderPicker, serve } from '../scripts/desktop-app.js';
 import { desktopLifecycle } from '../scripts/desktop-lifecycle.js';
 import { runtimeProof } from '../server/runtime-control.js';
 import { bundleScript, desktopEntry, infoPlist, makeShortcuts } from '../scripts/shortcut.js';
@@ -317,6 +318,43 @@ test('режим сна общий для окон, зависит от акти
   assert.match((await recovered.call('keep-awake')).warning, /недоступны/);
   await assert.rejects(recovered.call('keep-awake', 'always'), /прочитать настройки/);
   assert.equal(fs.readFileSync(prefs, 'utf8'), '{');
+});
+
+test('a reopened desktop accepts a slow authenticated health response from the running Runtime', async t => {
+  const dir = tmp('desktop-reopen-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'data');
+  const configFile = path.join(dir, 'config.json');
+  const token = 'desktop-reopen-fixture';
+  const runtime = { pid: process.pid, instanceId: 'running', url: 'http://127.0.0.1:49152', dataDir, ready: true };
+  fs.mkdirSync(dataDir);
+  fs.writeFileSync(configFile, JSON.stringify({ dataDir }));
+  fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify(runtime));
+  fs.writeFileSync(path.join(dataDir, 'token'), token);
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    const request = new URL(url);
+    assert.equal(request.origin, runtime.url);
+    assert.equal(request.pathname, '/api/health');
+    await sleep(1300, undefined, { signal });
+    return Response.json({ ...runtime, ok: true, proof: runtimeProof(token, request.searchParams.get('challenge'), runtime) });
+  });
+  const errors = [], loaded = [];
+  const app = Object.assign(new EventEmitter(), {
+    setName() {}, setAppUserModelId() {}, setPath() {}, requestSingleInstanceLock: () => true,
+    whenReady: async () => {}, quit() {},
+  });
+  class BrowserWindow extends EventEmitter {
+    static getAllWindows() { return []; }
+    webContents = Object.assign(new EventEmitter(), { ipc: { on() {}, handle() {} }, setWindowOpenHandler() {} });
+    async loadURL(url) { loaded.push(url); }
+    isMinimized() { return false; }
+    show() {}
+    focus() {}
+  }
+  await serve({ root: CODE_ROOT, env: { HARNESS_CONFIG: configFile, HARNESS_ELECTRON_PROFILE: path.join(dir, 'profile') },
+    electron: { app, BrowserWindow, dialog: { showErrorBox: (_, detail) => errors.push(detail) } } });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(loaded, [runtime.url]);
 });
 
 // Keep the Electron main process open while the server behind its renderer is replaced.

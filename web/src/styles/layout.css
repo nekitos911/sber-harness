@@ -318,7 +318,10 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 
 .tree-wt:has(> .tree-wt-target[aria-current="page"]) { background: var(--deck-3); }
 .tree-wt .label { color: var(--ink); font-weight: 400; }
-.wt-origin { flex: 0 1 auto; max-width: 62%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--ink-3); }
+.tree-wt[data-subtitle] { height: auto; min-height: var(--tree-row-height); }
+.wt-text { flex: 1; min-width: 0; }
+.wt-text > .label, .wt-origin { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wt-origin { font-family: inherit; font-size: var(--fs-sm); color: var(--ink-3); }
 .wt-badges { display: inline-flex; gap: 6px; flex-shrink: 0; }
 .wt-stat { display: inline-flex; align-items: center; gap: 1px; font-size: var(--fs-xs); color: color-mix(in srgb, var(--lamp-run) 70%, var(--ink-3)); }
 .sidebar-count { flex: none; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -466,9 +469,9 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .wt-mark { display: inline-grid; place-items: center; width: 14px; height: 14px; flex-shrink: 0; color: var(--ink-3); }
 .wt-mark svg { width: 13px; height: 13px; }
 /* «working»: a thin arc turning smoothly over a faint track (worktree mark, nav counter) — not a blinking blob */
-.run-ring { display: inline-block; width: 10px; height: 10px; flex: none; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--lamp-run) 22%, transparent); border-top-color: var(--lamp-run); animation: spin 0.9s linear infinite; }
+.run-ring { display: inline-block; width: 10px; height: 10px; flex: none; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--lamp-run) 22%, transparent); border-top-color: var(--lamp-run); animation: activity-spin 0.9s linear infinite; }
 /* the chat's own icon (LoaderCircle, an open arc): the same smooth turn and a track behind it */
-.tree-row .st[data-s="running"] { animation: spin 0.9s linear infinite; border-radius: 50%; background: radial-gradient(circle, transparent 4.3px, color-mix(in srgb, var(--lamp-run) 20%, transparent) 4.5px 5.9px, transparent 6.1px); }
+.tree-row .st[data-s="running"] { animation: activity-spin 0.9s linear infinite; border-radius: 50%; background: radial-gradient(circle, transparent 4.3px, color-mix(in srgb, var(--lamp-run) 20%, transparent) 4.5px 5.9px, transparent 6.1px); }
 
 .wt-maker { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--ink-3); }
 button.wt-maker { cursor: pointer; }
@@ -557,7 +560,7 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .nav-dots { display: inline-flex; gap: 8px; }
 .nav-dot { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .nav-dot::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-4); }
-.nav-dot[data-k="run"]::before { width: 9px; height: 9px; background: none; border: 1.5px solid color-mix(in srgb, var(--lamp-run) 22%, transparent); border-top-color: var(--lamp-run); animation: spin 0.9s linear infinite; }
+.nav-dot[data-k="run"]::before { width: 9px; height: 9px; background: none; border: 1.5px solid color-mix(in srgb, var(--lamp-run) 22%, transparent); border-top-color: var(--lamp-run); animation: activity-spin 0.9s linear infinite; }
 
 .nav-dot[data-k="wait"]::before { background: var(--lamp-ask); }
 .nav-dot.sidebar-count::before { content: none; }

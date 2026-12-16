@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ChevronRight, CircleAlert, GitPullRequest, LoaderCircle, RotateCcw } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, GitPullRequest, LoaderCircle, RotateCcw } from 'lucide-react'
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
@@ -24,6 +24,33 @@ interface Props {
   onRecoveryStart: () => void
 }
 
+export function recoveryInHistory(session: Session) {
+  const recovery = session.acpRecovery
+  return !!recovery && !session.continuedTo && session.startBlocked !== 'reconciliation' &&
+    (recovery.contextTooLarge === true || recovery.reason === 'compression_failed' ||
+      recovery.state === 'running' && (recovery.backgroundInspection ?? recovery.idleTimeout) === true)
+}
+
+export function RecoveryCompletion({ message }: { message: Message }) {
+  const info = message.recoveryInfo
+  if (info?.status !== 'completed') return null
+  const cause = info.cause && {
+    compression: 'Сжатие контекста прервалось.',
+    connection: 'Связь с GigaCode прервалась.',
+    idle: 'GigaCode перестал отвечать во время хода.',
+  }[info.cause]
+  return <div className="msg-wrap" data-mid={message.id}>
+    <details className="chat-review-strip chat-recovery-completion">
+      <summary className="chat-review-toggle"><Check aria-hidden />Контекст восстановлен<ChevronRight aria-hidden /></summary>
+      <div className="chat-review-details">
+        {cause && <p>{cause}</p>}
+        <p>{info.confirmationRequired ? 'Проверьте результат действий перед продолжением.'
+          : info.continued ? 'Агент продолжил с сохранённого состояния.' : 'Сессия восстановлена в этом чате.'}</p>
+      </div>
+    </details>
+  </div>
+}
+
 export function ChatFailure({ session, active, summary, errorMessage, reviveOn, reconnect, reset, onRecoveryStart }: Props) {
   const hook = errorMessage ? hookDiagnostic(errorMessage, session.launcherId) : null
   const technical = !hook && errorMessage ? errorDiagnostic(errorMessage, session.launcherId) : null
@@ -35,6 +62,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const retryAt = session.startRetryAt ?? session.revive?.due
   const retryIn = useCountdown(retryAt)
   const reviveLimit = useStore(state => state.settings?.session?.revive?.attempts)
+  const waitReason = useStore(state => state.executionBudget?.waitReasons?.[session.id])
   const providerDelay = useCountdown(session.startRetryNotBefore)
   const [log, setLog] = useState<string | null>(null)
   const [loadingLog, setLoadingLog] = useState(false)
@@ -48,8 +76,19 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const reconciliation = session.startBlocked === 'reconciliation'
   const checking = session.status === 'running' || session.turnClosing || session.executionQueued
   const inspectionQueued = session.queue?.some(q => q.recoveryReadOnly)
-  const working = recovery?.state === 'running'
+  const stoppedRecovery = !!recovery?.cancelled && !session.stopping
+  const working = recovery?.state === 'running' && !stoppedRecovery
   const exhausted = recovery?.state === 'exhausted'
+  const compression = recovery && session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
+    ? compressionDetail(session.lastCompression) : null
+  const workingTitle = session.stopping ? 'Останавливаем сверку'
+    : waitReason === 'memory' || session.acpConnection?.waitReason === 'memory' ? 'Сверка ждёт свободной памяти'
+      : waitReason || session.executionQueued || session.startWait || session.acpConnection?.waiting ? 'Сверка в очереди'
+        : session.waitingFor === 'auth' ? 'Для сверки нужен вход'
+          : session.waitingFor === 'permission' ? 'Сверка ждёт разрешения'
+            : session.waitingFor === 'answer' ? 'Сверка ждёт ответа'
+              : session.status !== 'running' || session.phase === 'starting' || recovery?.stage === 'preparing'
+                ? 'Подготовка сверки' : 'Идёт сверка хода'
   const queued = session.queued ?? 0
   const sandbox = session.sandboxBlocked && !recovery && !transferred
   const detail = recovery?.detail && !log?.includes(recovery.detail) ? recovery.detail : null
@@ -136,7 +175,41 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       </details>
     </section>
   }
-  const checkTurn = (recovery?.state === 'required' && recovery.reason === 'unknown_delivery' || exhausted) &&
+  if (recovery && recoveryInHistory(session)) {
+    const needsRetry = exhausted || stoppedRecovery
+    const detailsId = 'background-inspection-' + session.id
+    const status = working ? workingTitle : stoppedRecovery ? 'Сверка остановлена'
+      : exhausted ? 'Не удалось завершить сверку' : 'Сжатие контекста не завершилось'
+    return <section className="chat-review-strip chat-background-inspection" aria-label="Состояние сверки">
+      <div className="chat-review-row">
+        <span className="chat-inspection-status" role="status"><RotateCcw aria-hidden />{status}</span>
+        <div className="chat-inspection-actions">
+          <Button size="sm" variant="ghost" busy={busy} disabled={session.stopping} data-recovery-action
+            onClick={() => void run(working ? 'stop' : 'revive')}>
+            {working ? 'Остановить сверку' : needsRetry ? 'Повторить сверку' : 'Восстановить сессию'}
+          </Button>
+          <button type="button" className="chat-review-toggle chat-recovery-disclosure" aria-expanded={showReview}
+            aria-controls={detailsId} onClick={() => setShowReview(!showReview)}>Диагностика<ChevronRight aria-hidden /></button>
+        </div>
+      </div>
+      <div className="chat-review-details" id={detailsId} hidden={!showReview}>
+        <p>{needsRetry ? 'Результат не подтверждён. Сверьте изменения перед продолжением.'
+          : recovery.contextTooLarge || recovery.reason === 'compression_failed' ? 'Сжатие контекста не завершилось.'
+          : recovery.idleTimeout ? 'GigaCode перестал отвечать во время хода.' : 'Завершение хода не подтверждено.'}</p>
+        {compression && <p>{compression}</p>}
+        <p>Сверка проверяет выполненные действия без повторной отправки задания.</p>
+        {queued > 0 && <p>Сообщений в очереди: {queued}.</p>}
+        {!working && detail && <pre tabIndex={0}>{diagnosticText(detail)}</pre>}
+        {!working && <div className="row">
+          <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
+          {exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
+        </div>}
+      </div>
+      {unknownPr && <TurnPulls session={session} active={active} />}
+      {feedback && <span role="alert">{diagnosticText(feedback)}</span>}
+    </section>
+  }
+  const checkTurn = (recovery?.state === 'required' && recovery.reason === 'unknown_delivery' || exhausted || stoppedRecovery) &&
     !recovery.contextTooLarge && !checking && !interrupted
   if ((checkTurn || unknownPr && !recovery) && !reconciliation && !retryAt && !sandbox && !transferred && !hook) {
     const detailsId = 'action-check-' + session.id
@@ -145,17 +218,17 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       <div className="chat-review-row">
         <button type="button" className="chat-review-toggle" aria-expanded={showReview}
           aria-controls={detailsId} onClick={() => setShowReview(!showReview)}>
-          <Icon aria-hidden /><span>{exhausted ? 'Сверка прервалась' : checkTurn ? 'Ход прервался' : 'Нужно сверить PR'}
+          <Icon aria-hidden /><span>{stoppedRecovery ? 'Сверка остановлена' : exhausted ? 'Сверка прервалась' : checkTurn ? 'Ход прервался' : 'Нужно сверить PR'}
             {checkTurn && queued > 0 && ` · в очереди ${queued}`}</span><ChevronRight aria-hidden />
         </button>
         {checkTurn
           ? <Button size="sm" variant="ghost" busy={busy} onClick={() => void run('revive')}
-            tip="Проверить выполненные действия без повторной отправки задания">{exhausted ? 'Повторить сверку' : 'Сверить ход'}</Button>
+            tip="Проверить выполненные действия без повторной отправки задания">{exhausted || stoppedRecovery ? 'Повторить сверку' : 'Сверить ход'}</Button>
           : null}
       </div>
       <div className="chat-review-details" id={detailsId} hidden={!showReview}>
         {checkTurn ? <>
-          <p>{exhausted ? 'История сохранена. Проверьте изменения в Git и результат внешней операции. Затем можно повторить только сверку.'
+          <p>{exhausted || stoppedRecovery ? 'Результат не подтверждён. Проверьте изменения в Git и результат внешней операции. Затем можно повторить сверку.'
             : 'GigaCode не подтвердил завершение хода. Агент сверит рабочую папку в новой сессии, не повторяя исходное задание.'}</p>
           {session.openQuestionCount ? <p>Ответить на вопрос можно после сверки.</p> : null}
           {queued > 0 && <p>Сохранено сообщений в очереди: {queued}.</p>}
@@ -210,15 +283,13 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   }
   if (recovery) {
     const unconfirmed = recovery.reason === 'unknown_delivery'
-    const compression = session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
-      ? compressionDetail(session.lastCompression) : null
-    title = working ? 'Восстанавливаем чат' : exhausted ? 'Не удалось восстановить чат'
+    title = working ? workingTitle : stoppedRecovery ? 'Сверка остановлена' : exhausted ? 'Не удалось завершить сверку'
       : recovery.contextTooLarge ? 'GigaCode не смог сжать историю чата'
         : unconfirmed ? 'GigaCode не подтвердил завершение хода' : 'Сессия GigaCode прервалась'
     const history = queued > 0 ? `История сохранена. Сообщений в очереди: ${queued}.` : 'История чата сохранена.'
-    description = working ? 'Агент проверяет рабочую папку в новой сессии.'
-      : exhausted ? `${history} Проверьте файлы в Git и результат внешней операции. Затем повторите восстановление.`
-        : recovery.contextTooLarge ? `${history} Контекст превысил лимит модели. ${compression ? compression + '. ' : ''}Восстановите сессию в этом же чате. Агент получит краткую сводку и сверит результаты без повторного запуска задания.`
+    description = working ? 'Исходное задание повторно не отправляется.'
+      : exhausted || stoppedRecovery ? `${history} Результат не подтверждён. Проверьте изменения и при необходимости повторите сверку.`
+        : recovery.contextTooLarge ? `${history} ${compression ? compression + '. ' : ''}Восстановите сессию в этом чате, чтобы сверить результат без повторной отправки задания.`
           : unconfirmed ? `${history} Часть действий могла выполниться. При восстановлении агент сначала сверит результаты в этом чате без повторного запуска задания.`
             : `${history} GigaCode откроет новую сессию в этом же чате и проверит, что уже сделано.`
   }
@@ -271,8 +342,8 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       {sandbox ? <Button onClick={() => session.sandboxFailure === 'operation' ? showPanel('changes') : openScreen('settings')}>
         {session.sandboxFailure === 'operation' ? 'Проверить изменения' : 'Открыть настройки'}
       </Button> : transferred ? <Button variant="primary" onClick={() => openSession(transferred)}>Открыть продолжение</Button>
-        : working ? <Button busy={busy} onClick={() => void run('stop')}>Остановить проверку</Button>
-          : exhausted ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить восстановление</Button>
+        : working ? <Button busy={busy} disabled={session.stopping} onClick={() => void run('stop')}>Остановить проверку</Button>
+          : exhausted || stoppedRecovery ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить сверку</Button>
             : recovery ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Восстановить сессию</Button>
               : retryAt ? <>
                   {providerDelay <= 0 && <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить сейчас</Button>}
@@ -311,11 +382,12 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       <div className="chat-failure-actions">
         {!hideRawDiagnostics && <Button size="sm" busy={loadingLog} onClick={() => void loadLog()}>{log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}</Button>}
         {!transferred && !interrupted && !reconciliation && exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
-        {!transferred && recovery?.state === 'required' && <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>}
+        {!transferred && recovery && !working && <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !!retryAt && reviveOn && <Button size="sm" busy={busy} onClick={() => void run('revive')}>Повторить сейчас</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !retryAt && reconnect && <Button size="sm" onClick={reconnect}>Переподключить MCP</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !retryAt && <Button size="sm" tip={NEW_CLI_SESSION_TIP} onClick={reset}>Новая сессия CLI</Button>}
       </div>
+      {compression && (exhausted || stoppedRecovery) && <p>{compression}</p>}
       {!hideRawDiagnostics && (detail || log !== null) && <pre tabIndex={0} aria-label="Диагностика агента">
         {diagnosticText([detail, log].filter(Boolean).join('\n\n'))}
       </pre>}

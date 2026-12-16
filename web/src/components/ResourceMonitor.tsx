@@ -1,4 +1,5 @@
 import { memorySignalMaxAge, readMemorySignal, resourceHealth, type MemorySignal } from '../lib/statusHealth'
+import { readResourceSample } from '../lib/resourceRequest'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTerminal, TriangleAlert, X } from 'lucide-react'
 import { api, errorText } from '../api'
@@ -219,16 +220,13 @@ export function ResourceMonitor() {
     let timer: number
     async function read() {
       request = new AbortController()
-      const deadline = window.setTimeout(() => request.abort(), 6000)
       try {
-        const next = await api<RuntimeResources>('GET', '/runtime/resources', undefined, { signal: request.signal })
+        const next = await readResourceSample(request, signal => api<RuntimeResources>('GET', '/runtime/resources', undefined, { signal }))
         if (closed || getState().conn !== 'open') return
-        if (request.signal.aborted) { setFailed(true); return }
         const desktop = getState().desktop
         setSample({ data: next, desktop: desktop?.resourceMetrics ? null : undefined })
         const at = Date.now()
-        const signal = readMemorySignal(next, at)
-        if (signal) setMemory(signal)
+        setMemory(readMemorySignal(next, at))
         setMeasured(new Date(at).toLocaleTimeString('ru-RU'))
         setFailed(false)
         // The window's memory is outside the budget. A stalled IPC must neither
@@ -242,7 +240,6 @@ export function ResourceMonitor() {
       } catch {
         if (!closed) setFailed(true)
       } finally {
-        window.clearTimeout(deadline)
         if (!closed) timer = window.setTimeout(read, 4000)
       }
     }

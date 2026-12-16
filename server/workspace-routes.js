@@ -176,7 +176,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     const info = await worktreeGit(ws, wt, task?.targets?.[0], probe);
     const unavailable = wt.available === false || (probe && !info);
     const here = placed.filter(s => !s.archived);
-    const meta = orch.worktreeMeta(wt.path) || {};
+    const meta = orch.worktreeMeta(wt.path, true) || {};
     const generatedLabel = meta.label && placed.some(s => s.plan && s.worktreeName === meta.label &&
       meta.label === `plan-${s.plan.planId.slice(0, 6)}-${s.plan.nodeId}`) ? meta.label : undefined;
     const last = Math.max(0, unavailable ? 0 : gitTouchedAt(wt.path), info?.committedAt || 0, ...here.map((s) => s.lastActivityAt || 0));

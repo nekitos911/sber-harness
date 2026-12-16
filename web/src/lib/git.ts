@@ -76,9 +76,14 @@ export async function openRecordedFileDiff(cwd: string, path: string, refs: Reco
   openTab({ kind: 'recorded-diff', cwd: known ?? target?.cwd ?? cwd, path, refs })
 }
 
-async function load(cwd: string): Promise<GitInfo> {
+async function load(cwd: string, preview?: (info: GitInfo) => void): Promise<GitInfo> {
   try {
-    const raw = await api<GitStatus>('GET', `/git/status${qs({ cwd })}`)
+    let raw = await api<GitStatus & { statsId?: string }>('GET', `/git/status${qs({ cwd, progressive: preview ? 1 : undefined })}`)
+    const scanId = raw?.statsId
+    if (preview && scanId && Array.isArray(raw.files)) {
+      preview({ status: raw, files: [], error: null, scanId })
+      raw = await api<GitStatus>('GET', `/git/status${qs({ cwd, statsId: scanId })}`)
+    }
     const status: GitStatus = { branch: raw?.branch ?? null, upstream: raw?.upstream ?? null, ahead: raw?.ahead ?? 0, behind: raw?.behind ?? 0, files: Array.isArray(raw?.files) ? raw.files : [] }
     let files: DiffFile[] | null = []
     status.totals = raw?.totals
@@ -92,13 +97,13 @@ async function load(cwd: string): Promise<GitInfo> {
         return sum
       }, { added: 0, removed: 0 })
     }
-    return { status, error: null, files }
+    return { status, error: null, files, scanId }
   } catch (e) {
     return { status: null, error: errorText(e), files: null, accessBlocked: isSystemFailure(e) }
   }
 }
 
-/** Re-read git status + diff of a worktree; a request while one is running queues exactly one more. */
+/** Re-read Git status of a worktree; a request while one is running queues exactly one more. */
 export function refreshGit(cwd: string, manual = false) {
   const k = wtKey(cwd)
   if (!manual && getState().git[k]?.accessBlocked) return
@@ -113,7 +118,9 @@ export function refreshGit(cwd: string, manual = false) {
   const request = (async () => {
     do {
       again.delete(k)
-      const info = await load(cwd)
+      const info = await load(cwd, getState().git[k]?.status ? undefined : partial => {
+        if (!again.has(k)) setState(s => ({ git: { ...s.git, [k]: partial } }))
+      })
       setState((s) => ({ git: { ...s.git, [k]: info } }))
       if (info.accessBlocked) { again.delete(k); break }
     } while (again.has(k))
@@ -138,8 +145,13 @@ export function useGitWatch(cwd: string | null) {
     const navigationOnly = before?.cwd === cwd && before.sig === sig && before.loaded
     const fromTerminal = before?.tab?.startsWith('s:') && getState().sessions.some((s) => s.kind === 'terminal' && s.id === before.tab?.slice(2))
     // Files and diffs revalidate on activation. File saves refresh Git directly.
-    if (navigationOnly && !fromTerminal && (tab?.startsWith('d:') || tab?.startsWith('f:')) && getState().git[wtKey(cwd)]?.status) return
-    refreshGit(cwd)
+    const fromFile = before?.tab?.startsWith('d:') || before?.tab?.startsWith('f:')
+    const toFile = tab?.startsWith('d:') || tab?.startsWith('f:')
+    if (navigationOnly && !fromTerminal && (fromFile || toFile) && (inflight.has(wtKey(cwd)) || getState().git[wtKey(cwd)]?.status)) return
+    if (!before?.cwd || before.cwd === cwd || !before.loaded) { refreshGit(cwd); return }
+    // Ignore worktrees only passed through during a quick navigation.
+    const timer = window.setTimeout(() => refreshGit(cwd), 50)
+    return () => window.clearTimeout(timer)
   }, [cwd, sig, loaded, tab])
   useGitOnReturn(cwd)
 }

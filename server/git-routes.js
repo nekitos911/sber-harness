@@ -23,7 +23,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const cwd = cwdOf(query);
     const tpl = config.integrations?.pr?.webUrlTemplate;
     const [st, remoteUrl] = await Promise.all([
-      git.workingChanges(cwd, config.git.excludeFromCommit),
+      git.workingChanges(cwd, config.git.excludeFromCommit, { progressive: query.progressive === '1', statsId: query.statsId }),
       tpl && git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }),
     ]);
     refreshBranch(cwd, st.branch);
@@ -93,6 +93,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       return git.diff(cwd, query.path || undefined);
     }
     if (!/^[0-9a-f]{7,40}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
+    if (query.summary === 'files' && !query.path) return git.commitDiffFiles(cwdOf(query), query.rev);
     return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
   });
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));

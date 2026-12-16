@@ -48,7 +48,9 @@ test('fragment inputs, multiple replacements and blank strings never invent line
   assert.deepEqual([result.added, result.removed, result.replacesOutput], [1, 1, false])
   assert.ok(result.lines.every(l => l.old === null && l.new === null))
   assert.equal(chatDiff(edit({ path: 'a', old_string: 'same', new_string: 'same' })), null)
-  const created = chatDiff(edit({ absolute_path: 'file.txt', content: 'abc\n\ndef\n' }, null, 'write_file'))!
+  const content = { absolute_path: 'file.txt', content: 'abc\n\ndef\n' }
+  assert.equal(chatDiff(edit(content, null, 'write_file')), null)
+  const created = chatDiff(edit(content, null, 'create_file'))!
   assert.equal(created.created, true)
   assert.deepEqual(created.lines.map(l => l.new), [1, 2, 3])
   assert.equal(chatDiff(edit({}, snapshot('file', '', 'abc\n')))?.created, true)
@@ -116,7 +118,7 @@ test('preview limits cannot expose a quoted credential or URL by dropping its te
   assert.equal(result.lines.at(-1)?.kind, 'note')
   assert.ok(result.lines.every(l => l.text.length <= 2048))
   for (const content of ['password="' + long + '\nprivateValue"', long + ' --password\nprivateValue', long + 'token=\nprivateValue']) {
-    const multi = chatDiff(edit({ path: 'a', content }, null, 'write'))!
+    const multi = chatDiff(edit({ path: 'a', content }, null, 'create_file'))!
     assert.ok(multi)
     assert.doesNotMatch(JSON.stringify(multi), /privateValue/)
   }
@@ -138,7 +140,7 @@ test('cache is private to the finished call and invalidated on replacement or ch
   assert.ok(a)
   assert.equal(chatDiff(tool), a)
   assert.notEqual(chatDiff({ ...tool }), a)
-  tool.input = { path: 'b', content: 'second' }
+  tool.input = { path: 'b', old_string: 'first', new_string: 'second' }
   const b = chatDiff(tool)!
   assert.equal(b.file, 'b')
   tool.output = snapshot('b', 'before', 'second')

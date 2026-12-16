@@ -495,7 +495,7 @@ function matchesBuiltinRead({ _meta: meta, kind }, name) {
 // control request and never clears the normal unknown-delivery evidence.
 function compressionTools() {
   const pending = new Map(), finished = new Set();
-  let unmatched = false, failed = false;
+  let unmatched = false, failed = false, readsOnly = true;
   function observeUpdate(update) {
     const { sessionUpdate, toolCallId: id, status } = update;
     if (typeof id !== 'string' || !id ||
@@ -504,11 +504,14 @@ function compressionTools() {
     const call = pending.get(id);
     if (!call) unmatched = true;
     else if (call.read && !matchesBuiltinRead(update, call.name)) call.read = false;
+    if (call?.lookup && (update._meta?.serverId && update._meta.serverId !== 'harness' ||
+        update._meta?.provenance && update._meta.provenance !== 'mcp' ||
+        update._meta?.toolName && update._meta.toolName !== call.name)) call.lookup = false;
   }
   function observePermission(toolCall) {
     // Keep the existing failure handling for calls that requested permission.
     const call = pending.get(toolCall?.toolCallId);
-    if (call) call.read = false;
+    if (call) call.read = call.lookup = false;
   }
   function observe(ev, update) {
     if (ev.type === 'tool_call') {
@@ -517,7 +520,9 @@ function compressionTools() {
         const meta = update?._meta;
         const read = meta?.provenance === 'builtin' && meta.toolName === ev.name &&
           BUILTIN_READ_TOOLS.has(ev.name) && matchesBuiltinRead(update, ev.name);
-        pending.set(ev.id, { name: ev.name, read });
+        const lookup = meta?.provenance === 'mcp' && meta.serverId === 'harness' && meta.toolName === ev.name &&
+          /^(?:mcp__harness__|harness\.)(?:inspect_context|workflow_skill|read_chat_history|whoami|question_list)$/.test(ev.name);
+        pending.set(ev.id, { name: ev.name, read, lookup });
       }
     } else if (ev.type === 'tool_input' || ev.type === 'tool_progress') {
       const call = pending.get(ev.id);
@@ -534,6 +539,7 @@ function compressionTools() {
         // with an error. A structured error inside a success is still ambiguous.
         const closedRead = call.read && update?.status === 'failed';
         if ((ev.isError || ev.observation?.isError === true) && !closedRead) failed = true;
+        if (!(call.read || call.lookup) || ev.unconfirmed || ev.observation?.isError === true && update?.status !== 'failed') readsOnly = false;
         pending.delete(ev.id);
         finished.add(ev.id);
       }
@@ -544,7 +550,9 @@ function compressionTools() {
     if (failed) return 'tool_failed';
     return pending.size ? 'pending_tool' : null;
   }
-  return { observeUpdate, observePermission, observe, blocker };
+  return { observeUpdate, observePermission, observe, blocker,
+    closedReadCount: () => readsOnly && !unmatched && pending.size === 0 ? finished.size : null,
+    settledFailure: () => failed && !unmatched && pending.size === 0 };
 }
 
 // A process option is not a request to change persistent machine policy.
@@ -1251,7 +1259,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let stderrStart = 0;
     let cancelTimer;
     let compressionController;
-    const tools = o.compressionRetry && compressionTools();
+    const tools = o.compressionRetry || o.inspectOnDisconnect ? compressionTools() : null;
     let settle;
     const usage = o.tokenUsage ?? turnTokenUsage();
     const done = new Promise((resolve) => { settle = resolve; });
@@ -1347,7 +1355,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             }
             emit(ev);
           },
-          markSideEffect: () => { res.sideEffectPossible = true; },
+          markSideEffect: () => { res.sideEffectPossible = true; res.untrackedSideEffect = true; },
           roots: o.roots, fullAccess: !!o.fullAccess,
         };
         // Check the configured candidates against the session's catalogue before sending the prompt.
@@ -1382,6 +1390,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         const ask = async (text, control = false) => {
           if (res.payload.promptBytes) usage.nextPrompt(lastPromptUsage);
           lastPromptUsage = undefined;
+          const prompt = [{ type: 'text', text }];
+          if (!control && !res.payload.promptBytes && o.recoveryReference) {
+            prompt.push({ type: 'text', text: o.recoveryReference });
+            res.payload.promptBytes += Buffer.byteLength(o.recoveryReference);
+          }
           res.payload.promptBytes += Buffer.byteLength(text);
           const compress = o.ctx.agentCfg?.compressCommand ?? o.launcher.defaults?.compressCommand ?? o.launcher.acpCompression?.command;
           const context = o.launcher.defaults?.contextCommand;
@@ -1390,7 +1403,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           const idle = maintenance ? undefined : { progress: promptProgress(c.promptToolIds ??= new Set(), c.sessionId) };
           turn.promptIdle = idle;
           try {
-            const result = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] },
+            const result = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt },
               control ? 120000 : undefined, control ? undefined : onPromptResult, idle);
             if (result?.usage) lastPromptUsage = { ...result.usage, cacheRead: acpCacheRead(result.usage) };
             return result;
@@ -1421,6 +1434,12 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               codec, manual: policy.manual, sessionId: res.sessionId, available, blocker, signal: controller.signal,
               progress: (value) => {
                 if (c.turn) c.turn.compressionOnly = value.state === 'running';
+                // A failed tool must never be replayed. A separate read-only inspection
+                // is possible only once every announced operation has settled.
+                if (!policy.manual && value.state === 'failed' && value.reason === 'interrupted' &&
+                    value.blocker === 'tool_failed' && !value.httpStatus && tools.settledFailure()) {
+                  res.compressionInspection = true;
+                }
                 policy.progress(value);
               },
               compress: async () => {
@@ -1489,6 +1508,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (stop || e.stopped) res.stopped = true;
         else {
           res.promptFailed = prompting;
+          if (prompting && tools && !res.untrackedSideEffect) res.closedReadCount = tools.closedReadCount();
+          if (prompting && !e.rpcFailure && (e.transportClosed || /^(ECONNRESET|EPIPE)$/.test(e.code ?? ''))) {
+            res.transportClosed = true;
+          }
           if (e.rpcTimedOut) res.rpcTimedOut = true;
           if (e.promptIdleTimeout) {
             res.promptIdleTimeout = true;

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { expandHome } from './config.js';
 import { killTree, spawnOptions } from './runner.js';
@@ -17,6 +17,11 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 // including callers using a linked worktree or a subdirectory of the same repository.
 const mutations = new Map();
 const pendingStatus = new Map();
+const pendingStats = new Map();
+function invalidateStatus() {
+  pendingStatus.clear();
+  pendingStats.clear();
+}
 function serialized(operation) {
   return async (cwd, ...args) => {
     const dir = await out(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
@@ -25,9 +30,9 @@ function serialized(operation) {
     const previous = mutations.get(key) ?? Promise.resolve();
     const result = previous.then(async () => {
       // Linked worktrees can share refs. A read on either side of a mutation starts a new snapshot.
-      pendingStatus.clear();
+      invalidateStatus();
       try { return await operation(cwd, ...args); }
-      finally { pendingStatus.clear(); }
+      finally { invalidateStatus(); }
     });
     const settled = result.then(() => {}, () => {});
     mutations.set(key, settled);
@@ -206,15 +211,7 @@ async function untrackedLines(abs) {
   }
 }
 
-/**
- * Lines added/removed per file of a status (worktree + index vs HEAD: one `git diff --numstat`; an untracked file
- * counts its lines as added — at most 200 files of ≤ 1 MB, binary = null) → files with added/removed + totals.
- */
-export async function lineStats(cwd, st) {
-  const args = ['--numstat', '-z', '--'];
-  const stdout = st.files.some(f => f.x !== '?')
-    ? await diffHead(cwd, args) ?? (await git(cwd, ['diff', EMPTY_TREE, ...args])).stdout
-    : '';
+function parseNumstat(stdout) {
   const counts = new Map();
   const parts = stdout.split('\0');
   for (let i = 0; i < parts.length; i++) {
@@ -224,6 +221,19 @@ export async function lineStats(cwd, st) {
     if (!file) { file = parts[i + 2]; i += 2; } // a rename: "\0old\0new"
     counts.set(file, m[1] === '-' ? { added: null, removed: null } : { added: Number(m[1]), removed: Number(m[2]) });
   }
+  return counts;
+}
+
+/**
+ * Lines added/removed per file of a status (worktree + index vs HEAD: one `git diff --numstat`; an untracked file
+ * counts its lines as added — at most 200 files of ≤ 1 MB, binary = null) → files with added/removed + totals.
+ */
+export async function lineStats(cwd, st) {
+  const args = ['--numstat', '-z', '--'];
+  const stdout = st.files.some(f => f.x !== '?')
+    ? await diffHead(cwd, args) ?? (await git(cwd, ['diff', EMPTY_TREE, ...args])).stdout
+    : '';
+  const counts = parseNumstat(stdout);
   let budget = UNTRACKED_MAX.files;
   const files = await Promise.all(st.files.map((f) => {
     if (f.x !== '?') return { ...f, ...(counts.get(f.path) ?? { added: 0, removed: 0 }) };
@@ -239,16 +249,32 @@ export async function lineStats(cwd, st) {
 }
 
 /** Share overlapping UI reads. Mutators still obtain their own fresh status and never share this result. */
-export async function workingChanges(cwd, exclude) {
+export async function workingChanges(cwd, exclude, { progressive = false, statsId } = {}) {
   const key = JSON.stringify([cwd, exclude]);
-  if (pendingStatus.has(key)) return pendingStatus.get(key);
-  const reading = (async () => {
-    const st = await status(cwd, exclude);
-    return { ...st, ...await lineStats(cwd, st) };
-  })();
-  pendingStatus.set(key, reading);
-  try { return await reading; }
-  finally { if (pendingStatus.get(key) === reading) pendingStatus.delete(key); }
+  const prior = statsId && pendingStats.get(statsId);
+  if (prior && prior.key === key) {
+    pendingStats.delete(statsId);
+    return prior.complete;
+  }
+  let reading = pendingStatus.get(key);
+  if (!reading) {
+    const listing = status(cwd, exclude);
+    const complete = listing.then(async st => ({ ...st, ...await lineStats(cwd, st) }));
+    reading = { listing, complete };
+    pendingStatus.set(key, reading);
+    const release = () => { if (pendingStatus.get(key) === reading) pendingStatus.delete(key); };
+    complete.then(release, release);
+  }
+  if (!progressive) return reading.complete;
+  const st = await reading.listing;
+  if (!st.files.length || pendingStatus.get(key) !== reading) return reading.complete;
+  // One short-lived handoff keeps the single status/numstat pair together.
+  // A normal refresh always starts a new read once the original one settles.
+  const id = randomUUID();
+  if (pendingStats.size >= 8) pendingStats.delete(pendingStats.keys().next().value);
+  pendingStats.set(id, { key, complete: reading.complete });
+  setTimeout(() => pendingStats.delete(id), 5000).unref();
+  return { ...st, statsId: id };
 }
 
 /** git add for paths (or all, minus git.excludeFromCommit). */
@@ -298,6 +324,27 @@ export async function commitDiff(cwd, rev, file) {
   const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', rev, ...(file ? ['--', ':(literal)' + file] : [])], { ok: [0, 128] });
   if (r.code) throw Object.assign(new Error(`нет такого коммита: ${rev}`), { status: 404 });
   return { diff: r.stdout };
+}
+
+/** The same first-parent comparison as commitDiff, with paths and line counts only. */
+export async function commitDiffFiles(cwd, rev) {
+  const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', '--raw', '--numstat', '-z', rev, '--'], { ok: [0, 128] });
+  if (r.code) fail(404, `нет такого коммита: ${rev}`);
+  const fields = r.stdout.split('\0');
+  const files = [];
+  let i = 0;
+  for (; fields[i]?.startsWith(':'); i++) {
+    const code = fields[i].slice(fields[i].lastIndexOf(' ') + 1)[0];
+    const first = fields[++i];
+    const file = code === 'R' || code === 'C' ? fields[++i] : first;
+    files.push({ path: file, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : code === 'R' ? 'renamed' : 'modified' });
+  }
+  const counts = parseNumstat(fields.slice(i).join('\0'));
+  return { files: files.map(file => {
+    const stat = counts.get(file.path);
+    if (stat?.added === null) return { ...file, status: 'binary', added: 0, removed: 0 };
+    return { ...file, added: stat?.added ?? 0, removed: stat?.removed ?? 0 };
+  }) };
 }
 
 export async function stagedDiff(cwd, file) {
@@ -744,7 +791,7 @@ export const worktreeRootFor = (mainRepo, worktreeRoot) => (worktreeRoot
  * Creates a worktree for `branch` in <worktreeRoot>/<dirName> (dirName defaults to the branch's last segment).
  * Existing branch: its existing worktree is reused, else it is checked out; new branch: created from `start`.
  */
-async function createWorktree(cwd, { branch, start = null, projectBase, worktreeRoot = null, dirName = null, requireNew = false }) {
+async function createWorktree(cwd, { branch, start = null, startRef = '', projectBase, worktreeRoot = null, dirName = null, requireNew = false }) {
   const list = await worktrees(cwd);
   const existing = list.find((w) => w.branch === branch);
   if (existing) {
@@ -760,6 +807,8 @@ async function createWorktree(cwd, { branch, start = null, projectBase, worktree
   fs.mkdirSync(root, { recursive: true });
   const taken = !requireNew && await branchExists(main, branch);
   let from = start;
+  let originRef = startRef;
+  let originCommit = null;
   if (!taken && projectBase !== undefined) {
     const ref = start ?? projectBase;
     if (ref === 'HEAD') {
@@ -769,12 +818,22 @@ async function createWorktree(cwd, { branch, start = null, projectBase, worktree
       from = await startPoint(cwd, ref, true) ?? ref;
     }
   }
+  if (!taken && projectBase === undefined) {
+    if (!start) {
+      const { stdout } = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], { ok: [0, 1] });
+      originRef = stdout.trim();
+    }
+    originCommit = await resolveCommit(cwd, start || originRef || 'HEAD');
+    from = originCommit ?? start;
+  }
   const args = taken
     ? ['worktree', 'add', '--', dir, branch]
     : ['worktree', 'add', '-b', branch, '--', dir, ...(from ? [from] : [])];
   await git(cwd, args);
   const head = await out(dir, ['rev-parse', 'HEAD']).catch(() => '');
-  const createdFrom = projectBase !== undefined && head ? { ref: taken ? `refs/heads/${branch}` : from, commit: head } : null;
+  const createdFrom = projectBase !== undefined
+    ? head && { ref: taken ? `refs/heads/${branch}` : from, commit: head }
+    : (originCommit || head) && { ref: originCommit ? originRef : '', commit: originCommit || head };
   return { path: dir, branch, head, main: false, ...(createdFrom ? { createdFrom } : {}) };
 }
 

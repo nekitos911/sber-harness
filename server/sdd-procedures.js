@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { fail } from './orchestration-common.js';
 import { discoverSddWorkflows, readSddWorkflow, resolveSddWorkflow, sddProcedureAccess } from './sdd-workflows.js';
-import { lifecycleSnapshot, sddProcedureScope } from './sdd-artifacts.js';
+import { existingVerifyScope, lifecycleSnapshot, sddProcedureScope } from './sdd-artifacts.js';
 import { canWriteSdd } from './sdd-cycle.js';
 import { documentationOnly } from './workflow-intent.js';
 import { outsideClipboard } from './clipboard-attachments.js';
@@ -12,7 +12,7 @@ const reads = new Set(['explore', 'validate', 'verify']);
 const authoring = new Set(['new', 'propose', 'continue', 'update', 'ff']);
 const lifecycle = new Set(['sync', 'archive']);
 
-export function createSddProcedures({ sessions, config, db, native, assertWorkUnblocked }) {
+export function createSddProcedures({ sessions, config, db, native, assertWorkUnblocked, readableRootProjects }) {
   const deliveries = new WeakMap();
 
   function currentTurn(s) {
@@ -46,6 +46,33 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
       return null;
     }
     return { options, change, access };
+  }
+
+  function selectScope(s, cwd, stage, change, workspaceId) {
+    const shared = stage === 'verify' && change && s.atRoot && !s.parentId && !s.plan && !s.workflow &&
+      !s.system && !s.origin && !s.orchestrationPlan && !s.workRoute?.planId;
+    const projects = shared ? readableRootProjects(s) : [];
+    if (workspaceId !== undefined && !projects.some(ws => ws.id === workspaceId)) {
+      fail(403, 'Выбор проекта доступен только для проверки в разрешённой области общей папки.');
+    }
+    if (!projects.length) return sddProcedureScope(cwd, change, stage);
+    const matches = [];
+    if (workspaceId === undefined) {
+      const local = existingVerifyScope(cwd, change);
+      if (local) matches.push(local);
+    }
+    for (const ws of projects) {
+      if (workspaceId !== undefined && ws.id !== workspaceId) continue;
+      try {
+        const scope = existingVerifyScope(ws.path, change);
+        if (scope) matches.push({ ...scope, workspaceId: ws.id });
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    if (!matches.length) fail(409, 'Такого change нет в доступных проектах. Сверьте ID и проект спецификации через workspace_list.');
+    if (matches.length !== 1) fail(409, 'Такой change есть в нескольких проектах. Укажите точный workspace_id проекта спецификации из workspace_list.');
+    return matches[0];
   }
 
   function userRequest(s) {
@@ -94,9 +121,16 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
     const entries = catalog.filter(r => access(r.stage) && sddProcedureAccess(r, options.agentCfg));
     const observations = [];
     for (const { base, scope, before, channel, offset } of currentTurn(s).values()) {
-      if (access(base.stage) !== base.access || options.cwd !== base.cwd) continue;
+      if (access(base.stage) !== base.access) continue;
+      if (scope.workspaceId) {
+        try {
+          const current = selectScope(s, options.cwd, base.stage, base.change, scope.workspaceId);
+          if (current.rootIdentity !== scope.rootIdentity || current.changeIdentity !== scope.changeIdentity) continue;
+        } catch { continue; }
+      } else if (options.cwd !== base.cwd) continue;
       const { stage, kind, name } = base;
       const fact = { stage, kind, name, change: base.change, channel, execution: 'unconfirmed' };
+      if (scope.workspaceId) fact.workspaceId = scope.workspaceId;
       if (kind === 'skill' && channel === 'invocation') {
         const loaded = sessions.messages(s.id).slice(offset).findLast(m => m.turn === s.turnCount && m.sessionId === s.id &&
           m.kind === 'tool' && m.tool?.name === 'skill' && m.tool.input?.skill === name && m.tool.status === 'ok' &&
@@ -120,7 +154,7 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
     if (s.stopping || s.turnClosing || s.interrupted || s.startBlocked || !sessions.isRunning(s.id)) fail(409, 'Нужен действующий ход');
     if (mode !== 'read') assertWorkUnblocked(s);
     if (args.change !== undefined && (!args.change || change && args.change !== change)) fail(409, 'Укажите точный change текущей задачи');
-    const scope = sddProcedureScope(options.cwd, args.change ?? change, args.stage);
+    const scope = selectScope(s, options.cwd, args.stage, args.change ?? change, args.workspace_id);
     const hit = resolveSddWorkflow(options, args);
     if (!hit) fail(404, 'Точная процедура OpenSpec недоступна в этой области');
     const allowed = sddProcedureAccess(hit, options.agentCfg);
@@ -135,18 +169,20 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
       if (waiting) return waiting;
     }
     const base = { name, kind, stage, access: mode, change: scope.changeId ?? null, cwd: scope.root,
-      changeDir: scope.changeDir, digest: hash, execution: 'unconfirmed' };
-    const key = kind + '/' + name;
+      changeDir: scope.changeDir, digest: hash, execution: 'unconfirmed',
+      ...(scope.workspaceId && { workspaceId: scope.workspaceId,
+        instruction: 'Выполни процедуру вручную по text. Рабочая папка чата не менялась. Для OpenSpec используй cwd из ответа, код проверяй в назначенных деревьях реализации.' }) };
+    const key = JSON.stringify([kind, name, scope.workspaceId]);
     const items = currentTurn(s);
     const prior = items.get(key);
-    const supplied = sessions.messages(s.id).some(m => m.turn === s.turnCount && m.command?.file === hit.file &&
+    const supplied = !scope.workspaceId && sessions.messages(s.id).some(m => m.turn === s.turnCount && m.command?.file === hit.file &&
       m.command.name === name && m.command.text === text && m.runInfo);
     const same = prior && prior.base.digest === hash && prior.base.change === base.change &&
       prior.scope.rootIdentity === scope.rootIdentity && prior.scope.changeIdentity === scope.changeIdentity;
     if (args.delivery !== 'inline' && (same || supplied)) return { ...base, state: 'already_delivered' };
     const advertised = kind === 'skill' ? s.providerTools?.turn === s.turnCount && s.providerTools.skill
       : s.providerCommands?.turn === s.turnCount && s.providerCommands.names.some(n => n === name || n === '/' + name);
-    const channel = allowed.native && advertised && args.delivery !== 'inline' ? 'invocation' : 'inline';
+    const channel = !scope.workspaceId && allowed.native && advertised && args.delivery !== 'inline' ? 'invocation' : 'inline';
     const before = same ? prior.before : mode === 'lifecycle' && lifecycleSnapshot(scope, stage);
     items.set(key, { base, scope, before, channel, offset: sessions.messages(s.id).length });
     if (channel === 'invocation') return { ...base, state: 'invocation',

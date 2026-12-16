@@ -104,7 +104,15 @@ createInterface({ input: process.stdin }).on('line', async line => {
           status: 'failed', rawOutput: 'Synthetic write failure' });
       }
     }
-    if (n === 0 && retryMode?.startsWith('work-')) {
+    if (n === 0 && retryMode === 'work-lookup-only') {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'old-cursor', status: 'pending', title: 'workflow_skill',
+        _meta: { toolName: 'mcp__harness__workflow_skill', provenance: 'mcp', serverId: 'harness' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'old-cursor', status: 'failed',
+        rawOutput: 'params must NOT have additional properties' });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'read-after-error', title: 'read_file', status: 'pending',
+        _meta: { toolName: 'read_file', provenance: 'builtin' }, rawInput: { path: 'example.md' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-after-error', status: 'completed', rawOutput: 'ok' });
+    } else if (n === 0 && retryMode?.startsWith('work-')) {
       const mode = retryMode.slice(5);
       const completed = (toolCallId, toolName, rawInput, rawOutput) => {
         update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput, _meta: { toolName } });
@@ -123,6 +131,13 @@ createInterface({ input: process.stdin }).on('line', async line => {
       pending.delete(serial);
       update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId,
         status: decision?.outcome?.optionId === 'once' ? 'completed' : 'failed', rawOutput: { saved: true } });
+      if (mode === 'failed-method') {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'old-cursor', status: 'pending', title: 'workflow_skill',
+          _meta: { toolName: 'mcp__harness__workflow_skill', provenance: 'mcp', serverId: 'harness' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'old-cursor', status: 'failed',
+          rawOutput: 'params must NOT have additional properties' });
+        completed('last-shell', 'run_shell_command', { command: 'node --version' }, { output: 'ready', exitCode: 0 });
+      }
       const remote = { toolName: 'mcp__fixture__validateSpec', provenance: 'mcp', serverId: 'fixture' };
       update({ sessionUpdate: 'tool_call', toolCallId: 'audit', title: 'ToolCall', status: 'pending',
         _meta: { toolName: 'tool_call', provenance: 'builtin', phase: 'preparing' } });

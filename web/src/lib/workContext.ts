@@ -14,7 +14,7 @@ export function externalWorktree(tree: Worktree) {
 }
 
 function objectId(value?: string) {
-  return value && /^[a-f0-9]{7,64}$/i.test(value) && !/^0+$/.test(value) ? value.toLowerCase() : ''
+  return value && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) && !/^0+$/.test(value) ? value.toLowerCase() : ''
 }
 
 /** Extend the prefix when another object in the loaded Git list shares it. */
@@ -28,34 +28,35 @@ export function worktreeAbbreviations(trees: Worktree[]) {
   }))
 }
 
-export function worktreeDetails(wt: Worktree, abbreviations: ReadonlyMap<string, string> = worktreeAbbreviations([wt])) {
+export function worktreeDetails(wt: Worktree, abbreviations: ReadonlyMap<string, string> = worktreeAbbreviations([wt]), grouped = false) {
   if (wt.orphan || wt.available === false) {
     return { base: 'unavailable', label: 'Недоступные деревья', summary: '', details: ['Недоступно'], head: '' }
   }
   const short = (id: string) => abbreviations.get(id) ?? id.slice(0, 7)
   const origin = wt.main ? undefined : wt.meta?.createdFrom
   const ref = /^refs\/(?:heads|remotes)\/(.+)$/.exec(origin?.ref ?? '')?.[1]
-  const branch = ref && ref !== wt.branch && ref !== 'HEAD' && !objectId(ref) ? ref : ''
+  const branch = ref && ref !== wt.branch && ref !== 'HEAD' ? ref : ''
   const commit = objectId(origin?.commit)
   const head = objectId(wt.head)
   const comparison = wt.main ? '' : wt.comparisonBase
-  const external = !branch && !commit && externalWorktree(wt)
+  const external = externalWorktree(wt)
   const { base, label } = branch ? { base: 'ref:' + origin?.ref, label: 'Деревья от ' + branch }
     : commit ? { base: 'commit:' + commit, label: 'От коммита ' + short(commit) }
-    : comparison ? { base: 'comparison:' + comparison, label: 'Сравнение с ' + comparison }
-    : external ? { base: 'external', label: 'Внешние деревья' }
+    : head && !wt.main ? { base: 'head:' + head, label: 'Сейчас на ' + short(head) }
     : { base: '', label: 'Происхождение неизвестно' }
+  const headInGroup = grouped && (base === 'head:' + head || base === 'commit:' + head)
   return {
     base, label,
-    summary: commit ? 'От ' + short(commit) : branch ? 'От ' + branch
-      : external ? wt.branch && head ? 'HEAD ' + short(head) : 'Внешнее' : '',
-    head: head && !wt.branch ? 'HEAD ' + short(head) : '',
+    summary: grouped || wt.main ? '' : branch ? 'От ' + branch : commit ? 'От ' + short(commit) : head ? '' : label,
+    head: head && !headInGroup && (!wt.branch || base.startsWith('head:'))
+      && (branch || head !== commit) ? 'HEAD ' + short(head) : '',
     details: [
       wt.branch,
       (wt.detached ?? (!wt.branch && !!head)) && 'HEAD отсоединён',
       branch || commit ? 'Создано от ' + [branch, commit].filter(Boolean).join(' · ')
-        : external ? 'Внешнее дерево · исходный коммит не записан' : !wt.main && 'Происхождение неизвестно',
+        : !wt.main && 'Происхождение неизвестно',
       head ? 'Текущий HEAD · ' + head : 'Нет коммитов',
+      external && 'Внешнее дерево',
       comparison && 'База сравнения · ' + comparison,
     ].filter(Boolean),
   }

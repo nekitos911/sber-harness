@@ -1,0 +1,318 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { loadConfig } from '../server/config.js';
+import { runMutation } from '../server/integrations/mutations.js';
+import { createSessions } from '../server/sessions.js';
+import { createStore } from '../server/store.js';
+
+import { tmpDir, rmrf } from './helpers.js';
+import { acpTransportInterrupted } from '../server/acp-recovery.js';
+const stock = fileURLToPath(new URL('../harness.config.json', import.meta.url));
+const peer = fileURLToPath(new URL('./fixtures/acp-transport-recovery.mjs', import.meta.url));
+const input = 'ORIGINAL-NEVER-REPLAY-FIXTURE';
+const queued = 'NEXT-QUEUED-FIXTURE';
+
+async function until(predicate, label) {
+  const deadline = Date.now() + 15000;
+  do {
+    const observed = predicate();
+    if (observed) return observed;
+    await delay(20);
+  } while (Date.now() < deadline);
+  assert.fail('Timed out waiting for ' + label);
+}
+
+async function fixture(t, mode, autoResume = true) {
+  const root = tmpDir('acp-transport-');
+  const cwd = path.join(root, 'workspace');
+  fs.mkdirSync(cwd);
+  execFileSync('git', ['init', '-q', '-b', 'fixture'], { cwd });
+  const writeTarget = path.join(cwd, 'evidence.txt');
+  const writeResult = path.join(root, 'write-result.json');
+  fs.writeFileSync(writeTarget, 'original\n');
+  const log = path.join(root, 'calls.jsonl');
+  const release = path.join(root, 'release');
+  const configFile = path.join(root, 'harness.config.json');
+  fs.copyFileSync(stock, configFile);
+  const dataDir = path.join(root, 'data');
+  const config = loadConfig({ root, configFile, dataDir, overrides: { defaultAgent: 'mock', mcpServersFrom: null,
+    history: { adopt: false }, recovery: { autoResume }, agents: { mock: {
+      transport: 'acp', modelsDiscovery: null, userHooks: false, acpClientFs: true, command: [process.execPath, peer],
+      env: { PROBE_LOG: log, PROBE_RELEASE: release, PROBE_MODE: mode, PROBE_WRITE: writeTarget, PROBE_WRITE_RESULT: writeResult }
+    } } } });
+  let store;
+  let sessions;
+  function open() {
+    store = createStore(dataDir);
+    sessions = createSessions({ store, config, bus: { send() {} }, getUrl: () => '', issueAgentToken: () => 'fixture' });
+  }
+  open();
+  t.after(async () => { await sessions.close(); store.close(); rmrf(root); });
+  const chat = await sessions.create({ cwd });
+  const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [];
+  return { chat, calls, config, writeTarget, writeResult, get sessions() { return sessions; }, get store() { return store; },
+    release: () => fs.writeFileSync(release, ''),
+    async restart(snapshot) {
+      await sessions.close();
+      store.close();
+      if (snapshot) fs.writeFileSync(path.join(dataDir, 'db.json'), snapshot);
+      open();
+      await sessions.resumeRuns();
+    },
+    async start() {
+      sessions.deliver(chat.id, { text: input, clientMessageId: 'original-001' });
+      await until(() => calls().length === 1, 'original ACP prompt');
+    },
+    queue() { sessions.deliver(chat.id, { text: queued, clientMessageId: 'queued-001', deliveryMode: 'queue' }); },
+    receipt() { return sessions.readDelivery(chat.id, 'original-001').receipt.state; },
+  };
+}
+
+function priorPlan(f, shape) {
+  const { chat, store } = f;
+  const plan = { id: 'old-plan', owner: chat.id, settledAt: 1, nodes: [{ state: 'accepted' }, { state: 'accepted' }] };
+  chat.orchestrationPlan = plan;
+  if (shape === 'stale-summary') chat.orchestrationPlan = { ...plan, settledAt: null };
+  if (shape === 'stale-canonical') plan.settledAt = null;
+  if (shape === 'unknown') plan.nodes[1].integrationOutcome = { kind: 'unknown' };
+  (store.db.orchestrationPlans ||= {})[plan.id] = plan;
+}
+
+test('a provider message alone is not proof of a pipe failure or a matching RPC', () => {
+  const request = { promptFailed: true, promptSent: true, sessionId: 'original', sideEffectPossible: true };
+  const rpc = { requestId: 7, method: 'session/prompt', sessionId: 'original', code: -32603,
+    message: 'Internal error', details: 'Connection error.' };
+  const closed = 'Процесс ACP-агента завершился: канал вывода закрыт';
+  assert.equal(acpTransportInterrupted({ ...request, error: closed }), false);
+  assert.equal(acpTransportInterrupted({ ...request, transportClosed: true, error: 'closed' }), true);
+  assert.equal(acpTransportInterrupted({ ...request, promptFailure: rpc }), true);
+  for (const bad of [{ method: 'session/load' }, { requestId: null }, { sessionId: 'other' },
+    { details: 'Connection error. Retry the command' }, { httpStatus: 429 }, { httpStatus: 401 },
+    { httpStatus: 403 }, { code: 400 }, { retryAfter: '100' }]) {
+    assert.equal(acpTransportInterrupted({ ...request, promptFailure: { ...rpc, ...bad } }), false);
+  }
+  for (const bad of ['sawResult', 'workspaceDenied', 'permissionRejected', 'compressionFailure', 'cancelUnsettled', 'stopped']) {
+    assert.equal(acpTransportInterrupted({ ...request, promptFailure: rpc, [bad]: true }), false);
+  }
+});
+
+test('connection failure after a user answer starts just one inspection and keeps the answer unconfirmed', async t => {
+  const f = await fixture(t, 'connection');
+  const q = f.sessions.openQuestion(f.chat.id, 'Какой вариант?', ['Сохранить', 'Остановить']);
+  f.sessions.answerQuestion(f.chat.id, { questionId: q.id, answer: 'Сохранить', expectedTurn: q.turn });
+  await until(() => f.calls().length === 1, 'question answer');
+  f.release();
+  await until(() => f.chat.startBlocked || f.chat.acpRecovery?.state === 'required', 'decision on answer');
+  assert.equal(f.chat.startBlocked, 'reconciliation');
+  assert.equal(f.calls().length, 2);
+  assert.doesNotMatch(f.calls()[1].prompt, /Сохранить|Какой вариант/);
+  const context = JSON.stringify(f.calls()[1].references);
+  assert.match(context, /Какой вариант/);
+  assert.match(context, /Сохранить/);
+  const history = f.store.messages(f.chat.id);
+  assert.equal(history.find(m => m.id === q.id).question.answerDelivery, 'unknown_delivery');
+  assert.equal(history.filter(m => m.answerTo === q.id).length, 1);
+});
+
+test('a settled local read recovers once with its plan and continues without replaying the initial command', async t => {
+  const f = await fixture(t, 'settled');
+  f.sessions.deliver(f.chat.id, { text: 'Сверить библиотеку, без отправки. token=redact-this', clientMessageId: 'original-001' });
+  await until(() => f.chat.startBlocked || f.chat.lastRecovery && f.chat.turnCount === 3 && f.chat.status === 'idle',
+    'automatic continuation after verification');
+  assert.equal(f.chat.startBlocked ?? null, null);
+  assert.equal(f.chat.turnCount, 3);
+  const calls = f.calls();
+  assert.equal(calls.length, 3);
+  assert.notEqual(calls[0].sessionId, calls[1].sessionId);
+  assert.match(calls[1].prompt, /Не меняй файлы/);
+  assert.match(calls[2].prompt, /Продолжение после сверки/);
+  assert.match(JSON.stringify(calls[2].references), /Исход операции не подтверждён/);
+  for (const call of calls.slice(1)) {
+    const data = JSON.stringify(call.references);
+    assert.match(data, /Сверить библиотеку, без отправки/);
+    assert.match(data, /Проверить сборку/);
+    assert.match(data, /docs\/plans\/feature.md/);
+    assert.doesNotMatch(data, /redact-this|SENSITIVE_FILE_CONTENT/);
+  }
+  const notes = f.store.messages(f.chat.id).filter(m => m.recoveryInfo);
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].recoveryInfo.status, 'completed');
+  assert.equal(notes[0].recoveryInfo.continued, true);
+  assert.equal(notes[0].recoveryInfo.confirmationRequired, false);
+  assert.equal(f.receipt(), 'unknown_delivery');
+  assert.equal(f.store.messages(f.chat.id).filter(m => m.clientMessageId === 'original-001').length, 1);
+  await f.restart();
+  assert.equal(f.calls().length, 3);
+});
+
+test('a generic successful write response and a successful read do not prove the final state of a write', async t => {
+  const f = await fixture(t, 'closed-write');
+  f.sessions.deliver(f.chat.id, { text: input, clientMessageId: 'original-001' });
+  await until(() => f.chat.startBlocked || f.calls().length > 2, 'closed write decision');
+  assert.equal(f.chat.startBlocked, 'reconciliation');
+  assert.equal(f.calls().length, 2);
+  assert.equal(f.receipt(), 'unknown_delivery');
+});
+
+test('a completed manual inspection never triggers a plan reminder or an unchecked continuation', async t => {
+  const f = await fixture(t, 'death', false);
+  await f.start();
+  f.chat.planOpen = ['Finish work after review', 'Compile', 'Confirm result'];
+  f.release();
+  await until(() => f.chat.acpRecovery?.state === 'required', 'manual gate');
+  f.sessions.revive(f.chat.id);
+  await until(() => f.chat.lastRecovery, 'manual report');
+  await delay(200);
+  assert.equal(f.calls().length, 2);
+  assert.equal(f.chat.queue.length, 0);
+  assert.doesNotMatch(f.store.messages(f.chat.id).map(m => m.text).join('\n'), /Автопродолжение остановлено/);
+});
+
+for (const mode of ['death', 'terminated-effect', 'death-clean', 'death-write', 'connection', 'connection-single']) {
+  test('live automatic inspection holds the queue after ' + mode, async t => {
+    const f = await fixture(t, mode);
+    priorPlan(f, 'stale-summary');
+    for (let index = 0; index < 2; index++) {
+      const child = await f.sessions.create({ cwd: f.chat.cwd, parentId: f.chat.id, role: 'reviewer' });
+      child.status = 'done';
+    }
+    await f.start();
+    f.queue();
+    f.release();
+    await until(() => f.chat.startBlocked === 'reconciliation', 'automatic inspection hold');
+    assert.equal(f.chat.queue.length, 1);
+    assert.equal(f.receipt(), 'unknown_delivery');
+    assert.equal(f.calls().length, 2);
+    const notes = f.store.messages(f.chat.id).filter(m => m.recoveryInfo);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].recoveryInfo.confirmationRequired, true);
+    const [original, inspection] = f.calls();
+    assert.notEqual(inspection.sessionId, original.sessionId);
+    assert.match(inspection.prompt, /read_chat_history/);
+    assert.match(inspection.prompt, /Не меняй файлы/);
+    assert.match(inspection.prompt, /Наблюдение Git: ветка fixture/);
+    assert.doesNotMatch(inspection.prompt, /ORIGINAL-NEVER-REPLAY-FIXTURE|NEXT-QUEUED-FIXTURE/);
+    if (mode === 'death-write') {
+      assert.equal(JSON.parse(fs.readFileSync(f.writeResult, 'utf8')).code, -32600);
+      assert.equal(fs.readFileSync(f.writeTarget, 'utf8'), 'original\n');
+    }
+    await f.restart();
+    assert.equal(f.calls().length, 2);
+    assert.equal(f.receipt(), 'unknown_delivery');
+    const restored = f.sessions.get(f.chat.id);
+    const revision = f.sessions.view(restored).reconciliationRevision;
+    assert.throws(() => f.sessions.confirmReconciliation(restored.id, 'stale'), { status: 409 });
+    f.sessions.confirmReconciliation(restored.id, revision);
+    await until(() => f.calls().length === 3, 'confirmed queued delivery');
+    assert.ok(f.calls()[2].prompt.endsWith(queued));
+  });
+}
+
+for (const blocker of ['stale-canonical', 'unknown', 'active-child', 'quota']) {
+  test('live auto inspection is suppressed for ' + blocker, async t => {
+    const f = await fixture(t, blocker === 'quota' ? 'quota' : 'death');
+    priorPlan(f, blocker);
+    if (blocker === 'active-child') {
+      const child = await f.sessions.create({ cwd: f.chat.cwd, parentId: f.chat.id, role: 'reviewer' });
+      child.status = 'running';
+    }
+    await f.start();
+    f.release();
+    await until(() => f.chat.acpRecovery?.state === 'required', 'manual gate');
+    await delay(120);
+    assert.equal(f.calls().length, 1);
+    assert.equal(f.receipt(), 'unknown_delivery');
+  });
+}
+
+test('a live inspection without a report becomes exhausted and never wakes the queue', async t => {
+  const f = await fixture(t, 'unverified');
+  await f.start();
+  f.queue();
+  f.release();
+  await until(() => f.chat.acpRecovery?.state === 'exhausted', 'failed reconciliation');
+  assert.equal(f.calls().length, 2);
+  assert.equal(f.chat.queue.length, 1);
+  assert.equal(f.receipt(), 'unknown_delivery');
+  assert.equal(f.sessions.revive(f.chat.id).attemptId, f.chat.acpRecovery.attemptId);
+  await f.restart();
+  assert.equal(f.calls().length, 2);
+});
+
+test('startup from a dispatch checkpoint never starts an uncertain original or inspection', async t => {
+  const f = await fixture(t, 'idle');
+  await f.start();
+  f.queue();
+  assert.equal(f.store.db.acpInFlight[f.chat.id].stage, 'dispatching');
+  await f.restart(JSON.stringify(f.store.db));
+  const restored = f.store.db.sessions.find(s => s.id === f.chat.id);
+  assert.equal(restored.acpRecovery.reason, 'unknown_delivery');
+  assert.equal(restored.acpRecovery.state, 'required');
+  assert.equal(restored.queue.length, 1);
+  assert.equal(f.receipt(), 'unknown_delivery');
+  await delay(120);
+  assert.equal(f.calls().length, 1);
+});
+
+test('memory blocks an admitted inspection and Stop cancels it before provider dispatch', async t => {
+  let free = 4 * 1024 ** 3;
+  t.mock.method(process, 'availableMemory', () => free);
+  const f = await fixture(t, 'death');
+  await f.start();
+  free = 0;
+  f.release();
+  await until(() => f.chat.acpRecovery?.state === 'running', 'durable attempt');
+  assert.equal(f.chat.acpRecovery.stage, 'preparing');
+  assert.equal(f.calls().length, 1);
+  assert.equal(f.sessions.revive(f.chat.id).attemptId, f.chat.acpRecovery.attemptId);
+  f.sessions.stop(f.chat.id);
+  assert.equal(f.chat.acpRecovery.state, 'exhausted');
+  free = 4 * 1024 ** 3;
+  await f.restart();
+  await delay(120);
+  assert.equal(f.calls().length, 1);
+});
+
+test('a live inspection waiting for memory is not recreated after a crash', async t => {
+  let free = 4 * 1024 ** 3;
+  t.mock.method(process, 'availableMemory', () => free);
+  const f = await fixture(t, 'death');
+  await f.start();
+  free = 0;
+  f.release();
+  await until(() => f.chat.acpRecovery?.state === 'running', 'memory wait');
+  const { attemptId, stage } = f.chat.acpRecovery;
+  assert.equal(stage, 'preparing');
+  f.sessions.revive(f.chat.id);
+  assert.equal(f.chat.acpRecovery.attemptId, attemptId);
+  free = 4 * 1024 ** 3;
+  await f.restart(JSON.stringify(f.store.db));
+  const restored = f.sessions.get(f.chat.id);
+  assert.equal(restored.acpRecovery.attemptId, attemptId);
+  assert.equal(restored.acpRecovery.state, 'exhausted');
+  await delay(120);
+  assert.equal(f.calls().length, 1);
+});
+
+test('an active synthetic mutation prevents automatic inspection', async t => {
+  const f = await fixture(t, 'death');
+  await f.start();
+  let complete;
+  const waiting = new Promise(resolve => { complete = resolve; });
+  const mutation = runMutation(f.config, ['fixture-operation'], () => waiting);
+  try {
+    f.release();
+    await until(() => f.chat.acpRecovery?.state === 'required', 'active operation gate');
+    await delay(120);
+    assert.equal(f.calls().length, 1);
+    assert.equal(f.receipt(), 'unknown_delivery');
+  } finally {
+    complete();
+    await mutation;
+  }
+});

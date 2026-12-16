@@ -900,10 +900,10 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const abbreviations = useMemo(() => worktreeAbbreviations(worktrees ?? []), [worktrees])
   const confirmed = linked.flatMap(row => row.wt ? [{ wt: row.wt, row }] : [])
   const byBase = worktreeGroups(confirmed, abbreviations)
-  const splitLinked = confirmed.length > 2 || (confirmed.length > 1 && byBase.some(g => g.base))
+  const splitLinked = confirmed.length > 1 || byBase.some(g => g.base === 'unavailable')
   const shown = new Set(shownLinked)
   const worktreeNode = (r: WtRow) => <WorktreeNode key={wtKey(r.path)} ws={ws} wt={r.wt} path={r.path} main={r.main} sessions={r.here} terminals={r.terms}
-    dup={r.dup} kids={tree.kids} active={r.active} states={r.states} abbreviations={abbreviations} />
+    dup={r.dup} kids={tree.kids} active={r.active} states={r.states} abbreviations={abbreviations} grouped={splitLinked && !r.main && !!r.wt} />
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
   const preview = plain && expanded && mine.length > limit
     ? mine.filter((chat, i) => i < limit || withKids([chat], tree.kids).some(s => activeChat(s) || activeTab === `s:${s.id}`))
@@ -1041,6 +1041,7 @@ interface WorktreeRowProps {
   project?: string // grouped lists: whose worktree it is
   pinned?: boolean
   abbreviations?: ReadonlyMap<string, string>
+  grouped?: boolean
 }
 
 function WorktreeNode(props: WorktreeRowProps) {
@@ -1068,12 +1069,12 @@ ${wt.path}`}>
   )
 }
 
-function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, active, states, project, pinned = false, abbreviations }: WorktreeRowProps) {
+function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, active, states, project, pinned = false, abbreviations, grouped }: WorktreeRowProps) {
   const involved = useContext(SelectedPlaces).copies.has(wtKey(path))
   const loaded = useStore(s => s.worktrees[ws.id] !== undefined)
-  const facts = wt && worktreeDetails(wt, abbreviations)
+  const facts = wt && worktreeDetails(wt, abbreviations, grouped)
   const pending = loaded ? 'Нет сведений Git' : 'Ожидаются сведения Git'
-  const head = facts?.head || (wt && worktreeHead(wt))
+  const head = main && (facts?.head || (wt && worktreeHead(wt)))
   const placeTip = [involved && 'В открытой работе', ...(facts?.details ?? [pending]), path].filter(Boolean).join('\n')
   const changed = useStore((s) => wt ? s.git[wtKey(path)]?.status?.files.filter((f) => !f.service).length ?? wt.dirty ?? 0 : 0)
   const task = useStore((s) => wt && taskAtWorktree(s.tasks, wt))
@@ -1096,6 +1097,8 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
   const overview = useStore(st => active && st.view.kind === 'wt' && activeTabOfView(st) === null)
   const branchTail = branch?.split('/').pop()
   const showBranch = !!branch && ![branchTail, branch].some((part) => part?.toLowerCase() === name.toLowerCase())
+  const subtitle = [facts?.summary, !main && (facts?.head || (wt?.available === false && 'Недоступно')), !main && showBranch && branch,
+    !wt && pending].filter(Boolean).join(' · ')
   const where = { workspaceId: ws.id, cwd: path }
   const sleeping = !!wt?.meta?.sleeping
   const ahead = wt?.ahead ?? 0
@@ -1123,7 +1126,7 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
   const makerTip = maker ? `Создал агент в чате «${maker.title || maker.id}». Открыть чат` : 'Создано агентом'
   return (
     <div className="wt" data-active={active} data-sleeping={mark === 'sleep' || undefined}>
-      <div className="tree-row tree-wt" data-in-work={involved || undefined} style={depth(pinned ? 0 : 1)} data-actions-visible={active || menu || undefined}
+      <div className="tree-row tree-wt" data-subtitle={!!subtitle || undefined} data-in-work={involved || undefined} style={depth(pinned ? 0 : 1)} data-actions-visible={active || menu || undefined}
         data-tip={[name, !wt || wt.available === false ? placeTip : branch, byAgent && (maker ? `создано агентом · чат «${maker.title || maker.id}»` : 'создано агентом')].filter(Boolean).join('\n')}
         onContextMenu={wt ? (e) => { e.preventDefault(); openMenu(title.current) } : undefined}>
         {canExpand ? (
@@ -1139,16 +1142,17 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
           <span className="wt-mark" data-mark={mark} aria-label={mark === 'sleep' ? 'спит' : mark === 'attention' ? 'нужно внимание' : mark === 'busy' ? 'агенты работают' : undefined}>
             {mark === 'sleep' ? <Moon aria-hidden /> : mark === 'busy' ? <span className="run-ring" /> : mark === 'attention' ? <span className="wt-dot" /> : !wt ? <Folder aria-hidden /> : main ? <House aria-label="Основное рабочее дерево" /> : <GitBranch aria-hidden />}
           </span>
-          <span className="label">
-            {head && !branch ? <>{head} <span className="muted">· {name}</span></> : <>
-              {main ? branch || name : name}
-              {head && <span className="muted"> · {head}</span>}
-            </>}
-            {!main && showBranch && branch && <span className="tree-path"> {branch}</span>}
-            {dup && <span className="tree-path"> · {basename(path)}</span>}
-            {project && <span className="tree-path"> · {project}</span>}
+          <span className="wt-text">
+            <span className="label">
+              {head && !branch ? <>{head} <span className="muted">· {name}</span></> : <>
+                {main ? branch || name : name}
+                {head && <span className="muted"> · {head}</span>}
+              </>}
+              {dup && <span className="tree-path"> · {basename(path)}</span>}
+              {project && <span className="tree-path"> · {project}</span>}
+            </span>
+            {subtitle && <span className="wt-origin">{subtitle}</span>}
           </span>
-          {(facts?.summary || !wt) && <span className="wt-origin">{facts?.summary || pending}</span>}
         </button>
         {byAgent && (maker
           ? <button type="button" className="wt-maker" aria-label={makerTip} data-tip={makerTip}

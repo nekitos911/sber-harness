@@ -59,7 +59,7 @@ export interface Toast { id: number; text: string; tone: 'info' | 'ok' | 'error'
 export interface Job { id: string; label: string; step: string | null; started: number; error: string | null; acknowledge?: () => void; inline?: boolean; actionKey?: string }
 
 /** Git state of one worktree: status plus the whole-tree diff parsed once (per-file +N −M and inline diffs). */
-export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null; accessBlocked?: boolean }
+export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null; accessBlocked?: boolean; scanId?: string }
 
 type Theme = 'dark' | 'light'
 

@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, Bot, Check, Clock, Copy, Ellipsis, ExternalLink, FolderGit2, FileDiff as FileDiffIcon, GitMerge, MessageSquare, RefreshCw, X, XCircle } from 'lucide-react'
 import { api, errorText, qs } from '../api'
-import { parseDiff, type DiffFile } from '../lib/diff'
+import { parsePrDiff, type PrDiffFile as DiffFile } from '../lib/pr-diff'
 import { PrChanges, type PrTarget } from './PrChanges'
 import { PrCommentAction } from '../components/PrCommentAction'
 import { Markdown } from '../components/Markdown'
@@ -121,15 +121,22 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
   const st = prStanding(it)
   const forYou = pendingYourReview(it, viewer)
   const ok = d
-  const files: DiffFile[] = useMemo(() => d?.diff.text ? parseDiff(d.diff.text) : [], [d?.diff.text])
+  const files = useMemo(() => d?.diff.text ? parsePrDiff(d.diff.text) : [], [d?.diff.text])
   const paths = useMemo(() => {
     const index = new Map(files.map(file => [file.path, file]))
     for (const file of files) if (file.oldPath && !index.has(file.oldPath)) index.set(file.oldPath, file)
     return index
   }, [files])
   const comments = d?.comments.items ?? []
-  const added = files.reduce((total, file) => total + file.added, 0)
-  const removed = files.reduce((total, file) => total + file.removed, 0)
+  const totals = useMemo(() => files.reduce((result, { change }) => {
+    if (change.counts) {
+      result.files++
+      result.added += change.counts.added
+      result.removed += change.counts.removed
+    }
+    return result
+  }, { files: 0, added: 0, removed: 0 }), [files])
+  const { added, removed } = totals
   useLayoutEffect(() => {
     if (!d || restore.current === undefined) return
     if (tab === 'talk' && scroll.current) scroll.current.scrollTop = restore.current
@@ -210,8 +217,9 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
                   : st.k === 'review' ? <span>Ревью ещё идёт. При слиянии сервер проверит правила проекта.</span> : null
               )}
             </div>
-            {!!files.length && <span className="diff-stat num" aria-label={`Добавлено строк: ${added}. Удалено: ${removed}`}>
+            {!!totals.files && <span className="diff-stat num" aria-label={`Добавлено строк: ${added}. Удалено: ${removed}. Подсчитано файлов: ${totals.files} из ${files.length}`}>
               <span className="add">+{added}</span><span className="del">−{removed}</span>
+              {totals.files < files.length && <span className="muted" data-tip="Есть файлы без точной статистики строк">по {totals.files} из {files.length}</span>}
             </span>}
             {actionsOn && (forYou ? <Button icon={<ExternalLink />} onClick={browse} disabled={!it.url}>Открыть для ревью</Button>
               : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}

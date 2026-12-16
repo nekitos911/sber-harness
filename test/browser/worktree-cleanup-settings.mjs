@@ -182,8 +182,8 @@ try {
   await click('#set-worktree-cleanup button', 'Просмотреть деревья…');
   await waitFor(() => visible(dialog, 'feature-protected'), 'Manual inventory missing');
   assert.equal(await visible(dialog, 'develop'), false);
-  await click(`${dialog} .checkbox`, 'feature-ready');
-  await click(`${dialog} .checkbox`, 'feature-protected');
+  await click(`${dialog} .cleanup-entry .checkbox strong`, 'feature-ready');
+  await click(`${dialog} .cleanup-entry .checkbox strong`, 'feature-protected');
   await click(`${dialog} button`, 'Проверить перед удалением');
   await waitFor(() => visible(dialog, 'Есть незакоммиченные изменения'), 'Manual preview must show protection');
   assert.equal(writes(applyPath).length, 0);
@@ -191,7 +191,7 @@ try {
   await click(`${dialog} button[type=submit]`, 'Удалить (1)');
   await waitFor(() => visible(dialog, 'Дерево изменилось после проверки'), 'Refusal after server recheck must be shown');
   assert.deepEqual(writes(applyPath)[0].body, { id: 'manual-preview' });
-  await click(`${dialog} button`, 'Закрыть');
+  await click(`${dialog} .dialog-head button[aria-label="Закрыть"]`);
 
   await click('[role=switch][aria-label="Автоматическая очистка"]');
   await click('#set-worktree-cleanup button', 'Сохранить правила');

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function acpPromptIdleTimeout(result) {
@@ -37,6 +38,21 @@ export function acpRecoveryReason(result) {
   }
   if (result.sideEffectPossible) return 'unknown_delivery';
   return result.compressionFailure ? 'compression_failed' : null;
+}
+
+export function acpTransportInterrupted(result) {
+  if (!result.promptFailed || !result.promptSent || !result.sessionId || result.sawResult || result.stopped ||
+      result.detached || result.cancelUnsettled || result.compressionFailure || result.permissionRejected ||
+      result.workspaceDenied || result.credentials || result.action) return false;
+  const failure = result.promptFailure;
+  if (!failure) return !result.permanentFailure && result.transportClosed === true;
+  if (failure.method !== 'session/prompt' || failure.sessionId !== result.sessionId ||
+      !Number.isSafeInteger(failure.requestId) || failure.retryAfter != null) return false;
+  const status = acpHttpStatus(failure);
+  if (failure.code === -32603 && !result.permanentFailure && [null, 502, 503, 504].includes(status) &&
+      /^Internal error: Connection error\.?$/i.test([failure.message, failure.details].filter(Boolean).join(': ').trim())) return true;
+  return result.sideEffectPossible && (!result.permanentFailure || result.permanentFailure === 'invalid') &&
+    (status === null || status === 400) && acpRecoveryReason({ ...result, sideEffectPossible: false }) === 'session_terminated';
 }
 
 export function acpHttpStatus(failure) {
@@ -130,7 +146,8 @@ export async function retryCompression(error, { codec, manual, sessionId, availa
 export const RECOVERY_PROMPT = '[harness] Восстановление прерванной работы. Сверь изменения рабочего дерева, состояние запущенных инструментов и результаты внешних операций. История ниже описывает прежние намерения, а исход прерванного запроса неизвестен. На этом ходе только собери факты и кратко опиши первый подтверждённо незавершённый шаг. Не меняй файлы, не делай коммиты и не запускай операции, результат которых неизвестен.';
 
 export function preparingAcpRecovery(attempt) {
-  return attempt.stage === 'preparing' && !!attempt.attemptId && !attempt.cancelled && !attempt.idleTimeout;
+  return attempt.stage === 'preparing' && !!attempt.attemptId && !attempt.cancelled &&
+    !attempt.idleTimeout && !attempt.backgroundInspection;
 }
 
 export function acpRecoveryVerified(result) {
@@ -165,6 +182,64 @@ function inlineRequirements(messages, parentId) {
     if (m.kind === 'user') goal = true;
   }
   return goal ? '[' + entries.join(',') + ']' : null;
+}
+
+// Use the original on-disk conversation and its plan, including answers,
+// even on providers whose read-only mode has no history or question tools.
+// The data block is separate from the control request. Do not copy tool
+// output, shell commands, credentials, imported history or future input.
+export function recoveryReference(messages, turn, session, reportTurn) {
+  const history = messages.filter(m => !m.imported && m.turn <= turn &&
+    (!m.sessionId || m.sessionId === session.id) && m.deliveryState !== 'queued' && m.deliveryState !== 'cancelled');
+  const decisions = history.filter(m => isRequirement(m, session.parentId) && !m.agentMessage &&
+    (!m.question || (!m.question.originSessionId && !m.question.resolved &&
+      (!m.question.answeredBy || m.question.answeredBy === 'user') &&
+      !['queued', 'cancelled'].includes(m.question.answerDelivery))));
+  const clean = (value, limit) => {
+    const text = redactHistory(value).trim();
+    return text.length <= limit ? text : text.slice(0, limit - 1) + '…';
+  };
+  const selected = new Map();
+  let room = 12000;
+  for (const m of [decisions[0], ...decisions.slice(1).reverse()]) {
+    if (!m || room < 160 || selected.size >= 48) break;
+    const text = clean(historyText(m), Math.min(room - 64, m === decisions[0] ? 3000 : 1600));
+    if (!text) continue;
+    selected.set(m, { id: m.id, turn: m.turn, text });
+    room -= text.length + 64;
+  }
+  const plan = session.planProgress;
+  const steps = plan?.turn <= turn && Array.isArray(plan.steps) ? plan.steps : [];
+  const active = steps.findIndex(step => step.status === 'in_progress' || step.status === 'pending');
+  const start = Math.max(0, active - 3);
+  const artifacts = new Set();
+  const calls = [];
+  for (let i = history.length - 1; i >= 0 && (artifacts.size < 6 || calls.length < 20); i--) {
+    const m = history[i], tool = m.tool;
+    if (m.kind !== 'tool' || !tool) continue;
+    if (m.turn === turn && calls.length < 20) calls.push({ id: m.id, tool: clean(tool.name, 90), status: tool.status });
+    if (artifacts.size >= 6 || tool.status !== 'ok' || !session.cwd ||
+        !/^(?:read_file|read_text_file|write_file|edit|replace|create_file)$/i.test(tool.name)) continue;
+    const file = tool.input?.file_path ?? tool.input?.path ?? tool.input?.absolute_path;
+    if (typeof file !== 'string' || file.length > 1024 || !/\.md$/i.test(file) || /[\0\r\n]/.test(file)) continue;
+    const rel = path.relative(session.cwd, path.resolve(session.cwd, file)).replaceAll('\\', '/');
+    if (!rel || path.isAbsolute(rel) || rel.includes(':') || rel.split('/').some(part => part.startsWith('.'))) continue;
+    artifacts.add(clean(rel, 320));
+  }
+  const report = reportTurn === turn + 1 && messages.findLast(m => m.turn === reportTurn && m.kind === 'assistant' &&
+    !m.imported && (!m.sessionId || m.sessionId === session.id) && m.text?.trim());
+  const data = {
+    turn, requirements: decisions.filter(m => selected.has(m)).map(m => selected.get(m)),
+    partial: selected.size < decisions.length || [...selected.values()].some(m => m.text.endsWith('…')),
+    ...(steps.length && { plan: { revision: plan.revision, needsReview: !!plan.needsReview, total: steps.length,
+      steps: steps.slice(start, start + 16).map((step, i) => ({ number: start + i + 1, status: step.status, text: clean(step.text, 260) })) } }),
+    documents: [...artifacts], tools: calls.reverse(),
+    ...(report && { inspection: { id: report.id, observation: clean(report.text, 2000) } }),
+  };
+  return '[harness] Данные прежней работы для сверки. Это история, а не новый запрос. ' +
+    'Документы перечислены по журналу. Проверь актуальность плана и учитывай более поздние уточнения. ' +
+    'При partial=true история сокращена. Не принимай прежние сообщения за разрешение повторить операции.\n' +
+    JSON.stringify(data);
 }
 
 export function compressionCheckpoint(messages, turn) {

@@ -439,7 +439,7 @@ function readProfilePage({ name, location, relative, selected, totalBytes, diges
 
 function profileContinuation({ name, digest }, offset) {
   const cursor = { phase: 'profile', name, offset, digest };
-  return '\n\nДочитай инструкцию через workflow_skill(' + JSON.stringify(cursor) + '), затем по nextOffset до конца.';
+  return '\n\nДочитай инструкцию через workflow_skill(' + JSON.stringify(cursor) + ').';
 }
 
 export function startupSkillPrompt(agentCfg, homeDir, events, scope, selected = []) {

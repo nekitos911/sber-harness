@@ -4,9 +4,10 @@ import { chatLocation, externalWorktree, worktreeAbbreviations, worktreeDetails,
 import { DEFAULT_PREFS, worktreeFilterReason } from './sidebarPrefs.ts'
 
 test('деревья группируются по записанному источнику, а база сравнения не выдаётся за происхождение', () => {
+  const sha = 'a1234567' + '1'.repeat(32)
   const branch = (value: string, from?: string, comparisonBase?: string) => ({
-    wt: { path: '/repo-' + value, branch: value, main: false, head: 'a1234567', comparisonBase,
-      meta: from ? { createdFrom: { ref: from, commit: 'a1234567' } } : undefined },
+    wt: { path: '/repo-' + value, branch: value, main: false, head: sha, comparisonBase,
+      meta: from ? { createdFrom: { ref: from, commit: sha } } : undefined },
   })
   const a = branch('feature/a', 'refs/heads/develop', 'main')
   const b = branch('feature/b', 'refs/heads/release/next', 'develop')
@@ -22,18 +23,39 @@ test('деревья группируются по записанному ист
     ['Деревья от origin/develop', ['work/y']],
   ])
   assert.equal(worktreeGroups([a, c])[0].label, 'Деревья от develop')
-  assert.equal(worktreeGroups([branch('external')])[0].label, 'Внешние деревья')
+  assert.equal(worktreeGroups([branch('topic', 'refs/heads/' + sha)])[0].label, 'Деревья от ' + sha)
+  assert.equal(worktreeGroups([branch('external')])[0].label, 'Сейчас на a123456')
   assert.deepEqual(worktreeGroups([a, branch('external', undefined, 'develop')]).map(g => g.label),
-    ['Деревья от develop', 'Сравнение с develop'])
+    ['Деревья от develop', 'Сейчас на a123456'])
 })
 
 const commit = 'abcdef01' + '1'.repeat(32)
 const head = 'abcdef02' + '2'.repeat(32)
 const tree = { path: '/checkout', branch: 'feature', main: false, head, comparisonBase: 'trunk' }
 
+test('unknown origins share the full current HEAD across ownership and comparison bases', () => {
+  const rows = [
+    { wt: { ...tree, target: 'develop' } },
+    { wt: { ...tree, path: '/agent', branch: null, comparisonBase: 'develop', meta: { createdBy: 'agent' as const } } },
+    { wt: { ...tree, path: '/collision', head: commit } },
+    { wt: { ...tree, path: '/no-head', head: '' } },
+    { wt: { ...tree, path: '/unavailable', available: false } },
+    { wt: { ...tree, path: '/confirmed', meta: { createdFrom: { ref: '', commit: head } } } },
+  ]
+  assert.deepEqual(worktreeGroups(rows).map(g => [g.base, g.label, g.rows.length]), [
+    ['head:' + head, 'Сейчас на abcdef02', 2],
+    ['head:' + commit, 'Сейчас на abcdef01', 1],
+    ['', 'Происхождение неизвестно', 1],
+    ['unavailable', 'Недоступные деревья', 1],
+    ['commit:' + head, 'От коммита abcdef02', 1],
+  ])
+  assert.ok(worktreeDetails(rows[0].wt).details.includes('Происхождение неизвестно'))
+  assert.ok(worktreeDetails(rows[0].wt).details.includes('Внешнее дерево'))
+})
+
 test('recorded origins survive missing, symbolic, own-branch and SHA refs', () => {
   for (const ref of [undefined, '', 'HEAD', 'refs/heads/feature', commit, commit.slice(0, 8), 'trunk~2']) {
-    const meta = { createdFrom: { ref, commit } }
+    const meta = { createdFrom: { ref, commit }, createdBy: 'user' as const }
     const details = worktreeDetails({ ...tree, meta })
     assert.equal(details.summary, 'От abcdef01')
     assert.equal(details.base, 'commit:' + commit)
@@ -52,12 +74,13 @@ test('prefix collisions do not merge origin groups', () => {
   assert.deepEqual(groups.map(g => [g.label, g.rows.length]), [['От коммита abcdef01', 2], ['От коммита abcdef02', 1]])
   const known = worktreeAbbreviations([a.wt, { ...tree, head: 'abcdef013' + '3'.repeat(31) }])
   assert.equal(worktreeDetails(a.wt, known).summary, 'От abcdef011')
+  assert.equal(worktreeDetails(make(commit.slice(0, 7)).wt).base, 'head:' + head)
 })
 
 test('external, detached, unavailable and unborn worktrees describe their own state', () => {
   const external = worktreeDetails(tree)
-  assert.equal(external.summary, 'HEAD abcdef0')
-  assert.deepEqual(external.details, ['feature', 'Внешнее дерево · исходный коммит не записан', 'Текущий HEAD · ' + head, 'База сравнения · trunk'])
+  assert.equal(external.head, 'HEAD abcdef0')
+  assert.deepEqual(external.details, ['feature', 'Происхождение неизвестно', 'Текущий HEAD · ' + head, 'Внешнее дерево', 'База сравнения · trunk'])
   const detached = { ...tree, branch: null, detached: true, meta: { createdFrom: { ref: 'HEAD', commit } } }
   assert.equal(worktreeDetails(detached).head, 'HEAD abcdef02')
   assert.ok(worktreeDetails(detached).details.includes('HEAD отсоединён'))
@@ -67,8 +90,19 @@ test('external, detached, unavailable and unborn worktrees describe their own st
     assert.equal(details.summary, '')
   }
   const unborn = worktreeDetails({ ...tree, head: '0'.repeat(40) })
-  assert.equal(unborn.summary, 'Внешнее')
+  assert.equal(unborn.summary, 'Происхождение неизвестно')
   assert.ok(unborn.details.includes('Нет коммитов'))
+})
+
+test('grouped rows omit only the facts already shown in their group title', () => {
+  const detached = { ...tree, branch: null }
+  const grouped = (wt: Parameters<typeof worktreeDetails>[0]) => worktreeDetails(wt, undefined, true)
+  assert.equal(grouped(detached).head, '')
+  assert.equal(grouped({ ...detached, meta: { createdFrom: { ref: '', commit: head } } }).head, '')
+  const distinct = grouped({ ...detached, meta: { createdFrom: { ref: '', commit } } })
+  assert.equal(distinct.summary, '')
+  assert.equal(distinct.head, 'HEAD abcdef02')
+  assert.equal(grouped({ ...detached, meta: { createdFrom: { ref: 'refs/heads/trunk', commit: head } } }).head, 'HEAD abcdef0')
 })
 
 test('empty main, detached, normal and unavailable checkouts have distinct states', () => {

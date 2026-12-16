@@ -116,6 +116,14 @@ function loadOutbox(): Outgoing[] {
 let list: Outgoing[] = loadOutbox()
 const subs = new Set<() => void>()
 const active = new Set<string>()
+const invalidated = new Set<string>()
+type PendingReceipt = { signals: number; matchedSignal: boolean; scheduled: boolean; requested: boolean; watching: boolean }
+const pendingReceipts = new Map<string, PendingReceipt>()
+function trackReceipt(id: string) {
+  const pending = pendingReceipts.get(id) ?? { signals: 0, matchedSignal: false, scheduled: false, requested: false, watching: false }
+  pendingReceipts.set(id, pending)
+  return pending
+}
 // A reload restores text, never permission to start a new POST.
 const waitingHere = new Set<string>()
 const put = (next: Outgoing[]) => {
@@ -162,6 +170,7 @@ function patch(id: string, fields: Partial<Outgoing>, beforePost = false) {
 }
 
 function forget(id: string) {
+  pendingReceipts.delete(id)
   waitingHere.delete(id)
   put(list.filter(item => item.id !== id))
 }
@@ -251,12 +260,15 @@ function advance(sessionId: string) {
 }
 
 let connected = getState().conn === 'open' && !getState().authExpired
+let connectionRevision = 0
 subscribe(() => {
   const state = getState()
   const open = state.conn === 'open' && !state.authExpired
   if (connected === open) return
   connected = open
-  if (!open || !waitingHere.size) return
+  connectionRevision++
+  if (!open) return
+  wakeReceiptChecks()
   const sessions = new Set(list.filter(o => waitingHere.has(o.id)).map(outboxSessionId))
   for (const id of sessions) advance(id)
 })
@@ -271,6 +283,7 @@ export function syncOutbox(messages: Message[], session: Session) {
   if (!received.length) return
   const removed = new Set<string>()
   for (const o of received) if (deleteSaved(o.id)) {
+    pendingReceipts.delete(o.id)
     waitingHere.delete(o.id)
     removed.add(o.id)
   }
@@ -282,7 +295,8 @@ const route = (o: Pick<Outgoing, 'id' | 'sessionId'>) => `/sessions/${encodeURIC
 
 function observed(o: Outgoing, response: DeliveryResponse | null) {
   const current = find(o.id)
-  if (!current || current.cancelling) return
+  if (!current || current.cancelling || deliveryCancelled(current) || invalidated.has(o.id) || getState().authExpired) return
+  pendingReceipts.delete(o.id)
   const routingStatus = response?.routingStatus ?? (response?.routing?.state === 'selection_required' ? 'selection_required' : undefined)
   patch(o.id, { receipt: response?.receipt, wait: response?.wait, targetId: response?.sessionId,
     routingStatus, routingReason: response?.routing?.reason,
@@ -312,7 +326,7 @@ function requireConfirmation(result: DeliveryResponse | null) {
 }
 
 async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>, requireAdmissionCheck = false,
-  timeoutMs = requestOptions.timeoutMs): Promise<DeliveryResponse | null> {
+  timeoutMs = requestOptions.timeoutMs, strictMiss = false): Promise<DeliveryResponse | null> {
   try {
     const result = await api<DeliveryResponse>('GET', route(o), undefined, { ...requestOptions, timeoutMs })
     requireReceiptId(o.id, result)
@@ -320,16 +334,23 @@ async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>, requireAdmissionChe
     return result
   } catch (e) {
     // A missing session or a generic 404 cannot authorize submitting a message.
-    if (e instanceof ApiError && e.status === 404 && (!requireAdmissionCheck || e.message === 'Сервер пока не принял сообщение')) return null
+    if (e instanceof ApiError && e.status === 404) {
+      const missing = 'Сервер пока не принял сообщение'
+      const exact = e.message === missing && (!strictMiss || (
+        e.data !== null && typeof e.data === 'object' && 'error' in e.data && e.data.error === missing
+      ))
+      if (!requireAdmissionCheck || exact) return null
+    }
     throw e
   }
 }
 
-async function post(o: Outgoing) {
-  const response = await api<DeliveryResponse>('POST', `/sessions/${encodeURIComponent(o.sessionId)}/messages`, {
+async function post(o: Outgoing, steerAdmissionVersion?: string) {
+  const path = `/sessions/${encodeURIComponent(o.sessionId)}/messages`
+  const response = await api<DeliveryResponse>('POST', steerAdmissionVersion ? path + '/recover' : path, {
     text: o.text, replyTo: o.replyTo, replyQuote: o.replyQuote, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', manualSend: true, ...(o.cut ? { cut: true } : {}),
     ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
-  }, requestOptions)
+  }, { ...requestOptions, steerAdmissionVersion })
   requireReceiptId(o.id, response)
   const state = getState()
   // Release questions return an answer acknowledgement instead of a chat receipt.
@@ -338,118 +359,170 @@ async function post(o: Outgoing) {
   observed(o, response)
 }
 
-// Only recover a fresh, ordinary follow-up in the same idle chat. Never replay a
-// restored outbox entry, an interrupted turn, a plan, or an explicit command.
-function idleTurn(o: Outgoing) {
+function idleSteerVersion(o: Outgoing) {
   const state = getState()
   const chat = state.sessions.find(s => s.id === o.sessionId)
   if (state.conn !== 'open' || state.authExpired || !state.features.includes('routed-delivery') ||
       o.deliveryMode !== 'steer' || o.intent || o.cut || o.force || o.replyTo || o.text.trimStart().startsWith('/') ||
       !chat || chat.kind !== 'chat' || !chat.turnCount || (chat.status !== 'idle' && chat.status !== 'done') ||
       chat.archived || chat.stopping || chat.turnClosing || chat.waitingFor || chat.openQuestionCount || chat.acpRecovery ||
-      chat.interrupted || chat.startBlocked || chat.executionQueued ||
-      chat.continuedTo || chat.plan || chat.orchestrationPlan || chat.parentId || chat.queued || chat.queue?.length ||
+      chat.interrupted || chat.startBlocked || chat.executionQueued || chat.continuedTo || chat.plan ||
+      chat.orchestrationPlan || chat.parentId || chat.queued || chat.queue?.length ||
       list.some(item => outboxSessionId(item) === o.sessionId && item.id !== o.id && !item.localOnly &&
-        !deliveryCancelled(item) && item.receipt?.state !== 'completed')) return null
-  return `${chat.turnCount}:${chat.lastActivityAt}`
+        !deliveryCancelled(item) && item.receipt?.state !== 'completed')) return undefined
+  return chat.steerAdmissionVersion
 }
 
-// A slow local server can accept the message after the interactive check ends.
-// Background reads share one slot. They can accept a late receipt but cannot
-// post this item. Any manual check, withdrawal or update replaces the object.
+// Background recovery shares one slot for read-only checks.
 let lateReads: Promise<void> = Promise.resolve()
 
-async function checkLateReceipt(item: Outgoing) {
-  const state = getState()
-  if (find(item.id) !== item || active.has(item.id) || state.authExpired || !state.features.includes('routed-delivery')) return false
-  if (state.conn !== 'open') return true
-  const result = await lookup(item, true, receiptReadMs)
-  if (find(item.id) !== item || active.has(item.id) || getState().authExpired) return false
-  if (!result) return true
-  const receipt = result.receipt
-  if (result.jumped === true || (receipt?.clientMessageId === item.id && receiptStates.has(receipt.state))) {
-    observed(item, result)
-    advance(outboxSessionId(item))
-  }
-  return false
+function scheduleReceiptCheck(id: string, pending: PendingReceipt) {
+  if (pending.scheduled || active.has(id) || !pending.requested) return lateReads
+  pending.scheduled = true
+  const attempt = lateReads.then(async () => {
+    pending.scheduled = false
+    const item = find(id)
+    if (pendingReceipts.get(id) !== pending || !item || item.cancelling || active.has(id)) return
+    pending.requested = false
+    const state = getState()
+    if (state.conn !== 'open' || state.authExpired || !state.features.includes('routed-delivery')) return
+    pending.scheduled = true
+    try {
+      const result = await lookup(item, true, receiptReadMs)
+      if (result && find(id) === item && !active.has(id)) {
+        observed(item, result)
+        advance(outboxSessionId(item))
+      }
+    } catch {
+      // Connectivity and inconclusive reads leave the original ID pending.
+    } finally {
+      pending.scheduled = false
+      if (pendingReceipts.get(id) === pending) void scheduleReceiptCheck(id, pending)
+    }
+  })
+  lateReads = attempt
+  return attempt
 }
 
-async function watchLateReceipt(item: Outgoing) {
+export function wakeReceiptChecks(sessionId?: string, clientMessageId?: string) {
+  for (const id of clientMessageId ? [clientMessageId] : pendingReceipts.keys()) {
+    const pending = pendingReceipts.get(id)
+    if (!pending) continue
+    const item = find(id)
+    if (!item) continue
+    if (clientMessageId) {
+      if (id !== clientMessageId || pending.matchedSignal) continue
+      pending.matchedSignal = true
+    } else if (sessionId) {
+      if (outboxSessionId(item) !== sessionId && item.sessionId !== sessionId && item.targetId !== sessionId) continue
+      // Chat traffic can be continuous. It gets a finite allowance per entry.
+      if (pending.requested || pending.signals >= 3) continue
+      pending.signals++
+    }
+    pending.requested = true
+    void scheduleReceiptCheck(id, pending)
+  }
+}
+
+window.addEventListener('online', () => wakeReceiptChecks())
+
+async function watchLateReceipt(id: string, pending: PendingReceipt) {
   for (const delay of [2000, 5000, 12000]) {
     await new Promise(resolve => setTimeout(resolve, delay))
-    if (find(item.id) !== item) return
-    const attempt = lateReads.then(() => checkLateReceipt(item)).catch(e =>
-      e instanceof ApiError && (e.responseLost || e.status >= 500))
-    lateReads = attempt.then(() => {})
-    if (!await attempt) return
+    if (pendingReceipts.get(id) !== pending) return
+    pending.requested = true
+    await scheduleReceiptCheck(id, pending)
+    if (pendingReceipts.get(id) === pending && !active.has(id) && find(id)?.checking === 'receipt') {
+      patch(id, { checking: false, error: 'Приём сообщения не подтверждён' })
+    }
   }
 }
 
-async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
-  if (active.has(o.id) || o.cancelling || o.localOnly) return
+async function reconcile(o: Outgoing, retry: boolean, immediate: boolean, fresh = false) {
+  if (active.has(o.id) || o.cancelling || o.localOnly || deliveryCancelled(o)) return
   active.add(o.id)
   patch(o.id, { checking: immediate ? true : 'receipt', error: null })
+  let neutral = false
+  let recover = fresh ? idleSteerVersion(o) : undefined
+  const initialConnection = connectionRevision
+  let misses = 0
   try {
-    let recover = immediate ? idleTurn(o) : null
     if (immediate) {
       try { await post(o); return }
       catch (e) {
         if (e instanceof ApiError && e.status > 0 && e.status < 500) throw e
-        if (!(e instanceof ApiError && e.responseLost)) recover = null
-        if (!find(o.id)) return
+        if (!(e instanceof ApiError && e.responseLost)) recover = undefined
+        if (!find(o.id) || invalidated.has(o.id)) return
         patch(o.id, { checking: 'receipt' })
       }
     }
-    // Three explicit misses after a lost response allow one same-ID resubmission.
-    // The last, delayed lookup also covers a lost reply to that resubmission.
-    let misses = 0
+    if (!o.receipt && !o.routingStatus) trackReceipt(o.id)
     let detail = ''
+    let responseLost = false
     let deadline = performance.now() + receiptBudgetMs
     for (const delay of immediate ? [0, 350, 1250, 800] : [0, 350, 1250]) {
       if (performance.now() + delay >= deadline) break
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
       const current = find(o.id)
-      if (!current || current.cancelling) return
+      if (!current || current.cancelling || invalidated.has(o.id)) return
       const remaining = Math.ceil(deadline - performance.now())
       if (remaining <= 0) break
-      const found = await lookup(o, true, Math.min(remaining, receiptReadMs)).catch((e) => {
-        if (e instanceof ApiError && e.status > 0 && e.status < 500) throw e
-        detail = e instanceof ApiError && e.responseLost ? 'Нет ответа на проверку.' : 'Не удалось проверить квитанцию.'
+      responseLost = false
+      const found = await lookup(o, true, Math.min(remaining, receiptReadMs), !!recover).catch((e) => {
+        if (e instanceof ApiError && e.status > 0 && e.status < 500 && e.status !== 404) throw e
+        responseLost = e instanceof ApiError && e.responseLost
+        detail = responseLost ? 'Нет ответа на проверку.' : 'Не удалось проверить квитанцию.'
         return undefined
       })
-      if (found === undefined) { recover = null; continue }
+      if (invalidated.has(o.id) || getState().authExpired) return
+      if (found === undefined) { recover = undefined; continue }
       if (found) {
         observed(o, found)
         if (found.routingStatus !== 'pending') return
-        recover = null
+        recover = undefined
         continue
       }
       const latest = find(o.id)
       if (!latest || latest.cancelling || latest.receipt || latest.routingStatus || latest.legacyAccepted) return
       detail = 'При проверке сервер не нашёл сообщение.'
-      misses++
-      const automatic = recover !== null && misses === 3 && Date.now() - (o.createdAt ?? 0) < 30000 && idleTurn(o) === recover
-      if ((!automatic && !retry) || waitsForPrevious(latest) || !getState().features.includes('routed-delivery')) continue
+      const state = getState()
+      const target = state.sessions.find(s => s.id === o.sessionId)
+      const automatic = ++misses === 3 && recover && initialConnection === connectionRevision &&
+        Date.now() - (o.createdAt ?? 0) < 30000 && idleSteerVersion(latest) === recover ? recover : undefined
+      if ((!retry && !automatic) || waitsForPrevious(latest) || state.conn !== 'open' || !state.features.includes('routed-delivery') ||
+          !target || target.stopping || target.archived || target.continuedTo || !isSaved(o.id)) continue
       retry = false
-      recover = null
+      recover = undefined
       detail = ''
-      try { await post(o); return }
+      try { await post(o, automatic); return }
       catch (e) {
-        if (!(e instanceof ApiError && e.responseLost) && !(e instanceof ReceiptMismatchError)) throw e
+        if ((!automatic || !(e instanceof ApiError) || ![404, 409].includes(e.status)) &&
+            !(e instanceof ApiError && e.responseLost) && !(e instanceof ReceiptMismatchError)) throw e
         deadline = performance.now() + receiptBudgetMs
       }
     }
     const current = find(o.id)
     if (current && !current.cancelling && !current.routingStatus && !current.receipt && !current.legacyAccepted) {
-      patch(o.id, { checking: false, error: detail ? 'Приём сообщения не подтверждён. ' + detail : 'Приём сообщения не подтверждён' })
-      const pending = find(o.id)
-      if (pending && !pending.localOnly) void watchLateReceipt(pending)
+      const error = detail ? 'Приём сообщения не подтверждён. ' + detail : 'Приём сообщения не подтверждён'
+      neutral = responseLost || getState().conn !== 'open'
+      const pending = trackReceipt(o.id)
+      if (!pending.watching) {
+        pending.watching = true
+        void watchLateReceipt(o.id, pending)
+      } else {
+        neutral = false
+      }
+      patch(o.id, { checking: neutral ? 'receipt' : false, error: neutral ? null : error })
     }
   } catch (e) {
-    if (!find(o.id)?.cancelling) patch(o.id, { error: errorText(e) })
+    if (e instanceof ApiError && e.status > 0 && e.status < 500) pendingReceipts.delete(o.id)
+    if (!find(o.id)?.cancelling && !invalidated.has(o.id)) patch(o.id, { error: errorText(e) })
   } finally {
     active.delete(o.id)
-    if (find(o.id)?.checking) patch(o.id, { checking: false })
+    invalidated.delete(o.id)
+    if (!neutral && find(o.id)?.checking) patch(o.id, { checking: false })
+    const pending = pendingReceipts.get(o.id)
+    if (pending) void scheduleReceiptCheck(o.id, pending)
     advance(outboxSessionId(o))
   }
 }
@@ -476,7 +549,7 @@ export function deliver(sessionId: string, text: string, deliveryMode: DeliveryM
     if (earlier.error && !earlier.receipt) void reconcile(earlier, false, false)
     return Promise.resolve()
   }
-  return reconcile(o, false, true)
+  return reconcile(o, false, true, true)
 }
 
 export const watchesRouting = (o: Outgoing) => o.routingStatus === 'pending' || (
@@ -486,6 +559,8 @@ export function reconcileOutbox(sessionId: string, routingOnly = false) {
   for (const o of list) {
     if (outboxSessionId(o) !== sessionId || o.legacyAccepted) continue
     if ((routingOnly || o.routingStatus) && !watchesRouting(o)) continue
+    const pending = pendingReceipts.get(o.id)
+    if (pending && active.has(o.id)) pending.requested = true
     if (!['completed', 'unknown_delivery', 'not_received'].includes(o.receipt?.state ?? '')) void reconcile(o, false, false)
   }
   advance(sessionId)
@@ -561,7 +636,9 @@ export async function requestCancelDelivery(sessionId: string, id: string) {
 export async function cancelOutgoing(id: string) {
   const o = find(id)
   if (!o || o.cancelling || deliveryCancelled(o) || o.receipt?.state === 'not_received' || o.receipt?.coordinatorAccepted) return
-  patch(id, { cancelling: true, error: null })
+  if (active.has(id)) invalidated.add(id)
+  pendingReceipts.delete(id)
+  patch(id, { cancelling: true, checking: false, error: null })
   try {
     const { response, error } = await requestCancelDelivery(o.sessionId, id)
     patch(id, { receipt: response?.receipt ?? o.receipt, wait: response?.wait, routingStatus: response?.routingStatus ?? o.routingStatus,

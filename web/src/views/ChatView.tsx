@@ -29,7 +29,7 @@ import { ChatLocation } from '../components/chat/ChatLocation'
 import { ChatAppearanceButton } from '../components/chat/ChatAppearanceButton'
 import { RequestStarters } from '../components/RequestStarters'
 import { McpChip } from '../components/chat/ChatMcpPolicy'
-import { ChatFailure } from '../components/chat/ChatFailure'
+import { ChatFailure, RecoveryCompletion, recoveryInHistory } from '../components/chat/ChatFailure'
 import { needsPullReview, TurnPulls } from '../components/chat/TurnPulls'
 import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
@@ -38,7 +38,7 @@ import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, Thou
 import { transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
-import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
+import { ActivityLine, buildItems, LiveTurnFiles, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { turnFilesKey } from '../components/chat/turnItems'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
@@ -107,7 +107,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   useEffect(() => {
     if (!active || recoveryState === 'running' || recoveryState === 'required' || !focusAfterRecovery.current) return
     focusAfterRecovery.current = false
-    const target = recoveryState === 'exhausted' ? '.chat-failure-main button' : '.composer-input'
+    const target = recoveryState === 'exhausted' ? '[data-recovery-action], .chat-failure-main button' : '.composer-input'
     chatRoot.current?.querySelector<HTMLElement>(target)?.focus()
   }, [active, recoveryState])
   const [find, setFind] = useState(0) // 0: no find bar; each Ctrl+F counts up (the bar's input takes focus again)
@@ -769,6 +769,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const fresh = !hasTeam && !loadError && !session.externalSessionId && !list.length && !session.turnCount && !session.queued && session.status === 'idle' &&
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
+  const historyRecovery = recoveryInHistory(session)
+  const failure = <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
+    session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
+    reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
   return (
     <ChatModeContext.Provider value={mode}><ActiveToolTurnContext.Provider value={activeToolTurn}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
       <ChatHeader active={active} mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
@@ -808,7 +812,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         onClickCapture={e => {
           const el = e.currentTarget
           expansion.current = null
-          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .turn-files-head, summary')
+          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .turn-files-head, .chat-recovery-disclosure, summary')
           if (!button || !el.contains(button)) return
           const rect = button.getBoundingClientRect()
           const box = el.getBoundingClientRect()
@@ -893,12 +897,15 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               </div>
               case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].sessionId === session.id && it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
-              case 'files': return <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
+              case 'files': return it.turn === runningTurn && it.msgs.at(-1)?.sessionId === id ? null :
+                <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
                 <TurnFiles msgs={it.msgs} cwd={session.cwd} partial /></div>
-              case 'recorded-files': return <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
+              case 'recorded-files': return it.turn === runningTurn && it.rows[0]?.sessionId === id ? null :
+                <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
                 <RecordedTurnFiles rows={it.rows} cwd={session.cwd} sessionId={id} /></div>
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
               case 'compacted': return <ContextCommandStatus key={it.key} id={it.id} result={it.result} />
+              case 'recovery': return <RecoveryCompletion key={it.key} message={it.m} />
             }
           })}
           {renderTranscript && incompleteEdits &&
@@ -924,6 +931,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <Minimize2 aria-hidden /><CompressionActivity session={session} />
           </div>}
           {running && session.phase === 'auth' && <AuthCard session={session} messages={tail} />}
+          {!after && historyRecovery && failure}
         </div>
       </div>
 
@@ -941,16 +949,17 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <button type="button" className="link-btn" onClick={() => openScreen('settings')}>Настройки</button>
           </div>}
           <SlowStartHint session={session} />
-          {(session.continuedTo || session.acpRecovery || session.startBlocked === 'reconciliation' || retryPending ||
+          {active && runningTurn !== null && <LiveTurnFiles key={JSON.stringify([id, runningTurn, diagnosticEdits, serverBuild])}
+            sessionId={id} turn={runningTurn} cwd={session.cwd} tail={tail} clipped={!!meta?.before}
+            diagnostic={diagnosticEdits} connected={conn === 'open'} />}
+          {!historyRecovery && ((session.continuedTo || session.acpRecovery || session.startBlocked === 'reconciliation' || retryPending ||
             (session.interrupted && (!session.interrupted.dismissedAt || session.interrupted.reason === 'unknown_result') && !running) ||
             (session.status === 'error' && !session.interrupted && !compactError)) ? (
-            <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
-              session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
-              reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
+            failure
           ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.some(q => queueLocation(session, q, paused) === 'queue')) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
-            ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} runningTurn={runningTurn} waitingTeam={waitingTeam} /></div> : null}
-          {!needsPullReview(session) && <TurnPulls session={session} active={active} />}
+            ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} runningTurn={runningTurn} waitingTeam={waitingTeam} /></div> : null)}
+          {(!needsPullReview(session) || historyRecovery && !!after) && <TurnPulls session={session} active={active} />}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
           {session.chatManagement?.state === 'pending' && !session.archived &&
             <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}
@@ -1132,6 +1141,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
   }, [sessions, session.id])
   const [title, setTitle] = useState(session.title)
   const [editing, setEditing] = useState(false)
+  const [titleSaves, setTitleSaves] = useState(0)
   const cancelTitle = useRef(false)
   useEffect(() => setTitle(session.title), [session.title])
 
@@ -1160,8 +1170,11 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
     }
     const t = title.trim()
     if (!t || t === session.title) { setTitle(session.title); return }
-    const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { title: t })
-    if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+    setTitleSaves(count => count + 1)
+    try {
+      const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { title: t })
+      if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+    } finally { setTitleSaves(count => count - 1) }
   }
 
   return (
@@ -1172,6 +1185,8 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
         <input
           className="chat-title"
           aria-label="Название чата"
+          data-saved-chat-title={editing ? session.title : displayTitle}
+          data-unsent-input={titleSaves || title !== session.title ? 'true' : undefined}
           data-tip={name.details}
           value={editing ? title : displayTitle}
           onFocus={() => setEditing(true)}

@@ -111,6 +111,10 @@ function chunkBudget(context) {
   return Math.max(0, Math.min(CHUNK_LIMIT, (context.contextLimit - context.contextTokens - 1024) * 2));
 }
 
+function inlineContinuation(phase, { name, digest }, offset) {
+  return 'Вызови workflow_skill(' + JSON.stringify({ phase, name, offset, digest, delivery: 'inline' }) + ').';
+}
+
 export function createWorkflowSkillDelivery({ options, lookup, publish }) {
   const pending = new WeakMap();
   const wantedFor = (record, phase) => {
@@ -240,7 +244,8 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
       const offset = requested.offset ?? 0;
       const cursor = selected.contentBytes ?? 0;
       if (offset !== cursor) return { ...base, alreadyDelivered: offset < cursor, nextOffset: cursor,
-        ...(offset > cursor && { available: false, reason: 'Запросите следующую часть по nextOffset' }) };
+        nextAction: inlineContinuation(phaseName, selected, cursor),
+        ...(offset > cursor && { available: false, reason: 'Запрошен байтовый сдвиг дальше подтверждённой части' }) };
       const budget = chunkBudget(context);
       if (budget < 256) return { ...base, available: false, nextOffset: cursor, reason: 'Недостаточно места в текущем контексте' };
       const part = chunkAt(material, offset, budget);
@@ -267,7 +272,6 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
       const material = getMaterial(row);
       if (!material) continue;
       const heading = `[Методика Harness: ${row.name}]\n`;
-      const continuation = `\nПродолжи через workflow_skill с именем ${row.name}, phase ${phaseName} и полученными nextOffset и digest.`;
       const instruction = `Загрузи сейчас штатным skill ${JSON.stringify({ skill: row.name })}. При отказе запроси workflow_skill с delivery=inline.`;
       if (!continuing(row) && material.native && context.nativeSkill &&
           material.bytes + Buffer.byteLength(heading + instruction) <= perSkill) {
@@ -275,12 +279,13 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
           patch: { nativeTurn: context.turn, listed: true } });
         continue;
       }
-      const limit = perSkill - Buffer.byteLength(heading + continuation) - 125;
+      const continuationBytes = Buffer.byteLength('\n\n' + inlineContinuation(phaseName, row, material.bytes));
+      const limit = perSkill - Buffer.byteLength(heading) - continuationBytes;
       if (limit < 64) continue;
       const offset = row.contentBytes ?? 0;
       const part = chunkAt(material, offset, limit);
       const state = part.nextOffset === null ? 'full' : 'partial';
-      const suffix = part.nextOffset === null ? '' : continuation + ` nextOffset=${part.nextOffset}; digest=${row.digest}`;
+      const suffix = part.nextOffset === null ? '' : '\n\n' + inlineContinuation(phaseName, row, part.nextOffset);
       entries.push({ row, text: heading + part.text + suffix, delivery: { state, offset, nextOffset: part.nextOffset },
         patch: { state, channel, bytes: part.end, contentBytes: part.end, nativeTurn: null, listed: false } });
     }

@@ -60,12 +60,12 @@ export function compressionDetail(c: Session['lastCompression']) {
   }
   const blockers = {
     pending_tool: 'Нет результата вызова инструмента', unmatched_tool: 'Не удалось сопоставить вызов и ответ',
-    tool_failed: 'Нужна сверка результата инструмента после ошибки', session_changed: 'Сеанс изменился или остановлен',
+    tool_failed: 'Инструмент завершился с ошибкой. Нужно сверить результат', session_changed: 'Сеанс изменился или остановлен',
     session_busy: 'Состояние чата не позволяет сжать контекст', permission: 'Не решён вопрос о доступе или действие отклонено',
     unsettled_request: 'Остался незавершённый запрос ACP',
   }
   const label = (c.blocker && blockers[c.blocker]) || (c.reason ? labels[c.reason] : 'Сжатие не завершилось')
-  const count = c.attempts || c.blocker ? `${c.attempts} из ${c.retryLimit ?? 2}` : null
+  const count = c.attempts > 0 ? `${c.attempts} из ${c.retryLimit ?? 2}` : null
   return [label, count, c.httpStatus && `HTTP ${c.httpStatus}`].filter(Boolean).join(' · ')
 }
 
@@ -180,6 +180,7 @@ export function quietCompactionTurns(messages: Message[], command = '/compress')
   const turns = new Map<number, QuietCompaction>()
   const groups = new Map<number, Message[]>()
   for (const message of messages) {
+    if (message.kind === 'system' && message.recoveryInfo?.status === 'completed') continue
     const group = groups.get(message.turn)
     if (group) group.push(message)
     else groups.set(message.turn, [message])

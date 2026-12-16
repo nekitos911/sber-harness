@@ -1,8 +1,8 @@
 import { admissionLabel } from '../../lib/admission'
 import { api, qs } from '../../api'
-import type { TurnEditRow } from '../../../../server/turn-edits.js'
+import type { TurnEditRow, TurnEditsPage } from '../../../../server/turn-edits.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
-import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
@@ -180,23 +180,88 @@ function TurnFilesView({ msgs, cwd, partial }: { msgs: Message[]; cwd: string; p
   return <TurnFilesPanel files={files} cwd={cwd} linked={msgs[0].turn !== msgs.at(-1)?.turn} partial={partial} />
 }
 
+// Most live turns fit in the socket tail. A page crossing, a linked answer or
+// a multi-file tool needs the server's full per-turn projection. Text deltas
+// and scrolling never request the same confirmed edit a second time.
+export const LiveTurnFiles = memo(function LiveTurnFiles({ sessionId, turn, cwd, tail, clipped, diagnostic, connected }: {
+  sessionId: string; turn: number; cwd: string; tail: Message[]; clipped: boolean; diagnostic: boolean; connected: boolean
+}) {
+  const { msgs, needsPage } = useMemo(() => {
+    const msgs: Message[] = []
+    let needsPage = clipped && !!tail.length && tail[0].turn === turn && tail[0].kind !== 'user'
+    for (const m of tail) {
+      if (m.turn !== turn || m.sessionId !== sessionId) continue
+      if (!diagnostic && m.kind === 'user' && m.answerTo) needsPage = true
+      if (m.kind !== 'tool' || !m.tool || toolKind(m.tool.name) !== 'edit' || toolStatus(m.tool) !== 'ok') continue
+      if (!pathOf(m.tool.input) || /^(apply_patch|multiedit)$/i.test(m.tool.name)) needsPage = true
+      msgs.push(m)
+    }
+    return { msgs, needsPage }
+  }, [sessionId, turn, tail, clipped, diagnostic])
+  const [snapshot, setSnapshot] = useState<{ cursor: string; rows: TurnEditRow[] }>()
+  const cursor = needsPage ? JSON.stringify([msgs.length, msgs.at(-1)?.id]) : ''
+  useEffect(() => {
+    if (!cursor || !connected) return
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
+    void (async () => {
+      const rows: TurnEditRow[] = []
+      let offset = 0
+      do {
+        const page = await api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(sessionId)}/turn-edits${qs({
+          from: turn, to: turn, live: turn, diagnostic: diagnostic ? 1 : undefined, offset,
+        })}`, undefined, { signal })
+        if (!Array.isArray(page?.items) || page.next !== null && (!Number.isSafeInteger(page.next) || page.next <= offset)) return
+        rows.push(...page.items.filter(row => row.sessionId === sessionId && row.turn === turn))
+        offset = page.next ?? 0
+      } while (offset)
+      if (!signal.aborted) setSnapshot({ cursor, rows })
+    })().catch(() => { /* Keep locally confirmed edits visible while the server is unavailable. */ })
+    return () => controller.abort()
+  }, [cursor, connected, sessionId, turn, diagnostic])
+  const complete = needsPage && snapshot?.cursor === cursor && snapshot.rows.length > 0
+  if (!complete && !msgs.length) return null
+  return <div className="latest-turn-files live-turn-files">
+    {complete ? <RecordedTurnFiles rows={snapshot.rows} cwd={cwd} sessionId={sessionId} /> :
+      <TurnFiles msgs={msgs} cwd={cwd} partial={needsPage} />}
+  </div>
+})
+
 export const RecordedTurnFiles = memo(function RecordedTurnFiles({ rows, cwd, sessionId }: { rows: TurnEditRow[]; cwd: string; sessionId: string }) {
   const files = useMemo(() => groupRecordedTurnFiles(rows, cwd).map((recorded): TurnFile => ({
     file: recorded[0].file,
     added: recorded.reduce((total, row) => total + (row.added ?? 0), 0),
     removed: recorded.reduce((total, row) => total + (row.removed ?? 0), 0),
-    unknown: recorded.some(row => row.added === null || row.removed === null),
+    unknown: recorded.some(row => row.added == null || row.removed == null),
     edits: [],
     recorded,
   })), [rows, cwd])
   return <TurnFilesPanel files={files} cwd={cwd} linked={rows.some(row => row.sourceTurn !== rows[0].sourceTurn)} sessionId={sessionId} />
 })
 
+function TurnLineCounts({ added, removed }: { added: number; removed: number }) {
+  const zero = added === 0 && removed === 0
+  return <span className="diff-stat num">
+    {(added > 0 || zero) && <span className="add">+{added}</span>} {(removed > 0 || zero) && <span className="del">−{removed}</span>}
+  </span>
+}
+
 function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: TurnFile[]; cwd: string; linked: boolean; partial?: boolean; sessionId?: string }) {
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [visibleCount, setVisibleCount] = useState(FILES_PER_PAGE)
   const [query, setQuery] = useState('')
+  const coverageId = useId()
+  const counts = useMemo(() => {
+    let complete = 0, added = 0, removed = 0
+    for (const file of files) {
+      if (file.unknown) continue
+      complete++
+      added += file.added
+      removed += file.removed
+    }
+    return { complete, added, removed }
+  }, [files])
   const paged = files.length > FILES_PER_PAGE
   const needle = paged ? query.trim().toLowerCase().replaceAll('\\', '/') : ''
   const filtered = useMemo(() => needle
@@ -210,18 +275,27 @@ function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: Tur
     const root = normPath(cwd)
     return a.startsWith(`${root}/`) ? f.slice(cwd.replace(/[\\/]+$/, '').length + 1) : f
   }
-  const added = files.reduce((a, file) => a + file.added, 0)
-  const removed = files.reduce((a, file) => a + file.removed, 0)
-  const unknown = files.some(file => file.unknown)
+  const limited = counts.complete > 0 && counts.complete < files.length
+  const coverageHelp = 'В сумму входят только файлы, для которых полностью подсчитаны добавленные и удалённые строки.'
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
-      <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => { if (open) reset(''); setOpen(!open) }}>
-        <span>Изменения за {linked ? 'запрос' : 'ход'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}{partial ? ' · неполные данные' : ''}</span>
-        {unknown ? <span className="muted">Статистика неполная</span> : <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>}
+      <button type="button" className="turn-files-head" aria-expanded={open} aria-describedby={limited ? coverageId : undefined}
+        onClick={() => { if (open) reset(''); setOpen(!open) }}>
+        <span className="turn-files-summary">
+          <span>Изменения за {linked ? 'запрос' : 'ход'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
+          {counts.complete > 0 && <>{' '}<span className="turn-files-counts">
+            <TurnLineCounts added={counts.added} removed={counts.removed} />
+            {limited && <> <span className="muted" data-tip={coverageHelp}>по {counts.complete} из {files.length}</span></>}
+          </span></>}
+          {partial && <> <span className="muted turn-files-scope">Загружена часть списка файлов</span></>}
+        </span>
         <ChevronRight className="chev" aria-hidden />
       </button>
+      {limited && <span id={coverageId} hidden>{coverageHelp}</span>}
       {open && <>
-        <div className="muted">По журналу инструментов записи</div>
+        <div className="muted">{counts.complete === 0
+          ? 'В журнале записи нет полного набора данных о строках до и после правок.'
+          : 'По журналу инструментов записи'}</div>
         {paged && <div className="turn-files-nav">
           <input type="search" className="input" value={query} aria-label="Найти изменённый файл" placeholder="Имя или путь"
             onChange={event => reset(event.target.value)} />
@@ -276,7 +350,7 @@ const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSele
           <FileCode className="turn-file-icon" aria-hidden />
           <span className="turn-file-name ellipsis" data-tip={f}>{name}</span>
           {dir && <span className="muted ellipsis turn-file-dir" data-tip={dir}>{dir}</span>}
-          {c.unknown ? <span className="muted">Статистика недоступна</span> : <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>}
+          {c.unknown ? <span className="muted">Статистика недоступна</span> : <TurnLineCounts added={c.added} removed={c.removed} />}
           {extension && <span className="turn-file-ext" aria-hidden>· {extension}</span>}
         </>}
       >

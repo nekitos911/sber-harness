@@ -41,6 +41,10 @@ const fixture = `
       { id: 'cli', kind: 'chat', agent: 'mock', title: 'Imported chat', origin: 'cli',
         status: 'idle', preview: '', cwd: '/synthetic/checkouts/feature', workspaceId: 'fast',
         worktreePath: '/synthetic/checkouts/feature', worktreeKind: 'linked',
+        createdAt: now, lastActivityAt: now, updatedAt: now },
+      { id: 'moving', kind: 'chat', agent: 'mock', title: 'Moving chat',
+        status: 'idle', preview: '', cwd: '/synthetic/checkouts/detached', workspaceId: 'slow',
+        worktreePath: '/synthetic/checkouts/detached', worktreeKind: 'linked',
         createdAt: now, lastActivityAt: now, updatedAt: now }] })
   setSbPrefs({ showCli: false })
   window.fixture = { getState, activeTabOfView, setSbPrefs }
@@ -82,8 +86,10 @@ try {
               await slow
               body = [
                 { path: '/synthetic/checkouts/detached', branch: null, main: false, detached: true, head,
-                  meta: { createdFrom: { ref: '', commit: origin } } },
+                  meta: { createdBy: 'user', createdFrom: { ref: '', commit: origin } } },
                 { path: '/synthetic/checkouts/external', branch: 'external', main: false, head, comparisonBase: 'trunk' },
+                { path: '/synthetic/checkouts/local', branch: 'topic/' + 'long-branch-name-'.repeat(10), main: false,
+                  head, comparisonBase: 'develop', dirty: 3, meta: { createdBy: 'user', label: 'Длинный ярлык ' + 'дерева '.repeat(24) } },
               ]
             }
             if (id === 'fast') {
@@ -139,11 +145,14 @@ try {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text)
     return result.result.value
   }
+  await call('Emulation.setDeviceMetricsOverride', { width: 900, height: 900, deviceScaleFactor: 1, mobile: false })
   await call('Page.navigate', { url })
   await waitFor(() => counts.has('fastfalse') && counts.has('slowfalse') && failEmpty, 'three pending Git requests')
   const chat = 'document.querySelector("#project-children-fast [data-session-id=existing]")'
+  const moving = 'document.querySelector("#project-children-slow [data-session-id=moving]")'
   const tree = 'document.querySelector("#project-children-fast .tree-wt-target")'
   assert.ok(await evaluate(`!!${chat}`), 'the delivered chat must render while Git is blocked')
+  assert.equal(await evaluate(`!!${moving} && !${moving}.closest('.sb-linked')`), true)
   assert.match(await evaluate(`${tree}.getAttribute('aria-description')`), /Ожидаются сведения Git/)
   assert.equal(await evaluate('document.querySelectorAll("#project-children-fast .tree-wt .actions button").length'), 0)
   assert.ok(await evaluate('!!document.querySelector("#project-children-empty .tree-skel")'))
@@ -164,10 +173,12 @@ try {
   assert.deepEqual(await evaluate(`(() => {
     const row = ${tree}
     row.focus()
-    const badge = row.querySelector('.wt-origin')
-    return [document.activeElement === row, badge.textContent, badge.clientWidth >= badge.scrollWidth,
-      badge.getBoundingClientRect().right <= row.getBoundingClientRect().right]
-  })()`), [true, 'От aaaaaaa', true, true])
+    const name = row.querySelector('.label')
+    const subtitle = row.querySelector('.wt-origin')
+    return [document.activeElement === row, name.textContent.startsWith('Длинное '), subtitle.textContent,
+      subtitle.offsetTop > name.offsetTop, subtitle.clientWidth > 0,
+      subtitle.getBoundingClientRect().right <= row.getBoundingClientRect().right]
+  })()`), [true, true, 'От aaaaaaa · feature', true, true, true])
   const details = await evaluate(`${tree}.dataset.tip`)
   assert.equal(await evaluate(`${tree}.getAttribute('aria-description')`), details)
   assert.ok(details.includes('Создано от ' + origin))
@@ -187,10 +198,49 @@ try {
   await waitFor(() => evaluate('document.querySelectorAll("#project-children-slow .sb-disclosure-trigger").length === 2'), 'slow project grouped')
   const groups = await evaluate('[...document.querySelectorAll("#project-children-slow .sb-disclosure-trigger .label")].map(el => el.textContent)')
   assert.ok(groups.includes('От коммита aaaaaaa (1)'))
-  assert.ok(groups.includes('Сравнение с trunk (1)'))
+  assert.ok(groups.includes('Сейчас на bbbbbbb (2)'))
+  assert.equal(await evaluate(`${moving}.closest('.sb-linked [aria-label="От коммита aaaaaaa"]') !== null`), true)
+  assert.equal(await evaluate('document.querySelectorAll("[data-session-id=moving]").length'), 1)
+  assert.equal(await evaluate('fixture.activeTabOfView(fixture.getState())'), 's:existing')
+  const currentGroup = 'document.querySelector(\'[aria-label="Сейчас на bbbbbbb"]\')'
+  const currentTrigger = `${currentGroup}.previousElementSibling`
+  assert.equal(await evaluate(`!${currentGroup}.textContent.includes('bbbbbbb')`), true)
+  await evaluate(`${currentTrigger}.click()`)
+  assert.equal(await evaluate(`${currentTrigger}.getAttribute('aria-expanded')`), 'false')
+  await evaluate('fixture.setSbPrefs({ showCli: false })')
+  await waitFor(() => evaluate(`${currentTrigger}.textContent.includes('(1)')`), 'external checkout filtered')
+  await evaluate('fixture.setSbPrefs({ showCli: true })')
+  await waitFor(() => evaluate(`${currentTrigger}.textContent.includes('(2)')`), 'external checkout restored')
+  assert.equal(await evaluate(`${currentTrigger}.getAttribute('aria-expanded')`), 'false')
+  await evaluate(`${currentTrigger}.click()`)
+  const longRow = `${currentGroup}.querySelector('[data-tip^="topic/"]').closest('.tree-wt')`
+  assert.deepEqual(await evaluate(`(() => {
+    const row = ${longRow}
+    const title = row.querySelector('.label')
+    const subtitle = row.querySelector('.wt-origin')
+    const actions = row.querySelector('.actions')
+    const action = actions.querySelector('button')
+    action.focus()
+    const hit = action.getBoundingClientRect()
+    return [title.offsetWidth > 0 && title.scrollWidth > title.clientWidth,
+      subtitle.textContent.startsWith('topic/'), subtitle.scrollWidth > subtitle.clientWidth,
+      title.getBoundingClientRect().right <= actions.getBoundingClientRect().left,
+      actions.getBoundingClientRect().right <= row.getBoundingClientRect().right,
+      document.activeElement === action, action.contains(document.elementFromPoint(hit.x + hit.width / 2, hit.y + hit.height / 2))]
+  })()`), [true, true, true, true, true, true, true])
   const slowDetails = await evaluate('[...document.querySelectorAll("#project-children-slow .tree-wt-target")].map(el => el.dataset.tip)')
   assert.ok(slowDetails.some(tip => tip.includes('HEAD отсоединён') && tip.includes('Создано от ' + origin)))
   assert.ok(slowDetails.some(tip => tip.includes('Внешнее дерево') && tip.includes('База сравнения · trunk')))
+  if (process.env.HARNESS_TEST_SIDEBAR_SCREENSHOT) {
+    const file = process.env.HARNESS_TEST_SIDEBAR_SCREENSHOT
+    const clip = await evaluate(`(() => {
+      const { x, y, width, height } = document.querySelector('.sidebar').getBoundingClientRect()
+      return { x, y, width, height, scale: 1 }
+    })()`)
+    const { data } = await call('Page.captureScreenshot', { clip })
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, Buffer.from(data, 'base64'))
+  }
   console.log('Sidebar cold start, independent enrichment and retry passed')
 } finally {
   releaseFast()

@@ -3,6 +3,20 @@ import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, C
 import { sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
+// CSS restarts an animation after display:none. Anchor each new instance to
+// the same document time while leaving timing and motion preferences in CSS.
+if (typeof document !== 'undefined') {
+  document.addEventListener('animationstart', (event) => {
+    if (event.animationName !== 'activity-spin' || !(event.target instanceof Element)) return
+    const animations = event.target.getAnimations({ subtree: !!event.pseudoElement })
+    for (const animation of animations) {
+      if (animation instanceof CSSAnimation && animation.animationName === event.animationName && animation.timeline === document.timeline) {
+        animation.startTime = 0
+      }
+    }
+  })
+}
+
 type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {

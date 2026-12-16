@@ -4,6 +4,7 @@ import { api, errorText, qs } from '../api'
 import { activeTabOfView, getState, openTab, tabKey, useStore, wtKey, type Tab } from '../store'
 import { loadPr, PR_STATE, usePr } from '../lib/pr'
 import { parseDiff, type DiffFile, type DiffLine } from '../lib/diff'
+import type { PrFileChange } from '../lib/pr-diff'
 import { fullTime, plural } from '../lib/format'
 import { chatDiff } from '../lib/chatDiff'
 import type { Message } from '../types'
@@ -42,6 +43,8 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   const key = tabKey({ kind: 'diff', cwd, path, rev })
   const active = useStore((s) => s.view.kind === 'wt' && wtKey(s.view.cwd) === wtKey(cwd) && activeTabOfView(s) === key)
   const git = useGit(active && !rev ? cwd : null)
+  // The paths and their line counts can arrive separately for one Git scan.
+  const gitRead = git?.scanId ?? git
 
   useEffect(() => {
     if (!active) return
@@ -62,7 +65,7 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
       }
     })
     return () => request.abort()
-  }, [active, cwd, path, rev, scope, tick, git])
+  }, [active, cwd, path, rev, scope, tick, gitRead])
 
   const diff = result?.scope === scope ? result.diff : null
   const { files, keys } = useMemo(() => {
@@ -235,8 +238,8 @@ function DeferredLines({ rows, children }: { rows: number; children: ReactNode }
   return ready ? children : <div ref={space} aria-hidden style={{ height: 36 + rows * 20 }} />
 }
 
-export const FileDiff = memo(function FileDiff({ cwd, f, open, defer = false, hideZeroCounts = false, split = false, openSource = true, limit = FILE_LINES }: {
-  cwd: string; f: DiffFile; open: boolean; defer?: boolean; hideZeroCounts?: boolean; split?: boolean; openSource?: boolean; limit?: number
+export const FileDiff = memo(function FileDiff({ cwd, f, change, open, defer = false, hideZeroCounts = false, split = false, openSource = true, limit = FILE_LINES }: {
+  cwd: string; f: DiffFile; change?: PrFileChange; open: boolean; defer?: boolean; hideZeroCounts?: boolean; split?: boolean; openSource?: boolean; limit?: number
 }) {
   const { dir, name } = splitPath(f.path)
   // Filtering can move a file to index zero without discarding its line selection.
@@ -250,19 +253,20 @@ export const FileDiff = memo(function FileDiff({ cwd, f, open, defer = false, hi
         onClick={() => openTab({ kind: 'file', cwd, path: f.path })} />}
       summary={<>
         <span className="ellipsis" data-tip={f.oldPath && f.oldPath !== f.path ? `${f.oldPath} → ${f.path}` : f.path}>
-          {f.status === 'renamed' && f.oldPath ? <span className="mono">{f.oldPath} → {f.path}</span> : <><strong>{name}</strong>{dir && <span className="muted"> {dir}</span>}</>}
+          {(f.status === 'renamed' || change?.status === 'copied') && f.oldPath ? <span className="mono">{f.oldPath} → {f.path}</span> : <><strong>{name}</strong>{dir && <span className="muted"> {dir}</span>}</>}
         </span>
-        {f.status !== 'modified' && <span className="chip">{STATUS[f.status]}</span>}
+        {!change && f.status !== 'modified' && <span className="chip">{STATUS[f.status]}</span>}
         <span className="grow" />
-        <span className="diff-stat num">
+        {(!change || change.counts) && <span className="diff-stat num">
           {(!hideZeroCounts || f.added > 0) && <span className="add">+{f.added}</span>}
           {' '}
           {(!hideZeroCounts || f.removed > 0) && <span className="del">−{f.removed}</span>}
-        </span>
+        </span>}
       </>}
     >
-      {f.status === 'binary'
+      {change?.binary || f.status === 'binary'
         ? <p className="muted diff-note">Двоичный файл, содержимое не показывается.</p>
+        : change && !f.lines.length ? <p className="muted diff-note">{change.counts || change.previousPath ? 'Нет изменений строк.' : 'Сведения об изменённых строках отсутствуют.'}</p>
         : lazy ? <DeferredLines rows={Math.min(f.lines.length, limit)}>{lines}</DeferredLines> : lines}
     </Disclosure>
   )

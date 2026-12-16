@@ -14,8 +14,9 @@ type Submission = { text: string; clientMessageId: string; deliveryMode: string;
 function browser() {
   const values = new Map<string, string>()
   const tabs = new Set<EventTarget>()
+  const lateTimers: (() => void)[] = []
   let denied = false
-  function tab(api: (method: string, route: string, body: Submission) => Promise<unknown>) {
+  function tab(api: (method: string, route: string, body: Submission, opts?: { steerAdmissionVersion?: string }) => Promise<unknown>, version?: string) {
     const window = new EventTarget()
     tabs.add(window)
     const update = (key: string, newValue: string | null) => {
@@ -33,11 +34,16 @@ function browser() {
       setItem: (key: string, value: string) => update(key, value),
       removeItem: (key: string) => update(key, null),
     }
-    const state = { conn: 'open', authExpired: false, features: ['routed-delivery'], sessions: [{ id: 'chat', kind: 'chat' }] }
+    const state = { conn: 'open', authExpired: false, features: ['routed-delivery'],
+      sessions: [{ id: 'chat', kind: 'chat', status: 'idle', turnCount: 1, steerAdmissionVersion: version }] }
     const listeners = new Set<() => void>()
     const mod = {}
-    runInNewContext(source + '\nObject.assign(exports, { useOutbox, deliver, dismissOutgoing, reconcileOutbox })', {
-      exports: mod, window, localStorage, crypto, CustomEvent, performance, setTimeout, queueMicrotask,
+    runInNewContext(source + '\nObject.assign(exports, { useOutbox, deliver, dismissOutgoing, reconcileOutbox, cancelOutgoing, wakeReceiptChecks })', {
+      exports: mod, window, localStorage, crypto, CustomEvent, performance, queueMicrotask,
+      setTimeout: (callback: () => void, delay: number) => {
+        if (delay >= 2000) lateTimers.push(callback)
+        else queueMicrotask(callback)
+      },
       require: (name: string) => ({
         react: { useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot() },
         '../api': { api, ApiError, errorText: (e: Error) => e.message },
@@ -46,25 +52,222 @@ function browser() {
       })[name],
     })
     const outbox = mod as typeof import('./outbox.ts')
-    return { ...outbox, read: () => Array.from(outbox.useOutbox('chat')), connect: (conn: string) => {
+    return { ...outbox, read: () => Array.from(outbox.useOutbox('chat')), online: () => window.dispatchEvent(new Event('online')),
+      stop: () => { state.sessions[0].status = 'done' }, connect: (conn: string) => {
       state.conn = conn
       listeners.forEach(listener => listener())
     } }
   }
-  return { tab, values, denyWrites: () => { denied = true } }
+  return { tab, values, nextLateRead: () => lateTimers.shift()?.(), denyWrites: () => { denied = true } }
 }
 
 class ApiError extends Error {
   status: number
   responseLost = false
-  constructor(message: string, status: number) {
+  readonly data: unknown
+  constructor(message: string, status: number, responseLost = false, data: unknown = { error: message }) {
     super(message)
     this.status = status
+    this.responseLost = responseLost
+    this.data = data
   }
 }
 const deniedPost = async () => { throw new ApiError('Rejected', 403) }
 const noRequests = async () => { assert.fail('Unexpected request') }
 const tick = () => new Promise(resolve => setImmediate(resolve))
+
+for (const scenario of ['missing', 'second-ack-lost', 'uncertain', 'malformed', 'reconnected', 'old-runtime', 'admitted-while-waiting']) {
+  test(`fresh steer admission recovery: ${scenario}`, async () => {
+    const { tab } = browser()
+    const posts: string[] = []
+    let id = ''
+    let reads = 0
+    const a = tab(async (method, route, body, opts) => {
+      if (method === 'POST') {
+        posts.push(JSON.stringify(body))
+        id = body.clientMessageId
+        if (posts.length === 2) {
+          assert.equal(reads, 3)
+          assert.equal(route, '/sessions/chat/messages/recover')
+          assert.equal(opts?.steerAdmissionVersion, 'current-runtime:1')
+          if (scenario !== 'second-ack-lost') return receipt(id)
+        }
+        throw new ApiError('No response', 0, true)
+      }
+      assert.equal(route, '/sessions/chat/delivery/' + id)
+      reads++
+      if (scenario === 'admitted-while-waiting' && reads === 2 || scenario === 'second-ack-lost' && reads === 4) return receipt(id)
+      if (scenario === 'uncertain' && reads === 2) throw new ApiError('No response', 0, true)
+      if (scenario === 'malformed' && reads === 2) {
+        const missing = 'Сервер пока не принял сообщение'
+        throw new ApiError(missing, 404, false, { error: [missing] })
+      }
+      if (scenario === 'reconnected' && reads === 2) {
+        a.connect('closed')
+        a.connect('open')
+      }
+      throw new ApiError('Сервер пока не принял сообщение', 404)
+    }, scenario === 'old-runtime' ? undefined : 'current-runtime:1')
+    await a.deliver('chat', 'Continue', 'steer')
+    const repeated = ['missing', 'second-ack-lost'].includes(scenario)
+    assert.equal(posts.length, repeated ? 2 : 1)
+    assert.equal(new Set(posts).size, 1)
+    assert.equal(a.read()[0].receipt?.state, repeated || scenario === 'admitted-while-waiting' ? 'queued' : undefined)
+  })
+}
+
+test('a reconnect checks the original ID after both HTTP responses are lost', async () => {
+  const { tab } = browser()
+  let originalId = ''
+  let available = false
+  const methods: string[] = []
+  const a = tab(async (method, route, body) => {
+    methods.push(method)
+    if (method === 'POST') originalId = body.clientMessageId
+    else {
+      assert.equal(route, '/sessions/chat/delivery/' + originalId)
+      if (available) return receipt(originalId)
+    }
+    throw new ApiError('No response', 0, true)
+  })
+  await a.deliver('chat', 'Original request', 'queue')
+  assert.equal(a.read()[0].error, null)
+  assert.equal(a.read()[0].checking, 'receipt')
+  a.connect('closed')
+  available = true
+  a.connect('open')
+  await tick()
+  assert.equal(a.read()[0].receipt?.state, 'queued')
+  assert.equal(a.read()[0].error, null)
+  assert.equal(methods.filter(method => method === 'POST').length, 1)
+})
+
+test('ambiguous receipts stay read-only and WS signals are bounded until the chat is reopened', async () => {
+  const { tab, nextLateRead } = browser()
+  let originalId = ''
+  let reads = 0
+  let posts = 0
+  let available = false
+  const a = tab(async (method, route, body) => {
+    if (method === 'POST') {
+      posts++
+      originalId = body.clientMessageId
+      throw new ApiError('No response', 0, true)
+    }
+    assert.equal(route, '/sessions/chat/delivery/' + originalId)
+    reads++
+    if (available) return { receipt: { ...receipt(originalId).receipt, state: 'unknown_delivery' } }
+    if (reads === 1) throw new ApiError('No response', 0, true)
+    if (reads === 2) throw new ApiError('Чат не найден', 404)
+    if (reads === 3) return null
+    throw new ApiError('Сервер пока не принял сообщение', 404)
+  })
+  await a.deliver('chat', 'Original request', 'steer')
+  const interactiveReads = reads
+  for (let i = 0; i < 12; i++) {
+    a.wakeReceiptChecks('other-chat')
+    a.wakeReceiptChecks('chat')
+    await tick()
+  }
+  assert.equal(reads - interactiveReads, 3)
+  for (let i = 0; i < 3; i++) {
+    a.wakeReceiptChecks('chat', originalId)
+    await tick()
+  }
+  assert.equal(reads - interactiveReads, 4)
+  for (let i = 0; i < 5; i++) {
+    nextLateRead()
+    await tick()
+  }
+  assert.equal(reads - interactiveReads, 7)
+  assert.ok(a.read()[0].error)
+  available = true
+  a.reconcileOutbox('chat')
+  await tick()
+  assert.equal(a.read()[0].receipt?.state, 'unknown_delivery')
+  assert.equal(a.read()[0].error, null)
+  a.wakeReceiptChecks('chat')
+  await tick()
+  assert.equal(reads - interactiveReads, 8)
+  assert.equal(posts, 1)
+})
+
+test('exact receipt misses on an older runtime stay read-only', async () => {
+  const { tab } = browser()
+  let reads = 0
+  let posts = 0
+  const a = tab(async method => {
+    if (method === 'POST') {
+      posts++
+      if (posts > 1) assert.fail('Unexpected automatic replay')
+      throw new ApiError('No response', 0, true)
+    }
+    reads++
+    throw new ApiError('Сервер пока не принял сообщение', 404)
+  })
+  await a.deliver('chat', 'Original request', 'steer')
+  assert.ok(reads >= 3)
+  assert.equal(posts, 1)
+})
+
+test('a recovered transport can read a stopped chat while an earlier check is in flight', async () => {
+  const { tab } = browser()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let originalId = ''
+  let reads = 0
+  let posts = 0
+  const a = tab(async (method, route, body) => {
+    if (method === 'POST') {
+      posts++
+      originalId = body.clientMessageId
+      throw new ApiError('No response', 0, true)
+    }
+    assert.equal(route, '/sessions/chat/delivery/' + originalId)
+    if (++reads === 1) await held
+    if (reads <= 4) throw new ApiError('No response', 0, true)
+    return { receipt: { ...receipt(originalId).receipt, state: 'cancelled' } }
+  })
+  const send = a.deliver('chat', 'Original request', 'steer')
+  await tick()
+  a.stop()
+  a.online()
+  a.online()
+  release()
+  await send
+  await tick()
+  assert.equal(reads, 5)
+  assert.equal(posts, 1)
+  assert.equal(a.read()[0].receipt?.state, 'cancelled')
+  assert.equal(a.read()[0].error, null)
+})
+
+test('a late send response cannot replace a cancelled receipt', async () => {
+  const { tab } = browser()
+  let originalId = ''
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const methods: string[] = []
+  const a = tab(async (method, _route, body) => {
+    methods.push(method)
+    if (method === 'DELETE') return { receipt: { ...receipt(originalId).receipt, state: 'cancelled' } }
+    assert.equal(method, 'POST')
+    originalId = body.clientMessageId
+    await held
+    return receipt(originalId)
+  })
+  const send = a.deliver('chat', 'Original request', 'queue')
+  await a.cancelOutgoing(originalId)
+  release()
+  await send
+  a.connect('closed')
+  a.connect('open')
+  a.reconcileOutbox('chat')
+  await tick()
+  assert.equal(a.read()[0].receipt?.state, 'cancelled')
+  assert.equal(a.read()[0].checking, false)
+  assert.deepEqual(methods, ['POST', 'DELETE'])
+})
 
 test('independent tabs retain all IDs across reloads and respect deletions', async () => {
   const { tab } = browser()

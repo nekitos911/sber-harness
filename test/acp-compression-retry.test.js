@@ -36,13 +36,13 @@ test('a bounded set of short instructions can span multiple UI history pages', (
   assert.match(compressionCheckpoint(entries, 1) ?? '', /Instruction 30/);
 });
 
-async function setup(t, mode) {
+async function setup(t, mode, { project = mode.startsWith('work-exhausted'), autoResume = true } = {}) {
   const root = tmpDir();
   const shim = path.join(root, 'fixture.cmd');
   const log = path.join(root, 'requests.jsonl');
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
-  const cwd = mode.startsWith('work-exhausted') ? makeRepo(path.join(root, 'sample')) : root;
-  const h = await startTestServer({ workspaces: { root, repos: cwd === root ? [] : [cwd] }, recovery: { autoResume: true },
+  const cwd = project ? makeRepo(path.join(root, 'sample')) : root;
+  const h = await startTestServer({ workspaces: { root, repos: cwd === root ? [] : [cwd] }, recovery: { autoResume },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url)),
       isolatedHome: true, modelsDiscovery: null, transport: 'acp', approvalMode: 'auto',
@@ -155,6 +155,56 @@ for (const [mode, blocker] of [['pending', 'pending_tool'], ['failed', 'tool_fai
     assert.equal(s.lastCompression.blocker, blocker);
     assert.equal(s.lastCompression.attempts, 0);
     assert.equal(s.acpRecovery?.reason, 'unknown_delivery');
+    assert.equal(x.prompts().length, 1);
+  });
+}
+
+test('a refused method lookup followed by a read does not strand the chat after compression', async t => {
+  const x = await setup(t, 'work-lookup-only', { project: true });
+  await x.send();
+  const s = await waitFor(async () => {
+    const row = await x.state();
+    return (row.startBlocked || row.acpRecovery?.state === 'required' || row.acpRecovery?.state === 'exhausted' ||
+      row.turnCount >= 3 && row.status === 'idle') && row;
+  }, { what: 'automatic work after reading the interrupted context' });
+  assert.equal(s.status, 'idle');
+  assert.equal(s.startBlocked ?? null, null);
+  assert.equal(s.turnCount, 3);
+  const [before, review, next] = x.prompts();
+  assert.equal(x.prompts().length, 3);
+  assert.notEqual(before.sessionId, review.sessionId);
+  assert.match(review.text, /Не меняй файлы/);
+  assert.match(next.text, /Продолжение после сверки/);
+  assert.doesNotMatch(review.text + next.text, /#shrink-test|node --version|save_result|validateSpec/);
+  const notes = (await x.messages()).filter(m => m.recoveryInfo);
+  assert.equal(notes.length, 1);
+  assert.deepEqual(notes[0].recoveryInfo, { status: 'completed', cause: 'compression', continued: true, confirmationRequired: false });
+});
+
+for (const mode of ['work-failed', 'work-failed-method']) test('one inspection without replay after a possible effect and ' + mode, async t => {
+  const x = await setup(t, mode, { project: true });
+  await x.send();
+  const s = await waitFor(async () => {
+    const row = await x.state();
+    return (row.startBlocked === 'reconciliation' || row.acpRecovery?.state === 'required') && row;
+  }, { what: 'inspection after blocked compression' });
+  assert.equal(s.startBlocked, 'reconciliation');
+  assert.equal(s.lastCompression.blocker, 'tool_failed');
+  assert.equal(s.lastCompression.attempts, 0);
+  assert.equal(x.prompts().length, 2);
+  const [before, after] = x.prompts();
+  assert.notEqual(after.sessionId, before.sessionId);
+  assert.match(after.text, /Не меняй файлы/);
+  assert.doesNotMatch(after.text, /#shrink-test|node --version|save_result|validateSpec/);
+  assert.equal((await x.h.api('GET', x.base + '/delivery/compression-test')).body.receipt.state, 'unknown_delivery');
+});
+
+for (const [mode, autoResume] of [['pending', true], ['orphan', true], ['duplicate', true], ['failed', false]]) {
+  test('no new context for unsafe or disabled automatic inspection ' + mode, async t => {
+    const x = await setup(t, 'work-' + mode, { project: true, autoResume });
+    await x.send();
+    const s = await x.settled();
+    assert.equal(s.acpRecovery?.state, 'required');
     assert.equal(x.prompts().length, 1);
   });
 }

@@ -15,6 +15,29 @@ async function fixture(t) {
   return { root: h.dataDir, get };
 }
 
+test('a cold Git panel can show paths first, with statistics restricted to its own checkout and read', async t => {
+  const { root, get } = await fixture(t);
+  const a = makeRepo(path.join(root, 'first'));
+  const b = makeRepo(path.join(root, 'second'));
+  fs.writeFileSync(path.join(a, 'README.md'), 'one\ntwo\nthree\n');
+  fs.writeFileSync(path.join(a, 'notes.txt'), 'a\nb\n');
+  const list = await get(a, 'git/status', { progressive: '1' });
+  assert.deepEqual(list.files.map(file => file.path), ['README.md', 'notes.txt']);
+  assert.equal(typeof list.statsId, 'string');
+  assert.equal(list.totals, undefined);
+  const other = await get(b, 'git/status', { statsId: list.statsId });
+  assert.deepEqual(other.files, []);
+  assert.equal(other.statsId, undefined);
+  const final = await get(a, 'git/status', { statsId: list.statsId });
+  assert.equal(final.statsId, undefined);
+  assert.equal(final.files.find(file => file.path === 'notes.txt').added, 2);
+  assert.ok(final.totals.added >= 3);
+  fs.writeFileSync(path.join(a, 'notes.txt'), 'changed\n');
+  const fresh = await get(a, 'git/status', { statsId: list.statsId });
+  assert.equal(fresh.files.find(file => file.path === 'notes.txt').added, 1);
+  assert.deepEqual((await get(b, 'git/status', { progressive: '1' })).totals, { added: 0, removed: 0 });
+});
+
 test('parallel repository reads preserve Git patch order, line counts and fresh disk changes', async t => {
   const { root, get } = await fixture(t);
   const clean = makeRepo(path.join(root, 'clean'));

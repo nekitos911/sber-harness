@@ -86,7 +86,7 @@
 .pr-diff-toolbar .segmented { margin-left: auto; }
 .pr-diff-toolbar .icon-btn[aria-pressed="true"] { color: var(--ink); background: var(--active); }
 .pr-diff-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 12px; }
-.pr-diff-layout[data-tree] { grid-template-columns: clamp(184px, 26%, 380px) minmax(0, 1fr); }
+.pr-diff-layout[data-tree] { grid-template-columns: clamp(220px, 29%, 380px) minmax(0, 1fr); }
 .pr-changes .dp-files {
   position: sticky;
   top: 90px;
@@ -101,9 +101,23 @@
 .pr-tree-scroll details { min-width: 0; }
 .pr-tree-scroll summary { list-style: none; cursor: pointer; }
 .pr-tree-scroll details[open] > summary .chev { transform: rotate(90deg); }
-.pr-tree-branch { margin-left: 11px; border-left: 1px solid var(--rule); padding-left: 2px; }
-.pr-tree-scroll .dp-file { height: 26px; gap: 6px; cursor: pointer; }
-.pr-tree-scroll .dp-file svg { width: 14px; height: 14px; flex: none; color: var(--ink-3); }
+.pr-tree-branch { margin-left: 9px; border-left: 1px solid var(--rule); padding-left: 2px; }
+.pr-tree-branch .pr-tree-branch .pr-tree-branch .pr-tree-branch { margin-left: 0; border: 0; padding: 0; }
+.pr-tree-scroll .dp-file { height: 28px; gap: 6px; cursor: pointer; font-size: var(--fs-md); }
+.pr-tree-scroll .file-row { font-size: var(--fs-md); }
+.pr-tree-scroll summary > .ellipsis { direction: rtl; text-align: left; }
+.pr-tree-status { width: 16px; flex: none; text-align: center; font-size: var(--fs-sm); font-weight: 600; }
+.pr-tree-counts { flex: none; display: inline-flex; gap: 4px; font-size: var(--fs-sm); }
+.pr-tree-counts .add { color: var(--add-ink); }
+.pr-tree-counts .del { color: var(--del-ink); }
+.pr-file-operation { padding-inline: 5px; font-size: var(--fs-md); }
+.pr-changes [data-change] { --change-color: var(--ink-3); }
+.pr-changes [data-change="added"] { --change-color: var(--add-ink); }
+.pr-changes [data-change="deleted"] { --change-color: var(--del-ink); }
+.pr-changes [data-change="modified"] { --change-color: var(--lamp-run); }
+.pr-changes [data-change="renamed"], .pr-changes [data-change="copied"] { --change-color: var(--lamp-wait); }
+.pr-file-operation, .pr-tree-status { color: var(--change-color); }
+.pr-tree-scroll [data-change="deleted"] .ellipsis { text-decoration: line-through; text-decoration-color: var(--ink-3); }
 .pr-tree-scroll :focus-visible { outline-offset: -2px; }
 .pr-changes .diff-file { margin: 0; }
 .pr-changes .disclosure-toggle { scroll-margin-block-start: 104px; }

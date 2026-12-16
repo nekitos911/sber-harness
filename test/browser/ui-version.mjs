@@ -76,6 +76,19 @@ const fixture = `
     flushSync(() => button('Оставить текущее окно').click())
     document.querySelector('textarea').removeAttribute('data-unsent-input')
 
+    const name = document.createElement('input')
+    name.value = 'Сохранённое название'
+    name.dataset.savedChatTitle = name.value
+    document.body.append(name)
+    flushSync(() => offer.click())
+    check(!!button('Обновить это окно'), 'saved chat name is not a draft')
+    flushSync(() => button('Оставить текущее окно').click())
+    name.value = ''
+    flushSync(() => offer.click())
+    check(!button('Обновить это окно'), 'a cleared chat name still being edited prevents a reload')
+    flushSync(() => button('Оставить текущее окно').click())
+    name.remove()
+
     update({ conn: 'closed', connectionAttempt: 1 })
     check(button('Обновить до 0.1.60') === offer, 'offer retained while disconnected')
     flushSync(() => offer.click())

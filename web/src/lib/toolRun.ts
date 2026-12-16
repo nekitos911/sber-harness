@@ -1,5 +1,8 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
 import type { BackgroundShell, Message, ToolCall } from '../types'
+import { EDIT_TOOL, obj, pathOf, safeToolText } from '../../../server/chat-diff.js'
+
+export { obj, pathOf, safeToolText }
 
 const plural = (n: number, [one, few, many]: [string, string, string]) =>
   n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many
@@ -7,7 +10,7 @@ const plural = (n: number, [one, few, many]: [string, string, string]) =>
 export type ToolKind = 'edit' | 'shell' | 'agent' | 'mcp' | 'read' | 'search' | 'web' | 'other'
 
 const KIND: [ToolKind, RegExp][] = [
-  ['edit', /^(edit|replace|write_file|writefile|write|multiedit|notebookedit|apply_patch|create_file|str_replace\w*)$/i],
+  ['edit', EDIT_TOOL],
   ['shell', /^(run_shell_command|bash|shell|exec_command)$/i],
   ['read', /^(read_file|readfile|read|read_many_files|readmanyfiles|readfolder|view)$/i],
   ['web', /^(web_?search|web_search_preview|google_web_search|googlesearch|search_web|web\.search_query|mcp__web__search_query)$/i],
@@ -28,25 +31,11 @@ const WORDS: Record<ToolKind, { now: string; past: string; noun: [string, string
   other: { now: 'использует', past: 'использовал', noun: ['инструмент', 'инструмента', 'инструментов'] },
 }
 
-type Obj = Record<string, unknown>
-export const obj = (v: unknown): Obj => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Obj : {})
-export const pathOf = (input: unknown) => {
-  const o = obj(input)
-  const p = o.absolute_path ?? o.file_path ?? o.path ?? o.notebook_path
-  return typeof p === 'string' ? p : null
-}
 
 export const shellOnly = (msgs: Message[]) => msgs.length > 0 && msgs.every((m) => m.tool && toolKind(m.tool.name) === 'shell')
 
 const PRIVATE = /(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)/i
 
-export function safeToolText(text: string): string {
-  return text
-    .replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi, '[скрытый закрытый ключ]')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+=_./-]+/gi, '$1 [скрыто]')
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[скрыто]@')
-    .replace(/((?:[\w-]*(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)[\w-]*)["']?\s*[:=]\s*|--(?:password|passwd|passphrase|token|secret|api[-_]?key)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}]+)/gi, '$1[скрыто]')
-}
 
 export function safeToolInput(input: unknown, pretty = false): string {
   return typeof input === 'string' ? safeToolText(input) : JSON.stringify(input ?? {}, (key, value: unknown) =>
@@ -116,7 +105,7 @@ export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'):
   const input = obj(tool.input)
   const command = input.command ?? input.cmd ?? tool.input
   const confirmed = frame && typeof command === 'string' && frame[1].trim() === command.trim() ? frame : null
-  let structured: Obj = {}
+let structured: Record<string, unknown> = {}
   if (!confirmed && raw.startsWith('{') && raw.includes('shell_result')) {
     try {
       const data = obj(JSON.parse(raw))

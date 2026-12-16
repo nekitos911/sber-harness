@@ -1218,16 +1218,25 @@ async function verifyFirstTurnPosition(server, evaluate, call) {
       const local = await sample([], {});
       release();
       await sent;
+      const activeFiles = async () => {
+        const measured = await sample([first, response, edit], { status: 'running', turnCount: 1 })
+        if (!find('.chat-bottom .latest-turn-files .turn-files-head') || find('.chat-scroll .latest-turn-files') ||
+            find('.chat-bottom .latest-turn-files .turn-files-scope')) {
+          throw new Error('one complete live summary belongs above the activity line')
+        }
+        return measured
+      }
       return [local,
         await sample([], { queue: [q], queued: 1, status: 'idle', executionQueued: true }),
         await sample([first], { queue: [], queued: 0, status: 'running', turnCount: 1, executionQueued: false }),
         await sample([first, response], {}),
+        await activeFiles(),
         await sample([first, response, edit], { status: 'idle' }),
         await sample([first, response, edit, { ...first, id: 'second', turn: 2, clientMessageId: 'next' }], { turnCount: 2 }),
       ];
     } finally { release(); await sent; window.fetch = original; dismissOutgoing(q.clientMessageId); }
   }, id);
-  assert.ok(positions[4].changes && !positions[5].changes, JSON.stringify(positions));
+  assert.ok(positions[4].changes && positions[5].changes && !positions[6].changes, JSON.stringify(positions));
   assert.ok(positions.every(p => !p.starters && !p.replayAnimation), JSON.stringify(positions));
   assert.ok(positions.every(p => p.top !== null && p.overflow === 0 && Math.abs(p.top - positions[0].top) <= 1),
     'the first message must stay in place from ACP wait through first file summary and follow-up: ' + JSON.stringify(positions));
@@ -1722,7 +1731,7 @@ async function verifyOutboxOrder(server, evaluate) {
     const ok = key => Response.json({ receipt: { id: 'Q', state: 'queued', clientMessageId: key } });
     window.fetch = async (input, init) => {
       const url = new URL(input, location.href);
-      if ([id, other].some(key => url.pathname === '/api/sessions/' + key + '/messages') && init?.method === 'POST') {
+      if ([id, other].some(key => [`/api/sessions/${key}/messages`, `/api/sessions/${key}/messages/recover`].includes(url.pathname)) && init?.method === 'POST') {
         const { text, clientMessageId, deliveryMode } = JSON.parse(init.body);
         sent.push(text);
         keys.set(text, clientMessageId);
@@ -1732,6 +1741,9 @@ async function verifyOutboxOrder(server, evaluate) {
         if (text === 'F') {
           attempts.push(init.body);
           if (attempts.length === 1) throw new TypeError('acknowledgement lost');
+          if (!url.pathname.endsWith('/recover') || new Headers(init.headers).get('x-steer-admission-version') !== 'mock-runtime:2') {
+            throw new Error('an automatic retry requires the same idle chat revision');
+          }
         }
         if (['H', 'M', 'N'].includes(text)) return Response.json({ error: 'Нет прав' }, { status: 403 });
         if (text === 'J') return Response.json({ receipt: { clientMessageId, state: 'unknown_delivery' } });
@@ -1785,7 +1797,7 @@ async function verifyOutboxOrder(server, evaluate) {
       const retries = [...sent];
       const sameD = read().some(o => o.id === keys.get('D') && o.receipt);
       for (const o of read()) dismissOutgoing(o.id);
-      setState(s => ({ sessions: s.sessions.map(row => row.id === id ? { ...row, turnCount: 2, status: 'idle' } : row) }));
+      setState(s => ({ sessions: s.sessions.map(row => row.id === id ? { ...row, turnCount: 2, status: 'idle', steerAdmissionVersion: 'mock-runtime:2' } : row) }));
       const f = deliver(id, 'F', 'steer');
       void deliver(id, 'G', 'steer');
       await f;
@@ -1871,26 +1883,28 @@ async function verifyDeliveryRecovery(server, evaluate) {
   await until('delivery chat ready', () => evaluate(async id =>
     !!(await import('/src/store.ts')).getState().messages[id], id));
   const run = scenario => evaluate(async (id, scenario) => {
-    const { deliver, dismissOutgoing, reconcileOutbox, getOutbox } = await import('/src/lib/outbox.ts');
+    const { deliver, dismissOutgoing, reconcileOutbox, getOutbox, wakeReceiptChecks } = await import('/src/lib/outbox.ts');
     const { setState } = await import('/src/store.ts');
     const markTurn = turnCount => setState(s => ({ sessions: s.sessions.map(row =>
-      row.id === id ? { ...row, turnCount, status: 'idle' } : row) }));
+      row.id === id ? { ...row, turnCount, status: 'idle', steerAdmissionVersion: 'mock-runtime:' + turnCount } : row) }));
     markTurn(2);
     const requests = [];
     const previous = 'Earlier acknowledged request';
     let earlierKey;
     const base = '/api/sessions/' + id;
     const original = window.fetch;
-    let reads = 0, key, verifying = false;
+    let reads = 0, key, verifying = false, admitted = false;
+    const versions = [];
     const ack = () => Response.json({ receipt: { id: 'local', state: 'completed', clientMessageId: key } });
     window.fetch = async (input, init) => {
       const url = new URL(input, location.href);
-      if (url.pathname === base + '/messages' && init?.method === 'POST') {
+      if ([base + '/messages', base + '/messages/recover'].includes(url.pathname) && init?.method === 'POST') {
         if (JSON.parse(init.body).text === previous) {
           earlierKey = JSON.parse(init.body).clientMessageId;
           return Response.json({ receipt: { id: 'old', clientMessageId: earlierKey, state: 'completed' } });
         }
         requests.push(init.body);
+        if (url.pathname.endsWith('/recover')) versions.push(new Headers(init.headers).get('x-steer-admission-version'));
         key = JSON.parse(init.body).clientMessageId;
         if (scenario === 'empty-send') return Response.json(null);
         if (scenario === 'incomplete-send') return Response.json({ receipt: { clientMessageId: key } });
@@ -1903,9 +1917,18 @@ async function verifyDeliveryRecovery(server, evaluate) {
         reads++;
         if (scenario === 'empty-send') return ack();
         if (scenario === 'invalid-status') return Response.json({ receipt: { clientMessageId: key, state: 'bad' } });
+        if (scenario === 'slow-read' && admitted) return ack();
         if (scenario === 'slow-read') return new Promise((resolve, reject) => {
           init.signal.addEventListener('abort', () => reject(new TypeError('no receipt response')), { once: true });
         });
+        if (scenario === 'connection-lost') {
+          if (admitted) return ack();
+          setState({ conn: 'closed' });
+          throw new TypeError('no receipt response');
+        }
+        if (scenario === 'memory-wait' && reads === 2) {
+          return Response.json({ receipt: { id: 'memory', clientMessageId: key, state: 'queued' }, wait: 'admission' });
+        }
         if (reads > 1) verifying ||= !!document.querySelector('.tabpanel:not([hidden]) .msg-out .msg-out-state [role=status]');
         if (scenario === 'late' && reads === 3 || scenario === 'second-ack-lost' && reads === 4) return ack();
         if (scenario === 'uncertain-check' && reads === 1) throw new TypeError('no receipt response');
@@ -1923,6 +1946,20 @@ async function verifyDeliveryRecovery(server, evaluate) {
       const elapsed = performance.now() - start;
       const current = () => getOutbox().find(o => o.id === key);
       const first = current();
+      const interactiveReads = reads;
+      let neutral;
+      if (scenario === 'slow-read' || scenario === 'connection-lost') {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const row = Array.from(document.querySelectorAll('.tabpanel:not([hidden]) .msg-out'))
+          .find(node => node.textContent.includes('Продолжай с отмеченной группы'));
+        neutral = first?.checking === 'receipt' && !first.error && !!row &&
+          row.dataset.failed === undefined && /Проверяем приём/.test(row.querySelector('[role=status]')?.textContent ?? '');
+        admitted = true;
+        if (scenario === 'connection-lost') setState({ conn: 'open' });
+        else wakeReceiptChecks(id, key);
+        const limit = performance.now() + 4000;
+        while (!current()?.receipt && performance.now() < limit) await new Promise(resolve => setTimeout(resolve, 50));
+      }
       let action;
       if (scenario === 'unknown' || scenario === 'busy') {
         await new Promise(resolve => setTimeout(resolve, 220));
@@ -1935,7 +1972,8 @@ async function verifyDeliveryRecovery(server, evaluate) {
         const limit = performance.now() + 8000;
         while (current()?.checking && performance.now() < limit) await new Promise(resolve => setTimeout(resolve, 50));
       }
-      return { posts: requests.length, identical: new Set(requests).size, reads, verifying, error: first?.error, state: first?.receipt?.state, action, elapsed };
+      return { posts: requests.length, identical: new Set(requests).size, reads, interactiveReads, verifying, neutral, versions,
+        error: first?.error, state: current()?.receipt?.state, wait: current()?.wait, action, elapsed };
     } finally { window.fetch = original; if (key) dismissOutgoing(key); if (earlierKey) dismissOutgoing(earlierKey); }
   }, id, scenario);
   const emptySend = await run('empty-send');
@@ -1948,8 +1986,16 @@ async function verifyDeliveryRecovery(server, evaluate) {
   assert.equal((await run('release-answer')).reads, 0, 'answering a release question has its own confirmation');
   const slow = await run('slow-read');
   assert.equal(slow.posts, 1, 'a receipt timeout does not allow resubmission');
-  assert.ok(slow.error && slow.reads <= 2 && slow.elapsed < 6500, JSON.stringify(slow));
-  assert.match(slow.error, /нет ответа на проверку/i);
+  assert.ok(slow.neutral && slow.interactiveReads <= 2 && slow.elapsed < 6500, JSON.stringify(slow));
+  assert.equal(slow.state, 'completed', 'the original ID is accepted through a subsequent GET');
+  const reconnect = await run('connection-lost');
+  assert.ok(reconnect.neutral && reconnect.reads > reconnect.interactiveReads, JSON.stringify(reconnect));
+  assert.equal(reconnect.posts, 1);
+  assert.equal(reconnect.state, 'completed');
+  const memory = await run('memory-wait');
+  assert.equal(memory.posts, 1, 'a receipt while waiting for memory is already accepted');
+  assert.equal(memory.state, 'queued');
+  assert.equal(memory.wait, 'admission');
   assert.match(incompleteSend.error, /при проверке сервер не нашёл сообщение/i);
   const invalid = await run('invalid-status');
   assert.equal(invalid.posts, 1, 'an unrecognized receipt cannot authorize a repeat');
@@ -1958,10 +2004,12 @@ async function verifyDeliveryRecovery(server, evaluate) {
   const lost = await run('missing');
   assert.equal(lost.posts, 2, 'one recovery with the same id only after a confirmed missing receipt ' + JSON.stringify(lost));
   assert.equal(lost.identical, 1);
+  assert.deepEqual(lost.versions, ['mock-runtime:2']);
   assert.ok(lost.reads >= 3 && lost.verifying && lost.state === 'completed');
   const previous = await run('previous-confirmed');
   assert.equal(previous.posts, 2, 'a completed receipt left in the UI is not a pending send');
   assert.equal(previous.identical, 1);
+  assert.deepEqual(previous.versions, ['mock-runtime:2']);
   assert.equal(previous.state, 'completed');
   const late = await run('late');
   assert.equal(late.posts, 1);
@@ -1973,6 +2021,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
   const second = await run('second-ack-lost');
   assert.equal(second.posts, 2);
   assert.equal(second.identical, 1);
+  assert.deepEqual(second.versions, ['mock-runtime:2']);
   assert.equal(second.state, 'completed');
   for (const scenario of ['busy', 'missing-chat', 'command', 'uncertain-check', 'denied']) {
     const outcome = await run(scenario);
@@ -2652,7 +2701,7 @@ async function verifyResourceRefresh(_server, evaluate) {
           await wait(100);
           return { fresh, resumed, latestKept: current() === beforeLate };
         }
-        const warning = await until(() => panel()?.innerText.includes('Данные не обновились'), 8500);
+        const warning = await until(() => panel()?.innerText.includes('Данные не обновились'), 14500);
         const resumed = await until(() => reads >= 3 && current() && current() !== prior, 4700);
         return { warning, resumed, aborted, cleared: !panel()?.innerText.includes('Данные не обновились') };
       } finally {

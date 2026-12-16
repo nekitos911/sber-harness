@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { availableUiVersion, nextUiVersion, publishUiVersion, reloadBlock, subscribeUiVersion } from './uiVersion.ts'
+import { availableUiVersion, hasUiInput, nextUiVersion, publishUiVersion, reloadBlock, subscribeUiVersion } from './uiVersion.ts'
+
+test('a saved display name permits a UI refresh, an edit or a pending save blocks it', () => {
+  const field = { value: 'Существующий чат', dataset: { savedChatTitle: 'Существующий чат' } }
+  let busy = false
+  const doc = {
+    querySelector: () => busy ? field : null,
+    querySelectorAll: (selector: string) => selector.includes('textarea') ? [field] : [],
+  } as unknown as Document
+  assert.equal(hasUiInput(doc), false)
+  field.value = 'Новое название'
+  assert.equal(hasUiInput(doc), true)
+  field.value = ''
+  assert.equal(hasUiInput(doc), true)
+  field.value = field.dataset.savedChatTitle
+  busy = true
+  assert.equal(hasUiInput(doc), true)
+  busy = false
+  Reflect.deleteProperty(field.dataset, 'savedChatTitle')
+  assert.equal(hasUiInput(doc), true)
+})
 
 test('the last valid announcement persists and a reconnect can clear the offer', () => {
   const seen: (string | null)[] = []

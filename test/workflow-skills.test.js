@@ -75,6 +75,10 @@ test('a coordinator gets a custom planning method and the next delivery resumes 
   first.confirm();
   const cursor = first.deliveries[0].nextOffset;
   assert.ok(cursor > 0);
+  const continuation = JSON.parse(/workflow_skill\((\{[^\n]+?\})\)/.exec(first.text)[1]);
+  assert.deepEqual(continuation, { phase: 'implementation', name: 'release-compass', offset: cursor,
+    digest: first.deliveries[0].digest, delivery: 'inline' });
+  assert.ok(Buffer.byteLength(first.text) <= SKILL_CONTEXT_LIMIT);
   context.contextTokens = 14900;
   assert.equal(offer(owner, owner, 'implementation', 'tool-response').text, undefined);
   context.contextTokens = 12000;

@@ -16,13 +16,13 @@ function readRecord(dataDir) {
   catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return null; throw error; }
 }
 
-export async function inspectRuntime(dataDir) {
+export async function inspectRuntime(dataDir, { timeoutMs = 1000 } = {}) {
   const record = readRecord(dataDir);
   if (!localOrigin(record?.url) || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
   const challenge = randomBytes(16).toString('hex');
   let health;
   try {
-    const response = await fetch(record.url + '/api/health?challenge=' + challenge, { redirect: 'error', signal: AbortSignal.timeout(1000) });
+    const response = await fetch(record.url + '/api/health?challenge=' + challenge, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     health = await response.json();
   } catch { return null; }
   if (health?.ok !== true || record.pid !== health.pid || typeof health.dataDir !== 'string') return null;

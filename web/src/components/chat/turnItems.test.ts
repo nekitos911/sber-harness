@@ -9,6 +9,22 @@ import type { Message } from '../../types'
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
 const history = historyMessages(parseHistoryFile(file, readFileSync(file, 'utf8')), 'mock')
 
+test('a structured recovery completion has its own row between calls and preserves the edit footer', () => {
+  const tool = { id: 'tool', sessionId: 'demo', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id: 'read', name: 'read', status: 'ok' } } as Message
+  const edit = { id: 'file-edit', sessionId: 'demo', turn: 1, sourceTurn: 1, file: 'sample.txt', added: 1, removed: 0 }
+  const rows = new Map([[turnFilesKey('demo', 1), [edit]]])
+  const recovery: Message = { id: 'recovery', sessionId: 'demo', turn: 1, at: 2, kind: 'system', text: 'Контекст восстановлен',
+    recoveryInfo: { status: 'completed', confirmationRequired: true, cause: 'compression' } }
+  const plain = { ...recovery, id: 'plain', recoveryInfo: undefined }
+  const after = { ...tool, id: 'after', at: 3 }
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const items = buildItems([tool, recovery, after, plain], null, null, 0, undefined, undefined, mode, rows)
+    assert.deepEqual(items.map(item => item.kind), ['tools', 'recovery', 'tools', 'msg', 'recorded-files'])
+    assert.deepEqual(items[1], { kind: 'recovery', key: recovery.id, m: recovery })
+  }
+})
+
 test('recorded edit footer can attach to a page with no tool calls', () => {
   const owner = 'sample'
   const a = { sessionId: owner, turn: 8, sourceTurn: 7, id: 'early-edit', file: 'src/a.js', added: 1, removed: 1 }

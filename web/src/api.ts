@@ -17,7 +17,7 @@ export class ApiError extends Error {
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
-export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean; signal?: AbortSignal; visibleHistory?: () => boolean }
+export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean; signal?: AbortSignal; visibleHistory?: () => boolean; steerAdmissionVersion?: string }
 
 // The local HTTP/1.1 listener shares Chromium's per-origin connections.
 // Keep capacity for messages and receipts even while several tabs load history.
@@ -67,6 +67,7 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts?
   const raw = body instanceof Blob // a pasted image goes as bytes (with its own type), not JSON
   if (body !== undefined) headers['content-type'] = raw ? body.type : 'application/json'
   if (opts?.jobId) headers['x-job-id'] = opts.jobId
+  if (opts?.steerAdmissionVersion) headers['x-steer-admission-version'] = opts.steerAdmissionVersion
   let res: Response
   let text: string
   try {

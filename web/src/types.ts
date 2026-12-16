@@ -192,6 +192,7 @@ export interface AcpTurnResult {
 }
 
 export interface Session {
+  steerAdmissionVersion?: string
   lastAcpTurn?: AcpTurnResult
   lastAcpLimit?: AcpTurnResult
   lastAcpPayload?: {
@@ -301,6 +302,10 @@ export interface Session {
   acpRecovery?: {
     state: 'required' | 'running' | 'exhausted'
     attemptId?: string
+    stage?: 'preparing' | 'dispatching'
+    backgroundInspection?: boolean
+    idleTimeout?: boolean
+    cancelled?: boolean
     reason: 'session_terminated' | 'cancel_unsettled' | 'unknown_delivery' | 'compression_failed'
     contextTooLarge?: boolean
     turn: number
@@ -487,6 +492,7 @@ export interface Message extends PlanDelivery {
   action?: 'pick-model' | null // failure the user fixes by choosing another model
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
   compressionReceipt?: { before: number; after: number; attempts: number }
+  recoveryInfo?: { status: 'completed'; confirmationRequired: boolean; cause?: 'compression' | 'connection' | 'idle'; continued?: boolean }
   runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean; rootEditors?: string[]
     skillEvents?: SkillDelivery[]; workflowReceiptTurns?: number[]; autoSkills?: boolean; hooksDisabled?: boolean }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text

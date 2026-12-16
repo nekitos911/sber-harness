@@ -42,8 +42,7 @@ test('a late page and a search window find the same earlier edits by their origi
     assert.equal(projection.items.at(-1).added, null);
     assert.ok(!JSON.stringify(projection).includes('synthetic result'));
     assert.ok(!JSON.stringify(projection).includes('old_string'));
-    assert.deepEqual(transcriptTurnEditPreview(list[1], 'src/a.js', cwd, reader)?.map(line => line.kind) ?? null,
-      reader ? ['del', 'add'] : null);
+    assert.deepEqual(transcriptTurnEditPreview(list[1], 'src/a.js', cwd, reader)?.map(line => line.kind), ['del', 'add']);
     assert.equal(transcriptTurnEditPreview(patch, 'wrong.js'), null);
   }
 });
@@ -54,13 +53,19 @@ test('one multi-file tool yields each recorded snapshot and keeps the original m
   });
   const projection = transcriptTurnEdits([tool], { from: 3, to: 3 }, cwd, reader);
   assert.deepEqual(projection.items.map(row => [row.id, row.file, row.added]), [
-    ['snapshots', 'a.js', reader ? 1 : null], ['snapshots', 'b.js', reader ? 1 : null],
+    ['snapshots', 'a.js', 1], ['snapshots', 'b.js', 1],
   ]);
-  assert.equal(transcriptTurnEditPreview(tool, 'a.js', cwd, reader)?.at(-1).text ?? null, reader ? 'new  ' : null);
+  assert.equal(transcriptTurnEditPreview(tool, 'a.js', cwd, reader)?.at(-1).text, 'new  ');
 });
 
 test('registered GET projects bounded rows, and preview reads the indexed message in the requested chat', async () => {
-  const list = [write('edit', 3, 'a.js')];
+  const list = [
+    write('edit', 3, 'a.js'),
+    write('patch', 3, 'b.js', { name: 'apply_patch',
+      input: {}, output: '--- a/b.js\n+++ b/b.js\n@@ -3 +3,2 @@\n-password=beforeValue\n+password=afterValue\n+tail' }),
+    write('write', 3, 'c.js', { name: 'write_file', input: { file_path: 'c.js', content: 'new' } }),
+    write('scratch', 3, '.superpowers/scratch.js'),
+  ];
   const routes = new Map();
   const sessions = {
     get: id => { assert.equal(id, 'sample'); return { cwd }; },
@@ -70,10 +75,26 @@ test('registered GET projects bounded rows, and preview reads the indexed messag
   registerSessionRoutes({ route: (method, path, handler) => routes.set(method + ' ' + path, handler), sessions, intake: {} });
   const get = routes.get('GET /api/sessions/:id/turn-edits');
   const params = { id: 'sample' };
+  sessions.get = () => ({ cwd, status: 'running', turnCount: 3 });
+  assert.equal((await get({ params, query: { from: '3', to: '3' } })).items.length, 0);
+  assert.equal((await get({ params, query: { from: '3', to: '3', live: '3' } })).items.length, 3);
+  assert.equal((await get({ params, query: { from: '3', to: '3', live: '4' } })).items.length, 0);
+  sessions.get = () => ({ cwd });
   const page = await get({ params, query: { from: '3', to: '3' } });
-  assert.equal(page.items[0].id, 'edit');
-  assert.equal(page.items[0].added, reader ? 1 : null);
-  assert.equal((await get({ params, query: { message: 'edit', file: 'a.js' } })).lines?.length ?? 0, reader ? 2 : 0);
+  assert.deepEqual(page.items.map(({ id, file, added, removed }) => [id, file, added, removed]), [
+    ['edit', 'a.js', 1, 1],
+    ['patch', 'b.js', 2, 1],
+    ['write', 'c.js', null, null],
+  ]);
+  const preview = (message, file) => get({ params, query: { message, file } });
+  assert.equal((await preview('edit', 'a.js')).lines?.length, 2);
+  const patch = await preview('patch', 'b.js');
+  assert.deepEqual(patch.lines.map(({ kind, old, new: next }) => [kind, old, next]), [
+    ['hunk', null, null], ['del', 3, null], ['add', null, 3], ['add', null, 4],
+  ]);
+  assert.doesNotMatch(JSON.stringify(patch), /beforeValue|afterValue/);
+  assert.equal((await preview('write', 'c.js')).lines, null);
+  assert.equal((await preview('scratch', '.superpowers/scratch.js')).lines, null);
   await assert.rejects(() => get({ params, query: { message: 'other', file: 'a.js' } }), { status: 404 });
 });
 

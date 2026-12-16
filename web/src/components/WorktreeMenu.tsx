@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, RefreshCw, SquareTerminal, Sun, Trash2 } from 'lucide-react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, ArrowUp, ChevronRight, EyeOff, Folder, FolderGit2, GitCompareArrows, Search, ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, RefreshCw, SquareTerminal, Sun, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
@@ -260,15 +260,66 @@ type CleanupRow = {
   workspaceId: string; project?: string; path: string; branch?: string | null; label?: string | null
   reasons: string[]; outcome?: 'removed' | 'hidden' | 'skipped' | 'failed'
 }
+type CleanupInventoryRow = CleanupRow & Pick<Worktree, 'generatedLabel' | 'dirty' | 'ahead' | 'running'>
 type CleanupPreview = { id: string; operation: CleanupOperation; rows: CleanupRow[] }
 
 const cleanupOutcome = { removed: 'Удалено', hidden: 'Скрыто', skipped: 'Пропущено', failed: 'Ошибка' }
 const cleanupKey = (row: CleanupRow) => normPath(row.path)
 
+function cleanupInventoryRow(ws: Workspace, wt: Worktree, cached?: Worktree): CleanupInventoryRow {
+  // The cheap inventory has session counts. Reuse Git facts already loaded for the same checkout.
+  const sameCheckout = wt.available !== false && cached?.available !== false && wt.head &&
+    cached?.head === wt.head && cached.branch === wt.branch
+  return {
+    workspaceId: ws.id, project: ws.name, path: wt.path, branch: wt.branch, label: wt.meta?.label,
+    generatedLabel: wt.generatedLabel, reasons: [], running: wt.running,
+    dirty: wt.dirty ?? (sameCheckout ? cached.dirty : undefined),
+    ahead: wt.ahead ?? (sameCheckout ? cached.ahead : undefined),
+  }
+}
+
+const CleanupIdentity = memo(function CleanupIdentity({ row, source, preview, selected, disabled, onChange }: {
+  row: CleanupRow; source?: CleanupInventoryRow; preview: boolean
+  selected: boolean; disabled: boolean; onChange: (row: CleanupRow, selected: boolean) => void
+}) {
+  const label = row.label !== source?.generatedLabel ? row.label : null
+  const name = row.branch || label || 'Отдельная рабочая копия'
+  const folder = basename(row.path)
+  const { running = 0, dirty = 0, ahead = 0 } = source ?? {}
+  const heading = <><strong dir="auto">{name}</strong>{row.branch && label && label !== name && <span className="muted"> · {label}</span>}</>
+  const counts = [
+    running > 0 && 'В работе',
+    dirty > 0 && `Изменено файлов: ${dirty}`,
+    ahead > 0 && `Коммитов вне базы: ${ahead}`,
+  ].filter(Boolean).join(' · ')
+  return <div className="cleanup-identity">
+    {preview ? <div className="cleanup-name">{heading}</div> :
+      <Checkbox checked={selected} disabled={disabled} onChange={(on) => onChange(row, on)}>
+        {heading}<span className="sr-only"> · папка {folder}</span>
+      </Checkbox>}
+    {!preview && counts && <span className="cleanup-facts num" data-tip={counts} aria-label={counts}>
+      {running > 0 && <span className="cleanup-running"><span aria-hidden />В работе</span>}
+      {dirty > 0 && <span aria-label={`Изменено файлов: ${dirty}`}><GitCompareArrows aria-hidden />{dirty}</span>}
+      {ahead > 0 && <span aria-label={`Коммитов вне базы: ${ahead}`}><ArrowUp aria-hidden />{ahead}</span>}
+    </span>}
+    <details className="cleanup-location">
+      <summary aria-label={`Путь к папке ${folder}, ${name}`} data-tip={row.path}>
+        <Folder aria-hidden /><span dir="ltr">{folder}</span><ChevronRight aria-hidden />
+      </summary>
+      <div className="cleanup-location-details">
+        <strong dir="auto">{name}</strong>
+        {label && label !== name && <span>{label}</span>}
+        {row.label && row.label === source?.generatedLabel && <span>{row.label}</span>}
+        <span className="mono" dir="ltr">{row.path}</span>
+      </div>
+    </details>
+  </div>
+})
+
 export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   const all = useStore((s) => s.workspaces)
   const projects = useMemo(() => all.filter((w) => w.isGit && (!workspaceId || w.id === workspaceId)), [all, workspaceId])
-  const [inventory, setInventory] = useState<CleanupRow[] | null>(null)
+  const [inventory, setInventory] = useState<CleanupInventoryRow[] | null>(null)
   const [missing, setMissing] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [selection, setSelection] = useState(new Set<string>())
@@ -278,6 +329,7 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   const [error, setError] = useState('')
   const stage = useRef<HTMLHeadingElement>(null)
   const titles = useRef(projects)
+  const inventoryByPath = useRef(new Map<string, CleanupInventoryRow>())
   useEffect(() => {
     let current = true
     const sources = titles.current
@@ -296,26 +348,37 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
     void Promise.all(Array.from({ length: Math.min(3, sources.length) }, load)).then(() => {
       if (!current) return
       setMissing(sources.filter((_, i) => failed.has(i)).map((p) => p.name))
-      setInventory(results.flatMap((trees, i) => trees.filter((w) => !w.main && !w.orphan).map((w) => ({
-        workspaceId: sources[i].id, project: sources[i].name, path: w.path, branch: w.branch, label: w.meta?.label, reasons: [],
-      }))))
+      const { worktrees } = getState()
+      const loaded = results.flatMap((trees, i) => {
+        const ws = sources[i]
+        const cache = new Map((worktrees[ws.id] ?? []).map(w => [wtKey(w.path), w]))
+        return trees.filter(w => !w.main && !w.orphan).map(w => cleanupInventoryRow(ws, w, cache.get(wtKey(w.path))))
+      })
+      inventoryByPath.current = new Map(loaded.map(row => [cleanupKey(row), row]))
+      setInventory(loaded)
     })
     return () => { current = false; controller.abort() }
   }, [])
 
-  const visible = (inventory ?? []).filter((row) => [row.project, row.label, row.branch, row.path].some((v) => v?.toLowerCase().includes(query.trim().toLowerCase())))
+  const needle = query.trim().toLowerCase()
+  const visible = useMemo(() => {
+    if (!needle) return inventory ?? []
+    return (inventory ?? []).filter(row => [row.project, row.label, row.branch, row.path].some(v => v?.toLowerCase().includes(needle)))
+  }, [inventory, needle])
   const rows = results ?? preview?.rows ?? visible
-  const chosen = (inventory ?? []).filter((row) => selection.has(cleanupKey(row)))
+  const chosen = useMemo(() => (inventory ?? []).filter(row => selection.has(cleanupKey(row))), [inventory, selection])
   const runnable = preview?.rows.filter((row) => !row.reasons.length).length ?? 0
   const pending = results?.filter((row) => row.outcome === 'skipped' || row.outcome === 'failed') ?? []
   useEffect(() => { if (preview || results) stage.current?.focus() }, [preview, results])
 
-  const mark = (row: CleanupRow, checked: boolean) => {
-    const next = new Set(selection)
-    if (checked && next.size < 150) next.add(cleanupKey(row))
-    else if (!checked) next.delete(cleanupKey(row))
-    setSelection(next)
-  }
+  const mark = useCallback((row: CleanupRow, checked: boolean) => {
+    setSelection(previous => {
+      const next = new Set(previous)
+      if (checked && next.size < 150) next.add(cleanupKey(row))
+      else if (!checked) next.delete(cleanupKey(row))
+      return next
+    })
+  }, [])
   const checkRows = async (operation: CleanupOperation, selectionRows = chosen) => {
     setBusy('Проверяем деревья…')
     setError('')
@@ -343,67 +406,101 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
     finally { setBusy(null) }
   }
   const back = () => { setPreview(null); setResults(null); setError('') }
-  const groups = new Map<string, CleanupRow[]>()
-  for (const row of rows) {
-    const group = groups.get(row.workspaceId)
-    if (group) group.push(row)
-    else groups.set(row.workspaceId, [row])
-  }
-  const hiddenSelection = selection.size - visible.filter(row => selection.has(cleanupKey(row))).length
+  const groups = useMemo(() => {
+    const grouped = new Map<string, CleanupRow[]>()
+    for (const row of rows) {
+      const group = grouped.get(row.workspaceId)
+      if (group) group.push(row)
+      else grouped.set(row.workspaceId, [row])
+    }
+    return grouped
+  }, [rows])
+  const selectedVisible = visible.filter(row => selection.has(cleanupKey(row))).length
+  const hiddenSelection = selection.size - selectedVisible
+  const allVisible = !!visible.length && selectedVisible === visible.length
   const submitLabel = results ? (pending.length ? 'Проверить оставшиеся' : 'Готово') : preview
-    ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})` : 'Проверить перед удалением'
-
+    ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})`
+    : <span>Проверить<span className="cleanup-wide"> перед удалением</span></span>
+  const project = workspaceId ? projects[0]?.name : null
   return (
-    <Dialog title={workspaceId && projects[0] ? `Рабочие деревья · ${projects[0].name}` : 'Рабочие деревья всех проектов'}
-      submitLabel={submitLabel} cancelLabel="Закрыть" wide busy={!!busy} lockWhileBusy progress={busy}
+    <Dialog title="Рабочие деревья"
+      submitLabel={submitLabel} cancelLabel={null} wide busy={!!busy} lockWhileBusy progress={busy}
       danger={!results && preview?.operation === 'remove'} disabled={!results && (preview ? !runnable : !chosen.length)}
       onClose={closeDialog} onSubmit={() => results ? pending.length ? void checkRows(preview!.operation, pending) : closeDialog() : preview ? void run() : void checkRows('remove')}
-      extraAction={results || preview ? <Button disabled={!!busy} onClick={back}>К выбору</Button>
-        : <Button disabled={!!busy || !chosen.length} onClick={() => void checkRows('sleep')}>Скрыть без удаления…</Button>}>
+      extraAction={results || preview ? <Button disabled={!!busy} onClick={back} icon={<ArrowLeft />}>К выбору</Button>
+        : <Button disabled={!!busy || !chosen.length} onClick={() => void checkRows('sleep')} icon={<EyeOff />}
+            tip="Скрыть выбранные деревья в боковой панели. Файлы останутся на диске.">Скрыть</Button>}>
       <div className="cleanup-body">
+        <div className="cleanup-scope">
+          <FolderGit2 aria-hidden />
+          <span className="ellipsis" data-tip={project || undefined}>{project || 'Все проекты'}</span>
+          {inventory && <span className="num">· {inventory.length}</span>}
+        </div>
         {!preview && !results && <div className="cleanup-tools">
-          <label className="field"><span>Найти дерево</span><Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Проект, ветка или путь" data-initial-focus /></label>
-          <div className="row cleanup-toolbar">
-            <Button size="sm" disabled={!!busy || !visible.length} onClick={() => setSelection(new Set([...selection, ...visible.map(cleanupKey)].slice(0, 150)))}>Выбрать видимые</Button>
-            {selection.size > 0 && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setSelection(new Set())}>Снять выбор</Button>}
-            <span className="muted" role="status">Выбрано {selection.size}{selection.size === 150 ? ' из 150 за раз' : ''}</span>
+          <label className="cleanup-search">
+            <Search aria-hidden />
+            <Input type="search" aria-label="Найти дерево" value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder={project ? 'Найти ветку или папку' : 'Проект, ветка или путь'} data-initial-focus />
+          </label>
+          <div className="cleanup-toolbar">
+            <Checkbox disabled={!!busy || !visible.length || selection.size === 150 && !selectedVisible}
+              checked={allVisible} indeterminate={selectedVisible > 0 && !allVisible}
+              onChange={() => {
+                const next = new Set(selection)
+                for (const row of visible) {
+                  if (allVisible || selection.size === 150) next.delete(cleanupKey(row))
+                  else if (next.size < 150) next.add(cleanupKey(row))
+                }
+                setSelection(next)
+              }}>{needle ? 'Найденные' : 'Все'}</Checkbox>
+            <span className="muted num" role="status">Выбрано {selection.size}{selection.size === 150 ? ' из 150' : ''}</span>
+            {selection.size > 0 && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setSelection(new Set())}>Сбросить</Button>}
           </div>
-          {hiddenSelection > 0 && <p role="status">Из выбранных скрыто фильтром: {hiddenSelection}.
+          {hiddenSelection > 0 && <p role="status">Вне фильтра выбрано {hiddenSelection}.{' '}
             <button type="button" className="link-btn" onClick={() => setQuery('')}>Показать все</button></p>}
-          <p>Далее проверим изменения и запущенные процессы. Ветки и история чатов сохранятся.</p>
         </div>}
         {preview && <div className="cleanup-stage">
           <h3 ref={stage} tabIndex={-1}>{results ? 'Результаты операции' : preview.operation === 'remove' ? 'Проверка перед удалением' : 'Проверка перед скрытием'}</h3>
-          {!results && <p>{runnable} из {preview.rows.length} можно {preview.operation === 'remove' ? 'удалить' : 'скрыть'}.</p>}
+          {!results && <p>{runnable ? `Можно ${preview.operation === 'remove' ? 'удалить' : 'скрыть'} ${runnable} из ${preview.rows.length}.`
+            : preview.operation === 'remove' ? 'Выбранные деревья нельзя удалить.' : 'Выбранные деревья нельзя скрыть.'}</p>}
           {preview.operation === 'remove' && (results ?? preview.rows).some((r) => r.reasons.length > 0) && (
             <Button size="sm" disabled={!!busy} onClick={() => void checkRows('sleep', (results ?? preview.rows).filter((r) => r.reasons.length > 0))}>Проверить скрытие остальных</Button>
           )}
           {preview.operation === 'sleep' && !results && <p>Папки и файлы останутся на диске. Показать деревья снова можно в боковой панели.</p>}
         </div>}
-        {missing.length > 0 && <p role="status">Не удалось загрузить: {missing.join(', ')}</p>}
-        {error && <p className="field-error" role="alert">{error}</p>}
-        {!inventory && <p role="status">Загружаем проекты…</p>}
-        {!!inventory && !rows.length && <p>{query ? 'По этому запросу деревьев нет.' : 'Дополнительных рабочих деревьев нет.'}</p>}
-        {[...groups].map(([id, group]) => <details key={id} className="cleanup-project" open={!!preview || !!query || groups.size <= 5}>
-          <summary>{group[0].project || id} <span className="muted num">{group.length}</span>
-            {!preview && group.some(row => selection.has(cleanupKey(row))) && <span className="muted"> · выбрано {group.filter(row => selection.has(cleanupKey(row))).length}</span>}
-          </summary>
-          <ul className="cleanup-list">
-            {group.map((row) => <li className="cleanup-entry" key={cleanupKey(row)}>
-              <div className="cleanup-identity">
-                {preview ? <strong>{row.label || row.branch || basename(row.path)}</strong> : (
-                  <Checkbox checked={selection.has(cleanupKey(row))} disabled={!!busy || (!selection.has(cleanupKey(row)) && selection.size >= 150)}
-                    onChange={(on) => mark(row, on)}>{row.label || row.branch || basename(row.path)}</Checkbox>
-                )}
-                <span className="mono muted">{row.path}</span>
-              </div>
-              {preview && <div className="cleanup-verdict" data-outcome={row.outcome}>
-                <strong>{row.outcome ? cleanupOutcome[row.outcome] : row.reasons.length ? 'Недоступно' : preview.operation === 'sleep' ? 'Можно скрыть' : 'Можно удалить'}</strong>
-                {row.reasons.length > 0 && <ul>{row.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
-              </div>}
-            </li>)}
-          </ul>
-        </details>)}
+        <div className="cleanup-scroll" role="region" aria-label="Список рабочих деревьев">
+          {missing.length > 0 && <p role="status">Не удалось загрузить: {missing.join(', ')}</p>}
+          {error && <p className="field-error" role="alert">{error}</p>}
+          {!inventory && <p role="status">Загружаем проекты…</p>}
+          {!!inventory && !rows.length && <p>{query ? 'По этому запросу деревьев нет.' : 'Дополнительных рабочих деревьев нет.'}</p>}
+          {[...groups].map(([id, group]) => {
+            const list = <ul className="cleanup-list" key={id}>
+              {group.map((row) => {
+                const key = cleanupKey(row)
+                const selected = selection.has(key)
+                return <li className="cleanup-entry" key={key} data-selected={!preview && selected || undefined}>
+                  <CleanupIdentity row={row} source={inventoryByPath.current.get(key)} preview={!!preview} selected={selected}
+                    disabled={!!busy || (!selected && selection.size >= 150)} onChange={mark} />
+                  {preview && <div className="cleanup-verdict" data-outcome={row.outcome}>
+                    <strong>{row.outcome ? cleanupOutcome[row.outcome] : row.reasons.length ? 'Недоступно' : preview.operation === 'sleep' ? 'Можно скрыть' : 'Можно удалить'}</strong>
+                    {row.reasons.length > 0 && <ul>{row.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
+                  </div>}
+                </li>
+              })}
+            </ul>
+            if (workspaceId) return list
+            const selectedCount = group.filter(row => selection.has(cleanupKey(row))).length
+            return <details key={id} className="cleanup-project" open={!!preview || !!query || groups.size <= 5}>
+              <summary>{group[0].project || id} <span className="muted num">{group.length}</span>
+                {!preview && selectedCount > 0 && <span className="muted"> · выбрано {selectedCount}</span>}
+              </summary>
+              {list}
+            </details>
+          })}
+        </div>
+        {!preview && !results && <p className="cleanup-safety">
+          <Info aria-hidden /><span>Перед удалением проверим файлы и процессы. Ветки и чаты останутся.</span>
+        </p>}
       </div>
     </Dialog>
   )

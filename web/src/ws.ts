@@ -11,6 +11,7 @@ import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/
 import { loadRecovery } from './lib/recovery'
 import { normalizePlans, sddKey } from './lib/sdd'
 import { publishUiVersion, type UiAvailable } from './lib/uiVersion'
+import { wakeReceiptChecks } from './lib/outbox'
 import type { AppState, ClientEvent, Message, ServerEvent, Session, SubAgent, Worktree } from './types'
 
 type TermListener = (data: string, replay: boolean) => void
@@ -102,6 +103,7 @@ export function connect() {
     if (ev.t === 'streams.ready') {
       streamId = ev.id
       send({ t: 'streams.limit', ids: [...new Set([...Object.keys(getState().messages), ...loading.keys()])] })
+      wakeReceiptChecks()
       return
     }
     if (duringSnapshot && ['task', 'task.del', 'session', 'session.del', 'notify', 'workspaces', 'tracker.sync', 'agent.models'].includes(ev.t)) {
@@ -413,6 +415,10 @@ function apply(ev: Frame | UiAvailable) {
           : { sessions }
       })
       if (ev.session.continuityRootId) void loadMessages(ev.session.continuityRootId).catch(() => undefined)
+      for (const item of ev.session.queue ?? []) {
+        if (item.clientMessageId) wakeReceiptChecks(ev.session.id, item.clientMessageId)
+      }
+      wakeReceiptChecks(ev.session.id)
       break
     case 'session.del':
       loading.delete(ev.id)
@@ -447,6 +453,7 @@ function apply(ev: Frame | UiAvailable) {
           return { messages: { ...s.messages, [ev.sessionId]: items }, transcripts: { ...s.transcripts, [ev.sessionId]: meta } }
         })
       }
+      if (ev.msg.clientMessageId) wakeReceiptChecks(ev.sessionId, ev.msg.clientMessageId)
       break
     }
     case 'notify':

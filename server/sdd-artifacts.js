@@ -384,6 +384,18 @@ function projectRoot(cwd) {
   return { root, rootIdentity: identity(scopedStat(root, '', true)) };
 }
 
+// A shared chat probes only the requested directory in each allowed workspace.
+// No lookup by description and no discovery of other change names across projects.
+export function existingVerifyScope(cwd, change) {
+  if (!validChangeId(change)) fail('Некорректный ID изменения OpenSpec.');
+  const project = projectRoot(cwd);
+  if (path.relative(project.root, cwd) !== '') fail('Путь проекта OpenSpec содержит ссылку.');
+  if (!scopedStat(project.root, 'openspec/changes/' + change, true)) return null;
+  const selected = selectChange(project.root, { changeId: change });
+  if (!selected.existing) fail('Изменение OpenSpec перемещено во время проверки.');
+  return { ...project, ...selected };
+}
+
 /** Resolve only the requested change. No CLI, initialization or creation. */
 export function sddProcedureScope(cwd, change, stage) {
   const project = projectRoot(cwd);

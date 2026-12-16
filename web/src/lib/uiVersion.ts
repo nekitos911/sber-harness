@@ -59,6 +59,6 @@ export function hasUiInput(doc: Document) {
   if (doc.querySelector('[aria-modal="true"], [aria-busy="true"], [data-busy="true"], [data-unsent-input]')) return true
   if (Array.from(doc.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>(
     'textarea:not([readonly]), input:is([type="file"], [type="text"], [type="search"], [type="number"], [type="url"], :not([type])):not([readonly])',
-  )).some(input => !!input.value || (input as HTMLInputElement).files?.length)) return true
+  )).some(input => input.value !== (input.dataset.savedChatTitle ?? '') || (input as HTMLInputElement).files?.length)) return true
   return Array.from(doc.querySelectorAll('[contenteditable]:not([contenteditable="false"])')).some(node => !!node.textContent)
 }

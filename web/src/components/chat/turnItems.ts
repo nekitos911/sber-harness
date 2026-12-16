@@ -13,6 +13,7 @@ export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnCl
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
+  | { kind: 'recovery'; key: string; m: Message }
   | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number } // until: when a thought ended; count: a repeated ⚠
   | { kind: 'technical'; key: string; msgs: Message[] }
   | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
@@ -27,7 +28,7 @@ const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagent
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
-const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
+const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
   m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
 
 /**
@@ -58,6 +59,10 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const seenNotices = new Set<string>()
   const list: Message[] = []
   for (const m of messages) {
+    if (m.kind === 'system' && m.recoveryInfo?.status === 'completed') {
+      list.push(m)
+      continue
+    }
     const view = mode !== 'diagnostic' && compactionView(m, seenNotices)
     if (view) {
       if (view.notice) {
@@ -129,6 +134,11 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   for (let i = 0; i < list.length; i++) {
     addFooter(i - 1)
     const m = list[i]
+    if (m.kind === 'system' && m.recoveryInfo?.status === 'completed') {
+      if (!newDone && m.at > newSince!) { out.push({ kind: 'new', key: `new-${m.id}` }); newDone = true }
+      out.push({ kind: 'recovery', key: m.id, m })
+      continue
+    }
     const compact = mode === 'diagnostic' ? undefined : quiet.get(m.turn)
     if (compact && mode === 'normal' && m.turn !== runningTurn) {
       const state = compression?.turn === m.turn ? compression.state : undefined

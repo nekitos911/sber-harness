@@ -88,18 +88,18 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   // Refetch the prefill and log when the change set or branch changes, not on every status object.
   useEffect(() => {
     if (!ready) return
-    let live = true
-    queueMicrotask(() => {
-      if (!live) return
-      api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`).then((s) => {
-        if (!live || (s.branch && s.branch !== branch)) return
+    const request = new AbortController()
+    const opts = { signal: request.signal }
+    const timer = window.setTimeout(() => {
+      api<GitSuggest>('GET', `/git/suggest${qs({ cwd })}`, undefined, opts).then((s) => {
+        if (request.signal.aborted || (s.branch && s.branch !== branch)) return
         setSuggest({ ...s, branch: s.branch ?? branch ?? null })
         if (!touched.current && !generated.current) setMsg(join(s.commit))
       }, () => undefined)
       setLogError(false)
-      api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`).then((l) => { if (live) setLog(l) }, () => { if (live) setLogError(true) })
-    })
-    return () => { live = false }
+      api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`, undefined, opts).then((l) => { if (!request.signal.aborted) setLog(l) }, () => { if (!request.signal.aborted) setLogError(true) })
+    }, 50)
+    return () => { window.clearTimeout(timer); request.abort() }
   }, [cwd, filesSig, branch, ready, logRetry])
 
   // The change set: sorted paths with their status and the diff stat. The ✨ message belongs to one change set.
@@ -394,7 +394,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         </button>
         {commitsOpen && (log === null ? <Skeleton rows={3} /> : (
           <div>
-            {log.map((c) => <CommitRow key={c.hash} cwd={cwd} c={c} now={now} />)}
+            {log.map((c) => <CommitRow key={`${cwd}:${c.hash}`} cwd={cwd} c={c} now={now} />)}
           </div>
         ))}
       </section>}
@@ -407,13 +407,21 @@ const DIFF_LETTER: Record<DiffFile['status'], GitFile['status']> = { modified: '
 /** A commit of the list: a click shows its files (as in the changes above), each opens its diff in that commit. */
 function CommitRow({ cwd, c, now }: { cwd: string; c: GitCommit; now: number }) {
   const [open, setOpen] = useState(false)
-  const [files, setFiles] = useState<DiffFile[] | null | 'error'>(null)
+  type CommitFile = Pick<DiffFile, 'path' | 'status' | 'added' | 'removed'>
+  const [files, setFiles] = useState<CommitFile[] | null | 'error'>(null)
+  useEffect(() => {
+    if (!open || files !== null) return
+    const request = new AbortController()
+    api<{ files?: CommitFile[]; diff?: string }>('GET', `/git/diff${qs({ cwd, rev: c.hash, summary: 'files' })}`, undefined, { signal: request.signal })
+      .then(result => {
+        if (!request.signal.aborted) setFiles(result.files ?? (typeof result.diff === 'string' ? parseDiff(result.diff) : 'error'))
+      },
+        () => { if (!request.signal.aborted) setFiles('error') })
+    return () => request.abort()
+  }, [open, files, cwd, c.hash])
   const toggle = () => {
+    if (!open && files === 'error') setFiles(null)
     setOpen(!open)
-    if (!open && (!files || files === 'error')) {
-      setFiles(null)
-      api<{ diff: string }>('GET', `/git/diff${qs({ cwd, rev: c.hash })}`).then((r) => setFiles(parseDiff(r.diff)), () => setFiles('error'))
-    }
   }
   return (
     <div className="commit" data-open={open || undefined}>

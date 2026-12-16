@@ -2,22 +2,18 @@ import path from 'node:path';
 import { redactHistory } from './acp-recovery.js';
 import { editorTargets } from './launchers.js';
 import { SERVICE_FILE } from './turn-edit-paths.js';
+import { chatDiff, chatEditSummary, EDIT_TOOL } from './chat-diff.js';
 
 const PAGE_SIZE = 100;
 const MAX_DIFF = 512 * 1024;
 const key = (sessionId, turn) => JSON.stringify([sessionId, turn]);
-const editName = /^(edit|replace|write_file|writefile|write|multiedit|notebookedit|apply_patch|create_file|str_replace\w*)$/i;
 const successfulEdit = (m) => m?.kind === 'tool' && m.tool?.status === 'ok' &&
-  !m.tool.exitCode && !m.tool.stillRunning && editName.test(m.tool.name);
+  !m.tool.exitCode && !m.tool.stillRunning && EDIT_TOOL.test(m.tool.name);
 const pathOf = (input) => input?.absolute_path ?? input?.file_path ?? input?.path ?? input?.notebook_path ?? input?.filePath;
 
-let diffReader;
-export function turnEditDiffReader() {
-  // Node 22 releases before default type stripping still expose the complete path projection.
-  return diffReader ??= import('../web/src/lib/chatDiff.ts').catch(error => {
-    if (['ERR_UNKNOWN_FILE_EXTENSION', 'ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING'].includes(error.code)) return null;
-    throw error;
-  });
+const diffReader = { chatDiff, chatEditSummary };
+export async function turnEditDiffReader() {
+  return diffReader;
 }
 
 function editFiles(tool, cwd) {
@@ -80,18 +76,16 @@ function editFiles(tool, cwd) {
         : null;
       const file = typeof direct === 'string' && direct ? direct : snapshot ?? unified;
       if (file && (output || !fragments.has(fileKey(file)))) {
-        // A write with only new content can overwrite a file. There is no before-image.
-        const contentOnly = typeof input.content === 'string' && !/^create_file$/i.test(tool.name);
         const editInput = fragments.get(fileKey(file));
-        add(file, { ...tool, input: contentOnly ? { file_path: file } :
-          editInput ? { file_path: file, edits: editInput.edits } : { ...input, file_path: file }, output: output || null });
+        add(file, { ...tool, input: editInput ? { file_path: file, edits: editInput.edits } : { ...input, file_path: file },
+          output: output || null });
       }
     }
   }
   return files;
 }
 
-export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd, reader = null, runningTurn = null) {
+export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd, reader = diffReader, runningTurn = null) {
   const low = Number(from), high = Number(to), start = Number(offset ?? 0);
   if (![low, high, start].every(n => Number.isSafeInteger(n) && n >= 0) || low > high) return null;
   const groups = new Map();
@@ -134,7 +128,7 @@ export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd,
   return { items, next: null };
 }
 
-export function transcriptTurnEditPreview(message, file, cwd = '', reader = null) {
+export function transcriptTurnEditPreview(message, file, cwd = '', reader = diffReader) {
   if (!successfulEdit(message)) return null;
   const match = [...editFiles(message.tool, cwd).values()].find(row => row.file === file);
   return match?.tool ? reader?.chatDiff(match.tool)?.lines ?? null : null;

@@ -1,13 +1,26 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronLeft, ChevronRight, File, Folder, FolderTree, Search } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Folder, FolderTree, Search } from 'lucide-react'
 import { IconButton, Input } from '../components/ui'
-import type { DiffFile } from '../lib/diff'
+import type { PrDiffFile as DiffFile, PrFileChange } from '../lib/pr-diff'
 import { splitPath } from '../lib/git'
 import { useMedia } from '../lib/useMedia'
 import { DiffMode, FileDiff } from './DiffView'
 
 type FolderNode = { name: string; entries: (FolderNode | DiffFile)[] }
 export type PrTarget = { path: string; line?: number | null }
+
+const operations = {
+  added: ['A', 'Добавлен'], modified: ['M', 'Изменён'], deleted: ['D', 'Удалён'],
+  renamed: ['R', 'Переименован'], copied: ['C', 'Скопирован'], binary: ['B', 'Двоичный файл'],
+  unknown: ['?', 'Вид изменения не указан'],
+} satisfies Record<PrFileChange['status'], [string, string]>
+
+function describeFile({ path, change }: DiffFile) {
+  const { status, previousPath, binary, counts } = change
+  const title = previousPath && previousPath !== path ? previousPath + ' → ' + path : path
+  const size = counts ? `+${counts.added} −${counts.removed}` : binary && status !== 'binary' ? 'Двоичный файл' : ''
+  return [operations[status][1], title, size].filter(Boolean).join(' · ')
+}
 
 function fileTree(files: DiffFile[], query: string) {
   const root: FolderNode = { name: '', entries: [] }
@@ -60,18 +73,33 @@ function ChangedFiles({ root, active, onSelect }: {
 
   function branch(node: FolderNode): ReactNode {
     return node.entries.map((entry, i) => {
-      if ('entries' in entry) return (
-        <details key={'dir:' + entry.name} open>
-          <summary className="file-row"><ChevronRight className="chev" aria-hidden /><Folder aria-hidden />
-            <span className="ellipsis">{entry.name}</span>
-          </summary>
-          <div className="pr-tree-branch">{branch(entry)}</div>
-        </details>
-      )
+      if ('entries' in entry) {
+        let last = entry
+        let label = entry.name
+        while (last.entries.length === 1 && 'entries' in last.entries[0]) {
+          last = last.entries[0]
+          label += '/' + last.name
+        }
+        return (
+          <details key={'dir:' + entry.name} open>
+            <summary className="file-row" data-tip={label}><ChevronRight className="chev" aria-hidden /><Folder aria-hidden />
+              <span className="ellipsis">{label}</span>
+            </summary>
+            <div className="pr-tree-branch">{branch(last)}</div>
+          </details>
+        )
+      }
+      const { status, counts } = entry.change
+      const label = describeFile(entry)
       return (
-        <button type="button" className="dp-file" key={entry.path + ':' + i} aria-label={entry.path} data-tip={entry.path}
+        <button type="button" className="dp-file" key={entry.path + ':' + i} aria-label={label} data-tip={label} data-change={status}
           aria-current={entry === active ? 'location' : undefined} onClick={() => onSelect(entry)}>
-          <File aria-hidden /><span className="ellipsis">{splitPath(entry.path).name}</span>
+          <span className="pr-tree-status" aria-hidden>{operations[status][0]}</span>
+          <span className="ellipsis">{splitPath(entry.path).name}</span>
+          {counts && (counts.added > 0 || counts.removed > 0) && <span className="pr-tree-counts num" aria-hidden>
+            {counts.added > 0 && <span className="add">+{counts.added}</span>}
+            {counts.removed > 0 && <span className="del">−{counts.removed}</span>}
+          </span>}
         </button>
       )
     })
@@ -148,6 +176,9 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
         <IconButton size="sm" label="Следующий файл" icon={<ChevronRight />} disabled={index + 1 >= ordered.length}
           onClick={() => select(ordered[index + 1])} />
       </>}
+      <span className="pr-file-operation" data-change={file.change.status} data-tip={describeFile(file)}>
+        {operations[file.change.status][1]}
+      </span>
       <DiffMode split={split} onSplit={onSplit} />
     </div>
     <div className="pr-diff-layout" data-tree={tree || undefined}>
@@ -168,7 +199,7 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
         const reveal = Math.max(f === file ? row : -1, drafts.get(f) ?? -1)
         return <div key={f.path + ':' + i} className="dp-file-diff" hidden={f !== file}
           id={'prf-' + i} ref={f === file ? destination : null}>
-          <FileDiff cwd={cwd} openSource={openSource} f={f} open split={split}
+          <FileDiff cwd={cwd} openSource={openSource} f={f} change={f.change} open split={split}
             limit={reveal >= 1500 ? reveal + 20 : undefined} hideZeroCounts />
         </div>
       })}

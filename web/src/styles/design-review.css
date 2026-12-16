@@ -844,11 +844,8 @@
 .wt-home-row:has(.st[data-s="waiting_permission"]) .wt-home-state,
 .inbox-row-toggle > .lucide-shield-alert, .chat-current-activity:has(> .lucide-shield-alert),
 .perm-card .perm-head, .ov-event[data-k="permission"] > svg { color: var(--permission-ink); }
-.cleanup-tools .input { height: var(--h-ctl); border-radius: var(--r-2); background: var(--search-fill); }
-.cleanup-tools .cleanup-toolbar { margin-top: 8px; }
-.cleanup-body .cleanup-entry + .cleanup-entry { border-top: 1px solid var(--rule); }
 .dialog .batch-list label { padding: 8px; align-items: baseline; }
-.dialog .batch-list label:is(:hover, :focus-within), .cleanup-entry:focus-within { background: var(--deck-2); }
+.dialog .batch-list label:is(:hover, :focus-within) { background: var(--deck-2); }
 
 /* Мастер: действия идут сразу за текущим шагом. */
 .firstrun .setup-page { min-height: 0; }

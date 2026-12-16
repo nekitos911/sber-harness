@@ -10,6 +10,7 @@ import { targetRequest, releaseContextReply } from './releases.js';
 import { importIssue } from './integrations/tasks.js';
 import { turnPulls } from './integrations/pr.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
+import { autonomyDirective } from './workspace-operations.js';
 
 const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
 
@@ -144,7 +145,9 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       return { lines: transcriptTurnEditPreview(m, query.file, session.cwd, reader) };
     }
     const runningTurn = session.status === 'running' && !session.turnClosing ? session.turnCount : null;
-    return transcriptTurnEdits(list, query, session.cwd, reader, runningTurn) ?? fail(400, 'Некорректный диапазон ходов');
+    const live = runningTurn != null && Number(query.live) === runningTurn &&
+      Number(query.from) === runningTurn && Number(query.to) === runningTurn;
+    return transcriptTurnEdits(list, query, session.cwd, reader, live ? null : runningTurn) ?? fail(400, 'Некорректный диапазон ходов');
   });
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const list = sessions.messages(params.id);
@@ -186,8 +189,29 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const m = sessions.messages(params.id)[sessions.messageIndex(params.id, params.mid)] || fail(404, 'Сообщение не найдено');
     return { input: m.tool?.input ?? null };
   });
+  let pendingMessageRoutes = 0;
+  // Keep the guarded admission synchronous. Older runtimes have no such route.
+  route('POST', '/api/sessions/:id/messages/recover', ({ params, body, req }) => {
+    const { text, clientMessageId } = check(body, { text: 'string', clientMessageId: 'string' });
+    const session = sessions.get(params.id);
+    const prior = routing.readMessage(session.id, clientMessageId) ?? sessions.readDelivery(session.id, clientMessageId);
+    if (prior) return prior;
+    const version = req.headers['x-steer-admission-version'];
+    if (pendingMessageRoutes || !version || version !== sessions.steerAdmissionVersion(session) ||
+        body.deliveryMode !== 'steer' || body.manualSend !== true || body.cut || body.force ||
+        body.intent != null || body.replyTo != null || body.replyQuote != null || Object.keys(workScope(body)).length ||
+        !text.trim() || text.trimStart().startsWith('/') || outsideClipboard(text) !== text || attachmentBlock.test(text) ||
+        autonomyDirective(text) || targetRequest(text) || releaseContextReply(text) ||
+        exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask) ||
+        (routing.rootFor(session.cwd, session.workspaceId) && routing.selectsContinuation(text))) {
+      fail(409, 'Автоматический повтор недоступен. Проверьте приём сообщения.');
+    }
+    notGarbled(text);
+    return sessions.deliver(session.id, { from: 'user', sourceId: session.id, text, requestText: text,
+      clientMessageId, deliveryMode: 'steer', manualSend: true, humanSteer: true });
+  });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
-  route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {
+  async function submitMessage({ params, body }) {
     const { text: wireText, cut, force, clientMessageId, deliveryMode, intent, replyTo, replyQuote, manualSend } = check(body, {
       manualSend: 'boolean?',
       text: 'string', cut: 'boolean?', force: 'boolean?', clientMessageId: 'string?', deliveryMode: 'string?', intent: 'string?', replyTo: 'string?', replyQuote: 'string?',
@@ -321,6 +345,11 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
     }
     return deliverHere();
+  }
+  route('POST', '/api/sessions/:id/messages', async request => {
+    pendingMessageRoutes++;
+    try { return await submitMessage(request); }
+    finally { pendingMessageRoutes--; }
   });
   // the agent's own «/context» answer as numbers (the ring's breakdown); slow on a cold agent, the UI has its own timeout
   route('GET', '/api/sessions/:id/clipboard/:clip', ({ params, query }) =>
