@@ -4245,7 +4245,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
                 s.compressedAtHighUsage = false;
                 addMessage(s, { kind: 'system', text: 'Повторы сжатия не помогли. Продолжаю в новом контексте этого чата со сверки сохранённых результатов.' });
               } else {
-                s.compression = { ...s.compression, state: r.compressing ? 'running' : 'failed', freshContext: r.compressing };
+                const state = r.compressing ? 'running' : r.stopRequested ? 'stopped' : 'failed';
+                s.compression = { ...s.compression, state, freshContext: r.compressing };
               }
               emit(s);
             },

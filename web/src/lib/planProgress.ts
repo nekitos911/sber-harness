@@ -105,12 +105,19 @@ export function planLiveCount(sessions: Session[], runningIds: Set<string | unde
   return sessions.filter(s => runningIds.has(s.id) && confirmedRunning(s)).length
 }
 
+export function isSettledTeamPlan(plan: SessionPlan) {
+  // A retained settlement timestamp alone cannot resolve an unfinished step.
+  return !!plan.settledAt && plan.nodes.length > 0 && plan.nodes.every(node =>
+    !node.unknown && !node.waitReason && node.integrationOutcome?.kind !== 'unknown' &&
+    (node.state === 'accepted' || node.state === 'blocked' || node.state === 'failed' || node.state === 'cancelled'))
+}
+
 export function coordinatorPlanStatus(session?: Pick<Session, 'status' | 'waitingFor' | 'interrupted' | 'orchestrationPlan' | 'openQuestionCount'>) {
   const plan = session?.orchestrationPlan
   if (!plan || !session || session.status !== 'idle' || session.waitingFor || session.openQuestionCount || session.interrupted) return ''
   if (plan.nodes.some(n => n.waitReason === 'clarification')) return 'Требуется уточнение плана'
   if (plan.nodes.some(n => n.unknown)) return 'Результат требует сверки'
-  if (plan.settledAt && plan.nodes.some(n => n.state !== 'accepted')) return 'План завершён с непринятыми шагами'
+  if (isSettledTeamPlan(plan) && plan.nodes.some(n => n.state !== 'accepted')) return ''
   if (plan.nodes.some(n => n.state === 'blocked' || n.state === 'failed')) return 'План требует внимания'
   if (plan.nodes.length && plan.nodes.every(n => n.state === 'accepted')) return 'План выполнен'
   if (plan.nodes.some(n => n.state === 'verifying')) return 'Ожидает проверки результатов'

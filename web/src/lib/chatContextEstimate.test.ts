@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { contextBlocked, contextBusy, contextPresentation, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
+import { contextBlocked, contextBusy, contextCommandBlock, contextPresentation, contextWindowRequest, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
 import type { Message, Session } from '../types.ts'
 
 const message = (id: string, extra: Partial<Message> = {}): Message => ({
@@ -61,4 +61,39 @@ test('a busy profile, queued work and recovery prevent a helper request', () => 
   const other = { ...idle, id: 'other', status: 'running' as const }
   assert.equal(profileBusy([idle, other], 'mock'), true)
   assert.equal(profileBusy([other], 'another'), false)
+})
+
+test('a command can improve a missing, stale or fallback window', () => {
+  assert.equal(contextWindowRequest(undefined, undefined), 'missing')
+  assert.equal(contextWindowRequest(null, 262144), null)
+  for (const source of ['global-fallback', 'catalogue-label'] as const) {
+    assert.equal(contextWindowRequest({ source }, 262000), 'fallback')
+    assert.equal(contextWindowRequest({ source, stale: true }, 262000), 'stale')
+  }
+  for (const source of ['catalogue', 'context-command'] as const) {
+    assert.equal(contextWindowRequest({ source }, 262144), null)
+    assert.equal(contextWindowRequest({ source, stale: true }, 262144), 'stale')
+  }
+  assert.equal(contextWindowRequest({ source: 'configured' }, 262144), null)
+  assert.equal(contextWindowRequest({ source: 'configured', stale: true }, 262144), null)
+})
+
+test('requesting the context window requires an available completed chat and delivery channel', () => {
+  const chat = { kind: 'chat', id: 's1', agent: 'mock', role: 'solo', status: 'done', turnCount: 1 } as Session
+  const options = { connected: true, allowed: true, profileRunning: false, pendingDelivery: false, pendingStop: false, executionWaiting: false }
+  assert.equal(contextCommandBlock(chat, options), null)
+  assert.equal(contextCommandBlock({ ...chat, status: 'idle' }, options), null)
+  for (const delta of [
+    { connected: false }, { allowed: false }, { profileRunning: true }, { pendingDelivery: true }, { pendingStop: true }, { executionWaiting: true },
+  ]) assert.ok(contextCommandBlock(chat, { ...options, ...delta }), JSON.stringify(delta))
+  const changes: Partial<Session>[] = [
+    { turnCount: 0 }, { status: 'running' }, { status: 'stopped' }, { stopping: true }, { turnClosing: true }, { archived: true },
+    { virtual: true }, { role: 'worker' }, { role: 'reviewer' }, { role: 'subagent' }, { parentId: 'p' }, { continuedTo: 'next' },
+    { userInputRestriction: 'blocked' }, { readOnly: true }, { startBlocked: 'reconciliation' }, { sandboxBlocked: true },
+    { acpRecovery: { state: 'required', reason: 'unknown_delivery', turn: 1 } },
+    { interrupted: { at: 1, reason: 'reboot', lastActivity: null } },
+    { queued: 1 }, { executionQueued: true }, { waitingFor: 'permission' }, { openQuestionCount: 1 },
+    { waitingForCoordinator: true }, { startWait: 1 }, { origin: 'cli', externalSessionId: 'external' },
+  ]
+  for (const delta of changes) assert.ok(contextCommandBlock({ ...chat, ...delta }, options), JSON.stringify(delta))
 })

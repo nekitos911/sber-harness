@@ -119,6 +119,8 @@
 .ctx-pop .ctx-thresholds, .ctx-pop .ctx-info { color: var(--ink-2); }
 .ctx-pop .ctx-info[open] summary, .ctx-pop .ctx-thresholds[open] summary { margin-bottom: 6px; }
 .ctx-pop .ctx-thresholds .ctx-rows { margin-top: 6px; }
+.ctx-window-action { display: grid; justify-items: start; gap: 3px; }
+.ctx-window-action code { color: var(--ink-2); }
 .ctx-pop .ctx-actions { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--rule); }
 .ctx-actions > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .ctx-pop .ctx-actions .btn { flex: 1 1 140px; min-height: 31px; }

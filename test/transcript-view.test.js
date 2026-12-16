@@ -67,6 +67,34 @@ test('краткая загрузка истории откладывает бо
   assert.deepEqual((await h.api('GET', route)).body, seed);
 });
 
+test('краткая загрузка команд сохраняет ошибки, форматированные результаты и полный текст по запросу', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', title: 'Command output' })).body;
+  const route = '/api/sessions/' + id + '/messages';
+  const output = 'a'.repeat(5999) + '🐳' + 'x'.repeat(50000) + 'END';
+  const seed = [
+    { name: 'shell' }, { name: 'run_shell_command', exitCode: 0 }, { name: 'bash' }, { name: 'exec_command' },
+    { status: 'error' }, { status: 'running' }, { stillRunning: true }, { bgShell: { state: 'running' } },
+    { subSessionId: 'live' }, { exitCode: 1 }, { output: 'Command: build\nDirectory: .\nOutput: ' + output + '\nError: (none)\nExit Code: 1\nSignal: (none)\nProcess Group PGID: 1' },
+    { output: JSON.stringify({ type: 'shell_result', version: 1, output, exitCode: 2 }) },
+  ].map((extra, i) => ({ id: 'm' + i, at: 1, turn: 1, sessionId: id, text: '', kind: 'tool',
+    tool: { id: 'tool-' + i, name: 'shell', input: { command: 'build' }, output, status: 'ok', ...extra } }));
+  fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(seed));
+  const page = (await h.api('GET', route + '?view=page&preview=1')).body;
+  for (const { id, tool } of page.items.slice(0, 4)) {
+    assert.ok(tool.outputTruncated);
+    assert.equal(tool.output, 'a'.repeat(5999));
+    assert.deepEqual(tool.input, { command: 'build' });
+    assert.equal((await h.api('GET', route + '/' + id + '/output')).body.output, output);
+  }
+  // The regular view also settles abandoned calls and computes bgShell.canStop.
+  const normal = (await h.api('GET', route + '?view=page')).body.items;
+  assert.deepEqual(normal.slice(0, 4), seed.slice(0, 4));
+  assert.deepEqual(page.items.slice(4), normal.slice(4));
+  for (const { tool } of page.items.slice(4)) assert.ok(!tool.outputTruncated);
+});
+
 test('paged route preserves the old array and subscribes the tail at its cursor', async () => {
   const h = await startTestServer();
   const socket = new WebSocket(h.srv.url.replace('http:', 'ws:') + '/ws?streams=1&token=' + h.srv.token);

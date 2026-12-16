@@ -17,7 +17,48 @@ export class ApiError extends Error {
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
-export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean; signal?: AbortSignal }
+export interface ApiOpts { jobId?: string; timeoutMs?: number; allowDisconnected?: boolean; signal?: AbortSignal; visibleHistory?: () => boolean }
+
+// The local HTTP/1.1 listener shares Chromium's per-origin connections.
+// Keep capacity for messages and receipts even while several tabs load history.
+// A request holds its place through the response body, not just its headers.
+const waitingReads = new Map<() => void, ApiOpts['visibleHistory']>()
+let activeReads = 0
+
+// A tab that was loading in the background may now be visible. Admit at most
+// one extra first page, leaving a connection for sending or checking a receipt.
+export function resumeVisibleHistory() {
+  if (activeReads !== 4) return
+  for (const [start, visible] of waitingReads) {
+    if (visible?.()) { start(); return }
+  }
+}
+
+async function limitedRead<T>(request: () => Promise<T>, signal?: AbortSignal, visible?: ApiOpts['visibleHistory']): Promise<T> {
+  signal?.throwIfAborted()
+  if (activeReads < 4 || (activeReads === 4 && visible?.())) activeReads++
+  else await new Promise<void>((resolve, reject) => {
+    const resume = () => {
+      waitingReads.delete(resume)
+      activeReads++
+      signal?.removeEventListener('abort', cancel)
+      resolve()
+    }
+    const cancel = () => {
+      if (waitingReads.delete(resume)) reject(signal?.reason)
+    }
+    waitingReads.set(resume, visible)
+    signal?.addEventListener('abort', cancel, { once: true })
+  })
+  try {
+    signal?.throwIfAborted()
+    return await request()
+  } finally {
+    activeReads--
+    if (activeReads < 4) waitingReads.keys().next().value?.()
+    resumeVisibleHistory()
+  }
+}
 
 export async function api<T>(method: Method, path: string, body?: unknown, opts?: ApiOpts): Promise<T> {
   // No socket = the server is down or unreachable: say so at once instead of a slow network failure.
@@ -29,13 +70,19 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts?
   let res: Response
   let text: string
   try {
-    res = await fetch(`/api${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
-      signal: opts?.signal ?? (opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined),
-    })
-    text = await res.text()
+    const timeout = opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined
+    const signal = opts?.signal && timeout ? AbortSignal.any([opts.signal, timeout]) : opts?.signal ?? timeout
+    const request = async () => {
+      const response = await fetch(`/api${path}`, {
+        method, headers, signal,
+        body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
+      })
+      return { response, text: await response.text() }
+    }
+    const background = method === 'GET' && path !== '/state' && !/^\/sessions\/[^/]+\/delivery\//.test(path)
+    const result = await (background ? limitedRead(request, signal, opts?.visibleHistory) : request())
+    res = result.response
+    text = result.text
   } catch {
     throw new ApiError('Связь с сервером прервалась или истёк срок ожидания', 0, null, true)
   }
@@ -68,7 +115,11 @@ export async function tryApi<T>(method: Method, path: string, body?: unknown, op
 }
 
 /** A binary GET (images) as an object URL; the caller revokes it. */
-export async function apiBlobUrl(path: string): Promise<string> {
+export function apiBlobUrl(path: string): Promise<string> {
+  return limitedRead(() => fetchBlobUrl(path))
+}
+
+async function fetchBlobUrl(path: string): Promise<string> {
   let res: Response
   try {
     res = await fetch(`/api${path}`, { headers: { 'x-harness-token': token } })

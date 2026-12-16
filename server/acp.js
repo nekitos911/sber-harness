@@ -417,34 +417,67 @@ export function autoApprove({ toolCall, options, recoveryOnly = false } = {}) {
   return { optionId: pick.optionId, why: mine ? 'инструмент harness' : 'Полный доступ — вопросы не задаются' };
 }
 
+const BUILTIN_READ_TOOLS = new Set(['read_file', 'list_directory', 'glob', 'grep_search']);
+
+function matchesBuiltinRead({ _meta: meta, kind }, name) {
+  return meta?.serverId === undefined && (meta?.provenance === undefined || meta.provenance === 'builtin') &&
+    (meta?.toolName === undefined || meta.toolName === name) && (kind === undefined || kind === 'read' || kind === 'search');
+}
+
 // A confirmed tool result closes just that call. Compression is a separate
 // control request and never clears the normal unknown-delivery evidence.
 function compressionTools() {
   const pending = new Map(), finished = new Set();
-  let blocker;
-  function observe(ev) {
-    if (blocker) return;
+  let unmatched = false, failed = false;
+  function observeUpdate(update) {
+    const { sessionUpdate, toolCallId: id, status } = update;
+    if (typeof id !== 'string' || !id ||
+        (status !== undefined && !['pending', 'in_progress', 'completed', 'failed'].includes(status))) unmatched = true;
+    if (sessionUpdate !== 'tool_call_update') return;
+    const call = pending.get(id);
+    if (!call) unmatched = true;
+    else if (call.read && !matchesBuiltinRead(update, call.name)) call.read = false;
+  }
+  function observePermission(toolCall) {
+    // Keep the existing failure handling for calls that requested permission.
+    const call = pending.get(toolCall?.toolCallId);
+    if (call) call.read = false;
+  }
+  function observe(ev, update) {
     if (ev.type === 'tool_call') {
-      if (!ev.id || pending.has(ev.id) || finished.has(ev.id)) blocker = 'unmatched_tool';
-      else pending.set(ev.id, ev.name);
-    } else if (ev.type === 'tool_input' || ev.type === 'tool_progress') {
-      const expected = pending.get(ev.id);
-      // The ACP wrapper can announce a placeholder and name the operation later.
-      if (!expected || (ev.name && expected !== 'tool' && expected !== ev.name)) blocker = 'unmatched_tool';
-      else if (ev.name) pending.set(ev.id, ev.name);
-    } else if (ev.type === 'permission_auto' || ev.type === 'permission') {
-      if (!pending.has(ev.toolId)) blocker = 'unmatched_tool';
-    } else if (ev.type === 'tool_result') {
-      const expected = pending.get(ev.id);
-      if (!expected || expected === 'tool') blocker = 'unmatched_tool';
-      else if (ev.isError || ev.observation?.isError === true) blocker = 'tool_failed';
+      if (!ev.id || pending.has(ev.id) || finished.has(ev.id)) unmatched = true;
       else {
+        const meta = update?._meta;
+        const read = meta?.provenance === 'builtin' && meta.toolName === ev.name &&
+          BUILTIN_READ_TOOLS.has(ev.name) && matchesBuiltinRead(update, ev.name);
+        pending.set(ev.id, { name: ev.name, read });
+      }
+    } else if (ev.type === 'tool_input' || ev.type === 'tool_progress') {
+      const call = pending.get(ev.id);
+      // The ACP wrapper can announce a placeholder and name the operation later.
+      if (!call || (ev.name && call.name !== 'tool' && call.name !== ev.name)) unmatched = true;
+      else if (ev.name) call.name = ev.name;
+    } else if (ev.type === 'permission_auto' || ev.type === 'permission') {
+      if (!pending.has(ev.toolId)) unmatched = true;
+    } else if (ev.type === 'tool_result') {
+      const call = pending.get(ev.id);
+      if (!call || call.name === 'tool') unmatched = true;
+      else {
+        // Only a terminal failure of a pinned built-in read can safely close
+        // with an error. A structured error inside a success is still ambiguous.
+        const closedRead = call.read && update?.status === 'failed';
+        if ((ev.isError || ev.observation?.isError === true) && !closedRead) failed = true;
         pending.delete(ev.id);
         finished.add(ev.id);
       }
     }
   }
-  return { observe, blocker: () => blocker || (pending.size ? 'pending_tool' : null) };
+  function blocker() {
+    if (unmatched) return 'unmatched_tool';
+    if (failed) return 'tool_failed';
+    return pending.size ? 'pending_tool' : null;
+  }
+  return { observeUpdate, observePermission, observe, blocker };
 }
 
 // A process option is not a request to change persistent machine policy.
@@ -740,7 +773,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (params.update?.sessionUpdate !== 'agent_message_chunk' && params.update?._meta?.usage) {
           c.turn.fallbackUsage?.(usageFrom(params.update)[0]);
         }
-        for (const ev of events) c.turn.emit(ev);
+        c.turn.observeToolUpdate?.(params.update);
+        for (const ev of events) c.turn.emit(ev, params.update);
       },
       async onRequest(method, params) {
         if (c.dead || conns.get(o.sid) !== c || c.turn?.cancelling || (c.sessionId && params.sessionId && params.sessionId !== c.sessionId)) {
@@ -752,6 +786,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           throw Object.assign(new Error('ACP: выполняется только сжатие контекста'), { code: -32600 });
         }
         if (method === 'session/request_permission') {
+          c.turn?.observeToolPermission?.(params.toolCall);
           const call = acpToolCall(params.toolCall);
           const wantsQuestion = Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '');
           if (wantsQuestion && o.ctx.autonomy?.() === 'no_questions') {
@@ -910,20 +945,20 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           return { content: lines.slice(from, params.limit ? from + params.limit : undefined).join('\n') };
         }
         if (method === 'fs/write_text_file') {
-          if (c.readOnly) throw Object.assign(new Error('ACP: восстановление разрешает только чтение'), { code: -32600 });
-          const scratch = rootClientWrite && c.turn?.scratchRoot(params.path);
-          const file = guard(params.path, scratch || (rootClientWrite && c.turn?.extraReadRoot(params.path)));
-          if (o.ctx.session?.workspaceFence) {
-            const turn = c.turn;
-            const grant = rootClientWrite && turn?.editorWrites?.get(file);
-            if (!grant || params.sessionId !== c.sessionId || !turn.editorPaths(grant.editor, grant.input)?.includes(file) ||
-                typeof params.content !== 'string' || (grant.editor === 'write_file' && grant.input.content !== params.content)) {
-              throw Object.assign(new Error('Запись выполняется через workspace_ops в допущенных путях'), { code: -32602 });
-            }
-            turn.editorWrites.delete(file);
-          } else if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
-          c.turn?.markSideEffect();
           try {
+            if (c.readOnly) throw Object.assign(new Error('ACP: восстановление разрешает только чтение'), { code: -32600 });
+            const scratch = rootClientWrite && c.turn?.scratchRoot(params.path);
+            const file = guard(params.path, scratch || (rootClientWrite && c.turn?.extraReadRoot(params.path)));
+            if (o.ctx.session?.workspaceFence) {
+              const turn = c.turn;
+              const grant = rootClientWrite && turn?.editorWrites?.get(file);
+              if (!grant || params.sessionId !== c.sessionId || !turn.editorPaths(grant.editor, grant.input)?.includes(file) ||
+                  typeof params.content !== 'string' || (grant.editor === 'write_file' && grant.input.content !== params.content)) {
+                throw Object.assign(new Error('Запись выполняется через workspace_ops в допущенных путях'), { code: -32602 });
+              }
+              turn.editorWrites.delete(file);
+            } else if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
+            c.turn?.markSideEffect();
             fs.mkdirSync(path.dirname(file), { recursive: true });
             const content = String(params.content ?? '');
             fs.writeFileSync(file, content);
@@ -1179,7 +1214,15 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           fallbackUsage(sample) {
             if (prompting && usage.observeFallback(sample)) o.onUsagePreview?.();
           },
-          emit(ev) {
+          observeToolUpdate(update) {
+            if (!['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) return;
+            if (this.compressionOnly) this.compressionConflict = true;
+            if (prompting) tools?.observeUpdate(update);
+          },
+          observeToolPermission(toolCall) {
+            if (prompting) tools?.observePermission(toolCall);
+          },
+          emit(ev, update) {
             if (this.compressionOnly) {
               if (ev.type === 'text') {
                 this.compressionText = ((this.compressionText || '') + ev.text).slice(0, 2048);
@@ -1205,7 +1248,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                   if (recent.size > 64) recent.delete(recent.values().next().value);
                 }
               }
-              tools?.observe(ev);
+              tools?.observe(ev, update);
               usage.observe(ev);
               if (!res.promptActivity) o.onPromptActivity?.();
               res.promptActivity = true;

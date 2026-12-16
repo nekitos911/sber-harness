@@ -179,10 +179,14 @@ function observed(o: Outgoing, response: DeliveryResponse | null) {
     legacyAccepted: !routingStatus && !response?.receipt, checking: false, error: null })
 }
 
+const receiptStates = new Set<State>(['queued', 'dispatching', 'cli_activity', 'completed', 'unknown_delivery', 'cancelled'])
+
 // A 2xx with a missing or incomplete body does not establish admission. This
 // is deliberately not a network error that would allow automatic resending.
 function requireConfirmation(result: DeliveryResponse | null) {
-  if (!result?.receipt?.state && !result?.routingStatus && result?.routing?.state !== 'selection_required') {
+  const confirmed = result?.receipt ? receiptStates.has(result.receipt.state)
+    : result?.routingStatus || result?.routing?.state === 'selection_required'
+  if (!confirmed) {
     throw new ApiError('Сервер не вернул квитанцию. Сообщение сохранено.', 502)
   }
 }
@@ -241,8 +245,7 @@ async function checkLateReceipt(item: Outgoing) {
   if (find(item.id) !== item || active.has(item.id) || getState().authExpired) return false
   if (!result) return true
   const receipt = result.receipt
-  if (receipt?.clientMessageId === item.id &&
-      ['queued', 'dispatching', 'cli_activity', 'completed', 'unknown_delivery', 'cancelled'].includes(receipt.state)) {
+  if (receipt?.clientMessageId === item.id && receiptStates.has(receipt.state)) {
     observed(item, result)
     advance(outboxSessionId(item))
   }
@@ -278,6 +281,7 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
     // Three explicit misses after a lost response allow one same-ID resubmission.
     // The last, delayed lookup also covers a lost reply to that resubmission.
     let misses = 0
+    let detail = ''
     let deadline = performance.now() + receiptBudgetMs
     for (const delay of immediate ? [0, 350, 1250, 800] : [0, 350, 1250]) {
       if (performance.now() + delay >= deadline) break
@@ -288,6 +292,7 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
       if (remaining <= 0) break
       const found = await lookup(o, true, Math.min(remaining, receiptReadMs)).catch((e) => {
         if (e instanceof ApiError && e.status > 0 && e.status < 500) throw e
+        detail = e instanceof ApiError && e.responseLost ? 'Нет ответа на проверку.' : 'Не удалось проверить квитанцию.'
         return undefined
       })
       if (found === undefined) { recover = null; continue }
@@ -299,11 +304,13 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
       }
       const latest = find(o.id)
       if (!latest || latest.cancelling || latest.receipt || latest.routingStatus || latest.legacyAccepted) return
+      detail = 'При проверке сервер не нашёл сообщение.'
       misses++
       const automatic = recover !== null && misses === 3 && Date.now() - (o.createdAt ?? 0) < 30000 && idleTurn(o) === recover
       if ((!automatic && !retry) || waitsForPrevious(latest) || !getState().features.includes('routed-delivery')) continue
       retry = false
       recover = null
+      detail = ''
       try { await post(o); return }
       catch (e) {
         if (!(e instanceof ApiError && e.responseLost)) throw e
@@ -312,7 +319,7 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
     }
     const current = find(o.id)
     if (current && !current.cancelling && !current.routingStatus && !current.receipt && !current.legacyAccepted) {
-      patch(o.id, { checking: false, error: 'Приём сообщения не подтверждён' })
+      patch(o.id, { checking: false, error: detail ? 'Приём сообщения не подтверждён. ' + detail : 'Приём сообщения не подтверждён' })
       const pending = find(o.id)
       if (pending && !pending.localOnly) void watchLateReceipt(pending)
     }

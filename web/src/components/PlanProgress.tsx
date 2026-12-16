@@ -2,7 +2,7 @@ import { memo, useMemo, useRef, useState } from 'react'
 import { ChevronRight, ChevronUp, Circle, CircleCheck, CircleDot, CircleMinus, Clock, FolderGit2, GitCompare, ListChecks, ListTree, MessageCircle, TriangleAlert, X } from 'lucide-react'
 import { StateIcon } from './bits'
 import type { Session, SessionPlan } from '../types'
-import { groupPlanNodes, type nodeFacts } from '../lib/planProgress'
+import { groupPlanNodes, isSettledTeamPlan, type nodeFacts } from '../lib/planProgress'
 import { findingNotice, nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
 import { planCaption } from '../lib/planCaption'
 import { planRole, workerName } from '../lib/workerName'
@@ -122,6 +122,8 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const groups = useMemo(() => plan ? groupPlanNodes(plan, sessions, waits, connected) : [], [plan, sessions, waits, connected])
   const native = useMemo(() => nativePlan(owner, connected), [owner, connected])
   const team = groups.length > 0
+  const settled = !!plan && isSettledTeamPlan(plan)
+  const primaryTeam = team && (!settled || !native)
   const original = useMemo(() => {
     if (team || !request) return ''
     const { text } = splitAttachments(request.displayText || request.text)
@@ -129,21 +131,26 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   }, [team, request])
   if (!team && !native) return null
   const summary = planSummary(groups, native?.remaining ?? 0, connected, plan?.settledAt)
-  const { progress, status, current } = !team && native
+  const { progress, status, current } = !primaryTeam && native
     ? { progress: native.progress, status: native.notice, current: native.current } : summary
   const accepted = groups.find(g => g.key === 'accepted')?.rows.length ?? 0
   const findings = findingNotice(groups)
   const alerts = groups.map(g => planAlert(g.key))
-  const alert = alerts.includes('error') ? 'error' : alerts.includes('ask') ? 'ask' : alerts.includes('unknown') ? 'unknown' : undefined
-  const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : team ? ListTree : ListChecks
-  const label = team ? 'План команды' : 'План GigaCode'
+  const alert = settled ? undefined
+    : alerts.includes('error') ? 'error' : alerts.includes('ask') ? 'ask' : alerts.includes('unknown') ? 'unknown' : undefined
+  const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : primaryTeam ? ListTree : ListChecks
+  const teamLabel = settled ? 'Прошлый план команды' : 'План команды'
+  const label = primaryTeam ? teamLabel : 'План GigaCode'
+  const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками' : 'Прошлый план'
   const preview = [status, current].filter(Boolean).join(' · ')
   const goal = team && live && open ? safeToolText(task || (request && taskHead(request.displayText || request.text)) || owner?.title || '') : ''
-  const heading = <strong>{label}{!team && native?.revision && <span className="plan-revision">Версия {native.revision}</span>}</strong>
+  const heading = <strong>{label}{!primaryTeam && native?.revision && <span className="plan-revision">Версия {native.revision}</span>}</strong>
   const count = <span className="plan-count num" aria-live={live ? 'polite' : undefined}>{progress}</span>
   const meter = plan && groups.length > 0 && <progress className="plan-meter" aria-label="Принято шагов"
     value={accepted} max={plan.nodes.length} aria-valuetext={progress} />
   const content = <div className="plan-node-list" tabIndex={live ? 0 : undefined}>
+    {native && !primaryTeam && <NativeSteps data={native} mixed={false} />}
+    {team && !primaryTeam && <p className="plan-totals"><strong>{teamLabel}</strong> · {summary.progress}</p>}
     {goal && <div className="plan-goal"><span>Цель</span>
       {goal.length > 80 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
     </div>}
@@ -153,7 +160,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
       <PlanSteps groups={groups} plan={plan} />
       <PlanDependencies plan={plan} />
     </>}
-    {native && <NativeSteps data={native} mixed={team} />}
+    {native && primaryTeam && <NativeSteps data={native} mixed />}
     {original && <details className="plan-request" onToggle={event => {
       if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: 'start', inline: 'nearest' })
     }}>
@@ -162,16 +169,17 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
     </details>}
   </div>
   if (!live) return <Disclosure className="ov-plan plan-progress" open={open} onToggle={setOpen} summary={<>
-    {heading}{count}{meter}
+    {heading}{count}{primaryTeam && meter}
     {!open && status && <span className="plan-preview">{status}</span>}
     {!open && current && <span className="plan-current">{current}</span>}
   </>}>{open && content}</Disclosure>
   return <>
-    <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert} data-native={!team || undefined}
-      aria-label={[label, progress, preview].filter(Boolean).join(' · ')}
+    <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert} data-native={!primaryTeam || undefined}
+      aria-label={[primaryTeam && settled ? pastCaption : label, progress, preview].filter(Boolean).join(' · ')}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}
       tip={open ? undefined : preview || undefined}>
-      <Icon aria-hidden /><span>План</span><span className="plan-count num">{team && plan ? `${accepted} из ${plan.nodes.length}` : native?.count}</span>
+      <Icon aria-hidden /><span>{primaryTeam && settled ? pastCaption : 'План'}</span>
+      {!(primaryTeam && settled) && <span className="plan-count num">{primaryTeam && plan ? `${accepted} из ${plan.nodes.length}` : native?.count}</span>}
       <ChevronUp aria-hidden className="chat-activity-chevron" />
     </Button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-center" preferAbove
@@ -180,7 +188,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
         {heading}{count}
         <IconButton size="sm" label="Свернуть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
       </div>
-      {meter}
+      {primaryTeam && meter}
       {content}
       {open && plan && owner?.canManagePlan && plan.owner === owner.id &&
         <PlanActionBar owner={owner} plan={plan} choose={item => { setOpen(false); setChoice(item) }} />}

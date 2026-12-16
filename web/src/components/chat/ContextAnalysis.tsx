@@ -18,6 +18,7 @@ interface Report {
   tier?: string | null; items: ContextRow[]; partial?: boolean; unaccounted?: number | null
 }
 
+const savedReportTimeoutMs = 3000
 const num = new Intl.NumberFormat('ru-RU')
 const percent = new Intl.NumberFormat('ru-RU', { style: 'percent', maximumFractionDigits: 1 })
 const sorted = (rows: ContextRow[]) => [...rows].sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
@@ -89,9 +90,9 @@ function LocalContext({ sessionId, compressedThrough }: { sessionId: string; com
   </div>
 }
 
-export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, liveAt, limit, basis, canReport, compressedThrough }: {
-  sessionId: string; model: string | null; running: boolean; blocked: boolean; liveUsed?: number; liveAt?: number; limit?: number | null; basis: string
-  canReport: boolean; compressedThrough?: number
+export function ContextAnalysis({ sessionId, model, running, profileRunning, blocked, liveUsed, liveAt, limit, basis, canReport, compressedThrough, onRefreshing }: {
+  sessionId: string; model: string | null; running: boolean; profileRunning: boolean; blocked: boolean; liveUsed?: number; liveAt?: number; limit?: number | null; basis: string
+  canReport: boolean; compressedThrough?: number; onRefreshing: (value: boolean) => void
 }) {
   const [report, setReport] = useState<Report | null>(null)
   const [error, setError] = useState('')
@@ -102,26 +103,31 @@ export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, 
   const url = '/sessions/' + encodeURIComponent(sessionId) + '/context'
   const { local, stale } = contextPresentation(report, liveAt, running)
   // A separate CLI process can only estimate the startup cost. It cannot update a live chat snapshot.
-  const canRefresh = canReport && !!model && !!report?.model && !running && !blocked && (local || report.scope !== 'active')
+  const supportsRefresh = canReport && !!model && !!report?.model && (stale || report.scope !== 'active' || !report.items.length)
+  const refreshBlock = profileRunning ? 'Профиль занят. Дождитесь завершения активного хода.'
+    : running ? 'Дождитесь завершения текущей работы в чате.' : blocked ? 'Обновление сейчас недоступно.' : null
+  const canRefresh = supportsRefresh && !refreshBlock && !error
   async function load(refresh: boolean) {
     if (request.current) return
     const available = () => {
-      const { sessions } = getState()
+      const { sessions, conn, authExpired } = getState()
       const chat = sessions.find(s => s.id === sessionId)
-      return chat && !contextBlocked(chat) && !contextBusy(chat) && !profileBusy(sessions, chat.agent)
+      return conn === 'open' && !authExpired && chat && !contextBlocked(chat) && !contextBusy(chat) && !profileBusy(sessions, chat.agent)
     }
     if (refresh && (!canRefresh || !available())) return
     const controller = new AbortController()
     request.current = controller
     const { signal } = controller
+    if (refresh) onRefreshing(true)
     setBusy(true)
     setError('')
     try {
-      const data = await api<Report>('GET', url + (refresh ? '?detail=1&refresh=1' : '?detail=1'), undefined, { signal })
+      const data = await api<Report>('GET', url + (refresh ? '?detail=1&refresh=1' : '?detail=1'), undefined,
+        refresh ? { signal } : { signal, timeoutMs: savedReportTimeoutMs })
       if (signal.aborted || (refresh && !available())) return
       if (!Array.isArray(data?.items) || (model && data.model && data.model.toLowerCase() !== model.toLowerCase()) ||
           (refresh && (!data.items.length || data.stale))) {
-        if (refresh) setError('CLI не вернул актуальную разбивку контекста.')
+        setError(refresh ? 'CLI не вернул актуальную разбивку контекста.' : 'Сохранённая разбивка для этой модели недоступна.')
         return
       }
       setReport(data)
@@ -131,15 +137,24 @@ export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, 
         : e instanceof ApiError && e.status === 409 ? 'Чат изменился или агент занят. Оценка не обновлена.'
         : 'CLI не вернул разбивку контекста.')
     } finally {
-      if (request.current === controller) request.current = null
+      if (request.current === controller) {
+        request.current = null
+        if (refresh) onRefreshing(false)
+      }
       if (!signal.aborted) setBusy(false)
     }
   }
   useEffect(() => {
     let active = true
     queueMicrotask(() => { if (active) void load(false) })
-    return () => { active = false; request.current?.abort(); request.current = null }
-  }, [url, model])
+    return () => {
+      active = false
+      if (!request.current) return
+      request.current.abort()
+      request.current = null
+      onRefreshing(false)
+    }
+  }, [url, model, onRefreshing])
 
   const rows = sorted(report?.items ?? [])
   const total = stale ? report?.effective ?? report?.nominal ?? null : limit ?? report?.nominal ?? null
@@ -165,11 +180,16 @@ export function ContextAnalysis({ sessionId, model, running, blocked, liveUsed, 
       <strong>{local ? 'Локальная оценка переписки' : 'Расход по категориям'}</strong>
       {!local && <button className="icon-btn icon-btn-sm" type="button" aria-label="Поиск по категориям"
         aria-expanded={search} onClick={() => { setSearch(!search); setQuery('') }}>{search ? <X /> : <Search />}</button>}
-      {canRefresh && <Button size="sm" icon={<RefreshCw />} busy={busy} tip="Оценить начальный контекст в отдельном процессе CLI без сообщения в чат"
+      {supportsRefresh && !error && <Button size="sm" icon={<RefreshCw />} busy={busy} disabled={!canRefresh}
+        tip="Оценить начальный контекст в отдельном процессе CLI без сообщения в чат"
         onClick={() => void load(true)}>Обновить оценку</Button>}
     </div>
     {local && <LocalContext sessionId={sessionId} compressedThrough={compressedThrough} />}
-    {error && <p className="muted" role="status">{error}</p>}
+    {supportsRefresh && !error && refreshBlock && <small className="muted">{refreshBlock}</small>}
+    {error && <div className="ctx-window-action">
+      <small className="muted" role="status">{error}</small>
+      <Button size="sm" icon={<RefreshCw />} onClick={() => void load(false)}>Повторить чтение</Button>
+    </div>}
     {local ? breakdown && <details className="ctx-cached"><summary>{caption}</summary>{breakdown}</details>
       : <><small className="muted">{caption}</small>{breakdown}</>}
     {report && !stale && (rows.length > 0 || report.effective != null || report.reserve != null || limits.some(([, n]) => n != null)) && <details className="ctx-thresholds">

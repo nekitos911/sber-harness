@@ -1,11 +1,11 @@
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Minimize2, X } from 'lucide-react'
-import { useStore } from '../../store'
+import { getState, sessionContinuityId, useStore, type State } from '../../store'
 import { catalogModel } from '../../lib/models'
 import { modelLoad } from '../../lib/modelLoad'
-import { contextBlocked, contextBusy, profileBusy } from '../../lib/chatContextEstimate'
+import { contextBlocked, contextBusy, contextCommandBlock, contextWindowRequest, profileBusy } from '../../lib/chatContextEstimate'
 import { useNow } from '../../lib/useNow'
-import { deliver } from '../../lib/outbox'
+import { deliver, deliveryCancelled, outboxSessionId, useOutbox } from '../../lib/outbox'
 import { tokens } from '../../lib/format'
 import { normModels, useSettings } from '../../lib/agents'
 import type { Session } from '../../types'
@@ -25,19 +25,54 @@ const windowSources = {
   'catalogue-label': 'Имя в каталоге CLI', configured: 'Настройки модели', 'global-fallback': 'Общие настройки',
 }
 
+const windowCommand = '/context'
+const windowActionAccess = (state: State, id: string) => ({
+  connected: state.conn === 'open',
+  allowed: !state.authExpired,
+  pendingStop: state.jobs.some(job => job.actionKey === `stop:${id}`),
+  executionWaiting: !!state.executionBudget?.waitReasons?.[id],
+})
+
 export function ContextRing({ session, running }: { session: Session; running: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const [open, setOpen] = useState(false)
   const agentBusy = useStore(s => open && profileBusy(s.sessions, session.agent))
   const waiting = running || agentBusy || contextBusy(session)
   const blocked = contextBlocked(session)
+  const connected = useStore(s => s.conn === 'open')
+  const allowed = useStore(s => !s.authExpired)
+  const pendingStop = useStore(s => s.jobs.some(job => job.actionKey === `stop:${session.id}`))
+  const executionWaiting = useStore(s => !!s.executionBudget?.waitReasons?.[session.id])
+  const outbox = useOutbox(session.id)
+  const pendingDelivery = outbox.some(o => outboxSessionId(o) === session.id && !deliveryCancelled(o) && o.receipt?.state !== 'completed')
+  const sentSinceOutboxRender = useRef(false)
+  useLayoutEffect(() => {
+    sentSinceOutboxRender.current = false
+    if (!open) return
+    const onSent = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail
+      if (sessionContinuityId(getState().sessions, id) === session.id) sentSinceOutboxRender.current = true
+    }
+    // Deliver publishes this synchronously, before React commits the new outbox.
+    globalThis.window.addEventListener('harness:sent', onSent)
+    return () => globalThis.window.removeEventListener('harness:sent', onSent)
+  }, [open, outbox, session.id])
+  const sendingWindow = useRef(false)
+  const refreshingEstimate = useRef(false)
+  const [estimateRefreshing, setEstimateRefreshing] = useState(false)
+  const markEstimateRefreshing = useCallback((value: boolean) => {
+    refreshingEstimate.current = value
+    setEstimateRefreshing(value)
+  }, [])
+  const [windowSending, setWindowSending] = useState(false)
+  const windowHelpId = useId()
   const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
   const compress = agent?.compressCommand?.trim()
   const compression = session.compression
-  const cannotSend = blocked || waiting
+  const cannotSend = blocked || waiting || windowSending || estimateRefreshing
   const compressContext = async () => {
     if (!compress || busy || cannotSend) return
     setBusy(true)
@@ -91,9 +126,37 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const usage = compressed ? `После сжатия ≈${number.format(compressed.after)} токенов`
     : gaugeUsed == null ? (compressedThrough != null ? 'Сжатие завершено' : 'Нет данных о расходе')
     : `${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''} токенов`
-  const limitNote = window?.stale ? 'Размер окна устарел' : share == null && !fullLimit ? 'Размер окна неизвестен' : null
+  const windowRequest = contextWindowRequest(window, fullLimit)
+  const limitNote = windowRequest === 'stale' ? 'Размер окна устарел'
+    : windowRequest === 'missing' ? 'Размер окна неизвестен'
+    : windowRequest === 'fallback' ? 'Размер окна предварительный' : null
+  const canRequestWindow = !!windowRequest && agent?.contextCommand?.trim() === windowCommand
+  const windowBlocked = agent?.enabled === false || model?.available === false || !sameModel(session.model ?? agent?.defaultModel)
+    ? 'Команда недоступна для выбранной модели или профиля.'
+    : contextCommandBlock(session, { connected, allowed, pendingStop, pendingDelivery, executionWaiting,
+      profileRunning: running || agentBusy || estimateRefreshing })
+  async function requestWindow() {
+    if (!canRequestWindow || windowBlocked || busy || sentSinceOutboxRender.current ||
+        sendingWindow.current || refreshingEstimate.current) return
+    const state = getState()
+    const chat = state.sessions.find(s => s.id === session.id)
+    const profile = state.agents.find(a => a.id === session.agent)
+    const currentModel = catalogModel(modelId, normModels(profile?.models))
+    if (currentModel?.id !== model?.id || currentModel?.available === false ||
+        (currentModel?.contextWindow && !currentModel.contextWindow.stale && currentModel.contextWindow !== model?.contextWindow)) return
+    if (!chat || chat.agent !== session.agent || chat.model !== session.model || chat.cliModel !== session.cliModel ||
+        profile?.contextCommand?.trim() !== windowCommand || profile.enabled === false || profile.defaultModel !== agent?.defaultModel ||
+        chat.contextWindow !== session.contextWindow ||
+        contextCommandBlock(chat, { ...windowActionAccess(state, chat.id), pendingDelivery, profileRunning: profileBusy(state.sessions, chat.agent) })) return
+    sendingWindow.current = true
+    setWindowSending(true)
+    try { await deliver(chat.id, windowCommand, 'queue') }
+    finally { sendingWindow.current = false; setWindowSending(false) }
+  }
   const hint = ['Контекст', estimated && 'оценка', pctLabel, usage, pctLabel && basis, remaining, limitNote].filter(Boolean).join(' · ')
-  const loadText = modelId ? modelLoad(model, Math.max(now, Date.now())).text : undefined
+  const load = modelId ? modelLoad(model, Math.max(now, Date.now())) : undefined
+  const loadText = load?.text
+  const missingLoad = !load || (load.level === 'unknown' && !load.stale)
   const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
   const summary = <>
     <div className="ctx-head">
@@ -112,7 +175,9 @@ export function ContextRing({ session, running }: { session: Session; running: b
     </div>}
     {remaining && <small className="muted num">{remaining} токенов</small>}
     {limitNote && <small className={window?.stale ? 'ctx-stale' : 'muted'}>{limitNote}</small>}
-    {loadText && <small className="muted">{loadText}</small>}
+    {open && missingLoad
+      ? <small className="muted">CLI не передал данные о загрузке модели. Команда <code>/context</code> их не возвращает.</small>
+      : loadText && <small className="muted">{loadText}</small>}
     {session.context && !ctx && <small className="muted">Расход другой модели или профиля не учитывается.</small>}
   </>
   return (
@@ -137,6 +202,14 @@ export function ContextRing({ session, running }: { session: Session; running: b
         {compression?.state === 'running' && <small role="status"><CompressionActivity session={session} /></small>}
         {compression?.state === 'stopped' && <small role="status">Сжатие остановлено.</small>}
         {compression?.state === 'failed' && <small role="status">Не удалось сжать контекст.</small>}
+        {canRequestWindow && <div className="ctx-window-action">
+          <Button size="sm" busy={windowSending} disabled={!!windowBlocked || busy} aria-describedby={windowHelpId}
+            onClick={() => void requestWindow()}>
+            {windowRequest === 'fallback' ? 'Уточнить размер окна' : 'Получить размер окна'}
+          </Button>
+          <small className="muted" id={windowHelpId}>Отправит <code>/context</code> в этот чат.
+            {windowBlocked && <> {windowBlocked}</>}</small>
+        </div>}
         <details className="ctx-info">
           <summary>Модель и полное окно</summary>
         <dl className="ctx-rows">
@@ -153,8 +226,9 @@ export function ContextRing({ session, running }: { session: Session; running: b
           </dl>
         </details>
         {open && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
-          sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked}
-          canReport={!!agent?.contextCommand?.trim()} compressedThrough={compressedThrough}
+          sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked || !connected || !allowed || pendingDelivery || pendingStop || windowSending}
+          profileRunning={agentBusy} onRefreshing={markEstimateRefreshing} canReport={!!agent?.contextCommand?.trim() && agent.enabled}
+          compressedThrough={compressedThrough}
           limit={gauge?.limit ?? window?.limit} basis={basis} />}
         {!session.virtual && compress && <footer className="ctx-actions">
           <Button size="sm" icon={<Minimize2 />} disabled={cannotSend || busy}

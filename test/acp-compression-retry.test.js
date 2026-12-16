@@ -41,7 +41,7 @@ async function setup(t, mode) {
   const shim = path.join(root, 'fixture.cmd');
   const log = path.join(root, 'requests.jsonl');
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
-  const cwd = mode === 'work-exhausted' ? makeRepo(path.join(root, 'sample')) : root;
+  const cwd = mode.startsWith('work-exhausted') ? makeRepo(path.join(root, 'sample')) : root;
   const h = await startTestServer({ workspaces: { root, repos: cwd === root ? [] : [cwd] }, recovery: { autoResume: true },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
       cliEntry: fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url)),
@@ -66,7 +66,8 @@ async function setup(t, mode) {
     if (s.status === 'error') assert.fail('intermediate error instead of retry');
     return s.compression?.state === 'running' && s.compression.retryAttempt && s;
   }, { what: 'visible retry', timeout: 4500 });
-  return { h, base, send, state, messages, prompts, settled, retrying };
+  const replacementPending = () => waitFor(() => fs.existsSync(log + '.replacement'), { what: 'pending replacement session/new' });
+  return { h, base, send, state, messages, prompts, settled, retrying, replacementPending };
 }
 
 test('automatic compression gets two bounded attempts, continues on the same connection and never replays input', async t => {
@@ -168,6 +169,8 @@ test('two confirmed context failures without HTTP status move one ordinary turn 
   assert.equal(s.lastCompression?.attempts, 2);
   assert.equal(s.lastCompression?.freshContext, true);
   assert.ok(!s.acpRecovery && !s.compression && !s.queued);
+  const { body: { receipt } } = await x.h.api('GET', x.base + '/delivery/compression-test');
+  assert.equal(receipt?.state, 'completed');
   const prompts = x.prompts();
   assert.equal(prompts.length, 4);
   assert.deepEqual(prompts.slice(1, 3).map(p => p.text), ['/compress', '/compress']);
@@ -185,6 +188,29 @@ test('two confirmed context failures without HTTP status move one ordinary turn 
   assert.equal(records.filter(m => m.kind === 'user' && m.from === 'user').length, 1);
   assert.equal(records.filter(m => m.tool?.id === 'audit').length, 1);
   assert.ok(records.some(m => m.kind === 'system' && /новом контексте/.test(m.text)));
+});
+
+test('Stop during replacement session/new keeps compression stopped after a late success', async t => {
+  const x = await setup(t, 'work-exhausted-stop');
+  await x.send();
+  await x.replacementPending();
+  const before = await x.state();
+  assert.equal(before.compression?.state, 'running');
+  assert.equal(before.compression?.freshContext, true);
+  assert.equal(before.lastCompression?.attempts, 2);
+  await x.send('Следующая задача', 'leave-queued-during-replacement');
+  assert.equal((await x.h.api('POST', x.base + '/stop')).status, 200);
+  const s = await x.settled();
+  assert.equal(s.status, 'stopped');
+  assert.equal(s.externalSessionId, before.externalSessionId);
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].text, 'Следующая задача');
+  assert.ok(!s.lastCompression?.freshContext);
+  assert.deepEqual(x.prompts().map(p => p.text.endsWith('#shrink-test') ? 'original' : p.text),
+    ['original', '/compress', '/compress']);
+  const history = await x.messages();
+  assert.ok(!history.some(m => m.kind === 'system' && /Продолжаю в новом контексте/.test(m.text)));
+  assert.equal(s.compression?.state, 'stopped');
 });
 
 test('a later user message rules out automatic context replacement and remains queued on exhaustion', async t => {
@@ -216,6 +242,79 @@ test('a completed native read does not block compression and a fresh user messag
   const history = await x.messages();
   assert.equal(history.filter(m => m.tool?.id === 'first-read').length, 1);
 });
+
+test('a terminal failure of a built-in read permits control-only compression after the next read closes', async t => {
+  const x = await setup(t, 'failed-read-closed');
+  await x.send();
+  const s = await x.settled();
+  assert.equal(s.status, 'idle');
+  assert.equal(s.lastCompression.state, 'completed');
+  assert.equal(s.lastCompression.attempts, 1);
+  assert.ok(!s.acpRecovery);
+  const prompts = x.prompts();
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts.filter(p => p.text.includes('#shrink-test')).length, 1);
+  assert.equal(prompts[1].text, '/compress');
+  assert.match(prompts[2].text, /Не повторяй/);
+  assert.equal(new Set(prompts.map(p => p.sessionId)).size, 1);
+  const history = await x.messages();
+  for (const [id, status] of [['failed-read', 'error'], ['next-tool', 'ok']]) {
+    assert.deepEqual(history.filter(m => m.tool?.id === id).map(m => m.tool.status), [status]);
+  }
+});
+
+for (const writeFailed of [false, true]) {
+  test('recorded glob and wrapper receipts followed by synthetic failures: ' +
+      (writeFailed ? 'glob and write' : 'glob only'), async t => {
+    const x = await setup(t, writeFailed ? 'recorded-tools-write-failed' : 'recorded-tools');
+    await x.send();
+    const s = await x.settled();
+    const prompts = x.prompts();
+    const calls = (await x.messages()).filter(m => m.kind === 'tool').map(m => m.tool);
+    assert.deepEqual(calls.map(({ id, name, status }) => [id, name, status]), [
+      ['call_glob1', 'glob', 'ok'],
+      ['call_glob2', 'glob', 'ok'],
+      ['call_wrapper6', 'mcp__harness__agent', 'ok'],
+      ['synthetic-glob-failure', 'glob', 'error'],
+      ...(writeFailed ? [['call_edit8', 'write_file', 'error']] : []),
+    ]);
+    assert.deepEqual(calls.slice(0, 2).map(tool => tool.input?.pattern), ['**/harness/**/*.md', '.gigacode/agents/**/*.md']);
+    assert.equal(calls.find(tool => tool.id === 'call_wrapper6').input?.prompt, 'Reply exactly: PING-OK');
+    assert.equal(prompts.filter(p => p.text.includes('#shrink-test')).length, 1);
+    if (writeFailed) {
+      assert.equal(s.status, 'error');
+      assert.equal(s.lastCompression?.blocker, 'tool_failed');
+      assert.equal(s.lastCompression?.attempts, 0);
+      assert.equal(s.acpRecovery?.reason, 'unknown_delivery');
+      assert.equal(prompts.length, 1);
+    } else {
+      assert.equal(s.status, 'idle');
+      assert.equal(s.lastCompression?.state, 'completed');
+      assert.equal(s.lastCompression?.attempts, 1);
+      assert.ok(!s.acpRecovery);
+      assert.equal(prompts.length, 3);
+      assert.equal(prompts[1].text, '/compress');
+      assert.match(prompts[2].text, /Не повторяй/);
+      assert.equal(new Set(prompts.map(p => p.sessionId)).size, 1);
+    }
+  });
+}
+
+for (const [mode, blocker] of [['pending', 'pending_tool'], ['duplicate', 'unmatched_tool'], ['write', 'tool_failed'],
+  ['write-rpc', 'unsettled_request'], ['remote', 'tool_failed'], ['shell', 'tool_failed'],
+  ['conflicting-origin', 'tool_failed'], ['inconsistent-result', 'tool_failed'], ['during-delay', 'unsettled_request']]) {
+  test('a prior failed read cannot hide a compression blocker: ' + mode, async t => {
+    const x = await setup(t, 'failed-read-' + mode);
+    await x.send();
+    const s = await x.settled();
+    assert.equal(s.status, 'error');
+    assert.equal(s.lastCompression?.reason, 'interrupted');
+    assert.equal(s.lastCompression?.blocker, blocker);
+    assert.equal(s.lastCompression?.attempts, 0);
+    assert.equal(s.acpRecovery?.reason, 'unknown_delivery');
+    assert.equal(x.prompts().length, 1);
+  });
+}
 
 for (const [mode, reason, calls] of [['pending-read', 'interrupted', 0], ['limit', 'retry_later', 0],
   ['mismatch', 'unconfirmed', 1], ['unexpected-activity', 'interrupted', 1]]) {

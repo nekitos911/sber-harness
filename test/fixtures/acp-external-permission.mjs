@@ -7,12 +7,25 @@ import { setTimeout as pause } from 'node:timers/promises';
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 const pending = new Map();
 const attempts = new Map();
+const retryMode = process.env.MOCK_RETRY_COMPRESSION;
 let next = 0;
+let replacement;
 
 createInterface({ input: process.stdin }).on('line', async line => {
-  const { id, method, params, result } = JSON.parse(line);
-  if (!method) return pending.get(id)?.(result);
+  const { id, method, params, result, error } = JSON.parse(line);
+  if (!method) return pending.get(id)?.(result, error);
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (method === 'session/new' && retryMode === 'work-exhausted-stop' && attempts.size) {
+    // Hold the replacement until Stop, then deliver a late success.
+    replacement = { id, result: { sessionId: randomUUID() } };
+    fs.writeFileSync(process.env.MOCK_PERMISSION_LOG + '.replacement', '');
+    return;
+  }
+  if (method === 'session/cancel' && replacement) {
+    send(replacement);
+    replacement = null;
+    return;
+  }
   if (method === 'session/new') return send({ id, result: { sessionId: randomUUID(), ...(process.env.MOCK_PERMISSION_MODEL && {
     models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] },
   }) } });
@@ -24,11 +37,32 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (process.env.MOCK_PERMISSION_LOG) fs.appendFileSync(process.env.MOCK_PERMISSION_LOG,
     JSON.stringify({ sessionId, pid: process.pid, text }) + '\n');
   const update = update => send({ method: 'session/update', params: { sessionId, update } });
-  const retryMode = process.env.MOCK_RETRY_COMPRESSION;
   if (retryMode && (text.trimEnd().endsWith('#shrink-test') || text === '/compress')) {
     const n = attempts.get(sessionId) ?? 0;
     attempts.set(sessionId, n + 1);
     const message = fs.readFileSync(new URL('./gigacode.compression-failed.txt', import.meta.url), 'utf8').trim();
+    if (n === 0 && retryMode.startsWith('recorded-tools')) {
+      const updates = fs.readFileSync(new URL('./gigacode.acp-toolcall.ndjson', import.meta.url), 'utf8')
+        .trim().split(/\r?\n/).map(line => JSON.parse(line).params.update).filter(Boolean);
+      const replayed = new Set(['call_glob1', 'call_glob2', 'call_wrapper6']);
+      // Replay the lifecycle notifications. Permissions are tested separately.
+      for (const recorded of updates) if (replayed.has(recorded.toolCallId)) update(recorded);
+      // The two recorded globs succeeded. Model a third glob with a synthetic
+      // terminal failure using the same preparing and in-progress frames.
+      for (const recorded of updates) {
+        if (recorded.toolCallId !== 'call_glob2') continue;
+        const toolCallId = 'synthetic-glob-failure';
+        if (recorded.status !== 'completed') update({ ...recorded, toolCallId });
+        else update({ ...recorded, toolCallId, status: 'failed', content: [], rawOutput: 'Synthetic glob failure' });
+      }
+      if (retryMode === 'recorded-tools-write-failed') {
+        const recorded = updates.find(update => update.toolCallId === 'call_edit8');
+        update(recorded);
+        // The recording contains only the announcement for this write.
+        update({ sessionUpdate: 'tool_call_update', toolCallId: recorded.toolCallId,
+          status: 'failed', rawOutput: 'Synthetic write failure' });
+      }
+    }
     if (n === 0 && retryMode?.startsWith('work-')) {
       const mode = retryMode.slice(5);
       const completed = (toolCallId, toolName, rawInput, rawOutput) => {
@@ -62,7 +96,44 @@ createInterface({ input: process.stdin }).on('line', async line => {
       if (retryMode === 'after-read') update({ sessionUpdate: 'tool_call_update', toolCallId: 'first-read',
         status: 'completed', rawOutput: { content: 'data' } });
     }
-    if (text !== '/compress' || retryMode === 'fail' || retryMode === 'work-exhausted' || retryMode === 'second' && n === 1 ||
+    if (n === 0 && retryMode.startsWith('failed-read-')) {
+      const mode = retryMode.slice('failed-read-'.length);
+      const call = (toolCallId, toolName, provenance = 'builtin') => update({
+        sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: { path: 'example.md' },
+        _meta: { toolName, provenance, ...(provenance === 'mcp' && { serverId: 'fixture' }) },
+      });
+      const result = (toolCallId, status) => update({
+        sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput: { content: 'Command executed successfully.' },
+      });
+      call('failed-read', mode === 'shell' ? 'run_shell_command' : 'read_file', mode === 'remote' ? 'mcp' : 'builtin');
+      if (mode === 'conflicting-origin') {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'failed-read', status: 'in_progress',
+          _meta: { provenance: 'mcp', serverId: 'fixture' } });
+      }
+      if (mode === 'inconsistent-result') {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'failed-read', status: 'completed', rawOutput: { isError: true } });
+      } else result('failed-read', 'failed');
+      if (mode === 'duplicate') {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'failed-read', status: 'pending' });
+      }
+      if (mode === 'write-rpc') {
+        const serial = ++next;
+        const writeError = await new Promise(resolve => {
+          pending.set(serial, (_, error) => resolve(error));
+          send({ id: serial, method: 'fs/write_text_file', params: { sessionId, path: '../outside-fixture', content: 'fixture' } });
+        });
+        pending.delete(serial);
+        if (writeError?.code !== -32602) return send({ id, error: { code: -32603, message: 'Expected the write to be refused' } });
+      }
+      if (mode === 'during-delay') {
+        send({ id, error: { code: -32603, message } });
+        await pause(500);
+        return update({ sessionUpdate: 'tool_call_update', toolCallId: 'failed-read', status: 'pending' });
+      }
+      call('next-tool', mode === 'write' ? 'write_file' : 'read_file');
+      if (mode !== 'pending') result('next-tool', mode === 'write' ? 'failed' : 'completed');
+    }
+    if (text !== '/compress' || retryMode === 'fail' || retryMode.startsWith('work-exhausted') || retryMode === 'second' && n === 1 ||
         retryMode === 'manual' && n === 0) {
       return send({ id, error: { code: -32603, message,
         data: retryMode === 'after-read' || retryMode.startsWith('work-') ? {} : { status: retryMode === 'denied' ? 403 : 503,

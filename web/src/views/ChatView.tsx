@@ -3,10 +3,10 @@ import { QuoteSelection } from '../components/chat/QuoteSelection'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MessageReply } from '../types'
 import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
-import { api, errorText, tryApi } from '../api'
+import { api, ApiError, errorText, tryApi } from '../api'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
-import { isHistoryAsk, mergePages, MAX_FOLDED_WINDOW, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
+import { isHistoryAsk, mergePages, WINDOW_SIZE, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
 import { skillActivity } from '../lib/skillActivity'
@@ -90,7 +90,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const meta = useStore((s) => s.transcripts[id], listen)
   const [history, setHistory] = useState<MessagePage | null>(null)
   const [paging, setPaging] = useState(false)
-  const [pageError, setPageError] = useState<string | null>(null)
+  const [pageError, setPageError] = useState<{ direction: 'before' | 'after'; prefetch: boolean; reason: string } | null>(null)
   const operation = useRef(0)
   const initialScroll = useRef<ScrollAnchor | null | undefined>(undefined)
   if (initialScroll.current === undefined) initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
@@ -130,7 +130,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const gesture = useRef(0)
   const scrollPosition = useRef(0)
   const touchY = useRef<number | null>(null)
-  const pageRequest = useRef<number | null>(null)
+  const pageRequest = useRef<AbortController | null>(null)
+  const cancelPage = useCallback(() => {
+    operation.current++
+    pageRequest.current?.abort()
+    pageRequest.current = null
+  }, [])
   const readingDirection = useRef<'before' | 'after'>('before')
   const [atBottom, setAtBottom] = useState(true)
   const [awayFromEnd, setAwayFromEnd] = useState(false)
@@ -218,7 +223,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const on = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== id) return
       const el = scroller.current
-      operation.current++
+      cancelPage()
       viewportAnchor.current = anchor.current = pendingGoto.current = initialScroll.current = null
       expansion.current = null
       setPaging(false)
@@ -229,11 +234,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
     window.addEventListener('harness:sent', on)
     return () => window.removeEventListener('harness:sent', on)
-  }, [id, after, placeScroll])
+  }, [id, after, placeScroll, cancelPage])
 
   const subagentsOn = useFeature('subagents')
   const reviveOn = useFeature('revive')
-  useEffect(() => { if (subagentsOn) void loadSubagents(id) }, [id, subagentsOn])
+  useEffect(() => { if (active && subagentsOn) void loadSubagents(id) }, [id, active, subagentsOn])
 
   useEffect(() => {
     if (!active) return
@@ -408,7 +413,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
     readHistory()
     restored.current = true
-    const token = ++operation.current
+    cancelPage()
+    const token = operation.current
     if (list.some((m) => m.id === mid)) {
       setPaging(false)
       pendingGoto.current = { id: mid, offset }
@@ -417,8 +423,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
     setPaging(true)
     setPageError(null)
+    const controller = new AbortController()
+    pageRequest.current = controller
     try {
-      const page = await fetchMessagePage(id, { around: mid })
+      const page = await fetchMessagePage(id, { around: mid }, controller.signal)
       if (token !== operation.current) return
       pendingGoto.current = { id: mid, offset }
       setJumpTarget({ id: mid })
@@ -432,6 +440,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         if (scroller.current) placeScroll(scroller.current, scroller.current.scrollHeight)
       }
     } finally {
+      if (controller === pageRequest.current) pageRequest.current = null
       if (token === operation.current) setPaging(false)
     }
   }
@@ -453,18 +462,19 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       if (d?.sessionId === id) jumpToMessage(d.messageId)
     }
     window.addEventListener('harness:goto', on)
-    return () => { operation.current++; window.removeEventListener('harness:goto', on) }
-  }, [id, jumpToMessage])
+    return () => { cancelPage(); window.removeEventListener('harness:goto', on) }
+  }, [id, jumpToMessage, cancelPage])
 
   useEffect(() => {
     if (active) return
-    operation.current++
+    cancelPage()
+    setPageError(null)
     if (history) {
       initialScroll.current = viewportAnchor.current ?? loadDraft<ScrollAnchor>(`scroll:${id}`)
       setHistory(null)
     }
     setPaging(false)
-  }, [active, history, id])
+  }, [active, history, id, cancelPage])
 
   useLayoutEffect(() => {
     if (!active || !messages || !initialScroll.current) return
@@ -523,13 +533,13 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (stick.current && expansion.current === null) placeScroll(el, el.scrollHeight)
   }, [list.length, lastAt, lastText, active, running, id, newSince, after, placeScroll, readHistory])
 
-  // Prefill by rendered height, not record count. Never trim a page during
-  // prefill, so even two visible boundaries cannot trigger a paging loop.
+  // Fill a short viewport up to the normal window. More pages of a collapsed
+  // group are available on scroll or click without eagerly downloading them.
   const loadEdge = useRef<(direction: 'before' | 'after') => void>(() => {})
   useEffect(() => {
     const root = scroller.current
     const col = transcript.current
-    if (!active || (!before && !after) || paging || pageError || !col || !root || list.length + PAGE_SIZE > MAX_FOLDED_WINDOW) return
+    if (!active || (!before && !after) || paging || pageError || !col || !root || list.length + PAGE_SIZE > WINDOW_SIZE) return
     const observer = new ResizeObserver(() => {
       if (!restored.current || !root.clientHeight || root.scrollHeight >= root.clientHeight * 2) return
       const direction = before && after ? readingDirection.current : before ? 'before' : 'after'
@@ -552,7 +562,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const toBottom = () => {
     const el = scroller.current
     if (!el) return
-    operation.current++
+    cancelPage()
     pendingGoto.current = anchor.current = initialScroll.current = null
     restored.current = true
     expansion.current = null
@@ -601,13 +611,21 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 
   const showPage = async (direction: 'before' | 'after', automatic = false, fill = false) => {
     const edge = pageRef.current?.[direction]
-    if (!edge || paging || pageRequest.current === operation.current) return
+    if (!edge || paging || pageRequest.current) return
     const token = ++operation.current
-    pageRequest.current = token
+    const controller = new AbortController()
+    pageRequest.current = controller
     setPaging(true)
     setPageError(null)
     try {
-      const page = await fetchMessagePage(id, { [direction]: edge })
+      const read = () => fetchMessagePage(id, { [direction]: edge }, controller.signal)
+      const page = await read().catch(async (err: unknown) => {
+        if (controller.signal.aborted || !(err instanceof ApiError && err.responseLost)) throw err
+        await new Promise(resolve => setTimeout(resolve, 350))
+        if (operation.current !== token || pageRef.current?.[direction] !== edge ||
+            getState().conn !== 'open' || getState().authExpired) throw err
+        return read()
+      })
       const current = pageRef.current
       if (token !== operation.current || !current || current[direction] !== edge) return
       if (direction === 'after' && !page.items.length && !page.after) {
@@ -635,9 +653,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       setAtBottom(follow)
       setHistory(merged)
     } catch (e) {
-      if (token === operation.current) setPageError(errorText(e))
+      if (token === operation.current && pageRef.current?.[direction] === edge) {
+        setPageError({ direction, prefetch: fill, reason: errorText(e) })
+      }
     } finally {
-      if (pageRequest.current === token) pageRequest.current = null
+      if (pageRequest.current === controller) pageRequest.current = null
       if (token === operation.current) setPaging(false)
     }
   }
@@ -777,10 +797,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {messages && !list.length && (session.virtual || session.archived || cliLive) &&
             <div className="empty chat-empty"><h2>Сообщений пока нет</h2></div>}
           {detachedRefs.filter((m) => !dockedQuestions.has(m.id)).map((m) => <MessageItem key={m.id} m={m} />)}
-          {pageError && <p className="muted" role="status">{pageError}</p>}
           {before && (
-            <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('before')}>
-              {paging ? 'Загрузка…' : 'Показать ранее'}
+            <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging}
+              data-tip={pageError?.direction === 'before' ? pageError.reason : undefined}
+              onClick={() => void showPage('before')}>
+              {paging ? 'Загрузка…' : pageError?.direction === 'before' && !pageError.prefetch
+                ? 'Повторить загрузку ранних сообщений' : 'Показать ранее'}
             </button>
           )}
           {renderTranscript && items.map((it) => {
@@ -804,8 +826,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             }
           })}
           {after && <div className="chat-older">
-            <button type="button" className="btn btn-ghost btn-sm" disabled={paging} onClick={() => void showPage('after')}>
-              {pageError ? 'Повторить загрузку' : 'Показать следующие сообщения'}
+            <button type="button" className="btn btn-ghost btn-sm" disabled={paging}
+              data-tip={pageError?.direction === 'after' ? pageError.reason : undefined}
+              onClick={() => void showPage('after')}>
+              {pageError?.direction === 'after' && !pageError.prefetch ? 'Повторить загрузку следующих сообщений' : 'Показать следующие сообщения'}
             </button>
           </div>}
           {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded && !q.answerTo).map(q => {

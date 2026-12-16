@@ -3,7 +3,12 @@
 export function previewCompletedTool(tool) {
   if (tool.status !== 'ok' || tool.bgShell || tool.stillRunning || tool.subSessionId) return tool;
   const external = /^mcp__(?!harness__|web__)[\w.-]+?__[\w.-]+$/i.test(tool.name);
-  if (!external && !/^(?:read_file|read_text_file|read_many_files|grep_search|search_file_content|list_directory|glob)$/i.test(tool.name)) return tool;
+  const shell = /^(?:run_shell_command|bash|shell|exec_command)$/i.test(tool.name);
+  if (!external && !shell && !/^(?:read_file|read_text_file|read_many_files|grep_search|search_file_content|list_directory|glob)$/i.test(tool.name)) return tool;
+  // The client can read an exit code from the end of a wrapped command result.
+  // Shorten only ordinary stdout so a failure cannot turn into a success.
+  if (shell && (tool.exitCode || typeof tool.output !== 'string' || tool.output.startsWith('Command: ') ||
+      (tool.output.startsWith('{') && tool.output.includes('shell_result')))) return tool;
   let preview = tool;
   if (typeof tool.output === 'string' && tool.output.length > 6000) {
     const output = tool.output.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '');

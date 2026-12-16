@@ -280,7 +280,105 @@ try {
   await waitFor(() => evaluate(() => !!document.querySelector('.ov .plan-progress .disclosure-toggle')), { what: 'overview plan' });
   await evaluate(() => document.querySelector('.ov .plan-progress .disclosure-toggle').click());
   await waitFor(() => evaluate(() => document.querySelectorAll('.ov .plan-native-row').length === 4), { what: 'overview steps' });
-  console.log('Plan progress passed: native and team steps, live revision, stale and legacy plans, keyboard, 320px and 125%.');
+  await evaluate(() => window.store.setState({ panel: false }));
+  const cause = 'Не прошла проверка схемы каталога';
+  const failed = { ...team, nodes: [
+    { ...team.nodes[0], state: 'failed', reason: cause },
+    { ...team.nodes[1], state: 'blocked', reason: 'Не принята зависимость' },
+  ] };
+  await evaluate(id => window.store.setState(s => ({
+    messages: { ...s.messages, [id]: [
+      { id: 'edit', sessionId: id, turn: 2, at: Date.now(), kind: 'tool', text: '',
+        tool: { id: 'edit', name: 'edit', status: 'running' } },
+    ] },
+  })), fixture.id);
+  const trigger = () => evaluate(() => {
+    const button = document.querySelector('.chat-activity .plan-trigger');
+    return { text: button.innerText, alert: button.dataset.alert };
+  });
+
+  // First establish the error is real and readable while the team plan is open.
+  await update(null, { orchestrationPlan: failed, turnCount: 2 });
+  await waitFor(() => evaluate(() => document.querySelector('.chat-current-activity [role=status]')?.textContent === 'Редактирует'),
+    { what: 'current edit activity' });
+  assert.equal((await trigger()).alert, 'error');
+  await open();
+  assert.match((await read()).text, new RegExp(cause));
+  await key('Escape', 27);
+
+  // A cancelled executor and a blocked dependency leave an old 0-of-2 team plan attached.
+  const cancelled = 'Исполнитель остановлен';
+  const blocked = 'Не принята зависимость';
+  const stopped = { ...failed, nodes: [
+    { ...failed.nodes[0], state: 'cancelled', reason: cancelled },
+    { ...failed.nodes[1], reason: blocked },
+  ] };
+  await update(null, { orchestrationPlan: stopped, turnCount: 2 });
+  assert.equal((await trigger()).alert, 'error');
+  assert.match((await trigger()).text, /0 из 2/);
+  await open();
+  assert.match((await read()).text, new RegExp(cancelled));
+  assert.match((await read()).text, new RegExp(blocked));
+  await key('Escape', 27);
+
+  const closed = { ...stopped, settledAt: Date.now() - 1000 };
+  await update({ ...initial, turn: 2 }, { orchestrationPlan: closed, turnCount: 2 });
+  assert.equal((await trigger()).alert, undefined);
+  assert.match((await trigger()).text, /1 из 4/);
+  assert.equal(await evaluate(() => document.querySelector('.chat-current-activity [role=status]')?.textContent), 'Редактирует');
+  await open();
+  const current = await read();
+  assert.match(current.title, /План GigaCode.*Готово 1 из 4/s);
+  assert.equal(current.current, steps[1].text);
+  assert.match(current.text, /Прошлый план команды · Принято 0 из 2/);
+  assert.match(current.text, new RegExp(cancelled));
+  assert.match(current.text, new RegExp(blocked));
+  await key('Escape', 27);
+
+  await update(null, { orchestrationPlan: closed, turnCount: 2 });
+  assert.match((await trigger()).text, /Прошлый план/);
+  assert.equal((await trigger()).alert, undefined);
+  assert.equal(await evaluate(() => document.querySelector('.chat-current-activity [role=status]')?.textContent), 'Редактирует');
+  await open();
+  assert.match((await read()).title, /Принято 0 из 2/);
+  assert.match((await read()).text, new RegExp(blocked));
+  await key('Escape', 27);
+  await update(null, { orchestrationPlan: closed, status: 'idle' });
+  assert.equal(await evaluate(() => !!document.querySelector('.chat-current-activity')), false);
+
+  await update(null, { orchestrationPlan: { ...failed, settledAt: closed.settledAt } });
+  assert.match((await trigger()).text, /Прошлый план с ошибками/);
+  await open();
+  assert.match((await read()).text, new RegExp(cause));
+  await key('Escape', 27);
+
+  for (const [node, alert, label] of [
+    [{ unknown: true }, 'unknown', 'результат не подтверждён'],
+    [{ waitReason: 'clarification' }, 'ask', 'требуется уточнение'],
+    [{ state: 'pending', waitReason: 'dependency' }, undefined, 'ожидает зависимости'],
+    [{ state: 'recovering', reason: 'Возобновление после сверки' }, undefined, 'Возобновление после сверки'],
+  ]) {
+    // Even an inconsistent saved closure marker must not demote unfinished work.
+    await update(initial, { orchestrationPlan: { ...closed, nodes: [{ ...closed.nodes[0], ...node }] } });
+    assert.equal((await trigger()).alert, alert);
+    assert.doesNotMatch((await trigger()).text, /Прошлый/);
+    await open();
+    assert.match((await read()).text, new RegExp(label));
+    await key('Escape', 27);
+  }
+
+  await update(initial, { orchestrationPlan: { ...failed, revision: 2, nodes: [
+    { ...failed.nodes[0], state: 'pending', reason: 'Повтор запланирован' },
+    failed.nodes[1],
+  ] } });
+  assert.equal((await trigger()).alert, 'error');
+  assert.doesNotMatch((await trigger()).text, /Прошлый/);
+  await open();
+  assert.match((await read()).title, /План команды/);
+  assert.match((await read()).text, /Повтор запланирован/);
+  await key('Escape', 27);
+
+  console.log('Plan progress passed: current errors and historical reasons, pending work, native and team steps, keyboard, 320px and 125%.');
 } finally {
   socket?.close();
   if (chrome?.pid) {

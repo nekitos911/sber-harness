@@ -188,31 +188,42 @@ export function ResourceMonitor() {
   }
   const [measured, setMeasured] = useState('')
   const [failed, setFailed] = useState(false)
+  const measuringWindow = useRef(false)
   useEffect(() => {
     if (!open) return
-    const request = new AbortController()
+    let closed = false
+    let request: AbortController
     let timer: number
     async function read() {
+      request = new AbortController()
+      const deadline = window.setTimeout(() => request.abort(), 6000)
       try {
         const next = await api<RuntimeResources>('GET', '/runtime/resources', undefined, { signal: request.signal })
+        if (closed) return
+        if (request.signal.aborted) { setFailed(true); return }
         const desktop = getState().desktop
-        if (request.signal.aborted) return
-        const own = await desktop?.resourceMetrics?.(next.accounted).catch(() => null)
-        if (!request.signal.aborted) {
-          setSample({ data: next, desktop: own })
-          setMeasured(new Date().toLocaleTimeString('ru-RU'))
-          setFailed(false)
+        setSample({ data: next, desktop: desktop?.resourceMetrics ? null : undefined })
+        setMeasured(new Date().toLocaleTimeString('ru-RU'))
+        setFailed(false)
+        // The window's memory is outside the budget. A stalled IPC must neither
+        // block server samples nor attach an old reading to a new snapshot.
+        if (desktop?.resourceMetrics && !measuringWindow.current) {
+          measuringWindow.current = true
+          void Promise.resolve().then(() => desktop.resourceMetrics?.(next.accounted)).then(own => {
+            if (!closed) setSample(current => current?.data === next ? { data: next, desktop: own } : current)
+          }).catch(() => {}).finally(() => { measuringWindow.current = false })
         }
       } catch {
-        if (!request.signal.aborted) { setFailed(true) }
+        if (!closed) setFailed(true)
       } finally {
-        if (!request.signal.aborted) timer = window.setTimeout(read, 4000)
+        window.clearTimeout(deadline)
+        if (!closed) timer = window.setTimeout(read, 4000)
       }
     }
     void read()
-    return () => { request.abort(); clearTimeout(timer) }
+    return () => { closed = true; request.abort(); clearTimeout(timer) }
   }, [open, refresh])
-  const close = () => { setOpen(false); setNotice(''); setFailure('') }
+  const close = () => { setOpen(false); setSample(null); setMeasured(''); setFailed(false); setNotice(''); setFailure('') }
   return <>
     <button ref={anchor} type="button" className="sb-mcp end resource-trigger" aria-label="Ресурсы" data-tip={open ? undefined : 'Ресурсы компьютера и Harness'}
       aria-expanded={open} aria-haspopup="dialog" onClick={() => open ? close() : setOpen(true)}><Activity aria-hidden /><span>Ресурсы</span></button>
@@ -231,7 +242,7 @@ export function ResourceMonitor() {
           <Button size="sm" disabled={!connected || busy} onClick={() => void resumeQueues()}
             tip="Продолжить очереди сообщений и проверки во всех чатах">Возобновить все очереди</Button>
         </div>}
-        {failed && <p className="resource-pressure" role="status">Данные не обновились. Следующая попытка через 4 с.</p>}
+        {failed && <p className="resource-pressure" role="status">Данные не обновились. {data && measured && `Последний замер в ${measured}. `}Следующая попытка через 4 с.</p>}
         {!data && !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
         {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} providerWait={providerWait} close={close} />}
       </div>

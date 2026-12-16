@@ -1,4 +1,4 @@
-import { api, ApiError, errorText, qs, wsUrl } from './api'
+import { api, ApiError, errorText, qs, resumeVisibleHistory, wsUrl } from './api'
 import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, reconcileTabs, setState, toast, upsert, without, wtKey } from './store'
 import { desktopNotify } from './lib/notify'
 import { saveDraft } from './lib/draft'
@@ -212,9 +212,9 @@ const endpoint = (id: string) => `/sessions/${encodeURIComponent(id)}/messages`
 const itemsOf = (value: TranscriptReply) => arr(Array.isArray(value) ? value : value.items)
 const isPaged = (value: TranscriptReply): value is PagedTranscript => !Array.isArray(value) && 'offset' in value
 
-export async function fetchMessagePage(id: string, target: PageTarget) {
+export async function fetchMessagePage(id: string, target: PageTarget, signal?: AbortSignal) {
   const snapshot = await api<TranscriptReply>('GET', endpoint(id) + qs({ view: 'page', preview: 1, limit: PAGE_SIZE, ...target }),
-    undefined, { timeoutMs: PAGE_TIMEOUT_MS })
+    undefined, { timeoutMs: PAGE_TIMEOUT_MS, signal })
   const page = isPaged(snapshot) ? snapshot : legacyPage(itemsOf(snapshot), target)
   if (!page) throw new Error('Сообщение для перехода не найдено.')
   return page
@@ -276,13 +276,17 @@ function acceptMessage(page: Pick<TranscriptMeta, 'first' | 'refs' | 'offset' | 
 
 export function loadMessages(sessionId: string): Promise<void> {
   const previous = loading.get(sessionId)?.promise
-  if (previous) return previous
+  if (previous) {
+    if (visibleSession() === sessionId) resumeVisibleHistory()
+    return previous
+  }
   const request: { updates: MessageFrame[]; promise?: Promise<void> } = { updates: [] }
   loading.set(sessionId, request)
   request.promise = (async () => {
     try {
       const query = qs({ stream: streamId, withCursor: 1, view: 'page', preview: 1, limit: PAGE_SIZE })
-      const readPage = () => api<TranscriptReply>('GET', endpoint(sessionId) + query, undefined, { timeoutMs: PAGE_TIMEOUT_MS })
+      const readPage = () => api<TranscriptReply>('GET', endpoint(sessionId) + query, undefined,
+        { timeoutMs: PAGE_TIMEOUT_MS, visibleHistory: () => visibleSession() === sessionId && loading.get(sessionId) === request })
       const snapshot = await readPage().catch(async (err: unknown) => {
         if (!(err instanceof ApiError && err.responseLost)) throw err
         // Keep the stream cursor and pending updates on the original request.
@@ -312,6 +316,8 @@ export function loadMessages(sessionId: string): Promise<void> {
           const oldest = [...recentTranscripts].find((id) => id !== visibleSession())
           if (!oldest) break
           recentTranscripts.delete(oldest)
+          loading.delete(oldest)
+          reloadAfterDisconnect.delete(oldest)
           if (streamId) send({ t: 'streams.unwatch', id: oldest })
           messageCursors.delete(oldest)
           delete messages[oldest]
@@ -426,6 +432,7 @@ function apply(ev: Frame) {
       break
     case 'session.del':
       loading.delete(ev.id)
+      reloadAfterDisconnect.delete(ev.id)
       messageCursors.delete(ev.id)
       recentTranscripts.delete(ev.id)
       closeSessionTab(ev.id)
@@ -445,9 +452,10 @@ function apply(ev: Frame) {
       break
     case 'msg': {
       if (ev.seq !== undefined && ev.seq <= (messageCursors.get(ev.sessionId) ?? 0)) break
-      const pending = loading.get(ev.sessionId)
-      if (pending) pending.updates.push(ev)
-      else if (getState().messages[ev.sessionId]) {
+      // Keep the live cache current while a refresh is pending. The buffer
+      // also lets a successful snapshot replay only frames newer than its cursor.
+      loading.get(ev.sessionId)?.updates.push(ev)
+      if (getState().messages[ev.sessionId]) {
         setState((s) => {
           const page = { ...s.transcripts[ev.sessionId], items: s.messages[ev.sessionId] }
           acceptMessage(page, ev)

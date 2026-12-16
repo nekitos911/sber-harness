@@ -1,4 +1,4 @@
-import type { Message, Session } from '../types.ts'
+import type { ContextWindow, Message, Session } from '../types.ts'
 
 export interface ContextRow { label: string; tokens: number; display?: string; children?: ContextRow[] }
 
@@ -33,6 +33,34 @@ export function contextBlocked(session: Session) {
 
 export function profileBusy(sessions: Session[], agent: string) {
   return sessions.some(other => other.agent === agent && (other.status === 'running' || other.turnClosing || other.stopping))
+}
+
+export function contextWindowRequest(window: Pick<ContextWindow, 'source' | 'stale'> | null | undefined, limit: number | null | undefined) {
+  if (!window) return limit ? null : 'missing'
+  if (window.source === 'configured') return null
+  if (window.stale) return 'stale'
+  return window.source === 'global-fallback' || window.source === 'catalogue-label' ? 'fallback' : null
+}
+
+export function contextCommandBlock(session: Session, options: {
+  connected: boolean; allowed: boolean; profileRunning: boolean; pendingDelivery: boolean; pendingStop: boolean; executionWaiting: boolean
+}) {
+  if (!options.allowed || session.userInputRestriction || session.readOnly) return 'Отправка команды недоступна.'
+  if (!options.connected) return 'Дождитесь подключения к Harness.'
+  if (session.status === 'stopped' || session.stopping || options.pendingStop) return 'Чат остановлен или останавливается.'
+  if (contextBlocked(session) || session.continuedTo || session.sandboxBlocked || session.system ||
+      session.kind !== 'chat' || session.parentId || session.plan || session.role === 'worker' ||
+      session.role === 'reviewer' || session.role === 'subagent' || session.cliRecorded ||
+      (session.origin === 'cli' && session.externalSessionId) ||
+      (session.ownership && session.ownership.state !== 'harness')) return 'В этом чате команда недоступна.'
+  if (options.pendingDelivery) return 'Дождитесь подтверждения сообщения.'
+  if (options.executionWaiting || contextBusy(session) || session.queue?.length || session.openQuestionCount || session.deferredQuestionCount ||
+      session.waitingForCoordinator || session.pendingPlanQuestions?.length || session.startWait ||
+      session.startRetryAt || session.acpConnection?.waiting || session.phase === 'starting' || session.phase === 'auth' ||
+      session.workRoute?.state === 'selection_required') return 'Дождитесь завершения текущей работы в чате.'
+  if (options.profileRunning) return 'Дождитесь завершения работы этого профиля.'
+  if (!session.turnCount || (session.status !== 'idle' && session.status !== 'done')) return 'Команда доступна после завершённого хода.'
+  return null
 }
 
 // Messages are replaced on stream updates. Cache counts only, never the serialized tool arguments.

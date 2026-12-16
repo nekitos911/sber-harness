@@ -491,8 +491,10 @@ try {
       assert.equal(quoted.text, 'Уточни этот фрагмент');
       await verifyModelChange(app, evaluate);
       await verifyUnknownContextLimit(app, evaluate);
+      await verifyContextWindowAction(app, evaluate);
       await verifyFirstTurnPosition(app, evaluate, call);
       await verifyDeliveryRecovery(app, evaluate);
+      await verifyMessagePriority(app, evaluate);
       await verifyLateReceipt(app, evaluate);
       await verifyParallelLateReceipts(app, evaluate);
       await verifyOutboxOrder(app, evaluate);
@@ -501,8 +503,12 @@ try {
       await verifyIdleTranscript(app, evaluate, call);
       await verifyCommandScroll(app, evaluate, call);
       await verifyLargeHistoryPreview(app, evaluate);
+      await verifyHistoryRetry(app, evaluate);
+      await verifyHistoryRefreshFrames(app, evaluate, call);
+      await verifyChatFirstPage(app, evaluate);
       await verifyUnknownPr(app, evaluate);
       await verifyPoolWait(evaluate);
+      await verifyResourceRefresh(app, evaluate);
       await verifyResourceSettings(app, evaluate, until);
       await verifyPreviousMessage(app, evaluate, call);
       await evaluate(async () => (await import('/src/store.ts')).setState({ conn: 'closed', authExpired: true }));
@@ -536,6 +542,176 @@ try {
   rmrf(root);
 }
 
+
+async function verifyContextWindowAction(server, evaluate) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'mock', cwd: repos[0], model: 'DeepSeek-V4.1-Flash-1017',
+  });
+  const sessionPath = '/api/sessions/' + id;
+  assert.equal((await server.api('POST', sessionPath + '/messages', { text: '#usage' })).status, 200);
+  const completed = await until('mock turn with usage and no window', async () => {
+    const { body } = await server.api('GET', '/api/state');
+    const chat = body.sessions.find(c => c.id === id);
+    return chat?.context?.tokens > 0 && chat.status === 'idle' && !chat.turnClosing && chat;
+  });
+  assert.equal(completed.cliModel, 'DeepSeek-V4.1-Flash-1017');
+  assert.equal(completed.contextWindow, null);
+  await until('browser sees completed turn', () => evaluate(async id => {
+    const { getState } = await import('/src/store.ts');
+    return getState().sessions.some(c => c.id === id && c.status === 'idle' && !c.turnClosing && c.context?.tokens > 0);
+  }, id));
+  await evaluate(async id => (await import('/src/store.ts')).openSession(id), id);
+  await until('context ring for mock chat', () => evaluate(() =>
+    !!document.querySelector('.tabpanel:not([hidden]) .ctx-ring')));
+
+  try {
+    await evaluate(async id => {
+      const { getState, setState } = await import('/src/store.ts');
+      const original = window.fetch;
+      const chat = getState().sessions.find(c => c.id === id);
+      const posts = [];
+      const gets = [];
+      let hangRead = true;
+      const pendingResponse = new Promise(resolve => {
+        window.contextWindowActionTest = { original, posts, gets, releasePending: () => resolve(new Response('{}', {
+          status: 400, headers: { 'content-type': 'application/json' },
+        })) };
+      });
+      window.fetch = (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+        if (url.pathname === '/api/sessions/' + id + '/context') {
+          gets.push(url.search);
+          if (hangRead) {
+            hangRead = false;
+            return new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => {
+                window.contextWindowActionTest.readAbort = init.signal.reason.name;
+                reject(init.signal.reason);
+              }, { once: true });
+            });
+          }
+        }
+        if (method === 'POST' && url.pathname === '/api/sessions/' + id + '/messages') {
+          const message = JSON.parse(init.body);
+          if (message.text === 'pending context fixture') return pendingResponse;
+          posts.push(message);
+        }
+        return original(input, init);
+      };
+      // A second chat running the same profile should disable both CLI actions.
+      setState(s => ({ sessions: [...s.sessions, { ...chat, id: 'context-fixture-busy', status: 'running' }] }));
+      document.querySelector('.tabpanel:not([hidden]) .ctx-ring').click();
+    }, id);
+
+    await until('saved-context GET times out', () => evaluate(() =>
+      document.querySelector('.ctx-pop:popover-open .ctx-analysis')?.textContent.includes('Не удалось прочитать')));
+    const first = await evaluate(() => {
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      const action = [...panel.querySelectorAll('button')].find(x => x.textContent.includes('Получить размер окна'));
+      const hint = document.getElementById(action.getAttribute('aria-describedby')).textContent;
+      action.click();
+      [...panel.querySelectorAll('button')].find(x => x.textContent.includes('Повторить чтение')).click();
+      const { posts, readAbort } = window.contextWindowActionTest;
+      return { hint, disabled: action.disabled, posts: posts.length, readAbort, panelText: panel.textContent };
+    });
+    assert.match(first.hint, /Отправит \/context в этот чат/);
+    assert.equal(first.disabled, true);
+    assert.equal(first.readAbort, 'TimeoutError');
+    assert.match(first.panelText, /CLI не передал данные о загрузке модели\. Команда \/context их не возвращает\./);
+    assert.equal(first.posts, 0, 'opening the ring and reading saved details must never send a command');
+
+    await until('busy profile explains disabled estimate refresh', () => evaluate(() => {
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      const refresh = [...panel.querySelectorAll('button')].find(x => x.textContent.includes('Обновить оценку'));
+      return refresh?.disabled && panel.textContent.includes('Профиль занят');
+    }));
+    assert.deepEqual(await evaluate(() => window.contextWindowActionTest.gets), ['?detail=1', '?detail=1']);
+
+    await evaluate(async id => {
+      const { setState } = await import('/src/store.ts');
+      setState(s => ({ sessions: s.sessions.filter(c => c.id !== 'context-fixture-busy').map(c => c.id === id ? {
+        ...c, contextWindow: { model: c.cliModel, limit: 200000, source: 'catalogue', precision: 'exact', stale: true },
+      } : c) }));
+    }, id);
+    await until('window action ready before the delivery race', () => evaluate(() =>
+      [...document.querySelectorAll('.ctx-pop:popover-open button')].some(x => !x.disabled && x.textContent.includes('Получить размер окна'))));
+    const pending = await evaluate(async id => {
+      const { deliver } = await import('/src/lib/outbox.ts');
+      const fixture = window.contextWindowActionTest;
+      const { getState, setState } = await import('/src/store.ts');
+      const action = [...document.querySelectorAll('.ctx-pop:popover-open button')].find(x => x.textContent.includes('Получить размер окна'));
+      const original = getState().sessions.find(c => c.id === id);
+      setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...c, model: 'GLM-5.3-Flash' } : c) }));
+      action.click();
+      setState(s => ({ sessions: s.sessions.map(c => c.id === id ? original : c) }));
+      fixture.delivered = deliver(id, 'pending context fixture', 'queue');
+      action.click();
+      return fixture.pendingId = JSON.parse(localStorage.getItem('harness.outbox')).find(o => o.sessionId === id && o.text === 'pending context fixture').id;
+    }, id);
+    await until('pending delivery disables the window action', () => evaluate(() => {
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      const action = [...panel.querySelectorAll('button')].find(x => x.textContent.includes('Получить размер окна'));
+      return action?.disabled && panel.textContent.includes('Дождитесь подтверждения сообщения');
+    }));
+    await evaluate(async pending => {
+      const fixture = window.contextWindowActionTest;
+      const outbox = JSON.parse(localStorage.getItem('harness.outbox'));
+      if (outbox.some(o => o.id !== pending && o.sessionId === outbox.find(p => p.id === pending)?.sessionId && o.text === '/context')) {
+        throw new Error('click queued /context before React committed the pending delivery');
+      }
+      fixture.releasePending();
+      await fixture.delivered;
+      (await import('/src/lib/outbox.ts')).dismissOutgoing(pending);
+    }, pending);
+    await until('stale window offers the same action', () => evaluate(() => {
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      return panel?.textContent.includes('Размер окна устарел') &&
+        [...panel.querySelectorAll('button')].some(x => !x.disabled && x.textContent.includes('Получить размер окна'));
+    }));
+    await evaluate(() => {
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      const action = [...panel.querySelectorAll('button')].find(x => x.textContent.includes('Получить размер окна'));
+      action.click();
+      action.click();
+    });
+
+    await until('native command populated the ring', () => evaluate(async id => {
+      const { getState } = await import('/src/store.ts');
+      const chat = getState().sessions.find(c => c.id === id);
+      const panel = document.querySelector('.ctx-pop:popover-open');
+      return chat?.status === 'idle' && !chat.turnClosing && chat.contextWindow?.limit === 262100 &&
+        !!document.querySelector('.tabpanel:not([hidden]) .ctx-ring .ctx-fill') &&
+        !panel?.textContent.includes('Получить размер окна');
+    }, id));
+    const { posts, gets } = await evaluate(() => ({ posts: window.contextWindowActionTest.posts, gets: window.contextWindowActionTest.gets }));
+    assert.equal(posts.length, 1, 'a repeated click must not send a second command');
+    assert.equal(posts[0].text, '/context');
+    assert.equal(posts[0].deliveryMode, 'queue');
+    assert.ok(posts[0].clientMessageId);
+    assert.ok(gets.every(query => query === '?detail=1'), 'cache reads must not start a helper');
+    const messages = (await server.api('GET', sessionPath + '/messages')).body;
+    assert.equal(messages.filter(m => m.kind === 'user' && m.text === '/context').length, 1);
+    const chat = (await server.api('GET', '/api/state')).body.sessions.find(c => c.id === id);
+    assert.equal(chat.agent, completed.agent);
+    assert.equal(chat.model, completed.model);
+    assert.equal(chat.cliModel, completed.cliModel);
+  } finally {
+    await evaluate(async () => {
+      const fixture = window.contextWindowActionTest;
+      if (fixture) {
+        fixture.releasePending();
+        await fixture.delivered;
+        if (fixture.pendingId) (await import('/src/lib/outbox.ts')).dismissOutgoing(fixture.pendingId);
+        window.fetch = fixture.original;
+      }
+      delete window.contextWindowActionTest;
+      const { setState } = await import('/src/store.ts');
+      setState(s => ({ sessions: s.sessions.filter(c => c.id !== 'context-fixture-busy') }));
+      document.querySelector('.ctx-pop:popover-open button[aria-label="Закрыть сведения о контексте"]')?.click();
+    });
+  }
+}
 
 async function verifyUnknownContextLimit(server, evaluate) {
   const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
@@ -816,6 +992,307 @@ async function verifyFirstTurnPosition(server, evaluate, call) {
   assert.ok(positions.every(p => p.top !== null && p.overflow === 0 && Math.abs(p.top - positions[0].top) <= 1),
     'the first message must stay in place from ACP wait through first file summary and follow-up: ' + JSON.stringify(positions));
   await call('Emulation.clearDeviceMetricsOverride');
+}
+
+async function verifyChatFirstPage(server, evaluate) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  const rows = Array.from({ length: 1901 }, (_, i) => ({
+    id: 'm-' + i, sessionId: id, at: Date.now() - 15000 + i, turn: 1,
+    ...(i === 0 ? { kind: 'user', text: 'Start here', from: 'user' }
+      : i === 1900 ? { kind: 'assistant', text: 'Newest answer' }
+        : { kind: 'tool', text: '', tool: { id: 'tool-' + i, name: 'run_shell_command', input: { command: 'list' }, output: 'ok', status: 'ok' } }),
+  }));
+  await fs.writeFile(path.join(server.dataDir, 'transcripts', id + '.json'), JSON.stringify(rows));
+  await until('chat ready for first page', () => evaluate(async id =>
+    (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), id));
+  const result = await evaluate(async id => {
+    const { api } = await import('/src/api.ts');
+    const { openSession } = await import('/src/store.ts');
+    const { loadMessages } = await import('/src/ws.ts');
+    const original = window.fetch;
+    const chat = () => document.querySelector('.tabpanel:not([hidden]) .chat');
+    const visible = () => chat()?.innerText.includes('Newest answer');
+    const button = () => chat()?.querySelector('button.chat-older');
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const wait = async fn => {
+      for (let i = 0; i < 160 && !fn(); i++) await delay(25);
+      if (!fn()) throw new Error('test chat did not settle, reads: ' + pages.join());
+    };
+    let release, pending = 0;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const pages = [];
+    window.fetch = async (input, init) => {
+      const url = new URL(input, location.href);
+      if (url.pathname.startsWith('/api/slow-prefetch/')) {
+        pending++;
+        await blocked;
+        return Response.json({});
+      }
+      if (url.pathname === '/api/sessions/' + id + '/messages' && url.searchParams.get('view') === 'page') {
+        pages.push(url.searchParams.get('before') || 'tail');
+      }
+      return original(input, init);
+    };
+    const calls = Array.from({length: 6}, (_, i) => api('GET', '/slow-prefetch/' + i));
+    try {
+      await wait(() => pending === 4);
+      const queuedTail = loadMessages(id);
+      openSession(id);
+      await wait(() => pages.includes('tail'));
+      const during = pending === 4;
+      release();
+      await Promise.all([...calls, queuedTail]);
+      await wait(() => visible() && button() && !button().disabled);
+      await delay(800);
+      const eager = pages.length;
+      await wait(() => button() && !button().disabled);
+      button().click();
+      await wait(() => pages.length > eager && button() && !button().disabled);
+      return {during, eager, pages, visible: visible()};
+    } finally { release(); window.fetch = original; }
+  }, id);
+  console.log('first page probe', JSON.stringify(result));
+  assert.ok(result.during, 'a visible chat must start before background requests finish');
+  assert.ok(result.eager <= 3, 'a collapsed group should not download 18 pages on opening');
+  assert.ok(result.visible && result.pages.length > result.eager, 'manual navigation remains available');
+  assert.equal(new Set(result.pages).size, result.pages.length, 'no repeated pages');
+}
+
+async function verifyHistoryRetry(server, evaluate) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  const { body: { id: other } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  const rows = Array.from({ length: 111 }, (_, i) => ({
+    id: 'm-' + i, sessionId: id, at: Date.now() - 15000 + i, turn: 1,
+    ...(i === 0 ? { kind: 'user', text: 'Oldest question', from: 'user' }
+      : i === 110 ? { kind: 'assistant', text: 'Visible reply' }
+        : { kind: 'tool', text: '', tool: { id: 'tool-' + i, name: 'read_file', input: { file_path: 'file.txt' }, output: 'ok', status: 'ok' } }),
+  }));
+  await fs.writeFile(path.join(server.dataDir, 'transcripts', id + '.json'), JSON.stringify(rows));
+  await until('history retry fixtures visible', () => evaluate(async (id, other) => {
+    const { getState } = await import('/src/store.ts');
+    return [id, other].every(key => getState().sessions.some(s => s.id === key));
+  }, id, other));
+  const result = await evaluate(async (id, other) => {
+    const { openSession } = await import('/src/store.ts');
+    const original = window.fetch;
+    const chat = () => document.querySelector('.tabpanel:not([hidden]) .chat');
+    const text = () => chat()?.innerText || '';
+    const button = () => chat()?.querySelector('button.chat-older');
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const wait = async fn => {
+      for (let i=0; i<120 && !fn(); i++) await delay(30);
+      if (!fn()) throw new Error('test history did not settle after ' + reads + ' earlier-page requests');
+    };
+    let reads = 0, allow = false, posts = 0;
+    let obsoleteReads = 0, obsoleteSignal;
+    let releaseObsolete;
+    const obsolete = new Promise(resolve => { releaseObsolete = resolve; });
+    window.fetch = async (input, init) => {
+      const url = new URL(input, location.href);
+      if (url.pathname === '/api/sessions/' + id + '/messages') {
+        if (init?.method === 'POST') posts++;
+        if (url.searchParams.get('around') === 'obsolete-target') {
+          obsoleteReads++;
+          obsoleteSignal = init.signal;
+          // Even if transport completes after abort, its stale page must not become visible.
+          await obsolete;
+          return Response.json({ items: [{ id: 'obsolete-target', kind: 'assistant', text: 'Obsolete history page', sessionId: id, at: 1, turn: 1 }],
+            offset: 0, before: null, after: null });
+        }
+        if (url.searchParams.has('before')) {
+          reads++;
+          if (!allow) throw new TypeError('lost background page');
+        }
+      }
+      return original(input, init);
+    };
+    try {
+      openSession(id);
+      await wait(() => text().includes('Visible reply') && reads > 0 && button() && !button().disabled);
+      await delay(850);
+      const automatic = { reads, rawError: text().includes('Связь с сервером'), visible: text().includes('Visible reply') };
+      button().click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await wait(() => reads > automatic.reads && button() && !button().disabled);
+      const manual = { reads, label: button().innerText, visible: text().includes('Visible reply') };
+      allow = true;
+      button().click();
+      await wait(() => text().includes('Oldest question') && !button());
+      window.dispatchEvent(new CustomEvent('harness:goto', { detail: { sessionId: id, messageId: 'obsolete-target' } }));
+      await wait(() => obsoleteReads === 1);
+      openSession(other);
+      await wait(() => obsoleteSignal.aborted);
+      releaseObsolete();
+      openSession(id);
+      await wait(() => text().includes('Visible reply'));
+      return { automatic, manual, posts, reads, obsoleteReads, stalePage: text().includes('Obsolete history page'),
+        visible: text().includes('Visible reply'), cleared: !text().includes('Связь с сервером') };
+    } finally { releaseObsolete(); window.fetch = original; }
+  }, id, other);
+  assert.equal(result.obsoleteReads, 1, 'a page invalidated by switching tabs must not retry');
+  assert.equal(result.stalePage, false, 'a late obsolete response must not replace the reopened history');
+  assert.equal(result.automatic.rawError, false, 'a failed prefetch must not inject a transport error above the transcript');
+  assert.ok(result.automatic.visible && result.manual.visible && result.visible && result.cleared);
+  assert.match(result.manual.label, /Повторить/i);
+  assert.equal(result.posts, 0);
+  assert.ok(result.reads <= 5, 'failed reads must not loop');
+}
+
+async function verifyHistoryRefreshFrames(server, evaluate, call) {
+  const create = async () => (await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] })).body.id;
+  const [id, other] = await Promise.all([create(), create()]);
+  await until('refresh fixtures visible', () => evaluate(async (id, other) => {
+    const { getState } = await import('/src/store.ts');
+    return [id, other].every(key => getState().sessions.some(session => session.id === key));
+  }, id, other));
+
+  const objectGroup = 'history-refresh-socket';
+  try {
+    const { result: prototype } = await call('Runtime.evaluate', { expression: 'WebSocket.prototype', objectGroup });
+    const { objects } = await call('Runtime.queryObjects', { prototypeObjectId: prototype.objectId, objectGroup });
+    const socket = await call('Runtime.callFunctionOn', { objectId: objects.objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        window.refreshFixtureSocket = this.find(ws => ws.readyState === WebSocket.OPEN && new URL(ws.url).pathname === '/ws');
+        return !!window.refreshFixtureSocket;
+      }` });
+    assert.equal(socket.result.value, true, 'the Harness WebSocket must be connected');
+
+    const result = await evaluate(async (id, other) => {
+      const { getState, openSession } = await import('/src/store.ts');
+      const { loadMessages } = await import('/src/ws.ts');
+      const original = window.fetch;
+      let mode = 'seed', reads = 0, posts = 0, reconnectReads = 0, release, held;
+      let beforeReconnectCursor;
+      const hold = () => { held = new Promise(resolve => { release = resolve; }); };
+      const row = (key, text) => ({ id: key, sessionId: id, text, kind: 'assistant', at: 1, turn: 1 });
+      const emit = event => window.refreshFixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }));
+      const frame = (msg, seq, position) => emit({ t: 'msg', sessionId: id, msg, seq, position });
+      const flush = () => document.dispatchEvent(new Event('visibilitychange'));
+      const rows = () => getState().messages[id]?.map(({ id, text }) => [id, text]);
+      const fill = Array.from({ length: 20 }, (_, i) => 'refresh-fixture-fill-' + i);
+      const wait = async (check, label) => {
+        for (let i = 0; i < 160 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 25));
+        if (!check()) throw new Error('test history did not reach ' + label);
+      };
+      const waitForReads = count => wait(() => reads === count, count + ' history GETs');
+      const snapshot = (items, cursor) => Response.json({ items, cursor, offset: 0, before: null, after: null, first: null, refs: [] });
+      const seed = row('seed', 'Original line');
+      const otherMessages = '/api/sessions/' + other + '/messages';
+      window.fetch = async (input, init) => {
+        const { pathname: path, searchParams } = new URL(input, location.href);
+        if (fill.some(key => path === '/api/sessions/' + key + '/messages')) return snapshot([], 200);
+        if (path === otherMessages && init?.method === 'GET' && searchParams.get('withCursor') === '1') {
+          if (mode !== 'reconnect') {
+            const response = await original(input, init);
+            if (response.ok) beforeReconnectCursor = (await response.clone().json()).cursor;
+            return response;
+          }
+          if (++reconnectReads === 1) {
+            await held;
+            return snapshot([{ ...row('obsolete-snapshot', 'Before reconnect'), sessionId: other }], beforeReconnectCursor);
+          }
+          return snapshot([{ ...row('reconnect-msg', 'New socket snapshot'), sessionId: other }], beforeReconnectCursor + 2);
+        }
+        if (path !== '/api/sessions/' + id + '/messages') return original(input, init);
+        if (init?.method === 'POST') { posts++; return Response.json(null, { status: 500 }); }
+        if (mode === 'seed') return snapshot([seed], 100);
+        reads++;
+        if (mode === 'failure') {
+          if (reads === 2) await held;
+          throw new TypeError('lost history refresh');
+        }
+        await held;
+        return snapshot([seed, row('new-a', 'From the snapshot')], 103);
+      };
+      try {
+        openSession(id);
+        await loadMessages(id);
+        mode = 'failure';
+        hold();
+        const refresh = loadMessages(id).then(() => false, () => true);
+        await waitForReads(2);
+        frame(row('seed', 'Too old'), 99, 0);
+        frame(row('new-a', 'Partial'), 101, 1);
+        frame(row('new-b', 'Second live line'), 102, 2);
+        frame(row('new-a', 'First live line'), 103, 1);
+        flush(); // Drain the pending WS batch while the GET is held.
+        openSession(other);
+        release();
+        const rejected = await refresh;
+        const afterFailure = rows();
+
+        mode = 'snapshot';
+        hold();
+        const recovery = loadMessages(id);
+        await waitForReads(3);
+        frame(row('new-a', 'Superseded by the snapshot'), 103, 1);
+        frame(row('new-b', 'After the snapshot cursor'), 104, 2);
+        flush();
+        release();
+        await recovery;
+        frame(row('new-a', 'Stale after recovery'), 103, 1);
+        flush();
+        const afterRecovery = rows();
+
+        hold();
+        const evicted = loadMessages(id);
+        await waitForReads(4);
+        await Promise.all(fill.map(loadMessages));
+        const wasEvicted = rows() === undefined;
+        release();
+        await evicted;
+        const stayedEvicted = rows() === undefined;
+
+        mode = 'seed';
+        await loadMessages(id);
+        mode = 'snapshot';
+        hold();
+        const deleted = loadMessages(id);
+        await waitForReads(5);
+        frame(row('late', 'Before deleting the chat'), 105, 1);
+        emit({ t: 'session.del', id });
+        flush();
+        release();
+        await deleted;
+        const stayedDeleted = rows() === undefined && !getState().sessions.some(session => session.id === id);
+        for (const key of fill) emit({ t: 'session.del', id: key });
+        flush();
+
+        await loadMessages(other);
+        if (!Number.isSafeInteger(beforeReconnectCursor)) throw new Error('test expected a real cursor for the reconnect chat');
+        mode = 'reconnect';
+        hold();
+        const preReconnect = loadMessages(other);
+        await wait(() => reconnectReads === 1, 'a pending refresh before reconnect');
+        emit({ t: 'msg', sessionId: other, position: 0, seq: beforeReconnectCursor + 1,
+          msg: { ...row('reconnect-msg', 'Just before disconnect'), sessionId: other } });
+        window.refreshFixtureSocket.close();
+        await wait(() => getState().conn === 'closed', 'disconnect');
+        const keptBeforeReconnect = getState().messages[other]?.[0]?.text === 'Just before disconnect';
+        await wait(() => getState().messages[other]?.[0]?.text === 'New socket snapshot', 'the new socket snapshot');
+        release();
+        await preReconnect;
+        return { rejected, reads, posts, afterFailure, afterRecovery, wasEvicted, stayedEvicted, stayedDeleted, keptBeforeReconnect,
+          afterReconnect: getState().messages[other]?.map(({ id, text }) => [id, text]) };
+      } finally {
+        release?.();
+        for (const key of fill) emit({ t: 'session.del', id: key });
+        flush();
+        window.fetch = original;
+      }
+    }, id, other);
+    assert.equal(result.rejected, true);
+    assert.deepEqual(result.afterFailure, [['seed', 'Original line'], ['new-a', 'First live line'], ['new-b', 'Second live line']]);
+    assert.deepEqual(result.afterRecovery, [['seed', 'Original line'], ['new-a', 'From the snapshot'], ['new-b', 'After the snapshot cursor']]);
+    assert.ok(result.wasEvicted && result.stayedEvicted && result.stayedDeleted);
+    assert.equal(result.keptBeforeReconnect, true);
+    assert.deepEqual(result.afterReconnect, [['reconnect-msg', 'New socket snapshot']]);
+    assert.equal(result.reads, 5);
+    assert.equal(result.posts, 0);
+  } finally {
+    await evaluate(() => { delete window.refreshFixtureSocket; });
+    await call('Runtime.releaseObjectGroup', { objectGroup });
+  }
 }
 
 async function verifyLargeHistoryPreview(server, evaluate) {
@@ -1171,6 +1648,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
       if (key && url.pathname === base + '/delivery/' + key && init?.method === 'GET') {
         reads++;
         if (scenario === 'empty-send') return ack();
+        if (scenario === 'invalid-status') return Response.json({ receipt: { clientMessageId: key, state: 'bad' } });
         if (scenario === 'slow-read') return new Promise((resolve, reject) => {
           init.signal.addEventListener('abort', () => reject(new TypeError('no receipt response')), { once: true });
         });
@@ -1217,6 +1695,12 @@ async function verifyDeliveryRecovery(server, evaluate) {
   const slow = await run('slow-read');
   assert.equal(slow.posts, 1, 'a receipt timeout does not allow resubmission');
   assert.ok(slow.error && slow.reads <= 2 && slow.elapsed < 6500, JSON.stringify(slow));
+  assert.match(slow.error, /нет ответа на проверку/i);
+  assert.match(incompleteSend.error, /при проверке сервер не нашёл сообщение/i);
+  const invalid = await run('invalid-status');
+  assert.equal(invalid.posts, 1, 'an unrecognized receipt cannot authorize a repeat');
+  assert.match(invalid.error, /не удалось проверить квитанцию/i);
+  assert.equal(invalid.state, undefined);
   const lost = await run('missing');
   assert.equal(lost.posts, 2, 'one recovery with the same id only after a confirmed missing receipt ' + JSON.stringify(lost));
   assert.equal(lost.identical, 1);
@@ -1242,6 +1726,69 @@ async function verifyDeliveryRecovery(server, evaluate) {
     assert.ok(outcome.error, scenario);
     if (scenario === 'busy') assert.equal(outcome.action, 'Проверить и повторить');
   }
+}
+
+async function verifyMessagePriority(_server, evaluate) {
+  const result = await evaluate(async () => {
+    const { api, apiBlobUrl, resumeVisibleHistory } = await import('/src/api.ts');
+    const original = window.fetch;
+    const slow = [], priority = [], errors = [];
+    let release, closed = false, peak = 0, pending = 0;
+    const wait = new Promise(resolve => { release = resolve; });
+    const pause = () => new Promise(resolve => setTimeout(resolve, 40));
+    window.fetch = async (input, init) => {
+      const url = new URL(input, location.href);
+      if (url.pathname.startsWith('/api/priority-test/')) {
+        const key = url.pathname.split('/').pop();
+        slow.push(key);
+        peak = Math.max(peak, ++pending);
+        // Headers are already available, but a large response body is still being transferred.
+        const body = async () => {
+          try { await wait; if (key === 'bad') throw new TypeError('closed'); return '{}'; }
+          finally { pending--; }
+        };
+        return { status: 200, ok: true, text: body, blob: async () => new Blob([await body()]) };
+      }
+      if (url.pathname.startsWith('/api/sessions/priority-test/')) {
+        priority.push(init.method);
+        return Response.json({ accepted: true });
+      }
+      return original(input, init);
+    };
+    const calls = [];
+    try {
+      for (const id of ['one', 'two', 'bad', 'four', 'five', 'six']) {
+        calls.push(api('GET', '/priority-test/' + id).catch(() => { errors.push(id); }));
+      }
+      const ctrl = new AbortController();
+      calls.push(api('GET', '/priority-test/gone', undefined, { signal: ctrl.signal }).catch(() => { errors.push('gone'); }));
+      calls.push(apiBlobUrl('/priority-test/picture').then(url => URL.revokeObjectURL(url)));
+      for (let i = 0; i < 100 && slow.length < 4; i++) await pause();
+      let visible = false;
+      calls.push(api('GET', '/priority-test/visible', undefined, { visibleHistory: () => visible }));
+      const beforePromotion = slow.length;
+      visible = true;
+      resumeVisibleHistory();
+      await pause();
+      ctrl.abort();
+      const user = Promise.all([
+        api('POST', '/sessions/priority-test/messages', { text: 'test' }),
+        api('GET', '/sessions/priority-test/delivery/test-message'),
+      ]).then(() => { closed = true; });
+      await pause();
+      const atAdmission = { beforePromotion, started: slow.length, confirmed: closed };
+      release();
+      await Promise.all([...calls, user]);
+      await api('GET', '/priority-test/last');
+      return { peak, priority, slow, errors: errors.sort(), atAdmission, pending };
+    } finally { release(); window.fetch = original; }
+  });
+  assert.equal(result.peak, 5, 'only the visible history may use the fifth read slot');
+  assert.deepEqual(result.atAdmission, { beforePromotion: 4, started: 5, confirmed: true });
+  assert.deepEqual(result.priority, ['POST', 'GET']);
+  assert.deepEqual(result.slow, ['one', 'two', 'bad', 'four', 'visible', 'five', 'six', 'picture', 'last']);
+  assert.deepEqual(result.errors, ['bad', 'gone']);
+  assert.equal(result.pending, 0);
 }
 
 async function verifyLateReceipt(server, evaluate) {
@@ -1797,6 +2344,73 @@ async function verifyPoolWait(evaluate) {
   assert.equal(result.stale, false, 'a stale resource sample cannot request more connections after the chat started');
   assert.equal(result.attempts, 1);
   assert.ok(result.overlap <= 1);
+}
+
+async function verifyResourceRefresh(_server, evaluate) {
+  for (const mode of ['desktop', 'network']) {
+    const sample = await evaluate(async mode => {
+      const { getState, setState } = await import('/src/store.ts');
+      const original = window.fetch;
+      const previous = getState().desktop;
+      const trigger = document.querySelector('.resource-trigger');
+      const panel = () => document.querySelector('.resource-pop');
+      const metric = bytes => ({ bytes, cpu: 0 });
+      const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const until = async (probe, ms) => {
+        const deadline = performance.now() + ms;
+        while (!probe() && performance.now() < deadline) await wait(40);
+        return !!probe();
+      };
+      let reads = 0, owned = 0, aborted = false, finish;
+      const stalled = new Promise(resolve => { finish = resolve; });
+      const current = () => panel()?.querySelector('.resource-memory')?.innerText || '';
+      const reload = () => panel()?.querySelector('[aria-label="Обновить"]').click();
+      window.fetch = async (input, init) => {
+        if (new URL(input, location.href).pathname !== '/api/runtime/resources') return original(input, init);
+        const n = ++reads;
+        if (mode === 'network' && n === 2) {
+          await new Promise((_, reject) => init.signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(new TypeError('cancelled'));
+          }, { once: true }));
+        }
+        return Response.json({
+          harness: metric(0), agents: metric(n * 2 ** 30), terminals: metric(0),
+          memoryUsedBytes: n * 2 ** 30, memoryBudgetBytes: 12 * 2 ** 30,
+          totalBytes: 32 * 2 ** 30, freeBytes: 14 * 2 ** 30, groups: [], accounted: [],
+          workers: { used: 1, limit: 4 }, checks: { used: 0, limit: 1 }, waiting: 0, executionQueued: 0, acp: [],
+        });
+      };
+      if (mode === 'desktop') setState({ desktop: { ...previous, resourceMetrics: async () => {
+        if (++owned === 2) await stalled;
+        return metric(100 * 2 ** 20);
+      } } });
+      try {
+        trigger.click();
+        if (!await until(() => reads === 1 && current(), 1800)) throw new Error('resource panel unavailable');
+        const prior = current();
+        reload();
+        if (mode === 'desktop') {
+          const fresh = await until(() => current() && current() !== prior, 1700);
+          const resumed = await until(() => reads >= 3, 4750);
+          const beforeLate = current();
+          finish();
+          await wait(100);
+          return { fresh, resumed, latestKept: current() === beforeLate };
+        }
+        const warning = await until(() => panel()?.innerText.includes('Данные не обновились'), 8500);
+        const resumed = await until(() => reads >= 3 && current() && current() !== prior, 4700);
+        return { warning, resumed, aborted, cleared: !panel()?.innerText.includes('Данные не обновились') };
+      } finally {
+        if (trigger.ariaExpanded === 'true') trigger.click();
+        finish();
+        window.fetch = original;
+        setState({ desktop: previous });
+      }
+    }, mode);
+    if (mode === 'desktop') assert.deepEqual(sample, { fresh: true, resumed: true, latestKept: true });
+    else assert.deepEqual(sample, { warning: true, resumed: true, aborted: true, cleared: true });
+  }
 }
 
 async function verifyResourceSettings(app, evaluate, until) {
