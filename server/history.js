@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { expandHome } from './config.js';
+import { recordedCliMessage } from './launchers.js';
 import { redactHistory } from './acp-recovery.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -91,10 +92,10 @@ export function parseHistoryFile(file, text) {
   } catch {
     // JSONL: one message (or event) per line
     const lines = text.split(/\r?\n/).filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } });
-    if (lines.length && lines.every(Boolean)) rec = { sessionId: lines.find((l) => l.sessionId)?.sessionId, messages: lines.filter((l) => l.type || l.role) };
+    if (lines.length && lines.every(Boolean)) rec = { sessionId: lines.find(l => l.sessionId)?.sessionId ?? lines.find(l => l.session_id)?.session_id, messages: lines.filter((l) => l.type || l.role) };
   }
   if (!rec) return { id: base, raw: true, text: text.slice(0, 20000), projectHash: dirHash, messages: [] };
-  const msgs = rec.messages;
+  const msgs = rec.messages.map(recordedCliMessage);
   const stamps = msgs.map((m) => Date.parse(m.timestamp)).filter(Number.isFinite);
   return {
     id: String(rec.sessionId || rec.id || base),
@@ -120,46 +121,61 @@ export function historyMessages(rec, agent, page = null) {
     add({ id: 'h_raw', kind: 'system', text: redactHistory(`Нераспознанный формат истории (${rec.id}):\n${rec.text}`), at: null, imported: true });
     return page ? { items: out, total } : out;
   }
-  const results = new Map(); // call id -> { text, error, at }: the tool_result lines of GigaCode records
+  // A resumed CLI can reuse a tool id. Bind the response to the pending
+  // occurrence under its immediate parent, not to all calls with that id.
+  const results = new Map(), pending = new Map();
   for (const m of rec.messages) {
-    if (String(m.type || '').toLowerCase() !== 'tool_result') continue;
-    for (const p of partsOf(m) || []) if (p?.functionResponse) results.set(p.functionResponse.id, { ...resultOf(p.functionResponse.response), at: Date.parse(m.timestamp) || null });
+    for (const p of partsOf(m) || []) {
+      const call = p?.functionCall, reply = p?.functionResponse;
+      const key = call?.id ?? reply?.id;
+      if (!key) continue;
+      const id = JSON.stringify([m.parentToolId ?? null, key]);
+      if (call) pending.set(id, call);
+      else if (reply && pending.has(id)) {
+        const done = resultOf(reply.response);
+        if (done) results.set(pending.get(id), done);
+        pending.delete(id);
+      }
+    }
   }
   rec.messages.forEach((m, i) => {
     const at = Date.parse(m.timestamp) || null;
     const id = (k) => `h_${i}_${k}`;
+    const parent = typeof m.parentToolId === 'string' && m.parentToolId ? { parentToolId: m.parentToolId } : {};
     const type = String(m.type || m.role || m.message?.role || '').toLowerCase();
     const parts = partsOf(m);
     if (type === 'user' && m.provenance !== 'tool_result') {
       const text = withoutFolderLine(textOf(parts ? parts.map((p) => p?.text ?? '').join('') : m.content));
       if (!text.trim()) return; // the harness's own tool results and reminders are not what the person wrote
-      add({ id: id('u'), kind: 'user', text, from: 'user', at, imported: true });
+      add({ ...parent, id: id('u'), kind: 'user', text, from: 'user', at, imported: true });
       return;
     }
     if (!['gemini', 'assistant', 'model', 'system'].includes(type)) return; // info/error events of the CLI are skipped
     if (type === 'system' && !parts?.some((p) => p?.text?.trim())) return; // attribution snapshots and the like
     for (const t of m.thoughts || []) {
       const text = typeof t === 'string' ? t : [t.subject, t.description].filter(Boolean).join(': ');
-      if (text) add({ id: id(`t${total}`), kind: 'thought', text, at, imported: true });
+      if (text) add({ ...parent, id: id(`t${total}`), kind: 'thought', text, at, imported: true });
     }
     const said = textOf(parts ? parts.filter((p) => p?.text && !p.thought).map((p) => p.text).join('') : m.content);
-    if (said.trim()) add({ id: id('a'), kind: 'assistant', text: said, at, imported: true });
+    if (said.trim()) add({ ...parent, id: id('a'), kind: 'assistant', text: said, at, imported: true });
     if (parts) {
       // newer records: the call is a part, its result is a separate tool_result line
       for (const c of parts.filter((p) => p?.functionCall).map((p) => p.functionCall)) {
-        const done = results.get(c.id);
-        add({
+        const done = results.get(c);
+        add({ ...parent,
           id: id(`c${total}`), kind: 'tool', text: c.name, at, imported: true,
-          tool: { id: c.id || id('c'), name: c.name, input: c.args ?? null, output: done?.text ?? null, status: done ? (done.error ? 'error' : 'ok') : 'running' },
+          tool: { id: c.id || id('c'), name: c.name, ...(c.provenance && { provenance: c.provenance }), input: c.args ?? null, output: done?.text ?? null, status: done ? (done.error ? 'error' : 'ok') : 'running' },
         });
       }
       return;
     }
     for (const c of m.toolCalls || []) {
       const output = c.resultDisplay ?? c.result ?? null;
-      add({
+      add({ ...parent,
         id: id(`c${total}`), kind: 'tool', text: c.name, at, imported: true,
-        tool: { id: c.id || id('c'), name: c.displayName || c.name, input: c.args ?? null, output, status: /error|fail|cancel/i.test(c.status || '') ? 'error' : 'ok' },
+        tool: { id: c.id || id('c'), name: /^(agent|fork)$/i.test(c.name) ? c.name : c.displayName || c.name,
+          ...(c.provenance && { provenance: c.provenance }), input: c.args ?? null, output, status:
+          /error|fail|cancel/i.test(c.status || '') ? 'error' : /pending|running|starting|executing/i.test(c.status || '') ? 'running' : 'ok' },
       });
     }
   });
@@ -243,10 +259,11 @@ export function createHistory(config) {
     let rec;
     try { rec = parseHistoryFile(file, text); } catch { return null; }
     rec.file = file;
+    rec.recordStamp = stamp;
     rec.updatedAt ||= mtimeMs;
     const user = rec.messages.find(m => String(m.type || m.role).toLowerCase() === 'user');
     const summary = { id: rec.id, projectHash: rec.projectHash, cwd: rec.cwd, file, model: rec.model,
-      title: redactHistory(user ? textOf(user.content) : path.basename(file)).replace(/\s+/g, ' ').trim().slice(0, 80),
+      title: redactHistory(user ? textOf(partsOf(user) ?? user.content) : path.basename(file)).replace(/\s+/g, ' ').trim().slice(0, 80),
       startedAt: rec.startedAt ?? null, updatedAt: rec.updatedAt, messages: rec.messages.length, ...(rec.raw && { raw: true }) };
     // A sliced title or parsed field can keep the entire source string alive in V8.
     const encoded = JSON.stringify(summary);
@@ -262,7 +279,7 @@ export function createHistory(config) {
     const meta = summaries.get(file);
     if (meta?.stamp === stamp) {
       const summary = meta.summary;
-      if (!needsBody?.(summary)) return { summary };
+      if (!needsBody?.(summary, stamp)) return { summary };
       const body = bodies.get(file);
       if (body?.stamp === stamp) return { summary, rec: body.rec };
     }
@@ -273,7 +290,7 @@ export function createHistory(config) {
       loading.set(key, pending);
     }
     const loaded = await pending;
-    if (!loaded || !needsBody?.(loaded.summary)) return loaded && { summary: loaded.summary };
+    if (!loaded || !needsBody?.(loaded.summary, stamp)) return loaded && { summary: loaded.summary };
     bodies.set(file, { stamp, rec: loaded.rec }, loaded.bytes);
     return { summary: loaded.summary, rec: loaded.rec };
   }
@@ -345,12 +362,12 @@ export function createHistory(config) {
   const same = (a, b) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
   const agentsWithHistory = () => Object.keys(config.agents).filter((id) => config.agents[id]?.history?.dirs?.length && config.agents[id].enabled !== false);
 
-  async function* recentRecords(sinceMs) {
+  async function* recentRecords(sinceMs, include = () => true) {
     for (const agent of agentsWithHistory()) {
       for (const dir of agentDirs(agent)) {
         const st = await folderStat(dir);
         if (!st) continue;
-        for await (const batch of batches(dir, r => r.updatedAt >= sinceMs, st)) {
+        for await (const batch of batches(dir, (r, stamp) => r.updatedAt >= sinceMs && include(agent, r.id, stamp), st)) {
           for (const row of batch) if (row?.rec) yield { agent, rec: await resolveFolder(row.rec) };
         }
       }

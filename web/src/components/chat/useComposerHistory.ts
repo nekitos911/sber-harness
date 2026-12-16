@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, type ChangeEvent, type KeyboardEvent, type RefObject } from 'react'
-import { displayRefs, dropRef, refSpans } from '../../lib/attachments'
+import { displayRefs, dropRefs, refSpans } from '../../lib/attachments'
 import { ComposerHistory, historyShortcut, type DraftFile, type DraftSnapshot } from './composerHistory'
 
 const noFiles: DraftFile[] = []
@@ -93,11 +93,11 @@ export function useComposerHistory(
     const previous = editor.current
     // Native cut and typing over a selection can remove several references at once.
     if (!nextFiles && previous.files.length) {
-      const kept = new Set(refSpans(value).map(r => r.n))
-      const lost = new Set(refSpans(previous.text).map(r => r.n).filter(n => previous.files[n - 1] && !kept.has(n)))
+      const kept = new Set(refSpans(value, previous.files).map(r => r.n))
+      const lost = new Set(refSpans(previous.text, previous.files).map(r => r.n).filter(n => !kept.has(n)))
       if (lost.size) {
         nextFiles = previous.files.filter((_, i) => !lost.has(i + 1))
-        value = [...lost].sort((a, b) => b - a).reduce(dropRef, value)
+        value = dropRefs(value, [...lost], previous.files)
       }
     }
     const files = nextFiles ?? previous.files

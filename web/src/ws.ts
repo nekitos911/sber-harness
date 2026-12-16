@@ -74,7 +74,7 @@ export function connect() {
   let duringSnapshot: Frame[] | null = []
   ws.onopen = () => {
     opened = true
-    const restarted = wasOpen && failed > 0
+    const restored = wasOpen && failed > 0
     wasOpen = true
     failed = 0
     setState({ conn: 'open' })
@@ -88,7 +88,7 @@ export function connect() {
         else if (ev.seq === undefined || ev.seq > cursor) queue(ev)
       }
       duringSnapshot = null
-      if (cursor >= 0 && restarted) toast('Сервер перезапущен — всё восстановлено', 'ok')
+      if (cursor >= 0 && restored) toast('Связь с Harness восстановлена', 'ok')
       if (cursor >= 0) void loadRecovery()
     })
     for (const id of terms.keys()) send({ t: 'term.attach', id })
@@ -182,9 +182,12 @@ async function refreshState(ws: WebSocket): Promise<number> {
     for (const id of recentTranscripts) if (!liveIds.has(id)) recentTranscripts.delete(id)
     const reload = new Set([...Object.keys(getState().messages), ...reloadAfterDisconnect])
     reloadAfterDisconnect.clear()
+    // Let the visible history use a connection before the inactive tabs do.
+    const open = visibleSession()
+    if (open && liveIds.has(open) && reload.delete(open)) ensureReload(open)
     for (const id of reload) {
       if (!liveIds.has(id)) continue
-      loadMessages(id).catch(() => undefined)
+      ensureReload(id)
     }
     for (const s of arr(st.sessions)) if (s.kind === 'chat' && s.status === 'running') void loadSubagents(s.id)
     return st.cursor ?? 0
@@ -202,13 +205,16 @@ const loading = new Map<string, { updates: MessageFrame[]; promise?: Promise<voi
 const messageCursors = new Map<string, number>()
 const recentTranscripts = new Set<string>()
 const TRANSCRIPT_LIMIT = 20
+const PAGE_TIMEOUT_MS = 30_000 // cold project histories can take longer than the small receipt reads
+const ensureReload = (id: string) => { void loadMessages(id).catch(() => undefined) }
 
 const endpoint = (id: string) => `/sessions/${encodeURIComponent(id)}/messages`
 const itemsOf = (value: TranscriptReply) => arr(Array.isArray(value) ? value : value.items)
 const isPaged = (value: TranscriptReply): value is PagedTranscript => !Array.isArray(value) && 'offset' in value
 
 export async function fetchMessagePage(id: string, target: PageTarget) {
-  const snapshot = await api<TranscriptReply>('GET', endpoint(id) + qs({ view: 'page', limit: PAGE_SIZE, ...target }))
+  const snapshot = await api<TranscriptReply>('GET', endpoint(id) + qs({ view: 'page', preview: 1, limit: PAGE_SIZE, ...target }),
+    undefined, { timeoutMs: PAGE_TIMEOUT_MS })
   const page = isPaged(snapshot) ? snapshot : legacyPage(itemsOf(snapshot), target)
   if (!page) throw new Error('Сообщение для перехода не найдено.')
   return page
@@ -275,8 +281,17 @@ export function loadMessages(sessionId: string): Promise<void> {
   loading.set(sessionId, request)
   request.promise = (async () => {
     try {
-      const query = qs({ stream: streamId, withCursor: 1, view: 'page', limit: PAGE_SIZE })
-      const snapshot = await api<TranscriptReply>('GET', endpoint(sessionId) + query)
+      const query = qs({ stream: streamId, withCursor: 1, view: 'page', preview: 1, limit: PAGE_SIZE })
+      const readPage = () => api<TranscriptReply>('GET', endpoint(sessionId) + query, undefined, { timeoutMs: PAGE_TIMEOUT_MS })
+      const snapshot = await readPage().catch(async (err: unknown) => {
+        if (!(err instanceof ApiError && err.responseLost)) throw err
+        // Keep the stream cursor and pending updates on the original request.
+        // A missing history response must never replay a user's message.
+        await new Promise(resolve => setTimeout(resolve, 300))
+        if (loading.get(sessionId) !== request || visibleSession() !== sessionId ||
+            getState().conn !== 'open' || getState().authExpired) throw err
+        return readPage()
+      })
       if (loading.get(sessionId) !== request) return
       const cursor = Array.isArray(snapshot) ? 0 : snapshot.cursor
       const full = itemsOf(snapshot)
@@ -314,7 +329,7 @@ export function loadMessages(sessionId: string): Promise<void> {
 /** A bounded live tail for chat and status readers. Panels can explicitly request old context. */
 export function ensureMessages(sessionId: string) {
   if (getState().messages[sessionId]) { touchTranscript(sessionId); return }
-  loadMessages(sessionId).catch(() => undefined)
+  ensureReload(sessionId)
 }
 
 /** Agent-internal sub-agents of a session (read-only registry); live updates come over WS. */

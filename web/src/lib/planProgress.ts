@@ -14,6 +14,19 @@ const fact = (group: Group, icon: IndicatorState, label: string) => ({ group, ic
 const resourceLabels = { build: 'ожидает слота проверки', memory: 'ожидает свободной памяти',
   paused: 'запуски приостановлены', slot: 'ожидает слота', provider: 'ожидает подключения агента' }
 
+function requiredConnection(node: Node) {
+  const missing = node.mcpRequirements?.find(item => item.state === 'denied')
+  if (!missing) return 'ожидает обязательного MCP'
+  const name = missing.tool ? missing.server + '/' + missing.tool : missing.server
+  const reasons: Record<string, string> = {
+    globally_disabled: 'отключён в приложении', session_disabled: 'отключён в чате', source_disabled: 'отключён в настройках',
+    session_restricted: 'недоступен в этом режиме', project_excluded: 'отключён в проекте', team_excluded: 'недоступен команде',
+    user_excluded: 'отключён пользователем', profile_excluded: 'недоступен профилю', role_excluded: 'недоступен роли',
+    no_validation_grant: 'нет назначения для проверки файла',
+  }
+  return name + ' · ' + (reasons[missing.permissionReason ?? ''] ?? 'ожидает доступа к MCP')
+}
+
 function confirmedRunning(s: Session) {
   return s.status === 'running' && !s.waitingFor && !s.openQuestionCount && !s.stalled && !s.turnClosing &&
     !s.interrupted && !s.executionQueued && !s.startWait && s.phase !== 'starting' && s.phase !== 'auth' && !s.report &&
@@ -23,12 +36,16 @@ function confirmedRunning(s: Session) {
 export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitReasons'][string], connected = true) {
   if (node.unknown) return fact('unknown', 'unknown', 'результат не подтверждён')
   if (node.waitReason === 'clarification') return fact('attention', 'waiting_answer', 'требуется уточнение')
+  if (node.state === 'accepted' && node.mcpRequirements?.some(item => item.state === 'reported' && item.verdict === 'failed')) {
+    return fact('accepted', 'reported', 'отчёт принят · проверка не пройдена')
+  }
   if (node.state === 'accepted') return fact('accepted', 'done', PLAN_STATE.accepted)
   if (node.state === 'cancelled') return fact('cancelled', 'stopped', PLAN_STATE.cancelled)
   if (node.state === 'blocked') return fact('blocked', 'blocked', PLAN_STATE.blocked)
   if (node.state === 'failed') return fact('failed', 'error', PLAN_STATE.failed)
   if (node.state === 'recovering') return fact('recovering', 'interrupted', PLAN_STATE.recovering)
   if (node.state === 'pending') {
+    if (node.waitReason === 'required_mcp') return fact('attention', 'waiting_permission', requiredConnection(node))
     if (node.waitReason === 'dependency') return fact('dependency', 'dependency', 'ожидает зависимости')
     if (node.waitReason === 'writer') return fact('resource', 'queued', 'ожидает освобождения области записи')
     if (node.waitReason === 'admission') return fact('resource', 'queued', 'ожидает допуска к запуску')
@@ -93,10 +110,12 @@ export function coordinatorPlanStatus(session?: Pick<Session, 'status' | 'waitin
   if (!plan || !session || session.status !== 'idle' || session.waitingFor || session.openQuestionCount || session.interrupted) return ''
   if (plan.nodes.some(n => n.waitReason === 'clarification')) return 'Требуется уточнение плана'
   if (plan.nodes.some(n => n.unknown)) return 'Результат требует сверки'
+  if (plan.settledAt && plan.nodes.some(n => n.state !== 'accepted')) return 'План завершён с непринятыми шагами'
   if (plan.nodes.some(n => n.state === 'blocked' || n.state === 'failed')) return 'План требует внимания'
   if (plan.nodes.length && plan.nodes.every(n => n.state === 'accepted')) return 'План выполнен'
   if (plan.nodes.some(n => n.state === 'verifying')) return 'Ожидает проверки результатов'
   if (plan.nodes.some(n => n.state === 'running')) return 'Ожидает исполнителей'
+  if (plan.nodes.some(n => n.state === 'pending' && n.waitReason === 'required_mcp')) return 'План ожидает обязательного MCP'
   if (plan.nodes.some(n => n.state === 'pending' || n.state === 'dispatching')) return 'Ожидает запуска исполнителей'
   if (plan.nodes.some(n => n.state === 'cancelled')) return 'Есть отменённые шаги'
   return ''

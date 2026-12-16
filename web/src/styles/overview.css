@@ -210,7 +210,21 @@ button.ov-next:hover { background: var(--deck-2); }
   font-weight: 500; color: var(--ink);
 }
 .plan-trigger[data-native] .plan-count { padding-inline-start: 7px; border-inline-start: 1px solid var(--rule-strong); line-height: 1.15; }
-.popover.plan-pop { padding: 6px 10px 8px; font-size: var(--fs-md); }
+.popover.plan-pop {
+  display: flex; flex-direction: column; overflow: hidden;
+  padding: 6px 10px 8px; font-size: var(--fs-md);
+}
+.plan-pop > .plan-pop-head, .plan-pop > .plan-meter { flex: none; }
+.plan-decision-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: none;
+  padding: 8px 0 0; border-top: 1px solid var(--rule);
+}
+.plan-decision-bar small { flex: 1 1 100%; color: var(--ink-2); line-height: 1.4; }
+.plan-decision-bar button + button { margin-inline-start: auto; }
+.plan-decision-list { display: grid; max-height: 42vh; overflow-y: auto; }
+.plan-decision-list label { display: flex; gap: 10px; align-items: baseline; padding-block: 9px; border-top: 1px solid var(--rule); }
+.plan-decision-list span { min-width: 0; overflow-wrap: anywhere; }
+.plan-decision-list small { display: block; color: var(--ink-2); }
 .plan-pop-head { display: flex; align-items: center; gap: 8px; padding: 2px 0 6px; }
 .plan-pop-head strong { margin-inline-end: auto; font-weight: 600; }
 .plan-pop .plan-node-list { max-height: min(48vh, 360px, calc(var(--list-room, 50vh) - 58px)); overflow: auto; overscroll-behavior: contain; }
@@ -222,7 +236,6 @@ button.ov-next:hover { background: var(--deck-2); }
 .plan-node-list .plan-totals { color: var(--ink-2); }
 .popover.plan-native-pop {
   width: min(516px, calc(100vw - 16px)); min-width: 0; padding: 0;
-  display: flex; flex-direction: column; overflow: hidden;
 }
 .plan-native-pop .plan-pop-head {
   flex: none; padding: 8px 10px 8px 16px; border-bottom: 1px solid var(--rule);
@@ -299,6 +312,8 @@ button.ov-next:hover { background: var(--deck-2); }
 .plan-actions { flex-wrap: wrap; margin-inline-start: -8px; }
 .plan-node[data-state="running"] .plan-state { color: var(--lamp-run); }
 .plan-node[data-state="accepted"] .plan-state { color: var(--lamp-done); }
+.plan-node[data-state="accepted"] .plan-state:has([data-s="reported"]) { color: var(--lamp-stall); }
+.plan-node-list .plan-findings { color: var(--lamp-stall); display: flex; align-items: center; gap: 6px; }
 .plan-node:is([data-state="blocked"], [data-state="failed"]) :is(.plan-state, .plan-secondary) { color: var(--lamp-fail); }
 .plan-node:is([data-state="attention"], [data-state="verifying"]) :is(.plan-state, .plan-secondary) { color: var(--lamp-ask); }
 .plan-node:hover { background: var(--deck-2); border-radius: var(--r-1); }

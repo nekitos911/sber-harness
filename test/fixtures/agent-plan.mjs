@@ -2,6 +2,7 @@
 import { createInterface } from 'node:readline';
 
 const emit = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+let progress = 0;
 const entries = [
   { content: 'Проверить срок', status: 'pending' },
   { content: 'Сверить тариф', status: 'in_progress' },
@@ -17,7 +18,29 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (method === 'session/prompt') {
     const update = update => emit({ method: 'session/update', params: { sessionId: params.sessionId, update } });
     const prompt = params.prompt[0].text.trim();
-    if (prompt.endsWith('#clear')) update({ sessionUpdate: 'plan', entries: [] });
+    if (prompt.includes('#progress') || progress) {
+      progress++;
+      update({ sessionUpdate: 'plan', entries: entries.map((step, index) => ({
+        ...step, status: index < progress - 1 ? 'completed' : index === progress - 1 ? 'in_progress' : 'pending',
+      })) });
+    } else if (prompt.includes('#question-before-work')) {
+      update({ sessionUpdate: 'plan', entries });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'clarification', status: 'pending', title: 'Question',
+        _meta: { toolName: 'ask_user_question', provenance: 'builtin' }, rawInput: { questions: [{ question: 'Куда сохранить?' }] } });
+      reply({ stopReason: 'end_turn' });
+      continue;
+    } else if (prompt.includes('#after-answer')) {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'read', status: 'pending', title: 'Read',
+        _meta: { toolName: 'read_file', provenance: 'builtin' }, rawInput: { file_path: 'example.txt' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed', rawOutput: 'OK' });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text',
+        text: prompt.includes('todo_write') ? 'Следующий шаг — сверить оставшиеся пункты.' : 'Нет инструкции по актуализации' } });
+      reply({ stopReason: 'end_turn' });
+      continue;
+    } else if (prompt.includes('read_chat_history') && prompt.includes('todo_write') && prompt.includes('В прежнем плане')) {
+      if (!process.env.MOCK_STALE_PLAN) update({ sessionUpdate: 'plan',
+        entries: entries.map(step => step.status === 'cancelled' ? step : { ...step, status: 'completed' }) });
+    } else if (prompt.endsWith('#clear')) update({ sessionUpdate: 'plan', entries: [] });
     else if (prompt.endsWith('#reject') || prompt.endsWith('#accept')) {
       const failed = prompt.endsWith('#reject');
       const call = { toolCallId: failed ? 'reject' : 'accept', title: 'TodoWrite', kind: 'other',

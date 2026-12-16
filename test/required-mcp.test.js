@@ -6,11 +6,20 @@ import { test } from 'node:test';
 import { normalize } from '../server/launchers.js';
 import { acpEvents } from '../server/acp.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
-import { mcpResultReceipt, planMcp, requiredMcpFacts } from '../server/required-mcp.js';
+import { mcpResultReceipt, planMcp, requiredMcpFacts, validationArtifact } from '../server/required-mcp.js';
 import { makeRepo, tmpDir, rmrf, waitFor, startTestServer } from './helpers.js';
 
 const requirement = [{ server: 'fixture', tool: 'validate' }];
 const expected = [{ ...requirement[0], expect: { path: ['valid'], op: 'equals', value: true } }];
+
+test('a provider-qualified tool name must agree with the declared server and normalizes before deduplication', () => {
+  const full = { ...expected[0], tool: 'mcp__fixture__validate' };
+  assert.deepEqual(planMcp([full, ...expected]), expected);
+  assert.deepEqual(planMcp([full], 'optionalMcp'), expected);
+  for (const tool of ['mcp__other__validate', 'mcp__fixture__', 'mcp__fixture__validate__more', 'fixture__validate']) {
+    assert.throws(() => planMcp([{ server: 'fixture', tool }]), { status: 400 });
+  }
+});
 
 test('qualified provider identities survive headless and ACP; text, wrapper inputs and search results cannot certify a call', () => {
   const fixtures = (name) => fs.readFileSync(path.join(import.meta.dirname, 'fixtures', name), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
@@ -32,6 +41,36 @@ test('qualified provider identities survive headless and ACP; text, wrapper inpu
   }
 });
 
+test('only an explicit report can use a complete negative finding as an observation', () => {
+  const report = { ...requirement[0], purpose: 'report' };
+  const declared = planMcp([report, ...requirement]);
+  const worker = { id: 'writer', plan: { attemptId: 'attempt', revision: 3 } };
+  const facts = (body, transport = 'passed') => {
+    const event = { output: typeof body === 'string' ? body : JSON.stringify(body) };
+    const receipt = mcpResultReceipt(declared, 'mcp__fixture__validate', event, transport);
+    const msg = { id: 'result', kind: 'tool', turn: 1, sessionId: 'writer', tool: { evidenceLease: 'lease',
+      mcpReceipt: { ...receipt, attemptId: 'attempt', revision: 3 } } };
+    return requiredMcpFacts(declared, () => ({ available: true }), worker, [msg]);
+  };
+  const data = { summary: { errors: 70, warnings: 7 }, problems: [{ severity: 'ERROR' }] };
+  const rows = facts(data);
+  assert.equal(rows.find(r => !r.purpose).state, 'failed');
+  const audit = rows.find(r => r.purpose === 'report');
+  assert.equal(audit.state, 'reported');
+  assert.equal(audit.verdict, 'failed');
+  assert.equal(audit.observation, 'result');
+  assert.equal(facts({ valid: true }).find(r => r.purpose).verdict, 'passed');
+  for (const invalid of [{ ...report, expect: expected[0].expect }, { ...report, artifactPath: 'file.txt' },
+    { server: 'fixture', purpose: 'report' }, { ...report, purpose: 'skip' }]) {
+    assert.throws(() => planMcp([invalid]), { status: 400 });
+  }
+  for (const body of ['', '{"x":', { isError: false, status: 200, content: [] }, { isError: true, ...data }, { statusCode: 503, ...data }, { error: 'failed' },
+    { truncated: true, ...data }, { valid: false, result: '{"broken":' }, { status: 'pending', ...data }]) {
+    assert.notEqual(facts(body).find(r => r.purpose).state, 'reported');
+  }
+  for (const transport of ['failed', 'unknown']) assert.notEqual(facts(data, transport).find(r => r.purpose).state, 'reported');
+});
+
 test('MCP JSON content and structuredContent retain negative and unknown domain outcomes on successful transports', () => {
   const name = 'mcp__fixture__validate';
   const proof = (body) => mcpResultReceipt(expected, name, { output: JSON.stringify({ status: 200, isError: false, ...body }) }, 'passed');
@@ -45,6 +84,16 @@ test('MCP JSON content and structuredContent retain negative and unknown domain 
   const key = JSON.stringify(expected[0].expect);
   assert.equal(proof({ structuredContent: { valid: true } }).assertions[key], 'passed');
   assert.equal(proof({ content: [{ type: 'text', text: 'Validation succeeded.' }] }).assertions[key], 'unknown');
+});
+
+test('complete large responses preserve late failures, while truncated JSON is never evidence', () => {
+  const rows = Array.from({ length: 600 }, () => ({ details: 'value'.repeat(30) }));
+  const receipt = output => mcpResultReceipt(requirement, 'mcp__fixture__validate', { output }, 'passed').state;
+  const body = JSON.stringify({ valid: true, rows });
+  assert.equal(receipt(body), 'passed');
+  assert.equal(receipt(body.slice(0, -3)), 'unknown');
+  rows.push({ severity: 'ERROR' });
+  assert.equal(receipt(JSON.stringify({ valid: true, rows })), 'failed');
 });
 
 test('plan evidence only counts the latest completed observation for a tool and its owning attempt', () => {
@@ -151,6 +200,21 @@ const bindingGrant = (url, workspaceId, profile) => ({
   roles: ['worker'], profiles: [profile], workspaces: [workspaceId], resultPath: 'outcome.passed',
   args: { mode: 'strict' }, artifact: { paths: [boundReq.artifactPath], pathArg: 'file', contentArg: 'content' },
   connection: { transport: 'http', url, credentialScope: boundReq.server },
+});
+
+test('an authorized verification reads all of a 187 KiB document and pins its exact last byte', t => {
+  const folder = tmpDir();
+  t.after(() => rmrf(folder));
+  const file = path.join(folder, 'document.yaml');
+  const data = 'summary: ' + 'x'.repeat(187 * 1024);
+  fs.writeFileSync(file, data);
+  const before = validationArtifact(folder, 'document.yaml');
+  assert.equal(before?.content.length, data.length);
+  assert.equal(before.content, data);
+  fs.writeFileSync(file, data.slice(0, -1) + 'y');
+  assert.notEqual(validationArtifact(folder, 'document.yaml')?.stamp, before.stamp);
+  fs.writeFileSync(file, 'a'.repeat(2 * 1024 * 1024 + 1));
+  assert.equal(validationArtifact(folder, 'document.yaml'), null);
 });
 
 test('native validation uses the actual qualified tool arguments and only the unchanged file', async (t) => {

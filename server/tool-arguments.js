@@ -1,5 +1,8 @@
 // Only schema-defined names and limits may appear in errors sent back to an agent.
 function correction(tool, missing, invalid) {
+  if (tool === 'workspace_ops' && missing.includes('source_node')) {
+    return 'Укажите source_node принятого шага. Для копии внутри папки результатов используйте action="copy", zone="output", path и destination.';
+  }
   if (tool === 'send_message' && invalid.some(i => i.field === 'recipient')) {
     return 'Уберите «recipient». Адресат — to, текст — body.';
   }
@@ -58,6 +61,22 @@ export function checkArgs(tool, schema, args) {
     }
   }
   visit(schema, args, '$');
+  if (tool === 'workspace_ops' && !missing.length && !invalid.length) {
+    const { action, zone, source_node } = args;
+    const requireField = key => { if (!args[key]?.trim()) missing.push(key); };
+    if (['copy', 'artifact_copy', 'export', 'artifact_read'].includes(action)) requireField('path');
+    if (action === 'copy' || action === 'artifact_copy') requireField('destination');
+    if (action === 'artifact_list' || action === 'artifact_read' ||
+        action === 'artifact_copy' && (zone !== 'output' || source_node !== undefined)) requireField('source_node');
+    if (action === 'copy' && zone !== 'output') invalid.push({ field: 'zone', expected: 'output' });
+    if (['list_results', 'save_result', 'export'].includes(action) &&
+        (source_node !== undefined || args.source_attempt !== undefined)) {
+      requireField('source_node');
+      requireField('source_attempt');
+    } else if (action === 'copy' && source_node !== undefined) {
+      invalid.push({ field: 'source_node', expected: 'для копии из шага используйте artifact_copy или export с source_attempt' });
+    }
+  }
   if (!full() && (tool === 'worker_run' || tool === 'agent') && typeof args?.background === 'boolean' &&
       typeof args.run_in_background === 'boolean' && args.background !== args.run_in_background) {
     invalid.push({ field: 'background', expected: 'same value as run_in_background' });

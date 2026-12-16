@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Element, Root } from 'hast'
-import { attachmentName, deleteRefs, displayRefs, isImagePath, markMessageFiles, numberImagesFirst, plainRefs, refSpans, splitAttachments, withAttachments } from './attachments.ts'
+import { attachmentName, copyMessageBody, deleteRefs, detachedRefs, displayRefs, isImagePath, markMessageFiles, numberImagesFirst, plainRefs, refSpans, splitAttachments, withAttachments } from './attachments.ts'
 
 test('файл на месте метки, картинка с миниатюрой, примеры кода и посторонние ссылки не изменяются', () => {
   const element = (tagName: string, value: string): Element => ({
@@ -39,6 +39,26 @@ test('подписи вложений не меняют запрос, полож
   const duplicate = '[Файл №1] [Файл №1]'
   assert.deepEqual(deleteRefs(duplicate + ' [Файл №2]', 0, duplicate.length, false),
     { refs: [1], caret: 0, text: '[Файл №1]' })
+})
+
+test('копирование сообщения не переносит позиции вложений в другой чат', () => {
+  const paths = ['runs/source/attachments/screen.png', 'runs/source/attachments/archive.zip']
+  const old = 'Сверь тут [Файл №2] для отчёта.\n[Изображение №1]\n\nНужен результат.'
+  const copied = copyMessageBody(old, paths)
+  assert.equal(copied, 'Сверь тут для отчёта.\n\nНужен результат.')
+  assert.deepEqual(refSpans(copied), [])
+  assert.equal(copyMessageBody('[Файл №2]\n[Изображение №1]', paths), '')
+  assert.equal(copyMessageBody('Пример [Изображение №3]', paths), 'Пример [Изображение №3]')
+  const unrelated = detachedRefs(old)
+  const actual = [{ name: 'other.png', image: true }, { name: 'new.txt', image: false }]
+  const draft = displayRefs(unrelated + ' [Изображение №1] [Файл №2]', actual)
+  const spans = refSpans(draft, actual)
+  assert.equal(spans.length, 2)
+  assert.equal(deleteRefs(old, old.indexOf('№1'), old.indexOf('№1'), true, []), null)
+  assert.equal(deleteRefs('[Файл №1]', 4, 4, true, actual), null)
+  const erased = deleteRefs(draft, spans[0].end, spans[0].end, true, actual)!
+  assert.deepEqual(erased.refs, [1])
+  assert.equal(plainRefs(erased.text), unrelated + ' [Файл №1]')
 })
 
 test('картинки нумеруются с единицы независимо от порядка загрузки документов', () => {

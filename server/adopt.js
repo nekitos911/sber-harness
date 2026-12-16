@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import * as git from './git.js';
 import { historyMessages, historyFolder, globDirs, FOLDER_LINE } from './history.js';
+import { recordedAgent } from './cli-history-agents.js';
 
 const HELPER_PROMPT = /^(\/model|\/models|\/context|\/compress|HARNESS_GENERATE_MESSAGE)\b/;
 const HARNESS_BLOCK = /^\s*(\[harness\]|Ты работаешь внутри harness)/;
@@ -94,22 +95,26 @@ export function createAdopter({ config, store, sessions, history }) {
 
   /** The adopted chat follows its record: replaced before the first harness turn, appended after CLI-side activity. */
   function refresh(s, rec, msgs) {
-    if ((rec.updatedAt || 0) <= (s.cliRecordAt || 0) || sessions.isRunning(s.id)) return false;
+    if ((rec.updatedAt || 0) < (s.cliRecordAt || 0) || sessions.isRunning(s.id) ||
+        rec.recordStamp && s.cliRecordStamp === rec.recordStamp) return false;
     if (s.cliSyncAfter && Date.now() < s.cliSyncAfter) return false;
     if (!s.cliSyncAfter && rec.messages.length < (s.cliRecordCount ?? 0)) return false;
     const cursor = s.cliSyncAfter ? rec.messages.length : (s.cliRecordCount ?? 0);
     let service = false;
     const fresh = msgs.filter((m) => {
-      if (Number(m.id.match(/^h_(\d+)_/)?.[1] ?? -1) < cursor) return false;
-      if (m.kind === 'user') service = HELPER_PROMPT.test(m.text.trim()) || HARNESS_BLOCK.test(m.text) || isHelperRun(m.text);
-      return !service;
+      const index = Number(m.id.match(/^h_(\d+)_/)?.[1] ?? -1);
+      if (m.kind === 'user' && !m.parentToolId) service = HELPER_PROMPT.test(m.text.trim()) || HARNESS_BLOCK.test(m.text) || isHelperRun(m.text);
+      // A late result updates the original call, including an earlier page.
+      // Keep message text that already belongs to the chat.
+      return !service && (index >= cursor || !s.cliSyncAfter && index >= (s.cliImportStart ?? (s.cliReleasedAt ? cursor : 0)) &&
+        (!!m.tool || !!m.parentToolId));
     });
-    if (fresh.length) sessions.importMessages(s.id, fresh, s.turnCount || 0);
-    sessions.update(s.id, { cliSyncedAt: Date.now(), cliRecordAt: rec.updatedAt, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null, lastActivityAt: Math.max(s.lastActivityAt || 0, rec.updatedAt || 0) });
+    const changed = !!fresh.length && sessions.importMessages(s.id, fresh, s.turnCount || 0);
+    sessions.update(s.id, { cliSyncedAt: Date.now(), cliRecordAt: rec.updatedAt, cliRecordStamp: rec.recordStamp, cliRecordCount: rec.messages.length, cliLiveAt: rec.updatedAt || null, lastActivityAt: Math.max(s.lastActivityAt || 0, rec.updatedAt || 0) });
     if (s.cliSyncAfter) sessions.update(s.id, { cliSyncAfter: null });
-    if (fresh.length) store.commitTranscript(s.id);
+    if (changed) store.commitTranscript(s.id);
     store.commitDb();
-    return !!fresh.length;
+    return !!changed;
   }
 
   async function pass(days = config.history?.adoptDays ?? 14) {
@@ -117,25 +122,31 @@ export function createAdopter({ config, store, sessions, history }) {
     if (config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
     const ignored = new Set(db.cliIgnored || []);
     const owned = new Map(db.sessions.filter((s) => s.externalSessionId).map((s) => [JSON.stringify([s.agent, s.externalSessionId]), s]));
-    const folders = await knownFolders();
-    const records = recordFolders();
+    // Check the small file index before loading any transcripts or querying
+    // Git worktrees. A stamp also changes on in-place tool result updates.
+    const needsRecord = (agent, id, stamp) => {
+      if (ignored.has(id)) return false;
+      const own = owned.get(JSON.stringify([agent, id]));
+      return !own || own.origin === 'cli' && (!stamp || own.cliRecordStamp !== stamp || own.cliSyncAfter);
+    };
+    let folders, records;
     let adopted = 0;
     let refreshed = 0;
     // the chats a record belongs to: what a later pass must not adopt again while the record is still there
     const touched = new Map(); // chat id -> the record's id
-    for await (const { agent, rec } of history.recentRecords(since)) {
+    for await (const { agent, rec } of history.recentRecords(since, needsRecord)) {
       if (rec.raw || /\.runtime\.json$/i.test(rec.file) || ignored.has(rec.id)) continue;
       const msgs = historyMessages(rec, agent);
+      const hasActivity = msgs.some(m => m.kind === 'assistant' && m.text.trim() || recordedAgent(m.tool));
       const own = owned.get(JSON.stringify([agent, rec.id]));
       // adopted before this fix: a helper's run shown as a CLI chat goes to the archive (still openable)
       if (own?.origin === 'cli' && !own.archived && isHelperRun(msgs.find((m) => m.kind === 'user')?.text ?? '')) { sessions.archive(own.id, true); continue; }
       // a chat already of this record — a harness chat opened from it in the UI, or one adopted before — is not adopted again
       if (own) {
         const users = msgs.filter((m) => m.kind === 'user').map((m) => m.text);
-        const answers = msgs.filter((m) => m.kind === 'assistant' && m.text.trim()).length;
         // a run the CLI recorded before it said anything worth a chat does not own the chat: its real content is still
         // to be refreshed into it (the record of a probe the harness itself ran must not freeze the chat for good)
-        if (isServiceChat(users, answers)) continue;
+        if (isServiceChat(users, hasActivity ? 1 : 0)) continue;
         touched.set(own.id, rec.id);
         if (own.origin !== 'cli') continue; // a harness chat's own CLI session
         if (rec.startedAt && own.createdAt > rec.startedAt) sessions.update(own.id, { createdAt: rec.startedAt }); // adopted before this fix
@@ -143,9 +154,9 @@ export function createAdopter({ config, store, sessions, history }) {
         continue;
       }
       const users = msgs.filter((m) => m.kind === 'user').map((m) => m.text);
-      const answers = msgs.filter((m) => m.kind === 'assistant' && m.text.trim()).length;
-      if (!users.length || isServiceChat(users, answers)) continue;
-      let cwd = rec.cwd && fs.existsSync(rec.cwd) ? path.resolve(rec.cwd) : folders.get(rec.projectHash);
+      if (!users.length || isServiceChat(users, hasActivity ? 1 : 0)) continue;
+      let cwd = rec.cwd && fs.existsSync(rec.cwd) ? path.resolve(rec.cwd) : (folders ??= await knownFolders()).get(rec.projectHash);
+      records ??= recordFolders();
       // a folder no project has yet is a project too: the CLI was used there before the board ever was
       const runOfHarness = !!cwd && inside(store.dataDir, cwd) && !records.some((d) => inside(d, cwd));
       if (!cwd || runOfHarness) cwd = await adoptableFolder(rec, msgs, records);

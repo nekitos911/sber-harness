@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import ReactMarkdown from 'react-markdown'
 import type { Root } from 'hast'
 import type { Message } from '../../types'
-import { compactionText, compactionView, compactionSummary, isContextCompacting, markContextCompactions, previewAnswer, quietCompactionTurns, readContextCompaction } from './contextCompaction.ts'
+import { compactionText, compactionView, compactionSummary, compressionActivity, compressionDetail, isContextCompacting, markContextCompactions, previewAnswer, quietCompactionTurns, readContextCompaction } from './contextCompaction.ts'
 
 const cli = 'IMPORTANT: This conversation approached the input token limit for DeepSeek-V4.1-Flash-1017. A compressed context will be sent for future messages (compressed from: 186462 to 60376 tokens).'
 
@@ -91,6 +91,27 @@ test('only the isolated explicit compaction turn loses metadata', () => {
 test('the durable server compaction state governs the progress line', () => {
   assert.equal(isContextCompacting({ status: 'running', phase: 'streaming', compression: { state: 'running', turn: 2 } }), true)
   assert.equal(isContextCompacting({ status: 'running', phase: 'compacting', compression: { state: 'completed', turn: 2 } }), false)
+})
+
+test('retry label names the attempt and shows only a real delay', () => {
+  const running = { state: 'running' as const, turn: 1, retryAttempt: 1, retryLimit: 2, retryAt: 5500 }
+  assert.equal(compressionActivity(null), 'Сжимает контекст')
+  assert.equal(compressionActivity({ ...running, freshContext: true }), 'Переносит задачу в новый контекст')
+  assert.equal(compressionActivity(running, 3200), 'Сжатие контекста · повтор 1 из 2 через 3 с')
+  assert.equal(compressionActivity({ ...running, retryAttempt: 2 }, 6000), 'Сжимает контекст · повтор 2 из 2')
+})
+
+test('compression details retain real failure reasons, count and status without guessing the cause', () => {
+  assert.equal(compressionDetail(null), null)
+  const result = { state: 'failed' as const, turn: 1, at: 1, attempts: 2 }
+  assert.equal(compressionDetail({ ...result, reason: 'exhausted', httpStatus: 503 }), 'Повторы исчерпаны · 2 из 2 · HTTP 503')
+  assert.equal(compressionDetail({ ...result, attempts: 0, reason: 'interrupted' }), 'Повтор пропущен · требуется сверка')
+  assert.equal(compressionDetail({ ...result, attempts: 0, reason: 'interrupted', blocker: 'pending_tool' }),
+    'Нет результата вызова инструмента · 0 из 2')
+  assert.equal(compressionDetail({ ...result, attempts: 1, reason: 'interrupted', blocker: 'session_changed' }),
+    'Сеанс изменился или остановлен · 1 из 2')
+  assert.equal(compressionDetail({ ...result, freshContext: true }), 'Повторов сжатия: 2 · работа продолжена в новом контексте')
+  assert.equal(compressionDetail({ ...result, state: 'completed', before: 600, after: 120 }), '600 → 120 токенов · повторов 2')
 })
 
 test('the queue explanation supersedes only an equivalent compression error', () => {

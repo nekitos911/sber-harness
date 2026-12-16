@@ -13,16 +13,110 @@ createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params, result } = JSON.parse(line);
   if (!method) return pending.get(id)?.(result);
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
-  if (method === 'session/new') return send({ id, result: { sessionId: randomUUID() } });
-  if (method === 'session/load') return send({ id, result: {} });
+  if (method === 'session/new') return send({ id, result: { sessionId: randomUUID(), ...(process.env.MOCK_PERMISSION_MODEL && {
+    models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] },
+  }) } });
+  if (method === 'session/load') return send({ id, result: process.env.MOCK_PERMISSION_MODEL
+    ? { models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] } } : {} });
   if (method !== 'session/prompt') return;
   const { sessionId } = params;
   const text = params.prompt[0].text;
   if (process.env.MOCK_PERMISSION_LOG) fs.appendFileSync(process.env.MOCK_PERMISSION_LOG,
     JSON.stringify({ sessionId, pid: process.pid, text }) + '\n');
   const update = update => send({ method: 'session/update', params: { sessionId, update } });
+  const retryMode = process.env.MOCK_RETRY_COMPRESSION;
+  if (retryMode && (text.trimEnd().endsWith('#shrink-test') || text === '/compress')) {
+    const n = attempts.get(sessionId) ?? 0;
+    attempts.set(sessionId, n + 1);
+    const message = fs.readFileSync(new URL('./gigacode.compression-failed.txt', import.meta.url), 'utf8').trim();
+    if (n === 0 && retryMode?.startsWith('work-')) {
+      const mode = retryMode.slice(5);
+      const completed = (toolCallId, toolName, rawInput, rawOutput) => {
+        update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput, _meta: { toolName } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput });
+      };
+      completed('shell-finished', 'run_shell_command', { command: 'node --version' }, { output: 'fixture', exitCode: 0 });
+      const toolCall = { toolCallId: 'save-result', title: 'Save result', rawInput: { action: 'save_result', path: 'report.json' },
+        _meta: { toolName: 'mcp__harness__workspace_ops', provenance: 'mcp', serverId: 'harness' } };
+      update({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
+      const serial = ++next;
+      const decision = await new Promise(resolve => {
+        pending.set(serial, resolve);
+        send({ id: serial, method: 'session/request_permission', params: { sessionId, toolCall,
+          options: [{ optionId: 'once', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }] } });
+      });
+      pending.delete(serial);
+      update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId,
+        status: decision?.outcome?.optionId === 'once' ? 'completed' : 'failed', rawOutput: { saved: true } });
+      const remote = { toolName: 'mcp__fixture__validateSpec', provenance: 'mcp', serverId: 'fixture' };
+      update({ sessionUpdate: 'tool_call', toolCallId: 'audit', title: 'ToolCall', status: 'pending',
+        _meta: { toolName: 'tool_call', provenance: 'builtin', phase: 'preparing' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'audit', status: 'in_progress', _meta: remote, rawInput: { document: 'spec' } });
+      if (mode !== 'pending') update({ sessionUpdate: 'tool_call_update', toolCallId: mode === 'orphan' ? 'other' : 'audit',
+        status: mode === 'failed' ? 'failed' : 'completed', rawOutput: { summary: { errors: 4 } } });
+      if (mode === 'duplicate') completed('audit', 'read_file', { path: 'report.json' }, { content: 'ok' });
+    }
+    if (n === 0 && ['after-read', 'pending-read'].includes(retryMode)) {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'first-read', title: 'read_file', status: 'pending',
+        _meta: { toolName: 'read_file' }, rawInput: { path: 'example.md' } });
+      if (retryMode === 'after-read') update({ sessionUpdate: 'tool_call_update', toolCallId: 'first-read',
+        status: 'completed', rawOutput: { content: 'data' } });
+    }
+    if (text !== '/compress' || retryMode === 'fail' || retryMode === 'work-exhausted' || retryMode === 'second' && n === 1 ||
+        retryMode === 'manual' && n === 0) {
+      return send({ id, error: { code: -32603, message,
+        data: retryMode === 'after-read' || retryMode.startsWith('work-') ? {} : { status: retryMode === 'denied' ? 403 : 503,
+          headers: { 'Retry-After': retryMode === 'limit' ? '120' : '1' } } } });
+    }
+    if (retryMode === 'unexpected-activity') {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'late-call', title: 'read_file', status: 'pending' });
+    }
+    const value = retryMode === 'mismatch' ? 'Context compressed (~100 -> ~200).'
+      : retryMode === 'no-proof' ? 'Command executed successfully.' : 'Context compressed (~186462 -> ~60376).';
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.trimEnd().endsWith('#large-context')) {
+    const toolName = 'mcp__harness__workspace_ops';
+    update({ sessionUpdate: 'tool_call', toolCallId: 'earlier', title: toolName, status: 'pending',
+      _meta: { toolName, provenance: 'mcp', serverId: 'harness' } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'earlier', status: 'completed', rawOutput: { saved: true } });
+    const message = fs.readFileSync(new URL('./gigacode.compression-failed.txt', import.meta.url), 'utf8').trim();
+    return send({ id, error: { code: -32603, message } });
+  }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  if (attempt === 1 && text.includes('#survey-only')) {
+    const toolName = 'mcp__harness__workspace_list';
+    update({ sessionUpdate: 'tool_call', toolCallId: 'survey', title: toolName, status: 'pending', rawInput: {},
+      _meta: { toolName, provenance: 'mcp', serverId: 'harness' } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'survey', status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'All projects listed' } }] });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Сейчас запущу исполнителей.' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (attempt === 1 && text.includes('#missing-message')) {
+    const toolName = 'mcp__harness__send_message';
+    const messages = fs.readFileSync(new URL('./gigacode.send-missing.txt', import.meta.url), 'utf8').trim().split(/\r?\n/);
+    for (const [i, error] of messages.entries()) {
+      const toolCallId = 'message-' + i;
+      update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: {},
+        _meta: { toolName, provenance: 'mcp', serverId: 'harness' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: error } }] });
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (attempt <= Number(process.env.MOCK_WORKSPACE_EXTRA)) {
+    const toolName = 'mcp__harness__workspace_ops';
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Читаю актуальную версию.' } });
+    update({ sessionUpdate: 'tool_call', toolCallId: 'ws-extra', title: toolName, status: 'pending', rawInput: {},
+      _meta: { toolName, provenance: 'mcp', serverId: 'harness' } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'ws-extra', status: 'failed',
+      content: [{ type: 'content', content: { type: 'text',
+        text: fs.readFileSync(new URL('./gigacode.workspace-extra.txt', import.meta.url), 'utf8').trim() } }] });
+    if (!text.includes('#end-turn')) return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (attempt <= Number(process.env.MOCK_PERMISSION_NO_NAME) || (attempt === 1 && text.includes('#correct-tool'))) {
     update({ sessionUpdate: 'tool_call', toolCallId: 'unnamed', title: 'ToolCall', status: 'pending', rawInput: {},
       _meta: { toolName: 'tool_call', provenance: 'builtin', phase: 'preparing' } });
@@ -31,15 +125,46 @@ createInterface({ input: process.stdin }).on('line', async line => {
         text: fs.readFileSync(new URL('./gigacode.bridge-no-name.txt', import.meta.url), 'utf8').trim() } }] });
     if (!text.includes('#correct-tool')) return send({ id, result: { stopReason: 'end_turn' } });
   }
+  if (attempt === 1 && text.includes('#large-replies')) {
+    const data = ['😀'.repeat(1200), 'ё'.repeat(2400), '😀'.repeat(1200), 'ok', 'ok'];
+    for (const [i, value] of data.entries()) {
+      const toolCallId = 'result-' + i;
+      update({ sessionUpdate: 'tool_call', toolCallId, title: 'read_file', status: 'pending', rawInput: { path: 'report.md' },
+        _meta: { toolName: 'read_file', provenance: 'builtin' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: value } }] });
+    }
+  }
+  if (attempt === 1 && text.includes('#after-progress') || process.env.MOCK_LIMIT_AFTER_PROGRESS === '1') {
+    const toolName = 'read_file';
+    update({ sessionUpdate: 'tool_call', toolCallId: 'read-coverage', title: toolName, status: 'pending', rawInput: { path: 'report.md' },
+      _meta: { toolName, provenance: 'builtin' } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-coverage', status: text.includes('#failed-read') ? 'failed' : 'completed', rawOutput: { content: 'partial' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Часть отчётов готова. Упоминаю лимит вызовов.' } });
+    return send({ id, result: { stopReason: text.includes('#actual-turn-limit') || process.env.MOCK_LIMIT_AFTER_PROGRESS === '1' ? 'max_turn_requests' : 'end_turn' } });
+  }
+  if (attempt === 1 && /#(?:code-off|guard-no-write)/.test(text)) {
+    const editor = text.includes('#guard-no-write');
+    const toolName = editor ? 'write_file' : text.includes('#foreign-message') ? 'read_file' : 'exec';
+    const rawInput = editor ? { file_path: 'reports/final.md', content: 'report' } : { code: 'readArchive()' };
+    update({ sessionUpdate: 'tool_call', toolCallId: 'native-failed', title: toolName, status: 'pending', rawInput,
+      _meta: { toolName, provenance: 'builtin' } });
+    const sample = editor ? './gigacode.workspace-escape.txt' : './gigacode.code-mode-disabled.txt';
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'native-failed', status: 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: fs.readFileSync(new URL(sample, import.meta.url), 'utf8').trim() } }] });
+    if (!text.includes('#end-turn')) return send({ id, result: { stopReason: 'end_turn' } });
+  }
   const repeat = process.env.MOCK_PERMISSION_REPEAT === '1';
   const exercise = process.env.MOCK_PERMISSION_FRAMES === '1';
   const requests = exercise ? JSON.parse(text) : { calls: [] };
-  if (!exercise && (repeat || attempt === 1 && /#(mcp|local)-permission/.test(text))) {
+  if (!exercise && (repeat || (attempt === 1 || text.includes('#same-process')) && /#(?:(?:mcp|local)-permission|disabled-editor)/.test(text))) {
     const local = !repeat && text.includes('#local-permission');
     const serverId = process.env.MOCK_PERMISSION_SERVER || 'fixture';
-    const toolName = local ? 'run_shell_command' : 'mcp__' + serverId + '__validateSpec';
-    const toolCall = { toolCallId: 'validation', title: 'Validate', rawInput: local ? { command: 'echo fixture' } : { document: 'spec' },
-      _meta: local ? { toolName, provenance: 'builtin' } : { toolName, provenance: 'mcp', serverId } };
+    const editor = text.includes('#disabled-editor');
+    const toolName = editor ? 'write_file' : local ? 'run_shell_command' : 'mcp__' + serverId + '__validateSpec';
+    const rawInput = editor ? { file_path: 'reports/final.md', content: 'report' } : local ? { command: 'echo fixture' } : { document: 'spec' };
+    const toolCall = { toolCallId: 'validation', title: 'Validate', rawInput,
+      _meta: local || editor ? { toolName, provenance: 'builtin' } : { toolName, provenance: 'mcp', serverId } };
     update({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
     requests.calls.push({ toolCall, options: [
       { optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' },
@@ -57,7 +182,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
     outcomes.push(reply?.outcome);
     if (!exercise) {
       const ok = reply?.outcome?.optionId === 'once';
-      const output = ok ? 'Validated' : 'Tool ' + args.toolCall._meta.toolName + ' was canceled by the user.';
+      const output = ok ? text.includes('#large-result') ? JSON.stringify({
+        ...(text.includes('#report-findings') ? { summary: { errors: 70, warnings: 7 }, problems: [{ severity: 'ERROR' }] } : { valid: true }),
+        rows: Array.from({ length: 550 }, (_, i) =>
+        ({ number: i, value: 'sample'.repeat(43) })) }) : 'Validated' : 'Tool ' + args.toolCall._meta.toolName + ' was canceled by the user.';
       update({ sessionUpdate: 'tool_call_update', toolCallId: args.toolCall.toolCallId, status: ok ? 'completed' : 'failed',
         content: [{ type: 'content', content: { type: 'text', text: output } }] });
       if (!ok && process.env.MOCK_PERMISSION_GATE) {
@@ -67,6 +195,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       if (!ok && (repeat || !text.includes('#end-turn'))) return send({ id, result: { stopReason: 'cancelled' } });
     }
   }
+  if (text.includes('#hold-result')) await pause(5000);
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: exercise ? JSON.stringify(outcomes) : 'Mock response' } });
   send({ id, result: { stopReason: requests.stopReason ?? 'end_turn' } });
 });

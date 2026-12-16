@@ -46,7 +46,7 @@
  */
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { stripVTControlCharacters } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
@@ -118,6 +118,37 @@ export function contextUsage(u, separateCache = false) {
   const cacheRead = num(u.cache_read_input_tokens);
   const contextTokens = separateCache ? input + cacheRead + num(u.cache_creation_input_tokens) + output : input + output;
   return { type: 'usage', contextTokens, input, output, cacheRead };
+}
+
+// Both spellings occur even within one GigaCode ACP transcript. Cache
+// reads are included in inputTokens. A missing measurement is not a zero.
+export function acpCacheRead(usage) {
+  const count = usage?.cachedReadTokens ?? usage?.cacheReadTokens;
+  if (Number.isSafeInteger(count) && count >= 0 && count <= usage.inputTokens) return count;
+}
+
+// Saved CLI logs can contain the same message blocks as the headless
+// stream. Reuse its decoder, without replaying any agent or tool calls.
+export function recordedCliMessage(row) {
+  const blocks = row?.message?.content;
+  if (!Array.isArray(blocks) || row.message.parts || !['assistant', 'user'].includes(row.type)) return row;
+  const parts = [];
+  if (row.type === 'user') {
+    for (const b of blocks) if (b?.type === 'text' && typeof b.text === 'string') parts.push({ text: b.text });
+  }
+  for (const event of normalize(row)) {
+    if (event.type === 'text') parts.push({ text: event.text });
+    if (event.type === 'tool_call') parts.push({ functionCall: {
+      id: event.id, name: event.name, args: event.input, provenance: event.provenance,
+    } });
+    if (event.type === 'tool_result') parts.push({ functionResponse: {
+      id: event.id, response: { output: event.output, error: event.isError },
+    } });
+  }
+  if (!parts.length) return row;
+  const result = row.type === 'user' && parts.every(p => p.functionResponse);
+  return { ...row, type: result ? 'tool_result' : row.type, model: row.model ?? row.message.model,
+    parentToolId: row.parent_tool_use_id, message: { ...row.message, parts } };
 }
 
 /** @returns {Array<object>} NormalizedEvents for one parsed stdout object. `state` lives for one turn. */
@@ -304,7 +335,7 @@ export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, proj
       })) } : {}),
     plugins: { identity: 'unknown' },
     mcp: (session?.mcpStatus ?? []).filter(({ name }) => typeof name === 'string' && /^[\w.:-]{1,96}$/.test(name) &&
-      (name === 'harness' || !restrictedMcp(session, agentCfg)))
+      (name === 'harness' || !restrictedMcp(session, agentCfg, name)))
       .map(({ name, status }) => ({ name, status: ['connected', 'configured', 'disconnected', 'failed'].includes(status) ? status : 'unknown' })),
   };
 }
@@ -450,9 +481,16 @@ export function editorTargets(name, input) {
   return [...targets];
 }
 
-// The ordinary lead can work directly until a managed plan takes over.
 // The shell and the editors have independent user and project rules.
 export function rootNativeTools(session, agentCfg) {
+  if (session?.fullProjectLead && session.role === 'coordinator' && !session.parentId &&
+      session.workRoute?.executionMode === 'team' && !session.readOnly && !session.stopping && !session.investigationOnly &&
+      !session.acpRecovery && !session.workflow && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
+      agentCfg.enabled !== false && (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
+  if (session?.fullTeamWriter && session.role === 'worker' && session.plan?.access === 'write' &&
+      session.parentId && !session.readOnly && !session.acpRecovery && !session.investigationOnly &&
+      !session.workflow && !session.stopping && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
+      (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
   if (!routedCoordinator(session) || !session.atRoot || session.kind !== 'chat' || session.parentId ||
       agentCfg?.launcher !== 'gigacode' || agentCfg.enabled === false || (session.transport ?? agentCfg.transport) !== 'acp' ||
       session.virtual || session.archived || session.origin || session.profile || session.taskId ||
@@ -463,6 +501,10 @@ export function rootNativeTools(session, agentCfg) {
       session.acpRecovery || session.interrupted || session.startBlocked || session.stopping || session.continuedTo ||
       session.continuityRootId || session.reconciliation || session.workRoute.taskId ||
       (session.workAssessment?.turn === session.turnCount && session.workAssessment?.result?.state && session.workAssessment.result.state !== 'ready')) return [];
+  return nativeFileTools(session, agentCfg);
+}
+
+function nativeFileTools(session, agentCfg) {
   const mode = session.delegatedApprovalMode ?? session.approvalMode ?? agentCfg.approvalMode;
   if (!FULL_ACCESS_MODES.includes(mode) || agentCfg.approvalModes?.length && !agentCfg.approvalModes.includes(mode)) return [];
   const rules = ['tools.exclude', 'excludeTools', 'permissions.deny', 'permissions.ask'];
@@ -478,7 +520,13 @@ export function rootShellAllowed(session, agentCfg) {
   return rootNativeTools(session, agentCfg).includes('run_shell_command');
 }
 
-export function restrictedMcp(session, agentCfg) {
+export function restrictedMcp(session, agentCfg, server) {
+  if (server && session?.plan?.access === 'read' && session.readOnly && session.parentId &&
+      session.role === 'worker' && !session.profile && !session.workflow && !session.acpRecovery &&
+      !session.investigationOnly && !session.workflowVerifier && !session.sddParticipant && !session.reconciliation &&
+      !session.blindReview && !session.independentReview && session.approvalMode === 'default' &&
+      agentCfg?.launcher === 'gigacode' && (session.transport ?? agentCfg.transport) === 'acp' &&
+      session.plan.sharedMcp?.includes(server)) return false;
   // A routed lead cannot edit a non-repository root. That filesystem boundary
   // is independent of its own GigaCode profile's permitted MCP connections.
   // Never borrow a worker's project settings, or relax plan/recovery scopes.
@@ -575,7 +623,6 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd = session?.cwd
   for (const [name, def] of Object.entries(explicit)) {
     if (!native.has(name) && def && !Array.isArray(def) && typeof def === 'object' && def.enabled !== false) injected[name] = def;
   }
-  const restricted = restrictedMcp(session, agentCfg);
   function permission(name, { request = false } = {}) {
     let permissionReason = null;
     if (typeof name !== 'string' || name === 'harness' || name in Object.prototype || name.startsWith('user:')) permissionReason = 'system_or_alias';
@@ -585,7 +632,7 @@ export function resolveMcpAccess(config, { session, agentCfg, cwd = session?.cwd
     else if (userDeny.has(name)) permissionReason = 'user_excluded';
     else if (teamDeny.has(name)) permissionReason = 'team_excluded';
     else if (roles.has(name)) permissionReason = 'role_excluded';
-    else if (restricted) permissionReason = 'session_restricted';
+    else if (restrictedMcp(session, agentCfg, name)) permissionReason = 'session_restricted';
     else if (profileDeny.has(name)) permissionReason = 'profile_excluded';
     else if (sessionDeny.has(name)) permissionReason = 'session_disabled';
     else if (!native.has(name) && !Object.hasOwn(injected, name)) permissionReason = 'not_agent_connection';
@@ -639,12 +686,13 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
   delete harness.trust;
   const coordinator = !!session?.investigationOnly || !!session?.workflowVerifier || !!session?.sddParticipant || routedCoordinator(session) || session?.workflow?.intent === 'draft-sdd' || (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator'));
   const restrictMcp = acpRecovery || restrictedMcp(session, agentCfg);
+  const excludedBySession = name => acpRecovery || restrictedMcp(session, agentCfg, name);
   const scopedMcpDeny = restrictMcp ? [
     ...Object.keys(agentMcpServers || {}),
     ...settingsMcpNames({ mcpServers }),
     ...settingsMcpNames(readSettings(agentCfg.userSettingsPath || userSettingsFile())),
     ...projectSettingRoots(session?.cwd).flatMap(dir => settingsMcpNames(workspaceSettings(dir))),
-  ].filter((name) => name !== 'harness') : [];
+  ].filter((name) => name !== 'harness' && excludedBySession(name)) : [];
   const deny = [...hardDeny, ...scopedMcpDeny];
   const inherited = inheritedMcpNames({ agentCfg, cwd: session?.cwd });
   const exclusion = mcpExclusion(deny.length
@@ -668,7 +716,8 @@ export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRec
     ...(agentCfg.autoSandbox ? { tools: { ...rest.tools, ...blocked.tools, sandbox: agentCfg.autoSandbox } } : {}),
     chatRecording,
     mcpServers: {
-      ...(!restrictMcp && Object.fromEntries(Object.entries(agentMcpServers || {}).filter(([name]) => name !== 'harness' && !hardDeny.includes(name) && !inherited.has(name)))),
+      ...Object.fromEntries(Object.entries(agentMcpServers || {}).filter(([name]) => name !== 'harness' &&
+        !excludedBySession(name) && !hardDeny.includes(name) && !inherited.has(name))),
       harness: { ...harness, timeout: harnessTimeoutMs }, // worker_run waits for a whole sub-agent run
     },
     ...exclusion, // last: rest may already carry that top-level key (e.g. mcp.excluded) and must not win
@@ -1082,6 +1131,52 @@ export function gigaMissingToolName(tool, output) {
     String(output ?? '').trim() === "[tool_call bridge refused] params must have required property 'name'";
 }
 
+// GigaCode can reject the arguments locally, without including their names.
+// Only the exact workspace tool error is eligible for a correction prompt.
+export function gigaWorkspaceArgsRejected(tool, output) {
+  return !tool?.mcpCall && ['mcp__harness__workspace_ops', 'harness.workspace_ops'].includes(tool?.name) &&
+    String(output ?? '').trim() === 'params must NOT have additional properties';
+}
+
+export function gigaNativeRefusal(tool, output) {
+  if (!tool || tool.mcpCall || typeof output !== 'string') return null;
+  if (tool.name === 'exec' && output.trim() === 'Code Mode is no longer enabled.') return 'code_mode';
+  if (tool.name === 'write_file' && output.trim() === 'Filesystem Guard denied write_file: workspace_escape') return 'editor';
+  return null;
+}
+
+export function gigaMessageArgsRejected(tool, output) {
+  return !tool?.mcpCall && ['mcp__harness__send_message', 'harness.send_message'].includes(tool?.name) &&
+    /^params must have required property '(?:to|body)'$/.test(String(output ?? '').trim());
+}
+
+// Display only. The error can arrive after external actions and does not
+// establish whether any particular operation has already completed.
+export function gigaContextTooLarge(detail) {
+  return /^(?:Internal error:\s*)?Context is too large to send safely after automatic compression\./i.test(detail ?? '');
+}
+
+// A failed automatic compaction is distinct from a generic quota or
+// context error. A retry may only issue the built-in command, never the task.
+const gigaCompression = {
+  command: '/compress',
+  failure(failure, manual, status) {
+    const detail = [failure.message, failure.details].find(gigaContextTooLarge);
+    const apiFailure = /(?:^|;\s*)compression status: COMPRESSION_FAILED_API_ERROR(?:\.|$)/i.test(detail ?? '');
+    const transient = [408, 429, 500, 502, 503, 504].includes(status);
+    if (!detail && !(manual && transient)) return null;
+    return { retryable: (apiFailure || (manual && !detail)) && (status == null || transient) };
+  },
+  receipt(text) {
+    const match = /^(?:Compressing context\.\.\.[ \t]*(?:\r?\n)?)?Context compressed \(~([1-9]\d*) -> ~([1-9]\d*)\)\.$/.exec(text.trim())
+      ?? /^IMPORTANT: This conversation approached the input token limit for [\w][\w./:-]*\.\s+A compressed context will be sent for future messages \(compressed from: (\d+) to (\d+) tokens\)\.$/.exec(text.trim());
+    if (!match) return null;
+    const before = Number(match[1]);
+    const after = Number(match[2]);
+    return Number.isSafeInteger(before) && Number.isSafeInteger(after) && before > after && after > 0 ? { before, after } : null;
+  },
+};
+
 /** Some GigaCode versions report a completed ACP call and put its process status in the text envelope. */
 export function gigaShellExitCode(output, command) {
   if (typeof command !== 'string' || !output.startsWith('Command: ')) return null;
@@ -1121,6 +1216,28 @@ function acpApprovalMode(defaults, agentCfg, mode) {
 }
 
 function geminiFamily(id, defaults, resolve) {
+  function settingsToWrite(ctx) {
+    const data = JSON.stringify(sessionSettings(ctx), null, 2);
+    if (id !== 'gigacode') return atomicContentChanged(ctx.settingsPath, data) ? data : null;
+    let raw;
+    try { raw = fs.readFileSync(ctx.settingsPath, 'utf8'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return data;
+      throw error;
+    }
+    if (raw === data) return null;
+    // GigaCode stamps the generated settings after startup. Only its extra
+    // top-level numeric marker is incidental. An explicit profile version
+    // and every other field, including nested versions, must still match.
+    let actual;
+    try { actual = JSON.parse(raw); } catch { return data; }
+    if (!Number.isSafeInteger(actual?.$version) || actual.$version < 0) return data;
+    const expected = JSON.parse(data);
+    if (Object.hasOwn(expected, '$version')) return data;
+    delete actual.$version;
+    return isDeepStrictEqual(actual, expected) ? null : data;
+  }
+
   const base = {
     id,
     defaults,
@@ -1175,10 +1292,10 @@ function geminiFamily(id, defaults, resolve) {
     },
     envKeys: (ctx) => [ctx.agentCfg.settingsEnv || defaults.settingsEnv].filter(Boolean),
     prepare(ctx) {
-      const data = JSON.stringify(sessionSettings(ctx), null, 2);
-      if (atomicContentChanged(ctx.settingsPath, data)) writeAtomic(ctx.settingsPath, data);
+      const data = settingsToWrite(ctx);
+      if (data !== null) writeAtomic(ctx.settingsPath, data);
     },
-    settingsChanged: (ctx) => atomicContentChanged(ctx.settingsPath, JSON.stringify(sessionSettings(ctx), null, 2)),
+    settingsChanged: ctx => settingsToWrite(ctx) !== null,
     mcpRevision(ctx) {
       const { mcp, mcpServers: { harness, ...run } } = sessionSettings(ctx);
       const user = readSettings(ctx.agentCfg.userSettingsPath || userSettingsFile());
@@ -1261,22 +1378,28 @@ function expandCommandBody(name, file, contents, args, prompt) {
   return { name, file, text: text.replace(/^\s+|\s+$/gu, '') };
 }
 
-export function selectedSkillPrompt(selected, session) {
+export const SKILL_PROMPT_BYTES = 8192;
+export function selectedSkillPrompt(selected, session, events) {
   if (!selected.length) return '';
-  let room = 8192;
+  let room = SKILL_PROMPT_BYTES;
   const parts = ['[harness] Навыки выбраны пользователем. Применяй их к поручению в пределах прав, правил делегирования и проверок. Загрузка не подтверждает выполнение.'];
   for (const { name, native, procedure, material } of selected) {
+    const trace = { name, source: 'selection', state: 'procedure' };
+    events?.push(trace);
     if (procedure) {
       parts.push(`$${name}: используй inspect_context(include_procedures:true) и workflow_procedure. Соблюдай подтверждения для выбранного изменения.`);
       continue;
     }
     const bytes = Buffer.byteLength(material.text);
     if (native && session.providerTools?.skill) {
+      trace.state = 'native';
       parts.push(`$${name}: вызови skill с аргументами ${JSON.stringify(material.invocation.args)}.`);
     } else if (bytes <= room) {
+      trace.state = 'inline';
       room -= bytes;
       parts.push(`$${name} · инструкция\n${material.text}`);
     } else {
+      trace.state = 'reference';
       parts.push(`$${name}: прочитай инструкцию по доступному пути ${JSON.stringify(material.file)}. Если доступ закрыт, сообщи об этом.`);
     }
   }
@@ -1321,6 +1444,19 @@ function gigacodeFollowup(method, params) {
 const FULL_TASK_HINT = 'GIGACODE_FULL_TASK_HINT';
 const GIGA_SETTINGS_ENV = 'GIGACODE_SYSTEM_SETTINGS_PATH';
 
+// Only the provider's specific "404 Model not found" reply, not arbitrary
+// errors, tool results, echoed prompts or a generic HTTP 404.
+function gigaModelNotFound(failure) {
+  if (!failure || ![-32603, 404].includes(failure.code) ||
+      failure.httpStatus != null && failure.httpStatus !== 404) return false;
+  const message = String(failure.message ?? '').trim();
+  const details = String(failure.details ?? '').trim();
+  if (details && !/^Internal error:?$/i.test(message)) return false;
+  const reason = details || message.replace(/^Internal error:\s*/i, '');
+  return /^(?:HTTP\s+)?404[ :]+Model not found[.!]?$/i.test(reason) ||
+    (failure.httpStatus === 404 || failure.code === 404) && /^Model not found[.!]?$/i.test(reason);
+}
+
 const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
     acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
@@ -1346,7 +1482,8 @@ const gigacodeLauncher = () => {
     commandsHome: '.gigacode',
   }, (cfg) => resolveGigacode(cfg));
   // a family launcher already has env/envKeys of its own: these replace them
-  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup,
+  const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpCompression: gigaCompression,
+    acpModelNotFound: gigaModelNotFound,
     acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
   const mcpRevision = base.mcpRevision;
   own.mcpRevision = (ctx) => JSON.stringify([mcpRevision(ctx), !!ctx.nativeHookScope]);

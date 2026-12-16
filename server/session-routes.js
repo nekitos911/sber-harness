@@ -1,6 +1,6 @@
 import { redactHistory } from './acp-recovery.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
-import { transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
+import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { exactTaskIntent, hasTaskLink } from './task-intent.js';
@@ -101,7 +101,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (root) {
         const scope = workScope(body);
         const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy']), ignoreImplicitTask, userRequest: true }, scope, null, { manualSend })).session;
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy', 'includeDirs']), ignoreImplicitTask, userRequest: true }, scope, null, { manualSend })).session;
       }
     }
     const s = await sessions.create({ ...opts, deferSetup: true, manualSend,
@@ -110,6 +110,15 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return s;
   });
   route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.view(sessions.patch(params.id, body)));
+  route('POST', '/api/sessions/:id/chat-management', ({ params, body }) =>
+    orch.decideChatManagement(sessions.get(params.id), check(body, { proposalId: 'string', decision: 'string', sessionIds: 'array?' })));
+  route('PUT', '/api/sessions/:id/output-folder', ({ params, body }) =>
+    orch.decideOutputFolder(sessions.get(params.id), check(body, { decision: 'string', path: 'string?', proposalId: 'string?', expectedId: 'string?' })));
+  route('GET', '/api/sessions/:id/plan-actions', ({ params }) => orch.planActions.projection(sessions.get(params.id)));
+  route('POST', '/api/sessions/:id/plan-actions', ({ params, body }) =>
+    orch.planActions.decide(sessions.get(params.id), check(body, {
+      action: 'string', planId: 'string', revision: 'number', turn: 'number', nodeIds: 'array?',
+    })));
   route('DELETE', '/api/sessions/:id', ({ params, query }) => {
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
     return sessions.remove(params.id, { force: query.force === '1' });
@@ -138,6 +147,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
           !s?.archived && s?.bgShells?.includes(m.id) === true;
         if (tool.bgShell.canStop !== canStop) tool = { ...tool, bgShell: { ...tool.bgShell, canStop } };
       }
+      if (page && query.preview === '1') tool = previewCompletedTool(tool);
       if (typeof tool.output === 'string' && tool.output.length > OUTPUT_MAX) tool = { ...tool, output: tool.output.slice(0, OUTPUT_MAX), outputTruncated: true };
       return tool === m.tool ? m : { ...m, tool };
     };
@@ -152,6 +162,10 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   route('GET', '/api/sessions/:id/messages/:mid/output', ({ params }) => {
     const m = sessions.messages(params.id)[sessions.messageIndex(params.id, params.mid)] || fail(404, `сообщение ${params.mid} не найдено`);
     return { output: m.tool?.output ?? null };
+  });
+  route('GET', '/api/sessions/:id/messages/:mid/input', ({ params }) => {
+    const m = sessions.messages(params.id)[sessions.messageIndex(params.id, params.mid)] || fail(404, 'Сообщение не найдено');
+    return { input: m.tool?.input ?? null };
   });
   // `cut: true` is an explicit interruption. An ordinary correction can use an observed Harness tool response.
   route('POST', '/api/sessions/:id/messages', async ({ params, body }) => {

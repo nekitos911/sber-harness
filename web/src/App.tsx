@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { HomeView } from './views/HomeView'
+import { HomeView, SetupScreen } from './views/HomeView'
 import { useCompact, useRail } from './lib/useMedia'
 import { RotateCw, WifiOff } from 'lucide-react'
 import { desktopPanel, canNavigate, getState, navigate, setState, tabDomId, tabKey, useStore, wtKey, type Screen, type Tab } from './store'
@@ -17,12 +17,8 @@ import { CommandPalette } from './components/CommandPalette'
 import { TooltipLayer } from './components/ui'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { FindBar } from './components/chat/FindBar'
-import { SetupView } from './views/SetupView'
 import { TabVisible } from './lib/live'
 import { ChatView } from './views/ChatView'
-import { DiffView, RecordedDiffView } from './views/DiffView'
-import { HistoryView } from './views/HistoryView'
-import { WorktreeHome } from './views/WorktreeHome'
 import { useGitWatch } from './lib/git'
 import { useUnreadTitle } from './lib/notify'
 import { modKey } from './lib/keys'
@@ -31,6 +27,10 @@ import { modKey } from './lib/keys'
 const MUTATING = '.btn-primary, .composer-send, [data-mutates]'
 
 // Load secondary screens only when opened. Shared modules stay in the application shell.
+const WorktreeHome = lazy(() => import('./views/WorktreeHome').then(m => ({ default: m.WorktreeHome })))
+const DiffView = lazy(() => import('./views/DiffView').then(m => ({ default: m.DiffView })))
+const RecordedDiffView = lazy(() => import('./views/DiffView').then(m => ({ default: m.RecordedDiffView })))
+const HistoryView = lazy(() => import('./views/HistoryView').then(m => ({ default: m.HistoryView })))
 const AgentsView = lazy(() => import('./views/AgentsView').then(m => ({ default: m.AgentsView })))
 const InboxView = lazy(() => import('./views/InboxView').then(m => ({ default: m.InboxView })))
 const PrsView = lazy(() => import('./views/PrsView').then(m => ({ default: m.PrsView })))
@@ -175,7 +175,7 @@ export function App() {
           }))}
           {view.kind === 'wt' && !showsTab && (
             <section className="tabpanel" key={`home:${here}`}>
-              <ErrorBoundary area="рабочее дерево"><WorktreeHome cwd={view.cwd} /></ErrorBoundary>
+              <ErrorBoundary area="рабочее дерево"><Suspense fallback={<Loading />}><WorktreeHome cwd={view.cwd} /></Suspense></ErrorBoundary>
             </section>
           )}
         </div>
@@ -200,7 +200,7 @@ function ScreenContent({ screen }: { screen: Screen }) {
     case 'prs': return <Suspense fallback={<Loading />}><PrsView /></Suspense>
     case 'inbox': return <Suspense fallback={<Loading />}><InboxView /></Suspense>
     case 'settings': return <Suspense fallback={<Loading label="Настройки…" />}><SettingsView /></Suspense>
-    case 'setup': return <div className="home-view"><div className="home-col"><SetupView /></div></div>
+    case 'setup': return <SetupScreen />
   }
 }
 
@@ -234,9 +234,9 @@ function TabContent({ tab, active, owner }: TabProps) {
   switch (tab.kind) {
     case 'session': return <SessionTab id={tab.id} active={active} />
     case 'file': return <Suspense fallback={<Loading />}><FileView cwd={tab.cwd} path={tab.path} active={active} /></Suspense>
-    case 'diff': return <DiffView cwd={tab.cwd} path={tab.path} rev={tab.rev} />
-    case 'recorded-diff': return <RecordedDiffView tab={tab} active={active} />
-    case 'history': return <HistoryView tab={tab} owner={owner} />
+    case 'diff': return <Suspense fallback={<Loading />}><DiffView cwd={tab.cwd} path={tab.path} rev={tab.rev} /></Suspense>
+    case 'recorded-diff': return <Suspense fallback={<Loading />}><RecordedDiffView tab={tab} active={active} /></Suspense>
+    case 'history': return <Suspense fallback={<Loading />}><HistoryView tab={tab} owner={owner} /></Suspense>
   }
 }
 
@@ -275,7 +275,7 @@ function AuthExpired() {
   }, [expired])
   if (!expired) return null
   return (
-    <dialog ref={dialog} className="auth-card" role="alertdialog" aria-labelledby="auth-title" aria-describedby="auth-text"
+    <dialog ref={dialog} className="auth-card" closedby="none" role="alertdialog" aria-labelledby="auth-title" aria-describedby="auth-text"
       onCancel={e => e.preventDefault()}>
       <h2 id="auth-title">Сервер перезапущен</h2>
       <p id="auth-text">

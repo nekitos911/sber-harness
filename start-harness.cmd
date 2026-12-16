@@ -10,7 +10,7 @@ if /i "%~1"=="--run" goto :run
 if not "%~1"=="" goto :console
 rem relaunch hidden: the console a double-click opened goes away, and the app keeps running without one
 call "scripts\start-hidden.cmd"
-exit /b 0
+exit /b %errorlevel%
 
 :run
 rem the console here is the hidden one the relaunch gave us: nobody reads it, so everything goes to the log - the

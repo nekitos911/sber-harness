@@ -28,7 +28,7 @@
 
 .ctx-usage { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; }
 .ctx-anchor .ctx-ring:is([data-level="low"], [data-level="nominal"]) .ctx-fill { stroke: var(--ink-2); }
-.ctx-anchor .ctx-ring[data-level="unknown"]:not([data-compressed]) .ctx-track { stroke-dasharray: 2 2; }
+.ctx-anchor .ctx-ring[data-level="unknown"] .ctx-track { stroke-dasharray: 2 2; }
 /* Rounded ends would turn a tiny fraction after compression into a much larger dot. */
 .ctx-anchor .ctx-ring[data-compressed] .ctx-fill { stroke-linecap: butt; transition: none; }
 :is(.ctx-pop, .ctx-preview) .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }

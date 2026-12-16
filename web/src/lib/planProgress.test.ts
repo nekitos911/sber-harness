@@ -5,6 +5,15 @@ import type { Session, SessionPlan } from '../types'
 
 const node = (state: SessionPlan['nodes'][number]['state'], extra: Partial<SessionPlan['nodes'][number]> = {}) => ({ id: 'api', goal: 'API', state, ...extra })
 const plan = (...nodes: SessionPlan['nodes']) => ({ id: 'p', revision: 1, nodes })
+test('an accepted audit can report a failed check without blocking its dependants', () => {
+  const audit = node('accepted', { mcpRequirements: [
+    { server: 'fixture', tool: 'verify', state: 'reported', verdict: 'failed' },
+  ] })
+  assert.equal(nodeStatus(audit), 'отчёт принят · проверка не пройдена')
+  assert.equal(nodeFacts(audit).group, 'accepted')
+  assert.equal(planCounts(plan(audit)).accepted, 1)
+})
+
 test('pending work has no implied slot, process or accepted result', () => {
   assert.equal(nodeStatus(node('pending')), 'ожидает запуска')
   assert.equal(nodeStatus(node('pending', { waitReason: 'slot' })), 'ожидает слота')
@@ -26,6 +35,15 @@ test('idle coordinator waits for its own unsettled work; user input and a settle
   assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('blocked'))}), 'План требует внимания')
   assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('accepted'))}), 'План выполнен')
   assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('verifying'))}), 'Ожидает проверки результатов')
+})
+
+test('a pending MCP requirement shows the connection and why it is unavailable before the first worker starts', () => {
+  const pending = node('pending', { waitReason: 'required_mcp',
+    mcpRequirements: [{ server: 'fixture', tool: 'verify', state: 'denied', permissionReason: 'globally_disabled' }] })
+  assert.match(nodeStatus(pending), /fixture.*отключён/)
+  assert.equal(coordinatorPlanStatus({ status: 'idle', orchestrationPlan: plan(pending) }), 'План ожидает обязательного MCP')
+  assert.equal(coordinatorPlanStatus({ status: 'running', orchestrationPlan: plan(pending) }), '')
+  assert.equal(coordinatorPlanStatus({ status: 'idle', orchestrationPlan: plan(pending, node('running')) }), 'Ожидает исполнителей')
 })
 
 test('only observed workers of running nodes in this plan contribute to the live count', () => {

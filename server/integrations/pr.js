@@ -291,6 +291,51 @@ function identifies(p, target) {
   return !link || (`${link[1]}/${link[2]}`.toLowerCase() === repoKey(target) && Number(link[3]) === target.index);
 }
 
+const validRef = v => typeof v === 'string' && v.length > 0 && v === v.trim();
+const requestKey = (cfg, project, repository, head, base) =>
+  JSON.stringify([cfg?.server ?? 'sourcecontrol', repoKey({ project, repository }), head, base]);
+
+// Match only observed results. A model's summary or a successful push cannot
+// establish that the PR exists. This check never sends a request.
+export function pullRequestKeys(tool, cfg) {
+  const prefix = `mcp__${cfg?.server ?? 'sourcecontrol'}__`;
+  const create = tool.name === prefix + 'git_create_pull_request';
+  if ((!create && tool.name !== prefix + 'git_list_pull_requests') ||
+      tool.mcpIdentityConflict || tool.mcpCall && tool.mcpCall !== tool.name) return [];
+  const { project, repository, head, base } = tool.input ?? {};
+  if (!validRef(project) || !validRef(repository) || /[:\\/]/.test(project + repository)) return [];
+  if (create && (!validRef(head) || !validRef(base) || head === base || /:/.test(head + base))) return [];
+  if (tool.status === 'error') return create ? [requestKey(cfg, project, repository, head, base)] : [];
+  if (tool.status !== 'ok' || (tool.exitCode != null && tool.exitCode !== 0)) return [];
+  try {
+    const raw = typeof tool.output === 'string' ? JSON.parse(tool.output) : tool.output;
+    if (!raw || raw.isError || raw.error) return [];
+    const result = toolResultValue(raw);
+    if (result?.isError || result?.error) return [];
+    if (create && (result?.head?.name !== head || result?.base?.name !== base)) return [];
+    return openPullKeys(cfg, project, repository, create ? [result] : result?.pulls);
+  } catch { return []; }
+}
+
+export function openPullKeys(cfg, project, repository, pulls) {
+  if (!Array.isArray(pulls)) return [];
+  try {
+    const counts = new Map();
+    for (const pr of pulls) {
+      if (pullState(pr) !== 'open' || !identifies(pr, { project, repository, index: pr.index })) continue;
+      const source = pr.head?.name, target = pr.base?.name;
+      if (!validRef(source) || !validRef(target)) continue;
+      const url = new URL(pr.html_url);
+      const link = /\/([^/]+)\/([^/]+)\/(?:pulls|pull-requests)\/(\d+)\/?$/i.exec(url.pathname);
+      if (!['http:', 'https:'].includes(url.protocol) || !link || Number(link[3]) !== pr.index ||
+          (link[1] + '/' + link[2]).toLowerCase() !== repoKey({ project, repository })) continue;
+      const id = requestKey(cfg, project, repository, source, target);
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return [...counts.keys()].filter(id => counts.get(id) === 1);
+  } catch { return []; }
+}
+
 // Keep positively observed terminal states through a stale list or an in-flight branch refresh.
 const confirmed = new WeakMap();
 const changedAt = (p) => Date.parse(p?.updated_at) || 0;

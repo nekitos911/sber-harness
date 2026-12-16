@@ -27,6 +27,20 @@ test('события истории и очереди не дублируют п
   assert.equal(alreadyRecorded(entry, [{ text: entry.text }] as Message[]), false)
 })
 
+test('обычная отправка в завершённом чате остаётся в ленте от принятия до записи в историю', () => {
+  const sent = { ...first, deliveryMode: 'steer' as const }
+  const idle = { ...session, turnCount: 6, queue: [sent, second] }
+  assert.equal(queueLocation(idle, sent), 'chat')
+  assert.equal(queueLocation({ ...idle, turnClosing: true }, sent), 'chat')
+  assert.equal(queueLocation({ ...idle, executionQueued: true }, sent), 'chat')
+  assert.equal(queueLocation(idle, { ...second, deliveryMode: 'steer' }), 'queue')
+  assert.equal(queueLocation(idle, first), 'queue')
+  assert.equal(queueLocation(idle, sent, true), 'queue')
+  assert.equal(queueLocation({ ...idle, waitingFor: 'permission' }, sent), 'queue')
+  assert.equal(queueLocation({ ...idle, startBlocked: 'reconciliation' }, sent), 'queue')
+  assert.ok(alreadyRecorded(sent, [{ clientMessageId: sent.clientMessageId }] as Message[]))
+})
+
 test('адресный ответ виден в карточке, живое уточнение в переписке, отложенное сообщение в очереди', () => {
   const current = { ...session, status: 'running' as const, turnCount: 7 }
   const steer = { ...first, inBandTurn: 7 }

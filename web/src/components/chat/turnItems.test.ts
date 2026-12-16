@@ -52,6 +52,19 @@ test('auto permissions do not split adjacent calls, hide errors or repeat their 
 })
 
 const request: Message = { id: 'cmd', kind: 'user', from: 'user', text: '/compress', at: 1, turn: 3, sessionId: 'demo', tool: null }
+
+test('a linked clarification continues the same file summary, a new request starts a new one', () => {
+  const change = (turn: number) => ({ ...request, kind: 'tool' as const, turn, id: 't' + turn, from: null,
+    tool: { id: 'e' + turn, name: 'write_file', input: { file_path: 'test.txt' }, output: 'ok', status: 'ok' as const } })
+  const first = { ...request, turn: 1, text: 'Собери отчёты' }
+  const list = [first, change(1), { ...first, kind: 'question' as const, id: 'q' },
+    { ...first, id: 'answer', turn: 2, answerTo: 'q' }, change(2),
+    { ...first, id: 'new', text: 'Другое задание', turn: 3 }, change(3)]
+  const summaries = (mode: 'normal' | 'diagnostic') => buildItems(list, null, null, 0, undefined, undefined, mode)
+    .filter(it => it.kind === 'files').map(it => it.msgs.map(m => m.id))
+  assert.deepEqual(summaries('normal'), [['t1', 't2'], ['t3']])
+  assert.deepEqual(summaries('diagnostic'), [['t1'], ['t2'], ['t3']])
+})
 const output: Message = { ...request, id: 'result', kind: 'assistant', from: null, text: 'Compressing context...Context compressed (~64224 -> ~207).' }
 
 const auto = { ...output, id: 'auto', text: 'IMPORTANT: This conversation approached the input token limit for Example-1. A compressed context will be sent for future messages (compressed from: 45000 to 12000 tokens).' }

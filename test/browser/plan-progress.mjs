@@ -176,11 +176,22 @@ try {
   assert.match((await read()).text, /Сохранить управление/);
   assert.doesNotMatch((await read()).text, /secret/);
 
+  // A later step can start before an earlier check. Pending is neither skipped nor completed.
+  const reordered = structuredClone(steps);
+  reordered[1].status = 'pending';
+  reordered[2].status = 'in_progress';
+  await publish(reordered);
+  await waitFor(async () => (await read()).current === steps[2].text, { what: 'working on a later step' });
+  assert.match((await read()).title, /Готово 1 из 4/);
+  assert.deepEqual(await evaluate(() => Array.from(
+    document.querySelectorAll('.plan-native .plan-native-row[data-state=pending]'),
+    el => el.querySelector('.plan-native-state')?.textContent ?? null)), ['Ожидает', null]);
+
   const changed = structuredClone(initial);
   changed.steps[1].status = 'completed';
   changed.steps[2].status = 'in_progress';
   await publish(changed.steps);
-  await waitFor(async () => (await read()).current === steps[2].text, { what: 'status-only ACP update in the same turn' });
+  await waitFor(async () => /Готово 2 из 4/.test((await read()).title), { what: 'status-only ACP update in the same turn' });
   const next = await read();
   assert.equal(next.current, steps[2].text);
   assert.match(next.title, /Готово 2 из 4/);

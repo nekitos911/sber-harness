@@ -67,7 +67,7 @@ export function estimateChatContext(messages: readonly Message[], sessionId: str
       const { input, output } = messageSize(msg)
       add('Вызовы инструментов', input, msg.tool.name)
       add('Результаты инструментов', output, msg.tool.name)
-      if (msg.tool.outputTruncated) truncated = true
+      if (msg.tool.outputTruncated || msg.tool.inputDeferred) truncated = true
     }
   }
   const rows: ContextRow[] = []

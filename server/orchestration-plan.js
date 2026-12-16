@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { planMcp } from './required-mcp.js';
+import { planMcp, satisfiesMcp } from './required-mcp.js';
 import { overlaps, portableKey } from './write-scope.js';
 
 const ACTIVE = new Set(['dispatching', 'running', 'verifying']);
 const OWNS_ATTEMPT = new Set([...ACTIVE, 'recovering']);
 const BLOCKED = new Set(['failed', 'blocked', 'cancelled']);
+const DEPENDENCY_BLOCKED = 'Не принята зависимость';
 const terminal = new Set(['accepted', ...BLOCKED]);
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+
+// Only pre-dispatch validation may issue a definite not-executed receipt.
+// Keep the explanation independent of paths and untrusted job descriptions.
+export function rejectPlan(status, message, hint) {
+  throw Object.assign(new Error(message), { status, details: {
+    code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction', hint,
+  } });
+}
 
 // A responsibility within the plan is independent of the provider profile and the permission role.
 export const TEAM_ROLES = {
@@ -42,6 +51,32 @@ function planPaths(value, field, node) {
   return [...value].sort();
 }
 
+// Only an explicit request can derive a new scope. The caller passes the
+// result through the same admission checks as a hand-written workScope.
+export function scopeFromNodes(nodes) {
+  const areas = new Map();
+  for (const n of nodes) {
+    if (n.kind || n.access === 'write' && !n.writePaths?.length) rejectPlan(409,
+      'Не хватает точных путей для автоматического workScope',
+      'Укажи writePaths каждого пишущего узла. Для интеграции передай workScope явно.');
+    const row = areas.get(n.workspaceId) ?? { workspaceId: n.workspaceId, access: n.access, criteria: [],
+      reason: 'Границы по критериям и файлам назначенных узлов' };
+    row.criteria = [...new Set([...row.criteria, ...n.acceptance])];
+    if (n.access === 'write') {
+      row.access = 'write';
+      row.writePaths = [...new Set([...(row.writePaths ?? []), ...n.writePaths, ...(n.checkpointPaths ?? [])])];
+    }
+    areas.set(n.workspaceId, row);
+  }
+  for (const row of areas.values()) {
+    if (row.access !== 'write') continue;
+    const written = new Set(nodes.filter(n => n.workspaceId === row.workspaceId && n.access === 'write').flatMap(n => n.acceptance));
+    const review = row.criteria.filter(text => !written.has(text));
+    if (review.length) row.readCriteria = review;
+  }
+  return [...areas.values()];
+}
+
 // Scope belongs to the assignment. A profile or teamRole never grants access.
 export function prepareWorkScope(input, workspaceIds, criteria, previous) {
   if (!Array.isArray(input) || !input.length || input.length > 50) fail(400, 'Нужны границы работы по проектам в workScope');
@@ -49,7 +84,8 @@ export function prepareWorkScope(input, workspaceIds, criteria, previous) {
   const required = new Set(criteria);
   const scope = input.map(row => {
     if (!row || !pending.delete(row.workspaceId) || !['read', 'write'].includes(row.access)) {
-      fail(409, 'Укажите каждый допущенный workspaceId в workScope один раз');
+      rejectPlan(409, 'Укажите каждый допущенный workspaceId в workScope один раз',
+        'Включи в одну строку проекта критерии всех его узлов и точные пути записи. Сверь ID по workspace_list.');
     }
     if (typeof row.reason !== 'string' || !row.reason.trim() || row.reason.length > 1000 ||
         !Array.isArray(row.criteria) || !row.criteria.length || row.criteria.length > 120 ||
@@ -61,10 +97,19 @@ export function prepareWorkScope(input, workspaceIds, criteria, previous) {
     const values = [...new Set(row.criteria.map(text => text.trim()))].sort();
     if (criteria && values.some(text => !required.has(text))) fail(409, 'Критерий workScope не подтверждён подготовкой задачи');
     const prior = previous?.find(item => item.workspaceId === row.workspaceId);
+    const readers = row.readCriteria ?? prior?.readCriteria ?? [];
+    if (!Array.isArray(readers) || readers.length && (row.access !== 'write' || readers.some(text => !values.includes(text)))) {
+      fail(409, 'Критерии чтения должны входить в общие критерии проекта.');
+    }
+    const readCriteria = [...new Set(readers)].sort();
+    if (readCriteria.length === values.length ||
+        prior && JSON.stringify(readCriteria) !== JSON.stringify(prior.readCriteria ?? [])) {
+      fail(409, 'Нельзя заменить проверку результата поручением на запись или изменить тип принятого критерия.');
+    }
     if (previous && (!prior || prior.access !== row.access || writePaths?.some(file => !prior.writePaths.includes(file)) ||
         values.some(text => !prior.criteria.includes(text)))) fail(409, 'Нельзя расширить зафиксированные границы задания');
     return { workspaceId: row.workspaceId, access: row.access, reason: row.reason.trim(), criteria: values,
-      ...(writePaths && { writePaths }) };
+      ...(writePaths && { writePaths }), ...(readCriteria.length && { readCriteria }) };
   });
   if (pending.size || [...required].some(text => !scope.some(row => row.criteria.includes(text)))) {
     fail(409, 'В workScope пропущен проект или обязательный критерий задачи');
@@ -76,17 +121,20 @@ export function checkWorkScope(scope, nodes) {
   if (!scope) return;
   for (const node of nodes) {
     const area = scope.find(item => item.workspaceId === node.workspaceId);
-    if (!area || node.access === 'write' && area.access !== 'write') fail(403, 'Запись вне порученной области проекта');
+    if (!area || node.access === 'write' && area.access !== 'write') rejectPlan(403, 'Запись вне порученной области проекта',
+      'Сверь workspaceId и access каждого узла с его строкой workScope. Сохрани разрешённую область работы.');
     // Integration merges only the checked inputs of this same workspace.
     if (node.access === 'write' && (!node.kind || node.writePaths) && (!node.writePaths?.length ||
         [...node.writePaths, ...(node.checkpointPaths ?? [])].some(file => !area.writePaths.includes(file)))) {
-      fail(403, 'Узел выходит за границы workScope.writePaths');
+      rejectPlan(403, !node.writePaths?.length ? 'В узле записи отсутствует writePaths' : 'Узел выходит за границы workScope.writePaths',
+        'Укажи в nodes[].writePaths точные относительные файлы из workScope.writePaths этого проекта. Проверь также checkpointPaths. Права роли менять не нужно.');
     }
-    if (node.acceptance.some(text => !area.criteria.includes(text))) fail(409, 'Критерий узла вне назначенной области');
+    if (node.acceptance.some(text => !area.criteria.includes(text))) rejectPlan(409, 'Критерий узла вне назначенной области',
+      'Сохрани точные формулировки acceptance в criteria строки workScope для того же workspaceId.');
   }
   for (const area of scope) {
     if (area.criteria.some(text => !nodes.some(node => !node.kind && node.workspaceId === area.workspaceId &&
-        node.access === area.access && node.acceptance.includes(text)))) {
+        node.access === (area.readCriteria?.includes(text) ? 'read' : area.access) && node.acceptance.includes(text)))) {
       fail(409, 'В плане отсутствует назначенный критерий или тип доступа для ' + area.workspaceId);
     }
   }
@@ -105,7 +153,8 @@ export function validatePlan(nodes, workspaceExists, baselines) {
   const cleaned = nodes.map((node) => {
     if (!node || !/^[a-zA-Z0-9_-]{1,48}$/.test(node.id ?? '') || ids.has(node.id)) fail(400, 'Нужен уникальный ID узла');
     if (typeof node.goal !== 'string' || !node.goal.trim() || node.goal.length > 12000) fail(400, `Нет задания для ${node.id}`);
-    if (typeof node.workspaceId !== 'string' || !workspaceExists(node.workspaceId)) fail(400, `Неизвестный workspace для ${node.id}`);
+    if (typeof node.workspaceId !== 'string' || !workspaceExists(node.workspaceId)) rejectPlan(400, `Неизвестный workspace для ${node.id}`,
+      'Возьми ID проекта из workspace_list. Общая папка не является проектом. Не подставляй чужое дерево для внешних отчётов. Для передачи результата используй зону temp и keep.');
     if (!['read', 'write'].includes(node.access)) fail(400, `Выбери access: read или write для ${node.id}`);
     if (node.teamRole != null && (node.kind || typeof node.teamRole !== 'string' || !Object.hasOwn(TEAM_ROLES, node.teamRole))) {
       fail(400, 'Неизвестная роль исполнителя или служебный шаг интеграции');
@@ -238,11 +287,12 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             waitsChanged = true;
           };
           for (const node of plan.nodes) {
+            if (records[plan.id] !== plan) break;
             if (node.state !== 'pending' || node.clarification) continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
             if (deps.some((dep) => BLOCKED.has(dep.state) && !dep.unknown)) {
               node.state = 'blocked';
-              node.reason = 'Не принята зависимость';
+              node.reason = DEPENDENCY_BLOCKED;
               save(plan);
               wake = true;
               continue;
@@ -263,7 +313,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
               permitted = await canLaunch(node, deps, plan, leases);
             }
             catch (error) {
-              if (plan.nodes.includes(node) && node.state === 'pending') {
+              if (records[plan.id] === plan && plan.nodes.includes(node) && node.state === 'pending') {
                 node.state = 'blocked';
                 node.reason = error.message;
                 save(plan);
@@ -271,7 +321,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
               }
               continue;
             }
-            if (!plan.nodes.includes(node) || node.state !== 'pending' ||
+            if (records[plan.id] !== plan || !plan.nodes.includes(node) || node.state !== 'pending' ||
               !node.dependencies.every((id) => dependency(plan, id)?.state === 'accepted')) continue;
             if (!permitted) { waiting(node, node.mcpRequirements?.some((row) => row.state === 'denied') ? 'required_mcp' : 'admission'); continue; }
             delete node.waitReason;
@@ -301,7 +351,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             }).finally(() => { launches.delete(launching); tick(); });
             launches.add(launching);
           }
-          if (waitsChanged) save(plan);
+          if (waitsChanged && records[plan.id] === plan) save(plan);
         }
         for (const plan of plans()) {
           if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state) && !node.unknown)) {
@@ -339,6 +389,37 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       tick();
       return plan;
     },
+    retry(owner, expectedRevision, ids, canRepeat = () => true, sourceId) {
+      const plan = ownerPlan(owner);
+      if (!plan || plan.revision !== expectedRevision) fail(409, 'План изменился. Обновите plan_status.');
+      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || new Set(ids).size !== ids.length ||
+          !ids.every(id => typeof id === 'string' && id)) fail(400, 'Перечислите ID повторяемых шагов без дублей');
+      const selected = new Set(ids);
+      for (const id of selected) {
+        const node = dependency(plan, id);
+        if (!node || !BLOCKED.has(node.state) || node.unknown || node.recovery || node.clarification ||
+            node.kind || node.integration || !canRepeat(node)) fail(409, 'Шаг недоступен для повтора. Сверьте plan_status и последнюю попытку.');
+      }
+      // Requeue only consumers skipped because of a failed prerequisite.
+      // A stopped attempt is never replayed implicitly.
+      let added;
+      do {
+        added = false;
+        for (const node of plan.nodes) {
+          if (selected.has(node.id) || !node.dependencies.some(id => selected.has(id))) continue;
+          if (node.state === 'blocked' && !node.sessionId && !node.attemptId && !node.unknown && !node.clarification &&
+              node.reason === DEPENDENCY_BLOCKED) {
+            selected.add(node.id);
+            added = true;
+          } else if (node.unknown || node.state === 'accepted' || OWNS_ATTEMPT.has(node.state)) {
+            fail(409, 'Зависимый шаг уже получил результат или выполняется. Сверьте plan_status.');
+          }
+        }
+      } while (added);
+      const definitions = validatePlan(JSON.parse(plan.signature), allowedWorkspace, plan.baselines);
+      checkWorkScope(plan.workScope, definitions);
+      return this.replaceAttempts(plan, definitions, selected, { retry: true, sourceId });
+    },
     revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding, workScope) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
@@ -369,12 +450,19 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       if (plan.nodes.some((node) => affected.has(node.id) && (OWNS_ATTEMPT.has(node.state) || node.unknown))) {
         fail(409, 'Останови затронутые попытки и проверь неизвестные эффекты перед пересмотром');
       }
+      return this.replaceAttempts(plan, nodes, affected, { signature, goalConditions, baselines, outstanding, workScope });
+    },
+    replaceAttempts(plan, nodes, affected, { signature = plan.signature, goalConditions, baselines, outstanding, workScope, retry, sourceId }) {
+      const owner = plan.owner;
       const history = [...(plan.history ?? []), { revision: plan.revision, nodes: plan.nodes.filter((node) => affected.has(node.id)) }].slice(-8);
       const fresh = nodes.map(node => {
         const old = dependency(plan, node.id);
         if (!affected.has(node.id)) return old;
         const sameCard = old?.taskId && old.workspaceId === node.workspaceId && node.access === 'write' && !node.kind;
         const pending = pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node);
+        if (retry && old?.priorFailureCriteria) pending.priorFailureCriteria = old.priorFailureCriteria;
+        if (retry && old?.attemptId) pending.retryOfAttempt = old.attemptId;
+        if (retry && sourceId) pending.retrySource = sourceId;
         if (outstanding?.has(node.id)) pending.priorFailureCriteria = [...outstanding.get(node.id)];
         return pending;
       });
@@ -471,7 +559,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         return dep?.state === 'accepted' && !dep.unknown && !dep.clarification;
       }))) fail(409, 'Не подтверждены обязательные зависимости узла');
       if (meta.outcome === 'accepted' && node.requiredMcp && !node.requiredMcp.every((req) => meta.evidence?.requiredMcp?.some((fact) =>
-        fact.state === 'passed' && fact.observation && fact.attemptId === node.attemptId && fact.server === req.server &&
+        satisfiesMcp(fact) && fact.purpose === req.purpose && fact.observation && fact.attemptId === node.attemptId && fact.server === req.server &&
         fact.tool === req.tool && fact.artifactPath === req.artifactPath && fact.operation === req.operation &&
         JSON.stringify(fact.expect) === JSON.stringify(req.expect)))) fail(409, 'Нет подтверждения requiredMcp этой попытки');
       if (meta.outcome === 'cancelled' && node.recovery?.kind === 'unknown') node.unknown = true;
@@ -501,6 +589,15 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       }
       checkpoint();
       paused = false;
+      tick();
+    },
+    interrupt(meta, kind, reason) {
+      const { plan, node } = this.assert(meta);
+      if (!['running', 'verifying'].includes(node.state)) return;
+      node.recovery = { previous: node.state, kind };
+      node.state = 'recovering';
+      node.reason = reason;
+      save(plan);
       tick();
     },
     resume(meta) {

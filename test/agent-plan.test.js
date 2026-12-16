@@ -3,9 +3,26 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acpEvents } from '../server/acp.js';
-import { markPlanForReview, notePlan } from '../server/agent-plan.js';
+import { asksForDecision, markPlanForReview, notePlan } from '../server/agent-plan.js';
 
 const step = (content, status = 'pending') => ({ content, status });
+
+test('прямую просьбу выбрать действие нельзя считать ожиданием фоновой работы', () => {
+  for (const text of [
+    'Что нужно от тебя — одно из двух:\n1. Скажи «делай» — открою PR.\n2. Переключи проект.',
+    'Готово. Жду вашего подтверждения для публикации.',
+    'Что выбираете — 1 или 2?',
+    'Подтверди, можно ли отправить ветку.',
+    'Жду от тебя решения.',
+    'Please confirm before I push.',
+  ]) assert.equal(asksForDecision(text), true, text);
+  for (const text of [
+    'Жду результата проверки.', 'Жду ответа от API.', 'Подтверждения больше не жду.',
+    'Подтверждение уже получено. Продолжаю.', 'Если хочешь, потом расскажу подробнее.',
+    'Документация:\n> Жду вашего разрешения.\nПродолжаю.',
+    'Пример текста:\n~~~\nСкажи «делай»\n~~~\nПроверяю сборку.',
+  ]) assert.equal(asksForDecision(text), false, text);
+});
 
 test('ACP plan: сохраняются исходные статусы и порядок, закрывшиеся пункты остаются в прогрессе', () => {
   const events = readFileSync(new URL('./fixtures/gigacode.acp-plan.ndjson', import.meta.url), 'utf8')
@@ -157,6 +174,59 @@ test('полный шаг до 2000 символов, напоминание д�
   assert.equal(s.planProgress.steps[4].text, 'В'.repeat(1999) + '…');
   assert.equal(s.planProgress.steps[5].text, texts[5]);
   assert.deepEqual(s.planOpen, [texts[0], texts[1], 'А'.repeat(200), 'П'.repeat(200), 'В'.repeat(200), 'Г'.repeat(199)]);
+});
+
+test('a shrinking checklist continues across verified steps without another user prompt', async t => {
+  const { startTestServer, tmpDir, rmrf, waitFor } = await import('./helpers.js');
+  const cwd = tmpDir('plan-progress-');
+  const command = [process.execPath, fileURLToPath(new URL('./fixtures/agent-plan.mjs', import.meta.url))];
+  const app = await startTestServer({
+    agents: { fixture: { launcher: 'mock', transport: 'acp', approvalMode: 'default', command } },
+    orchestration: { planCheck: true },
+  });
+  t.after(async () => { await app.close(); rmrf(cwd); });
+  const { body: chat } = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, prompt: 'Выполни этапы #progress' });
+  const result = await waitFor(async () => {
+    const s = (await app.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+    return s.turnCount >= 2 && !s.turnClosing && s.status === 'idle' && !s.queued && !s.executionQueued && s;
+  });
+  assert.equal(result.turnCount, 4);
+  assert.deepEqual(result.planOpen, []);
+  assert.equal(result.incompleteTurn, undefined);
+});
+
+for (const stale of [false, true]) test('ACP rechecks the goal once after a question, stale=' + stale, async t => {
+  const { startTestServer, tmpDir, rmrf, waitFor } = await import('./helpers.js');
+  const cwd = tmpDir('plan-recheck-');
+  const command = [process.execPath, fileURLToPath(new URL('./fixtures/agent-plan.mjs', import.meta.url))];
+  const app = await startTestServer({
+    agents: { fixture: { launcher: 'mock', transport: 'acp', approvalMode: 'default', command,
+      env: { MOCK_STALE_PLAN: stale ? 'yes' : '' } } },
+    orchestration: { planCheck: true },
+  });
+  t.after(async () => { await app.close(); rmrf(cwd); });
+  const { body: chat } = await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, prompt: 'Сверь отчёты #question-before-work' });
+  const state = async () => (await app.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+  const messages = async () => (await app.api('GET', '/api/sessions/' + chat.id + '/messages')).body;
+  const q = await waitFor(async () => (await messages()).find(m => m.kind === 'question'));
+  await waitFor(async () => { const s = await state(); return s.status === 'idle' && !s.turnClosing; });
+  const answer = await app.api('POST', '/api/sessions/' + chat.id + '/answer', {
+    questionId: q.id, expectedTurn: 1, answer: 'Рядом с отчётами #after-answer',
+  });
+  assert.equal(answer.status, 200);
+  const final = await waitFor(async () => {
+    const s = await state();
+    return s.turnCount >= 2 && !s.turnClosing && s.status === 'idle' && !s.queued && !s.executionQueued && s;
+  });
+  const log = await messages();
+  assert.ok(log.some(m => m.text.startsWith('Следующий шаг')));
+  assert.equal(final.turnCount, 3);
+  const reminders = log.filter(m => m.kind === 'user' && m.from === 'harness');
+  assert.equal(reminders.length, 1);
+  assert.doesNotMatch(reminders[0].text, /Старый расчёт|Сверить тариф/);
+  assert.equal(!!final.planProgress.needsReview, stale);
+  assert.equal(final.planOpen.length, stale ? 2 : 0);
+  assert.equal(final.incompleteTurn, stale ? 3 : undefined);
 });
 
 test('Runtime: ACP, уточнение с отказом todo_write, успешный поздний ввод и пустой план', async t => {

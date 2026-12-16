@@ -1,5 +1,5 @@
 import { REQUEST_PLACEHOLDER, useComposerSuggest } from '../components/chat/Suggest'
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useTextareaHeight } from '../lib/useTextareaHeight'
 import { RequestStarters } from '../components/RequestStarters'
 import { ArrowUp, Check, ChevronDown, FolderOpen, GitCompareArrows, LoaderCircle, MessageSquare, Wrench } from 'lucide-react'
@@ -21,18 +21,35 @@ import { ProjectNameDialog } from '../components/ProjectIdentity'
 import { listedChat, questionsForMe } from '../lib/pending'
 import { resultLabel } from '../lib/agentsBoard'
 import type { Session, Settings, Task, Workspace } from '../types'
-import { StatusIcon } from '../components/bits'
+import { Loading, StatusIcon } from '../components/bits'
 import { CliGlyph } from '../components/Sidebar'
 import { ComboList, Popover, Select } from '../components/ui'
 import { ModelPicker } from '../components/pickers/ModelPicker'
 import { FolderPicker } from '../components/FolderPicker'
 import { ReworkPopover } from '../components/board/Rework'
-import { SetupView, useSetupNeeded } from './SetupView'
+
+const SetupView = lazy(() => import('./SetupView').then(m => ({ default: m.SetupView })))
+
+export function SetupScreen() {
+  return <div className="home-view"><div className="home-col">
+    <Suspense fallback={<Loading />}><SetupView /></Suspense>
+  </div></div>
+}
+
+/** A prepared demo opens Home. A fresh profile gets setup even when GigaCode is already on PATH. */
+function useSetupNeeded(): boolean | null {
+  const settings = useSettings()
+  const demo = useStore(s => s.demo)
+  const existing = useStore(s => s.sessions.some(x => !x.system && !x.virtual))
+  if (demo || settings?.user?.setupDone) return false
+  if (!settings) return null
+  return !existing
+}
 
 export function HomeView() {
   // a fresh install: the first-run setup stands in for «Главная» until it is done or skipped
   const setup = useSetupNeeded()
-  if (setup) return <div className="home-view"><div className="home-col"><SetupView /></div></div>
+  if (setup) return <SetupScreen />
   return (
     <div className="home-view">
       <div className="home-col">

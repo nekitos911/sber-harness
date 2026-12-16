@@ -45,6 +45,8 @@ test('streamed messages replace previous counts and tool details expose no argum
   assert.doesNotMatch(JSON.stringify(first), /privateFile|secret output/)
   const next = estimateChatContext([calls[0], { ...calls[1], tool: { ...tool, output: 'a'.repeat(80) } }], 's1')
   assert.equal(next.rows[1].tokens, Math.ceil((tool.output.length + 80) / 4))
+  const preview = message('3', { kind: 'tool', tool: { ...tool, input: {}, outputTruncated: false, inputDeferred: true } })
+  assert.equal(estimateChatContext([preview], 's1').truncated, true)
 })
 
 test('a busy profile, queued work and recovery prevent a helper request', () => {

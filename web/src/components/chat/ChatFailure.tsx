@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { CircleAlert, LoaderCircle, RotateCcw } from 'lucide-react'
+import { ChevronRight, CircleAlert, GitPullRequest, LoaderCircle, RotateCcw } from 'lucide-react'
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
@@ -10,6 +10,7 @@ import { hookDiagnostic } from '../../lib/hookDiagnostic'
 import { diagnosticText, errorDiagnostic } from '../../lib/errorDiagnostic'
 import { HookFailureHeading } from './HookFailure'
 import { ErrorDetails } from './ErrorDetails'
+import { compressionDetail } from './contextCompaction'
 
 interface Props {
   session: Session
@@ -35,11 +36,14 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const providerDelay = useCountdown(session.startRetryNotBefore)
   const [log, setLog] = useState<string | null>(null)
   const [loadingLog, setLoadingLog] = useState(false)
+  const [showReview, setShowReview] = useState(false)
   const url = `/sessions/${encodeURIComponent(session.id)}`
   const recovery = session.acpRecovery
   const transferred = session.continuedTo
   const interrupted = session.interrupted
   const unknown = interrupted?.reason === 'unknown_result'
+  const unknownPr = unknown && !session.pushReviewRevision &&
+    /^(?:mcp__[\w.-]+__)?git_create_pull_request(?:\s|$)/i.test(interrupted?.lastActivity ?? '')
   const reconciliation = session.startBlocked === 'reconciliation'
   const checking = session.status === 'running' || session.turnClosing || session.executionQueued
   const inspectionQueued = session.queue?.some(q => q.recoveryReadOnly)
@@ -49,16 +53,18 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const sandbox = session.sandboxBlocked && !recovery && !transferred
   const detail = recovery?.detail && !log?.includes(recovery.detail) ? recovery.detail : null
 
-  const run = async (action: 'revive' | 'cancel-retry' | 'stop' | 'resume' | 'dismiss' | 'confirm') => {
+  const run = async (action: 'revive' | 'cancel-retry' | 'stop' | 'resume' | 'dismiss' | 'confirm' | 'confirm-push') => {
     if (submitting.current) return
     submitting.current = true
     setBusy(true)
     setFeedback('')
     try {
       const expected = action === 'revive' && recovery?.attemptId ? { expectedAttemptId: recovery.attemptId } : retryAt ? { expectedRetryAt: retryAt } : undefined
-      if (action === 'confirm') {
-        if (!reviewed || reviewed !== session.reconciliationRevision) return
-        const current = await api<Session>('POST', '/recovery/confirm', { sessionId: session.id, revision: reviewed, confirmed: true, continueWork: !queued && !session.plan && !session.parentId })
+      if (action === 'confirm' || action === 'confirm-push') {
+        const pushOnly = action === 'confirm-push'
+        if (!reviewed || reviewed !== (pushOnly ? session.pushReviewRevision : session.reconciliationRevision)) return
+        const current = await api<Session>('POST', '/recovery/confirm', { sessionId: session.id, revision: reviewed, confirmed: true,
+          ...(pushOnly ? { pushOnly: true } : { continueWork: !queued && !session.plan && !session.parentId }) })
         setState(s => ({ sessions: upsertSession(s.sessions, current) }))
         setReviewed(undefined)
         toast(current.queued || current.status === 'running' ? 'Работа продолжается в этом чате.' : 'Результат подтверждён.', 'ok')
@@ -129,6 +135,47 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
       </details>
     </section>
   }
+  const checkTurn = (recovery?.state === 'required' && recovery.reason === 'unknown_delivery' || exhausted) &&
+    !recovery.contextTooLarge && !checking && !interrupted
+  if ((checkTurn || unknownPr && !recovery) && !reconciliation && !retryAt && !sandbox && !transferred && !hook) {
+    const detailsId = 'action-check-' + session.id
+    const Icon = checkTurn ? RotateCcw : GitPullRequest
+    return <section className="chat-review-strip" aria-label={checkTurn ? 'Сверка хода' : 'Сверка PR'}>
+      <div className="chat-review-row">
+        <button type="button" className="chat-review-toggle" aria-expanded={showReview}
+          aria-controls={detailsId} onClick={() => setShowReview(!showReview)}>
+          <Icon aria-hidden /><span>{exhausted ? 'Сверка прервалась' : checkTurn ? 'Ход прервался' : 'Нужно сверить PR'}
+            {checkTurn && queued > 0 && ` · в очереди ${queued}`}</span><ChevronRight aria-hidden />
+        </button>
+        {checkTurn
+          ? <Button size="sm" variant="ghost" busy={busy} onClick={() => void run('revive')}
+            tip="Проверить выполненные действия без повторной отправки задания">{exhausted ? 'Повторить сверку' : 'Сверить ход'}</Button>
+          : <Button size="sm" variant="ghost" onClick={() => openScreen('prs')}>Список PR</Button>}
+      </div>
+      <div className="chat-review-details" id={detailsId} hidden={!showReview}>
+        {checkTurn ? <>
+          <p>{exhausted ? 'История сохранена. Проверьте изменения в Git и результат внешней операции. Затем можно повторить только сверку.'
+            : 'GigaCode не подтвердил завершение хода. Агент сверит рабочую папку в новой сессии, не повторяя исходное задание.'}</p>
+          {session.openQuestionCount ? <p>Ответить на вопрос можно после сверки.</p> : null}
+          {queued > 0 && <p>Сохранено сообщений в очереди: {queued}.</p>}
+        </> : <p>PR мог открыться. Проверьте репозиторий и обе ветки, прежде чем отправлять запрос ещё раз.</p>}
+        {interrupted?.lastActivity && <div className="recovery-last">{diagnosticText(interrupted.lastActivity)}</div>}
+        {detail && <div className="recovery-last">{diagnosticText(detail)}</div>}
+        <div className="row">
+          {checkTurn
+            ? <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
+            : <Button size="sm" busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
+              onClick={() => void run('resume')}>Сверить через агента</Button>}
+          {exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
+          <Button size="sm" variant="ghost" busy={loadingLog} onClick={() => void loadLog()}>
+            {log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}
+          </Button>
+        </div>
+        {log && <pre tabIndex={0}>{diagnosticText(log)}</pre>}
+      </div>
+      {feedback && <span role="status">{feedback}</span>}
+    </section>
+  }
   let title = retryAt ? session.startRetryReason === 'settings_busy' ? 'Временная блокировка настроек' : 'Ожидается повтор запуска' : session.revive?.gaveUp ? 'Попытки запуска исчерпаны' : 'Ход прервался'
   const attempt = session.startRetryCount !== undefined && session.startRetryLimit
     ? `${session.startRetryCount + 1}/${session.startRetryLimit}` : null
@@ -141,6 +188,10 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
     title = question ? 'Чат прервался на вопросе' : unknown ? 'Результат действия неизвестен' : 'Работа прервалась'
     description = unknown ? 'Агент восстановит контекст. Если результат операции неизвестен, он попросит подтверждение перед продолжением.'
       : queued ? `Сохранено сообщений в очереди: ${queued}.` : 'История сохранена.'
+    if (unknown && session.pushReviewRevision) {
+      title = 'Повторный push завершился с кодом 0'
+      description = 'Сверьте коммит на сервере. Подтверждение закроет предупреждение без запуска агента и повторной отправки.'
+    }
   }
   if (reconciliation && !recovery) {
     if (checking) {
@@ -156,11 +207,18 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
     }
   }
   if (recovery) {
-    title = working ? 'Восстанавливаем чат' : exhausted ? 'Не удалось восстановить чат' : 'Сессия GigaCode прервалась'
+    const unconfirmed = recovery.reason === 'unknown_delivery'
+    const compression = session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
+      ? compressionDetail(session.lastCompression) : null
+    title = working ? 'Восстанавливаем чат' : exhausted ? 'Не удалось восстановить чат'
+      : recovery.contextTooLarge ? 'GigaCode не смог сжать историю чата'
+        : unconfirmed ? 'GigaCode не подтвердил завершение хода' : 'Сессия GigaCode прервалась'
     const history = queued > 0 ? `История сохранена. Сообщений в очереди: ${queued}.` : 'История чата сохранена.'
     description = working ? 'Агент проверяет рабочую папку в новой сессии.'
       : exhausted ? `${history} Проверьте файлы в Git и результат внешней операции. Затем повторите восстановление.`
-        : `${history} GigaCode откроет новую сессию в этом же чате и проверит, что уже сделано.`
+        : recovery.contextTooLarge ? `${history} Контекст превысил лимит модели. ${compression ? compression + '. ' : ''}Восстановите сессию в этом же чате. Агент получит краткую сводку и сверит результаты без повторного запуска задания.`
+          : unconfirmed ? `${history} Часть действий могла выполниться. При восстановлении агент сначала сверит результаты в этом чате без повторного запуска задания.`
+            : `${history} GigaCode откроет новую сессию в этом же чате и проверит, что уже сделано.`
   }
   if (transferred) {
     title = 'Работа перенесена'
@@ -219,8 +277,14 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
                   <Button busy={busy} onClick={() => void run('cancel-retry')}>Отменить повтор</Button>
                 </>
                 : interrupted && (!reconciliation || unknown) ? <>
-                  <Button variant="primary" busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
-                    onClick={() => void run('resume')}>Продолжить работу</Button>
+                  {unknown && session.pushReviewRevision && <>
+                    <label><input type="checkbox" checked={reviewed === session.pushReviewRevision}
+                      onChange={e => setReviewed(e.target.checked ? session.pushReviewRevision : undefined)} /> Я сверил коммит на сервере</label>
+                    <Button variant="primary" busy={busy} disabled={reviewed !== session.pushReviewRevision}
+                      onClick={() => void run('confirm-push')}>Подтвердить без запуска</Button>
+                  </>}
+                  <Button variant={session.pushReviewRevision ? 'ghost' : 'primary'} busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
+                    onClick={() => void run('resume')}>{session.pushReviewRevision ? 'Сверить через агента' : 'Продолжить работу'}</Button>
                   {!unknown && <Button disabled={busy} onClick={() => void run('dismiss')}>Скрыть уведомление</Button>}
                 </> : reconciliation ? <>
                   <Button onClick={() => showPanel('changes')}>Открыть изменения Git</Button>

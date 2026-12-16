@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createAcp } from '../server/acp.js';
 import { rootShellAllowed, sessionSettings } from '../server/launchers.js';
-import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const peer = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
 const shell = 'run_shell_command';
@@ -67,7 +67,7 @@ test('warm ACP uses the current root grant, exact builtin identity and one-time 
   const toolCall = { toolCallId: pending.toolCallId, _meta: { toolName: shell }, rawInput: { command: 'echo fixture' } };
   const options = [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }];
   const valid = { updates: [pending], toolCall, options };
-  let pid;
+  let pid, lastEvents;
   async function run(calls, rootShell, live) {
     const events = [];
     const result = await acp.turn({ sid: 'root', agent: 'fixture', launcher: { id: 'mock', acpArgs: () => [] },
@@ -76,12 +76,19 @@ test('warm ACP uses the current root grant, exact builtin identity and one-time 
       ctx: { session, agentCfg, rootShell, rootShellAllowed: () => live, harnessMcp: { command: process.execPath } },
       prompt: JSON.stringify({ calls, stopReason: 'end_turn' }), onEvent: e => events.push(e) }).done;
     assert.equal(result.error, null);
+    lastEvents = events;
     pid ??= acp.pid('root');
     assert.equal(acp.pid('root'), pid);
     return JSON.parse(events.find(e => e.type === 'text').text);
   }
   const denied = { outcome: 'cancelled' };
   const once = { outcome: 'selected', optionId: 'once' };
+  const rawInput = { command: 'build.cmd', run_in_background: true };
+  const background = { ...valid, toolCall: { ...toolCall, rawInput } };
+  assert.deepEqual(await run([background], true, true), [once]);
+  assert.deepEqual(lastEvents.find(e => e.approvedShell)?.input, rawInput);
+  assert.deepEqual(await run([background], true, false), [denied]);
+  assert.equal(lastEvents.some(e => e.approvedShell), false);
   assert.deepEqual(await run([valid, { ...valid, updates: [] }], true, true), [once, denied]);
   assert.deepEqual(await run([valid], true, false), [denied]);
   assert.deepEqual(await run([valid], false, true), [denied]);
@@ -156,4 +163,78 @@ test('ordinary GigaCode root respects inherited full access and shield changes o
   assert.match(starts[0].text, /zone="temp"/);
   assert.notEqual(starts[0].pid, starts[1].pid);
   assert.notEqual(starts[1].pid, starts[2].pid);
+});
+
+test('a settled team and its user follow-up retain full access even before retiring the plan', { timeout: 35000 }, async t => {
+  const temp = tmpDir(), root = path.join(temp, 'projects');
+  fs.mkdirSync(root);
+  const repo = makeRepo(path.join(root, 'sample'));
+  const shim = path.join(temp, 'fixture.cmd');
+  fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
+  const h = await startTestServer({ workspaces: { root, repos: [repo] }, defaultAgent: 'fixture', agents: {
+    fixture: { ...profile(temp), command: shim, node: process.execPath, cliEntry: peer, isolatedHome: true,
+      modelsDiscovery: null, userHooks: false, approvalModes: ['plan', 'default', 'auto-edit', 'auto'],
+      env: { MOCK_PERMISSION_MODEL: 'Qwen-Demo-4' },
+      settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } } },
+  } });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const api = async (method, tail, body, headers) => {
+    const r = await h.api(method, '/api/' + tail, body, headers);
+    assert.equal(r.status, 200, JSON.stringify(r.body.error));
+    return r.body;
+  };
+  const chat = await api('POST', 'sessions', { kind: 'chat', agent: 'fixture', cwd: root,
+    prompt: 'Распредели отчёты между агентами #end-turn' });
+  const route = 'sessions/' + chat.id;
+  const state = () => api('GET', 'state');
+  const idle = async () => {
+    const s = (await state()).sessions.find(s => s.id === chat.id);
+    return s.turnCount && !s.queued && !s.turnClosing && s.status === 'idle' && s;
+  };
+  const first = await waitFor(idle);
+  const excludes = () => JSON.parse(fs.readFileSync(first.settingsPath, 'utf8')).tools.exclude;
+  assert.ok(!excludes().includes(shell));
+  const ws = (await state()).workspaces.find(w => w.isGit);
+  const plan = await api('POST', 'agent/submit_plan', { scopeFromNodes: true, nodes: [{ id: 'step',
+    workspaceId: ws.id, access: 'write', writePaths: ['result.md'], goal: 'Prepare result #end-turn', acceptance: ['report'] }] },
+    { 'x-harness-session': chat.id });
+  const ended = await waitFor(async () => {
+    const s = await idle();
+    return s && s.orchestrationPlan?.settledAt && s.turnCount > first.turnCount && s;
+  }, { what: 'coordinator received the finished plan' });
+  assert.ok(ended.taskId && !excludes().includes(shell));
+  const resume = async (before, allowed) => {
+    await api('POST', route + '/messages', { text: 'Продолжи шаг ' + before + ' #local-permission #same-process #end-turn', clientMessageId: 'follow-up-' + before });
+    const next = await waitFor(async () => {
+      const current = (await state()).sessions.find(s => s.id === chat.id);
+      if (current.status === 'error' || current.waitingFor || current.status === 'stopped') {
+        assert.fail(JSON.stringify([current.turnCount, current.status, current.waitingFor, current.acpRecovery?.state]));
+      }
+      return current.status === 'idle' && !current.queued && !current.turnClosing && current.turnCount > before && current;
+    }, { what: 'follow-up after turn ' + before });
+    assert.equal(next.orchestrationPlan?.id, plan.id);
+    assert.equal(next.orchestrationPlan?.revision, plan.revision);
+    assert.equal(next.taskId, ended.taskId);
+    assert.equal(next.externalSessionId, first.externalSessionId);
+    for (const name of [shell, ...editors]) assert.equal(excludes().includes(name), !allowed, name);
+    const call = (await api('GET', route + '/messages')).find(m => m.turn === next.turnCount && m.tool?.name === shell);
+    assert.equal(call?.tool.status, allowed ? 'ok' : 'error');
+    return next.turnCount;
+  };
+  const full = await resume(ended.turnCount, true);
+  await api('PATCH', route, { approvalMode: 'auto-edit' });
+  const limited = await resume(full, false);
+  await api('PATCH', route, { approvalMode: 'auto' });
+  const offer = await api('GET', route + '/plan-actions');
+  assert.equal(offer.canRetire, true, JSON.stringify(offer));
+  const before = limited;
+  await api('POST', route + '/plan-actions', { action: 'retire', planId: plan.id, revision: plan.revision, turn: offer.turn });
+  assert.equal((await idle()).turnCount, before);
+  await api('POST', route + '/messages', { text: 'Проверь текущее состояние #local-permission #end-turn' });
+  const resumed = await waitFor(async () => { const s = await idle(); return s && s.turnCount > before && s; });
+  assert.equal(resumed.externalSessionId, first.externalSessionId);
+  assert.equal(excludes().includes(shell), false);
+  const call = (await api('GET', route + '/messages')).find(m => m.turn === resumed.turnCount && m.tool?.name === shell);
+  assert.equal(call?.tool.status, 'ok');
+  assert.equal(call?.tool.autoApproved, true);
 });

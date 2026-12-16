@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failedMutation, recordGitResult } from '../server/turn-mutations.js';
-import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const provider = fileURLToPath(new URL('./fixtures/git-retry.mjs', import.meta.url));
 const failedCommit = ['git add -A && git commit -F - <<"EOF"\nОписание\nEOF', 1];
 const commit = ['git add -A && git commit -F .git\\HARNESS_COMMIT_MSG.txt', 0];
 const push = ['git push origin master', 0];
 const status = ['git status --short --branch', 0];
+const prTool = 'mcp__sourcecontrol__git_create_pull_request';
+const opened = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_create_pull_request.json', import.meta.url), 'utf8'));
+const listed = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_list_pull_requests.json', import.meta.url), 'utf8'));
+const request = { project: 'PROJ', repository: 'demo-service', head: opened.head.name, base: opened.base.name, title: opened.title };
 
-async function attempt(t, transport, steps) {
+async function attempt(t, transport, steps, fixtures) {
   const cwd = tmpDir();
   const agent = { launcher: 'mock', transport, command: [process.execPath, provider], env: { TEST_TOOL_STEPS: JSON.stringify(steps) } };
-  const h = await startTestServer({ agents: { fixture: agent }, recovery: { autoResume: true } });
+  const h = await startTestServer({ agents: { fixture: agent }, recovery: { autoResume: true },
+    ...(fixtures && { mcpServers: { sourcecontrol: { transport: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('../scripts/mock-mcp.js', import.meta.url)), '--fixtures', fixtures, '--server', 'sourcecontrol'] } } }),
+  });
   t.after(async () => { await h.close(); rmrf(cwd); });
+  if (fixtures) {
+    makeRepo(cwd);
+    gitIn(cwd, 'remote', 'add', 'origin', 'ssh://git@code.example:7998/PROJ/demo-service.git');
+    assert.equal((await h.api('POST', '/api/workspaces', { path: cwd })).status, 200);
+  }
   const { body: chat } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd });
   const route = '/api/sessions/' + chat.id;
   const clientMessageId = 'test-commit-retry';
@@ -29,10 +43,69 @@ async function attempt(t, transport, steps) {
   const receipt = (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
   assert.equal(messages.filter(m => m.tool).length, steps.length);
   assert.equal(messages.find(m => m.clientMessageId === clientMessageId)?.deliveryState, receipt.state);
-  return { session, receipt, messages, state, send };
+  return { session, receipt, messages, state, send, api: h.api };
 }
 
+test('свежий список открытых PR снимает сомнение после ответа без второго хода или повторной записи', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  const save = pulls => writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls }));
+  const { session, api, state } = await attempt(t, 'acp', [[request, 1, prTool, { status: 409 }]], fixtures);
+  const read = async () => {
+    const r = await api('GET', '/api/prs?scope=all&refresh=1');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.errors, []);
+    return r.body.items.map(p => p.index);
+  };
+  assert.equal(session.interrupted?.reason, 'unknown_result');
+  save([{ ...opened, base: { name: 'release' } }]);
+  assert.deepEqual(await read(), [opened.index]);
+  assert.equal((await state()).interrupted?.reason, 'unknown_result');
+  save([opened]);
+  await api('GET', '/api/prs?scope=all');
+  assert.equal((await state()).interrupted?.reason, 'unknown_result', 'a cache hit cannot settle an operation');
+  assert.deepEqual(await read(), [opened.index]);
+  const after = await state();
+  assert.equal(after.turnCount, 1);
+  assert.equal(after.status, 'idle');
+  assert.ok(!after.interrupted);
+  const log = (await api('GET', '/api/sessions/' + session.id + '/messages')).body;
+  assert.equal(log.filter(m => m.tool).length, 1);
+  assert.equal(log.find(m => m.tool).tool.status, 'error');
+  assert.ok(!log.some(m => m.kind === 'system' && /Ход прервался|Инструмент сообщил об ошибке/.test(m.text)));
+});
+
+test('список PR не снимает неопределённый результат другого действия и не запускает очередь', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls: [opened] }));
+  for (const queued of [true, false]) {
+    const steps = [[request, 1, prTool, { status: 409 }]];
+    if (!queued) steps.unshift(['git push origin develop', 1]);
+    const { session, state, api } = await attempt(t, 'headless', steps, fixtures);
+    if (queued) await api('POST', '/api/sessions/' + session.id + '/messages', {
+      clientMessageId: 'after-unknown-pr', text: 'Следующее сообщение',
+    });
+    const r = await api('GET', '/api/prs?scope=all&refresh=1');
+    assert.equal(r.body.items[0].index, opened.index);
+    const after = await state();
+    assert.equal(after.turnCount, 1);
+    assert.equal(after.interrupted?.reason, 'unknown_result');
+    assert.equal(after.queued, queued ? 1 : 0);
+  }
+});
+
 for (const transport of ['acp', 'headless']) {
+  test('квитанция подтверждает повтор создания того же PR в одном ходе — ' + transport, async t => {
+    const steps = [[request, 1, prTool, { status: 409 }], [request, 0, prTool, opened]];
+    const { session, receipt, messages } = await attempt(t, transport, steps);
+    assert.deepEqual(messages.filter(m => m.tool).map(m => m.tool.status), ['error', 'ok']);
+    assert.equal(receipt.state, 'completed');
+    assert.equal(session.status, 'idle');
+    assert.ok(!session.interrupted);
+    assert.equal(session.turnCount, 1);
+  });
+
   test('успешный повтор commit после ошибки heredoc не требует восстановления — ' + transport, async t => {
     const steps = [failedCommit, [{ path: '.git\\HARNESS_COMMIT_MSG.txt' }, 0, 'write_file'], commit, push, status];
     const { session, receipt, messages, send, state } = await attempt(t, transport, steps);
@@ -62,12 +135,31 @@ test('успешный повтор push именно в ту же ветку з
   assert.ok(!session.interrupted);
 });
 
-test('push в другую ветку и status не подтверждают первую отправку, в диагностике видна причина', async t => {
-  const { session, receipt } = await attempt(t, 'acp', [[push[0], 1], ['git push origin another', 0], status]);
-  assert.equal(receipt.state, 'unknown_delivery');
-  assert.equal(session.interrupted?.reason, 'unknown_result');
-  assert.match(session.interrupted.lastActivity, /git push origin master/);
-});
+for (const transport of ['acp', 'headless']) {
+  test('Windows push after fetch/rebase settles the original attempt and preserves its history, ' + transport, async t => {
+    const prefix = 'cd /d C:\\Projects\\billing && git ';
+    const publish = prefix + 'push origin master 2>&1';
+    const { session, receipt, messages, state, send } = await attempt(t, transport, [
+      [prefix + 'commit -F note.txt', 0], [publish, 1], [prefix + 'fetch origin', 0],
+      [prefix + 'rebase origin/master 2>&1', 0], [publish, 0], [prefix + 'status -sb', 0],
+    ]);
+    assert.equal(receipt.state, 'completed');
+    assert.equal(messages.filter(m => m.tool?.status === 'error').length, 1);
+    assert.equal(session.status, 'idle');
+    assert.ok(!session.interrupted);
+    assert.equal((await send()).body.receipt.state, 'completed');
+    assert.equal((await state()).turnCount, 1);
+  });
+
+  test('delivery and effects are separate when push to another branch succeeds, ' + transport, async t => {
+    const { session, receipt, send, state } = await attempt(t, transport, [[push[0], 1], ['git push origin another', 0], status]);
+    assert.equal(receipt.state, 'completed');
+    assert.equal(session.interrupted?.reason, 'unknown_result');
+    assert.match(session.interrupted.lastActivity, /git push origin master/);
+    assert.equal((await send()).body.receipt.state, 'completed');
+    assert.equal((await state()).turnCount, 1);
+  });
+}
 
 // Model actual call order separately from result order. No processes are started here.
 function calls() {
@@ -96,6 +188,29 @@ test('квитанция повтора проверяет каталог, ве�
     const original = start(push[0])(1);
     start(command, input)(code, fields, confirmed);
     assert.equal(failedMutation(turn), original, command);
+  }
+});
+
+test('Windows retry compares the actual directory and permits only a simple stderr merge', () => {
+  const cd = 'cd /d "C:\\Мои проекты\\demo" && ';
+  const cmd = cd + push[0];
+  for (const [retry, settles] of [
+    [cmd, true], [cmd + ' 2>&1', true], ['CD /D "C:\\Мои проекты\\demo" && git push origin master', true],
+    [push[0], false], [cmd.replace('demo', 'another'), false], [cmd.replace('master', 'release'), false],
+    [cmd + ' 2>&1 && echo ok', false], [cmd + ' > log', false], [cmd + ' | more', false],
+    [cmd + ' --dry-run', false], [cmd.replace('&&', '&'), false], ['echo ' + cmd, false],
+    [cd + 'git push --force origin master 2>&1', false],
+  ]) {
+    const { turn, start } = calls();
+    const first = start(cmd + ' 2>&1')(1);
+    start(retry)(0);
+    assert.equal(failedMutation(turn), settles ? undefined : first, retry);
+  }
+  for (const unsafe of ['cd /d %FOLDER% && ', 'cd /d !ROOT! && ', 'cd /d "C:\\tmp" & ', 'cd /d .. && ']) {
+    const { turn, start } = calls();
+    const first = start(unsafe + push[0])(1);
+    start(unsafe + push[0])(0);
+    assert.equal(failedMutation(turn), first, unsafe);
   }
 });
 
@@ -133,4 +248,71 @@ test('число неудачных команд не ограничивает �
   assert.ok(failedMutation(turn));
   start('git -C "project a" commit -m "fix"')(0);
   assert.equal(failedMutation(turn), undefined);
+});
+
+test('для PR важны адрес репозитория, обе ветки, источник, очерёдность и подтверждённый результат', () => {
+  for (const [args, result, tool, confirmed = true] of [
+    [{ base: 'release' }, opened], [{ head: 'another' }, opened], [{ repository: 'other' }, opened],
+    [{ project: 'OTHER' }, opened], [{}, { ...opened, head: { name: 'another' } }],
+    [{}, { ...opened, base: { name: 'release' } }], [{}, { ...opened, index: 111 }],
+    [{}, { ...opened, html_url: opened.html_url.replace('demo-service', 'other') }],
+    [{}, { ...opened, html_url: 'https://code.example/pulls/562' }],
+    [{}, { ...opened, html_url: 'https://code.example/pulls/562?from=/PROJ/demo-service/pulls/562' }],
+    [{}, { ...opened, state: 'closed' }], [{}, { ...opened, html_url: undefined }],
+    [{}, { ...opened, isError: true }], [{}, { ...opened, repository: { slug: 'other' } }],
+    [{}, 'Открыт PR #562'], [{}, opened, 'mcp__other__git_create_pull_request'], [{}, opened, prTool, false],
+  ]) {
+    const { turn, start } = calls();
+    const first = start('', request, prTool)(1);
+    start('', { ...request, ...args }, tool ?? prTool)(0, { output: JSON.stringify(result) }, confirmed);
+    assert.equal(failedMutation(turn), first);
+  }
+  const { turn, start } = calls();
+  const fail = start('', request, prTool);
+  const parallel = start('', request, prTool);
+  const error = fail(1);
+  parallel(0, { output: JSON.stringify(opened) });
+  assert.equal(failedMutation(turn), error);
+  start('', request, prTool)(0, { mcpIdentityConflict: true, output: JSON.stringify(opened) });
+  assert.equal(failedMutation(turn), error);
+  start('', request, prTool)(0, { mcpCall: 'mcp__other__git_create_pull_request', output: JSON.stringify(opened) });
+  assert.equal(failedMutation(turn), error);
+  start('', request, prTool)(0, { output: JSON.stringify(opened) });
+  assert.equal(failedMutation(turn), undefined);
+  assert.equal(failedMutation(turn, false), error);
+});
+
+test('PR в develop не подтверждает PR в release, а обрыв не разрешает повтор отправки', () => {
+  const { turn, start } = calls();
+  const pending = start('', { ...request, base: 'release' }, prTool)(1);
+  start('', request, prTool)(1);
+  start('', request, prTool)(0, { output: JSON.stringify({ structuredContent: opened }) });
+  assert.equal(failedMutation(turn), pending);
+  start('', { ...request, base: 'release' }, prTool)(0, { output: JSON.stringify(opened) });
+  assert.equal(failedMutation(turn), pending);
+});
+
+test('квитанция чтения списка подтверждает ровно один открытый PR без второго создания', () => {
+  const { turn, start } = calls();
+  const { project, repository } = request;
+  const list = 'mcp__sourcecontrol__git_list_pull_requests';
+  const response = { output: JSON.stringify(listed) };
+  const args = { ...request, head: listed.pulls[0].head.name };
+  const started = start('', { project, repository }, list);
+  const first = start('', args, prTool)(1);
+  started(0, response);
+  assert.equal(failedMutation(turn), first, 'read started before the failure');
+  for (const [input, data, confirmed = true] of [
+    [{ project, repository: 'other' }, listed],
+    [{ project, repository }, { pulls: [opened] }],
+    [{ project, repository }, { pulls: [{ ...listed.pulls[0], state: 'merged' }] }],
+    [{ project, repository }, { pulls: [...listed.pulls, ...listed.pulls] }],
+    [{ project, repository }, listed, false],
+  ]) {
+    start('', input, list)(0, { output: JSON.stringify(data) }, confirmed);
+    assert.equal(failedMutation(turn), first);
+  }
+  start('', { project, repository }, list)(0, response);
+  assert.equal(failedMutation(turn), undefined);
+  assert.equal(failedMutation(turn, false), first);
 });

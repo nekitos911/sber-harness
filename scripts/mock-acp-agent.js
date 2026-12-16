@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { writeAtomic } from '../server/store.js';
 
 const stateDir = process.env.MOCK_AGENT_STATE_DIR || path.join(os.tmpdir(), 'harness-mock-agent');
 fs.mkdirSync(stateDir, { recursive: true });
@@ -61,15 +62,21 @@ async function prompt({ sessionId, prompt: parts }) {
       : 'Current model: mock');
     return { stopReason: 'end_turn' };
   }
-  if (text.split('\n\n').at(-1).startsWith('#ignorecancel')) {
+  // Direct ACP prompts label the final human message. Keep fixture commands
+  // scoped to that block so a recovery summary cannot trigger them again.
+  const last = text.split('\n\n').at(-1);
+  const marker = '[harness] Запрос пользователя\n';
+  const directive = last.startsWith(marker) ? last.slice(marker.length) : last;
+  if (directive.startsWith('#ignorecancel')) {
     say(sessionId, 'cancel ignored');
     await new Promise(() => {});
   }
-  if (text.split('\n\n').at(-1).startsWith('#terminated-short')) {
+  if (directive.startsWith('#terminated-short')) {
     const { error } = JSON.parse(fs.readFileSync(new URL('../test/fixtures/gigacode.acp-prompt-terminated.json', import.meta.url), 'utf8'));
     throw Object.assign(new Error(error.message), { code: error.code, data: error.data });
   }
-  if (text.startsWith('#terminated') || (text.includes('Восстановление прерванной работы') ? text.includes('#recoveryfail') : text.includes('#terminate-managed'))) {
+  if (text.startsWith('#terminated') || directive.startsWith('#terminated') ||
+      (text.includes('Восстановление прерванной работы') ? text.includes('#recoveryfail') : text.includes('#terminate-managed'))) {
     process.stderr.write('Agent transport closed before prompt completed\n');
     throw Object.assign(new Error('Internal error'), { code: -32603, data: { details: '400 session terminated' } });
   }
@@ -86,9 +93,9 @@ async function prompt({ sessionId, prompt: parts }) {
   }
   st.turns += 1;
   st.history.push(text);
-  if (/#diealways\b/.test(text.split('\n\n').at(-1))) st.dieAlways = true; // this and every later turn die mid-turn
+  if (/#diealways\b/.test(directive)) st.dieAlways = true; // this and every later turn die mid-turn
   if (/#retryable-model-error\b/.test(text.split('\n\n').at(-1))) st.retryableModelError = true;
-  fs.writeFileSync(stateFile(sessionId), JSON.stringify(st));
+  writeAtomic(stateFile(sessionId), JSON.stringify(st));
   cancelled.delete(sessionId);
   const simulatedMutation = /^#simulate-mutation (commit|push|pr|status) (failed|completed)$/m.exec(text);
   if (simulatedMutation) {
@@ -252,7 +259,9 @@ async function prompt({ sessionId, prompt: parts }) {
       if (u.sessionUpdate === 'session/request_permission') await request('session/request_permission', { ...u, sessionId });
     }
   }
-  say(sessionId, ' Done.');
+  say(sessionId, /#decision-needed\b/.test(directive)
+    ? '\n**Что нужно от тебя — одно из двух**\n1. Скажи «делай» — открою PR через API.\n2. Либо выбери другое дерево.\n\nОстальные проверки завершены.'
+    : ' Done.');
   // the plan is done with the turn, unless #planopen: a step stays open (the harness's plan check asks about it once)
   const open = /#planopen\b/.test(text.split('\n\n').at(-1)) && !/В твоём плане не закрыты пункты/.test(text);
   update(sessionId, { sessionUpdate: 'plan', entries: [{ content: 'ответить', status: 'completed', priority: 'high' }, ...(open ? [{ content: 'прогнать тесты', status: 'pending', priority: 'medium' }] : [])] });
@@ -289,7 +298,7 @@ const handlers = {
       const event = JSON.parse(fs.readFileSync(new URL('../test/fixtures/acp-available-commands.live.json', import.meta.url), 'utf8'));
       update(sessionId, event.params.update);
     }
-    fs.writeFileSync(stateFile(sessionId), JSON.stringify({ turns: 0, cwd: params.cwd, history: [] }));
+    writeAtomic(stateFile(sessionId), JSON.stringify({ turns: 0, cwd: params.cwd, history: [] }));
     // like GigaCode: the session names this account's catalogue and which model it runs with; the model is switched over
     // the session (session/set_model), not by the process argv
     return { sessionId, models: { currentModelId: MODELS[0], availableModels: MODELS.map((id) => ({ modelId: id, name: id })) } };
@@ -298,7 +307,7 @@ const handlers = {
   'session/set_model': (params) => {
     if (!MODELS.includes(params.modelId)) throw Object.assign(new Error(`unknown model ${params.modelId}`), { code: -32602 });
     const st = JSON.parse(fs.readFileSync(stateFile(params.sessionId), 'utf8'));
-    fs.writeFileSync(stateFile(params.sessionId), JSON.stringify({ ...st, model: params.modelId }));
+    writeAtomic(stateFile(params.sessionId), JSON.stringify({ ...st, model: params.modelId }));
     return null;
   },
   'session/load': async (params) => {

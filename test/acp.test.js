@@ -726,6 +726,22 @@ test('plan check: a top-level agent that ends with open plan steps is asked once
   assert.equal((await messages(s.id)).filter((m) => /В твоём плане не закрыты пункты/.test(m.text)).length, 1, 'the same open steps: no second reminder');
 });
 
+test('plan check: a request for an explicit choice is not answered by the open plan reminder', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'acpmock', cwd, prompt: 'Проверь обе ветки #decision-needed #planopen',
+  })).body;
+  await idle(id);
+  const log = await messages(id);
+  assert.ok(log.some(m => m.kind === 'assistant' && m.text.includes('Скажи «делай»')));
+  assert.equal((await session(id)).turnCount, 1);
+  assert.deepEqual((await session(id)).planOpen, ['прогнать тесты']);
+  assert.ok(!log.some(m => m.from === 'harness' && m.kind === 'user'));
+  await send(id, 'Продолжай с выбранным первым вариантом.');
+  await idle(id);
+  assert.equal((await session(id)).turnCount, 2);
+  assert.deepEqual((await session(id)).planOpen, []);
+});
+
 test('plan check off (orchestration.planCheck: false): nothing is asked', async () => {
   assert.equal((await h.api('PUT', '/api/settings', { orchestration: { planCheck: false } })).body.orchestration.planCheck, false);
   try {
@@ -815,6 +831,40 @@ test('ACP recovery reuses an active attempt and keeps queued messages after a se
   assert.equal(state.revive, null);
 });
 
+test('ACP recovery keeps the same attempt while waiting for admission and leaves user messages queued', async () => {
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: 'Initial work' })).body;
+  await idle(id);
+  await send(id, '#terminated #recoveryfail');
+  await waitFor(async () => (await session(id)).acpRecovery?.state === 'required');
+  await send(id, 'Queued after recovery');
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  const url = '/api/sessions/' + id + '/revive';
+  const paused = await h.api('POST', '/api/runtime/pause', { instanceId });
+  assert.equal(paused.status, 200);
+  let attempt;
+  try {
+    const first = await h.api('POST', url);
+    assert.equal(first.status, 200);
+    attempt = first.body.attemptId;
+    assert.ok(attempt);
+    const pending = await session(id);
+    assert.equal(pending.executionQueued, true);
+    assert.equal(pending.acpRecovery.stage, 'preparing');
+    const repeat = await h.api('POST', url);
+    assert.equal(repeat.status, 200);
+    assert.equal(repeat.body.attemptId, attempt);
+  } finally {
+    await h.api('POST', '/api/runtime/resume', { instanceId });
+  }
+  const done = await waitFor(async () => {
+    const s = await session(id);
+    return s.acpRecovery?.state === 'exhausted' && s;
+  });
+  assert.equal(done.acpRecovery.attemptId, attempt);
+  assert.equal(done.queue.length, 1);
+  assert.equal(done.queue[0].text, 'Queued after recovery');
+});
+
 test('only correlated ACP prompt responses classify a terminated provider session', () => {
   const packet = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-prompt-terminated.json', import.meta.url), 'utf8'));
   const rpc = { method: 'session/prompt', sessionId: 'old', requestId: packet.id, code: packet.error.code,
@@ -884,8 +934,10 @@ test('autoResume preserves unknown mock mutations, finished mutations, receipts 
     const text = `#simulate-mutation ${successful ? 'commit completed' : operation + ' failed'}`;
     const clientMessageId = 'receipt-' + operation;
     await h.api('POST', `/api/sessions/${id}/messages`, { text, clientMessageId });
+    // ACP acknowledged each prompt. The external effect has its own outcome,
+    // which must still hold the queue when the tool did not confirm success.
     const saved = await waitFor(async () => (await messages(id)).find((m) =>
-      m.clientMessageId === clientMessageId && m.deliveryState === (successful ? 'completed' : 'unknown_delivery')));
+      m.clientMessageId === clientMessageId && m.deliveryState === 'completed'));
     await waitFor(async () => {
       const state = await session(id);
       return state && !state.pid && (successful ? state.status === 'idle' : state.interrupted?.reason === 'unknown_result');
@@ -903,8 +955,8 @@ test('autoResume preserves unknown mock mutations, finished mutations, receipts 
     const history = await messages(id);
     assert.equal(state.pid, null);
     assert.equal(state.interrupted?.reason, successful ? undefined : 'unknown_result');
-    assert.equal(history.find((m) => m.id === messageId && m.clientMessageId === clientMessageId).deliveryState,
-      successful ? 'completed' : 'unknown_delivery');
+    assert.equal(history.find((m) => m.id === messageId && m.clientMessageId === clientMessageId).deliveryState, 'completed');
+    assert.equal(history.find(m => m.tool?.id === 'simulated-mutation')?.tool.status, successful ? 'ok' : 'error');
     assert.equal(history.filter((m) => m.clientMessageId === clientMessageId).length, 1);
     if (!successful) assert.equal(state.queue.length, 1);
   }
@@ -943,7 +995,7 @@ test('autoResume preserves unknown mock mutations, finished mutations, receipts 
   await waitFor(async () => (await messages(pending.id)).some(m => m.clientMessageId === added.clientMessageId && m.deliveryState === 'completed'));
   assert.equal((await session(pending.id)).queue.length, 0);
   assert.equal((await messages(pending.id)).filter(m => m.clientMessageId === pending.clientMessageId).length, 1);
-  assert.equal((await messages(pending.id)).find(m => m.clientMessageId === pending.clientMessageId).deliveryState, 'unknown_delivery');
+  assert.equal((await messages(pending.id)).find(m => m.clientMessageId === pending.clientMessageId).deliveryState, 'completed');
   assert.equal(fs.readFileSync(effects, 'utf8'), applied + 'commit\n', 'only the separate intentionally queued command ran');
 
 });

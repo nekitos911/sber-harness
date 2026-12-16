@@ -76,7 +76,7 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
             : background ? <Radio className="tool-st" data-s="bg" aria-label="работал в фоне" />
               : <Check className="tool-st" data-s="ok" aria-label="вызов завершён" />}
         <Bot className="agent-ico" aria-hidden />
-        <span className="agent-kind">{chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
+        <span className="agent-kind">{chat?.cliRecorded ? 'Субагент CLI' : chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
         <span className="tool-sum ellipsis" data-tip={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
         {outcome && <span className="muted">{outcome}</span>}
       </>}
@@ -84,7 +84,7 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
       <div className="agent-body">
         {model && <p className="muted">Модель · {model}</p>}
         {where && <button className="btn btn-ghost btn-sm" onClick={() => { openWorktreeOverview(where); showPanel('files') }}>Рабочее дерево</button>}
-        {chat?.virtual && <p className="muted">Наблюдение за внутренним субагентом</p>}
+        {chat?.virtual && <p className="muted">{chat.cliRecorded ? 'Из истории внешнего CLI · только наблюдение' : 'Наблюдение за внутренним субагентом'}</p>}
         {chat?.report?.summary && <p>{chat.report.summary}</p>}
         {background && running && <p className="muted agent-bg-note">Выполнение в фоне</p>}
         {progress.length > 0 && (

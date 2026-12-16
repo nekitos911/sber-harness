@@ -34,6 +34,7 @@ export function resultLabel(task: Task | undefined, state: VisualState) {
 
 /** Only use a cached tool from this turn. Opening the board must not load every transcript. */
 export function agentStep(s: Session, state: VisualState, reason?: ExecutionBudget['waitReasons'][string], last?: Message) {
+  if (s.cliPending) return 'В журнале CLI ещё нет результата'
   if (state === 'waiting_answer' && (s.waitingForCoordinator || s.pendingPlanQuestions?.length)) return 'Ждёт координатора'
   if (state === 'waiting_permission' && s.delegatedPermissionId) return 'Ждёт решения команды'
   if (state === 'queued') {
@@ -128,7 +129,8 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
     }
   }
 
-  const historical = (s: Session) => s.origin === 'cli' && !s.cliImportedAt && ['done', 'fail'].includes(catOf(state(s)))
+  const historical = (s: Session) => s.origin === 'cli' && !s.cliImportedAt &&
+    !byParent.get(s.id)?.some(child => child.cliRecorded && !child.archived) && ['done', 'fail'].includes(catOf(state(s)))
   const listed = chats.filter((s) => !s.virtual && s.id === currentId(s.id) && !!s.archived === archive && (archive || !historical(s)))
   const ids = new Set(listed.map((s) => s.id))
   const hasListedParent = (s: Session) => {

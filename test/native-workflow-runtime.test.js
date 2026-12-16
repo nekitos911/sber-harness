@@ -1054,10 +1054,21 @@ for (const restartAfterVerify of [false, true]) test(restartAfterVerify
   const owner = opened.body.id;
   await s.prompt(owner);
   const original = (await s.messages(owner)).find((message) => message.kind === 'user');
+  const before = await s.tool(owner, 'plan_status', {});
+  assert.equal(before.status, 200);
+  assert.equal(before.body.nextAction, 'workflow_prepare', JSON.stringify(before.body));
+  assert.match(before.body.hint, /coverage/);
+  const premature = await s.tool(owner, 'submit_plan', { nodes: [
+    { id: 'writer', goal: 'Fix cache', workspaceId: alpha.id, access: 'write', acceptance: ['Keep TTL'] },
+  ] });
+  assert.equal(premature.status, 409);
+  assert.match(JSON.stringify(premature.body), /workflow_prepare/);
+  assert.ok(!(await s.state()).sessions.some(session => session.parentId === owner));
   const coverage = { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: original.id, fromLine: 1, toLine: 1 }] }],
     compatibility: { mode: 'independent', reason: 'Read-only inventory of the other repo is separate' } };
   const prepared = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Implement cache'], workspaceIds, coverage });
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal((await s.tool(owner, 'plan_status', {})).body.nextAction, 'submit_plan');
   const plan = await s.tool(owner, 'submit_plan', { nodes: [
     { id: 'writer', goal: 'Fix cache', workspaceId: alpha.id, access: 'write', acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
     { id: 'reader', goal: 'Inspect the other repo', workspaceId: beta.id, access: 'read', acceptance: ['Inventory'] },

@@ -402,6 +402,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
     : state === 'error' ? who.errorKind === 'not_started' ? 'Сбой запуска' : 'Ошибка шага'
     : r.cat === 'review' ? CAT_LABEL.review : r.cat === 'run' && catOf(state) === 'done' ? 'Выполняется фоновая команда'
     : r.cat === 'run' && catOf(state) === 'you' ? step || 'Ждёт решения команды'
+    : s.origin === 'cli' && who === s && r.kids.some(k => k.cliPending && !k.archived) ? 'CLI · нет итога исполнителя'
     : r.cat === 'done' && task?.status === 'done' && state !== 'stopped' ? 'Задача принята' : statusText(who)
   const report = safeToolText((task && checkWork && taskReports(task, s).current?.summary) || who.report?.summary?.trim() || s.report?.summary?.trim() || '')
   const problem = r.cat === 'fail' ? safeToolText(who.startBlocked || who.acpRecovery?.detail || issue || report ||

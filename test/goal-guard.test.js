@@ -91,6 +91,14 @@ test('coverage permits replacement only with a real user decision and a source-b
   assert.deepEqual(next.requirements.map((r) => r.id), ['b']);
 });
 
+test('a report of findings cannot replace a required positive validation on revision', () => {
+  const check = { server: 'validator', tool: 'validate' };
+  const strict = node('verify', { requiredMcp: [check] });
+  const weaker = node('verify', { requiredMcp: [{ ...check, purpose: 'report' }] });
+  assert.throws(() => guardGoalRevision(makePlan([strict]), [weaker], []), /validator\/validate/);
+  assert.doesNotThrow(() => guardGoalRevision(makePlan([weaker]), [weaker], []));
+});
+
 test('weakening a required domain check or dropping its consumer edge needs a targeted owner decision', () => {
   const plan = makePlan([gate, consumer, sibling]);
   const weak = [node('verify', { optionalMcp: [requirement] }), consumer, sibling];
@@ -169,8 +177,12 @@ test('HTTP coordinator can finish independent work while the original mandatory 
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const settled = () => waitFor(async () => {
     const p = (await tool('plan_status', {})).body;
-    return p.settledAt && p;
-  });
+    if (!p.settledAt) return false;
+    // The test invokes worker_done directly. The scheduler records settledAt
+    // before the coordinator has received and drained its summary.
+    const lead = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === owner);
+    return lead?.status === 'idle' && !lead.executionQueued && !lead.queued && !lead.turnClosing && p;
+  }, { what: 'the coordinator has settled the same revision', timeout: 25000 });
   const original = await settled();
   assert.equal(original.nodes[0].state, 'accepted');
   const premature = await tool('worker_done', { status: 'done', summary: 'Everything validated.' });

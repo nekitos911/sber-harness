@@ -6,7 +6,7 @@ import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
+import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
 import { emptyInput, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
@@ -77,6 +77,9 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
       if (server === 'Harness' && tool === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
+      if (server === 'Harness' && tool === 'workflow_skill' && typeof input.name === 'string') {
+        return { icon: <Sparkles />, text: <>Навык · {safeToolText(input.name)}</> }
+      }
       if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
       const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined
       return { icon: <Plug />, text: <>{server && `${server} / `}{tool}{target && <span className="muted"> · {safeToolText(target)}</span>}</> }
@@ -149,12 +152,49 @@ function CommandBlock({ command }: { command: string }) {
   </div>
 }
 
-function StepDetails({ message, output, status, streams }: { message: Message; output: string; status: ToolCall['status']; streams?: Pick<ReturnType<typeof shellDetails>, 'directory' | 'stdout' | 'stderr'> }) {
+const McpOutput = memo(function McpOutput({ message, failed }: { message: Message; failed: boolean }) {
+  return <ToolOutput message={message} output={safeToolText(message.tool?.output ?? '')} failed={failed} />
+})
+
+function McpArguments({ message }: { message: Message }) {
+  const tool = message.tool!
+  const [loaded, setLoaded] = useState<string>()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  async function load() {
+    if (pending) return
+    setPending(true)
+    setError('')
+    try {
+      const path = `/sessions/${encodeURIComponent(message.sessionId)}/messages/${encodeURIComponent(message.id)}/input`
+      const { input } = await api<{ input: unknown }>('GET', path)
+      if (input == null) throw new Error('Аргументы недоступны')
+      setLoaded(safeToolInput(input, true))
+    } catch (e) { setError(errorText(e)) }
+    finally { setPending(false) }
+  }
+  if (tool.inputDeferred && loaded == null) return <>
+    <button className="step-link" type="button" disabled={pending} onClick={() => void load()}>
+      {pending ? 'Загрузка…' : 'Показать аргументы'}
+    </button>
+    {error && <span className="field-error" role="status">{error}</span>}
+  </>
+  if (!tool.inputDeferred && emptyInput(tool.input)) return null
+  const value = tool.inputDeferred ? loaded! : safeToolInput(tool.input, true)
+  return <div className="tool-output">
+    <pre tabIndex={0} aria-label="Аргументы">{value}</pre>
+    <CopyTextButton text={value} label="Скопировать аргументы" what="аргументы" />
+  </div>
+}
+
+const StepDetails = memo(function StepDetails({ message, status }: { message: Message; status: ToolCall['status'] }) {
   const t = message.tool!
+  const streams = toolKind(t.name) === 'shell' ? shellDetails(t) : undefined
+  const output = streams?.output ?? t.output ?? ''
   const diagnostic = useContext(ChatModeContext) === 'diagnostic'
   const e = chatDiff(t)
   const input = obj(t.input)
-  const command = toolKind(t.name) === 'shell' ? shellCommand(t.input) : ''
+  const command = streams ? shellCommand(t.input) : ''
   const directory = streams?.directory ?? input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
   const args = command
     ? Object.fromEntries(Object.entries(input).filter(([key]) => !['command', 'cmd', 'cwd', 'directory', 'workdir', 'work_dir'].includes(key)))
@@ -179,14 +219,14 @@ function StepDetails({ message, output, status, streams }: { message: Message; o
       </>}
     </div>
   )
-}
+})
 
-export function ToolStep({ m, standalone = false, live = false, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
+export const ToolStep = memo(function ToolStep({ m, standalone = false, live = false, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
   const t = m.tool!
   const [localOpen, setLocalOpen] = useState(!!defaultOpen)
   const expanded = open ?? localOpen
   const shell = toolKind(t.name) === 'shell'
-  const shellResult = shell ? shellDetails(t) : undefined
+  const shellResult = shell ? shellDetails(t, 'summary') : undefined
   const detail = shellResult ?? { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
   const { icon, text } = stepLine(t.status === status ? t : { ...t, status })
@@ -197,6 +237,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
   const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question
   const running = live && status === 'running'
   const unknown = missingToolResult(t, live)
+  const pendingFile = unknown ? missingEditTarget(t, live) : null
   const elapsed = useElapsed(m.at, running)
   const sub = subChat(t)
   const input = obj(t.input)
@@ -215,7 +256,7 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
         chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
         summary={<>
           <span className="step-icon" aria-hidden>{icon}</span>
-          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{unknown && !shell ? safeToolText(t.name) : text}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <AutoApproval />}
             {notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
@@ -230,26 +271,32 @@ export function ToolStep({ m, standalone = false, live = false, open, onToggle, 
         {mcp ? <div className="step-details">
           {typeof question === 'string' && <p className="step-question">{safeToolText(question)}</p>}
           {failure && <strong>{failure.reason}</strong>}
+          {failure?.hint && <p>{failure.hint}</p>}
           {notice && <p>{notice}</p>}
-          {(!notice || mode === 'diagnostic') && (detail.output || t.outputTruncated) && <ToolOutput message={m} output={safeToolText(detail.output)} failed={!!failure} />}
+          {failure?.code && mode !== 'diagnostic'
+            ? <Disclosure className="mcp-receipt" chevron="end" summary={<>Подробности <span className="mono">{failure.code}</span></>}>
+              <McpOutput message={m} failed />
+            </Disclosure>
+            : (!notice || mode === 'diagnostic') && (detail.output || t.outputTruncated) && <McpOutput message={m} failed={!!failure} />}
           {!detail.output && !t.outputTruncated && !failure && typeof question !== 'string' && mode !== 'diagnostic' &&
             <p className="muted">{running ? 'Ожидаем ответ инструмента…' : 'Нет вывода'}</p>}
           {mode === 'diagnostic' && <>
             <div className="step-detail-meta mono">{safeToolText(t.name)} · {safeToolText(t.id)} · {fullTime(m.at)}</div>
-            {!emptyInput(t.input) && <div className="tool-output">
-              <pre tabIndex={0} aria-label="Аргументы">{safeToolInput(t.input, true)}</pre>
-              <CopyTextButton text={safeToolInput(t.input, true)} label="Скопировать аргументы" what="аргументы" />
-            </div>}
+            <McpArguments key={m.sessionId + '/' + m.id} message={m} />
           </>}
         </div> : <>
           {mode === 'diagnostic' && <p className="step-detail-meta mono">ID вызова · {safeToolText(t.id)}</p>}
-          <StepDetails message={m} status={status} output={detail.output} streams={shellResult} />
+          {pendingFile && <div className="step-details">
+            <p>Подтверждения записи нет. Перед повтором сверьте файл с ожидаемым результатом.</p>
+            <code className="step-target">{pendingFile}</code>
+          </div>}
+          <StepDetails message={m} status={status} />
         </>}
       </Disclosure>
       {sub && <button type="button" className="step-link" onClick={() => openSession(sub)}>Открыть чат субагента</button>}
     </div>
   )
-}
+})
 
 /** The tool receipt ends the launch call. Only the watcher can confirm the detached process. */
 export function BackgroundShellStep({ message, reveal }: { message: Message; reveal?: string }) {
@@ -270,7 +317,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const detail = shellActivityDetail(message)!
   const invocation = safeToolText(detail.invocation)
   const input = obj(message.tool!.input)
-  const directory = input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
+  const directory = input.cwd ?? input.directory ?? input.dir_path ?? input.working_directory ?? input.workdir ?? input.work_dir
   const root = cwd && wtKey(cwd)
   const log = sh.outputFile?.replaceAll('\\', '/')
   const relative = root && log && !log.split('/').includes('..') && wtKey(log).startsWith(root.replace(/\/$/, '') + '/') ? log.slice(root === '/' ? 1 : root.length + 1) : null
@@ -295,7 +342,6 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
         : sh.outputFile && <div className="mono">Файл лога · {safeToolText(sh.outputFile)}
           <CopyTextButton text={safeToolText(sh.outputFile)} label="Скопировать путь к логу" what="путь к логу" />
         </div>}
-      {sh.state === 'running' && <span className="muted">CLI не предоставил отдельную остановку команды.</span>}
       {mode === 'diagnostic' && <div className="step-detail-meta mono">ID · {safeToolText(sh.id ?? message.tool!.id)}{sh.verifiedAt != null && ` · проверено ${fullTime(sh.verifiedAt)}`}</div>}
     </div>
   </Disclosure></div>

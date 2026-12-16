@@ -31,9 +31,10 @@ export function nativePlan(owner: Session | undefined, connected: boolean) {
   if (!remaining) return null
   const active = items.filter(item => item.status === 'in_progress')
   const count = full ? `${completed} из ${items.length}` : `Осталось ${remaining}`
+  const review = full && plan.needsReview
   return {
-    items, remaining, count,
-    progress: full ? `Готово ${count}` : count,
+    items, remaining, count: review ? 'Нужна сверка' : count,
+    progress: review ? `Было готово ${count}` : full ? `Готово ${count}` : count,
     current: active.length === 1 ? active[0].text : undefined,
     revision: full && plan.revision > 1 ? plan.revision : undefined,
     notice: plan?.needsReview ? 'План ещё не обновлён после уточнения' : !connected ? 'Нет связи' : '',
@@ -48,6 +49,13 @@ export function planAlert(key: Groups[number]['key']) {
   if (key === 'blocked' || key === 'failed' || key === 'interrupted' || key === 'stopped') return 'error'
 }
 
+export function findingNotice(groups: Groups) {
+  const count = groups.find(g => g.key === 'accepted')?.rows.reduce((n, row) =>
+    n + (row.node.mcpRequirements?.filter(f => f.state === 'reported' && f.verdict === 'failed').length ?? 0), 0) ?? 0
+  if (!count) return ''
+  return count === 1 ? 'Не пройдена одна проверка' : 'Не пройдены проверки · ' + count
+}
+
 export function planSummary(groups: Groups, nativeCount: number, connected: boolean, settled: SessionPlan['settledAt']) {
   const total = groups.reduce((n, group) => n + group.rows.length, 0)
   const count = (key: Groups[number]['key']) => groups.find(group => group.key === key)?.rows.length ?? 0
@@ -60,6 +68,7 @@ export function planSummary(groups: Groups, nativeCount: number, connected: bool
     !connected && (nativeCount || (!settled && remaining)) ? 'Нет связи' : '',
     attention && `${plural(attention, 'Требует', 'Требуют', 'Требуют')} внимания ${attention}`,
     running && `В работе ${running.rows.length}`,
+    findingNotice(groups),
     !attention && !running && groups.find(g => g.key !== 'accepted')?.label,
   ].filter(Boolean).join(' · ')
   const goal = running?.rows[0].node.goal.trim().split('\n', 1)[0]

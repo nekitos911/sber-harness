@@ -16,6 +16,20 @@ test('a path cannot supply a missing word of a title, but remains searchable', (
   assert.equal(searchRank(list[0], 'arch49', fields)?.path, '/temp/arch49')
 })
 
+test('an external CLI task with a recorded subagent is visible without inventing a live process', () => {
+  const parent = s('external', { origin: 'cli', externalSessionId: 'native' })
+  const worker = s('virtual', { parentId: parent.id, virtual: true, cliRecorded: true, cliPending: true })
+  const [active] = rows([parent, worker, s('old-cli', { origin: 'cli' })])
+  assert.equal(active?.s.id, parent.id)
+  assert.deepEqual(active?.kids.map(item => item.id), ['virtual'])
+  assert.equal(active.busy, 0)
+  assert.match(agentStep(worker, sessionVisualState(worker)), /CLI.*результат/)
+  const [done] = rows([parent, { ...worker, cliPending: false, status: 'done' }])
+  assert.equal(done?.s.id, parent.id)
+  assert.equal(done?.cat, 'done')
+  assert.equal(rows([parent, { ...worker, archived: true }]).length, 0)
+})
+
 test('one row per top-level chat; helpers fold in, virtual / system / untouched CLI history stay out', () => {
   const all = [
     s('a'), s('w1', { parentId: 'a', status: 'done' }), s('w2', { parentId: 'a', status: 'running' }),

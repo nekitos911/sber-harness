@@ -6,7 +6,7 @@ export type VisualState =
 
 export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
 
-type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait'>>
+type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn'>>
 
 /** The contract's priority order; fields an older server does not send count as absent. */
 export function sessionVisualState(s: StateInput): VisualState {
@@ -20,6 +20,7 @@ export function sessionVisualState(s: StateInput): VisualState {
   if (s.interrupted) return 'interrupted' // a restart cut its turn: resumable from the recovery dialog
   if (s.status === 'error' || s.status === 'failed') return 'error'
   if (s.status === 'stopped') return 'stopped'
+  if (s.status === 'idle' && s.incompleteTurn != null && s.incompleteTurn === s.turnCount) return 'error'
   if (s.deferredQuestionCount) return 'waiting_answer'
   if (s.status === 'done') return 'done'
   if (s.status === 'exited') return 'exited'
@@ -60,7 +61,10 @@ export const PLAN_STATE: Record<NonNullable<Session['orchestrationPlan']>['nodes
 }
 
 /** Process termination, worker reports and scheduler acceptance are independent facts. */
-export function teamProgress(workers: Pick<Session, 'status' | 'report'>[], plan?: Session['orchestrationPlan']) {
+export function teamProgress(members: (Pick<Session, 'status' | 'report'> & Partial<Pick<Session, 'plan' | 'id'>>)[], plan?: Session['orchestrationPlan']) {
+  // An old attempt stays in history. Its report is not a failure of the replacement.
+  const workers = plan ? members.filter(w => w.plan?.planId !== plan.id ||
+    plan.nodes.some(n => n.id === w.plan?.nodeId && n.sessionId === w.id)) : members
   const stopped = workers.filter(w => w.status === 'stopped' || w.report?.status === 'stopped').length
   const reported = workers.filter(w => w.report?.status === 'done').length
   const failed = workers.filter(w => ['failed', 'error'].includes(w.status) || ['failed', 'timeout'].includes(w.report?.status ?? '')).length

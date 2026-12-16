@@ -6,7 +6,7 @@ import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 import { continuationTail, negatedRequest, remainingWorkRequest } from './work-resume.js';
-import { outsideClipboard } from './clipboard-attachments.js';
+import { attachmentBlock, outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -60,6 +60,103 @@ export function simpleWorkQuestion(text) {
 
 export const independentWork = text => /(?:^|[^\p{L}])(?:независим[а-яё]*|independent|in parallel|параллельно)(?=$|[^\p{L}])/iu.test(text);
 
+function requestProse(text) {
+  return outsideClipboard(text.replace(/\r\n/g, '\n').replace(attachmentBlock, ''))
+    .replace(/^[ \t]*>[^\n]*|\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$)|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|"[^"\n]*"|(?<!\p{L})'[^'\n]*'/gmu, ' ');
+}
+
+export function requestsDelegation(text) {
+  const request = requestProse(text);
+  return delegationRequest(request) ?? (batchRequest(request) || multiPartRequest(request));
+}
+
+// A request for agents is a scheduling preference, independent of whether
+// the assignment also authorizes code changes. Ignore quoted instructions.
+const proseWords = new Intl.Segmenter('ru', { granularity: 'word' });
+const teamNouns = new Set(['агенты', 'агентов', 'агентам', 'агентами', 'агентах',
+  'исполнители', 'исполнителей', 'исполнителям', 'исполнителями', 'исполнителях', 'agents', 'workers', 'subagents']);
+const delegateVerbs = new Set(['распредели', 'распределить', 'раскидай', 'раскидать', 'раздели', 'разделить',
+  'раздай', 'поручи', 'поручить', 'делегируй', 'запусти', 'запустить', 'подключи', 'подключить',
+  'привлеки', 'используй', 'задействуй', 'заведи', 'создай', 'подними', 'разнеси', 'распараллель',
+  'split', 'distribute', 'delegate', 'assign', 'use', 'spawn', 'launch', 'start']);
+const declineVerbs = new Set(['распределяй', 'раскидывай', 'разделяй', 'раздавай', 'поручай',
+  'запускай', 'подключай', 'привлекай', 'используй', 'зови', 'заводи', 'создавай', 'поднимай', 'разноси', 'задействуй']);
+const modifiers = new Set(['лучше', 'можно', 'нужно', 'давай', 'надо', 'пусть']);
+const excludeTeam = new Set(['без', 'никаких', 'no', 'without']);
+const negateAction = new Set(['не', 'never', "don't", 'not']);
+
+// An explicit per-target deliverable can be split even when the registered
+// workspace list hasn't been inspected yet. A quantity alone is not a request.
+const batchUnit = /^(?:проекта?[хм]?|проектов|проекты|проекту|проекте|репозитори[яйию]|репозитори(?:ев|ях|ям)|сервис(?:а|ов|ы|у|е|ах|ам)?|модул(?:ь|я|и|ю|ей|ях|ям)|контракт(?:а|ов|ы|у|е|ах|ам)?|задач[аиу]?|файл(?:а|ов|ы|у|е|ах|ам)?|projects?|repos?|repositor(?:y|ies)|services?|modules?|contracts?|tasks?|files?)$/u;
+const batchVerb = /^(?:проверь|провалидируй|обработай|сверь|исследуй|проанализируй|протестируй|подготовь|собери|выполни|доделай|заверши|исправь|проведи|сделай|audit|check|validate|inspect|verify|test|review|analyse|analyze|prepare|process|finish)$/u;
+const wordsOfRequest = text => Array.from(proseWords.segment(text.toLowerCase().replace(/sub-agents?/gu, 'subagents')))
+  .filter(w => w.isWordLike).map(({ segment }) => segment.replace(/^с[ау]б(?=агент)/u, ''));
+
+function batchRequest(prose) {
+  return prose.split(/[.!;\n]/u).some(sentence => {
+    const line = sentence.trim().replace(/^(?:[-*]\s+|пожалуйста[,\s]+|please[,\s]+)/iu, '');
+    if (!line || line.includes('?') || line.startsWith('/')) return false;
+    const words = wordsOfRequest(line);
+    if (!words.some(w => batchUnit.test(w))) return false;
+    const action = words.findIndex(w => batchVerb.test(w));
+    if (action < 0 || action > 0 && !/^(?:для|по|в|во|for|in)$/u.test(words[0])) return false;
+    if (words.some((w, i) => negateAction.has(w) && (batchVerb.test(words[i + 1]) || words[i + 1] === 'параллельно'))) return false;
+    const each = words.findIndex(w => /^(?:кажд(?:ого|ому|ом|ую|ый|ой)|each|every)$/u.test(w));
+    return each >= 0 && (batchUnit.test(words[each + 1]) || /^(?:по|для|for)$/u.test(words[each - 1])) ||
+      words.some(w => batchUnit.test(w) && /(?:ы|ов|ах|ей|ия|ях|и|s)$/u.test(w)) &&
+        /(?:по отдельности|параллельно|независимо|отдельн(?:ые|ый) отч[её]т|separately|in parallel|independently)/iu.test(line);
+  });
+}
+
+// An adaptive choice concerns scheduling only. Never infer project IDs,
+// write paths or external permissions from the component names in prose.
+function multiPartRequest(request) {
+  if (/(?:^|[\s.!;,])(?:в одном чате|без команды|в одиночку|одним агентом|без делегирования|не дели задачу|работай один|do it yourself|work alone|do not delegate)(?=$|[\s,.!;])/iu.test(request)) return false;
+  const layers = new Set();
+  for (const sentence of request.split(/[.!;\n]/u)) {
+    const line = sentence.trim().replace(/^(?:[-*]\s+|\d+\)\s*|пожалуйста[,\s]+|please[,\s]+)/iu, '');
+    if (!line || line.includes('?') || line.startsWith('/')) continue;
+    const words = wordsOfRequest(line);
+    const action = words.findIndex(w => batchVerb.test(w) || /^(?:обнови|добавь|реализуй|создай|мигрируй|переведи|внедри|разработай|update|implement|migrate|add|build)$/u.test(w));
+    if (action < 0 || action && !/^(?:для|по|в|во|for|in|across)$/u.test(words[0])) continue;
+    if (words.some((w, i) => negateAction.has(w) && i <= action)) continue;
+    const project = /^(?:проект(?:ы|ах|ам|ов)|сервис(?:ы|ах|ам|ов)|репозитори(?:и|ях|ям|ев)|модул(?:и|ях|ям|ей)|services|projects|repositories|repos|modules)$/u;
+    if (words.some((word, i) => project.test(word) && /^(?:все|всех|всем|all)$/u.test(words[i - 1]))) return true;
+    if (words.some(w => project.test(w)) &&
+        /(?:^|\s)(?:пачк[ауи]\s+(?:(?:одинаковы|однотипны)х\s+)?задач|(?:одинаковы|однотипны)[ех]\s+(?:задач[иу]?|изменени[яй]|правк[иу])|batch\s+of\s+tasks)(?=$|[\s,.:])/iu.test(line)) return true;
+    if (!/^(?:добавь|реализуй|создай|разработай|внедри|сделай|implement|add|build)$/u.test(words[action])) continue;
+    // "Экран ошибок API" describes one screen. Count two parts only
+    // when listed separately or requested in separate action sentences.
+    for (const part of line.split(/[,;]|\s+(?:и|а также|and|plus)\s+/iu)) {
+      const match = /(?:^|[^\p{L}])(?:(серверную|бэкенд|бекенд|backend|api|апи)|(экран|форму|интерфейс|фронтенд|frontend|ui|screen)|(миграцию|миграции|migration|migrations))(?=$|[^\p{L}])/iu.exec(part);
+      if (match) layers.add(match[1] ? 'server' : match[2] ? 'ui' : 'data');
+    }
+    if (layers.size >= 2 && !negatedRequest(request)) return true;
+  }
+  return false;
+}
+
+function delegationRequest(prose) {
+  let choice;
+  for (const sentence of prose.split(/[.!;\n]/u)) {
+    const line = sentence.trim().replace(/^(?:[-*]\s+|пожалуйста[,\s]+|please[,\s]+)/iu, '');
+    if (!line || line.includes('?') || /^(?:как|почему|объясни|пример|цитата|если|if|how|explain|example)(?=[:\s])/iu.test(line)) continue;
+    const words = wordsOfRequest(line);
+    if (!words.some((word, i) => teamNouns.has(word) ||
+        ['агента', 'агенту', 'исполнителя', 'исполнителю', 'agent', 'worker'].includes(word) &&
+        (['по', 'два', 'двух', 'три', 'четыре'].includes(words[i - 1]) || /^[2-9]\d*$/.test(words[i - 1]) ||
+          words.some(w => w.startsWith('кажд') || w === 'each')))) continue;
+    // Scope a refusal to delegation itself. A separate constraint on editing,
+    // testing or doing the workers' job cannot override an earlier selection.
+    const declined = words.some((word, i) => teamNouns.has(word) && excludeTeam.has(words[i - 1]) ||
+      (delegateVerbs.has(word) || declineVerbs.has(word)) && negateAction.has(words[i - 1]));
+    if (declined) { choice = false; continue; }
+    const action = words[modifiers.has(words[0]) ? 1 : 0];
+    if (delegateVerbs.has(action) || action === 'агенты' && words.includes('параллельно')) choice = true;
+  }
+  return choice;
+}
+
 export function executionChoice(text, { preference = 'adaptive', approvalMode, simple, investigating, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
   const result = (executionMode, reason, assessmentPending = false) => ({ executionMode, reason, preference, assessmentPending });
   if (preference === 'plan' || approvalMode === 'plan') return result('plan', 'Планирование на чтение. Запись требует перехода к исполнению');
@@ -70,8 +167,12 @@ export function executionChoice(text, { preference = 'adaptive', approvalMode, s
   if (preference === 'team' || targetCount > 1) {
     return result('team', 'Координатор распределяет независимые направления по узлам');
   }
-  const request = outsideClipboard(text);
-  if (independentWork(request) && textIntent(request) && !negatedRequest(request)) {
+  const request = requestProse(text);
+  const delegation = delegationRequest(request);
+  if (delegation) return result('team', 'Пользователь поручил распределить работу между исполнителями');
+  if (delegation !== false && batchRequest(request)) return result('team', 'Нужны отдельные результаты по нескольким объектам');
+  if (delegation !== false && multiPartRequest(request)) return result('team', 'В задаче несколько проектов или самостоятельных частей');
+  if (delegation !== false && independentWork(request) && textIntent(request) && !negatedRequest(request)) {
     return result('team', 'Пользователь явно запросил независимые изменения');
   }
   return !mayAssess ? result('solo', 'Для локального изменения достаточно одного исполнителя')

@@ -21,7 +21,7 @@ test('only actual measurements get labels, expired readings are distinct from an
   assert.equal(modelLoad(current, 150).level, 'elevated')
   assert.equal(modelLoad(current, 200).stale, true)
   assert.match(modelLoad(current, 150).text, /каталог CLI/)
-  assert.match(modelLoadNotice([missing], 150), /не передал/)
+  assert.equal(modelLoadNotice([missing], 150), 'В каталоге нет данных о загрузке моделей.')
   assert.match(modelLoadNotice([current, missing], 150), /по данным CLI/)
   assert.match(modelLoadNotice([current, missing], 200), /Свежих данных/)
 })

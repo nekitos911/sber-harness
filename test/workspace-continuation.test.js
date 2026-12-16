@@ -7,7 +7,7 @@ import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const cliEntry = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
 
-async function exercise(t, directive, env = {}, { enabled = false, queue = false } = {}) {
+async function exercise(t, directive, env = {}, { enabled = false, queue = false, project = false } = {}) {
   const root = tmpDir();
   makeRepo(path.join(root, 'repo'));
   const shim = path.join(root, 'fixture.cmd');
@@ -24,7 +24,9 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
       modelsDiscovery: null, transport: 'acp', approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'],
       userSettingsPath, env: { ...env, MOCK_PERMISSION_LOG: log, ...(queue && { MOCK_PERMISSION_GATE: gate }) } } } });
   t.after(async () => { await h.close(); rmrf(root); });
-  const { body: chat } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: root });
+  const { body: chat } = await h.api('POST', '/api/sessions', {
+    kind: 'chat', agent: 'fixture', cwd: project ? path.join(root, 'repo') : root,
+  });
   const route = '/api/sessions/' + chat.id;
   const clientMessageId = 'validation-input';
   const res = await fetch(h.srv.url + route + '/attachments?name=work.zip', {
@@ -44,7 +46,8 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
     const s = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
     return s.turnCount >= (queue ? 2 : 1) && !s.turnClosing && !s.executionQueued && s.status !== 'running' && s;
   });
-  assert.ok(state.routingId && state.readOnly && state.atRoot);
+  if (project) assert.ok(!state.atRoot && !state.parentId);
+  else assert.ok(state.routingId && state.readOnly && state.atRoot);
   const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   const messages = (await h.api('GET', route + '/messages')).body;
   const receipt = (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
@@ -71,6 +74,82 @@ for (const [label, directive, env] of [
   assert.equal(prompts[1].sessionId, prompts[0].sessionId);
   assert.doesNotMatch(prompts[1].text, /Собери контракты сервисов|work\.zip/);
   assert.match(prompts[1].text, /Продолжай/);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+});
+
+test('context diagnostics count exact payload bytes and large repeated replies without storing response contents', async t => {
+  const { prompts, state } = await exercise(t, '#large-replies');
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(state.lastAcpPayload, { turn: 1, promptBytes: Buffer.byteLength(prompts[0].text),
+    toolBytes: 14404, largestToolBytes: 4800, repeatedToolBytes: 4800, omittedHintBytes: 0 });
+});
+
+test('a provider turn limit after progress text resumes once without resending the job or attachment', async t => {
+  const { prompts, messages, state } = await exercise(t, '#after-progress #actual-turn-limit');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /Лимит действий предыдущего запроса исчерпан/);
+  assert.match(prompts[1].text, /list_results.*save_result/);
+  assert.deepEqual(state.lastAcpLimit, { turn: 1, stopReason: 'max_turn_requests', toolCalls: 1 });
+  assert.deepEqual(state.lastAcpTurn, { turn: 2, stopReason: 'end_turn', toolCalls: 0 });
+  assert.doesNotMatch(prompts[1].text, /Собери контракты сервисов|work\.zip/);
+  assert.equal(messages.filter(m => m.tool?.id === 'read-coverage').length, 1);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+  assert.ok(!state.openQuestionCount && !state.waitingFor);
+});
+
+test('a failed last tool followed by text does not authorize another request', async t => {
+  const { prompts } = await exercise(t, '#after-progress #actual-turn-limit #failed-read');
+  assert.equal(prompts.length, 1);
+});
+
+test('the continuation budget is shared across repeated explicit limits after a progress note', async t => {
+  const { prompts, messages, state } = await exercise(t, '#after-progress', { MOCK_LIMIT_AFTER_PROGRESS: '1' });
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts.filter(p => p.text.includes('#after-progress')).length, 1);
+  assert.ok(messages.some(m => m.kind === 'system' && m.text.includes('исчерпал лимит действий')));
+  assert.equal(state.incompleteTurn, state.turnCount);
+});
+
+test('a mention of a limit in a normal answer is not a provider turn limit', async t => {
+  const { prompts, state } = await exercise(t, '#after-progress');
+  assert.equal(prompts.length, 1);
+  assert.equal(state.lastAcpTurn?.stopReason, 'end_turn');
+  assert.ok(!state.lastAcpLimit);
+});
+
+test('отключённый Code Mode направляет к доступному терминалу и чтению ZIP без нового вопроса', async t => {
+  const { prompts, messages, state } = await exercise(t, '#code-off');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /Code Mode.*run_shell_command/);
+  assert.match(prompts[1].text, /zip_list.*zip_read/);
+  assert.doesNotMatch(prompts[1].text, /Собери контракты сервисов|work\.zip|readArchive\(\)/);
+  assert.equal(messages.filter(m => m.tool?.name === 'exec').length, 1);
+  assert.match(messages.find(m => m.tool?.name === 'exec').tool.output, /Code Mode.*workspace_ops/);
+  assert.ok(!state.openQuestionCount && !state.waitingFor && !messages.some(m => m.permission || m.question));
+});
+
+test('обычный чат проекта проверяет реальные инструменты CLI без требования отсутствующего shellAvailable', async t => {
+  const { prompts, messages } = await exercise(t, '#code-off', {}, { project: true });
+  assert.equal(prompts.length, 2);
+  const next = prompts[1].text;
+  assert.doesNotMatch(next, /Только при shellAvailable=true/);
+  assert.match(next, /run_shell_command.*списке инструментов/);
+  assert.match(next, /не проси.*выбрать/iu);
+  assert.equal(messages.filter(m => m.tool?.name === 'exec').length, 1);
+});
+
+test('одинаковый текст в чужом инструменте не даёт ложный диагноз Code Mode', async t => {
+  const { prompts, messages } = await exercise(t, '#code-off #foreign-message');
+  // The generic unfinished-turn check may still nudge this silent coordinator.
+  assert.equal(messages.find(m => m.tool?.name === 'read_file').tool.output, 'Code Mode is no longer enabled.');
+  for (const prompt of prompts.slice(1)) assert.doesNotMatch(prompt.text, /Code Mode отключён/);
+});
+
+test('самостоятельный ответ после отказа exec не порождает лишний ход', async t => {
+  const { prompts, messages } = await exercise(t, '#code-off #end-turn');
+  assert.equal(prompts.length, 1);
   assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
 });
 
@@ -111,4 +190,76 @@ test('две ошибки вызова без имени дают возможн
   assert.ok(prompts.slice(1).every(p => p.text.includes('name') && !p.text.includes('work.zip')));
   assert.equal(messages.filter(m => m.tool?.status === 'error').length, 2);
   assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+});
+
+test('последняя ошибка параметров workspace_ops даёт подсказку на том же ходе работы без повторной отправки файлов', async t => {
+  const { prompts, messages } = await exercise(t, '#workspace-extra', { MOCK_WORKSPACE_EXTRA: '1' });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /workspace_ops/);
+  assert.match(prompts[1].text, /action.*read.*path/);
+  assert.doesNotMatch(prompts[1].text, /Собери контракты сервисов|work\.zip/);
+  const error = messages.find(m => m.tool?.id === 'ws-extra').tool;
+  assert.equal(error.status, 'error');
+  assert.match(error.output, /лишн/);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+});
+
+test('a provider rejection of send_message teaches both fields without inventing a new recipient', async t => {
+  const { prompts, messages } = await exercise(t, '#missing-message');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].text, /send_message.*to.*body/);
+  const attempts = messages.filter(m => m.tool?.name === 'mcp__harness__send_message');
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts.every(m => m.tool.status === 'error' && m.tool.output.includes('to') && m.tool.output.includes('body')));
+  assert.ok(!messages.some(m => m.agentMessage));
+});
+
+test('если после ошибки параметров уже есть ответ, второй запрос не нужен', async t => {
+  const { prompts, messages } = await exercise(t, '#workspace-extra #end-turn', { MOCK_WORKSPACE_EXTRA: '1' });
+  assert.equal(prompts.length, 1);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+});
+
+test('после неудачного сжатия агент сверяет итоги в новой сессии того же чата без повтора задания', async t => {
+  const root = tmpDir();
+  const shim = path.join(root, 'fixture.cmd');
+  const log = path.join(root, 'prompts.jsonl');
+  fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
+  const h = await startTestServer({ workspaces: { root, repos: [] }, recovery: { autoResume: true },
+    agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, isolatedHome: true,
+      modelsDiscovery: null, transport: 'acp', approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'],
+      userHooks: false, env: { MOCK_PERMISSION_LOG: log } } } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const { body: chat } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: root });
+  const route = '/api/sessions/' + chat.id;
+  const current = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+  const text = 'Сверь готовые отчёты #large-context';
+  await h.api('POST', route + '/messages', { text, clientMessageId: 'large-context' });
+  const stopped = await waitFor(async () => {
+    const s = await current();
+    return s.status === 'error' && !s.turnClosing && s.acpRecovery;
+  });
+  assert.equal(stopped.state, 'required');
+  assert.equal(stopped.reason, 'unknown_delivery');
+  assert.equal(stopped.contextTooLarge, true, JSON.stringify(stopped));
+  assert.equal((await h.api('POST', route + '/revive')).status, 200);
+  await waitFor(async () => { const s = await current(); return s.status === 'idle' && !s.acpRecovery && s.lastRecovery?.verifiedAt; });
+  const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  // The tool finished. Attempt compression in place before requiring a new context.
+  // This fixture returns plain text without proof of a smaller context.
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts[1].text, '/compress');
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.notEqual(prompts[2].sessionId, prompts[0].sessionId);
+  assert.match(prompts[2].text, /Восстановление прерванной работы/);
+  assert.equal(prompts.filter(p => p.text.endsWith(text)).length, 1);
+  assert.equal((await h.api('GET', route + '/messages')).body.filter(m => m.tool?.id === 'earlier').length, 1);
+  assert.match(prompts[2].text, /Все требования этого чата/);
+  assert.doesNotMatch(prompts[2].text, /До продолжения прочитай все страницы/);
+  await h.api('POST', route + '/messages', { text: 'Продолжай с отчёта', clientMessageId: 'after-check' });
+  await waitFor(async () => { const s = await current(); return s.turnCount === 3 && s.status === 'idle'; });
+  const next = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
+  assert.match(next.text, /Предыдущий ход сверки завершён/);
+  assert.match(next.text, /Продолжай с отчёта/);
 });

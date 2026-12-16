@@ -13,6 +13,57 @@ const command = 'node --test --test-concurrency=1 --test-reporter=spec "' + test
 const args = ['--test', '--test-concurrency=1', '--test-reporter=spec', testFile];
 const packageCommand = 'node --test --test-concurrency=6 --test-force-exit --test-timeout=180000 "test/*.test.js"';
 
+for (const changed of [false, true]) test('Windows stops only a verified local batch, changed=' + changed, windows, async t => {
+  const cwd = tmpDir('local batch ');
+  const command = 'cd /d "' + cwd + '" && .\\build.cmd';
+  fs.writeFileSync(path.join(cwd, 'build.cmd'), '@echo off\r\n"' + process.execPath + '" waiting.cjs\r\n');
+  fs.writeFileSync(path.join(cwd, 'waiting.cjs'), [
+    'const fs = require("node:fs");',
+    'const extra = process.argv[2] === "extra";',
+    'fs.writeFileSync(extra ? "grandchild" : "child", String(process.pid));',
+    'let child;',
+    'const timer = setInterval(() => {',
+    '  if (fs.existsSync("finish")) clearInterval(timer);',
+    '  else if (!extra && !child && fs.existsSync("grow")) child = require("node:child_process").spawn(',
+    '    process.execPath, [__filename, "extra"], { windowsHide: true, stdio: "ignore" });',
+    '}, 40);',
+    'setTimeout(() => clearInterval(timer), 25000).unref();',
+  ].join('\n'));
+  const at = Date.now();
+  const parent = spawn(process.execPath, ['-e', [
+    "const proc = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c',process.argv[1]],",
+    "{ windowsHide:true, windowsVerbatimArguments:true, stdio:'ignore' });",
+    "console.log(proc.pid);proc.on('exit',()=>process.exit(0));",
+  ].join('\n'), command], { cwd, windowsHide: true });
+  const ended = once(parent, 'exit');
+  t.after(async () => {
+    fs.writeFileSync(path.join(cwd, 'finish'), '');
+    await ended;
+    rmrf(cwd);
+  });
+  const [line] = await once(parent.stdout, 'data');
+  const pid = Number(line);
+  const pidFrom = file => waitFor(() => fs.existsSync(path.join(cwd, file)) && Number(fs.readFileSync(path.join(cwd, file))));
+  const child = await pidFrom('child');
+  const shell = { pid, startedAt: Date.now(), command, id: 'bg_batch' };
+  assert.equal(await proveShellChild({ parent, shell, at, cwd }), null);
+  assert.equal(await proveShellChild({ parent, shell: { ...shell, command: command + ' && other.cmd' }, at, cwd, approvedBatch: true }), null);
+  let reason;
+  const proof = await proveShellChild({ parent, shell, at, cwd, approvedBatch: true, rejected: r => { reason = r; } });
+  assert.ok(proof, reason);
+  if (changed) {
+    fs.writeFileSync(path.join(cwd, 'grow'), '');
+    const grandchild = await pidFrom('grandchild');
+    assert.equal(await proof.stop(), false);
+    for (const id of [pid, child, grandchild]) process.kill(id, 0);
+    return;
+  }
+  assert.equal(await proof.stop(), true);
+  await waitPidGone(pid);
+  await waitPidGone(child);
+  assert.equal(await proof.stop(), false);
+});
+
 function fixture(packageRun = false) {
   const cwd = tmpDir('local shell ');
   fs.mkdirSync(path.join(cwd, 'test'));

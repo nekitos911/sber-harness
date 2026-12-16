@@ -186,6 +186,24 @@ test('edited task, revised requirements and another accepted node invalidate an 
   }
 });
 
+test('different validation groups returning the same verdict are independent calls', async () => {
+  for (const status of ['ok', 'error']) {
+    const state = {};
+    for (let group = 0; group < 11; group++) {
+      const row = { id: 'group-' + group, name: 'mcp__fixture__validateSpec',
+        input: { document: 'paths: /group' + group }, status, output: 'validation error' };
+      assert.equal(await observeBehavior(state, row, 1), undefined);
+    }
+    assert.ok(!state.issued && !state.pending);
+  }
+  const same = {};
+  const request = { name: 'mcp__fixture__validateSpec', input: { document: 'paths: /same' },
+    status: 'error', output: 'validation error' };
+  let advice;
+  for (let i = 0; i < 3; i++) advice = await observeBehavior(same, { ...request, id: String(i) }, 1);
+  assert.match(advice.text, /Три одинаковых вызова/);
+});
+
 test('successful work, duplicate completions, waits and investigations are not loop evidence', async () => {
   const state = {};
   for (const op of [invalid('1','a'),invalid('2','a'),edit,invalid('3','a'),invalid('3','a'),invalid('4','a')])

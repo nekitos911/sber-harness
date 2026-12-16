@@ -175,6 +175,70 @@ test('a backend preference allows an explicit frontend assignment and excludes i
     [{ workspaceId: a.id, name: a.name, workArea: 'Бэкенд' }]);
 });
 
+test('a shared-folder coordinator admits eight independent services without changing roles or duplicating a plan', async t => {
+  const { h, a, b, root, call, open, state } = await setup(t);
+  const spaces = [a, b];
+  for (let i = 2; i < 8; i++) {
+    const folder = path.join(root.path, 'service-' + i);
+    fs.mkdirSync(folder);
+    const created = await h.api('POST', '/api/workspaces', { path: folder });
+    assert.equal(created.status, 200);
+    spaces.push(created.body);
+  }
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Server' } });
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const owner = await open(root, 'Собери отчёты по сервисам. Лучше раскидать работу на своих агентов, чтобы они параллельно делали. Код править не надо.');
+  assert.equal(owner.workRoute.executionMode, 'team');
+  const invoke = (name, args) => call(owner.id, name, args);
+  const workScope = spaces.map((ws, i) => row(ws.id, 'Сформировать отчёт ' + i, 'reports/result.md'));
+  const nodes = workScope.map(node);
+  const missing = await invoke('submit_plan', { nodes });
+  assert.equal(missing.body.code, 'ADMISSION_REJECTED');
+  assert.match(missing.body.hint, /writePaths/);
+  const wrong = await invoke('submit_plan', { nodes: nodes.map((node, i) => i ? node : { ...node, taskId: 'external' }), workScope });
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.body.code, 'ADMISSION_REJECTED');
+  assert.match(wrong.body.hint, /taskId/);
+  const inline = nodes.map(({ writePaths, ...rest }) => ({ ...rest, agent: owner.agent }));
+  const outside = await invoke('submit_plan', { nodes: [{ ...inline[0], writePaths: ['other.txt'] }, ...inline.slice(1)], workScope });
+  assert.equal(outside.status, 403);
+  assert.equal(outside.body.code, 'ADMISSION_REJECTED');
+  const accepted = await invoke('submit_plan', { nodes: inline, workScope });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.nodes.length, 8);
+  assert.equal((await invoke('submit_plan', { nodes, workScope })).body.id, accepted.body.id);
+  assert.equal((await state()).sessions.length, 1, 'admission while paused must not run a real worker');
+});
+
+test('a team with context assistance off can submit exact output paths once and inspect the real plan state', async t => {
+  const { h, a, b, root, call, open, state } = await setup(t);
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Reports', smartFeatures: { context: false } } });
+  const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+  await h.api('POST', '/api/runtime/pause', { instanceId });
+  const owner = await open(root, 'Распредели отчёты между исполнителями. Не выполняй работу за агентов.');
+  const invoke = (name, args = {}) => call(owner.id, name, args);
+  const before = (await invoke('plan_status')).body;
+  assert.equal(before.hasPlan, false);
+  assert.equal(before.executionMode, 'team');
+  assert.equal(before.nextAction, 'submit_plan');
+  const nodes = [a, b].map((project, i) => node(row(project.id, 'Report ' + i, 'out/result.md'), i));
+  const unknown = await invoke('submit_plan', { scopeFromNodes: true, nodes: [{ ...nodes[0], workspaceId: root.id }] });
+  assert.equal(unknown.body.code, 'ADMISSION_REJECTED');
+  assert.match(unknown.body.hint, /workspace_list/);
+  assert.equal((await invoke('submit_plan', { scopeFromNodes: true, nodes: [{ ...nodes[0], writePaths: undefined }] })).status, 409);
+  const valid = await invoke('submit_plan', { nodes, scopeFromNodes: true });
+  assert.equal(valid.status, 200, JSON.stringify(valid.body));
+  assert.equal(valid.body.workScope.length, 2);
+  for (const n of nodes) {
+    const area = valid.body.workScope.find(w => w.workspaceId === n.workspaceId);
+    assert.deepEqual(area.writePaths, n.writePaths);
+    assert.deepEqual(area.criteria, n.acceptance);
+  }
+  assert.equal((await invoke('plan_status')).body.id, valid.body.id);
+  assert.equal((await state()).sessions.length, 1);
+});
+
 test('ordinary plans pin exact related files, reject new writers on revision and stop a direct bypass', async t => {
   const { h, a, b, patch, open, call, state } = await setup(t);
   assert.equal((await h.api('PUT', '/api/settings', { orchestration: { smartFeatures: { context: false } } })).status, 200);
@@ -187,7 +251,15 @@ test('ordinary plans pin exact related files, reject new writers on revision and
   const nodes = workScope.map(node);
   assert.equal((await tool('worker_start', { spec: 'bypass', workspace: a.id })).status, 409);
   assert.equal((await tool('worker_run', { spec: 'bypass', workspace: b.id })).status, 409);
-  assert.equal((await tool('submit_plan', { nodes })).status, 409);
+  const missingScope = await tool('submit_plan', { nodes });
+  assert.equal(missingScope.status, 409);
+  assert.equal(missingScope.body.execution, 'not_executed');
+  assert.match(missingScope.body.hint, /writePaths/);
+  const missingFiles = await tool('submit_plan', { nodes: nodes.map(({ writePaths, ...rest }) => rest), workScope });
+  assert.equal(missingFiles.status, 403);
+  assert.equal(missingFiles.body.code, 'ADMISSION_REJECTED');
+  assert.equal(missingFiles.body.retry, 'after_correction');
+  assert.match(missingFiles.body.hint, /nodes\[\]\.writePaths/);
   const separate = (await h.api('POST', '/api/tasks', { workspaceId: b.id, title: 'Отдельное поручение другой команды' })).body;
   const extra = { ...nodes[1], taskId: separate.id };
   assert.equal((await tool('submit_plan', { nodes: [nodes[0], extra], workScope })).status, 403);
@@ -239,8 +311,14 @@ test('context=false stops semantic shortcuts and ordinary assessment, keeps expl
   const list = await tools(local.id);
   assert.equal(list.some(item => item.name === 'assess_work'), false);
   assert.equal(list.find(item => item.name === 'inspect_context').inputSchema.properties.include_work, undefined);
-  assert.equal((await call(local.id, 'inspect_context', { include_work: true })).status, 403);
-  assert.equal((await call(local.id, 'inspect_context', { include_work: true, include_git: true, include_checks: true })).status, 403);
+  const stale = await call(local.id, 'inspect_context', { include_work: true });
+  assert.equal(stale.status, 200);
+  assert.deepEqual(stale.body, { unavailable: ['workAssessment'] });
+  const partial = await call(local.id, 'inspect_context', { include_work: true, include_git: true, include_checks: true });
+  assert.equal(partial.status, 200);
+  assert.equal(partial.body.workAssessment, undefined);
+  assert.equal(partial.body.git.workspaceId, a.id);
+  assert.ok(partial.body.checks);
   assert.equal((await call(local.id, 'assess_work', { finding: 'answer', source_message_id: 'invented' })).status, 403);
   const legacy = await open(root, 'Оценка обработки событий');
   assert.equal((await call(legacy.id, 'assess_work', { finding: 'local_edit' })).status, 200);

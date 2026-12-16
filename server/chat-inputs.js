@@ -87,3 +87,35 @@ export function sentReadRoot(run, published, input) {
   } catch { /* a missing or replaced file is outside the grant */ }
   return null;
 }
+
+// Drafts share the upload directory. Enumerate only files referenced by
+// genuine user deliveries and the verified copies published to the CLI.
+export function sentZip(run, published, messages, input) {
+  const choices = new Map();
+  for (const [file, sha] of published ?? []) {
+    if (/\.zip$/iu.test(file)) choices.set(file, { name: path.basename(file).slice(21), sha });
+  }
+  const uploads = path.join(run, 'attachments');
+  for (const m of messages) {
+    if (m.kind !== 'user' || m.from !== 'user' || m.agentMessage || m.answerTo || m.imported ||
+        !m.queueId || ['queued', 'cancelled'].includes(m.deliveryState)) continue;
+    const block = attachmentBlock.exec(m.text ?? '');
+    if (!block) continue;
+    for (const line of block[1].trimEnd().split('\n')) {
+      const file = line.replace(/^\d+\. /u, '');
+      const name = path.basename(file);
+      if (path.join(uploads, name) !== file || !/^\d{8}-\d{6}-[^/\\:\x00-\x1f]+\.zip$/iu.test(name)) continue;
+      const short = name.slice(16);
+      if ([...choices.values()].some(entry => entry.name === short && entry.sha) && input !== file) continue;
+      choices.set(file, { name: short });
+    }
+  }
+  const matches = [...choices].filter(([file, info]) => !input || file === input || path.basename(file) === input || info.name === input);
+  if (!matches.length) throw Object.assign(new Error('Укажите ZIP, отправленный в этом чате.'), { status: 404 });
+  if (matches.length > 1) return { archives: matches.map(([file]) => path.basename(file)).slice(0, 100) };
+  const [file, { sha }] = matches[0];
+  if (sha ? !sentReadRoot(run, published, file) : path.dirname(file) !== directory(run, 'attachments')) invalid();
+  const bytes = bytesOf(file);
+  if (sha && digest(bytes) !== sha) invalid();
+  return { path: file, bytes };
+}

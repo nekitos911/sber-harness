@@ -18,7 +18,7 @@ import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
 import { AutoApproval, BackgroundShellStep, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
-import { splitAttachments } from '../../lib/attachments'
+import { attachmentName, copyMessageBody, splitAttachments } from '../../lib/attachments'
 import { safeToolText } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
 import { reconnectMcp } from '../../lib/sessionActions'
@@ -98,7 +98,9 @@ function ReconnectButton({ m }: { m: Message }) {
   )
 }
 
-function MessageDelivery({ message: m, text, attachments = false, reply }: { reply?: (value: MessageReply) => void; message: Message; text: string; attachments?: boolean }) {
+function MessageDelivery({ message: m, text, paths = [], attachments = false, reply }: { reply?: (value: MessageReply) => void; message: Message; text: string; paths?: string[]; attachments?: boolean }) {
+  const body = copyMessageBody(text, paths)
+  const namesOnly = !body.trim() && paths.length > 0
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ state?: Message['deliveryState']; text?: string }>({})
@@ -127,7 +129,9 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
     cli_activity: 'Агент начал отвечать',
     completed: m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
     cancelled: 'Сообщение отменено до передачи',
-    unknown_delivery: 'Результат доставки неизвестен',
+    unknown_delivery: m.deliveryVia === 'mcp'
+      ? 'Передача агенту не подтверждена'
+      : 'Принято сервером · итог хода не подтверждён',
   }
   return <>
     {(deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
@@ -138,9 +142,9 @@ function MessageDelivery({ message: m, text, attachments = false, reply }: { rep
         aria-label={busy ? 'Отменяем…' : labels.queued} data-tip={busy ? 'Отменяем…' : labels.queued}>
         <Clock3 aria-hidden />
       </span>}
-      {(text.trim() || attachments) && <CopyTextButton text={text.trim() ? text : m.displayText || m.text}
-        what={attachments ? text.trim() ? 'текст без вложений' : 'ссылки на вложения' : undefined}
-        label={attachments ? text.trim() ? 'Скопировать текст без вложений' : 'Скопировать ссылки на вложения' : undefined} />}
+      {(body.trim() || namesOnly) && <CopyTextButton text={namesOnly ? paths.map(attachmentName).join('\n') : body}
+        what={namesOnly ? 'имена файлов' : attachments ? 'текст без вложений' : undefined}
+        label={namesOnly ? 'Скопировать имена файлов' : attachments ? 'Скопировать текст без вложений' : undefined} />}
       {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={busy} onClick={() => void act(true)} />}
       <ReplyButton m={m} reply={reply} />
       {canCheck && <IconButton size="sm" label="Проверить квитанцию" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
@@ -199,7 +203,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
         {m.command && <Disclosure summary={`Команда /${m.command.name}`}><Markdown text={m.command.text} /></Disclosure>}
       </div>
     </Disclosure>
-    <MessageDelivery message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
+    <MessageDelivery message={m} text={text} paths={paths} attachments={!!(paths.length || pasted.refs.length)} /></>
   }
   return (
     <><div className={fromHarness ? 'msg msg-harness' : 'msg msg-user'}>
@@ -219,7 +223,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
         </Disclosure>
       )}
     </div>
-    <MessageDelivery key={m.clientMessageId ?? m.id} reply={reply} message={m} text={text} attachments={!!(paths.length || pasted.refs.length)} /></>
+    <MessageDelivery key={m.clientMessageId ?? m.id} reply={reply} message={m} text={text} paths={paths} attachments={!!(paths.length || pasted.refs.length)} /></>
   )
 }
 
@@ -322,7 +326,6 @@ function EditBlock({ message, edit }: { message: Message; edit: ChatEdit }) {
     {cwd && <PointMenu at={at} onClose={() => setAt(null)} items={at ? fileMenuItems(cwd, file, canOpen) : []} label={`Действия с ${basename(file)}`} />}
     <Disclosure
       className="msg tool tool-edit"
-      defaultOpen={lines.length <= 16}
       chevron="end"
       summary={<>
         <ToolStatus status={tool.status} />

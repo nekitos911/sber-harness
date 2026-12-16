@@ -4,6 +4,7 @@ import { ensureMessages } from '../ws'
 import type { Session } from '../types'
 import { cliLive, dur, sessionVisualState, STATE_LABEL } from './sessionState'
 import { turnStartLabel } from './turnStart'
+import { compressionActivity, isContextCompacting } from '../components/chat/contextCompaction'
 
 /** Name of the tool the session is running right now (from its transcript, when loaded). */
 export function useCurrentTool(s: Session) {
@@ -77,6 +78,7 @@ export function useStateLine(s: Session) {
   const start = useTurnStart(s)
   useSecondTick(v === 'running' || v === 'starting' || v === 'stalled')
   const now = Date.now()
+  if (isContextCompacting(s) && !s.stopping) return compressionActivity(s.compression, now)
   if (v === 'running') return start ? `работает · ${dur(now - start)}` : 'работает'
   if (v === 'starting') return `${turnStartLabel(s).toLowerCase()} · ${dur(now - (s.turnStartedAt ?? s.lastActivityAt))}`
   if (v === 'stalled') return `нет вывода ${dur(now - (s.lastEventAt ?? s.lastActivityAt))}`
@@ -87,6 +89,7 @@ export function useStateLine(s: Session) {
 export function useStartingLabel(s: Session) {
   const starting = s.status === 'running' && s.phase === 'starting'
   const sec = useElapsed(s.turnStartedAt ?? s.lastActivityAt, starting)
+  if (starting && isContextCompacting(s) && !s.stopping) return compressionActivity(s.compression)
   if (starting && s.startWait) return `Ждёт своей очереди на запуск (${s.startWait}-й): агенты стартуют по очереди, чтобы не перегружать машину`
   return starting ? `${turnStartLabel(s)} · ${sec} с${s.startNote ? ' — ' + s.startNote : ''}` : ''
 }

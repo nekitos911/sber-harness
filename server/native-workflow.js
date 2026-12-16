@@ -8,7 +8,7 @@ import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, c
 import { documentObservation } from './document-observation.js';
 import { redactHistory } from './acp-recovery.js';
 import { reviewForChanges, taskIntakeMethod, taskMethod } from './task-method.js';
-import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
+import { discoverSddWorkflows, readSddWorkflow, startupSkillPage } from './sdd-workflows.js';
 import { smartEnabled } from './smart-features.js';
 import { createWorkflowSkillDelivery, presentMethod, workflowSkillPhase } from './workflow-skills.js';
 import { runCheck, suggestCheck } from './checks.js';
@@ -307,20 +307,27 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return workArea?.trim() ? [{ workspaceId: w.id, name: w.name, workArea }] : [];
     });
   }
-  const offerMethod = createWorkflowSkillDelivery({ lookup: v,
+  const skillOptions = (s) => ({ cwd: s.cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
+      role: s.sddParticipant?.stage === 'research' || s.workflow?.documentAction === 'analyse' ? 'analyst' : s.workflowVerifier ? 'verifier'
+        : s.role === 'reviewer' ? 'reviewer' : s.workflow?.intent === 'draft-sdd' ? 'author' : nativeLead(s) || s.role === 'coordinator' ? 'coordinator' : 'implementer',
+      documentationOnly: s.workflow?.intent === 'draft-sdd' || s.plan?.access === 'read' || !!s.sddParticipant,
+      disabledSkills: config.agents[s.agent]?.disabledSkills,
+      contextLimit: s.contextLimit, contextTokens: s.context?.tokens, contextEpoch: s.providerAliases?.at(-1)?.retiredAt,
+      turn: s.turnCount, nativeSkill: config.agents[s.agent]?.launcher === 'gigacode' &&
+        s.providerTools?.turn === s.turnCount && s.providerTools.skill });
+  const offerMethod = createWorkflowSkillDelivery({ lookup: v, options: skillOptions,
     publish: (s, record) => {
       state[s.id] = record;
       store.commitDb();
       if (s.nativeWorkflow) sessions.update(s.id, { nativeWorkflow: { ...s.nativeWorkflow, methodRevision: record.methodRevision } });
     },
-    options: (s) => ({ cwd: s.cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
-      role: s.sddParticipant?.stage === 'research' || s.workflow?.documentAction === 'analyse' ? 'analyst' : s.workflowVerifier ? 'verifier'
-        : s.role === 'reviewer' ? 'reviewer' : s.workflow?.intent === 'draft-sdd' ? 'author' : nativeLead(s) ? 'coordinator' : 'implementer',
-      documentationOnly: s.workflow?.intent === 'draft-sdd' || s.plan?.access === 'read' || !!s.sddParticipant,
-      disabledSkills: config.agents[s.agent]?.disabledSkills,
-      contextLimit: s.contextLimit, contextTokens: s.context?.tokens, contextEpoch: s.providerAliases?.at(-1)?.retiredAt,
-      turn: s.turnCount, nativeSkill: config.agents[s.agent]?.launcher === 'gigacode' &&
-        s.providerTools?.turn === s.turnCount && s.providerTools.skill }),
+  });
+  // Free chats use the same local catalogue, roles, cursor and size limits.
+  // Do not create a workflow or persist excerpts just to read an instruction.
+  const chatSkills = new WeakMap();
+  const offerChatSkill = createWorkflowSkillDelivery({
+    lookup: s => chatSkills.get(s), options: skillOptions,
+    publish: (s, record) => chatSkills.set(s, record),
   });
   const methodRequest = (s, fields) => ({ ...fields,
     text: sessions.messages(s.id).findLast((m) => m.kind === 'user' && m.from === 'user')?.text?.slice(0, 4000) ?? '' });
@@ -1039,6 +1046,24 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return { ...this.detail(s), method, profile, ...(changeDirectory ? { changeDirectory } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
     },
     skill(s, args) {
+      if (args.phase === 'profile') {
+        if (s.workflowVerifier || s.blindReview || s.acpRecovery || !smartEnabled(config, 'skills') ||
+            !sessions.mcpAttempt(s.id)?.id || s.status !== 'running' || s.stopping) fail(403, 'Нет активного поручения');
+        return startupSkillPage(config.agents[s.agent], args)
+          ?? { available: false, reason: 'Личная методика недоступна или изменилась. Уточните её версию перед продолжением.' };
+      }
+      if (!s.workflow && !s.workflowVerifier && !s.blindReview && !s.sddParticipant && s.launcherId === 'gigacode') {
+        const lease = sessions.mcpAttempt(s.id)?.id;
+        if (!lease || s.status !== 'running' || s.stopping || !smartEnabled(config, 'skills')) fail(403, 'Нет активной попытки для чтения навыка');
+        if (!['requirements', 'implementation', 'review', 'completion'].includes(args.phase)) fail(400, 'Неизвестный этап методики');
+        if (!args.reason?.trim() && !args.digest) fail(400, 'Укажите, зачем этот навык нужен для текущей задачи');
+        if (chatSkills.get(s)?.lease !== lease) chatSkills.set(s, { lease, revision: s.turnCount });
+        const found = offerChatSkill(s, s, args.phase, 'workflow-skill', args);
+        if (!found) return { available: false, reason: 'Проверьте точное имя через inspect_context с параметром skill_query.' };
+        const { confirm, release, ...result } = found;
+        confirm?.();
+        return result;
+      }
       const record = v(s);
       if (record && args.name === 'apply' && args.phase === 'implementation' && record.phase === 'implementing' && record.change && nativeWork(s) && !nativeLead(s)) {
         const read = applyProcedure(s, record);

@@ -8,6 +8,20 @@ import { fileURLToPath } from 'node:url';
 import { checkArgs } from '../server/tool-arguments.js';
 import { api, askAndWait, runAndWait } from '../mcp/harness-mcp.js';
 
+async function closeTestServer(server) {
+  const closed = new Promise(resolve => server.close(resolve));
+  server.closeAllConnections();
+  await closed;
+  // Node's forced test shutdown on Windows can race pending TCP close callbacks.
+  if (process.platform === 'win32') {
+    const deadline = Date.now() + 3000;
+    while (process.getActiveResourcesInfo().some(n => n === 'TCPServerWrap' || n === 'TCPSocketWrap')) {
+      if (Date.now() >= deadline) assert.fail('HTTP test connections are still open');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+}
+
 test('empty arguments suggest only schema fields and alternatives, with bounded diagnostics', () => {
   const text = { type: 'string', pattern: '\\S' };
   const schema = { type: 'object', properties: { task_id: text, spec: text },
@@ -46,7 +60,7 @@ test('stdio rejects repeated invalid calls without HTTP, preserves empty reads a
     windowsHide: true, env: { ...process.env, HARNESS_TOKEN: 'test', HARNESS_SESSION_ID: '', HARNESS_SERVER_JSON: '',
       HARNESS_CREDENTIAL_EXCHANGE: '0', HARNESS_URL: 'http://127.0.0.1:' + server.address().port },
   });
-  t.after(() => { child.kill(); server.closeAllConnections(); server.close(); });
+  t.after(() => { child.kill(); return closeTestServer(server); });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const send = (id, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: params ? 'tools/call' : 'tools/list', params }) + '\n');
   const reply = async id => {
@@ -87,7 +101,7 @@ test('closing bridge stdin releases a stalled HTTP request', { timeout: 8000 }, 
     windowsHide: true, env: { ...process.env, HARNESS_TOKEN: 'test', HARNESS_SESSION_ID: '', HARNESS_SERVER_JSON: '',
       HARNESS_CREDENTIAL_EXCHANGE: '0', HARNESS_URL: 'http://127.0.0.1:' + server.address().port },
   });
-  t.after(() => { if (child.exitCode == null) child.kill(); server.closeAllConnections(); server.close(); });
+  t.after(() => { if (child.exitCode == null) child.kill(); return closeTestServer(server); });
   const request = once(server, 'request');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 1 }) + '\n');
   await request;
@@ -121,7 +135,7 @@ test('ambiguous writes never retry on connection loss, unreadable success or an 
     res.writeHead(503, { 'content-type': 'application/json' }).end(JSON.stringify({ retryable: true }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  t.after(() => closeTestServer(server));
   const saved = { ...process.env };
   Object.assign(process.env, { HARNESS_URL: 'http://127.0.0.1:' + server.address().port, HARNESS_TOKEN: 'fixture',
     HARNESS_SERVER_JSON: '', HARNESS_CREDENTIAL_EXCHANGE: '0' });

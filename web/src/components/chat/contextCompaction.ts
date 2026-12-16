@@ -41,6 +41,34 @@ export function compactionSummary(before: number, after: number) {
 
 export const compactionWaitLabel = 'В очереди · ждёт сжатия контекста'
 
+export function compressionActivity(c: Session['compression'], now = Date.now()) {
+  if (c?.freshContext) return 'Переносит задачу в новый контекст'
+  if (!c?.retryAttempt || !c.retryLimit) return 'Сжимает контекст'
+  const seconds = Math.max(0, Math.ceil(((c.retryAt ?? now) - now) / 1000))
+  const attempt = `повтор ${c.retryAttempt} из ${c.retryLimit}`
+  return seconds ? `Сжатие контекста · ${attempt} через ${seconds} с` : `Сжимает контекст · ${attempt}`
+}
+
+export function compressionDetail(c: Session['lastCompression']) {
+  if (!c) return null
+  if (c.freshContext) return `Повторов сжатия: ${c.attempts} · работа продолжена в новом контексте`
+  if (c.state === 'completed' && c.before && c.after) return `${compactionSummary(c.before, c.after)} · повторов ${c.attempts}`
+  const labels = {
+    exhausted: 'Повторы исчерпаны', interrupted: 'Повтор пропущен · требуется сверка',
+    unconfirmed: 'Сжатие не подтверждено', retry_later: 'Сервис просит подождать дольше минуты',
+    stopped: 'Сжатие остановлено', rejected: 'Сжатие отклонено',
+  }
+  const blockers = {
+    pending_tool: 'Нет результата вызова инструмента', unmatched_tool: 'Не удалось сопоставить вызов и ответ',
+    tool_failed: 'Нужна сверка результата инструмента после ошибки', session_changed: 'Сеанс изменился или остановлен',
+    session_busy: 'Состояние чата не позволяет сжать контекст', permission: 'Не решён вопрос о доступе или действие отклонено',
+    unsettled_request: 'Остался незавершённый запрос ACP',
+  }
+  const label = (c.blocker && blockers[c.blocker]) || (c.reason ? labels[c.reason] : 'Сжатие не завершилось')
+  const count = c.attempts || c.blocker ? `${c.attempts} из ${c.retryLimit ?? 2}` : null
+  return [label, count, c.httpStatus && `HTTP ${c.httpStatus}`].filter(Boolean).join(' · ')
+}
+
 export function isContextCompacting(session?: { status: string; phase?: string | null; compression?: Session['compression'] }) {
   return session?.compression ? session.compression.state === 'running'
     : session?.status === 'running' && session.phase === 'compacting'
@@ -58,7 +86,7 @@ function errorIdentity(message: Message) {
   return { heading: heading.replace(queueOutcome, ''), details: details || message.runInfo ? JSON.stringify([details, message.runInfo]) : '' }
 }
 
-export type ContextCommandResult = { before: number; after: number; model?: string } | 'no-report' | 'completed'
+export type ContextCommandResult = { before: number; after: number; model?: string; attempts?: number } | 'no-report' | 'completed'
 type QuietCompaction = { request: Message; hasOutcome: boolean; errors: Message[]; repeats: Map<string, Message>; result?: ContextCommandResult }
 
 function groupRepeatedErrors(turn: QuietCompaction) {
@@ -130,6 +158,11 @@ export function previewAnswer(m: Message) {
 function commandResult(output: Message[], detail: boolean): ContextCommandResult | undefined {
   if (!output.every(m => m.kind === 'assistant' || m.kind === 'system')) return
   if (detail) return output.length === 1 && output[0].text.trimEnd() === 'Command executed successfully.' ? 'no-report' : undefined
+  const receipt = output.length === 1 && output[0].kind === 'system' && output[0].compressionReceipt
+  if (receipt && (receipt.attempts === 1 || receipt.attempts === 2)) {
+    const tokens = counts(String(receipt.before), String(receipt.after))
+    if (tokens) return { ...tokens, attempts: receipt.attempts }
+  }
   // Строка прогресса может прийти отдельно. Не склеиваем произвольные фрагменты ответа.
   const split = output.length === 2 && output[0].text.trimEnd() === 'Compressing context...'
   if (!split && output.length !== 1) return

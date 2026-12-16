@@ -18,7 +18,9 @@ export const evidenceDigest = (value) => createHash('sha256').update(JSON.string
 // Read from one descriptor, then confirm that the path still names that exact file.
 export function validationArtifact(cwd, file) {
   if (!validArtifactPath(file) || !cwd || !path.isAbsolute(cwd)) return null;
-  const maxBytes = 64000;
+  // Match the document limit in workspace_ops. Verification pins the whole
+  // document in the assigned tree, including bytes after the first page.
+  const maxBytes = 2 * 1024 * 1024;
   const identity = (stat) => [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs, stat.nlink].map(String);
   let fd;
   try {
@@ -69,19 +71,32 @@ function validExpectation(test) {
 }
 
 export const requiredMcpSchema = { type: 'array', maxItems: 16, items: { type: 'object', additionalProperties: false,
-  properties: { server: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,96}$' }, tool: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,128}$' },
+  properties: { server: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,96}$' }, tool: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,231}$',
+    description: 'Tool name on this server. A qualified mcp__server__tool must name the same server.' },
+    purpose: { type: 'string', enum: ['report'],
+      description: 'For audits of the current state only. Requires a complete result from the exact tool. Findings remain visible and do not establish a pass. Omit for a required positive verdict.' },
     expect: expectSchema, artifactPath: { type: 'string', maxLength: 500 }, operation: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,64}$' } }, required: ['server'] } };
 
 export function planMcp(value, field = 'requiredMcp') {
   if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 16) fail(400, 'Неверный ' + field);
+  value = value.map(row => {
+    if (typeof row?.tool !== 'string' || !row.tool.startsWith('mcp__')) return row;
+    const parts = row.tool.split('__');
+    if (parts.length !== 3 || parts[1] !== row.server || !parts[2]) {
+      fail(400, 'В ' + field + ' укажите сервер в server и короткое имя его инструмента в tool.');
+    }
+    return { ...row, tool: parts[2] };
+  });
   const valid = (name, max) => typeof name === 'string' && name.length <= max && /^[\w.-]+$/.test(name) && !name.includes('__');
-  if (!Array.isArray(value) || value.length > 16 || value.some((row) => !row || !valid(row.server, 96) ||
-    row.server === 'harness' || Object.keys(row).some((key) => !['server', 'tool', 'expect', 'artifactPath', 'operation'].includes(key)) ||
+  if (value.some((row) => !row || !valid(row.server, 96) ||
+    row.server === 'harness' || Object.keys(row).some((key) => !['server', 'tool', 'expect', 'artifactPath', 'operation', 'purpose'].includes(key)) ||
+    Object.hasOwn(row, 'purpose') && (row.purpose !== 'report' || !row.tool || row.expect || row.artifactPath) ||
     Object.hasOwn(row, 'artifactPath') && (!validArtifactPath(row.artifactPath) || !valid(row.tool, 128)) ||
     Object.hasOwn(row, 'operation') && (!row.artifactPath || !valid(row.operation, 64)) ||
     Object.hasOwn(row, 'expect') && !validExpectation(row.expect) ||
     Object.hasOwn(row, 'tool') && !valid(row.tool, 128))) fail(400, 'Неверный ' + field);
-  const requirements = value.map(({ server, tool, expect, artifactPath, operation }) => ({ server, ...(tool && { tool }),
+  const requirements = value.map(({ server, tool, expect, artifactPath, operation, purpose }) => ({ server, ...(tool && { tool }), ...(purpose && { purpose }),
     ...(artifactPath && { artifactPath }), ...(operation && { operation }),
     ...(expect && { expect: { path: expect.path, op: 'equals', value: expect.value } }) }));
   return [...new Map(requirements.map((r) => [JSON.stringify(r), r])).values()].sort((a, b) =>
@@ -108,7 +123,7 @@ function negative(body) {
 
 function indeterminate(body) {
   return [body.ok, body.valid, body.isValid, body.passed, body.success, body.verdict].some(value =>
-    value !== undefined && value !== true && !(typeof value === 'string' && accepted.test(value.trim()))) ||
+    value !== undefined && typeof value !== 'boolean' && !(typeof value === 'string' && (accepted.test(value.trim()) || rejected.test(value.trim())))) ||
     typeof body.status === 'string' && /^(unknown|pending|skipped|not_evaluated|partial)$/i.test(body.status.trim()) ||
     body.truncated === true;
 }
@@ -116,12 +131,14 @@ function indeterminate(body) {
 // Only result roots supply selectors. Any nested error, including a sibling batch item, can veto them.
 export function inspectToolResult({ observation, resultBlocks, output }) {
   const bodies = [];
+  const maxItems = 65536;
   let failed = false, incomplete = false, warnings = false, count = 0;
+  let finding = false, toolError = false, structured = false;
   function collect(raw, depth = 0, role = 'root') {
-    if (depth > 12 || ++count > 128) { incomplete = true; return; }
+    if (depth > 24 || ++count > maxItems) { incomplete = true; return; }
     let body = raw;
     if (typeof raw === 'string') {
-      if (raw.length > 32768) { incomplete = true; return; }
+      if (Buffer.byteLength(raw) > 2 * 1024 * 1024) { incomplete = true; return; }
       // Prose, including a description of a failure, has no machine-readable verdict.
       if (!/^\s*[\[{]/.test(raw)) return;
       try { body = JSON.parse(raw); } catch { incomplete = true; return; }
@@ -130,19 +147,28 @@ export function inspectToolResult({ observation, resultBlocks, output }) {
     if (Array.isArray(body)) {
       if (role === 'root') bodies.push(body);
       for (const item of body) {
-        if (count >= 128) { incomplete = true; break; }
+        if (count >= maxItems) { incomplete = true; break; }
         collect(item, depth + 1, role === 'nested' ? 'nested' : 'block');
       }
       return;
     }
     warnings ||= body.hasWarnings === true || [body.warning, body.warnings, body.warningCount].some(hasErrors) ||
       [body.level, body.severity, body.status, body.verdict].some(v => typeof v === 'string' && /^warn(?:ing|ings)?$/i.test(v.trim()));
+    // A successful audit can discover violations. A tool/HTTP failure or
+    // incomplete response never proves that the audit returned a result.
+    structured ||= Object.keys(body).some(k => !['type', 'content', 'text', 'isError', 'status', 'statusCode', 'httpStatus', 'httpStatusCode', 'result', 'structuredContent'].includes(k));
+    toolError ||= body.isError === true || hasErrors(body.error) || badStatus(body) ||
+      typeof body.status === 'string' && /^(?:[45]\d\d|error|denied)$/i.test(body.status.trim());
+    finding ||= body.valid === false || body.isValid === false || body.passed === false ||
+      body.hasErrors === true || hasErrors(body.errors) || typeof body.errorCount === 'number' && body.errorCount > 0 ||
+      typeof body.verdict === 'string' && rejected.test(body.verdict.trim()) ||
+      [body.severity, body.level].some(v => typeof v === 'string' && /^(error|fatal)$/i.test(v.trim()));
     failed ||= negative(body);
     incomplete ||= indeterminate(body);
     const root = role === 'root';
     if (root) bodies.push(body);
     for (const [field, value] of Object.entries(body)) {
-      if (count > 128) break;
+      if (count > maxItems) break;
       // Values inside inputs, example payloads or schemas describe the subject of the call.
       if (['input', 'request', 'example', 'examples', 'schema', 'description', 'warning', 'warnings'].includes(field)) continue;
       if (field === 'structuredContent') collect(value, depth + 1, role);
@@ -157,15 +183,17 @@ export function inspectToolResult({ observation, resultBlocks, output }) {
   }
   if (observation != null) collect(observation);
   if (resultBlocks != null || output != null) collect(resultBlocks ?? output, 0, observation?.structuredContent === undefined ? 'root' : 'nested');
-  return { bodies, warnings, state: failed ? 'failed' : incomplete ? 'unknown' : 'passed' };
+  return { bodies, warnings, state: failed ? 'failed' : incomplete ? 'unknown' : 'passed',
+    reportable: structured && !incomplete && !toolError && (!failed || finding) };
 }
 
 // Store only assertion outcomes, never the payload of an authenticated external tool.
 export function mcpResultReceipt(requirements, call, event, transportState, bindings = []) {
   const relevant = requirements.filter((row) => row.tool ? call === 'mcp__' + row.server + '__' + row.tool : call.startsWith('mcp__' + row.server + '__'));
   if (!relevant.length) return null;
-  const { bodies, warnings, state: domain } = inspectToolResult(event);
-  const state = domain === 'failed' || transportState === 'passed' ? domain : transportState;
+  const { bodies, warnings, state: domain, reportable } = inspectToolResult(event);
+  const reported = transportState === 'passed' && reportable && relevant.some(req => req.purpose === 'report');
+  const state = transportState === 'passed' ? domain : transportState;
   const select = (path) => bodies.map((body) => {
     // Transport flags on an MCP envelope cannot stand in for the payload's verdict.
     if (body.structuredContent !== undefined && path[0] !== 'structuredContent') return undefined;
@@ -191,7 +219,13 @@ export function mcpResultReceipt(requirements, call, event, transportState, bind
   const states = Object.values(bound).map(row => row.state);
   const receiptState = relevant.some(req => !req.artifactPath) ? state :
     states.includes('failed') ? 'failed' : states.length && states.every(value => value === 'passed') ? 'passed' : 'unknown';
-  return { call, state: receiptState, ...(warnings && { warnings: true }), ...(Object.keys(assertions).length && { assertions }), ...(states.length && { bound }) };
+  return { call, state: receiptState, ...(reported && { reported: true }), ...(warnings && { warnings: true }), ...(Object.keys(assertions).length && { assertions }), ...(states.length && { bound }) };
+}
+
+export function satisfiesMcp(fact) {
+  return fact.purpose === 'report'
+    ? fact.state === 'reported' && ['passed', 'failed'].includes(fact.verdict)
+    : fact.state === 'passed';
 }
 
 export function requiredMcpFacts(requirements, permission, worker, messages = [], currentProof = () => null, scopedAvailable = () => false) {
@@ -200,7 +234,7 @@ export function requiredMcpFacts(requirements, permission, worker, messages = []
     const receipt = msg.tool?.mcpReceipt;
     if (!receipt || !worker || msg.kind !== 'tool' || !msg.id || !msg.turn || !msg.tool.evidenceLease ||
       msg.sessionId !== worker.id || receipt.attemptId !== (worker.plan?.attemptId ?? worker.mcpAttemptId) || receipt.revision !== (worker.plan?.revision ?? 1)) continue;
-    const observation = { state: receipt.state, ...(receipt.warnings && { warnings: true }), assertions: receipt.assertions, observation: msg.id, turn: msg.turn, attemptId: receipt.attemptId };
+    const observation = { state: receipt.state, reported: receipt.reported, ...(receipt.warnings && { warnings: true }), assertions: receipt.assertions, observation: msg.id, turn: msg.turn, attemptId: receipt.attemptId };
     if (receipt.source !== 'mediated') calls.set(receipt.call, observation);
     for (const [key, bound] of Object.entries(receipt.bound ?? {})) {
       calls.set(key, { ...observation, call: receipt.call, source: receipt.source ?? 'native', ...bound });
@@ -223,8 +257,13 @@ export function requiredMcpFacts(requirements, permission, worker, messages = []
         ...(blocked && !observed && { permissionReason: denied ? permissionReason : 'no_validation_grant' }) };
     }
     const observations = [...calls].filter(([name]) => req.tool ? name === prefix + req.tool : name.startsWith(prefix))
-      .map(([name, { assertions, ...row }]) => [name, { ...row, state: row.state === 'passed' && req.expect
-        ? assertions?.[JSON.stringify(req.expect)] ?? 'unknown' : row.state }]);
+      .map(([name, { assertions, reported, ...row }]) => {
+        if (req.purpose === 'report') return [name, reported && ['passed', 'failed'].includes(row.state)
+          ? { ...row, state: 'reported', verdict: row.state }
+          : { ...row, state: row.state === 'passed' ? 'unknown' : row.state }];
+        return [name, { ...row, state: row.state === 'passed' && req.expect
+          ? assertions?.[JSON.stringify(req.expect)] ?? 'unknown' : row.state }];
+      });
     const result = observations.findLast(([, row]) => row.state === 'passed') ?? observations.at(-1);
     if (denied) return { ...req, state: 'denied', permissionReason };
     return result ? { ...req, ...result[1], calledTool: result[0].slice(prefix.length) } : { ...req, state: 'unknown' };

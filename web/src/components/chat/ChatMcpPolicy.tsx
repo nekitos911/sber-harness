@@ -32,8 +32,10 @@ function ChatMcpPolicy({ session, servers }: { session: Session; servers: Server
   const node = session.orchestrationPlan?.nodes.find(n => n.id === selected)
   const assigned = useStore(st => node?.sessionId ? st.sessions.find(s => s.id === node.sessionId) : undefined)
   const subject = node ? assigned : session
+  const fullLead = subject?.canSelectOutput && subject.role === 'coordinator' &&
+    ['auto', 'auto-full'].includes(subject.approvalPolicy?.requested ?? '') && !subject.acpRecovery
   const [result, setResult] = useState<{ key: string; policy?: Policy; error?: string }>()
-  const key = JSON.stringify([session.id, node?.id, node?.sessionId, session.orchestrationPlan?.revision, node?.state, subject?.mcpStatus, subject?.readOnly, subject?.approvalMode])
+  const key = JSON.stringify([session.id, node?.id, node?.sessionId, session.orchestrationPlan?.revision, node?.state, subject?.mcpStatus, subject?.readOnly, subject?.approvalMode, subject?.approvalPolicy?.requested])
   const url = '/sessions/' + encodeURIComponent(session.id) + '/mcp-discovery' + (node ? '?nodeId=' + encodeURIComponent(node.id) : '')
   useEffect(() => {
     const controller = new AbortController()
@@ -73,7 +75,7 @@ function ChatMcpPolicy({ session, servers }: { session: Session; servers: Server
         value: n.id, label: [n.workspace, n.goal.split('\n')[0]].filter(Boolean).join(' · '),
       }))]} />}
     {current?.error ? <><ServerList servers={node ? [] : servers} /><p role="alert">{current.error}</p></> : !p ? <p role="status">Загружаем подключения…</p> : <>
-      <div className="mcp-kind"><Bot aria-hidden /><strong>Агент</strong><span className="muted">{p.preview ? 'До запуска' : roles[p.role] || p.role}{p.profile && ' · ' + p.profile}{p.readOnly && ' · чтение'}</span></div>
+      <div className="mcp-kind"><Bot aria-hidden /><strong>Агент</strong><span className="muted">{p.preview ? 'До запуска' : roles[p.role] || p.role}{p.profile && ' · ' + p.profile}{fullLead ? ' · полный доступ' : p.readOnly && ' · чтение проекта'}</span></div>
       {!agent.length && !extra.length && <p className="mcp-none">Прямых подключений нет</p>}
       {agent.map(rowView)}
       <ServerList servers={extra} />
@@ -123,22 +125,28 @@ export function McpChip({ sessionId, reconnect }: { sessionId: string; reconnect
       : /^(failed|error|disconnected|unavailable)$/i.test(status) ? 'Недоступен'
         : /^connected$/i.test(status) ? current ? 'Подключение подтверждено' : 'Подключался ранее'
           : 'Подключение не подтверждено'
-    return { name, ok: current && /^connected$/i.test(status), bad: current && reason === 'Недоступен', reason }
+    return { name, ok: current && /^connected$/i.test(status), bad: current && reason === 'Недоступен', reason, excluded }
   }) ?? (latestLine ? mcpServers(latestLine.text).filter(({ name }) => name !== 'harness').map(({ name, ok, reason }) =>
-    ({ name, ok: current && ok === true, bad: current && ok === false, reason: reason ?? (ok ? 'Последнее сообщение CLI' : 'Подключение не подтверждено') })) : [])
-  const ok = servers.filter((x) => x.ok).length
+    ({ name, ok: current && ok === true, bad: current && ok === false, excluded: false, reason: reason ?? (ok ? 'Последнее сообщение CLI' : 'Подключение не подтверждено') })) : [])
+  const enabled = servers.filter(x => !x.excluded)
+  const ok = enabled.filter((x) => x.ok).length
   const bad = servers.some((x) => x.bad)
+  const configuredOnly = !ok && !bad && enabled.length > 0
+  const summary = session?.phase === 'starting' ? 'Подключение…'
+    : configuredOnly ? 'Настроено ' + enabled.length
+    : enabled.length ? 'Подключено ' + ok + ' из ' + enabled.length : ''
   const canInspect = useFeature('workflow-tools')
   if (!servers.length && !link && !status?.some(({ name }) => name === 'harness') && !canInspect) return null
   const bridge = current && link?.state === 'connected' ? 'Подключена'
     : current && link?.state === 'unavailable' ? 'Нет связи' : 'Нет данных'
   return <>
     <button ref={anchor} type="button" className="btn btn-sm btn-ghost mcp-chip" data-bad={bad || undefined} aria-expanded={open} aria-haspopup="dialog"
-      aria-label={`MCP · подтверждённых прямых подключений: ${ok} из ${servers.length}`} onClick={() => setOpen(!open)}
-      data-tip="Прямые MCP и связь через Harness">MCP{servers.length ? ` ${ok}/${servers.length}` : ''}</button>
+      aria-label={summary ? 'MCP · ' + summary : 'MCP'} onClick={() => setOpen(!open)}
+      data-tip={configuredOnly ? 'Серверы настроены. Агент пока не подтвердил подключения.' : 'Прямые MCP и связь через Harness'}>
+      MCP{configuredOnly ? ' · ' + summary : enabled.length ? ` ${ok}/${enabled.length}` : ''}</button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" label="MCP-серверы чата" className="mcp-pop">
       <header className="mcp-header"><strong>{parentId ? 'MCP родительского чата' : 'MCP чата'}</strong>
-        <span className="muted">{session?.phase === 'starting' ? 'Подключение…' : current && servers.length ? 'Подключено ' + ok + ' из ' + servers.length : null}</span>
+        <span className="muted">{summary}</span>
         <button type="button" className="icon-btn icon-btn-sm" aria-label="Закрыть" onClick={() => { setOpen(false); anchor.current?.focus() }}><X /></button>
       </header>
       {open && session && canInspect ? <ChatMcpPolicy key={session.id} session={session} servers={servers} />

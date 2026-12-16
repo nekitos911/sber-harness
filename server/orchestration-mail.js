@@ -591,10 +591,10 @@ export function createAgentMail({
 
   const sendMessageTool = {
     name: 'send_message',
-    description: 'Queue a message or publish to the user inbox. For a peer use worker_list(scope="contacts"), then send a short fact to its exact session ID with subtype info. Do not relay conversations or exchange acknowledgements. Info follows FIFO. A receipt grants no write or decision authority. Use answer_question for addressed answers.',
+    description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Info follows FIFO. To correct a worker use requirements_clarification. Do not relay conversations or exchange acknowledgements. Use answer_question for addressed answers.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
-      expected_turn: { type: 'number', description: 'Only correct this live turn of your direct worker. Never reopen a finished assignment.' },
+      expected_turn: { type: 'number', description: 'Pin info or requirements_clarification to the live turn of a direct worker. Never reopen a finished assignment.' },
       plan_revision: { type: 'number', description: 'current plan revision from inspect_context.team' },
       issue_kind: str('contract issue', { enum: ['functional', 'api', 'semantic'] }), evidence: str('short observed evidence'),
       producer_ids: strArr('affected producer node IDs'), consumer_ids: strArr('affected consumer node IDs'),
@@ -610,7 +610,7 @@ export function createAgentMail({
       if (c && (mailClosed(c) || c.interrupted?.reason === 'unknown_result')) fail(409, 'Попытка отправителя закрыта или требует сверки');
       const subtype = a.subtype ?? 'info';
       if (a.expected_turn != null && (!c || a.to.startsWith('@') || ['user', 'parent', 'affected'].includes(a.to) ||
-          subtype !== 'requirements_clarification')) fail(400, 'Укажите исполнителя и тип requirements_clarification');
+          !['info', 'requirements_clarification'].includes(subtype))) fail(400, 'Для expected_turn укажите исполнителя и тип info или requirements_clarification.');
       const record = (result, key) => {
         if (c && result.accepted) {
           const targets = result.targets ? result.targets.filter(t => t.accepted || t.receipt).map(t => t.target) : [result.target];
@@ -679,7 +679,7 @@ export function createAgentMail({
           fail(409, 'Поручение изменилось. Сверьте ход и план исполнителя.');
         }
         const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
-        if (recipient && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует');
+        if (recipient && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует. Сверь canMessage и retry в plan_status. Для повторного поручения используй retry_plan_nodes.');
         if (mailClosed(target) || target.report && !retask) fail(409, 'Адресат завершил работу или чат закрыт');
         if (retask && target.askedParent && target.report.handoff?.scope === reportScope(target, c) && !reportToAsker(target)) {
           fail(409, 'Сначала нужна квитанция сохранённого итога исполнителя');

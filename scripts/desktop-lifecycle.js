@@ -292,7 +292,34 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
       } else if (reply.action === 'stop') prompt('stop');
       else if (['background', 'tray', 'drain'].includes(reply.action)) closeWith(reply.action, reply.remember);
     });
-    contents.on('render-process-gone', clearPrompt);
+    // A renderer exit cannot be handled by the React boundary inside it.
+    // Restore only the page, once per minute, against the verified Runtime.
+    // An unresponsive page can still hold unsaved edits; leave it alone.
+    let restoring = false, lastRestore = -Infinity;
+    const lostPage = () => !quitting && !approved && !outcome && !pending &&
+      !win.isDestroyed() && !contents.isDestroyed() && contents.isCrashed();
+    contents.on('render-process-gone', async (_event, details) => {
+      if (quitting || win.isDestroyed() || !['crashed', 'oom', 'abnormal-exit'].includes(details?.reason)) {
+        clearPrompt();
+        return;
+      }
+      if (pending) { fallback(); return; }
+      if (restoring || !lostPage()) return;
+      if (performance.now() - lastRestore < 60000) {
+        error(new Error('Интерфейс повторно завершился со сбоем. Откройте Harness заново. Повторять задание не нужно.'));
+        return;
+      }
+      restoring = true;
+      lastRestore = performance.now();
+      try {
+        const live = await readStatus();
+        if (!lostPage()) return;
+        if (live.instanceId !== connection.runtime.instanceId || !currentRuntime(connection.runtime)) throw new RuntimeChanged();
+        await win.loadURL(connection.runtime.url);
+      } catch {
+        if (lostPage()) error(new Error('Не удалось восстановить окно. Откройте Harness заново и проверьте состояние чатов.'));
+      } finally { restoring = false; }
+    });
     contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) clearPrompt(); });
     win.on('unresponsive', fallback);
     win.once('closed', clearPrompt);

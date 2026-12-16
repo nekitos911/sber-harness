@@ -44,6 +44,9 @@
 .token-legend b { color: var(--ink); font-weight: 550; }
 .token-legend span::before { content: ''; width: 7px; height: 7px; background: var(--signal); border-radius: 3px; }
 .token-legend span + span::before { background: var(--output); }
+.token-accounting { display: grid; gap: 4px; padding-block: 7px; margin-block: 6px; border-block: 1px solid var(--rule-soft); }
+.token-accounting > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--ink-2); font-size: 12px; }
+.token-accounting .num { flex: none; color: var(--ink); }
 .token-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 12px; padding-block: 6px; }
 .token-pop summary svg { flex: none; width: 16px; height: 16px; color: var(--ink-3); }
 .token-row .num { text-align: end; }

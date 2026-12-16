@@ -360,6 +360,24 @@ function openStore(dataDir, release) {
     checkpoint,
     discard,
     messages: (sid) => getTranscript(sid).messages,
+    // Search must not restore a damaged cold transcript, evict active chats
+    // or load an unbounded collection of large tool logs.
+    lookupMessages(sid, budget) {
+      const hot = transcripts.get(sid);
+      if (hot) return hot.messages;
+      if (!/^s_[a-z0-9]+$/i.test(sid)) return null;
+      const file = path.join(dataDir, 'transcripts', sid + '.json');
+      const journal = journalOf(sid);
+      const base = fs.lstatSync(file, { throwIfNoEntry: false });
+      const tail = fs.lstatSync(journal, { throwIfNoEntry: false });
+      if (!base?.isFile() || tail && !tail.isFile()) return null;
+      const bytes = base.size + (tail?.size ?? 0);
+      if (bytes > budget.remaining) return null;
+      budget.remaining -= bytes;
+      const rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Transcript.validSnapshot(rows)) return null;
+      return tail ? new Transcript(rows, fs.readFileSync(journal, 'utf8')).messages : rows;
+    },
     resumeTerms(sid) {
       const terms = resumeIndex.get(sid) ?? resumeRequirements(getTranscript(sid).messages);
       resumeIndex.delete(sid);

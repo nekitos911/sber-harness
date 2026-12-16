@@ -2,10 +2,10 @@ import * as git from './git.js';
 import { limiter } from './execution-admission.js';
 import { getPath } from './integrations/tasks.js';
 import { pendingMutations } from './integrations/mutations.js';
-import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState } from './integrations/pr.js';
+import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState, openPullKeys } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
-export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss }) {
+export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions }) {
 
   // ---- PR status of tasks (observe-only) ----
   let prTimer = null;
@@ -37,6 +37,8 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss }) {
     const hit = prsCache.get(cacheKey);
     if (!fresh && hit && Date.now() - hit.at < 180000) return hit.data;
     const data = (async () => {
+      const started = Date.now();
+      const observed = new Set();
       const errors = [];
       let me = null;
       let meSource = null;
@@ -58,6 +60,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss }) {
         try {
           const author = scope === 'mine' ? me : null;
           const [pulls, wts] = await Promise.all([repoPulls({ config, mcp, project, repository, author, state }), git.worktrees(ws.path).catch(() => [])]);
+          for (const key of openPullKeys(config.integrations.pr, project, repository, pulls)) observed.add(key);
           const mine = (n) => !!n && !!me && String(n).toLowerCase() === String(me).toLowerCase();
           const keep = { mine: () => true, all: () => true, tracked: (it) => it.tracked, review: (it) => it.reviewers.some((r) => mine(r.name)) }[scope];
           return pulls.map((p) => prItem(ws, { project, repo }, p, wts)).filter(keep).map(({ tracked, ...it }) => it);
@@ -67,6 +70,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss }) {
         }
       })));
       const items = dedupePrs(lists.flat()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      if (observed.size) sessions?.confirmOpenPulls(started, observed);
       return { me, meSource, items, errors, at: Date.now() };
     })();
     prsCache.set(cacheKey, { at: Date.now(), data });

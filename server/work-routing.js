@@ -844,7 +844,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     }
     const source = sessions.messages(s.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.answerTo);
     const receipt = source?.clientMessageId && sessions.readDelivery(s.id, source.clientMessageId)?.receipt;
-    if (!source?.queueId || source.turn !== s.turnCount || source.imported || !source.requestText?.trim() ||
+    if (!source?.queueId || (source.turn !== s.turnCount && !sessions.continuesRequest?.(s, source)) || source.imported || !source.requestText?.trim() ||
         source.requestText.trimStart().startsWith('/') || s.queue?.some(item => item.from === 'user') ||
         source.clientMessageId && (receipt?.id !== source.queueId || receipt.state === 'cancelled')) {
       fail(409, 'Для оценки нужен последний исходный запрос пользователя без новых сообщений');
@@ -876,6 +876,9 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
 
   function assessmentContext(session) {
     const source = assessmentSource(session);
+    if (session.routingId && session.workRoute.executionMode === 'team' && !session.workRoute.assessmentPending) {
+      return { sourceMessageId: source.id, sessionId: session.id, candidates: [], executionMode: 'team', next: 'submit_plan' };
+    }
     if (!session.workRoute.assessmentPending && session.workAssessment?.sourceMessageId !== source.id) {
       fail(409, 'Маршрут этого запроса уже определён');
     }
@@ -928,7 +931,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       const lease = sessions.mcpAttempt(session.id).id;
       const action = args.action ?? 'new';
       const target = args.target_session_id;
-      if (source.id !== args.source_message_id) fail(409, 'Оценка относится к другому сообщению');
+      const currentParts = run && action === 'new' && finding === 'independent_parts' && !target && args.source_message_id == null;
+      if (!currentParts && source.id !== args.source_message_id) fail(409, 'Оценка относится к другому сообщению');
       if (['continue', 'rework'].includes(action) !== !!target) fail(400, 'Для продолжения или доработки нужен точный ID чата');
       const previous = () => {
         const prior = session.workAssessment;
@@ -938,8 +942,10 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       };
       const saved = previous();
       if (saved) return saved;
+      if (run && route.executionMode === 'team' && !route.assessmentPending && !route.assessment &&
+          finding === 'independent_parts' && action === 'new') return view(run);
       if (!route.assessmentPending || session.waitingFor || session.openQuestionCount) fail(409, 'Оценка объёма сейчас недоступна');
-      decision = { sourceMessageId: source.id, action, finding, targetSessionId: target, turn: source.turn };
+      decision = { sourceMessageId: source.id, action, finding, targetSessionId: target, turn: session.turnCount };
       if (action === 'clarify' || target && target !== session.id) {
         const candidates = assessmentCandidates(session).filter(row => !target || row.owner.id === target);
         if (target && !candidates.length) fail(409, 'В выбранной области нет такого допустимого продолжения');

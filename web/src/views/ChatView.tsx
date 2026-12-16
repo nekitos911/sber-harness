@@ -6,9 +6,11 @@ import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, Ex
 import { api, errorText, tryApi } from '../api'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
-import { isHistoryAsk, mergePages, PAGE_SIZE, pendingMessage, WINDOW_SIZE, withLiveTail, type MessagePage } from '../lib/transcriptPages'
-import { ago, normPath, plural } from '../lib/format'
+import { isHistoryAsk, mergePages, MAX_FOLDED_WINDOW, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
+import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
+import { skillActivity } from '../lib/skillActivity'
+import { modeShort } from '../lib/agents'
 import { useGit } from '../lib/git'
 import { useCliLive, useElapsed } from '../lib/live'
 import { planDone, useSdd } from '../lib/sdd'
@@ -27,6 +29,8 @@ import { ChatAppearanceButton } from '../components/chat/ChatAppearanceButton'
 import { RequestStarters } from '../components/RequestStarters'
 import { McpChip } from '../components/chat/ChatMcpPolicy'
 import { ChatFailure } from '../components/chat/ChatFailure'
+import { ChatManagement } from '../components/chat/ChatManagement'
+import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { MessageItem } from '../components/chat/MessageItem'
@@ -34,8 +38,8 @@ import { CopyTextButton, MessageActions } from '../components/chat/MessageAction
 import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
-import { compactionWaitLabel, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
-import { ContextCommandStatus } from '../components/chat/ContextDivider'
+import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
+import { CompressionActivity, ContextCommandStatus } from '../components/chat/ContextDivider'
 import { Composer } from '../components/chat/Composer'
 import { PastedTextChip } from '../components/chat/PastedTextChip'
 import { QuestionDock, questionSettled } from '../components/chat/Attention'
@@ -45,7 +49,7 @@ import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
 import { MessageNavigator } from '../components/chat/MessageNavigator'
 import { Markdown } from '../components/Markdown'
-import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, syncOutbox, useOutbox, watchesRouting, type Outgoing } from '../lib/outbox'
+import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, skipUnsent, syncOutbox, useOutbox, waitsForPrevious, watchesRouting, type Outgoing } from '../lib/outbox'
 import { alreadyRecorded, queueLocation } from '../lib/chatQueue'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
@@ -123,24 +127,49 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const scroller = useRef<HTMLDivElement>(null)
   const transcript = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  const gesture = useRef(0)
+  const scrollPosition = useRef(0)
+  const touchY = useRef<number | null>(null)
+  const pageRequest = useRef<number | null>(null)
+  const readingDirection = useRef<'before' | 'after'>('before')
   const [atBottom, setAtBottom] = useState(true)
+  const [awayFromEnd, setAwayFromEnd] = useState(false)
   const tail = messages ?? EMPTY
   const displayedPage = useMemo(() => history && withLiveTail(history, tail, meta?.refs ?? [], atBottom), [history, tail, meta?.refs, atBottom])
   const list = displayedPage?.items ?? tail
   const before = displayedPage ? displayedPage.before : meta?.before ?? null
   const after = displayedPage?.after ?? null
-  const syncBottom = useCallback((el: HTMLDivElement) => {
-    if (!el.clientHeight) return
-    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-    stick.current = bottom
-    setAtBottom(bottom)
+  const pageRef = useRef<MessagePage>(null)
+  pageRef.current = displayedPage ?? { items: list, offset: meta?.offset ?? 0, before, after: null }
+  // Capture the current window before the live store can trim its first rows.
+  const readHistory = useCallback(() => {
+    const page = pageRef.current
+    if (page?.items.length) setHistory(old => old ?? page)
+    stick.current = false
+    setAtBottom(false)
+  }, [])
+  const placeScroll = useCallback((el: HTMLDivElement, top: number) => {
+    el.scrollTop = top
+    scrollPosition.current = el.scrollTop
   }, [])
   // Opening (or coming back to) a chat starts at «Новое» when something unread is there, else at the bottom.
   const restored = useRef(false)
   const anchor = useRef<ScrollAnchor | null>(null)
   const viewportAnchor = useRef<ScrollAnchor | null>(null)
   // Keep the summary under the pointer. At the foot reveal just the first lines of the result.
-  const expansion = useRef<{ button: HTMLElement; offset: number; until: number } | null>(null)
+  const expansion = useRef<number | null>(null)
+  // Reading history and needing a jump button are different. The button occupies the last 42px.
+  const syncEnd = useCallback((el: HTMLDivElement) => {
+    const gap = el.scrollHeight - el.clientHeight - el.scrollTop
+    setAwayFromEnd(gap > 42)
+    if (after || gap > 1 || initialScroll.current) return false
+    if (!stick.current) {
+      stick.current = true
+      viewportAnchor.current = null
+      setAtBottom(true)
+    }
+    return true
+  }, [after])
   const seenKey = `seen:${id}`
   // «НОВОЕ» marks what arrived while the chat was not on screen: last read time, taken when it is shown.
   const [mark, setMark] = useState(() => ({ since: loadDraft<number>(seenKey), at: Date.now() }))
@@ -167,53 +196,53 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         cancelAnimationFrame(frame)
         frame = requestAnimationFrame(() => chatRoot.current?.style.setProperty('--chat-scrollbar', scrollbar + 'px'))
       }
-      const fold = expansion.current
-      if (fold && fold.until > performance.now() && el.contains(fold.button)) {
-        const delta = fold.button.getBoundingClientRect().top - el.getBoundingClientRect().top - fold.offset
-        if (Math.abs(delta) > 1) el.scrollTop += delta
-        syncBottom(el)
-        return
-      }
-      if (stick.current && !after && !initialScroll.current) el.scrollTop = el.scrollHeight
+      if (expansion.current !== null || !el.clientHeight) return
+      if (stick.current && !after && !initialScroll.current) placeScroll(el, el.scrollHeight)
       else if (viewportAnchor.current) {
         const { id, offset } = viewportAnchor.current
         const row = el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`)
         if (row && !row.closest('[inert]')) {
           const delta = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset
-          if (Math.abs(delta) > 1) el.scrollTop += delta
+          if (Math.abs(delta) > 1) placeScroll(el, el.scrollTop + delta)
         }
       }
-      syncBottom(el)
+      scrollPosition.current = el.scrollTop
+      syncEnd(el)
     })
     ro.observe(el)
     ro.observe(transcript.current)
     return () => { ro.disconnect(); cancelAnimationFrame(frame); expansion.current = null }
-  }, [active, session?.id, after, syncBottom])
+  }, [active, session?.id, after, placeScroll, syncEnd])
   // Sending always goes to the bottom, wherever the user had scrolled.
   useEffect(() => {
     const on = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== id) return
       const el = scroller.current
       operation.current++
+      viewportAnchor.current = anchor.current = pendingGoto.current = initialScroll.current = null
+      expansion.current = null
       setPaging(false)
       if (after) setHistory(null)
       stick.current = true
       setAtBottom(true)
-      if (el) el.scrollTop = el.scrollHeight
+      if (el) placeScroll(el, el.scrollHeight)
     }
     window.addEventListener('harness:sent', on)
     return () => window.removeEventListener('harness:sent', on)
-  }, [id, after])
+  }, [id, after, placeScroll])
 
   const subagentsOn = useFeature('subagents')
   const reviveOn = useFeature('revive')
   useEffect(() => { if (subagentsOn) void loadSubagents(id) }, [id, subagentsOn])
 
   useEffect(() => {
-    if (messages || !active) return
+    if (!active) return
     setLoadError(null)
-    loadMessages(id).catch((e) => setLoadError(errorText(e)))
-  }, [id, messages, active])
+    if (messages) return
+    let alive = true
+    loadMessages(id).catch((e) => { if (alive && !getState().messages[id]) setLoadError(errorText(e)) })
+    return () => { alive = false }
+  }, [id, messages, active, conn])
 
   const questions = useMemo(() => [...new Map([...(meta?.refs ?? []), ...tail]
     .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && m.question.authority?.kind !== 'coordination' && !questionSettled(m.question)), [meta?.refs, tail])
@@ -234,7 +263,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const routingPending = outbox.some((o) => outboxSessionId(o) === id && watchesRouting(o))
   useEffect(() => {
     if (!routingPending || !active || conn !== 'open') return
-    const timer = window.setInterval(() => reconcileOutbox(id), 3500)
+    const timer = window.setInterval(() => reconcileOutbox(id, true), 3500)
     return () => window.clearInterval(timer)
   }, [id, conn, active, routingPending])
   useEffect(() => { if (session) syncOutbox(tail, session) }, [tail, session, outbox])
@@ -269,10 +298,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const showQuestions = !!session && !session.continuedTo && !session.archived && !session.virtual && !cliLive
   const dockedQuestions = useMemo(() => new Set(showQuestions ? questions.map((m) => m.id) : []), [questions, showQuestions])
   const retryPending = !!(session?.startRetryAt || session?.revive?.due)
-  const lastError = !after && session?.status === 'error' ? displayList.findLast((m) => m.kind === 'error') : null
-  const compactError = !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
+  // The reader can be on an older page when an unrelated live turn fails.
+  // The dock describes that live turn, never an old error from the viewport.
+  const lastError = session?.status === 'error' ? (after ? tail : displayList).findLast((m) => m.kind === 'error') : null
+  const compactError = !after && !!lastError && quietTurns.has(lastError.turn) && !lastError.action && !lastError.link
     && !session?.acpRecovery && !session?.interrupted && !session?.continuedTo && !retryPending
-  const errorToDisplay = lastError && (quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError)
+  const errorToDisplay = lastError && !after ? quietTurns.get(lastError.turn)?.repeats.get(lastError.id) ?? lastError : lastError
   const dockedError = !compactError && (!session?.interrupted?.dismissedAt || session.interrupted.reason === 'unknown_result') && errorToDisplay && jumpTarget?.id !== errorToDisplay.id && !errorToDisplay.action && !errorToDisplay.link ? errorToDisplay : null
   const reconnectOn = useFeature('agent-reconnect')
   const closeFind = useCallback(() => {
@@ -324,8 +355,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     return () => { clear(); observer.disconnect(); root.removeEventListener('scroll', observe); document.removeEventListener('visibilitychange', observe) }
   }, [active, divider])
   // Keep the first visible message in place even if live output changes below it while a page is in flight.
-  const readAnchor = (el: HTMLDivElement): ScrollAnchor | null => {
-    const top = el.getBoundingClientRect().top
+  const readAnchor = (el: HTMLDivElement, inset = 0): ScrollAnchor | null => {
+    const top = el.getBoundingClientRect().top + inset
     // The column is in document order. Reading every nested step forces layout of skipped blocks.
     const rows = transcript.current?.children
     if (!rows) return null
@@ -352,14 +383,15 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       const row = col.querySelector<HTMLElement>(`[data-mid="${CSS.escape(list[i].id)}"]`)
       if (row && !row.closest('[inert]')) target = row
     }
-    if (!target) { el.scrollTop = 0; return }
+    if (!target) { placeScroll(el, 0); return }
     const t = target
     const token = operation.current
+    const input = gesture.current
     const move = () => {
-      if (token !== operation.current || !el.contains(t)) return
+      if (token !== operation.current || input !== gesture.current || !el.contains(t)) return
       if (t.closest('.tool-steps')) t.scrollIntoView({ block: 'nearest' })
-      el.scrollTop += t.getBoundingClientRect().top - el.getBoundingClientRect().top - (offset ?? (find ? 54 : 14))
-      syncBottom(el)
+      placeScroll(el, el.scrollTop + t.getBoundingClientRect().top - el.getBoundingClientRect().top - (offset ?? (find ? 54 : 14)))
+      viewportAnchor.current = readAnchor(el)
     }
     move()
     // Off-screen message blocks replace their estimated height on the next layout.
@@ -374,8 +406,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       questionDock.current(mid)
       return
     }
-    stick.current = false
-    setAtBottom(false)
+    readHistory()
     restored.current = true
     const token = ++operation.current
     if (list.some((m) => m.id === mid)) {
@@ -397,7 +428,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       if (token === operation.current && offset !== undefined) {
         setHistory(null)
         stick.current = true
-        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
+        setAtBottom(true)
+        if (scroller.current) placeScroll(scroller.current, scroller.current.scrollHeight)
       }
     } finally {
       if (token === operation.current) setPaging(false)
@@ -444,7 +476,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const row = transcript.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(saved.id)}"]`)
     if (row && !row.closest('[inert]')) {
       restored.current = true
-      stick.current = false
+      readHistory()
       showMsg(saved.id, saved.offset)
       viewportAnchor.current = saved
     } else void jumpRef.current(saved.id, saved.offset)
@@ -481,44 +513,32 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       const mark = el.querySelector<HTMLElement>('.new-divider')
       const markTop = mark && el.scrollTop + mark.getBoundingClientRect().top - el.getBoundingClientRect().top
       if (markTop !== null && markTop < el.scrollHeight - el.clientHeight) {
-        el.scrollTop = markTop - 48
-        syncBottom(el)
+        readHistory()
+        placeScroll(el, markTop - 48)
+        viewportAnchor.current = readAnchor(el)
         return
       }
       stick.current = true
     }
-    if (stick.current) el.scrollTop = el.scrollHeight
-  }, [list.length, lastAt, lastText, active, running, id, newSince, after, syncBottom])
+    if (stick.current && expansion.current === null) placeScroll(el, el.scrollHeight)
+  }, [list.length, lastAt, lastText, active, running, id, newSince, after, placeScroll, readHistory])
 
-  // scrolled near the top: the next page comes by itself (the button stays for the keyboard and screen readers)
-  const olderBtn = useRef<HTMLButtonElement>(null)
-  const newerEdge = useRef<HTMLDivElement>(null)
-  // Граница может не измениться при обновлении инструментов и во время запроса страницы.
-  const pageRef = useRef<MessagePage>(null)
-  pageRef.current = displayedPage ?? { items: list, offset: meta?.offset ?? 0, before, after: null }
-  // При заполненном окне подгрузка вытеснит противоположный край. Если видны
-  // оба края, направление выбирает читатель, иначе страницы сменяют друг друга.
-  const fullWindow = list.length + PAGE_SIZE > WINDOW_SIZE
+  // Prefill by rendered height, not record count. Never trim a page during
+  // prefill, so even two visible boundaries cannot trigger a paging loop.
+  const loadEdge = useRef<(direction: 'before' | 'after') => void>(() => {})
   useEffect(() => {
-    const el = olderBtn.current
     const root = scroller.current
-    if (!active || !before || paging || pageError || !el || !root || (fullWindow && atBottom)) return
-    const io = new IntersectionObserver((es) => {
-      if (restored.current && es.some(e => e.isIntersecting)) void showPage('before', true)
-    }, { root, rootMargin: fullWindow ? '0px' : '400px 0px 0px 0px' })
-    io.observe(el)
-    return () => io.disconnect()
-  }, [active, before, paging, pageError, fullWindow, atBottom])
-  useEffect(() => {
-    const el = newerEdge.current
-    const root = scroller.current
-    if (!active || !after || paging || pageError || !el || !root) return
-    const io = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting) && (!fullWindow || root.scrollTop > 0)) void showPage('after')
-    }, { root, rootMargin: fullWindow ? '0px' : '0px 0px 180px' })
-    io.observe(el)
-    return () => io.disconnect()
-  }, [active, after, paging, pageError, fullWindow])
+    const col = transcript.current
+    if (!active || (!before && !after) || paging || pageError || !col || !root || list.length + PAGE_SIZE > MAX_FOLDED_WINDOW) return
+    const observer = new ResizeObserver(() => {
+      if (!restored.current || !root.clientHeight || root.scrollHeight >= root.clientHeight * 2) return
+      const direction = before && after ? readingDirection.current : before ? 'before' : 'after'
+      loadEdge.current(direction)
+    })
+    observer.observe(root)
+    observer.observe(col)
+    return () => observer.disconnect()
+  }, [active, before, after, paging, pageError, list.length, session?.id])
 
   // the chat's right-click menu (hooks before the early return below)
   const [menuAt, setMenuAt] = useState<{ x: number; y: number; messageId?: string } | null>(null)
@@ -533,6 +553,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     const el = scroller.current
     if (!el) return
     operation.current++
+    pendingGoto.current = anchor.current = initialScroll.current = null
+    restored.current = true
     expansion.current = null
     viewportAnchor.current = null
     setPaging(false)
@@ -540,7 +562,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     setPageError(null)
     stick.current = true
     setAtBottom(true)
-    el.scrollTop = el.scrollHeight
+    placeScroll(el, el.scrollHeight)
   }
 
   const showLog = async () => {
@@ -577,28 +599,76 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (branch?.id) openSession(branch.id)
   }
 
-  const showPage = async (direction: 'before' | 'after', automatic = false) => {
+  const showPage = async (direction: 'before' | 'after', automatic = false, fill = false) => {
     const edge = pageRef.current?.[direction]
-    if (!edge || paging) return
+    if (!edge || paging || pageRequest.current === operation.current) return
     const token = ++operation.current
+    pageRequest.current = token
     setPaging(true)
     setPageError(null)
     try {
       const page = await fetchMessagePage(id, { [direction]: edge })
       const current = pageRef.current
       if (token !== operation.current || !current || current[direction] !== edge) return
-      const merged = mergePages(current, page, direction)
-      if (merged[direction] === edge) throw new Error('Не удалось загрузить продолжение истории.')
+      if (direction === 'after' && !page.items.length && !page.after) {
+        toBottom()
+        return
+      }
       const el = scroller.current
-      const follow = automatic && !merged.after && stick.current
-      anchor.current = !follow && el ? readAnchor(el) : null
+      if (!el || !el.clientHeight) return
+      const group = readAnchor(el, direction === 'after' ? -el.clientHeight * .5 : el.clientHeight * 1.5)
+      const boundary = group ? current.items.findIndex(m => m.id === group.id) : -1
+      // Protect the displayed rows, plus a buffer. A page may end halfway
+      // through a folded group, so keep its leading id as well.
+      const count = current.items.length
+      const keep = fill || boundary < 0 ? count : direction === 'after' ? count - boundary : boundary + PAGE_SIZE
+      const capacity = pageCapacity(count, page.items.length, el.scrollHeight, el.clientHeight, keep)
+      const merged = mergePages(current, page, direction, capacity)
+      if (merged[direction] === edge) throw new Error('Не удалось загрузить продолжение истории.')
+      const follow = !merged.after && (automatic ? stick.current : direction === 'after')
+      const previous = !follow && el ? readAnchor(el) : null
+      // When the window rolls forward its old first row may have been
+      // evicted. Jumping to that missing row would reload the previous page.
+      anchor.current = !follow && direction === 'after' && (!automatic || !merged.items.some(m => m.id === previous?.id))
+        ? { id: page.items[0].id, offset: 14 } : previous
       stick.current = follow
       setAtBottom(follow)
       setHistory(merged)
     } catch (e) {
       if (token === operation.current) setPageError(errorText(e))
     } finally {
+      if (pageRequest.current === token) pageRequest.current = null
       if (token === operation.current) setPaging(false)
+    }
+  }
+
+  loadEdge.current = direction => { void showPage(direction, true, true) }
+
+  // Some pages contain only a few collapsed groups. At either edge a wheel
+  // gesture can be the only event: the browser has no scroll distance left.
+  const browse = (el: HTMLDivElement, delta: number, target?: EventTarget | null) => {
+    if (!active || !delta || !el.clientHeight) return
+    for (let node = target instanceof Element ? target : null; node && node !== el; node = node.parentElement) {
+      if (node.scrollHeight <= node.clientHeight || !['auto', 'scroll'].includes(getComputedStyle(node).overflowY)) continue
+      if (delta < 0 ? node.scrollTop > 0 : node.scrollHeight - node.clientHeight - node.scrollTop > 1) return
+      if (getComputedStyle(node).overscrollBehaviorY !== 'auto') return
+    }
+    gesture.current++
+    readingDirection.current = delta < 0 ? 'before' : 'after'
+    expansion.current = null
+    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop
+    const preload = Math.min(el.clientHeight * .6, 750)
+    if (delta < 0) {
+      if (!before && el.scrollHeight <= el.clientHeight) return
+      if (stick.current) {
+        readHistory()
+        viewportAnchor.current = readAnchor(el)
+      }
+      if (before && el.scrollTop <= preload && !pageError) void showPage('before', true)
+    } else if (after) {
+      if (remaining <= preload && !pageError) void showPage('after', true)
+    } else if (remaining <= 1 && !stick.current) {
+      toBottom()
     }
   }
 
@@ -628,8 +698,19 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       {active && canReply && excerptsOn && !menuAt && <QuoteSelection root={transcript} messages={list} onReply={changeReply} />}
       {/* right click in the chat (as in Orca): an inner card with its own menu (a file) has handled it already */}
       <div className="chat-scroll" ref={scroller} tabIndex={-1}
-        onWheelCapture={() => { expansion.current = null }}
-        onTouchMoveCapture={() => { expansion.current = null }}
+        onWheelCapture={e => { if (!e.ctrlKey && !e.shiftKey) browse(e.currentTarget, e.deltaY, e.target) }}
+        onTouchStartCapture={e => { touchY.current = e.touches.length === 1 ? e.touches[0].clientY : null }}
+        onTouchMoveCapture={e => {
+          const y = e.touches.length === 1 ? e.touches[0].clientY : null
+          if (y !== null && touchY.current !== null) browse(e.currentTarget, touchY.current - y, e.target)
+          touchY.current = y
+        }}
+        onKeyDown={e => {
+          if (e.defaultPrevented || (e.target as Element).closest('input, textarea, [contenteditable]')) return
+          if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) browse(e.currentTarget, -1, e.target)
+          if (['ArrowDown', 'PageDown', 'End'].includes(e.key)) browse(e.currentTarget, 1, e.target)
+        }}
+        onPointerDownCapture={() => { gesture.current++ }}
         onClickCapture={e => {
           const el = e.currentTarget
           expansion.current = null
@@ -642,14 +723,31 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           const room = reading ? Math.min(350, el.clientHeight * .65) : Math.min(96, el.clientHeight * .25)
           const reveal = opening && !after && (reading || stick.current)
             ? Math.max(0, room - (box.bottom - rect.bottom)) : 0
-          expansion.current = { button, offset: rect.top - box.top - reveal, until: performance.now() + 320 }
-          stick.current = false
-          viewportAnchor.current = readAnchor(el)
+          const offset = rect.top - box.top - reveal
+          const top = el.scrollTop
+          // Measure the final layout once, including folds that do not resize a short chat.
+          // A newer gesture, another disclosure or a tab change takes precedence.
+          const frame = requestAnimationFrame(() => {
+            if (expansion.current !== frame) return
+            expansion.current = null
+            if (!el.isConnected || !el.clientHeight) return
+            if (el.contains(button) && el.scrollTop === top) {
+              const delta = button.getBoundingClientRect().top - el.getBoundingClientRect().top - offset
+              if (Math.abs(delta) > 1) placeScroll(el, top + delta)
+            }
+            scrollPosition.current = el.scrollTop
+            if (!syncEnd(el) && stick.current) readHistory()
+            viewportAnchor.current = stick.current && !after ? null : readAnchor(el)
+          })
+          expansion.current = frame
         }}
         onScroll={(e) => {
         const el = e.currentTarget
-        if (!active || !el.clientHeight) return
-        syncBottom(el)
+        if (!active || !el.clientHeight || expansion.current !== null) return
+        const delta = el.scrollTop - scrollPosition.current
+        scrollPosition.current = el.scrollTop
+        if (delta) browse(el, delta)
+        syncEnd(el)
         viewportAnchor.current = stick.current && !after ? null : readAnchor(el)
         window.clearTimeout(scrollTimer.current)
         scrollTimer.current = window.setTimeout(() => {
@@ -681,7 +779,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {detachedRefs.filter((m) => !dockedQuestions.has(m.id)).map((m) => <MessageItem key={m.id} m={m} />)}
           {pageError && <p className="muted" role="status">{pageError}</p>}
           {before && (
-            <button ref={olderBtn} type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('before')}>
+            <button type="button" className="btn btn-ghost btn-sm chat-older" disabled={paging} onClick={() => void showPage('before')}>
               {paging ? 'Загрузка…' : 'Показать ранее'}
             </button>
           )}
@@ -689,7 +787,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m}
-                  reply={canReply ? changeReply : undefined} until={it.until} count={it.count} fresh={it.m.at > shownAt.current} />
+                  reply={canReply ? changeReply : undefined} until={it.until} count={it.count}
+                  fresh={it.m.at > shownAt.current && !(it.m.kind === 'user' && it.m.clientMessageId)} />
               case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
                 reveal={it.msgs.some((m) => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               case 'thoughts': return <div key={it.key} data-mid={it.key}>
@@ -698,16 +797,16 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               </div>
               case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
-              case 'files': return <div key={it.key} className={!after && it.msgs[0].turn === latestTurn ? 'latest-turn-files' : undefined}>
+              case 'files': return <div key={it.key} className={!after && it.msgs.at(-1)?.turn === latestTurn ? 'latest-turn-files' : undefined}>
                 <TurnFiles msgs={it.msgs} cwd={session.cwd} /></div>
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
               case 'compacted': return <ContextCommandStatus key={it.key} id={it.id} result={it.result} />
             }
           })}
-          {after && <div ref={newerEdge} className="chat-older">
-            {(fullWindow || pageError) && <button type="button" className="btn btn-ghost btn-sm" disabled={paging} onClick={() => void showPage('after')}>
+          {after && <div className="chat-older">
+            <button type="button" className="btn btn-ghost btn-sm" disabled={paging} onClick={() => void showPage('after')}>
               {pageError ? 'Повторить загрузку' : 'Показать следующие сообщения'}
-            </button>}
+            </button>
           </div>}
           {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded && !q.answerTo).map(q => {
             const body = splitAttachments(showPastes(q.displayText ?? q.text).text)
@@ -720,7 +819,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <MessageItem key={q.id} m={{ ...q, kind: 'user', sessionId: session.id, turn: session.turnCount ?? 0, tool: null, deliveryState: 'queued' }} />)}
           {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} cwd={session.cwd} compacting={compacting} />)}
           {!after && compacting && !session.stopping && <div className="chat-compacting" role="status">
-            <Minimize2 aria-hidden /><span>Сжатие контекста…</span>
+            <Minimize2 aria-hidden /><CompressionActivity session={session} />
           </div>}
           {running && session.phase === 'auth' && <AuthCard session={session} messages={tail} />}
         </div>
@@ -728,7 +827,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 
       {active && !find && messages && <MessageNavigator key={id} id={id} scroller={scroller} list={list} tail={tail} latest={!after} jump={jumpToMessage} />}
       <div className="chat-bottom">
-        {(!atBottom || after) && (
+        {(after || !atBottom && awayFromEnd) && (
           <button type="button" className="to-bottom" aria-label="К последнему сообщению" data-tip="К последнему сообщению" onClick={toBottom}>
             <ArrowDown aria-hidden />
           </button>
@@ -743,12 +842,16 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {(session.continuedTo || session.acpRecovery || session.startBlocked === 'reconciliation' || retryPending ||
             (session.interrupted && (!session.interrupted.dismissedAt || session.interrupted.reason === 'unknown_result') && !running) ||
             (session.status === 'error' && !session.interrupted && !compactError)) ? (
-            <ChatFailure key={'failure:' + session.id} session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, list)} errorMessage={dockedError}
+            <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
+              session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
           ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.some(q => queueLocation(session, q, paused) === 'queue')) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
             ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} waitingTeam={waitingTeam} /></div> : null}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
+          {session.chatManagement?.state === 'pending' && !session.archived &&
+            <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}
+          {session.outputProposal && !session.archived && <OutputRequest key={session.outputProposal.id} session={session} />}
           {active && <WorkersPanel sessionId={id} />}
           {session.continuedTo ? null : session.archived ? (
             <div className="virtual-bar">
@@ -765,7 +868,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
             </div>}
             {session.plan && <p className="field-hint">Рабочий чат исполнителя плана. Уточнения требований передаются координатору.</p>}
-            {fresh && !hasDraft && <div className="chat-starters"><RequestStarters choose={text => {
+            {fresh && !hasDraft && !outgoing.length && <div className="chat-starters"><RequestStarters choose={text => {
               if (getState().drafts[id]) return
               setDraft(id, text)
               requestAnimationFrame(() => {
@@ -845,32 +948,47 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
         : o.routingStatus === 'rejected' ? 'Маршрут отклонён'
           : o.routingStatus === 'unknown_delivery' ? 'Исход передачи по маршруту неизвестен · требуется сверка'
             : o.legacyAccepted ? 'Сервер принял запрос' : null
+  const verifying = o.checking === 'receipt' && !o.receipt && !o.routingStatus
+  const restoredAt = o.restored && o.createdAt && Number.isFinite(new Date(o.createdAt).getTime())
+    ? fullTime(o.createdAt) : null
+  const canRepeat = routedDelivery && !o.routingStatus && !o.receipt
+  const behind = waitsForPrevious(o)
+  const checkLabel = o.localOnly ? 'Отправить' : canRepeat ? 'Проверить и повторить' : 'Проверить приём'
+  const needsCheck = !!o.error || o.receipt?.state === 'unknown_delivery' || o.routingStatus === 'unknown_delivery'
   const viaMcp = o.receipt?.via === 'mcp'
   const cancelled = deliveryCancelled(o)
   const canCancel = !cancelled && !viaMcp && !elsewhere && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
     o.receipt?.state === 'queued'
   return (
-    <div className="msg-wrap msg-out" data-kind="user" data-enter data-failed={!!o.error || undefined}>
+    <div className="msg-wrap msg-out" data-kind="user" data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
         {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
         {(text || paths.length > 0) && <Markdown text={text} files={paths.length ? { cwd, paths } : undefined} />}
       </div>
-      {(o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
+      {(o.localOnly || o.checking || o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
         {o.checking || o.cancelling ? <LoaderCircle className="spinner" aria-hidden /> : o.error && <TriangleAlert aria-hidden />}
-        <span role="status">{o.cancelling ? 'Проверяем отмену…' : cancelled ? 'Сообщение отменено до передачи' : o.error ?? routingText ?? (o.receipt
+        <span role="status">{restoredAt && !cancelled && <>Сообщение от {restoredAt}. </>}
+          {o.cancelling ? 'Проверяем отмену…' : cancelled ? 'Сообщение отменено до передачи'
+          : o.localOnly ? (behind ? 'Ждёт предыдущего сообщения' : 'Сохранено в этом окне')
+          : o.error ?? routingText ?? (o.receipt
           ? o.receipt.state === 'queued' ? (waitsForCompaction ? compactionWaitLabel : deliveryWaitLabel(o.wait))
             : o.receipt.state === 'unknown_delivery' ? 'Исход передачи неизвестен · требуется сверка'
               : o.receipt.state === 'dispatching' ? (viaMcp ? 'Ждём подтверждения доставки через инструмент Harness' : 'Принято сервером · готовится передача')
                 : o.receipt.state === 'completed' ? (viaMcp ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён') : 'CLI начал обработку'
-          : 'Проверяем приём сообщения…')}</span>
+          : verifying ? 'Проверяем приём сообщения…' : 'Отправляем…')}</span>
       </div>}
       <MessageActions at={o.createdAt}>
         {text.trim() && <CopyTextButton text={text} what={attachments ? 'текст без вложений' : undefined}
           label={attachments ? 'Скопировать текст без вложений' : undefined} />}
         {elsewhere && <IconButton size="sm" label="Открыть чат назначения" icon={<ExternalLink />} onClick={() => openSession(target.id)} />}
-        {!cancelled && (o.error || o.receipt?.state === 'unknown_delivery') && !o.legacyAccepted && !o.checking && !o.cancelling && (
-          <IconButton size="sm" icon={<RotateCcw />} onClick={() => void retryOutgoing(o.id)}
-            label={routedDelivery && !o.routingStatus && !o.receipt ? 'Проверить и повторить приём' : 'Проверить приём'} />
+        {!cancelled && !behind && (o.localOnly || needsCheck) && !o.legacyAccepted && !o.checking && !o.cancelling && (
+          <button type="button" className="btn btn-sm msg-check" aria-label={checkLabel} onClick={() => void retryOutgoing(o.id)}
+            data-tip={o.localOnly ? 'Отправить сохранённое сообщение' : canRepeat ? 'Повтор с тем же ID только при подтверждённом отсутствии сообщения на сервере' : 'Проверить квитанцию без повторной отправки'}>
+            <RotateCcw aria-hidden />{checkLabel}
+          </button>
+        )}
+        {!cancelled && !o.checking && (o.localOnly || o.error && !o.receipt && !o.routingStatus && !o.legacyAccepted) && (
+          <IconButton size="sm" label={o.localOnly ? 'Отменить отправку' : 'Проверить и снять с отправки, если сообщение не принято'} icon={<X />} onClick={() => void skipUnsent(o.id)} />
         )}
         {(cancelled || o.legacyAccepted || o.receipt?.state === 'completed') && (
           <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
@@ -895,6 +1013,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
   const bindOn = useFeature('bind-task')
   const [reworkOpen, setReworkOpen] = useState(false)
   const [dirsOpen, setDirsOpen] = useState(false)
+  const [outputOpen, setOutputOpen] = useState(false)
   const [techOpen, setTechOpen] = useState(false)
   const moreAnchor = useRef<HTMLDivElement>(null)
   const task = useStore((s) => (session.taskId ? s.tasks.find((t) => t.id === session.taskId) : undefined))
@@ -989,6 +1108,8 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
                 : activeKids ? [chooseWorker] : []),
               ...(dirsOn && !session.virtual ? [{ label: 'Подключить папку к чату…', icon: <FolderPlus />,
                 hint: session.includeDirs?.length ? `Подключено: ${session.includeDirs.length}` : undefined, onSelect: () => setDirsOpen(true) }] : []),
+              ...((session.outputFolder || session.canSelectOutput) ? [{ label: 'Папка результатов…', icon: <FolderOpen />,
+                  hint: session.outputFolder ? 'Подключена' : undefined, onSelect: () => setOutputOpen(true) }] : []),
               ...(session.allowedTools !== undefined ? [{ label: 'Разрешения этого чата…', icon: <ShieldCheck />, onSelect: () => openDialog({ kind: 'session-perms', id: session.id }) }] : []),
               ...(bindOn && session.kind === 'chat' && !session.taskId && !session.virtual ? [{ label: 'Привязать задачу…', icon: <Link2 />, onSelect: () => openDialog({ kind: 'bind-task', id: session.id }) }] : []),
               ...(task ? [{ label: 'Открыть задачу', icon: <Link2 />, hint: task.externalId ?? task.title, onSelect: () => openTask(task.id) }] : []),
@@ -1025,6 +1146,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
           </Popover>}
         </div>
       </div>
+      {outputOpen && <OutputSettings session={session} onClose={() => setOutputOpen(false)} />}
       {dirsOpen && <IncludeDirs session={session} title={displayTitle} onClose={() => {
         setDirsOpen(false)
         requestAnimationFrame(() => moreAnchor.current?.querySelector('button')?.focus())
@@ -1039,14 +1161,14 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
  */
 function VirtualChatContact({ session }: { session: Session }) {
   const parent = useStore(st => st.sessions.find(s => s.id === session.parentId))
-  const writable = parent && !parent.virtual && !parent.archived && !parent.continuedTo && !parent.userInputRestriction
+  const writable = !session.cliRecorded && parent && !parent.virtual && !parent.archived && !parent.continuedTo && !parent.userInputRestriction
   const contact = () => {
     if (!parent) return
     if (writable && !getState().drafts[parent.id]) setDraft(parent.id, 'Уточнение по работе субагента «' + session.title + '»: ')
     openSession(parent.id)
   }
   return <div className="virtual-bar">
-    <span>Внутренний субагент CLI · только наблюдение.</span>
+    <span>{session.cliRecorded ? 'Запись внешнего CLI · только наблюдение.' : 'Внутренний субагент CLI · только наблюдение.'}</span>
     {parent && <button type="button" className="btn btn-sm" onClick={contact}>
       {writable ? 'Уточнить через родительский чат' : 'Открыть родительский чат'}
     </button>}
@@ -1121,26 +1243,58 @@ function SlowStartHint({ session }: { session: Session }) {
   )
 }
 
+function acpResultLabel(result: Session['lastAcpTurn']) {
+  if (!result) return null
+  const reason = result.stopReason === 'max_turn_requests' ? 'Лимит запросов модели за ход (max_turn_requests)'
+    : result.stopReason === 'max_tokens' ? 'Лимит токенов (max_tokens)'
+    : result.stopReason === 'cancelled' ? 'Остановлен (cancelled)'
+    : result.stopReason === 'refusal' ? 'Отказ агента (refusal)'
+    : result.stopReason === 'end_turn' ? 'Штатное завершение (end_turn)' : 'Причина не подтверждена'
+  return [`Ход ${result.turn}`, reason, result.httpStatus && 'HTTP ' + result.httpStatus,
+    `вызовов инструментов ${result.toolCalls}`, result.repeatAdvice && 'была подсказка о повторе'].filter(Boolean).join(' · ')
+}
+
 function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: () => void }) {
   const messages = useStore(st => st.messages[session.id])
   const notes = messages?.filter(isChatTechnicalNote)
+  const skills = useMemo(() => skillActivity(messages), [messages])
   const run = messages?.findLast(m => m.kind === 'user' && m.runInfo)?.runInfo
+  const requested = session.approvalPolicy?.requested ?? session.approvalMode
+  const payload = session.lastAcpPayload
+  const size = (n: number) => n < 1024 ? n + ' Б' : (n / 1024).toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' КиБ'
   const rows = [
     ['Агент', session.agent], ['Сессия Harness', session.id], ['WorkRun', session.routingId],
-    ['Маршрут', session.workRoute?.reason], ['Модель CLI', session.cliModel],
-    ['Запрошенная модель', session.model !== session.cliModel ? session.model : null],
+    ['Маршрут', session.workRoute?.reason],
     ['Транспорт чата', session.transport === 'acp' ? 'ACP' : session.transport === 'headless' ? 'Headless' : null],
-    ['Режим последнего запуска', run?.cliMode ?? session.effectiveApprovalMode],
-    ['Запрошенная модель', session.modelSelection?.requested],
+    ['Доступ в Harness', requested ? modeShort(requested) : null],
+    ['Режим CLI при запуске', run?.cliMode ?? session.effectiveApprovalMode],
+    ['Запрошенная модель', session.modelSelection?.requested ?? (session.model !== session.cliModel ? session.model : null)],
     ['Основная модель уровня', session.modelSelection?.primary],
     ['Модель для запуска', session.modelSelection?.chosen],
     ['Подтверждена CLI', session.cliModel],
     ['Причина выбора модели', session.modelSelection?.reason],
+    ['Последний ход ACP', acpResultLabel(session.lastAcpTurn)],
+    ['Последний лимит хода', session.lastAcpLimit?.turn !== session.lastAcpTurn?.turn ? acpResultLabel(session.lastAcpLimit) : null],
+    ['Запросы Harness', payload ? size(payload.promptBytes) + (payload.omittedHintBytes
+      ? ' · исключено повторов на ' + size(payload.omittedHintBytes) : '') : null],
+    ['Вывод инструментов', payload?.toolBytes ? size(payload.toolBytes) + ' · крупнейший ответ ' + size(payload.largestToolBytes) : null],
+    ['Повторные ответы', payload?.repeatedToolBytes ? size(payload.repeatedToolBytes) + ' · совпадения от 4 КиБ' : null],
+    ['Повторное сжатие', compressionDetail(session.lastCompression)],
+    ['Терминал агента', run?.rootShell == null ? null : run.rootShell ? 'Доступен' : 'Недоступен на этом ходе'],
+    ['Разрешённые редакторы', run?.rootEditors?.length ? run.rootEditors.join(', ') : null],
+    ['Автоподбор навыков', run?.autoSkills == null ? null : run.autoSkills ? 'Включён' : 'Выключен'],
+    ['Хуки CLI', run?.hooksDisabled == null ? null : run.hooksDisabled ? 'Отключены Harness' : 'Не отключены Harness'],
     ['Песочница запуска', run?.sandbox ?? (run?.sandbox === null ? 'Не запрошена Harness' : null)],
   ]
   return <>
     <header><strong>Технические сведения</strong><IconButton icon={<X />} label="Закрыть" onClick={onClose} /></header>
     <dl>{rows.filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    {!!skills.length && <details className="chat-skill-activity" open>
+      <summary>Навыки в загруженной истории · {skills.length}</summary>
+      <ul>{skills.map(row => <li key={row.id}><strong>{row.name}</strong> · ход {row.turn}
+        <div className="muted">{row.detail}</div></li>)}</ul>
+    </details>}
+    {!skills.length && run?.autoSkills != null && <small className="muted">В загруженной истории нет записей о навыках.</small>}
     {!!notes?.length && <details><summary>Служебные записи загруженной истории</summary>
       <ul>{notes.map(m => <li key={m.id}>{m.text}</li>)}</ul></details>}
   </>

@@ -21,6 +21,19 @@ const plan: SessionPlan = { id: 'team', revision: 1, nodes: [
 ] }
 const sessions = [{ id: 's', status: 'running', pid: 123 }] as Session[]
 
+test('сводка показывает непройденные проверки отдельно от приёмки отчётов', () => {
+  const report: SessionPlan = { ...plan, nodes: [
+    { id: 'a', goal: 'Report', state: 'accepted', mcpRequirements: [
+      { server: 'test', state: 'reported', verdict: 'failed' }, { server: 'second', state: 'reported', verdict: 'failed' },
+    ] },
+    { id: 'b', goal: 'Review', state: 'accepted' },
+  ] }
+  const summary = planSummary(groupPlanNodes(report, [], undefined, true), 0, true, 1)
+  assert.equal(summary.progress, 'Принято 2 из 2')
+  assert.match(summary.status, /Не пройдены проверки · 2/)
+  assert.equal(summary.remaining, 0)
+})
+
 test('only confirmed work gets a current title, native items do not change team totals', () => {
   const groups = groupPlanNodes(plan, sessions, undefined, true)
   assert.deepEqual(planSummary(groups, 7, true, null), {
@@ -92,6 +105,8 @@ test('a status update at the same revision moves the current marker, and a close
 test('unconfirmed plans retain their entries without claiming work in progress', () => {
   const pending = { ...chat, planProgress: { ...published, needsReview: true } }
   assert.match(nativePlan(pending, true)!.notice, /после уточнения/)
+  assert.equal(nativePlan(pending, true)!.count, 'Нужна сверка')
+  assert.match(nativePlan(pending, true)!.progress, /^Было готово/)
   for (const view of [nativePlan(pending, true), nativePlan(chat, false), nativePlan({ ...chat, status: 'stopped' }, true),
     nativePlan({ ...chat, turnClosing: true }, true), nativePlan({ ...chat, waitingFor: 'answer' }, true)]) {
     assert.equal(view?.current, undefined)

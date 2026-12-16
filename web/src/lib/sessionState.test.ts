@@ -40,6 +40,15 @@ test('external CLI ownership depends on the native ID and origin', () => {
   assert.equal(cliLive({ origin: 'cli', externalSessionId: null }), false)
 })
 
+test('a replaced attempt does not keep a successful team in an error state', () => {
+  const summary = teamProgress([
+    { id: 'old', status: 'failed', plan: { planId: 'p', nodeId: 'n', attemptId: 'first', revision: 1, access: 'write' } },
+    { id: 'new', status: 'done', plan: { planId: 'p', nodeId: 'n', attemptId: 'second', revision: 2, access: 'write' } },
+  ], { id: 'p', revision: 2, nodes: [{ id: 'n', state: 'accepted', sessionId: 'new', goal: 'report' }] })
+  assert.equal(summary.issue, '')
+  assert.equal(summary.accepted, 1)
+})
+
 test('three stopped workers, retained output and a failed report accept zero plan nodes', () => {
   const progress = teamProgress([
     { status: 'stopped' },

@@ -375,8 +375,56 @@ function restartDesktop(t, close) {
     assert.equal(quits, 1);
     assert.equal(windows.length, 0);
   };
-  return { replace, runtime, win, respond, settle, posts, calls };
+  return { replace, runtime, win, respond, settle, posts, calls, errors };
 }
+
+test('после потери процесса интерфейса окно один раз загружает проверенный Runtime без повторного запуска работы', async t => {
+  const { win, runtime, calls, posts } = restartDesktop(t, 'ask');
+  const opened = [];
+  win.loadURL = async url => { opened.push(url); };
+  const contents = win.webContents;
+  const gone = reason => contents.emit('render-process-gone', {}, { reason });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  win.emit('unresponsive');
+  gone('clean-exit');
+  gone('killed');
+  await tick();
+  assert.deepEqual(calls, [], 'a slow page or an intentional close must not trigger a restart');
+  contents.isCrashed = () => true;
+  gone('oom');
+  for (let i = 0; i < 30 && !opened.length; i++) await tick();
+  assert.deepEqual(opened, [runtime.url]);
+  assert.ok(calls.some(c => c.path === '/api/runtime/status'));
+  gone('crashed');
+  await tick();
+  assert.equal(opened.length, 1, 'a page which crashes on load must not enter a reload loop');
+  assert.deepEqual(posts, []);
+});
+
+test('после сбоя интерфейса не загружается неподтверждённый сервер', async t => {
+  const { win, replace, posts } = restartDesktop(t, 'ask');
+  const opened = [];
+  win.loadURL = async url => { opened.push(url); };
+  win.webContents.isCrashed = () => true;
+  replace(2, { valid: false });
+  win.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []);
+  assert.deepEqual(posts, []);
+});
+
+test('самостоятельное восстановление окна отменяет перезагрузку, пока проверяется сервер', async t => {
+  const { win, posts, errors } = restartDesktop(t, 'ask');
+  const opened = [];
+  win.loadURL = async url => { opened.push(url); };
+  win.webContents.isCrashed = () => true;
+  win.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  win.webContents.isCrashed = () => false;
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(posts, []);
+});
 
 test('после обновления закрытие из прежнего Electron останавливает подтверждённый сервер того же профиля', async t => {
   const f = restartDesktop(t, 'stop');

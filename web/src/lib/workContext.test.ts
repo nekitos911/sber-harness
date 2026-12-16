@@ -1,7 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chatLocation, externalWorktree, worktreeHead } from './workContext.ts'
+import { chatLocation, externalWorktree, worktreeHead, worktreeGroups } from './workContext.ts'
 import { DEFAULT_PREFS, worktreeFilterReason } from './sidebarPrefs.ts'
+
+test('деревья группируются по записанному источнику, а база сравнения не выдаётся за происхождение', () => {
+  const branch = (value: string, from?: string, comparisonBase?: string) => ({
+    wt: { path: '/repo-' + value, branch: value, main: false, head: 'a1234567', comparisonBase,
+      meta: from ? { createdFrom: { ref: from, commit: 'a1234567' } } : undefined },
+  })
+  const a = branch('feature/a', 'refs/heads/develop', 'main')
+  const b = branch('feature/b', 'refs/heads/release/next', 'develop')
+  const c = branch('feature/c', 'refs/heads/develop')
+  const d = branch('feature/d', 'refs/heads/feature/d', 'develop')
+  const remote = branch('work/y', 'refs/remotes/origin/develop')
+  const detached = branch('work/z', 'HEAD')
+  const run = worktreeGroups([a, b, c, d, remote, detached])
+  assert.deepEqual(run.map(g => [g.label, g.rows.map(r => r.wt.branch)]), [
+    ['База · develop', ['feature/a', 'feature/c', 'feature/d']],
+    ['Деревья от release/next', ['feature/b']],
+    ['Деревья от origin/develop', ['work/y']],
+    ['База неизвестна', ['work/z']],
+  ])
+  assert.equal(worktreeGroups([a, c])[0].label, 'Деревья от develop')
+  assert.equal(worktreeGroups([branch('external')])[0].label, 'База неизвестна')
+})
 
 test('empty main, detached, normal and unavailable checkouts have distinct states', () => {
   const tree = { path: '/repo', branch: 'trunk', main: true, head: '' }

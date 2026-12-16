@@ -18,6 +18,9 @@ export function createWorkerSupervision({ sessions, teamMembership, teamMayMessa
     const warning = event === 'repeat' || event === 'stall';
     if (state.warned) return;
     if (!warning) {
+      // Plan progress already streams through plan_status and the team panel.
+      // Only a warning needs a separate turn for an actively supervised node.
+      if (worker.plan) return;
       if (state.reviewed) return;
       state.steps++;
       if (state.steps < 4 || (state.steps < 12 && Date.now() - worker.turnStartedAt < 45000)) return;

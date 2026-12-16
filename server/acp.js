@@ -12,13 +12,13 @@ import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { editorTargets, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
+import { acpCacheRead, editorTargets, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
 import { nativeWritePath, safeNativeRead, readWorkspaceText } from './workspace-operations.js';
-import { acpFailureDisposition } from './acp-recovery.js';
+import { acpFailureDisposition, retryCompression } from './acp-recovery.js';
 import { acpModelCatalogue, catalogueHit } from './models.js';
 
 const PROTOCOL_VERSION = 1;
@@ -178,7 +178,7 @@ const textOf = (content) => (Array.isArray(content) ? content : [content]).filte
 function usageFrom(update) {
   const u = update?._meta?.usage;
   return u && Number.isFinite(u.inputTokens)
-    ? [{ type: 'usage', contextTokens: (u.inputTokens || 0) + (u.outputTokens || 0), input: u.inputTokens || 0, output: u.outputTokens || 0, cacheRead: u.cachedReadTokens || 0 }]
+    ? [{ type: 'usage', contextTokens: (u.inputTokens || 0) + (u.outputTokens || 0), input: u.inputTokens || 0, output: u.outputTokens || 0, cacheRead: acpCacheRead(u) }]
     : [];
 }
 
@@ -417,6 +417,42 @@ export function autoApprove({ toolCall, options, recoveryOnly = false } = {}) {
   return { optionId: pick.optionId, why: mine ? 'инструмент harness' : 'Полный доступ — вопросы не задаются' };
 }
 
+// A confirmed tool result closes just that call. Compression is a separate
+// control request and never clears the normal unknown-delivery evidence.
+function compressionTools() {
+  const pending = new Map(), finished = new Set();
+  let blocker;
+  function observe(ev) {
+    if (blocker) return;
+    if (ev.type === 'tool_call') {
+      if (!ev.id || pending.has(ev.id) || finished.has(ev.id)) blocker = 'unmatched_tool';
+      else pending.set(ev.id, ev.name);
+    } else if (ev.type === 'tool_input' || ev.type === 'tool_progress') {
+      const expected = pending.get(ev.id);
+      // The ACP wrapper can announce a placeholder and name the operation later.
+      if (!expected || (ev.name && expected !== 'tool' && expected !== ev.name)) blocker = 'unmatched_tool';
+      else if (ev.name) pending.set(ev.id, ev.name);
+    } else if (ev.type === 'permission_auto' || ev.type === 'permission') {
+      if (!pending.has(ev.toolId)) blocker = 'unmatched_tool';
+    } else if (ev.type === 'tool_result') {
+      const expected = pending.get(ev.id);
+      if (!expected || expected === 'tool') blocker = 'unmatched_tool';
+      else if (ev.isError || ev.observation?.isError === true) blocker = 'tool_failed';
+      else {
+        pending.delete(ev.id);
+        finished.add(ev.id);
+      }
+    }
+  }
+  return { observe, blocker: () => blocker || (pending.size ? 'pending_tool' : null) };
+}
+
+// A process option is not a request to change persistent machine policy.
+// Keep direct policy changes out of automatically approved development commands.
+function changesExecutionPolicy(command) {
+  return typeof command === 'string' && /(?:^|[\r\n;&|])[ \t]*Set-ExecutionPolicy\b/i.test(command);
+}
+
 /**
  * Per-session ACP connections of one harness. `onWarm(sid, warm)` reports a process loaded / unloaded (session.warm).
  * The admission queue counts OS children until exit. Only proven idle connections with an exact reload route may retire.
@@ -448,6 +484,22 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
   }
   function candidates(agent) {
     return [...conns.values()].filter(c => c.agent === agent && !hold(c)).sort((a,b) => a.idleSince - b.idleSince);
+  }
+  const isWarm = c => !!c.idleSince && !c.turn && !reservations.has(c.sid) && !retiring.has(c.sid);
+  // Inspect the same holds as eviction without attempting a checkpoint.
+  // A checkpoint error may contain a local path. Expose only fixed categories.
+  function waitInfo(agent) {
+    const held = {};
+    for (const c of conns.values()) {
+      if (c.agent !== agent || !isWarm(c)) continue;
+      const why = hold(c) || c.evictionError;
+      if (!why) continue;
+      const code = ['no_session_load', 'external_operation', 'unknown_result', 'background', 'permission', 'followup',
+        'rpc', 'tool_call', 'provider_identity', 'provider_changed', 'turn'].includes(why)
+        ? why : why.startsWith('waiting_') ? 'answer' : 'protected';
+      held[code] = (held[code] ?? 0) + 1;
+    }
+    return { occupied: usage(agent), held };
   }
   function evict(c, reason) {
     try { beforeEvict(c.sid, { sessionId: c.sessionId, provider: c.provider, reason }); }
@@ -601,8 +653,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       c.held.clear();
     });
     const roots = () => c.turn?.roots || o.roots;
-    const guard = (p) => {
-      for (const base of roots()) {
+    const guard = (p, extraRoot) => {
+      for (const base of extraRoot ? [extraRoot] : roots()) {
         try {
           return resolveInside(base, p).abs;
         } catch {}
@@ -694,6 +746,11 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (c.dead || conns.get(o.sid) !== c || c.turn?.cancelling || (c.sessionId && params.sessionId && params.sessionId !== c.sessionId)) {
           throw Object.assign(new Error('ACP: запрос устарел'), { code: -32600 });
         }
+        if (c.turn?.compressionOnly) {
+          c.turn.compressionConflict = true;
+          if (method === 'session/request_permission') return { outcome: { outcome: 'cancelled' } };
+          throw Object.assign(new Error('ACP: выполняется только сжатие контекста'), { code: -32600 });
+        }
         if (method === 'session/request_permission') {
           const call = acpToolCall(params.toolCall);
           const wantsQuestion = Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '');
@@ -713,12 +770,15 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           const shell = native && /^(?:run_shell_command|bash|shell|exec_command|exec)$/i.test(call.name);
           if (shell || native && ROOT_EDITORS.includes(call.name)) {
             const check = turn ? turn.skipTestCommand : o.ctx.skipTestCommand;
-            const tests = shell && check?.(call.input?.command ?? call.input?.cmd, id) === true;
+            const command = call.input?.command ?? call.input?.cmd;
+            const policyDenied = shell && changesExecutionPolicy(command);
+            const tests = shell && !policyDenied && check?.(command, id) === true;
             const yielding = turn?.yielding || (id && turn?.beforeNativeCall(id));
-            if (tests || yielding) {
+            if (policyDenied || tests || yielding) {
               // Refuse the entire invocation before either full-access path
               // can grant it. Never rewrite a command or approve a fragment.
-              const event = { type: 'tool_skipped', id, name: call.name, input: call.input, tests };
+              const event = policyDenied ? { type: 'workspace_denied', id, tool: call.name, policy: 'execution' }
+                : { type: 'tool_skipped', id, name: call.name, input: call.input, tests };
               if (turn) {
                 if (id) turn.permissionTools?.set(id, null);
                 turn.emit(event);
@@ -751,7 +811,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               if (external) {
                 const permission = () => {
                   if (params.sessionId !== c.sessionId || externalPermissionTool(turn.permissionTools, toolCall)?.name !== external.name) return null;
-                  try { return turn.externalMcpPermission?.(external.server); } catch { return null; }
+                  try { return turn.externalMcpPermission?.(external.server, external.name); } catch { return null; }
                 };
                 const mode = permission();
                 if (mode === 'auto') {
@@ -786,6 +846,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                   typeof command !== 'string' || !command.trim() || (observed.command !== undefined && observed.command !== command)) return deny();
               if (once.kind !== 'allow_once' || !turn.rootShellAllowed()) return deny();
               turn.permissionTools.set(id, null);
+              // GigaCode may announce an empty card and supply the actual
+              // command and background flag only with the permission request.
+              turn.emit({ type: 'tool_input', id, name: meta.toolName, input: toolCall.rawInput, approvedShell: true });
               turn.emit({ type: 'permission_auto', toolId: id, tool: meta.toolName, why: 'Полный доступ в общей папке' });
               return { outcome: { outcome: 'selected', optionId: once.optionId } };
             }
@@ -794,14 +857,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             const approved = c.turn && o.ctx.workspaceToolAllowed?.(name) &&
               autoApprove({ ...params, toolCall: { ...toolCall, fullAccess: false } });
             if (approved) return { outcome: { outcome: 'selected', optionId: approved.optionId } };
+            const readPath = call.input?.path ?? call.input?.file_path;
+            const extraReadRoot = turn?.extraReadRoot(readPath);
             const safe = turn && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
               (!o.ctx.assertPlainRead || await o.ctx.assertPlainRead(call.input?.path ?? call.input?.file_path)
                 .then(() => c.turn === turn && !turn.cancelling && !c.dead, () => false)) &&
-              safeNativeRead(o.ctx.sentReadRoot?.(call.input?.path ?? call.input?.file_path) ?? o.cwd, call);
-            if (!safe || o.ctx.autonomy?.() === 'no_questions' && !o.ctx.session.workspaceAuto) {
+              safeNativeRead(turn.scratchRoot(readPath) ?? o.ctx.sentReadRoot?.(readPath) ?? extraReadRoot ?? o.cwd, call);
+            const autoRead = o.ctx.session.workspaceAuto || extraReadRoot && turn.extraReadAuto;
+            if (!safe || o.ctx.autonomy?.() === 'no_questions' && !autoRead) {
               return deny();
             }
-            if (o.ctx.session.workspaceAuto) {
+            if (autoRead) {
               const option = approvalOption(params.options);
               if (option) {
                 c.turn.emit({ type: 'permission_auto', toolId: toolCall.toolCallId, tool: call.name, why: 'Точный путь чтения в назначенном дереве' });
@@ -836,7 +902,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (!turn || turn !== c.turn || turn.cancelling || c.dead) throw Object.assign(new Error('ACP: запрос устарел'), { code: -32600 });
           }
           const text = o.ctx.session?.workspaceFence
-            ? readWorkspaceText(o.ctx.sentReadRoot?.(params.path) ?? o.cwd, params.path)
+            ? readWorkspaceText(c.turn?.scratchRoot(params.path) ?? o.ctx.sentReadRoot?.(params.path) ?? c.turn?.extraReadRoot(params.path) ?? o.cwd, params.path)
             : fs.readFileSync(guard(params.path), 'utf8');
           if (!params.line && !params.limit) return { content: text };
           const lines = text.split('\n');
@@ -845,7 +911,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
         if (method === 'fs/write_text_file') {
           if (c.readOnly) throw Object.assign(new Error('ACP: восстановление разрешает только чтение'), { code: -32600 });
-          const file = guard(params.path);
+          const scratch = rootClientWrite && c.turn?.scratchRoot(params.path);
+          const file = guard(params.path, scratch || (rootClientWrite && c.turn?.extraReadRoot(params.path)));
           if (o.ctx.session?.workspaceFence) {
             const turn = c.turn;
             const grant = rootClientWrite && turn?.editorWrites?.get(file);
@@ -855,12 +922,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             }
             turn.editorWrites.delete(file);
           } else if (o.ctx.session?.readOnly) throw Object.assign(new Error('Роль допускает только чтение исходников'), { code: -32602 });
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          if (c.turn) c.turn.markSideEffect();
-          const content = String(params.content ?? '');
-          fs.writeFileSync(file, content);
-          onFileWritten?.(o.sid, file, content);
-          return null;
+          c.turn?.markSideEffect();
+          try {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            const content = String(params.content ?? '');
+            fs.writeFileSync(file, content);
+            if (!scratch) onFileWritten?.(o.sid, file, content);
+            return null;
+          } catch (error) {
+            if (c.turn) c.turn.compressionConflict = true;
+            throw error;
+          }
         }
         throw Object.assign(new Error(`harness не поддерживает метод ${method}`), { code: -32601 });
       },
@@ -982,7 +1054,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       }
     };
     if (o.ctx.acpModelChoices) {
-      const offered = observed?.models.map(m => m.id) ?? [...ids];
+      // session/new can be older than a later catalogue refresh on a warm
+      // connection. A different model still requires a successful set_model.
+      const offered = [...ids];
       const choices = [...new Set(o.ctx.acpModelChoices.map(id => catalogueHit(offered, id) ??
         (!offered.length && catalogueHit([current].filter(Boolean), id))).filter(Boolean))];
       for (const id of choices) {
@@ -1001,7 +1075,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           c.models = { ...models, currentModelId: id };
         }
         c.fittedModel = id;
-        if (id !== wanted) o.onEvent({ type: 'model_fallback', model: id,
+        if (!catalogueHit([id], wanted)) o.onEvent({ type: 'model_fallback', model: id,
           reason: wanted ? `ACP не подтвердил доступность ${wanted}` : 'Выбран вариант из разрешённого уровня по свежему каталогу ACP' });
         return;
       }
@@ -1051,13 +1125,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let answered = false;
     let stderrStart = 0;
     let cancelTimer;
+    let compressionController;
+    const tools = o.compressionRetry && compressionTools();
     let settle;
-    const usage = turnTokenUsage();
-    let fallback;
-    const spend = (final, partial) => {
-      if (!usage.reported && fallback) usage.observe(fallback);
-      return usage.total(final, partial);
-    };
+    const usage = o.tokenUsage ?? turnTokenUsage();
     const done = new Promise((resolve) => { settle = resolve; });
     const emit = (ev) => {
       res.eventCount++;
@@ -1078,11 +1149,21 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         c.turn = {
           workspaceFence: !!o.ctx.session?.workspaceFence,
           permissionTools: o.ctx.session?.workspaceFence ? new Map() : null,
+          extraReadAuto: o.ctx.session?.atRoot && ['auto', 'auto-full', 'auto-edit'].includes(o.ctx.session?.delegatedApprovalMode),
+          extraReadRoot(input) {
+            if (!prompting || stop || this.cancelling || o.readOnly || o.ctx.acpRecovery) return null;
+            try { return o.ctx.extraReadRoot?.(input) ?? null; } catch { return null; }
+          },
           editorWrites: o.clientFs && o.ctx.rootEditors?.length ? new Map() : null,
+          scratchRoot(input) {
+            if (!prompting || stop || this.cancelling || o.readOnly || o.ctx.acpRecovery) return null;
+            return o.ctx.scratchRoot?.(input) ?? null;
+          },
           editorPaths(name, input) {
             if (!prompting || stop || this.cancelling || o.readOnly || o.ctx.acpRecovery || !o.ctx.rootEditors?.includes(name)) return null;
             try {
-              const files = editorTargets(name, input).map(file => nativeWritePath(o.cwd, file));
+              const files = editorTargets(name, input).map(file =>
+                nativeWritePath(this.scratchRoot(file) ?? this.extraReadRoot(file) ?? o.cwd, file));
               return files.length && o.ctx.rootEditorAllowed?.(name, files) === true ? files : null;
             } catch { return null; }
           },
@@ -1093,14 +1174,38 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           },
           skipTestCommand: (command, id) => !stop && o.ctx.skipTestCommand?.(command, id) === true,
           beforeNativeCall: id => prompting && !stop && o.ctx.beforeNativeCall?.(id) === true,
-          externalMcpPermission: server => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server),
+          externalMcpPermission: (server, name) => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server, name),
           rejectPermission() { res.permissionRejected = true; },
-          fallbackUsage(sample) { if (prompting && sample) fallback = sample; },
+          fallbackUsage(sample) {
+            if (prompting && usage.observeFallback(sample)) o.onUsagePreview?.();
+          },
           emit(ev) {
+            if (this.compressionOnly) {
+              if (ev.type === 'text') {
+                this.compressionText = ((this.compressionText || '') + ev.text).slice(0, 2048);
+                return;
+              }
+              if (['tool_call', 'tool_input', 'tool_progress', 'tool_result', 'permission_auto'].includes(ev.type)) this.compressionConflict = true;
+            }
             if (ev.type === 'workspace_denied') workspaceDenied = true;
             if (ev.type === 'tool_skipped' && ev.tests) res.testSkipped = true;
             if (ev.type === 'tool_call') res.testSkipped = false;
             if (prompting) {
+              // Measure only text we actually saw on this ACP transport. The
+              // provider's private context and token accounting are separate.
+              if (ev.type === 'tool_result' && typeof ev.output === 'string') {
+                const bytes = Buffer.byteLength(ev.output);
+                res.payload.toolBytes += bytes;
+                res.payload.largestToolBytes = Math.max(res.payload.largestToolBytes, bytes);
+                if (bytes >= 4096) {
+                  const recent = c.recentOutputs ??= new Set();
+                  const key = createHash('sha256').update(ev.output).digest('hex');
+                  if (recent.delete(key)) res.payload.repeatedToolBytes += bytes;
+                  recent.add(key);
+                  if (recent.size > 64) recent.delete(recent.values().next().value);
+                }
+              }
+              tools?.observe(ev);
               usage.observe(ev);
               if (!res.promptActivity) o.onPromptActivity?.();
               res.promptActivity = true;
@@ -1133,12 +1238,91 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.promptSent = true;
         res.selectedModel = c.models?.currentModelId ?? null;
         res.sessionId = c.sessionId;
-        const r = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] }, undefined, (result) => {
+        res.payload = { promptBytes: 0, toolBytes: 0, largestToolBytes: 0, repeatedToolBytes: 0 };
+        const onPromptResult = (result) => {
           if (result?.stopReason !== 'end_turn' || stop || c.dead || c.turn?.yielding || !o.launcher.acpFollowup) return;
           if (!o.onFollowup || !answered || c.held.size) return;
           c.followup = { publish: o.onFollowup, promptId: o.launcher.acpFollowupPromptId?.(result),
             expiresAt: performance.now() + FOLLOWUP_WINDOW_MS, delivered: false };
-        });
+        };
+        let lastPromptUsage;
+        const ask = async (text, control = false) => {
+          if (res.payload.promptBytes) usage.nextPrompt(lastPromptUsage);
+          lastPromptUsage = undefined;
+          res.payload.promptBytes += Buffer.byteLength(text);
+          const result = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] },
+            control ? 120000 : undefined, control ? undefined : onPromptResult);
+          if (result?.usage) lastPromptUsage = { ...result.usage, cacheRead: acpCacheRead(result.usage) };
+          return result;
+        };
+        let r;
+        try {
+          r = await ask(text);
+        } catch (error) {
+          const policy = o.compressionRetry;
+          const codec = o.launcher.acpCompression;
+          if (!policy || !codec || stop || !res.sessionId) throw error;
+          const blocker = () => {
+            if (stop || c.dead || conns.get(o.sid) !== c || c.sessionId !== res.sessionId || !c.turn ||
+                c.turn.cancelling || c.turn.yielding) return 'session_changed';
+            if (workspaceDenied || res.permissionRejected || c.held.size) return 'permission';
+            if (c.turn.compressionConflict || c.rpc.uncertain() || c.rpc.pending()) return 'unsettled_request';
+            return tools.blocker() || (policy.current(res.sessionId) ? null : 'session_busy');
+          };
+          const available = () => !blocker();
+          const controller = new AbortController();
+          let checkpoint;
+          compressionController = controller;
+          try {
+            r = await retryCompression(error, {
+              codec, manual: policy.manual, sessionId: res.sessionId, available, blocker, signal: controller.signal,
+              progress: (value) => {
+                if (c.turn) c.turn.compressionOnly = value.state === 'running';
+                policy.progress(value);
+              },
+              compress: async () => {
+                c.turn.compressionText = '';
+                const result = await ask(codec.command, true);
+                return { result, text: c.turn.compressionText };
+              },
+            });
+          } catch (failure) {
+            if (!failure.contextExhausted || !available() || !policy.shouldContinue() || o.readOnly) throw failure;
+            checkpoint = policy.checkpoint?.();
+            if (!checkpoint) throw failure;
+            // Keep the worker process, access policy, selected model and delivery.
+            // A new provider context must be distinct and cannot consume newer input.
+            c.turn.compressionOnly = true;
+            policy.replaceContext('preparing');
+            try {
+              const created = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, o.initTimeoutMs || ACP_INIT_TIMEOUT_MS);
+              const fresh = created?.sessionId;
+              if (!available() || !policy.shouldContinue() || typeof fresh !== 'string' || !fresh.trim() ||
+                  fresh === c.sessionId || c.helpers.has(fresh) || !policy.acceptsSession(fresh)) throw failure;
+              const candidate = { ...c, sessionId: fresh, models: created.models ?? null };
+              await fitModel({ ...o, cancelled: () => stop || o.cancelled?.() }, candidate);
+              if (!available() || !policy.shouldContinue() || !policy.acceptsSession(fresh) ||
+                  res.selectedModel && candidate.models?.currentModelId !== res.selectedModel) throw failure;
+              c.sessionId = res.sessionId = fresh;
+              c.models = candidate.models;
+              c.followup = null;
+              emit({ type: 'session', id: fresh });
+              o.beforePrompt?.(fresh);
+              policy.replaceContext('ready');
+            } catch {
+              policy.replaceContext('failed');
+              throw failure;
+            }
+          } finally {
+            compressionController = null;
+            if (c.turn) c.turn.compressionOnly = false;
+          }
+          if (checkpoint && (!available() || !policy.shouldContinue())) throw error;
+          if (!policy.manual && available() && policy.shouldContinue()) {
+            answered = false;
+            r = await ask(checkpoint || '[harness] Сверь уже выполненное и продолжи с первого незавершённого шага в рамках прежнего поручения. Не повторяй операции с подтверждённым или неизвестным исходом. Если задание не сохранилось в контексте, сообщи об этом.');
+          }
+        }
         res.code = 0;
         res.sawResult = true;
         res.stopReason = r?.stopReason;
@@ -1152,14 +1336,16 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         } else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
         // A whole-turn total must not replace the last step in the context ring.
         if (!usage.reported && r?.usage && Number.isFinite(r.usage.inputTokens)) {
-          emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: r.usage.cachedReadTokens || 0 });
+          emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: acpCacheRead(r.usage) });
         }
-        emit({ type: 'result', ...spend(r?.usage, !!res.error || res.stopped), deliveryCompleted: !res.error && !res.stopped,
+        emit({ type: 'result', ...usage.total(lastPromptUsage, !!res.error || res.stopped), deliveryCompleted: !res.error && !res.stopped,
+          ...(res.stopReason === 'max_turn_requests' && { turnLimit: true }),
           ...(res.workspaceDenied && { workspaceDenied: true }) });
       } catch (e) {
         if (stop || e.stopped) res.stopped = true;
         else {
           res.promptFailed = prompting;
+          if (e.compressionFailure) res.compressionFailure = true;
           if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
           if (!prompting) {
             if (e.errorCode) res.errorCode = e.errorCode;
@@ -1177,8 +1363,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         clearTimeout(cancelTimer);
         // The prompt may have failed after paid steps. A usage receipt is
         // not a successful result and must not acknowledge or replay input.
-        if (prompting && !res.sawResult && (usage.reported || fallback || res.promptActivity)) {
-          emit({ type: 'token_usage', ...spend(null, true) });
+        if (prompting && !res.sawResult && (usage.liveDays || res.promptActivity)) {
+          emit({ type: 'token_usage', ...usage.total(null, true) });
         }
         if (c) {
           c.turn = null;
@@ -1192,7 +1378,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       get pid() { return c?.child.pid ?? null; },
       startedAt: null, // not re-attachable: the process cannot outlive the harness (stdio pipes)
       yieldForInput() {
-        if (!prompting || stop || workspaceDenied || res.permissionRejected || res.sawResult || !c?.turn ||
+        if (!prompting || stop || compressionController || workspaceDenied || res.permissionRejected || res.sawResult || !c?.turn ||
             c.dead || conns.get(o.sid) !== c || c.turn.yielding || c.turn.cancelling || c.loading ||
             c.held.size || c.turn.editorWrites?.size || !c.sessionId || c.sessionId !== res.sessionId) return false;
         // No kill deadline and no connection drop. Only the response to this
@@ -1204,6 +1390,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       stop() {
         if (stop) return;
         stop = true;
+        compressionController?.abort();
         res.stopped = true;
         if (!prompting) {
           drop(o.sid);
@@ -1224,6 +1411,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       },
       detach() {
         res.detached = true;
+        compressionController?.abort();
         drop(o.sid);
         settle(res);
       },
@@ -1232,7 +1420,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
   }
 
   return {
-    turn, canStart, changed, waitingReason: sid => !retiring.has(sid) && waitingForMemory ? 'memory' : 'capacity',
+    turn, canStart, changed, waitInfo, waitingReason: sid => !retiring.has(sid) && waitingForMemory ? 'memory' : 'capacity',
     reserve(sid, agent) {
       const lease = { agent };
       reservations.set(sid, lease);
@@ -1245,7 +1433,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     processes() {
       return [...conns.values(), ...retiring.values()].filter(c => c.child.pid && c.child.exitCode === null && c.child.signalCode === null && !c.dead)
         .map(c => ({ pid: c.child.pid, handle: c.child, sid: c.sid, provider: c.agent,
-          warm: !!c.idleSince && !c.turn && !reservations.has(c.sid) && !retiring.has(c.sid) }));
+          warm: isWarm(c) }));
     },
     saturated(agent) {
       return (usage(agent) >= (settings(agent).acpMaxLoaded ?? ACP_POOL_DEFAULTS.acpMaxLoaded) || memoryPressure())

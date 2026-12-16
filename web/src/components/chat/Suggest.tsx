@@ -175,7 +175,7 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
 }
 /** Behind the textarea: the same text with @path tokens drawn as chips (the sent message stays plain text). */
 export function MentionMirror({ text, scrollTop, attachment }: {
-  text: string; scrollTop: number; attachment?: (index: number) => ReactNode
+  text: string; scrollTop: number; attachment?: (index: number, image: boolean) => ReactNode
 }) {
   const parts = text.split(/((?<!\S)@(?:"(?:[^"\\\n]|\\.)*"|[^\s@"]+)|\[(?:Изображение|Файл|Вставленный текст)[ \u00a0]№\d+\u00a0*\])/g)
   return (
@@ -183,9 +183,10 @@ export function MentionMirror({ text, scrollTop, attachment }: {
       {parts.map((p, i) => {
         if (!(i % 2)) return <span aria-hidden key={i}>{p}</span>
         const ref = ATT_REF.exec(p)
-        const chip = ref && attachment?.(Number(ref[2]) - 1)
+        const chip = ref && attachment?.(Number(ref[2]) - 1, ref[1] === 'Изображение')
         if (chip) return <span className="composer-ref" key={i}><span aria-hidden>{p}</span>{chip}</span>
-        return <mark aria-hidden key={i} className={ref || isPasteTag(p) ? 'att-ref' : undefined}>{p}</mark>
+        if (ref) return <span aria-hidden key={i}>{p}</span>
+        return <mark aria-hidden key={i} className={isPasteTag(p) ? 'att-ref' : undefined}>{p}</mark>
       })}
       {'​'}
     </div>

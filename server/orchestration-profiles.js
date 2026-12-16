@@ -65,8 +65,24 @@ export function createWorkerProfiles({ config, routing, mcp, sessions, tasks, fi
     const delegated = write && routedCoordinator(owner) && routing?.writerApproval(owner, node.workspaceId);
     const policy = executionPolicy(config, { caller: owner, agent, requested: write ? profile?.meta.approvalMode : 'default',
       readOnly: !write, delegatedMode: delegated && (agent === owner.agent ? delegated : owner.approvalMode || 'default') || null });
-    return { agent, role: 'worker', kind: 'chat', parentId: owner.id, cwd, workspaceId: node.workspaceId, profile: node.profile,
+    const actor = { agent, role: 'worker', kind: 'chat', parentId: owner.id, cwd, workspaceId: node.workspaceId, profile: node.profile,
       approvalMode: policy.mode, readOnly: policy.readOnly, plan: { access: node.access } };
+    const agentCfg = config.agents[agent];
+    // requiredMcp describes evidence. The full-access parent's existing
+    // connections determine which other operations the worker can call.
+    if (node.access === 'read' && !profile && !node.profile &&
+        !['reviewer', 'auditor'].includes(node.teamRole) && agent === owner.agent &&
+        agentCfg?.launcher === 'gigacode' && agentCfg.transport === 'acp' && config.orchestration?.strategy !== 'plan' &&
+        sessions.fullTeamAccess(owner) && sessions.chatTrusted(actor)) {
+      const parent = resolveMcpAccess(config, { session: owner, agentCfg });
+      const project = resolveMcpAccess(config, { session: actor, agentCfg });
+      const servers = parent.declaredNames.filter(server => parent.permission(server).available && project.definitionOf(server) &&
+        !node.requiredMcp?.some(req => req.server === server && req.artifactPath) &&
+        isDeepStrictEqual(parent.definitionOf(server), project.definitionOf(server)));
+      if (servers.length) actor.plan.sharedMcp = servers;
+      actor.plan.requiredMcp = node.requiredMcp;
+    }
+    return actor;
   }
 
   function permittedAlternative(owner, node, cwd, agent) {

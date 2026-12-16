@@ -177,6 +177,7 @@ test('headless retries a provably rejected default only once, or keeps the exact
   const sent = await f.prompt(chat.id, 'old-default');
   assert.equal((await f.done(chat.id, 2)).cliModel, bare);
   assert.deepEqual(f.requests().filter(r => r.method === 'headless').map(r => r.argvModel), [old, old, bare]);
+  assert.equal((await fallbackWarnings(f, chat.id)).length, 1);
   assert.ok(f.requests().filter(r => r.method === 'discovery').every(r => r.argvModel === null));
   const user = (await f.api('GET', `/api/sessions/${chat.id}/messages`)).filter(m => m.clientMessageId === 'message-old-default');
   assert.equal(user.length, 1);
@@ -290,6 +291,97 @@ test('fresh GigaCode automatic chat blocks when only an unauthorized provider de
   assert.equal(f.requests().filter(row => row.method === 'headless').length, 0);
 });
 
+// The reported diagnostic "Internal error: 404 Model not found" can arrive
+// as a message with a separate detail, or as the full message.
+const missing404 = { message: 'Internal error', code: -32603, status: 404, details: '404 Model not found' };
+
+async function fallbackWarnings(f, id) {
+  const rows = await f.api('GET', '/api/sessions/' + id + '/messages');
+  return rows.filter(m => m.kind === 'system' && /^⚠.*резервн/iu.test(m.text));
+}
+
+for (const mode of ['unlisted', 'set-model', 'refusal', 'explicit-default']) {
+  test('ACP selects the first configured reserve and warns once: ' + mode, async t => {
+    const f = await setup(t, 'acp', { defaultId: old,
+      gradeSettings: { allowedGrades: ['default'], modelGradeFallbacks: { default: [bare, large] } } });
+    const reject = mode === 'refusal' || mode === 'explicit-default';
+    const s = await f.open(mode === 'explicit-default' ? { model: old } : {});
+    f.set(mode === 'unlisted' ? [large, bare] : [large, old, bare], large, {
+      rejectSelection: mode === 'set-model' ? old : undefined,
+      refusals: reject ? { [old]: missing404 } : {},
+    });
+    const sent = await f.prompt(s.id, 'fallback-' + mode);
+    const done = await f.done(s.id);
+    assert.equal(done.cliModel, bare);
+    assert.equal(done.modelSelection.chosen, bare);
+    const calls = f.requests().filter(row => row.method === 'session/prompt');
+    assert.deepEqual(calls.map(row => row.model), reject ? [old, bare] : [bare]);
+    const messages = await f.api('GET', '/api/sessions/' + s.id + '/messages');
+    const copies = messages.filter(row => row.clientMessageId === 'message-fallback-' + mode);
+    assert.equal(copies.length, 1);
+    assert.equal(copies[0].queueId, sent.receipt.id);
+    assert.equal(copies[0].deliveryState, 'completed');
+    const warnings = await fallbackWarnings(f, s.id);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].text.includes(old) && warnings[0].text.includes(bare), warnings[0].text);
+    if (reject) assert.match(warnings[0].text, /404/);
+  });
+}
+
+test('a later catalogue removes a stale warm primary before the next prompt', async t => {
+  const f = await setup(t, 'acp', { defaultId: old });
+  f.set([old, bare], old);
+  const s = await f.open({});
+  await f.prompt(s.id, 'warm-one');
+  await f.done(s.id);
+  f.set([bare], bare);
+  await f.refresh();
+  await f.prompt(s.id, 'fresh-choice');
+  assert.equal((await f.done(s.id, 2)).cliModel, bare);
+  assert.deepEqual(f.requests().filter(x => x.method === 'session/prompt').map(x => x.model), [old, bare]);
+  assert.equal((await fallbackWarnings(f, s.id)).length, 1);
+});
+
+test('a provider 404 advances once per configured model and leaves one original receipt if none can start', async t => {
+  const f = await setup(t, 'acp', { defaultId: old, gradeSettings: { allowedGrades: ['default'] } });
+  f.set([old, bare, large], large, { refusals: {
+    [old]: { message: 'Internal error: 404 Model not found', code: -32603, status: null },
+    [bare]: { message: 'Model not found', code: 404, status: 404 },
+  } });
+  const s = await f.open({});
+  const first = await f.prompt(s.id, 'all-rejected');
+  const blocked = await waitFor(async () => {
+    const state = await f.session(s.id);
+    return state.modelBlocked && state;
+  }, { what: 'the configured chain is exhausted' });
+  assert.deepEqual(blocked.queue.map(row => row.id), [first.receipt.id]);
+  assert.deepEqual(f.requests().filter(row => row.method === 'session/prompt').map(row => row.model), [old, bare]);
+  assert.equal((await f.api('GET', '/api/sessions/' + s.id + '/delivery/message-all-rejected')).receipt.state, 'queued');
+  assert.equal((await fallbackWarnings(f, s.id)).length, 1);
+});
+
+for (const [label, refusal] of [
+  ['after a tool', { ...missing404, effect: true }],
+  ['after partial output', { ...missing404, partial: true }],
+  ['a 404 echoed in a diagnostic', { ...missing404, details: 'tool output: 404 Model not found' }],
+  ['unrelated 404', { ...missing404, details: '404 File not found' }],
+  ['connection error', { message: 'Internal error: Connection error', code: -32603, status: 503 }],
+  ['forbidden', { ...missing404, status: 403 }],
+]) {
+  test('no reserve replay for ' + label, async t => {
+    const f = await setup(t, 'acp', { defaultId: old });
+    f.set([old, bare], old, { refusals: { [old]: refusal } });
+    const s = await f.open({});
+    await f.prompt(s.id, 'no-replay');
+    await waitFor(async () => {
+      const current = await f.session(s.id);
+      return current.turnCount && current.status !== 'running' && !current.turnClosing;
+    }, { what: 'the failed turn settles' });
+    assert.deepEqual(f.requests().filter(x => x.method === 'session/prompt').map(x => x.model), [old]);
+    assert.equal((await fallbackWarnings(f, s.id)).length, 0);
+  });
+}
+
 test('an ACP model quota uses the next available grade fallback after Retry-After with the same receipt', async t => {
   const f = await setup(t, 'acp', { gradeSettings: { allowedGrades: ['default'], modelGradeFallbacks: { default: [small, bare] } } });
   const chat = await f.open({});
@@ -302,6 +394,7 @@ test('an ACP model quota uses the next available grade fallback after Retry-Afte
   const [message, ...duplicate] = (await f.api('GET', `/api/sessions/${chat.id}/messages`)).filter(m => m.clientMessageId === 'message-model-quota');
   assert.equal(message.queueId, sent.receipt.id);
   assert.deepEqual(duplicate, []);
+  assert.equal((await fallbackWarnings(f, chat.id)).length, 1);
 });
 
 test('exhausted ACP grade reserves leave the receipt queued without trying the provider default', async t => {

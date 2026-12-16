@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
+import { TEST_POLICY_HINT } from '../server/check-policy.js';
 import { parseProfile, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
 import { startTestServer, tmpDir, rmrf, waitFor, makeRepo, gitIn } from './helpers.js';
 
@@ -180,13 +181,15 @@ test('harness `agent` alias: listed only in harness mode; builtin mode drops it 
         return null;
       }
     });
-    assert.equal(run.argv[run.argv.indexOf('-p') + 1], `${TEMP_FILES}\n\n${WORKTREE_RULE}\n\nбез блока`, 'no context block; the temp-files rule stays');
+    assert.equal(run.argv[run.argv.indexOf('-p') + 1], [TEST_POLICY_HINT, TEMP_FILES, WORKTREE_RULE, 'без блока'].join('\n\n'),
+      'the test policy and file rules stay without a sub-agent context block');
   } finally {
     await h.api('PUT', '/api/settings', { orchestration: { subagents: 'harness' } });
   }
   const withBlock = await chat('с блоком');
   const run2 = await waitFor(() => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((x) => x.env.HARNESS_SESSION_ID === withBlock.id));
-  assert.equal(run2.argv[run2.argv.indexOf('-p') + 1], `${SUBAGENT_CONTEXT}\n\n${DELEGATION}\n\n${TEMP_FILES}\n\n${WORKTREE_RULE}\n\nс блоком`);
+  assert.equal(run2.argv[run2.argv.indexOf('-p') + 1],
+    [TEST_POLICY_HINT, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE, 'с блоком'].join('\n\n'));
 });
 
 test('worker_run over MCP: progress notifications while waiting; past its wait the sub-agent goes to the background, its result to come as a message', async () => {
@@ -231,6 +234,18 @@ test('shipped command and skill install only on request; a different file is not
   assert.equal(info.orchestrationSkillPath, path.join(skillsDir, 'harness-orchestration', 'SKILL.md'));
   assert.equal((await h.api('POST', '/api/agents/mock/commands/install', { name: 'full-task-harness' })).body.status, 'installed');
   assert.equal((await h.api('POST', '/api/agents/mock/skills/install', {})).body.status, 'installed');
+  const skill = info.orchestrationSkillPath;
+  const shipped = fs.readFileSync(skill, 'utf8');
+  fs.writeFileSync(skill, '\uFEFF' + shipped.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n'));
+  assert.equal((await h.api('GET', '/api/agents/mock/info')).body.skills['harness-orchestration'], 'installed');
+  fs.writeFileSync(skill, 'custom skill');
+  assert.equal((await h.api('POST', '/api/agents/mock/skills/install', {})).status, 409);
+  assert.equal(fs.readFileSync(skill, 'utf8'), 'custom skill');
+  const update = await h.api('POST', '/api/agents/mock/skills/install', { force: true });
+  assert.equal(update.status, 200);
+  assert.equal(fs.readFileSync(update.body.backupPath, 'utf8'), 'custom skill');
+  assert.equal(fs.readFileSync(skill, 'utf8'), shipped);
+  assert.equal((await h.api('POST', '/api/agents/mock/skills/install', { force: true })).body.backupPath, undefined);
   const target = path.join(commandsDir, 'full-task-harness.md');
   assert.equal(fs.readFileSync(target, 'utf8'), fs.readFileSync(path.join(CODE_ROOT, 'commands', 'full-task-harness.md'), 'utf8'));
   assert.ok(fs.existsSync(path.join(skillsDir, 'harness-orchestration', 'SKILL.md')));

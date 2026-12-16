@@ -38,6 +38,35 @@ test('references keep the original prompt, pending question, and old background 
   assert.equal(transcriptContext(list)[1].tool.output, null);
 });
 
+test('краткая загрузка истории откладывает большие ответы и аргументы, полный текст доступен по ID сообщения', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', title: 'Large outputs' })).body;
+  const route = '/api/sessions/' + id + '/messages';
+  const input = { path: 'report.yaml', nested: { document: 'spec'.repeat(16000) } };
+  const output = 'a'.repeat(5999) + '🐳' + 'x'.repeat(55000);
+  const row = (key, name, args, status = 'ok') => ({ id: key, at: 1, turn: 1, sessionId: id,
+    text: '', kind: 'tool', tool: { id: 'tool-' + key, name, input: args, output, status } });
+  const seed = [row('read', 'read_file', { path: 'readme' }), row('mcp', 'mcp__test__validate', input),
+    row('failure', 'mcp__test__validate', input, 'error'), row('mail', 'mcp__harness__send_message', input),
+    row('edit', 'write_file', { file_path: 'file.txt', content: output })];
+  fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(seed));
+  const page = (await h.api('GET', route + '?view=page&preview=1')).body;
+  assert.equal(page.items.length, seed.length);
+  for (const { tool } of page.items.slice(0, 2)) {
+    assert.ok(tool.outputTruncated);
+    assert.equal(tool.output, 'a'.repeat(5999), 'do not split a surrogate pair');
+  }
+  assert.deepEqual(page.items[1].tool.input, { path: input.path });
+  assert.equal(page.items[1].tool.inputDeferred, true);
+  assert.deepEqual(page.items.slice(2), seed.slice(2), 'preserve failures, mail and edit previews');
+  assert.deepEqual((await h.api('GET', route + '/mcp/input')).body, { input });
+  assert.equal((await h.api('GET', route + '/mcp/output')).body.output, output);
+  assert.equal((await h.api('GET', route + '/missing/input')).status, 404);
+  assert.deepEqual((await h.api('GET', route + '?view=page')).body.items, seed);
+  assert.deepEqual((await h.api('GET', route)).body, seed);
+});
+
 test('paged route preserves the old array and subscribes the tail at its cursor', async () => {
   const h = await startTestServer();
   const socket = new WebSocket(h.srv.url.replace('http:', 'ws:') + '/ws?streams=1&token=' + h.srv.token);

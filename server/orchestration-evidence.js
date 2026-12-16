@@ -27,7 +27,7 @@ export function reviewVerdict({ status, summary, verdict, findings }) {
 
 export async function parentBaseline(cwd, exclude = []) {
   const { stdout } = await git(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ':/', ...exclude.map((pattern) => `:(top,exclude)${pattern}`)]);
-  if (stdout) throw Object.assign(new Error('В родительском дереве есть незакоммиченные правки. Продолжи в этом дереве одним исполнителем или укажи согласованный снимок.'), { status: 409 });
+  if (stdout) throw Object.assign(new Error('В родительском дереве есть незакоммиченные правки. Сохрани их на месте. Не очищай дерево для допуска плана.'), { status: 409, code: 'DIRTY_PARENT' });
   return (await git(cwd, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
 }
 

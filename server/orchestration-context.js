@@ -7,13 +7,14 @@ import { isPlainProject, plainFolderEvidence } from './plain-folder-evidence.js'
 import { isWorkProject } from './work-routing.js';
 import { nativeWork } from './native-workflow.js';
 import { executionPolicy } from './orchestration-policy.js';
+import { planMcp } from './required-mcp.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
 import { extensionCatalog, installedProfiles } from './extension-catalog.js';
 import { fail, truncateBytes } from './orchestration-common.js';
 
 export function createContextInspection({
     config, sessions, tasks, routing, mcp, native, db, findWs, gitCfg, isActive,
-    conflictOwner, boundTask, planView, loadProfile, profileChoices, teamMembership, planTeam, descendants, toolAllowed,
+    conflictOwner, boundTask, planView, loadProfile, profileChoices, assignmentActor, teamMembership, planTeam, descendants, toolAllowed,
 }) {
   async function inspectContext(caller, taskId, teamOffset) {
     const membership = teamMembership(caller);
@@ -65,7 +66,8 @@ export function createContextInspection({
     if (known_fact !== undefined && !/^[a-f0-9]{64}$/.test(known_fact)) fail(400, 'Неверная версия сведений о MCP');
     if (mcp_query?.length > 96) fail(400, 'Запрос MCP не должен превышать 96 символов');
     const compact = remember && scoped && caller.atRoot && routedCoordinator(caller) && caller.mcpLease?.id && caller.turnCount > 0;
-    const query = JSON.stringify([workspace_id, agent, role, profile, read_only, mcp_query?.trim().toLowerCase() ?? '', team_offset ?? 0]);
+    const required = planMcp(args.requiredMcp);
+    const query = JSON.stringify([workspace_id, agent, role, profile, read_only, mcp_query?.trim().toLowerCase() ?? '', team_offset ?? 0, required]);
     const key = compact ? createHash('sha256').update(query).digest('hex') : 'last';
     const seen = remember ? discoveryFacts.get(caller) ?? new Map() : null;
     const previous = seen?.get(key);
@@ -121,7 +123,13 @@ export function createContextInspection({
     if (!current && read_only === false && mode.readOnly) reject(409, 'Политика ведущего чата допускает только чтение',
       'Для исследования проекта запросите предпросмотр с read_only:true.');
     const projectDirs = [current && caller.worktreePath || workspace?.path || findWs(workspaceId)?.path || cwd];
-    const actor = current ? caller : { kind: 'chat', agent: agentId, parentId: caller.id,
+    if (required.length && (current || !workspace || selectedRole !== 'worker')) {
+      reject(400, 'Для предпросмотра requiredMcp укажите проект и роль исполнителя.',
+        'Укажите workspace_id, role="worker" и read_only в соответствии с будущим шагом.');
+    }
+    const actor = current ? caller : workspace && selectedRole === 'worker' && readOnly ? assignmentActor(caller,
+      { workspaceId, access: 'read', profile, teamRole: args.teamRole, requiredMcp: required }, cwd, agentId, selected)
+      : { kind: 'chat', agent: agentId, parentId: caller.id,
       cwd, workspaceId, role: selectedRole === 'researcher' ? 'worker' : selectedRole, investigationOnly: selectedRole === 'researcher',
       profile: profile ?? null, readOnly: mode.readOnly, approvalMode: mode.mode, plan: { access: mode.readOnly ? 'read' : 'write' } };
     const catalog = extensionCatalog({ config, mcp, agentId, agentCfg, session: actor, workerSession: current ? undefined : actor,
@@ -168,7 +176,9 @@ export function createContextInspection({
       const permissionReason = access?.permissionReason ?? row.permissionReason ?? null;
       const deferred = catalogScope === 'agent' && permissionReason === 'on_request' && canRequestMcp(config, actor, name);
       const canEnable = deferred && current && toolAllowed('mcp_enable', caller);
+      const assignedTools = actor.plan?.requiredMcp?.filter(req => req.server === name && req.tool).map(req => req.tool);
       return { name, source, catalogScope, enabled: enabled ?? null, configured: source !== 'provider',
+        ...(direct && assignedTools?.length && { assignedTools }),
         ...(current && mcp_query && { observedTools: observedNames(row).filter(tool => catalogMatch(name) || catalogMatch(tool)).slice(0, 12) }),
         permitted: direct || deferred || mediated.length > 0,
         reported: current ? reported ?? null : null, verified: current && verified ? { state: verified.state, checkedAt: verified.checkedAt } : null,
@@ -221,6 +231,8 @@ export function createContextInspection({
     const next = catalogMiss
       ? 'Совпадений в доступных сведениях нет. Проверьте каталог без mcp_query, затем имя сервера и возможности исполнителя в целевой рабочей области.'
       : result.workerRoute ? 'Назначьте этап исполнителю в рабочей области из workerRoute.'
+      : blocked && !current && selectedRole === 'worker' && readOnly && !required.length && reason === 'session_restricted'
+      ? 'Для проверки отдельного инструмента без записи в проект передайте в этот же запрос requiredMcp с точными server и tool.'
       : blocked ? alternatives.operations.length ? 'Проверьте назначение разрешённой операции через workflow_read_source(kind="operations").'
       : alternatives.profiles.length ? 'Сверьте профиль для нужного шага через inspect_context с workspace_id, profile, role и read_only.'
       : 'Сохраните причину блокировки. Повторите после изменения доступа, назначения исполнителя или наблюдения CLI.'

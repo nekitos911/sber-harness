@@ -13,6 +13,33 @@ export function externalWorktree(tree: Worktree) {
   return !tree.main && !tree.orphan && (tree.meta?.createdBy ?? tree.createdBy ?? 'external') === 'external'
 }
 
+/** A checked-out branch can change. Only recorded creation metadata proves
+ * where a worktree started. A Git comparison target is a separate hint. */
+export function worktreeBase(wt: Worktree) {
+  if (wt.main || wt.orphan || wt.available === false) return null
+  const ref = wt.meta?.createdFrom?.ref?.replace(/^refs\/(heads|remotes)\//, '')
+  if (ref && ref !== wt.branch && ref !== 'HEAD' && !/^[0-9a-f]{40,64}$/i.test(ref)) {
+    return { name: ref, created: true }
+  }
+  return wt.comparisonBase && wt.comparisonBase !== wt.branch ? { name: wt.comparisonBase, created: false } : null
+}
+
+export function worktreeGroups<T extends { wt: Worktree }>(rows: T[]) {
+  const groups = new Map<string, { base: string; created: boolean; rows: T[] }>()
+  for (const row of rows) {
+    const source = worktreeBase(row.wt)
+    const base = source?.name ?? ''
+    const group = groups.get(base) ?? { base, created: true, rows: [] }
+    group.created &&= !!source?.created
+    group.rows.push(row)
+    groups.set(base, group)
+  }
+  return Array.from(groups.values(), group => ({
+    ...group,
+    label: !group.base ? 'База неизвестна' : group.created ? 'Деревья от ' + group.base : 'База · ' + group.base,
+  }))
+}
+
 export function worktreeCaption(wt: Worktree) {
   const label = wt.meta?.label
   if (label && label !== wt.generatedLabel) return label

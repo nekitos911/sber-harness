@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Info, ListTree, SquareTerminal } from 'lucide-react'
 import { Disclosure } from '../ui'
 import { Markdown } from '../Markdown'
@@ -6,9 +7,12 @@ import { planNotice } from '../../lib/planNotice'
 export function TechnicalMessage({ text, source, harness = false, tasks, contextCompactions = false }: {
   text: string; source: string; harness?: boolean; tasks?: { id: string; title: string }[]; contextCompactions?: boolean
 }) {
+  const [open, setOpen] = useState(false)
   const plan = harness ? planNotice(text) : null
   const [first, ...more] = text.trim().split(/\r?\n/)
   const fold = (more.some(Boolean) || first.length > 200) && !contextCompactions
+  const steps = first === 'План:' && more.length > 0
+  const heading = steps ? 'План' : open && first.length > 200 ? 'Свернуть сообщение' : first
   if (harness && first.startsWith('Фоновая команда')) {
     return <Disclosure className="shell-notice" chevron="end" summary={<><SquareTerminal aria-hidden /><span>{first.replaceAll(String.fromCharCode(96), '')}</span></>}>
       <Markdown text={more.join('\n')} />
@@ -16,8 +20,8 @@ export function TechnicalMessage({ text, source, harness = false, tasks, context
   }
   const taskNames = new Map(tasks?.filter(task => task.title && task.title !== task.id).map(task => [task.id, task.title]))
   const states = plan && [...new Set(plan.groups.map(group => group.state))]
-  return <article className="technical-message" data-plan={!!plan || undefined} aria-label={plan ? 'Итог плана' : source}>
-    {plan ? <ListTree aria-hidden /> : <Info aria-hidden />}
+  return <article className="technical-message" data-plan={!!plan || undefined} data-fold={fold || undefined} aria-label={plan ? 'Итог плана' : source}>
+    {plan || steps ? <ListTree aria-hidden /> : <Info aria-hidden />}
     <div className="technical-content">
       <small className={harness && !plan ? 'technical-source' : 'sr-only'}>{source}</small>
       {plan ? <>
@@ -33,9 +37,11 @@ export function TechnicalMessage({ text, source, harness = false, tasks, context
             </div>)}
           </li>
         })}</ul>
-        <details><summary>Исходное сообщение</summary><pre>{text}</pre></details>
-      </> : fold ? <details><summary>{first.length > 200 ? first.slice(0, 199) + '…' : first}</summary>
-        <Markdown text={first.length > 200 ? text : more.join('\n')} /></details>
+        <Disclosure className="technical-note" chevron="end" summary="Исходное сообщение"><pre>{text}</pre></Disclosure>
+      </> : fold ? <Disclosure className="technical-note" chevron="end" open={open} onToggle={setOpen}
+        summary={<span className="ellipsis">{heading}</span>}>
+        <Markdown text={first.length > 200 ? text : more.join(steps ? '\n\n' : '\n')} />
+      </Disclosure>
         : <Markdown text={text} contextCompactions={contextCompactions} />}
     </div>
   </article>

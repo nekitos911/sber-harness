@@ -5,7 +5,7 @@ export function workParents(s) {
 }
 
 /** Historical records can outlive a session. Protect only work that can still use its chats. */
-export function retainedWorkSessions(db) {
+export function retainedWorkSessions(db, { explicit = false } = {}) {
   const protectedIds = new Set();
   const trees = new Set();
   const tasks = new Map(db.tasks.map((task) => [task.id, task]));
@@ -28,6 +28,12 @@ export function retainedWorkSessions(db) {
     const owner = sessions.get(run.owner);
     const task = run.taskId && tasks.get(run.taskId);
     if (!owner || plan?.settledAt || db.nativeWorkflows?.[run.owner]?.phase === 'done') continue;
+    // An ordinary completed conversation at the projects root can remain
+    // resumable indefinitely. This protects it from automatic retention,
+    // while still allowing its owner to explicitly clean it up.
+    if (explicit && !plan && !run.taskId && !owner.taskId && !owner.workflow && run.state === 'ready' &&
+        !run.targets?.length && owner.status === 'idle' && owner.finishedAt &&
+        !db.sessions.some(s => s.parentId === owner.id)) continue;
     if (run.state === 'selection_required' || (task ? task.status !== 'done'
       : plan || run.strategy !== 'direct' && !settledWorkSession(owner))) trees.add(run.owner);
   }

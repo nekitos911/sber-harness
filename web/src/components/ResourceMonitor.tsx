@@ -3,6 +3,7 @@ import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTer
 import { api, errorText } from '../api'
 import { getState, openScreen, openSession, setState, useFeature, useStore } from '../store'
 import { basename } from '../lib/format'
+import { acpWaitDetails } from '../lib/admission'
 import type { RuntimeResources as ResourceSnapshot, ResourceUsage } from '../types'
 import './resource-monitor.css'
 import { Button, Popover } from './ui'
@@ -14,6 +15,7 @@ const cpu = (n: number | null) => n == null ? '—' : fmt.format(n) + '%'
 type Metric = keyof ResourceUsage
 type RuntimeResources = ResourceSnapshot & { accessError?: { code: 'ACCESS_DENIED' | 'ELEVATION_REQUIRED'; message: string } }
 type Group = RuntimeResources['groups'][number]
+const retainedNotice = 'Нет подключений для безопасной выгрузки. Очередь сохранена.'
 
 function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals: boolean; close: () => void }) {
   const sessions = useStore(st => st.sessions)
@@ -105,7 +107,9 @@ function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage |
   </section>
 }
 
-function Readings({ r, desktop, terminals, close }: { r: RuntimeResources; desktop?: ResourceUsage | null; terminals: boolean; close: () => void }) {
+function Readings({ r, desktop, terminals, providerWait, close }: {
+  r: RuntimeResources; desktop?: ResourceUsage | null; terminals: boolean; providerWait: boolean; close: () => void
+}) {
   const budget = useStore(s => s.executionBudget)
   const settings = useStore(s => s.settings?.orchestration)
   const used = budget?.usedSlots ?? r.workers.used
@@ -118,14 +122,22 @@ function Readings({ r, desktop, terminals, close }: { r: RuntimeResources; deskt
         : 'Нет доступа к части данных о ресурсах.'} Работа чатов продолжается.</span>
     </p>}
     {!terminals && <Memory r={r} desktop={desktop} />}
+    {!terminals && providerWait && r.acp.map(pool => {
+      const info = acpWaitDetails(pool)
+      return info && <div className="resource-wait" role="status" key={pool.provider}>
+        <strong>{info.title}</strong>
+        {info.detail && <span>{info.detail}</span>}
+        <span>{info.action}</span>
+      </div>
+    })}
     <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} />
     {!terminals && <details className="process-limits">
-      <summary><ChevronRight aria-hidden />Занято мест {used ?? '—'}{limit != null && ' из ' + limit} · в очереди {queued ?? '—'}</summary>
+      <summary><ChevronRight aria-hidden />Активные задачи {used ?? '—'}{limit != null && ' из ' + limit} · в очереди {queued ?? '—'}</summary>
       {!!r.memoryBudgetBytes && <p>Бюджет ограничивает новые запуски. Уже запущенные процессы могут превысить его.</p>}
       <dl>
         <dt>Сборки и тесты</dt><dd>{budget?.activeBuilds ?? r.checks.used} из {r.checks.limit ?? settings?.maxConcurrentChecks ?? '—'}</dd>
         {!!r.waiting && <><dt>В плане</dt><dd>{r.waiting}</dd></>}
-        {r.acp.map(a => <div key={a.provider} className="resource-acp"><dt>ACP · {a.provider}</dt><dd>{a.loaded} из {a.limit} · в резерве {a.warm}</dd></div>)}
+        {r.acp.map(a => <div key={a.provider} className="resource-acp"><dt>ACP · {a.provider}</dt><dd>{a.occupied ?? a.loaded} из {a.limit} · простаивают {a.warm}</dd></div>)}
       </dl>
     </details>}
   </>
@@ -140,6 +152,7 @@ export function ResourceMonitor() {
   const data = sample?.data
   const canReclaim = useFeature('memory-reclaim')
   const paused = useStore(s => Object.values(s.executionBudget?.waitReasons ?? {}).includes('paused'))
+  const providerWait = useStore(s => !s.executionBudget?.waitReasons || Object.values(s.executionBudget.waitReasons).includes('provider'))
   const connected = useStore(s => s.conn === 'open')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
@@ -165,7 +178,8 @@ export function ResourceMonitor() {
     try {
       const { releasedConnections, releasedTranscripts } = await api<{ releasedConnections: number; releasedTranscripts: number }>(
         'POST', '/runtime/reclaim-memory', {})
-      setNotice(!releasedConnections && !releasedTranscripts ? 'Сейчас нечего выгружать'
+      const empty = providerWait && data?.acp.some(a => a.waiting) ? retainedNotice : 'Сейчас нечего выгружать'
+      setNotice(!releasedConnections && !releasedTranscripts ? empty
         : `Подключений на закрытие: ${releasedConnections}. Историй выгружено: ${releasedTranscripts}. Замер может обновиться с задержкой.`)
       setRefresh(n => n + 1)
     } catch (e) {
@@ -208,7 +222,7 @@ export function ResourceMonitor() {
         <button type="button" aria-pressed={terminals} onClick={() => setTerminals(true)}><SquareTerminal />Терминалы
           {data && ' ' + data.groups.reduce((n, group) => n + (group.sessions ?? []).filter(s => s.kind === 'terminal').length, 0)}</button>
         <span className="grow" />
-        <button type="button" className="icon-btn" aria-label="Обновить" data-tip={measured ? 'Обновлено в ' + measured : 'Обновить'} onClick={() => setRefresh(n => n + 1)}><RefreshCw /></button>
+        <button type="button" className="icon-btn" aria-label="Обновить" data-tip={measured ? 'Обновлено в ' + measured : 'Обновить'} onClick={() => { setNotice(''); setRefresh(n => n + 1) }}><RefreshCw /></button>
         <button type="button" className="icon-btn" aria-label="Закрыть" onClick={() => { close(); anchor.current?.focus() }}><X /></button>
       </div>
       <div className="resource-body">
@@ -219,10 +233,10 @@ export function ResourceMonitor() {
         </div>}
         {failed && <p className="resource-pressure" role="status">Данные не обновились. Следующая попытка через 4 с.</p>}
         {!data && !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
-        {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} close={close} />}
+        {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} providerWait={providerWait} close={close} />}
       </div>
       <footer className="resource-actions">
-        {notice && <p role="status">{notice}</p>}
+        {notice && (notice !== retainedNotice || providerWait) && <p role="status">{notice}</p>}
         {failure && <p role="alert">{failure}</p>}
         <div>
           <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => {

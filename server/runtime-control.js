@@ -1,8 +1,31 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { writeSync } from 'node:fs';
 import { createResourceMonitor } from './resource-monitor.js';
 import { memoryBudgetBytes } from './execution-admission.js';
 import { accessError } from './access-errors.js';
 import { pendingMutations } from './integrations/mutations.js';
+
+// Attach only in the standalone server. Do not intercept errors, log
+// exception text, touch the database, or schedule work on the way out.
+export function monitorRuntimeExit() {
+  let reason = 'exit';
+  process.once('uncaughtExceptionMonitor', (error, origin) => {
+    let kind = 'unknown';
+    try {
+      for (const type of [TypeError, RangeError, SyntaxError, ReferenceError, Error]) {
+        if (error instanceof type) { kind = type.name; break; }
+      }
+    } catch { /* an arbitrary thrown value need not allow inspection */ }
+    reason = (origin === 'unhandledRejection' ? 'rejection ' : 'exception ') + kind;
+  });
+  process.once('exit', code => {
+    try { writeSync(2, '[runtime-exit] ' + reason + ' code=' + (Number.isInteger(code) ? code : '?') + '\n'); }
+    catch { /* a missing log must not interfere with shutdown */ }
+  });
+  return event => {
+    if (['shutdown', 'startup-failed', 'SIGINT', 'SIGTERM'].includes(event)) reason = event;
+  };
+}
 
 export function localOrigin(value) {
   try {
@@ -169,7 +192,13 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     register(route) {
       route('GET', '/api/runtime/resources', ({ req }) => {
         if (!local(req)) fail(403, 'Ресурсы доступны только локальному владельцу');
-        return resources();
+        return resources().then(async sample => {
+          // OS samples can be cached across a change in the queue. A scan
+          // started for admission also wakes the queue when it completes.
+          if (measurement) await awaitMeasurement();
+          const { workers, acp, checks, executionQueued } = sessions.resourceState();
+          return { ...sample, workers, acp, checks, executionQueued, waiting: pendingNodes(currentPlans()) };
+        });
       });
       route('POST', '/api/runtime/reclaim-memory', ({ req }) => {
         if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');

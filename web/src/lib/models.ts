@@ -21,9 +21,29 @@ export function catalogModel(id: string | null | undefined, catalog: readonly Mo
   return exact
 }
 
-export function pickerSelection(catalog: readonly ModelEntry[], reported: string | null | undefined, requested: string | null, fallback?: string | null) {
-  const id = reported?.trim() || requested || fallback || null
-  return { id, entry: catalogModel(id, catalog) }
+export interface ChatModelTurn {
+  running: boolean
+  confirmed: boolean
+  requested?: string | null
+  saving?: boolean
+}
+
+export function pickerSelection(catalog: readonly ModelEntry[], reported: string | null | undefined,
+  requested: string | null, fallback?: string | null, turn?: ChatModelTurn) {
+  const actual = reported?.trim() || null
+  const planned = requested || fallback || null
+  const key = (name?: string | null) => (catalogModel(name, catalog)?.id ?? name)?.toLowerCase()
+  const current = !!(turn?.running && turn.confirmed && actual)
+  const differs = !!(actual && planned && key(actual) !== key(planned))
+  const next = !!(current && differs && (turn?.saving || (turn?.requested && key(turn.requested) !== key(planned))))
+  // Only an active, confirmed turn can supersede the user's selection. A
+  // genuine fallback still reports the model handling the current request.
+  const preferChoice = !!(turn && planned && (!current || next))
+  const id = preferChoice ? planned : actual || planned
+  const hint = !differs ? '' : next ? `Сейчас работает ${actual}. Следующий ход — ${planned}.`
+    : preferChoice ? `Предыдущий ход — ${actual}. Выбрана ${planned}.`
+      : `Запрошена ${planned}. Работает ${actual}.`
+  return { id, entry: catalogModel(id, catalog), hint, next }
 }
 
 /** A chat default is not a worker assignment. Unknown availability is not a failure. */

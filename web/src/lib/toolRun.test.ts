@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mcpFailure, missingToolResult, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, webQuery } from './toolRun.ts'
+import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
@@ -101,6 +101,13 @@ test('shell details use an explicit result, never stdout or the next call for ti
   assert.deepEqual(shellDetails(call('test output\nExit Code: 0')), { output: 'test output\nExit Code: 0', status: 'ok' })
   const framed = 'Command: npm test\nDirectory: (root)\nOutput: suite failed\nError: (none)\nExit Code: 7\nSignal: (none)\nProcess Group PGID: (none)'
   assert.deepEqual(shellDetails(call(framed)), { output: 'suite failed', status: 'error', exitCode: 7 })
+  // A collapsed command needs the same status, but never needs the body or streams for the list.
+  assert.deepEqual(shellDetails(call(framed), 'summary'), { output: '', status: 'error', exitCode: 7 })
+  assert.deepEqual(shellDetails(call('', { status: 'running', liveOutput: 'compiling' }), 'summary'), { output: '', status: 'running' })
+  const structured = call(JSON.stringify({ type: 'shell_result', version: 1, output: 'stdout', error: 'stderr',
+    directory: 'D:/repo', durationMs: 200, exitCode: 2 }))
+  assert.deepEqual(shellDetails(structured, 'summary'), { output: '', status: 'error', exitCode: 2, durationMs: 200 })
+  assert.equal(shellDetails(structured).output, 'stdout\nstderr')
   assert.equal(shellDetails(call('done', { durationMs: 125 })).durationMs, 125)
   assert.deepEqual(shellDetails(call(JSON.stringify({ type: 'shell_result', version: 1, output: 'stdout', error: 'stderr', directory: 'D:/repo' }))), {
     output: 'stdout\nstderr', status: 'ok', directory: 'D:/repo', stdout: 'stdout', stderr: 'stderr',
@@ -143,12 +150,39 @@ test('a folded shell preview stays on one redacted line', async () => {
   assert.doesNotMatch(preview, /fixture-private|\n|next/)
 })
 
+test('Ошибку Harness извлекаем из ответа, даже если перед ней весь план', () => {
+  const name = 'submit_plan'
+  const args = { nodes: [{ goal: 'x'.repeat(8500) + ' with response: [не ответ]' }] }
+  const failure = { tool: name, code: 'ADMISSION_REJECTED', error: 'Узел выходит за границы workScope.writePaths', hint: 'Проверьте writePaths' }
+  const error = { isError: true, content: [{ type: 'text', text: JSON.stringify(failure) }] }
+  const response = [{ functionResponse: { name, response: { error, content: error.content } } }]
+  const output = "MCP tool 'submit_plan' reported tool error for function call: " +
+    JSON.stringify({ name, args }) + ' with response: ' + JSON.stringify(response)
+  const tool = { id: 'mcp', name: 'mcp__harness__submit_plan', input: args, status: 'error' as const, output }
+  assert.deepEqual(mcpFailure(tool), { reason: failure.error, hint: failure.hint, code: failure.code })
+  assert.equal(mcpFailure({ ...tool, name: 'mcp__harness__assess_work' }), null)
+  assert.equal(mcpFailure({ ...tool, output: output.slice(0, 300) }), null)
+  assert.equal(mcpFailure({ ...tool, status: 'ok' }), null)
+})
+
 test('a missing provider result stays unknown after the turn', () => {
   const started = { id: 'tool', name: 'run_shell_command', input: { command: 'build' }, status: 'running' as const, output: null }
   assert.equal(missingToolResult(started, true), false)
   assert.equal(missingToolResult(started, false), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, false), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'permission denied' }, false), false)
+})
+
+test('an unconfirmed editor exposes its one target but never the file contents or an ambiguous path', () => {
+  const write = { id: 'tool', name: 'write_file', input: { file_path: 'result/final.yaml', content: 'not for display' },
+    status: 'error' as const, output: 'Ход закончился без результата этого вызова.' }
+  assert.equal(missingEditTarget(write, false), 'result/final.yaml')
+  assert.equal(missingEditTarget({ ...write, name: 'read_file' }, false), null)
+  assert.equal(missingEditTarget({ ...write, status: 'running' }, true), null)
+  assert.equal(missingEditTarget({ ...write, status: 'ok' }, false), null)
+  assert.equal(missingEditTarget({ ...write, input: { ...write.input, path: 'other.md' } }, false), null)
+  assert.equal(missingEditTarget({ ...write, input: { path: 'first\nsecond' } }, false), null)
+  assert.equal(missingEditTarget({ ...write, input: { path: 'config?token=hidden' } }, false)?.includes('hidden'), false)
 })
 
 test('OneWork failure status comes only from the matching function response', () => {

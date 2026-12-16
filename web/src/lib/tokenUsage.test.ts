@@ -68,6 +68,28 @@ const sunday = new Date(2025, 0, 5, 23, 59, 59, 999).getTime()
 const day = tokenRange('day', sunday)!
 const week = tokenRange('week', sunday)!
 
+test('Общая папка видна при ожидании MCP, затем учитывается только расход текущих суток и один итог', () => {
+  const spaces = [{ id: 'root', kind: 'root', name: 'Projects', path: 'C:/Projects' },
+    { id: 'project', name: 'Проект', path: 'C:/Projects/repo' }] as Workspace[]
+  const active = chat('main', { cwd: 'c:/projects', atRoot: true, workspaceId: 'root', createdAt: week.start - 1,
+    status: 'running', tokensIn: 0, tokensOut: 0 })
+  const other = chat('other', { cwd: 'C:/Projects/repo', createdAt: day.start, parentId: 'main' })
+  const current = () => tokenBreakdown([active, other], active.id, active.cwd, spaces, {}, day)
+  assert.equal(current().project?.usage.waiting, true)
+  assert.equal(current().project?.usage.total.value, null)
+  active.liveTokenDays = { '2025-01-04': { input: 300, output: 20 }, '2025-01-05': { input: 24, output: 2 } }
+  assert.equal(current().project?.name, 'Общая папка')
+  assert.deepEqual(current().project?.usage.total, { value: 26, live: 26, partial: false })
+  assert.equal(tokenTotals(current().team, day).total.value, 151)
+  assert.equal(tokenTotals([active], week).total.value, 346)
+  assert.equal(tokenTotals([active]).total.value, 346)
+  active.status = 'idle'
+  active.tokenTrackingSince = week.start
+  active.tokenDays = { '2025-01-05': { input: 18, output: 2 } }
+  assert.deepEqual(current().project?.usage.total, { value: 20, partial: false })
+  assert.equal(tokenTotals(current().team, day).total.value, 145)
+})
+
 test('Профиль помнит период отдельно от порога и безопасно читает старые настройки', t => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   t.after(() => {
@@ -133,6 +155,21 @@ test('С начала периода берутся накопленные сч�
   assert.deepEqual([w.input.value, w.output.value, w.total.value], [224, 57, 281])
   assert.equal(w.total.partial, false)
   assert.equal(tokenTotals(rows).total.value, 375)
+})
+
+test('кэш входит во вход и не переносится на старые замеры и другие даты', () => {
+  const old = chat('old', { createdAt: day.start - 1, tokenTrackingSince: day.start - 1, tokensIn: 500, tokensOut: 30,
+    tokensCacheInput: 200, tokensCacheRead: 150,
+    tokenDays: { '2025-01-05': { input: 125, output: 10, cacheInput: 100, cacheRead: 80 } } })
+  const live = chat('live', { createdAt: day.start, status: 'running', tokensIn: 100, tokensOut: 10,
+    liveTokenDays: { '2025-01-05': { input: 50, output: 5, cacheInput: 50, cacheRead: 10 } } })
+  const current = tokenTotals([old, live], day)
+  assert.equal(current.total.value, 300)
+  assert.equal(current.total.live, 55)
+  assert.deepEqual(current.cache, { read: 90, uncached: 60, unknown: 125 })
+  assert.deepEqual(tokenTotals([old]).cache, { read: 150, uncached: 50, unknown: 300 })
+  assert.equal(tokenTotals([chat('legacy')]).cache, undefined)
+  assert.equal(tokenTotals([chat('bad', { tokensCacheInput: 100, tokensCacheRead: 101 })]).cache, undefined)
 })
 
 test('Недатированные остатки не попадают в период, тихий архив не снижает достоверность', () => {

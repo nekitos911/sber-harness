@@ -4,7 +4,7 @@ import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
 import { GRADES, gradeLabel, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
-import { catalogModel, compactModelName, pickerModels, pickerSelection } from '../../lib/models'
+import { catalogModel, compactModelName, pickerModels, pickerSelection, type ChatModelTurn } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
 import { ModelLoadDot } from './ModelLoadDot'
@@ -19,6 +19,7 @@ interface Props {
   onChange: (id: string | null) => void
   /** The model the session really runs when `value` is null (what the CLI reported); null = unknown. */
   current?: string | null
+  turn?: ChatModelTurn
   /** 'inline' = quiet label in the composer bar, 'field' = select-like trigger (settings). */
   variant?: 'inline' | 'field'
   label: string
@@ -36,7 +37,7 @@ interface Props {
  * models seen in past sessions, «Использовать "…"» when nothing matches, and the catalogue refresh. The approval mode
  * has its own chip in the composer.
  */
-export function ModelPicker({ agentId, value, current: live, onChange, variant = 'inline', label, placement = 'top-end', grade = false, emptyText = 'Модель не определена', disabled, openKey }: Props) {
+export function ModelPicker({ agentId, value, current: live, turn, onChange, variant = 'inline', label, placement = 'top-end', grade = false, emptyText = 'Модель не определена', disabled, openKey }: Props) {
   const [open, setOpen] = useState(false)
   const now = useNow()
   useEffect(() => {
@@ -59,7 +60,8 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
   const selected = catalogModel(value, catalog)
   // what the chat really runs: the CLI reported it. Guessing from the settings would name a model the chat may not run.
   const providerDefault = agent?.defaultModel?.trim()
-  const nextDefault = providerDefault && catalogModel(providerDefault, catalog)?.available !== false ? providerDefault : fallback
+  const nextDefault = turn && conf?.model && fallback ? fallback
+    : providerDefault && catalogModel(providerDefault, catalog)?.available !== false ? providerDefault : fallback
 
   const pick = (id: string | null) => {
     setOpen(false)
@@ -118,17 +120,17 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
       ? [{ key: `use:${q}`, text: q, node: <span className="option-main"><span className="option-label">Использовать «<span className="mono">{q}</span>»</span></span>, onSelect: () => pick(q) }]
       : []
 
-  // a chat on the agent's default names the model that really runs, and says it is the default
   const actual = variant !== 'field' ? live?.trim() : null
-  const { id, entry: shownEntry } = pickerSelection(catalog, actual, value, grade ? null : nextDefault)
+  const { id, entry: shownEntry, hint, next } = pickerSelection(catalog, actual, value, grade ? null : nextDefault, turn)
   const current = shownEntry?.label ?? id ?? emptyText
-  const visibleName = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
-  const choiceHint = actual && value && (selected?.id ?? value) !== (shownEntry?.id ?? actual) ? `Запрошена: ${value}. CLI: ${actual}.` : ''
+  const caption = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
+  const revision = turn && id?.match(/[-_](\d{4,8})(?:-\d+[km])?$/i)?.[1]
+  const visibleName = revision && !caption.includes(revision) ? `${caption} ${revision}` : caption
   const isDefault = !value
   const observedAt = Math.max(now, Date.now())
   const load = modelLoad(shownEntry, observedAt)
   const hasLoad = load.stale || load.level !== 'unknown'
-  const details = [choiceHint || (id && id !== visibleName && id), hasLoad && load.text].filter(Boolean).join(' · ')
+  const details = [turn?.saving && 'Сохраняем выбор', hint || (id && id !== visibleName && id), hasLoad && load.text].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -138,15 +140,16 @@ export function ModelPicker({ agentId, value, current: live, onChange, variant =
         className={variant === 'field' ? 'select-trigger model-trigger' : 'model-chip'}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={`${label}: ${visibleName}`}
+        aria-label={`${next ? 'Модель следующего хода' : label}: ${visibleName}`}
+        aria-busy={turn?.saving || undefined}
         aria-description={details}
-        data-tip={open || variant === 'field' ? undefined : [`${label}: ${visibleName}`, isDefault && id && (actual ? 'сообщила CLI' : 'по умолчанию'), details].filter(Boolean).join(' · ')}
+        data-tip={open || variant === 'field' ? undefined : [`${label}: ${visibleName}`, isDefault && id && !hint && 'по умолчанию', details].filter(Boolean).join(' · ')}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
-        {hasLoad && <ModelLoadDot entry={shownEntry} />}
+        {turn?.saving ? <LoaderCircle className="spinner" aria-hidden /> : hasLoad && <ModelLoadDot entry={shownEntry} />}
         <span className="select-value" data-default={isDefault || undefined}>
-          {visibleName}
+          {next && 'Далее '}{visibleName}
         </span>
         <ChevronDown className="select-chev" aria-hidden />
       </button>

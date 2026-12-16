@@ -26,6 +26,27 @@ test('загрузка относится к показанной модели, 
   assert.equal(pickerSelection(models, null, null, null).entry, undefined)
 })
 
+test('выбор виден до запуска и отличается от предыдущей или работающей модели', () => {
+  const models = [{ id: 'Main-1214' }, { id: 'Reserve' }]
+  const idle = { running: false, confirmed: false }
+  const active = { running: true, confirmed: true, requested: 'Reserve' }
+  const next = pickerSelection(models, 'Reserve', 'Main-1214', null, idle)
+  assert.equal(next.id, 'Main-1214')
+  assert.equal(next.entry, models[0])
+  assert.match(next.hint, /Предыдущий ход.*Reserve/)
+  assert.equal(pickerSelection(models, 'Reserve', null, 'Main-1214', idle).id, 'Main-1214')
+  const during = pickerSelection(models, 'Reserve', 'Main-1214', null, active)
+  assert.equal(during.id, 'Main-1214')
+  assert.match(during.hint, /Сейчас.*Reserve/)
+  assert.ok(during.next)
+  const fallback = pickerSelection(models, 'Reserve', 'Main-1214', null, { ...active, requested: 'Main-1214' })
+  assert.equal(fallback.id, 'Reserve')
+  assert.match(fallback.hint, /Запрошена.*Main-1214/)
+  assert.equal(pickerSelection(models, 'Reserve', 'Main-1214', null, { ...active, confirmed: false }).id, 'Main-1214')
+  assert.equal(pickerSelection(models, 'Reserve', 'Main-1214', null, { ...active, requested: 'Main-1214', saving: true }).id, 'Main-1214')
+  assert.equal(pickerSelection(models, 'Main-1214', 'Main-1214-262k', null, active).next, false)
+})
+
 test('снимок настроек не переносит доступность или загрузку исчезнувших моделей в новый каталог', () => {
   const load = { level: 'low' as const, source: 'catalogue', at: 100, expiresAt: 200 }
   const models = pickerModels([{ id: 'Live', load, available: true }], [

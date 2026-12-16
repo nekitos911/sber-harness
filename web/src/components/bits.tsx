@@ -3,9 +3,10 @@ import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, C
 import { sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
+  if (s.cliPending) return { state: 'unknown' as const, label: 'В журнале CLI ещё нет результата' }
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
   if (s.deferredQuestionCount && state === 'waiting_answer' && !s.waitingFor) return { state, label: s.status === 'running' ? 'Работает · нужно уточнение' : 'Нужно уточнение' }

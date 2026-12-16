@@ -3,7 +3,7 @@ import { ChevronRight, ChevronUp, Circle, CircleCheck, CircleDot, CircleMinus, C
 import { StateIcon } from './bits'
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes, type nodeFacts } from '../lib/planProgress'
-import { nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
+import { findingNotice, nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
 import { planCaption } from '../lib/planCaption'
 import { planRole, workerName } from '../lib/workerName'
 import { safeToolText, toolRunSummary } from '../lib/toolRun'
@@ -12,6 +12,7 @@ import { splitAttachments } from '../lib/attachments'
 import { showPastes } from '../lib/pastedText'
 import { openSession, openWorktreeOverview, showPanel, useStore } from '../store'
 import { ScrollList } from './ScrollList'
+import { PlanActionBar, PlanDecision, type PlanChoice } from './PlanActions'
 import { Button, Disclosure, IconButton, Popover, Select } from './ui'
 
 type PlanNode = SessionPlan['nodes'][number]
@@ -34,7 +35,7 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number }
   const detail = node.evidence?.summary
   const [expanded, setExpanded] = useState(false)
   const title = safeToolText(node.goal).trim() || session?.title || `Шаг ${number}`
-  const role = planRole(plan, node)
+  const role = node.sessionId && !session ? 'Чат удалён' : session?.archived ? 'Чат в архиве' : planRole(plan, node)
   const worker = expanded && session ? workerName(session, plan, node).primary : ''
   const note = node.reason || planCaption(activity, title, node.workspace)
   return <div className="plan-node" data-state={group} data-node-id={node.id}>
@@ -86,6 +87,7 @@ const nativeStates = {
 
 function NativeSteps({ data, mixed }: { data: NonNullable<ReturnType<typeof nativePlan>>; mixed: boolean }) {
   const { items, notice, progress, revision, current } = data
+  const workingIndex = items.findLast(item => item.status === 'in_progress')?.index ?? -1
   return <section className="plan-native" aria-label="Шаги GigaCode">
     {mixed && <h4>План GigaCode · {progress}{revision && ` · Версия ${revision}`}</h4>}
     {notice && <p className="plan-notice" role="status"><Clock aria-hidden />{notice}</p>}
@@ -93,11 +95,12 @@ function NativeSteps({ data, mixed }: { data: NonNullable<ReturnType<typeof nati
       render={item => {
         const { icon: Marker, label } = nativeStates[item.status]
         const active = item.status === 'in_progress'
+        const waitingEarlier = item.status === 'pending' && item.index < workingIndex
         return <div key={item.index} className="plan-native-row" data-state={item.status}
           aria-current={active && current ? 'step' : undefined}>
           <Marker aria-hidden />
           <span className="plan-native-text">{item.text}</span>
-          <span className={active || item.status === 'cancelled' ? 'plan-native-state' : 'sr-only'}>{label}</span>
+          <span className={active || waitingEarlier || item.status === 'cancelled' ? 'plan-native-state' : 'sr-only'}>{label}</span>
         </div>
       }} />
   </section>
@@ -105,6 +108,7 @@ function NativeSteps({ data, mixed }: { data: NonNullable<ReturnType<typeof nati
 
 export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan; owner?: Session; live?: boolean }) {
   const [open, setOpen] = useState(false)
+  const [choice, setChoice] = useState<PlanChoice>()
   const anchor = useRef<HTMLButtonElement>(null)
   const sessions = useStore(st => st.sessions)
   const waits = useStore(st => st.executionBudget?.waitReasons)
@@ -128,6 +132,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const { progress, status, current } = !team && native
     ? { progress: native.progress, status: native.notice, current: native.current } : summary
   const accepted = groups.find(g => g.key === 'accepted')?.rows.length ?? 0
+  const findings = findingNotice(groups)
   const alerts = groups.map(g => planAlert(g.key))
   const alert = alerts.includes('error') ? 'error' : alerts.includes('ask') ? 'ask' : alerts.includes('unknown') ? 'unknown' : undefined
   const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : team ? ListTree : ListChecks
@@ -138,12 +143,13 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const count = <span className="plan-count num" aria-live={live ? 'polite' : undefined}>{progress}</span>
   const meter = plan && groups.length > 0 && <progress className="plan-meter" aria-label="Принято шагов"
     value={accepted} max={plan.nodes.length} aria-valuetext={progress} />
-  const content = <div className="plan-node-list" tabIndex={live && !team ? 0 : undefined}>
+  const content = <div className="plan-node-list" tabIndex={live ? 0 : undefined}>
     {goal && <div className="plan-goal"><span>Цель</span>
       {goal.length > 80 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
     </div>}
     {plan && groups.length > 0 && <>
       {!connected && !plan.settledAt && summary.remaining > 0 && <p className="plan-totals">Нет связи</p>}
+      {findings && <p className="plan-totals plan-findings"><TriangleAlert size={14} aria-hidden />{findings}</p>}
       <PlanSteps groups={groups} plan={plan} />
       <PlanDependencies plan={plan} />
     </>}
@@ -172,11 +178,15 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
       className={team ? 'chat-activity-pop plan-pop' : 'chat-activity-pop plan-pop plan-native-pop'} label={label}>
       <div className="plan-pop-head">
         {heading}{count}
-        <IconButton size="sm" label="Закрыть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
+        <IconButton size="sm" label="Свернуть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
       </div>
       {meter}
       {content}
+      {open && plan && owner?.canManagePlan && plan.owner === owner.id &&
+        <PlanActionBar owner={owner} plan={plan} choose={item => { setOpen(false); setChoice(item) }} />}
     </Popover>
+    {choice && plan && owner && <PlanDecision owner={owner} plan={plan} choice={choice}
+      onClose={() => { setChoice(undefined); anchor.current?.focus() }} />}
   </>
 }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { rmrf, startTestServer, tmpDir } from './helpers.js';
+import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { composerCommands, installedCommandPaths } from '../server/launchers.js';
 import { literalCommandPaths } from '../server/command-index-worker.js';
 
@@ -88,7 +88,13 @@ test('композер получает дерево установленног�
   const { dir, agentCfg } = install(t);
   const h = await startTestServer({ agents: { fixture: { ...agentCfg, command: 'absent', modelsDiscovery: null } },
     workspaces: { root: dir, repos: [] } });
-  t.after(() => h.close());
+  t.after(async () => {
+    await h.close();
+    // On Windows --test-force-exit can close a pending libuv handle twice
+    // while the final loopback HTTP connections are still being released.
+    if (process.platform === 'win32') await waitFor(() => !process.getActiveResourcesInfo().some(
+      name => name === 'TCPServerWrap' || name === 'TCPSocketWrap'), { timeout: 3000, what: 'HTTP test connections to close' });
+  });
   const response = await h.api('GET', '/api/agents/fixture/workflow-tools?composer=1&cwd=' + encodeURIComponent(dir));
   assert.equal(response.status, 200);
   const commands = response.body.commands.filter(x => x.name.startsWith('delta'));

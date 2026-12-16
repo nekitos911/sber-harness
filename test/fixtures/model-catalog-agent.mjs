@@ -30,7 +30,8 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
         availableModels: snapshot.models.map(modelId => ({ modelId, name: modelId })) };
       reply({ ...(method === 'session/new' ? { sessionId } : {}), models });
     } else if (method === 'session/set_model') {
-      if (!snapshot.models.includes(params.modelId)) fail('Model is not present in the current backend catalogue');
+      if (snapshot.rejectSelection === params.modelId) fail('Internal error', -32603, { details: '404 Model not found' });
+      else if (!snapshot.models.includes(params.modelId)) fail('Model is not present in the current backend catalogue');
       else {
         sessions.set(params.sessionId, params.modelId);
         reply({});
@@ -43,9 +44,12 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
       }
       const refusal = snapshot.refusals?.[model];
       if (refusal) {
+        if (refusal.partial) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial response' } } } });
         if (refusal.effect) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
           update: { sessionUpdate: 'tool_call', toolCallId: 'fixture-mutation', title: 'Update the working tree', kind: 'edit', status: 'in_progress' } } });
-        fail(refusal.message, 429, { status: 429, headers: { 'Retry-After': refusal.retryAfter ?? '0' } });
+        fail(refusal.message, refusal.code ?? 429, { status: refusal.status === null ? undefined : refusal.status ?? 429, details: refusal.details,
+          headers: { 'Retry-After': refusal.retryAfter ?? '0' } });
         continue;
       }
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,

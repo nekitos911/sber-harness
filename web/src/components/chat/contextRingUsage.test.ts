@@ -20,6 +20,14 @@ test('the ring can read a complete compression turn with or without a live comma
   assert.equal(lastCompression(session, [{ ...question, text: '/shrink' }, answer], false, '/shrink')?.after, 207)
 })
 
+test('a verified retry can supply the estimate only for its own compression turn', () => {
+  const receipt = { ...answer, kind: 'system' as const, text: 'Сжатие подтверждено.',
+    compressionReceipt: { before: 64224, after: 207, attempts: 2 } }
+  assert.equal(lastCompression(session, [question, receipt], false)?.after, 207)
+  assert.equal(lastCompression(session, [question, { ...receipt, kind: 'assistant' }], false), null)
+  assert.equal(lastCompression(session, [{ ...question, text: 'обычная работа' }, receipt], false), null)
+})
+
 test('a later turn, incomplete history, failed delivery or another chat cannot supply the ring estimate', () => {
   assert.equal(lastCompression(session, messages, true), null)
   for (const state of ['running', 'stopped', 'failed'] as const) {

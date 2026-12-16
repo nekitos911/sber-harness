@@ -1,3 +1,25 @@
+/** Folded read-only previews for the browser. The stored message remains
+ * unchanged for agents, searches, diagnostics and the detailed view. */
+export function previewCompletedTool(tool) {
+  if (tool.status !== 'ok' || tool.bgShell || tool.stillRunning || tool.subSessionId) return tool;
+  const external = /^mcp__(?!harness__|web__)[\w.-]+?__[\w.-]+$/i.test(tool.name);
+  if (!external && !/^(?:read_file|read_text_file|read_many_files|grep_search|search_file_content|list_directory|glob)$/i.test(tool.name)) return tool;
+  let preview = tool;
+  if (typeof tool.output === 'string' && tool.output.length > 6000) {
+    const output = tool.output.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '');
+    preview = { ...tool, output, outputTruncated: true };
+  }
+  if (external && tool.input && JSON.stringify(tool.input).length > 8192) {
+    const input = {};
+    for (const key of ['key', 'path', 'file_path']) {
+      const value = tool.input[key];
+      if (typeof value === 'string' && value.length <= 2048) input[key] = value;
+    }
+    preview = { ...preview, input, inputDeferred: true };
+  }
+  return preview;
+}
+
 export function transcriptPage(list, { limit, before, after, around }, indexOf = (id) => list.findIndex((m) => m.id === id)) {
   const requested = Number(limit);
   const size = Number.isSafeInteger(requested) && requested > 0 ? Math.min(150, requested) : 100;

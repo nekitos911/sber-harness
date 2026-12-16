@@ -20,7 +20,7 @@ import { CopyTextButton } from './MessageActions'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
 import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
-import { isContextCompacting } from './contextCompaction'
+import { compressionActivity, isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
   const [open, setOpen] = useState(!!reveal)
@@ -191,7 +191,7 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
       <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span>Изменения за ход · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
+        <span>Изменения за {msgs[0].turn === msgs.at(-1)?.turn ? 'ход' : 'запрос'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
         <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>
         <ChevronRight className="chev" aria-hidden />
       </button>
@@ -344,13 +344,13 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
       : queued ? 'Ждёт запуска'
       : session.waitingFor === 'auth' || session.phase === 'auth' ? 'Ждёт входа в CLI'
         : waiting ? session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждёт координатора' : 'Ждёт ответа' : 'Ждёт разрешения'
-          : isContextCompacting(session) ? 'Сжимает контекст'
+          : isContextCompacting(session) ? compressionActivity(session.compression)
             : unverified ? 'Состояние процесса не подтверждено'
-              : starting ? turnStartLabel(session)
+              : starting ? turnStartLabel(session, list.some(m => m.turn === turn && m.from === 'user' && !!m.answerTo))
                 : session.turnClosing ? 'Завершает ход' : session.stalled && !activity.tool ? 'Нет нового вывода'
                   : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты' : activity.text
   const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle
-  const showQuiet = running && !waiting && !session.waitingFor && !starting && quiet > 20
+  const showQuiet = running && !isContextCompacting(session) && !waiting && !session.waitingFor && !starting && quiet > 20
   return <div className="chat-working chat-current-activity">
     <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
     <span className={unverified ? 'activity-unverified' : 'ellipsis'} role="status" data-tip={text}>{text}</span>

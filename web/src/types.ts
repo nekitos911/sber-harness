@@ -130,6 +130,7 @@ export interface WorktreeMeta {
 export interface Worktree {
   generatedLabel?: string
   path: string; branch: string | null; head: string; main: boolean
+  comparisonBase?: string | null
   dirty?: number; ahead?: number; taskId?: string | null; taskStatus?: TaskStatus | null
   pr?: { state: 'open' | 'merged' | 'declined'; url: string } | null
   sessions?: number; running?: number; lastActivityAt?: number | null; meta?: WorktreeMeta
@@ -156,7 +157,8 @@ export interface SessionPlan {
     teamRoleLabel?: string
     state: 'pending' | 'dispatching' | 'running' | 'verifying' | 'accepted' | 'blocked' | 'failed' | 'cancelled' | 'recovering'
     sessionId?: string
-    waitReason?: 'slot' | 'dependency' | 'writer' | 'clarification' | 'admission'
+    waitReason?: 'slot' | 'dependency' | 'writer' | 'clarification' | 'admission' | 'required_mcp'
+    mcpRequirements?: { server: string; tool?: string; state: string; permissionReason?: string; verdict?: 'passed' | 'failed' }[]
     attemptRevision?: number
     evidence?: { summary?: string }
     unknown?: boolean
@@ -181,7 +183,25 @@ export interface ResumeChoice {
   confirmed?: boolean
 }
 
+export interface AcpTurnResult {
+  turn: number
+  stopReason: 'end_turn' | 'max_turn_requests' | 'max_tokens' | 'refusal' | 'cancelled' | null
+  toolCalls: number
+  httpStatus?: number
+  repeatAdvice?: boolean
+}
+
 export interface Session {
+  lastAcpTurn?: AcpTurnResult
+  lastAcpLimit?: AcpTurnResult
+  lastAcpPayload?: {
+    turn: number
+    promptBytes: number
+    omittedHintBytes: number
+    toolBytes: number
+    largestToolBytes: number
+    repeatedToolBytes: number
+  }
   shellProfile?: string
   planOpen?: string[]
   planProgress?: {
@@ -214,6 +234,14 @@ export interface Session {
     missingResource?: 'validate' | 'explore' | 'propose' | 'continue' | 'update' | 'apply' | 'verify'
   }
   planTitleAuto?: boolean
+  outputFolder?: { id: string; path: string } | null
+  canSelectOutput?: boolean
+  canManagePlan?: boolean
+  outputProposal?: { id: string; path: string } | null
+  sidebarHidden?: boolean
+  chatManagement?: { id: string; state: 'pending'; action: 'archive' | 'restore' | 'delete' | 'hide' | 'show'; at: number
+    items: { id: string; title: string; kind: 'worker' | 'chat'; archived: boolean; blocked?: string; nodeId?: string; taskId?: string; lastActivityAt?: number }[]
+  } | { id: string; state: 'applying' | 'applied' | 'partial' | 'cancelled' }
   orchestrationPlan?: SessionPlan
   plan?: { planId: string; nodeId: string; attemptId: string; revision: number; access: 'read' | 'write' }
   waitingForCoordinator?: boolean
@@ -234,12 +262,32 @@ export interface Session {
   errorKind?: 'not_started' | 'turn' | string | null // why status is error: never produced output vs this turn failed
   status: SessionStatus
   phase?: 'starting' | 'streaming' | 'auth' | null
-  compression?: { state: 'running' | 'completed' | 'failed' | 'stopped'; turn: number } | null
+  compression?: {
+    state: 'running' | 'completed' | 'failed' | 'stopped'
+    turn: number
+    freshContext?: boolean
+    retryAttempt?: number
+    retryLimit?: number
+    retryAt?: number
+  } | null
+  lastCompression?: {
+    state: 'completed' | 'failed' | 'stopped'
+    turn: number
+    at: number
+    attempts: number
+    retryLimit?: number
+    before?: number
+    after?: number
+    httpStatus?: number | null
+    reason?: 'exhausted' | 'unconfirmed' | 'rejected' | 'interrupted' | 'retry_later' | 'stopped'
+    freshContext?: boolean
+    blocker?: 'pending_tool' | 'unmatched_tool' | 'tool_failed' | 'session_changed' | 'session_busy' | 'permission' | 'unsettled_request'
+  } | null
   /** waits for a start slot of its agent: its place in that line (server/sessions.js spawnSlot) */
   startWait?: number
   cancellableDeliveryIds?: string[]
   executionQueued?: boolean
-  acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null }
+  acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null; reloadReason?: 'access' | 'directories' | 'settings' | 'launch' }
   sandboxBlocked?: boolean
   sandboxFailure?: 'startup' | 'operation'
   /** while it starts: the last line the agent wrote to stderr since this start (what the start waits for) */
@@ -253,7 +301,8 @@ export interface Session {
   acpRecovery?: {
     state: 'required' | 'running' | 'exhausted'
     attemptId?: string
-    reason: 'session_terminated' | 'cancel_unsettled' | 'unknown_delivery'
+    reason: 'session_terminated' | 'cancel_unsettled' | 'unknown_delivery' | 'compression_failed'
+    contextTooLarge?: boolean
     turn: number
     detail?: string | null
   } | null
@@ -262,9 +311,12 @@ export interface Session {
   startRetryLimit?: number | null
   startRetryCount?: number
   reconciliationRevision?: string
+  pushReviewRevision?: string
   startBlocked?: string | null
   startRetryNotBefore?: number | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
+  cliRecorded?: boolean // read-only child projected from an external recording
+  cliPending?: boolean // recording contains a launch but no final result
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
   lastEventAt?: number | null // last stdout event of the current turn (newer servers)
   lastEventKind?: 'text_delta' | 'assistant_final' | 'tool_running' | 'tool_done' | 'thought' | 'result' | null // the latest stream event (newer servers)
@@ -279,6 +331,7 @@ export interface Session {
   contextGauge?: ContextGauge
   background?: boolean // a built-in sub-agent started with run_in_background: settled by its own output file, not by its parent's turn
   cliModel?: string | null // the model the CLI reported at the turn start (when the chat uses the default)
+  cliModelTurn?: number
   modelSelection?: { grade?: string | null; requested?: string | null; primary?: string | null; chosen?: string | null; reason?: string | null }
   cliImportedAt?: number | null // an adopted CLI chat the harness continued (null: untouched history)
   mcpRestart?: string | null
@@ -322,8 +375,12 @@ export interface Session {
   tokensIn: number
   tokensOut: number
   tokenTrackingSince?: number
+  incompleteTurn?: number
   tokenUsagePartial?: boolean
-  tokenDays?: Record<string, { input: number; output: number; partial?: boolean }>
+  tokensCacheInput?: number // portion of the input with a provider cache measurement
+  tokensCacheRead?: number
+  tokenDays?: Record<string, { input: number; output: number; partial?: boolean; cacheInput?: number; cacheRead?: number }>
+  liveTokenDays?: Record<string, { input: number; output: number; cacheInput?: number; cacheRead?: number }>
   preview: string
   command: string | null
   pid: number | null
@@ -344,6 +401,7 @@ export interface ToolCall {
   output: string | null
   liveOutput?: string
   outputTruncated?: boolean
+  inputDeferred?: boolean
   status: 'running' | 'ok' | 'error' | 'skipped'
   durationMs?: number | null // measured by the tool provider when available
   exitCode?: number | null // explicitly reported subprocess exit code
@@ -386,6 +444,12 @@ export interface AgentMessage {
 
 export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: number; text: string; excerpt?: boolean }
 
+export interface SkillDelivery {
+  name: string
+  source: 'profile' | 'selection'
+  state: 'inline' | 'partial' | 'native' | 'procedure' | 'reference' | 'manual' | 'disabled' | 'scoped' | 'unavailable'
+}
+
 export interface Message {
   outgoingMessage?: { to: string; targets: string[]; subtype: string }
   errorCode?: string
@@ -414,7 +478,9 @@ export interface Message {
   link?: string | null // e.g. the GigaCode login URL
   action?: 'pick-model' | null // failure the user fixes by choosing another model
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
-  runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean; rootEditors?: string[] }
+  compressionReceipt?: { before: number; after: number; attempts: number }
+  runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean; rootEditors?: string[]
+    skillEvents?: SkillDelivery[]; autoSkills?: boolean; hooksDisabled?: boolean }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
   question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answerDelivery?: Message['deliveryState']; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null
@@ -583,7 +649,8 @@ export interface RuntimeResources {
   })[]
   accounted: ResourceProcess[]
   workers: { used: number; limit: number }
-  acp: { provider: string; loaded: number; limit: number; warm: number }[]
+  acp: { provider: string; loaded: number; limit: number; warm: number
+    waiting?: number; occupied?: number; held?: Record<string, number> }[]
   checks: { used: number; limit: number }
   waiting: number
   executionQueued: number

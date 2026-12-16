@@ -20,10 +20,14 @@ const nudges = async (id) => (await messages(id)).filter((m) => m.kind === 'user
 
 test('«жду …» with nothing at work in the harness: nudged once the wait has gone quiet; a plain answer is not', async () => {
   const waiting = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'запусти #say Тесты идут в фоне, жду результат.' })).body;
+  const decision = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'проверь #say Жду вашего подтверждения для публикации.' })).body;
   const plain = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'ответь #say Готово, всё сделано.' })).body;
   // a mention of what ran in the background is no wait (seen on the target: a nudge after «прогон в фоне завершился»)
   const told = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, prompt: 'ответь #say Фоновый прогон в фоне завершился с кодом 0, ничего нового делать не нужно. Ничего не жду — задача завершена.' })).body;
   await waitFor(async () => (await nudges(waiting.id)).length >= 1, { timeout: 20000, what: 'the nudge' });
+  await waitFor(async () => (await messages(decision.id)).some(m => m.kind === 'assistant' && m.text.includes('Жду вашего подтверждения')));
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  assert.equal((await nudges(decision.id)).length, 0, 'a pending human decision is not a background task');
   assert.equal((await nudges(plain.id)).length, 0, 'an answer that waits for nothing is left alone');
   assert.equal((await nudges(told.id)).length, 0, 'nor one that only tells what ran in the background');
 });

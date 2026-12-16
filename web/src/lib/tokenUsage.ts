@@ -56,7 +56,15 @@ const reported = (n: number) => Number.isSafeInteger(n) && n > 0
 
 export function tokenTotals(sessions: Session[], range?: TokenRange) {
   let input = 0, output = 0, count = 0, knownIn = 0, knownOut = 0, complete = 0
+  let liveIn = 0, liveOut = 0, waiting = false
   let incompleteHistory = false
+  let cacheInput = 0, cacheRead = 0
+  const includeCache = (total: number, covered?: number, read?: number) => {
+    if (covered == null || read == null || !reported(total) || !reported(covered) ||
+        covered > total || !Number.isSafeInteger(read) || read < 0 || read > covered) return
+    cacheInput += covered
+    cacheRead += read
+  }
   for (const s of sessions) {
     if (s.kind !== 'chat' || s.virtual) continue
     let received = reported(s.tokensIn) ? s.tokensIn : 0
@@ -72,6 +80,7 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
       for (const key of range.days) {
         const day = s.tokenDays?.[key]
         if (!day) continue
+        includeCache(day.input, day.cacheInput, day.cacheRead)
         if (reported(day.input)) received += day.input
         else hasIn = false
         if (reported(day.output)) sent += day.output
@@ -83,6 +92,27 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
       const covered = since > 0 && since <= range.start
       if (!covered && (received || sent || recent)) incompleteHistory = true
     }
+    else includeCache(received, s.tokensCacheInput, s.tokensCacheRead)
+    // The in-flight receipt is never persisted. A final total can be smaller
+    // than the step sum, so thresholds use the settled portion only.
+    if (s.status === 'running') {
+      let stepIn = 0, stepOut = 0
+      for (const [key, day] of Object.entries(s.liveTokenDays ?? {})) {
+        if (range && !range.days.includes(key)) continue
+        includeCache(day.input, day.cacheInput, day.cacheRead)
+        if (reported(day.input)) stepIn += day.input
+        if (reported(day.output)) stepOut += day.output
+      }
+      if (!stepIn && !stepOut) waiting = true
+      liveIn += stepIn
+      liveOut += stepOut
+      if (!received && !sent && (stepIn || stepOut)) {
+        hasIn = stepIn > 0
+        hasOut = stepOut > 0
+      }
+      received += stepIn
+      sent += stepOut
+    }
     if (range && !received && !sent) continue
     count++
     input += received
@@ -91,8 +121,12 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
     if (hasOut) knownOut++
     if (hasIn && hasOut) complete++
   }
-  const amount = (value: number, known: number) => ({ value: value || null, partial: value > 0 && (known < count || incompleteHistory) })
-  return { count, input: amount(input, knownIn), output: amount(output, knownOut), total: amount(input + output, complete),
+  const amount = (value: number, known: number, live: number) => ({
+    value: value || null, partial: value > 0 && (known < count || incompleteHistory), ...(live && { live }),
+  })
+  return { count, input: amount(input, knownIn, liveIn), output: amount(output, knownOut, liveOut),
+    total: amount(input + output, complete, liveIn + liveOut), ...(waiting && { waiting }),
+    ...(cacheInput > 0 && { cache: { read: cacheRead, uncached: cacheInput - cacheRead, unknown: input - cacheInput } }),
     ...(incompleteHistory && { incompleteHistory }) }
 }
 
@@ -124,7 +158,7 @@ export function tokenBreakdown(sessions: Session[], activeId: string | null, cwd
   const current = active ? projectOf(active.cwd, active) : cwd ? projectOf(cwd) : null
   const byProject = new Map<string | null, Session[]>()
   if (current) byProject.set(current, [])
-  const names = new Map(workspaces.map(ws => [ws.id, ws.name]))
+  const names = new Map(workspaces.map(ws => [ws.id, ws.kind === 'root' ? 'Общая папка' : ws.name]))
   const team: Session[] = []
   for (const s of chats) {
     if (s.virtual) continue

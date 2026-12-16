@@ -11,8 +11,16 @@ import { assertPlainPaths, isPlainExcluded, plainFolderIdentity, plainFolderEvid
 import { beginPublicationCheck } from './project-settings.js';
 import { redactHistory } from './acp-recovery.js';
 import { outsideClipboard } from './clipboard-attachments.js';
+import { writeAtomic } from './store.js';
+import { zipOperation } from './chat-archives.js';
+import { page, searchPage } from './workspace-pages.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+function projectDenied(message, hint) {
+  throw Object.assign(new Error(message), { status: 403, details: {
+    tool: 'workspace_ops', code: 'ACCESS_DENIED', execution: 'not_executed', retry: 'after_correction', hint,
+  } });
+}
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const idOf = (st) => `${st.dev}:${st.ino}`;
 const maxBytes = 2 * 1024 * 1024;
@@ -36,7 +44,7 @@ function realEntry(name, st) {
   return st;
 }
 
-function locate(root, input, { missing = false, makeDirs = false } = {}) {
+function locate(root, input, { missing = false, makeDirs = false, missingParents = false } = {}) {
   const parts = pathParts(input);
   let abs = path.resolve(root);
   let st = lstat(abs);
@@ -50,6 +58,10 @@ function locate(root, input, { missing = false, makeDirs = false } = {}) {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       st = lstat(abs);
     }
+    if (!st && missingParents) {
+      abs = path.join(abs, ...parts.slice(index + 1));
+      break;
+    }
     if (!st && missing && index === parts.length - 1) break;
     if (!st) fail(404, 'Путь не найден');
     realEntry(abs, st);
@@ -62,6 +74,7 @@ export function workspaceAttempt(actor) {
 }
 
 export const workspaceFenced = (actor) => !!(actor?.plan || actor?.readOnly || actor?.workflowVerifier ||
+  actor?.role === 'coordinator' && actor.workRoute?.executionMode === 'team' ||
   actor?.investigationOnly || actor?.role === 'worker' && (actor.inWorktree || actor.plainRootId));
 export const autonomyModes = new Set(['consult', 'independent', 'no_questions']);
 const taskCommand = /^(?:сделай|выполни|исправь|доработай|доделай|реализуй|продолжай|проверь|закончи|подготовь)\s+[^«»`"'?!,;]+$/iu;
@@ -102,12 +115,29 @@ export function autonomyProposal(text, instruction) {
   return known;
 }
 
+const scratchDirectory = actor => `runs/${actor.id}/scratch/${workspaceAttempt(actor)}`;
+
 export function workspaceAreas(dataDir, actor) {
-  const relative = `runs/${actor.id}/scratch/${workspaceAttempt(actor)}`;
+  const relative = scratchDirectory(actor);
   return {
     temp: locate(fs.realpathSync.native(dataDir), relative + '/files', { makeDirs: true }).abs,
     runtime: locate(fs.realpathSync.native(dataDir), relative + '/runtime', { makeDirs: true }).abs,
   };
+}
+
+// A native editor can work on a helper in this attempt's files directory.
+// The runtime, data store, other attempts and artifacts managed by workspace_ops
+// remain separate. Recheck all ancestors, including the scratch root itself.
+export function nativeScratchRoot(dataDir, actor, input) {
+  if (typeof input !== 'string' || !path.isAbsolute(input)) return null;
+  const base = fs.realpathSync.native(dataDir);
+  const relative = scratchDirectory(actor) + '/files';
+  const root = path.join(base, relative);
+  if (!insidePath(root, input) || samePath(root, input)) return null;
+  const name = pathParts(path.relative(root, input)).join('/');
+  if (actor.workspaceArtifacts?.[fileKey(workspaceAttempt(actor), 'temp', name)]) return null;
+  const folder = locate(base, relative);
+  return folder.st.isDirectory() ? folder.abs : null;
 }
 
 function ordinaryFile(st) {
@@ -208,7 +238,192 @@ async function assertUntracked(cwd, file, baseline) {
   if ([index, ...trees].some((item) => item.stdout)) fail(403, 'Путь принадлежит базовому снимку или индексу Git');
 }
 
-export function createWorkspaceOperations({ store, sessions, authorize, acceptedProducer, configuredCheck }) {
+// An approved output folder is separate from Git and private scratch.
+// All paths here have already passed the same component checks as workspace_ops.
+const outputTypes = new Set(['.json', '.md', '.txt', '.csv', '.tsv', '.yaml', '.yml', '.xml', '.log']);
+function outputPath(area, input = '') {
+  if (typeof input !== 'string') fail(400, 'Укажите путь в папке результатов.');
+  if (path.isAbsolute(input)) input = path.relative(area.path, input);
+  const parts = pathParts(input === '.' ? '' : input);
+  if (!area.direct && parts[0] && samePath(path.join(path.dirname(area.path), parts[0]), area.path)) parts.shift();
+  if (area.direct && !area.permits(path.join(area.path, ...parts))) fail(403, 'Используйте рабочую область проекта для его собственных файлов.');
+  if (!area.direct && parts.some(part => part.startsWith('.') || part.toLowerCase() === 'node_modules')) fail(403, 'Служебные каталоги вне папки результатов.');
+  let at = area.path;
+  for (const part of parts.slice(0, -1)) {
+    at = path.join(at, part);
+    const st = lstat(at);
+    if (!st) break;
+    if (!realEntry(at, st).isDirectory() || lstat(path.join(at, '.git'))) fail(403, 'Папка результатов не включает репозитории.');
+  }
+  return parts.join('/');
+}
+
+function checkDocument(bytes, file) {
+  const text = bytes.toString('utf8');
+  if (bytes.includes(0) || !bytes.equals(Buffer.from(text)) || !text.trim()) return 'invalid_text';
+  if (path.extname(file).toLowerCase() === '.json') {
+    try { JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text); }
+    catch { return 'invalid_json'; }
+  }
+  return 'ok';
+}
+
+function missingCopySource(zone) {
+  const hint = zone === 'temp'
+    ? 'Проверьте path через stat в temp. Для копии внутри папки результатов используйте action="copy", zone="output", path и destination.'
+    : 'Сверьте path через list в output. Для файла из своей временной области используйте export, для принятого шага — artifact_copy с source_node.';
+  throw Object.assign(new Error('Исходный файл не найден в ' + zone + '.'), { status: 404, details: {
+    tool: 'workspace_ops', code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction', hint,
+  } });
+}
+
+function assertOutputFile(file, area) {
+  if (!file || !area.direct && !area.full && !outputTypes.has(path.extname(file).toLowerCase())) fail(403, 'Допустимы текстовые отчёты, данные и спецификации.');
+}
+
+function storedResult(message, actor) {
+  const tool = message?.tool;
+  if (message?.sessionId !== actor.id || message.kind !== 'tool' || !tool?.mcpCall ||
+      tool.mcpIdentityConflict || tool.mcpArtifact || tool.status !== 'ok' || tool.stillRunning ||
+      typeof tool.output !== 'string' || !tool.output || tool.mcpCall.startsWith('mcp__harness__') ||
+      actor.plan && (tool.mcpAttempt !== actor.plan.attemptId || !tool.evidenceLease)) return null;
+  return { message_id: message.id, tool: tool.mcpCall, turn: message.turn, bytes: Buffer.byteLength(tool.output) };
+}
+
+function outputOperation(area, args, dataDir, actor) {
+  const root = area.path;
+  const { action } = args;
+  const file = outputPath(area, args.path);
+  const listed = rel => !area.evidence || area.evidence.has(rel) ||
+    [...area.evidence.keys()].some(key => key.startsWith(rel ? rel + '/' : ''));
+  if (area.evidence && (!['stat', 'read', 'search', 'list', 'verify_files'].includes(action) || !listed(file))) {
+    fail(403, 'Ревьюеру доступны только принятые результаты его зависимостей.');
+  }
+  const read = rel => {
+    const bytes = opened(root, rel, fs.constants.O_RDONLY, bytesOf);
+    if (area.evidence && area.evidence.get(rel) !== hash(bytes)) fail(409, 'Проверяемый файл изменился после приёмки.');
+    return bytes;
+  };
+  if (action === 'mkdir' && area.direct) {
+    if (!file || !area.allows(file)) fail(403, 'Выберите папку для создания.');
+    locate(root, file, { makeDirs: true });
+    return { path: file, directory: true };
+  }
+  if (action === 'list' || action === 'verify_files') {
+    const dir = locate(root, file);
+    if (!dir.st.isDirectory() || lstat(path.join(dir.abs, '.git'))) fail(403, 'Выберите обычную папку с результатами.');
+    const entries = [];
+    let scanned = 0, bytes = 0;
+    const stream = fs.opendirSync(dir.abs);
+    try {
+      while (scanned++ < 5000) {
+        const next = stream.readSync();
+        if (!next) return { zone: 'output', entries, more: false };
+        if (next.isSymbolicLink() || next.name.startsWith('.') || deniedName.test(next.name) ||
+            next.name.toLowerCase() === 'node_modules') continue;
+        if (!listed(file ? file + '/' + next.name : next.name)) continue;
+        if (next.isDirectory()) {
+          if (action === 'list' && !lstat(path.join(dir.abs, next.name, '.git'))) entries.push({ name: next.name, directory: true });
+        } else if (next.isFile() && (area.direct && action === 'list' || outputTypes.has(path.extname(next.name).toLowerCase()))) {
+          const info = { name: next.name, directory: false };
+          if (action === 'verify_files') {
+            const rel = file ? file + '/' + next.name : next.name;
+            const content = read(rel);
+            bytes += content.length;
+            Object.assign(info, { bytes: content.length, state: checkDocument(content, rel), version: hash(content) });
+          }
+          entries.push(info);
+        }
+        if (entries.length >= 200 || bytes >= 16 * maxBytes) break;
+      }
+    } finally { stream.closeSync(); }
+    return { zone: 'output', entries, more: true };
+  }
+  assertOutputFile(file, area);
+  if (action === 'read' || action === 'stat' || action === 'search') {
+    const content = read(file);
+    const version = hash(content);
+    const state = checkDocument(content, file);
+    if (action === 'stat') return { size: content.length, directory: false, state, version };
+    if (state === 'invalid_text') fail(400, 'Для чтения нужен текстовый файл.');
+    const text = content.toString(action === 'read' && args.encoding === 'base64' ? 'base64' : 'utf8');
+    if (action === 'search') return searchPage(text, args);
+    return { zone: 'output', path: file, version, state, ...page(text, args) };
+  }
+  if (action === 'replace') {
+    if (!area.allows(file)) fail(403, 'Файл не назначен для записи.');
+    if (!args.version || !args.find || typeof args.text !== 'string' || args.encoding === 'base64') {
+      fail(400, 'Для точечной правки нужны version, непустой find и новый текст в text.');
+    }
+    const original = read(file);
+    if (hash(original) !== args.version) fail(409, 'Файл изменился. Сверьте version через stat.');
+    if (checkDocument(original, file) === 'invalid_text') fail(400, 'Для правки нужен текстовый файл.');
+    const text = original.toString('utf8');
+    const start = text.indexOf(args.find);
+    if (start < 0 || text.indexOf(args.find, start + 1) !== -1) fail(409, 'Фрагмент find должен встречаться ровно один раз.');
+    const bytes = Buffer.from(text.slice(0, start) + args.text + text.slice(start + args.find.length));
+    if (bytes.length > maxBytes) fail(413, 'Превышен лимит файла 2 МБ.');
+    return saveOutput(area, file, bytes, args.version, dataDir, actor);
+  }
+  if (action === 'copy') {
+    const destination = outputPath(area, args.destination);
+    assertOutputFile(destination, area);
+    if (samePath(path.join(root, file), path.join(root, destination))) fail(400, 'Для копии укажите другой destination.');
+    if (!locate(root, file, { missingParents: true }).st) missingCopySource('output');
+    const bytes = read(file);
+    if (checkDocument(bytes, file) !== 'ok') fail(400, 'Проверьте содержимое исходного файла в output перед копированием.');
+    const saved = saveOutput(area, destination, bytes, args.version, dataDir, actor);
+    return { ...saved, sourceZone: 'output', sourcePath: file };
+  }
+  if (action !== 'write') fail(403, 'В папке результатов разрешены чтение, проверка, копирование и запись файлов.');
+  if (typeof args.text !== 'string' || args.text.length > 2 * maxBytes) fail(400, 'Нужен текст до 2 МБ.');
+  const bytes = Buffer.from(args.text, args.encoding === 'base64' ? 'base64' : 'utf8');
+  if (bytes.length > maxBytes || args.encoding === 'base64' && bytes.toString('base64') !== args.text) fail(400, 'Некорректное содержимое.');
+  return saveOutput(area, file, bytes, args.version, dataDir, actor);
+}
+
+function saveOutput(area, file, bytes, version, dataDir, actor) {
+  const root = area.path;
+  const read = rel => opened(root, rel, fs.constants.O_RDONLY, bytesOf);
+  if (!area.allows(file)) fail(403, 'Путь занят другим шагом или выходит за writePaths исполнителя.');
+  const state = checkDocument(bytes, file);
+  if (state !== 'ok') fail(400, state === 'invalid_json' ? 'JSON не разбирается. Сверьте данные перед сохранением.' : 'Нужен непустой текст UTF-8.');
+  const item = locate(root, file, { missingParents: true });
+  const result = { zone: 'output', path: file, version: hash(bytes), bytes: bytes.length };
+  if (item.st) {
+    const previous = read(file);
+    if (previous.equals(bytes)) return { ...result, unchanged: true };
+    if (version !== hash(previous)) fail(409, 'Файл результатов уже существует. Прочитайте его и передайте актуальную version для обновления.');
+    const backupRoot = workspaceAreas(dataDir, actor).runtime;
+    const backup = locate(backupRoot, 'output-backup', { makeDirs: true });
+    const copy = locate(backup.abs, version + '.bak', { missing: true });
+    if (!copy.st) fs.writeFileSync(copy.abs, previous, { mode: 0o600, flag: 'wx', flush: true });
+    if (!opened(backup.abs, copy.relative, fs.constants.O_RDONLY, bytesOf).equals(previous) || !read(file).equals(previous)) {
+      fail(409, 'Файл изменился во время сохранения резерва.');
+    }
+    writeAtomic(item.abs, bytes, false, true);
+    result.backup = copy.abs;
+  } else {
+    if (version != null) fail(409, 'Указанный файл больше не существует.');
+    const parent = path.posix.dirname(file);
+    if (parent !== '.') locate(root, parent, { makeDirs: true });
+    fs.writeFileSync(locate(root, file, { missing: true }).abs, bytes, { mode: 0o600, flag: 'wx', flush: true });
+  }
+  if (!read(file).equals(bytes)) fail(409, 'Не удалось подтвердить содержимое результата. Сверьте файл перед повтором.');
+  return result;
+}
+
+// A worker can present a result it wrote or explicitly inspected in this
+// attempt. A later change invalidates that observation, even at the same path.
+export function verifyOutputFiles(area, expected) {
+  if (!area || !expected || area.id !== expected.binding) fail(409, 'Папка результатов изменилась.');
+  for (const { path, version } of expected.files) {
+    const info = outputOperation(area, { action: 'stat', path });
+    if (info.version !== version || info.state !== 'ok') fail(409, 'Результат изменился. Сверьте файл через workspace_ops в зоне output.');
+  }
+}
+
+export function createWorkspaceOperations({ store, sessions, authorize, acceptedProducer, resultProducer, configuredCheck, outputFolders }) {
   const activeChecks = new Map();
   function record(actor, key, value) {
     actor.workspaceArtifacts ||= {};
@@ -221,35 +436,212 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const context = authorize(actor);
     if (args.if_read !== undefined && args.action !== 'read') fail(400, 'if_read доступен только для read');
     const zone = args.zone ?? 'workspace';
-    if (zone !== 'temp' && zone !== 'workspace') fail(400, 'Неизвестная область');
-    if (args.action === 'artifact_read') {
+    if (args.action === 'replace' && zone !== 'output') fail(400, 'Для точечной правки результата укажите zone="output".');
+    if (!['temp', 'workspace', 'output'].includes(zone)) fail(400, 'Неизвестная область');
+    if (['zip_list', 'zip_read', 'zip_extract'].includes(args.action)) {
+      if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+      const archive = sessions.attachedZip(actor, args.path);
+      return zipOperation(archive, args, args.action === 'zip_extract' ? workspaceAreas(store.dataDir, actor).temp : null);
+    }
+    const recover = ['list_results', 'save_result', 'export'].includes(args.action) &&
+      (args.source_attempt !== undefined || args.source_node !== undefined);
+    if (args.source_attempt !== undefined && !recover) fail(400, 'Для предыдущей попытки используйте list_results, save_result или export.');
+    const source = recover && resultProducer(actor, args.source_node, args.source_attempt);
+    if (args.action === 'list_results' || args.action === 'save_result') {
+      const producer = source ? source.worker : actor;
+      const history = sessions.messages(producer.id);
+      if (args.action === 'list_results') {
+        const results = [];
+        const offset = args.offset ?? 0, limit = Math.min(args.limit ?? 50, 50);
+        let seen = 0;
+        for (let i = history.length - 1; i >= 0; i--) {
+          const item = storedResult(history[i], producer);
+          if (!item || seen++ < offset) continue;
+          if (results.length === limit) return { results, nextOffset: offset + limit };
+          results.push(item);
+        }
+        return { results, nextOffset: null };
+      }
+      if (!args.path || !args.message_id) fail(400, 'Для save_result укажите message_id из list_results и path.');
+      const message = history.find(m => m.id === args.message_id);
+      const result = storedResult(message, producer);
+      if (!result) fail(404, 'Нет доступного результата этого вызова в текущем чате.');
+      if (result.bytes > maxBytes) fail(413, 'Превышен лимит сохранения результата 2 МБ.');
+      const text = message.tool.output;
+      if (redactHistory(text) !== text) fail(403, 'Результат содержит защищённые данные.');
+      const saved = await operate(actor, { action: 'write', path: args.path, zone, text, version: args.version }, stillAuthorized);
+      return { ...saved, message_id: message.id };
+    }
+    if (args.action === 'request_output') {
+      if (!args.path?.trim()) fail(400, 'Укажите путь к папке результатов.');
+      if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+      return outputFolders.request(actor, args.path);
+    }
+    // A named producer must always be checked against the accepted plan.
+    // Without one, an explicit output-to-output copy needs no worker or temp file.
+    if (args.action === 'artifact_copy' && zone === 'output' && args.source_node === undefined) {
+      args = { ...args, action: 'copy' };
+    }
+    if (args.action === 'export' && source) {
+      const { worker, node } = source;
+      const file = pathParts(args.path).join('/');
+      if (!file || !worker.inWorktree || !node.writerTree || !samePath(worker.cwd, node.writerTree) ||
+          !node.writePaths?.includes(file) || !outputTypes.has(path.extname(file).toLowerCase())) {
+        fail(403, 'Можно получить только объявленный файл результата из дерева этого шага.');
+      }
+      await assertUntracked(worker.cwd, file, node.writerBase);
+      const current = resultProducer(actor, args.source_node, args.source_attempt);
+      if (current.node !== node || current.worker !== worker) fail(409, 'Источник изменился. Обновите plan_status.');
+      const bytes = opened(worker.cwd, file, fs.constants.O_RDONLY, bytesOf);
+      const text = bytes.toString('utf8');
+      if (checkDocument(bytes, file) !== 'ok' || redactHistory(text) !== text) fail(409, 'Проверьте содержимое отчёта перед переносом.');
+      const saved = await operate(actor, { action: 'write', zone: 'output', path: args.destination ?? file,
+        text, version: args.version }, stillAuthorized);
+      return { ...saved, sourceZone: 'worktree', sourcePath: file, sourceAttempt: node.attemptId };
+    }
+    if (args.action === 'export') {
+      const { temp } = workspaceAreas(store.dataDir, actor);
+      const file = locate(temp, args.path, { missingParents: true });
+      const own = actor.workspaceArtifacts?.[fileKey(workspaceAttempt(actor), 'temp', file.relative)];
+      if (file.st) {
+        const bytes = opened(temp, file.relative, fs.constants.O_RDONLY, bytesOf);
+        if (own && (own.identity !== idOf(file.st) || own.version !== hash(bytes))) fail(409, 'Временный файл изменился. Сверьте результаты.');
+        const saved = await operate(actor, { action: 'write', zone: 'output', path: args.destination ?? args.path,
+          encoding: 'base64', text: bytes.toString('base64'), version: args.version }, stillAuthorized);
+        return { ...saved, sourceZone: 'temp', sourcePath: file.relative };
+      }
+      if (own) fail(409, 'Временный файл больше не существует. Сверьте источник перед повтором.');
+      if (zone !== 'output' || !args.destination) missingCopySource('temp');
+      args = { ...args, action: 'copy' };
+    }
+    if (['artifact_read', 'artifact_list', 'artifact_copy'].includes(args.action)) {
       const owner = acceptedProducer(actor, args.source_node);
+      if (args.action === 'artifact_list') {
+        const prefix = fileKey(workspaceAttempt(owner), 'temp', '');
+        const files = Object.entries(owner.workspaceArtifacts ?? {}).flatMap(([key, info]) =>
+          key.startsWith(prefix) && info.kept && !info.directory
+            ? [{ path: info.relative ?? key.slice(prefix.length), version: info.version }] : []);
+        return { files };
+      }
       const temp = workspaceAreas(store.dataDir, owner).temp;
       const { relative } = locate(temp, args.path);
       const artifact = owner.workspaceArtifacts?.[fileKey(workspaceAttempt(owner), 'temp', relative)];
       if (!artifact?.kept || artifact.directory) fail(403, 'Файл не сохранён как итоговый артефакт принятого узла');
-      return opened(temp, relative, fs.constants.O_RDONLY, (fd, st) => {
+      const bytes = opened(temp, relative, fs.constants.O_RDONLY, (fd, st) => {
         const content = bytesOf(fd, st);
         if (idOf(st) !== artifact.identity || hash(content) !== artifact.version) fail(409, 'Сохранённый артефакт изменился');
-        return { content: content.toString(args.encoding === 'base64' ? 'base64' : 'utf8'), version: artifact.version };
+        return content;
       });
+      if (args.action === 'artifact_read') return { ...page(bytes.toString(args.encoding === 'base64' ? 'base64' : 'utf8'), args), version: artifact.version };
+      if (args.zone === 'workspace' || !args.destination) fail(400, 'Для копии укажи destination в temp или output.');
+      // Share bytes only after revalidating their producer. Keep a single
+      // write path with the normal ownership, size and overwrite checks.
+      const result = await operate(actor, { action: 'write', zone: args.zone ?? 'temp', path: args.destination,
+        version: args.version, encoding: 'base64', text: bytes.toString('base64') }, stillAuthorized);
+      return { ...result, zone: args.zone ?? 'temp' };
     }
     const areas = workspaceAreas(store.dataDir, actor);
-    if (args.action === 'areas') return { temporary: areas.temp, workspace: context.root, access: context.write ? 'writer' : 'read-only' };
+    if (args.zone === undefined && typeof args.path === 'string' && path.isAbsolute(args.path) &&
+        insidePath(areas.temp, args.path) && ['stat', 'list', 'read', 'search', 'write', 'keep'].includes(args.action)) {
+      return operate(actor, { ...args, zone: 'temp', path: path.relative(areas.temp, args.path) }, stillAuthorized);
+    }
+    if (args.action === 'areas') {
+      const output = outputFolders?.access(actor, context.write);
+      const shellAvailable = sessions.rootShellAllowed?.(actor) === true;
+      return { temporary: areas.temp, workspace: context.root ?? (output?.direct ? output.path : null), access: context.write || actor.atRoot && (output?.direct || output?.full) ? 'writer' : 'read-only',
+      ...((actor.atRoot || actor.plan || actor.workRoute?.executionMode === 'team') && { shellAvailable, ...(shellAvailable && { shellTool: 'run_shell_command' }) }),
+      ...(output ? { output: { path: output.path, zone: 'output', writePaths: output.writePaths, write: output.write !== false },
+        handoff: output.evidence ? 'Проверь принятые результаты через list и read в зоне output. Доступны файлы прямых зависимостей.'
+          : output.direct ? 'Полный доступ. Создавай файлы по абсолютному пути без request_output. Для общей папки используй zone="output" и относительный путь от output.path.'
+          : 'Внутри output используй action="copy", zone="output", path и destination. Из temp в output используй export. Файлы принятого шага забирай через artifact_copy с source_node.' }
+        : shellAvailable ? { handoff: 'Для файлов доступен run_shell_command. При необходимости общую папку для исполнителей можно предложить через request_output.' }
+        : actor.atRoot ? { handoff: 'Для общей папки результатов вызови request_output с путём каталога. До подтверждения доступна запись в zone="temp".' } : {}),
+      ...(context.write && context.writePaths && { writePaths: context.writePaths }),
+      ...(actor.plan && !output && { handoff: 'Для отчёта за пределами проекта используй write и keep с zone="temp". Передай относительный путь в worker_done. Координатор получит файл через artifact_read после приёмки.' }) };
+    }
+    const binding = outputFolders && (actor.plan ? sessions.find(actor.parentId) : actor)?.outputFolder;
+    const namedOutput = binding && zone === 'workspace' && typeof args.path === 'string' &&
+      (path.isAbsolute(args.path) ? insidePath(binding.path, args.path) :
+        samePath(path.join(path.dirname(binding.path), args.path.split(/[\\/]/u)[0]), binding.path));
+    const absolute = typeof args.path === 'string' && path.isAbsolute(args.path);
+    const fileAction = ['read', 'stat', 'write', 'list', 'search', 'verify_files', 'mkdir', 'copy', 'replace'].includes(args.action);
+    const direct = fileAction && zone !== 'temp' && !namedOutput && (absolute || !binding || zone === 'workspace') &&
+      !(absolute && binding && insidePath(binding.path, args.path)) && outputFolders?.direct?.(actor, context.write, args.path);
+    const sharedTarget = direct && path.resolve(direct.path, args.path || '.');
+    const top = direct && args.path?.split(/[\\/]/u)[0];
+    const shared = direct && direct.permits(sharedTarget) && (absolute || zone === 'output' || actor.atRoot && !!args.path && args.path !== '.' ||
+      actor.plan && top && direct.writePaths?.some(f => f.startsWith(top + '/')) &&
+      lstat(path.join(direct.path, top))?.isDirectory() && !lstat(path.join(actor.cwd, top)));
+    if (zone === 'output' || namedOutput || shared) {
+      if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+      const output = shared ? direct : outputFolders?.access(actor, context.write);
+      if (!output) fail(403, 'Папка результатов не подключена. Ведущий чат может вызвать request_output. До выбора доступна запись в temp.');
+      const result = outputOperation(output, args, store.dataDir, actor);
+      if (actor.plan && !output.external && !output.evidence && (!output.direct || !binding)) {
+        // stat and verify_files read and hash the same bytes as read. Only
+        // explicitly assigned files can be claimed by inspection alone.
+        const prior = actor.observedOutputs;
+        const files = prior?.binding === output.id && prior.attempt === actor.plan.attemptId ? prior.files : {};
+        const changes = [];
+        const observe = (file, info, wrote = false) => {
+          if (info.version && (!info.state || info.state === 'ok') && files[file] !== info.version &&
+              (wrote || output.writePaths?.includes(file)) && output.allows(file)) changes.push([file, info.version]);
+        };
+        if (args.action === 'verify_files') {
+          const folder = outputPath(output, args.path);
+          for (const entry of result.entries) observe(folder ? folder + '/' + entry.name : entry.name, entry);
+        } else if (['stat', 'read'].includes(args.action)) observe(outputPath(output, args.path), result);
+        else if (['write', 'copy', 'replace'].includes(args.action)) observe(result.path, result, true);
+        if (changes.length) {
+          actor.observedOutputs = { binding: output.id, attempt: actor.plan.attemptId, files: { ...files, ...Object.fromEntries(changes) } };
+          try { store.commitDb(); } catch (error) { actor.observedOutputs = prior; throw error; }
+        }
+      }
+      return result;
+    }
     const root = zone === 'temp' ? areas.temp : context.root;
-    if (!root) fail(403, 'Для сессии не назначено дерево. Доступна собственная временная область');
+    if (!root && actor.atRoot && ['list', 'stat', 'read', 'search', 'git_status'].includes(args.action)) {
+      projectDenied('В этом ходе не назначено дерево для запрошенной операции.',
+        'Сверьте workspace_ops(action="areas") и workspace_list. Используйте назначенную рабочую копию. Отказ чтения не даёт разрешения публиковать через другой инструмент.');
+    }
+    if (!root) fail(403, actor.atRoot && binding
+      ? 'Для результата используй zone="output" и путь от выбранной папки. Для промежуточных файлов выбери zone="temp".'
+      : 'Для сессии не назначено дерево. Доступна собственная временная область');
     const attempt = workspaceAttempt(actor);
     const action = args.action;
-    const input = action === 'list' && args.path === '.' ? '' : args.path;
     const projects = zone === 'workspace' && context.readableProjects;
+    // workspace_list returns absolute paths. Resolve those back through the
+    // same component and project checks as relative reads, never writes.
+    let input = action === 'list' && args.path === '.' ? '' : args.path;
+    if (projects && absolute && ['list', 'stat', 'read', 'search', 'git_status'].includes(action)) {
+      if (!insidePath(root, input) || input.split(/[\\/]/).includes('..')) fail(403, 'Укажите путь внутри общей папки.');
+      input = path.relative(root, input);
+    }
     const canRead = (file, listing, allowed = projects) => !insidePath(store.dataDir, file) &&
       allowed.some(dir => insidePath(dir, file) || listing && insidePath(file, dir));
     if (projects) {
+      if (action === 'git_status') {
+        const target = path.join(root, ...pathParts(input));
+        const selected = scope => actor.atRoot && sessions.rootShellAllowed?.(actor) && scope.root === root &&
+          scope.readableProjects?.some(dir => samePath(dir, target)) && !insidePath(store.dataDir, target) &&
+          store.db.workspaces.some(w => w.isGit && w.path && samePath(w.path, target));
+        if (!selected(context)) projectDenied('Для git_status нужен корень выбранного Git-проекта.',
+          'Сверьте workspace_list и укажите в path путь доступного проекта. Общая папка не является его рабочим деревом.');
+        if (stillAuthorized && !stillAuthorized()) fail(409, 'Область чтения изменилась');
+        const dir = locate(root, input);
+        const status = await actualStatus(dir.abs);
+        const now = authorize(actor);
+        if (!selected(now) || context.turn !== now.turn || workspaceAttempt(actor) !== attempt || stillAuthorized && !stillAuthorized()) {
+          fail(409, 'Область чтения изменилась');
+        }
+        return { stdout: redactHistory(status.slice(0, 20000)) };
+      }
       if (!['list', 'stat', 'read', 'search', 'keep'].includes(action)) {
         fail(403, 'Для результатов используйте zone="temp". Сборки запускайте из соответствующего проекта через run_shell_command.');
       }
       const target = path.join(root, ...pathParts(input));
-      if (!canRead(target, action === 'list')) fail(403, 'Выберите зарегистрированный проект через workspace_list.');
+      if (!canRead(target, action === 'list')) projectDenied('Проект вне области чтения.',
+        'Выберите доступный проект через workspace_list. Укажите путь от общей папки или полный путь внутри проекта.');
     }
     const entry = () => locate(root, input);
     const plain = context.plainWorkspace;
@@ -361,15 +753,13 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       return { size: Number(st.size), directory: st.isDirectory() };
     }
     if (action === 'read' || action === 'search') {
-      if (action === 'search' && (typeof args.text !== 'string' || !args.text.length || args.text.length > 500)) fail(400, 'Нужна строка поиска до 500 символов');
-      return opened(root, args.path, fs.constants.O_RDONLY, (fd, st) => {
+      return opened(root, input, fs.constants.O_RDONLY, (fd, st) => {
         const bytes = bytesOf(fd, st);
         const encoding = action === 'read' && args.encoding === 'base64' ? 'base64' : 'utf8';
         if (encoding === 'utf8' && bytes.includes(0)) fail(400, 'Файл содержит бинарные данные');
-        if (action === 'search') return { matches: bytes.toString('utf8').split('\n')
-          .flatMap((line, index) => line.includes(args.text) ? [{ line: index + 1, text: line.slice(0, 1000) }] : []).slice(0, 100) };
+        if (action === 'search') return searchPage(bytes.toString('utf8'), args);
         const version = hash(bytes);
-        if (args.if_read === undefined) return { content: bytes.toString(encoding), version };
+        if (args.if_read === undefined) return { ...page(bytes.toString(encoding), args), version };
         // A read ID only suppresses delivery. It never grants access or replaces the write version.
         if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
         const now = authorize(actor);
@@ -379,12 +769,15 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         if (projects && !canRead(path.join(root, ...pathParts(input)), false, now.readableProjects || [])) {
           fail(403, 'Проект больше недоступен для чтения');
         }
-        const readId = hash(JSON.stringify([attempt, actor.workspaceId, plainRootId, root, zone, args.path, encoding, version]));
+        const readId = hash(JSON.stringify([attempt, actor.workspaceId, plainRootId, root, zone, pathParts(input).join('/'), encoding, version,
+          ...(args.offset != null || args.limit != null ? [args.offset, args.limit] : [])]));
         if (args.if_read === readId) return { unchanged: true, version };
-        return { content: bytes.toString(encoding), version, readId };
+        return { ...page(bytes.toString(encoding), args), version, readId };
       });
     }
-    const item = locate(root, args.path, { missing: true });
+    // Validate the entire target and the existing ancestors first. A missing
+    // parent is not a separate grant to create directories in the project.
+    const item = locate(root, args.path, { missing: true, missingParents: action === 'write' || action === 'mkdir' && zone === 'temp' });
     if (!item.relative) fail(403, 'Корень области защищён');
     const key = fileKey(attempt, zone, item.relative);
     const own = actor.workspaceArtifacts?.[key];
@@ -408,6 +801,13 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     if (own?.kept) fail(409, 'Сохранённый артефакт защищён');
     if (['write', 'mkdir', 'remove'].includes(action) && actor.workspaceCheck?.attempt === attempt &&
         activeChecks.has(actor.workspaceCheck.id)) fail(409, 'Артефакт может использоваться активной проверкой');
+    const prepareParent = () => {
+      if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+      assertWriteScope(authorize(actor));
+      const parent = path.posix.dirname(item.relative);
+      if (parent !== '.') locate(root, parent, { makeDirs: true });
+      return locate(root, item.relative, { missing: true }).abs;
+    };
     if (action === 'write') {
       if (typeof args.text !== 'string' || args.text.length > Math.ceil(maxBytes / 3) * 4) fail(400, 'Нужно содержимое до 2 МБ');
       const bytes = Buffer.from(args.text, args.encoding === 'base64' ? 'base64' : 'utf8');
@@ -415,9 +815,12 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       if (args.temporary && zone === 'workspace') await assertUntracked(root, item.relative, context.baseline);
       const gitBlob = useTemporary && zone === 'workspace'
         ? (await git(root, ['hash-object', '--path=' + item.relative, '--stdin'], { input: bytes })).stdout.trim() : null;
-      assertWriteScope(authorize(actor));
-      if (!item.st) fs.writeFileSync(locate(root, item.relative, { missing: true }).abs, bytes, { flag: 'wx', mode: 0o600 });
+      if (!item.st) {
+        if (args.version != null || own) fail(409, 'Файл изменился или был удалён. Сверьте его состояние перед записью');
+        fs.writeFileSync(prepareParent(), bytes, { flag: 'wx', mode: 0o600 });
+      }
       else {
+        assertWriteScope(authorize(actor));
         if (useTemporary && !own) fail(403, 'Файл существовал до начала операции');
         opened(root, item.relative, fs.constants.O_RDWR, (fd, st) => {
           const version = hash(bytesOf(fd, st));
@@ -433,7 +836,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     }
     if (action === 'mkdir') {
       if (zone !== 'temp' || item.st) fail(403, 'Можно создать только новую папку собственной временной области');
-      fs.mkdirSync(item.abs, { mode: 0o700 });
+      fs.mkdirSync(prepareParent(), { mode: 0o700 });
       record(actor, key, { identity: idOf(entry().st), directory: true });
       return { path: item.relative };
     }
@@ -452,7 +855,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     });
     if (action === 'keep') {
       if (own.directory) fail(400, 'Сохраните конкретный итоговый файл');
-      record(actor, key, { ...own, kept: true });
+      record(actor, key, { ...own, relative: item.relative, kept: true });
       return { path: item.relative, kept: true, version: own.version };
     }
     if (action !== 'remove') fail(400, 'Неизвестная операция');

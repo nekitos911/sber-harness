@@ -1,9 +1,36 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { legacyPage, mergePages, PAGE_SIZE, WINDOW_SIZE, withLiveTail } from './transcriptPages.ts'
+import { legacyPage, mergePages, pageCapacity, MAX_FOLDED_WINDOW, PAGE_SIZE, WINDOW_SIZE, withLiveTail, type MessagePage } from './transcriptPages.ts'
 import type { Message } from '../types.ts'
 
 const list = Array.from({ length: 950 }, (_, i) => ({ id: 'm' + i } as Message))
+
+test('a folded page retains both screenfuls rather than discarding the visible block on a single wheel step', () => {
+  const tail = list.slice(600, 900)
+  const view = { items: tail, offset: 600, before: 'm600', after: 'm899' }
+  const next = legacyPage(list, { after: 'm899' })!
+  const budget = pageCapacity(tail.length, next.items.length, 1480, 1410, 200)
+  const merged = mergePages(view, next, 'after', budget)
+  assert.equal(merged.items[0].id, 'm600')
+  assert.equal(merged.items.at(-1)?.id, 'm949')
+  assert.equal(pageCapacity(500, 100, 11000, 800, 140), WINDOW_SIZE)
+  assert.equal(pageCapacity(500, 100, 11000, 800, 380), 480)
+  assert.equal(pageCapacity(MAX_FOLDED_WINDOW, 100, 800, 800, 0), MAX_FOLDED_WINDOW)
+  const first = withLiveTail(merged, list.slice(900), [], true)
+  assert.equal(first.items.length, 350)
+})
+
+test('a folded history page keeps its next cursor even when both edges are visible', () => {
+  const tail = list.slice(-WINDOW_SIZE)
+  let page: MessagePage = { items: tail, before: tail[0].id, after: null, offset: list.length - tail.length }
+  for (const [direction, end] of [['before', 849], ['before', 749], ['after', 849], ['after', 949]] as const) {
+    const incoming = legacyPage(list, { [direction]: page[direction]! })!
+    page = withLiveTail(mergePages(page, incoming, direction), tail, [], true)
+    assert.equal(page.items.length, WINDOW_SIZE)
+    assert.equal(page.items.at(-1)?.id, 'm' + end)
+    assert.equal(page.after, end === 949 ? null : 'm' + end)
+  }
+})
 
 test('new calls follow the visible end of a paged transcript without a fake next page', () => {
   const recent = legacyPage(list.slice(0, 900))!

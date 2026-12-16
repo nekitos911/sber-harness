@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { ensureRuntime, inspectRuntime } from '../scripts/background.js';
@@ -10,6 +11,28 @@ import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
 import { createStore } from '../server/store.js';
 import { tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
+
+test('диагностика Runtime различает завершение и сбой без текста исключения или путей', () => {
+  const run = script => spawnSync(process.execPath, ['--input-type=module', '-e',
+    "import { monitorRuntimeExit } from './server/runtime-control.js'; const finish = monitorRuntimeExit(); " + script],
+    { cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true });
+  const normal = run("finish('shutdown'); process.exit(0)");
+  assert.equal(normal.status, 0, normal.stderr);
+  assert.match(normal.stderr, /\[runtime-exit\] shutdown code=0/);
+  for (const [source, expected] of [
+    ["throw new TypeError('private request text')", 'exception TypeError'],
+    ["Promise.reject(new Error('private request text'))", 'rejection Error'],
+    ["const e = new Error('private request text'); e.name = 'private text'; throw e", 'exception Error'],
+    ["throw 'private request text'", 'exception unknown'],
+  ]) {
+    // Top-level ESM evaluation uses promises. Throw from a normal turn of the event loop.
+    const crash = run('setImmediate(() => { ' + source + ' })');
+    assert.notEqual(crash.status, 0, 'monitoring does not consume exceptions');
+    const markers = crash.stderr.split(/\r?\n/).filter(line => line.startsWith('[runtime-exit]'));
+    assert.equal(markers.length, 1, crash.stderr);
+    assert.equal(markers[0], '[runtime-exit] ' + expected + ' code=1');
+  }
+});
 
 async function assertExited(pid, timeout = 10000) {
   await waitPidGone(pid, timeout);

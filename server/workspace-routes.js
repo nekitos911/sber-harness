@@ -149,6 +149,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       enriched: !!info,
       dirty: info?.dirty ?? null,
       ahead: info?.ahead ?? null,
+      ...(!wt.main && !unavailable && { comparisonBase: task?.targets?.[0] || info?.base || null }),
       taskId: task?.id ?? null,
       taskStatus: task?.status ?? null,
       pr: task?.pr ? { state: task.pr.state, url: task.pr.url } : null,

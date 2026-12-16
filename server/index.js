@@ -8,13 +8,13 @@ import { accessError, isSharingViolation } from './access-errors.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { deriveMcpToken, validMcpLease } from './mcp-lease.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { ACP_POOL_DEFAULTS, validAcpLimit, loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
-import { createRuntimeControl, localOrigin, runtimeProof } from './runtime-control.js';
+import { createRuntimeControl, localOrigin, monitorRuntimeExit, runtimeProof } from './runtime-control.js';
 import { validMemoryBudget } from './execution-admission.js';
 import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
@@ -1023,10 +1023,15 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     return { item, target: path.join(expandHome(agentCfg[item.dirKey] || item.dir), item.to(name)) };
   }
   function shippedStatus(agentCfg, kind) {
+    const textOf = file => {
+      const text = fs.readFileSync(file, 'utf8');
+      if (kind !== 'skills') return text;
+      return (text.startsWith('\uFEFF') ? text.slice(1) : text).replaceAll('\r\n', '\n');
+    };
     return Object.fromEntries(Object.keys(SHIPPED[kind]).map((name) => {
       const { item, target } = shippedTarget(agentCfg, kind, name);
       if (!fs.existsSync(target)) return [name, 'missing'];
-      return [name, fs.readFileSync(target, 'utf8') === fs.readFileSync(item.from, 'utf8') ? 'installed' : 'different'];
+      return [name, textOf(target) === textOf(item.from) ? 'installed' : 'different'];
     }));
   }
   /** Names of the person's own slash commands (<commandsDir>/<name>.md|.toml) and skills (<skillsDir>/<name>/SKILL.md); harness's own left out. */
@@ -1042,10 +1047,24 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     const { item, target } = shippedTarget(agentCfg, kind, name);
     const status = shippedStatus(agentCfg, kind)[name];
     if (status === 'different' && !force) fail(409, `${target} уже есть и отличается от версии harness; передайте force: true, чтобы перезаписать`);
+    if (kind === 'skills' && status === 'different') {
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.nlink !== 1) fail(409, 'Обновление доступно только для обычного файла навыка.');
+      const previous = fs.readFileSync(target);
+      const next = fs.readFileSync(item.from);
+      const backupPath = target + '.' + randomUUID() + '.bak';
+      fs.writeFileSync(backupPath, previous, { mode: 0o600, flag: 'wx', flush: true });
+      if (!fs.readFileSync(backupPath).equals(previous) || !fs.readFileSync(target).equals(previous)) {
+        fail(409, 'Исходный файл изменился или не удалось проверить резерв. Обновите список навыков.');
+      }
+      writeAtomic(target, next, false, true);
+      if (!fs.readFileSync(target).equals(next)) fail(409, 'Не удалось сверить файл навыка. Резерв сохранён в ' + backupPath);
+      return { name, path: target, status: 'installed', backupPath };
+    }
     if (status !== 'installed') {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       try {
-        fs.copyFileSync(item.from, target, force ? 0 : fs.constants.COPYFILE_EXCL);
+        fs.copyFileSync(item.from, target, force && kind !== 'skills' ? 0 : fs.constants.COPYFILE_EXCL);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         if (shippedStatus(agentCfg, kind)[name] !== 'installed') fail(409, 'Файл появился после проверки. Проверьте версию перед заменой.');
@@ -1170,8 +1189,12 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
   route('POST', '/api/recovery/confirm', ({ req, body }) => {
     if (callerId(req) || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) fail(403, 'Подтвердить сверку может только локальный пользователь');
-    const { sessionId, revision, confirmed, continueWork } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean', continueWork: 'boolean?' });
+    const { sessionId, revision, confirmed, continueWork, pushOnly } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean', continueWork: 'boolean?', pushOnly: 'boolean?' });
     if (confirmed !== true) fail(400, 'Подтвердите проверку результата');
+    if (pushOnly) {
+      if (continueWork) fail(400, 'Сверка отправки не запускает работу.');
+      return sessions.confirmRecordedPush(sessionId, revision);
+    }
     return sessions.confirmReconciliation(sessionId, revision, continueWork);
   });
   route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds, body.acknowledgeUnknown === true));
@@ -1275,7 +1298,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
   registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl: () => url });
-  const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss });
+  const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions });
   const closeHistory = registerHistoryRoutes({ route, config, store, sessions, wss });
   const closeFiles = registerFileRoutes({ route, config, store, sessions, tasks, bus, wss, projectSettings, reservedPath });
 
@@ -1780,15 +1803,21 @@ if (isMain && process.argv.includes('--print-config')) {
     console.error(`--port: нужен номер порта, получено «${arg('--port')}»`);
     process.exit(2);
   }
-  startServer({ dev, demo, port, dataDir: arg('--data-dir'), onRuntimeShutdown: () => process.exit(0) }).then((srv) => {
+  const recordExit = monitorRuntimeExit();
+  startServer({ dev, demo, port, dataDir: arg('--data-dir'), onRuntimeShutdown: () => {
+    recordExit('shutdown');
+    process.exit(0);
+  } }).then((srv) => {
     console.log(`Harness running at ${srv.url}${dev ? ' (dev, Vite middleware)' : ''}${demo ? ' (offline demo: mock agent, fixture tracker and PR service)' : ''}`);
-    const shutdown = () => {
+    const shutdown = signal => {
+      recordExit(signal);
       srv.flush(); // synchronously first: the async close below may not finish before a second signal
       srv.close().finally(() => process.exit(0));
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
   }, (e) => {
+    recordExit('startup-failed');
     console.error(`Harness failed to start: ${e.message}`);
     process.exit(1);
   });

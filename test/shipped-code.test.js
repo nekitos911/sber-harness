@@ -2,7 +2,7 @@
 // catch the assumptions it exists for — a lint nobody tests rots silently into "no findings".
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -30,6 +30,13 @@ function fixture(files) {
   }
   return dir;
 }
+
+test('the Windows launcher preserves the current PowerShell policy and propagates launch failure', () => {
+  const helper = readFileSync(path.join(ROOT, 'scripts', 'start-hidden.cmd'), 'utf8');
+  assert.doesNotMatch(helper, /-ExecutionPolicy\b/i);
+  assert.match(helper, /exit \/b %errorlevel%/i);
+  assert.match(readFileSync(path.join(ROOT, 'start-harness.cmd'), 'utf8'), /call "scripts\\start-hidden.cmd"\s+exit \/b %errorlevel%/i);
+});
 
 test('the repository ships without platform assumptions', () => {
   const run0 = run();

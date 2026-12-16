@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildAgentInstructions, nativeStageInstructions } from '../server/agent-instructions.js';
+import { buildAgentInstructions, capabilityHint, nativeStageInstructions } from '../server/agent-instructions.js';
+
+test('tool selection is scoped to the current role and independent of installed provider names', () => {
+  const allowed = new Set(['docs-local', 'code_index', 'unsafe\ntext']);
+  const access = { declaredNames: ['docs-local', 'disabled', 'code_index', 'unsafe\ntext'],
+    permission: name => ({ available: allowed.has(name) }) };
+  const hint = capabilityHint(access);
+  assert.match(hint, /docs-local.*code_index/);
+  assert.doesNotMatch(hint, /disabled|unsafe/);
+  assert.match(hint, /стандарта.*документации.*фильтр.*валидатор/);
+  allowed.clear();
+  assert.equal(capabilityHint(access), '');
+});
 
 test('a direct question gets read-only instructions without scheduling a plan', () => {
   const prompt = buildAgentInstructions({ routingId: 'r', role: 'coordinator', readOnly: true },
@@ -31,6 +43,13 @@ test('routed coordinators and planned workers see their actual orchestration ent
   assert.match(worker, /inspect_context\.team/);
   assert.match(worker, /send_message/);
   assert.doesNotMatch(worker, /submit_plan|worker_start|worktree_claim|mcp__harness__agent/);
+});
+
+test('a native team must prepare the coverage before dispatch, including a single large project', () => {
+  const prompt = buildAgentInstructions({ atRoot: true, role: 'coordinator', nativeWorkflow: { phase: 'preparing' } },
+    { route: { id: 'r', strategy: 'delegate', executionMode: 'team' }, native: true, canPlan: true });
+  assert.match(prompt, /workflow_prepare.*coverage.*submit_plan/);
+  assert.doesNotMatch(prompt, /scopeFromNodes:true|Если плана нет, сверь workspace_list и поручи/);
 });
 
 test('native execution includes the built-in method with custom skills absent', () => {

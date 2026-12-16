@@ -59,18 +59,23 @@
 .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; }
 .chat-col { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 960px; min-width: 0; margin: 0 auto; padding: 20px clamp(12px, 2.4vw, 24px); }
 .chat-col .msg-assistant { overflow-wrap: anywhere; max-width: 100%; }
+/* A file summary can appear and disappear between turns. Keep the same
+   origin for every short transcript. ChatView follows overflow separately. */
 .chat-scroll > .chat-col { row-gap: 6px; }
-/* Keep a short last turn together above the composer. Longer transcripts
-   grow naturally, with only the diff itself providing an inner viewport. */
-.chat-scroll > .chat-col:has(> .latest-turn-files:not(:empty)) {
-  min-height: 100%; justify-content: safe flex-end; padding-bottom: 12px;
-}
 .chat-scroll > .chat-col > .msg-wrap[data-kind="assistant"] { gap: 0; }
 .tool-run-wrap > .step > .disclosure > .disclosure-head { padding-inline-start: 0; }
 /* a long chat: what is off screen is neither styled nor laid out on every streamed word (the live end always is) */
-.chat-scroll > .chat-col > :not(:nth-last-child(-n+4)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.chat-scroll > .chat-col > :not(.chat-older):not(:nth-last-child(-n+4)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .chat-scroll > .chat-col > .tool-run-wrap:not(:nth-last-child(-n+4)) { contain-intrinsic-size: auto 29px; }
 .msg-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+/* A message is a navigation target, not a control the size of the transcript. */
+.chat-scroll .msg-wrap[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: -2px 0 0 var(--focus);
+}
+@media (forced-colors: active) {
+  .chat-scroll .msg-wrap[tabindex="-1"]:focus-visible { outline: 1px solid Highlight; }
+}
 .msg-wrap[data-kind="tool"] + .msg-wrap[data-kind="tool"] { margin-top: -8px; } /* consecutive tool lines read as one block */
 .msg-wrap[data-enter], .tool-run-wrap[data-enter] { animation: rise-in 180ms var(--ease-out); }
 .chat-bottom { position: relative; flex-shrink: 0; padding-inline-end: var(--chat-scrollbar, 0px); }
@@ -81,6 +86,16 @@
 .chat-team-start svg { width: 16px; height: 16px; }
 @media (max-height: 570px) { .chat-starters { display: none; } }
 .chat-older { align-self: center; }
+.chat-proposal {
+  display: grid; gap: 8px; padding: 12px 14px; background: var(--deck-2); border: 1px solid var(--rule-strong);
+  border-radius: var(--r-2); max-height: 46vh; min-height: 0; overflow: auto; font-size: var(--fs-sm); overflow-wrap: anywhere;
+}
+.chat-proposal > strong, .chat-proposal-actions { display: flex; align-items: center; gap: 8px; }
+.chat-proposal p, .chat-proposal small { display: block; margin: 0; color: var(--ink-2); }
+.chat-proposal-list { max-height: min(212px, 23vh); overflow: auto; overscroll-behavior: contain; }
+.chat-proposal-list label { display: flex; align-items: center; gap: 10px; padding: 6px 2px; border-top: 1px solid var(--rule); }
+.chat-proposal-list label[data-blocked] { color: var(--ink-3); }
+.chat-proposal-actions { justify-content: flex-end; flex-wrap: wrap; }
 
 .chat-bottom { position: relative; }
 .to-bottom {
@@ -196,12 +211,9 @@
   }
   @keyframes active-tool-text { to { background-position: 0 0; } }
 }
-.chat-scroll .disclosure > .collapse { transition: grid-template-rows 180ms var(--ease-out); }
-:root[data-motion="economy"] .chat-scroll .disclosure > .collapse { transition-timing-function: steps(7, end); }
-.tool-run > .collapse[data-open="true"] > div { animation: fade-in 130ms ease-out; }
-:root[data-motion="economy"] {
-  .tool-run > .collapse[data-open="true"] > div { animation-duration: 260ms; }
-}
+/* Change transcript height once. Animating grid rows reflows every message below the command. */
+:root .chat .chat-scroll .disclosure > .collapse { transition: none; }
+.chat-scroll .disclosure > .collapse[data-open="false"] { display: none; }
 .tool-run-list { display: grid; gap: 4px; margin: 4px 0 6px 20px; }
 .new-divider {
   display: flex; align-items: center; gap: 12px; color: var(--lamp-wait);
@@ -432,6 +444,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-meta > .chat-base:focus-visible { outline-offset: -2px; }
 .chat-meta svg { display: inline-block; width: 1em; height: 1em; margin-inline-end: 4px; vertical-align: -0.12em; }
 .picker-tree-origin { padding: 8px 12px; border-bottom: 1px solid var(--rule); font-size: var(--fs-sm); color: var(--ink-2); overflow-wrap: anywhere; }
+.step-details .step-target { overflow-wrap: anywhere; user-select: text; }
 .chat-tech-info { width: min(390px, calc(100vw - 24px)); padding: 12px; }
 .chat-tech-info > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .chat-tech-info dl { margin: 8px 0; }
@@ -439,6 +452,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-tech-info dt, .chat-tech-info summary { color: var(--ink-2); }
 .chat-tech-info dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
 .chat-tech-info summary { cursor: pointer; }
+.chat-skill-activity li + li { margin-top: 6px; }
+.chat-skill-activity .muted { font-size: var(--fs-sm); }
 .chat-tech-info ul { margin: 5px 0 0; padding-inline-start: 16px; max-height: 150px; overflow: auto; overflow-wrap: anywhere; }
 .chat-bottom .chat-meta { min-height: 20px; }
 
@@ -468,6 +483,10 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .md table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 0.92em; }
 .md th, .md td { padding: 4px 10px; border: 1px solid var(--rule); text-align: left; }
 .md th { background: var(--deck-2); font-weight: 600; }
+/* Short labels set a useful minimum width. Scroll just the table for very long identifiers. */
+.chat .md :is(th, td) { overflow-wrap: break-word; word-break: normal; }
+.chat .md th, .chat .md td:first-child { min-width: 7em; }
+.chat .md th { text-wrap: balance; }
 .md hr { border: 0; border-top: 1px solid var(--rule); margin: 1em 0; }
 .md img { max-width: 100%; }
 
@@ -518,15 +537,12 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 /* @mentions: the textarea is transparent over a mirror that draws @path tokens as chips. */
 .composer-field { position: relative; overflow: hidden; }
 .composer-field .composer-input { position: relative; z-index: 1; background: transparent; }
-.composer-field[data-ghost] { display: grid; }
-.composer-field[data-ghost] .composer-input { grid-area: 1 / 1; min-height: 100%; }
 .composer-ghost {
-  grid-area: 1 / 1; align-self: start; min-width: 0; max-height: 320px; overflow: hidden;
+  position: absolute; inset: 0 0 auto; display: flex; align-items: center; gap: 8px;
   pointer-events: none; color: var(--ink-3); font-size: var(--fs-base); line-height: 1.5;
-  white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.composer-ghost[data-visible="false"] { visibility: hidden; }
-.composer-ghost kbd { font-size: 10px; line-height: 1.1; padding-inline: 3px; color: var(--ink-3); }
+.composer-ghost span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-ghost kbd { flex: none; font-size: 11px; line-height: 1.25; padding-inline: 4px; color: var(--ink-2); }
 .composer-mirror {
   position: absolute; inset: 0; z-index: 0; pointer-events: none; color: transparent;
   font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word;
@@ -782,7 +798,15 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .technical-content .md { font: inherit; }
 .technical-content .md > :first-child { margin-top: 0; }
 .technical-content .md > :last-child { margin-bottom: 0; }
-.technical-content summary { cursor: pointer; }
+.technical-message[data-fold] > .technical-content { flex: 1; max-width: none; }
+.technical-message[data-fold] > svg { margin-top: 6px; }
+.technical-note > .collapse { max-width: 80ch; }
+.mcp-receipt .disclosure-toggle { width: 100%; gap: 8px; color: var(--ink-3); font-size: var(--fs-sm); }
+.mcp-receipt .chev { margin-inline-start: auto; }
+.technical-note .disclosure-toggle { width: 100%; min-height: 27px; padding-inline-end: 4px; gap: 8px; text-align: start; color: inherit; }
+.technical-note .disclosure-toggle .chev { margin-inline-start: auto; flex: none; }
+.technical-note .disclosure-toggle:hover { color: var(--ink); }
+.technical-note[data-open="true"] > .disclosure-head { margin-block-end: 6px; }
 .technical-source { display: block; color: var(--ink-3); }
 .technical-content > strong { color: var(--ink); }
 .technical-content pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -792,7 +816,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .technical-plan li[data-state="failed"] { border-color: var(--lamp-fail); }
 .technical-plan li[data-state="accepted"] { border-color: var(--lamp-done); }
 .technical-plan p { margin: 2px 0; }
-.technical-plan small, .technical-content > details:last-child:not(:first-of-type) { color: var(--ink-3); }
+.technical-plan small, .technical-message[data-plan] .technical-note { color: var(--ink-3); }
 .msg-actions .icon-btn { color: inherit; }
 .msg-actions .icon-btn:hover, .msg-actions .icon-btn:focus-visible { color: var(--ink); }
 .cq-feedback { color: var(--ink-2); overflow-wrap: anywhere; }
@@ -1040,6 +1064,9 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .msg-out-state > svg { width: 12px; height: 12px; flex-shrink: 0; }
 .msg-out[data-failed] .msg-out-state { color: var(--lamp-fail); }
 .msg-out-state span { overflow-wrap: anywhere; }
+.msg-out > .msg-actions:has(.msg-check) { opacity: 1; }
+.msg-actions .msg-check { max-width: 100%; height: auto; min-height: 25px; white-space: normal; font-size: var(--fs-sm); }
+.msg-actions .msg-check svg { width: 13px; height: 13px; }
 
 /* Find in chat (Ctrl+F): a small bar over the top right of the transcript; matches painted with the Highlight API. */
 .chat-scroll:focus { outline: none; }

@@ -43,6 +43,7 @@ test('enriched worktree list: dirty, ahead, task, sessions, meta', async () => {
   const { repo: storedRepo, createdAt, ...meta } = item.meta;
   assert.deepEqual([item.ahead, item.taskId, item.taskStatus, item.sessions, item.running, item.createdBy], [1, t.id, 'todo', 1, 0, 'user']);
   assert.deepEqual(meta, { createdBy: 'user', createdFrom: { ref: 'refs/heads/develop', commit: wt.head }, label: 'Лимиты', pinned: true });
+  assert.equal(item.comparisonBase, 'develop');
   assert.ok(createdAt > 0, 'when it was made: «новое» in the sidebar survives a reload');
   assert.equal(path.resolve(storedRepo), path.resolve(repo), 'meta remembers its repository');
   assert.ok(item.lastActivityAt >= chat.lastActivityAt, 'newest of session activity and the git dir mtime');

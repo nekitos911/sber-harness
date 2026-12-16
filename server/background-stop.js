@@ -7,6 +7,14 @@ const exec = promisify(execFile);
 const demoFile = fileURLToPath(new URL('../scripts/mock-background.js', import.meta.url));
 const packageTest = 'node --test --test-concurrency=6 --test-force-exit --test-timeout=180000 "test/*.test.js"';
 
+// A single local batch file. Only a literal directory change may precede it.
+// The original command is compared to the OS command line, never executed.
+function batchLaunch(command) {
+  const body = command.trim().replace(/^cd\s+(?:\/d\s+)?(?:"[a-z]:[\\/][^"&|<>%!\r\n]*"|[a-z]:[\\/][^\s&|<>%!]+)\s*&&\s*/i, '');
+  if (/[&|;<>\x60$%^!*?]|(?:^|[\s"])[\\/]{2}|(?:^|\s)--test(?:\s|$)/u.test(body)) return false;
+  return /^(?:(?:cmd(?:\.exe)?\s+(?:\/d\s+)?(?:\/s\s+)?\/c|call)\s+)?(?:"[^"]+\.(?:cmd|bat)"|[^\s"]+\.(?:cmd|bat))(?:\s+(?:"[^"]*"|[^\s"]+))*$/iu.test(body);
+}
+
 // A stop capability names the reported child and, for a Windows test shell, its exact runner.
 // Never pass a PID to a tree killer or interpret the command as shell code.
 function nodeTest(command, cwd) {
@@ -131,6 +139,45 @@ if ($x.demo) {
   for ($i=0; $i -lt $argv.Count; $i++) { if ($argv[$i] -cne $x.test.args[$i]) { deny 'command' } }
 } else { checkShell $info }
 
+if ($x.batch) {
+  # Only an unbranched local command with the exact same pinned descendants
+  # at admission and stop. No service, GUI or persistent JVM daemon.
+  $chain = @($p)
+  $identity = "$stamp,$born"
+  while ($true) {
+    $current = $chain[-1]
+    if ($current.HasExited -or $current.MainWindowHandle -ne 0) { deny 'identity' }
+    $identity += ",$($current.Id),$($current.StartTime.ToUniversalTime().Ticks)"
+    $next = @(children $current)
+    if (!$next.Count) { break }
+    if ($next.Count -ne 1 -or $chain.Count -ge 6) { deny 'children' }
+    $child = $next[0]
+    if ($child.ExecutablePath -ne "$env:SystemRoot\System32\cmd.exe" -and
+        $child.ExecutablePath -ne $x.node -and
+        !($child.Name -ieq 'java.exe' -and $child.CommandLine -match '\b(?:classworlds\.launcher\.Launcher|MavenWrapperMain|GradleWrapperMain|GradleMain)\b')) { deny 'children' }
+    $chain += pin $child $current
+  }
+  if ($x.identity -and $identity -cne $x.identity) { deny 'identity' }
+  if ($x.stamp) {
+    for ($i=0; $i -lt $chain.Count; $i++) {
+      $current = $chain[$i]
+      $next = @(children $current)
+      if ($current.HasExited -or $next.Count -ne [int]($i+1 -lt $chain.Count) -or
+          ($next.Count -and $next[0].ProcessId -ne $chain[$i+1].Id)) { deny 'children' }
+    }
+    # Stop the wrapper first so it cannot schedule the next batch command.
+    foreach ($current in $chain) {
+      if ($current.HasExited) { if ($current.Id -eq $p.Id) { deny 'identity' }; continue }
+      if (@(children $current | Where-Object { $_.ProcessId -notin $chain.Id }).Count) { deny 'children' }
+      $current.Kill()
+      if (!$current.WaitForExit(3000)) { deny 'identity' }
+    }
+    foreach ($current in $chain) { if (children $current) { deny 'children' } }
+  }
+  [Console]::WriteLine($identity)
+  exit 0
+}
+
 $identity = "$stamp,$born,$($runner.Id),$($runner.StartTime.ToUniversalTime().Ticks)"
 if ($x.identity -and $x.identity -cne $identity) { deny 'identity' }
 $seen = ''
@@ -228,7 +275,7 @@ async function inspect(input, rejected) {
 }
 
 // The returned capability is kept only in the runtime. Never reconstruct it from saved chat data.
-export async function proveShellChild({ parent, shell, at, mock, cwd, rejected }) {
+export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBatch = false, rejected }) {
   const { pid, startedAt, command, id } = shell;
   if (!Number.isSafeInteger(pid) || pid <= 4 || pid > 0x7fffffff || [process.pid, process.ppid, parent?.pid].includes(pid) ||
       !Number.isSafeInteger(parent?.pid) || parent.pid <= 4 || parent.exitCode !== null || parent.signalCode !== null ||
@@ -241,6 +288,7 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, rejected }
   } else if (process.platform === 'win32') {
     const test = nodeTest(command, cwd);
     if (test) Object.assign(input, { test, node: process.execPath });
+    else if (approvedBatch && batchLaunch(command)) Object.assign(input, { batch: true, node: process.execPath });
     else if (/(?:^|\s)--test(?:\s|$)|[&|;<>]|(?:^|\s)(?:ssh|wsl|winrs|Invoke-Command|Enter-PSSession)(?:\.exe)?(?:\s|$)/i.test(command)) {
       rejected?.(reasons.command);
       return null;
@@ -250,7 +298,7 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, rejected }
   if (!receipt || parent.exitCode !== null || parent.signalCode !== null) return null;
   const fields = receipt.split(',');
   const [stamp, born] = fields;
-  const identity = fields.slice(0, 4).join(',');
+  const identity = input.batch ? receipt : fields.slice(0, 4).join(',');
   const workers = {};
   for (let i = 4; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
   return { pid, pidStartedAt: Number(born), stop: async () => await inspect({ ...input, stamp, identity, workers }) === identity };

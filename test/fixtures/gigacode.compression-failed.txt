@@ -1,0 +1,1 @@
+Internal error: Context is too large to send safely after automatic compression. Estimated prompt tokens: [скрыто]; hard limit: 239144; compression status: COMPRESSION_FAILED_API_ERROR. Start a new session or reduce the resumed history before continuing.

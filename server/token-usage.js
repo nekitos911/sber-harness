@@ -3,35 +3,92 @@ function localDay(date) {
 }
 
 const tokens = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+const hasCache = (input, read) => input > 0 && Number.isSafeInteger(read) && read >= 0 && read <= input;
+
+function cacheFields(day, input, read) {
+  return hasCache(input, read) ? {
+    cacheInput: (day?.cacheInput ?? 0) + input,
+    cacheRead: (day?.cacheRead ?? 0) + read,
+  } : {};
+}
 
 // Usage on streaming chunks is a snapshot of one model step. A tool result
 // separates two requests to the model. Parallel tools do not create extra
 // requests, and a provider's final turn total takes priority over all steps.
 export function turnTokenUsage() {
   const steps = [];
+  const previous = [];
+  let completed = { tokensIn: 0, tokensOut: 0 };
   let boundary = false;
+  let fallback;
+  const sample = (event, at) => {
+    const tokensIn = tokens(event.input), tokensOut = tokens(event.output);
+    return tokensIn || tokensOut ? { tokensIn, tokensOut, at,
+      ...(hasCache(tokensIn, event.cacheRead) && { cacheRead: event.cacheRead }) } : null;
+  };
+  const finalSample = final => sample({ input: final?.inputTokens, output: final?.outputTokens, cacheRead: final?.cacheRead },
+    steps.at(-1)?.at ?? fallback?.at ?? Date.now());
+  const observed = () => steps.length || !fallback ? steps : [fallback];
   return {
+    // Compression and the continuation have separate session/prompt totals.
+    // The final receipt of one cannot replace another prompt's measured work.
+    nextPrompt(final) {
+      const confirmed = finalSample(final);
+      if (confirmed) previous.push(confirmed);
+      else for (const step of observed()) previous.push(step);
+      steps.length = 0;
+      fallback = undefined;
+      boundary = false;
+      completed = { tokensIn: 0, tokensOut: 0 };
+      for (const step of previous) record(completed, step.tokensIn, step.tokensOut, step.at, false, step.cacheRead);
+    },
     get reported() { return steps.length > 0; },
+    // Non-message telemetry is only a fallback for providers without step receipts.
+    observeFallback(event, now = Date.now()) {
+      if (steps.length || !event) return false;
+      const next = sample(event, now);
+      if (!next) return false;
+      fallback = next;
+      return true;
+    },
+    // A view of this turn only. Never mutate a previous frame or book the
+    // latest (replaceable) step into the session's persistent counters.
+    get liveDays() {
+      const step = steps.at(-1) ?? fallback;
+      if (!step) return completed.tokenDays;
+      const day = localDay(new Date(step.at));
+      const prior = completed.tokenDays?.[day];
+      return { ...completed.tokenDays, [day]: {
+        ...prior, input: (prior?.input ?? 0) + step.tokensIn, output: (prior?.output ?? 0) + step.tokensOut,
+        ...cacheFields(prior, step.tokensIn, step.cacheRead),
+      } };
+    },
     observe(event, now = Date.now()) {
       if (event.type === 'tool_result') boundary = true;
       if (event.type !== 'usage') return;
-      const input = tokens(event.input), output = tokens(event.output);
-      if (!input && !output) return;
-      const sample = { tokensIn: input, tokensOut: output, at: now };
-      if (boundary || !steps.length) steps.push(sample);
-      else steps[steps.length - 1] = sample;
+      const next = sample(event, now);
+      if (!next) return;
+      const last = steps.at(-1);
+      if (boundary && last) record(completed, last.tokensIn, last.tokensOut, last.at, false, last.cacheRead);
+      if (boundary || !last) steps.push(next);
+      else steps[steps.length - 1] = next;
       boundary = false;
     },
     total(final, partial = false) {
-      const input = tokens(final?.inputTokens), output = tokens(final?.outputTokens);
-      if (input || output) return { tokensIn: input, tokensOut: output };
+      const confirmed = finalSample(final);
+      if (confirmed && !previous.length) {
+        const { at, ...usage } = confirmed;
+        return usage;
+      }
       const sum = { tokensIn: 0, tokensOut: 0 };
-      for (const step of steps) {
+      const current = confirmed ? [confirmed] : observed();
+      const receipts = previous.length ? previous.concat(current) : current;
+      for (const step of receipts) {
         sum.tokensIn += step.tokensIn;
         sum.tokensOut += step.tokensOut;
       }
-      if (steps.length) sum.tokenSteps = steps;
-      if (partial || !steps.length) sum.partialUsage = true;
+      if (receipts.length) sum.tokenSteps = receipts;
+      if (partial || !current.length) sum.partialUsage = true;
       return sum;
     },
   };
@@ -41,17 +98,21 @@ export function turnTokenUsage() {
 // steps that finished before midnight in a still-running turn.
 export function addTokenUsage(session, event, now = Date.now()) {
   if (event.tokenSteps?.length) {
-    for (const step of event.tokenSteps) record(session, tokens(step.tokensIn), tokens(step.tokensOut), step.at);
+    for (const step of event.tokenSteps) record(session, tokens(step.tokensIn), tokens(step.tokensOut), step.at, false, step.cacheRead);
     if (event.partialUsage) record(session, 0, 0, now, true);
     return;
   }
-  record(session, tokens(event.tokensIn), tokens(event.tokensOut), now, event.partialUsage);
+  record(session, tokens(event.tokensIn), tokens(event.tokensOut), now, event.partialUsage, event.cacheRead);
 }
 
-function record(session, input, output, now, partial) {
+function record(session, input, output, now, partial, cacheRead) {
   if (!input && !output && !partial) return;
   session.tokensIn += input;
   session.tokensOut += output;
+  if (hasCache(input, cacheRead)) {
+    session.tokensCacheInput = (session.tokensCacheInput ?? 0) + input;
+    session.tokensCacheRead = (session.tokensCacheRead ?? 0) + cacheRead;
+  }
   session.tokenTrackingSince ??= now;
   const date = new Date(now);
   const day = localDay(date);
@@ -62,10 +123,8 @@ function record(session, input, output, now, partial) {
     for (const key of Object.keys(days)) if (key < oldest) delete days[key];
     days[day] = { input: 0, output: 0 };
   }
-  days[day].input += input;
-  days[day].output += output;
-  if (partial) {
-    session.tokenUsagePartial = true;
-    days[day].partial = true;
-  }
+  const prev = days[day];
+  days[day] = { ...prev, input: prev.input + input, output: prev.output + output,
+    ...cacheFields(prev, input, cacheRead), ...(partial && { partial: true }) };
+  if (partial) session.tokenUsagePartial = true;
 }

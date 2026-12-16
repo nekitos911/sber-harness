@@ -1,8 +1,8 @@
-import { externalWorktree, worktreeCaption, worktreeHead } from '../lib/workContext'
+import { externalWorktree, worktreeBase, worktreeCaption, worktreeGroups, worktreeHead } from '../lib/workContext'
 import { useGitOnReturn } from '../lib/git'
 import { hiddenProjectIds } from '../lib/sidebarPrefs'
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowUp, CornerLeftUp, Bot, Check, CircleHelp, ChevronDown, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pencil, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, MessageCircle, MessageSquarePlus, Moon, Play, Plus, Search, Settings, SquareKanban, SquareTerminal, Sun } from 'lucide-react'
+import { ArrowUp, CornerLeftUp, Bot, Check, CircleHelp, ChevronDown, ClipboardCopy, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pencil, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, MessageCircle, MessageSquarePlus, Moon, Play, Plus, Search, Settings, SquareKanban, SquareTerminal, Sun, X } from 'lucide-react'
 import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, openWorktreeOverview, setState, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
 import { archiveSession, renameSession, sessionMenu, unseenDone, unseenReply } from '../lib/sessionActions'
 import { loadWorktrees, loadWorktreesOf } from '../ws'
@@ -26,7 +26,7 @@ import { setProjectName, setSbPrefs, useSbPrefs, WorkspaceParams } from './Works
 import { Skeleton, StatusIcon, SubStateIcon, statusText } from './bits'
 import { Button, isMenuKey, Menu, Popover } from './ui'
 import { ProjectIcon, ProjectNameDialog } from './ProjectIdentity'
-import { ideEnabled, isUnread, projectMenu, worktreeMenu } from './WorktreeMenu'
+import { copy, ideEnabled, isUnread, projectMenu, worktreeMenu } from './WorktreeMenu'
 import { useNow } from '../lib/useNow'
 import { useRail } from '../lib/useMedia'
 import { doneForReview, listedChat, pendingCount, unreadCount } from '../lib/pending'
@@ -45,13 +45,15 @@ const activate = (fn: () => void) => (e: KeyboardEvent) => {
 
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces)
-  const sessions = useThrottledStore((s) => s.sessions, 500) // twice a second is enough for a list; not every streamed event
+  const allSessions = useThrottledStore((s) => s.sessions, 500)
+  const sessions = useMemo(() => allSessions.filter(s => !s.sidebarHidden || s.pinnedAt || activeChat(s) || s.openQuestionCount), [allSessions])
   const pending = useStore((s) => pendingCount(s.sessions, s.tasks, s.notifications, s.closedEscalations)) // «Ждёт меня»
   const unread = useStore((s) => unreadCount(s.notifications, s.sessions))
   const now = useNow()
   const scheme = useStore((s) => s.scheme)
   const width = useStore((s) => s.sidebarWidth)
   const expanded = useStore(s => s.sidebar)
+  const searchInput = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState(() => loadDraft<string>('sb:query') ?? '')
   useEffect(() => saveDraft('sb:query', query || null), [query])
   const search = query.trim().toLowerCase()
@@ -76,6 +78,10 @@ export function Sidebar() {
   const leaving = useLeaving(sessions)
   const savedPrefs = useSbPrefs()
   const [revealedFor, setRevealedFor] = useState<typeof savedPrefs | null>(null)
+  function updateSearch(value: string) {
+    setRevealedFor(null)
+    setQuery(value)
+  }
   const sbp = useMemo(() => revealedFor === savedPrefs
     ? { ...savedPrefs, showCli: true, chatsMaxAgeDays: 0, runningOnly: false } : savedPrefs, [revealedFor, savedPrefs])
   const placeNames = useMemo(() => {
@@ -200,7 +206,7 @@ export function Sidebar() {
     <nav className="sidebar" aria-label="Навигация">
       <div className="sb-search">
         <Search aria-hidden />
-        <input className="input" type="search" placeholder="Поиск" aria-label="Поиск по сессиям и проектам" value={query} onChange={(e) => { setRevealedFor(null); setQuery(e.target.value) }} />
+        <input ref={searchInput} className="input" type="search" placeholder="Поиск" aria-label="Поиск по сессиям и проектам" value={query} onChange={(e) => updateSearch(e.target.value)} />
         <WorkspaceParams projects={projects} historyRevealed={revealedFor === savedPrefs} />
       </div>
 
@@ -234,8 +240,13 @@ export function Sidebar() {
         {sbp.teamView ? <TeamTree tree={tree} /> : <>
         {rootWs && prefs.folders && searchHit(rootWs) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
         <div className="tree-row sb-head">
-          <SectionToggle label="Проекты" icon={<Layers />} count={shownProjects.length}
+          <SectionToggle label="Проекты" icon={filtering ? <Search /> : <Layers />} count={filtering ? undefined : shownProjects.length}
             open={showProjects} controls="sidebar-projects" disabled={filtering} toggle={projectList.toggle} />
+          {filtering && <button type="button" className="sb-search-count num" aria-label="Очистить поиск по сессиям и проектам"
+            aria-description={`Найдено проектов ${shownProjects.length} из ${listed.length}`} data-tip={`Очистить поиск «${query.trim()}»`}
+            onClick={() => { updateSearch(''); searchInput.current?.focus() }}>
+            {shownProjects.length} из {listed.length}<X aria-hidden />
+          </button>}
           <div className="sb-project-tools">
             {projects.some(w => w.isGit) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Рабочие деревья" data-tip="Рабочие деревья · поиск и очистка"
               onClick={() => openDialog({ kind: 'wt-cleanup' })}><FolderTree aria-hidden /></button>}
@@ -503,14 +514,14 @@ function useReviewIds(sessions: Session[]): Map<string, 'result' | 'issue'> {
 
 /** «Закреплённые»: the chats the person pinned (chat menu → «Закрепить вверху»), in the order they were pinned. */
 function SectionToggle({ label, icon, count, open, controls, toggle, disabled, anchor, current, tip, onKeyDown }: {
-  label: string; icon: ReactNode; count: number; open: boolean; controls?: string; toggle: () => void; current?: boolean
+  label: string; icon: ReactNode; count?: number; open: boolean; controls?: string; toggle: () => void; current?: boolean
   disabled?: boolean; anchor?: React.Ref<HTMLButtonElement>; tip?: string; onKeyDown?: (e: KeyboardEvent<HTMLButtonElement>) => void
 }) {
   return <button type="button" ref={anchor} className={'sb-section-toggle' + (anchor ? ' project-target' : '')}
     aria-expanded={controls ? open : undefined} aria-controls={controls} aria-current={current ? 'location' : undefined}
     disabled={disabled} data-tip={tip} onKeyDown={onKeyDown} onClick={toggle}>
-    <ChevronRight className="sb-section-chevron" aria-hidden /><span className="sb-section-icon" aria-hidden>{icon}</span>
-    <span className="ellipsis">{label}</span><span className="num muted">{count}</span>
+    {!disabled && <ChevronRight className="sb-section-chevron" aria-hidden />}<span className="sb-section-icon" aria-hidden>{icon}</span>
+    <span className="ellipsis">{label}</span>{count !== undefined && <span className="num muted">{count}</span>}
   </button>
 }
 
@@ -585,7 +596,8 @@ function SidebarDisclosure({ id, label, count, level, defaultOpen = false, curre
   return (
     <div className="tree-group sb-disclosure" data-current={current && !open || undefined}>
       <button type="button" className="tree-row tree-more sb-disclosure-trigger" style={depth(level)}
-        aria-expanded={open} aria-controls={region} aria-description={current && !open ? 'Содержит открытый чат' : undefined} onClick={toggle}>
+        aria-expanded={open} aria-controls={region} aria-description={current && !open ? 'Содержит открытый чат' : undefined}
+        data-tip={label} data-tip-trunc onClick={toggle}>
         {open ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
         <span className="label">{label} <span className="sb-disclosure-count num">({count})</span></span>
       </button>
@@ -846,6 +858,8 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
   const [linkedLimit, setLinkedLimit] = useState(10)
   const shownLinked = linked.filter((r, i) => filtering || i < linkedLimit || r.active || r.wt.meta?.lastError || r.here.some(c => c.waitingFor || c.openQuestionCount))
   const hiddenLinked = linked.length - shownLinked.length
+  const byBase = worktreeGroups(linked)
+  const shown = new Set(shownLinked)
   const worktreeNode = (r: WtRow) => <WorktreeNode key={r.wt.path} ws={ws} wt={r.wt} sessions={r.here} terminals={r.terms}
     dup={r.dup} kids={tree.kids} active={r.active} states={r.states} />
   const limit = filtering ? Math.max(chatLimit, CHAT_PAGE) : chatLimit
@@ -947,13 +961,21 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
               : (
                 <>
                   {visible.filter(r => r.wt.main).map(worktreeNode)}
-                  {linked.length <= 2 ? linked.map(worktreeNode) : <SidebarDisclosure id={`sb:linked:${ws.id}`} label="Дочерние деревья" count={linked.length} level={1} defaultOpen current={linked.some(r => r.active)} target={linked.some(r => r.active) ? activeTab : null}>
-                    {shownLinked.map(worktreeNode)}
+                  {linked.length <= 2 && !byBase.some(g => g.base) ? linked.map(worktreeNode) : <div className="sb-linked">
+                    {byBase.map(group => {
+                      const rows = group.rows.filter(r => shown.has(r))
+                      if (!rows.length) return null
+                      const active = rows.some(r => r.active)
+                      return <SidebarDisclosure key={group.base} id={`sb:linked:${ws.id}:${group.base}`} label={group.label}
+                        count={group.rows.length} level={1} defaultOpen current={active} target={active ? activeTab : null}>
+                        {rows.map(worktreeNode)}
+                      </SidebarDisclosure>
+                    })}
                     {hiddenLinked > 0 && <button type="button" className="tree-row tree-more" style={depth(2)}
                       onClick={() => setLinkedLimit(n => n + 10)}><Ellipsis />Показать ещё {Math.min(10, hiddenLinked)} из {hiddenLinked}</button>}
                     {!filtering && linkedLimit > 10 && <button type="button" className="tree-row tree-more" style={depth(2)}
                       onClick={() => setLinkedLimit(10)}>Свернуть список деревьев</button>}
-                  </SidebarDisclosure>}
+                  </div>}
                   {(!filtering || projectMatch) && <HiddenTreesToggle rows={allRows} prefs={prefs} open={moreChoice} toggle={() => setMore(!moreChoice)} />}
                 </>
               )}
@@ -1008,7 +1030,9 @@ function WorktreeRow({ ws, wt, sessions, terminals, dup, kids, active, states, p
 }) {
   const involved = useContext(SelectedPlaces).copies.has(wtKey(wt.path))
   const head = worktreeHead(wt)
-  const placeTip = [involved && 'В открытой работе', head, wt.branch, wt.path].filter(Boolean).join('\n')
+  const source = worktreeBase(wt)
+  const placeTip = [involved && 'В открытой работе', head, wt.branch,
+    source?.created && 'Создано от ' + source.name, wt.comparisonBase && 'База сравнения · ' + wt.comparisonBase, wt.path].filter(Boolean).join('\n')
   const changed = useStore((s) => s.git[wtKey(wt.path)]?.status?.files.filter((f) => !f.service).length ?? wt.dirty ?? 0)
   const task = useStore((s) => taskAtWorktree(s.tasks, wt))
   const [menu, setMenu] = useState(false)
@@ -1245,6 +1269,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const items = !menu ? [] : sessionMenu(s, () => setEditing(true)).map((it) =>
     // «В архив» from the sidebar: the row slides out first, then goes.
     it.label === 'В архив' ? { ...it, onSelect: () => { setLeaving(true); window.setTimeout(() => void archiveSession(s).then((ok) => { if (!ok) setLeaving(false) }), 160) } } : it)
+  if (menu && s.kind === 'chat' && !s.virtual) items.unshift({ label: 'Копировать ID чата', icon: <ClipboardCopy />, onSelect: () => copy(s.id, 'ID чата') })
   if (menu && from) items.push({ label: 'Перейти к родительскому чату', icon: <CornerLeftUp />, onSelect: () => openSession(from.id) })
   const current = useStore((st) => activeTabOfView(st) === `s:${s.id}`)
   useLayoutEffect(() => {
@@ -1321,7 +1346,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
           <ChevronDown />
         </button>
       ) : level > 0 && <span className="caret-space" aria-hidden />}
-      {teamIssue ? <TriangleAlert className="st team-issue" role="img" aria-label={teamIssue} data-tip={teamIssue} />
+      {teamIssue && v === 'idle' ? <TriangleAlert className="st team-issue" role="img" aria-label={teamIssue} data-tip={teamIssue} />
         : <StatusIcon session={s} kidsWorking={kidsWorking} tip={details} />}
       {editing ? (
         <input className="input tree-rename" autoFocus defaultValue={s.title} aria-label="Название чата"

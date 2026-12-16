@@ -12,6 +12,7 @@ import type { Session } from '../../types'
 import { Button, Popover } from '../ui'
 import { ContextAnalysis } from './ContextAnalysis'
 import { compactionSummary } from './contextCompaction'
+import { CompressionActivity } from './ContextDivider'
 import { lastCompression } from './contextRingUsage'
 import '../model-context.css'
 
@@ -90,8 +91,9 @@ export function ContextRing({ session, running }: { session: Session; running: b
   const usage = compressed ? `После сжатия ≈${number.format(compressed.after)} токенов`
     : gaugeUsed == null ? (compressedThrough != null ? 'Сжатие завершено' : 'Нет данных о расходе')
     : `${number.format(gaugeUsed)}${limitLabel ? ' из ' + limitLabel : ''} токенов`
-  const hint = ['Контекст', estimated && 'оценка', pctLabel, usage, pctLabel && basis, remaining,
-    window?.stale && 'Размер окна устарел'].filter(Boolean).join(' · ')
+  const limitNote = window?.stale ? 'Размер окна устарел' : share == null && !fullLimit ? 'Размер окна неизвестен' : null
+  const hint = ['Контекст', estimated && 'оценка', pctLabel, usage, pctLabel && basis, remaining, limitNote].filter(Boolean).join(' · ')
+  const loadText = modelId ? modelLoad(model, Math.max(now, Date.now())).text : undefined
   const turn = { input: ctx?.lastTurn?.input ?? ctx?.input, output: ctx?.lastTurn?.output ?? ctx?.output, cached: ctx?.lastTurn?.cacheRead ?? ctx?.cached }
   const summary = <>
     <div className="ctx-head">
@@ -109,7 +111,8 @@ export function ContextRing({ session, running }: { session: Session; running: b
       {limitLabel && <small className="muted">{basis}{(compressed || pct == null) && ' · ' + limitLabel}</small>}
     </div>}
     {remaining && <small className="muted num">{remaining} токенов</small>}
-    {window?.stale && <small className="ctx-stale">Размер номинального окна устарел</small>}
+    {limitNote && <small className={window?.stale ? 'ctx-stale' : 'muted'}>{limitNote}</small>}
+    {loadText && <small className="muted">{loadText}</small>}
     {session.context && !ctx && <small className="muted">Расход другой модели или профиля не учитывается.</small>}
   </>
   return (
@@ -117,6 +120,7 @@ export function ContextRing({ session, running }: { session: Session; running: b
       <div className="ctx-anchor" onMouseEnter={() => setPreview(!open)} onMouseLeave={() => setPreview(false)}
         onFocus={() => setPreview(!open)} onBlur={() => setPreview(false)} onKeyDown={e => { if (e.key === 'Escape') setPreview(false) }}>
       <button ref={btn} type="button" className="ctx-ring" data-level={level} data-compressed={!!compressed || undefined} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
+        aria-description={loadText}
         onClick={() => { setPreview(false); setOpen(!open) }}>
         <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden>
           <circle cx="9" cy="9" r={R} className="ctx-track" />
@@ -124,13 +128,13 @@ export function ContextRing({ session, running }: { session: Session; running: b
         </svg>
       </button>
       {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}
-        {pct == null && <small>{window ? `Окно ${shownWindow}` : 'Размер окна неизвестен'}</small>}
+        {pct == null && !limitNote && shownWindow && <small>Окно {shownWindow}</small>}
       </div>}
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}
         {compressedThrough != null && !compressed && <small role="status">Сжатие завершено</small>}
-        {compression?.state === 'running' && <small role="status">Идёт сжатие контекста…</small>}
+        {compression?.state === 'running' && <small role="status"><CompressionActivity session={session} /></small>}
         {compression?.state === 'stopped' && <small role="status">Сжатие остановлено.</small>}
         {compression?.state === 'failed' && <small role="status">Не удалось сжать контекст.</small>}
         <details className="ctx-info">
@@ -147,7 +151,6 @@ export function ContextRing({ session, running }: { session: Session; running: b
             )}
             {session.cliModel && session.model && session.model !== session.cliModel && <><dt>Запрошена</dt><dd>{session.model}</dd></>}
           </dl>
-          {open && modelId && <small className="muted">{modelLoad(model, Math.max(now, Date.now())).text}</small>}
         </details>
         {open && !session.virtual && <ContextAnalysis key={[session.id, modelId, session.turnCount, session.compression?.state].join('/')}
           sessionId={session.id} model={modelId} liveUsed={used} liveAt={ctx?.at} running={waiting} blocked={blocked}

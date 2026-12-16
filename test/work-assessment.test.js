@@ -56,6 +56,159 @@ test('assessment keeps explicit modes and never adds authority for worker, revie
   }
 });
 
+test('a direct request to split reports among agents is independent of permission to change source code', () => {
+  const prompt = 'Возьми задачи по сервисам.\nЛучше раскидать работу на своих агентов, чтобы они параллельно делали.\nКод править не надо.';
+  for (const text of [prompt, 'Подготовь отчёты. Распредели задачи между исполнителями.', 'Split the work between agents. Do not edit code.']) {
+    assert.equal(executionChoice(text, {}).executionMode, 'team', text);
+  }
+  for (const preference of ['solo', 'plan']) assert.equal(executionChoice(prompt, { preference }).executionMode, preference);
+  for (const text of ['Не распределяй задачи между агентами', 'Объясни, как распределить задачи между агентами?',
+    '> Распредели работу между агентами', 'Изучи фразу «распредели задачи между агентами»', 'Добавь строку «Запусти агентов параллельно»',
+    'Распредели по агентам. Нет, лучше без агентов.', 'Проверь параллельную обработку задач в приложении']) {
+    assert.equal(executionChoice(text, {}).executionMode, 'solo', text);
+  }
+});
+
+test('adaptive routing recognises direct delegation and independent batches without naming a provider', () => {
+  for (const text of [
+    'Заведи сабагентов и раздай им работу.', 'Используй субагентов для проверки.',
+    'Разнеси задачи по агентам. Код не менять.', 'Запусти по агенту на каждый проект.',
+    'Use sub-agents to check the sources.', 'Подключи исполнителя для каждого сервиса.',
+    'Проверь 8 сервисов и сохрани отдельный отчёт по каждому. Не меняй исходники.',
+    'Для каждого проекта проверь сборку и дай отчёт.', 'Провалидируй все контракты по отдельности.',
+    'Check each repository and save a report for each.',
+  ]) {
+    assert.equal(executionChoice(text, {}).executionMode, 'team', text);
+    assert.equal(executionChoice(text, { preference: 'solo' }).executionMode, 'solo', text);
+    assert.equal(executionChoice(text, { approvalMode: 'plan' }).executionMode, 'plan', text);
+  }
+  for (const text of [
+    'Не используй сабагентов. Проверь 8 сервисов и дай отчёт по каждому.',
+    'Расскажи как завести сабагентов.', 'Добавь строку «Запусти по агенту на каждый проект».',
+    'Исправь сборку одного сервиса', 'Проверь, как работает кнопка «для каждого проекта».',
+    'Что значит проверить каждый проект?', '> Проверь каждый проект и пришли отчёты',
+    'Проверь все поля формы', 'Проверь все тесты в одном проекте', 'Используй агента по имени Саша для одной правки.',
+  ]) assert.equal(executionChoice(text, {}).executionMode, 'solo', text);
+});
+
+test('adaptive mode delegates a batch and one large feature with independent deliverables without needing agent vocabulary', () => {
+  for (const prompt of [
+    'Выполни одинаковую задачу во всех сервисах и собери общий отчёт.',
+    'Обнови схемы во всех проектах команды.',
+    'Для всех репозиториев подготовь версии и список правок.',
+    'Сделай пачку одинаковых задач по сервисам alpha, beta, gamma.',
+    'Переведи на новый контракт все сервисы каталога.',
+    'Реализуй одну большую задачу. Добавь серверную часть, интерфейс и миграцию данных. Проверь результат.',
+    'Сделай импорт.\n1. Добавь API загрузки.\n2. Реализуй экран статусов.\n3. Проверь интеграцию.',
+    'Update dependencies across all repositories.',
+    'Implement an import feature with a backend and a frontend.',
+  ]) {
+    assert.equal(executionChoice(prompt, {}).executionMode, 'team', prompt);
+    assert.equal(executionChoice(prompt, { preference: 'solo' }).executionMode, 'solo', prompt);
+    assert.equal(executionChoice(prompt, { approvalMode: 'plan' }).executionMode, 'plan', prompt);
+  }
+  for (const prompt of [
+    'Как обновить настройки во всех сервисах?',
+    'Сделай текст «Обнови схемы во всех проектах».',
+    'Исправь в одном проекте форму отправки всех файлов.',
+    'Реализуй одну большую задачу в одном файле.',
+    'Сделай импорт. Добавь API и экран статусов. Без агентов.',
+    'Обнови все сервисы. Сделай сам в одном чате.',
+    'Объясни, как связаны API и интерфейс.',
+    'Реализуй метод API и добавь к нему тесты.',
+    'Добавь интерфейс для API.',
+    'Сделай экран ошибок API и его тесты.',
+    'Реализуй API для вывода данных на экран.',
+    'Сделай вывод в текущем чате без команды. Обнови все сервисы.',
+    'Обнови все сервисы одним агентом.',
+    'Доработай один модуль без запуска агентов.',
+    'Не обновляй все сервисы. Проверь локальный файл.',
+    'Проверь, что новые логи видны во всех сервисах?',
+    'Собери результаты в сервисах из списка #project-batch',
+    'Исправь показ значка batch у проектов',
+    'Приведи пример: реализуй API и интерфейс.',
+  ]) assert.equal(executionChoice(prompt, {}).executionMode, 'solo', prompt);
+});
+
+test('a follow-up batch turns a shared-folder solo assessment into a team without a second chat', async t => {
+  const x = await setup(t);
+  const id = await x.prior('Подготовь таблицу отчёта.', { path: x.root });
+  const url = '/api/sessions/' + id;
+  const before = await x.session(id);
+  assert.equal(before.workRoute.executionMode, 'solo');
+  const sent = await x.h.api('POST', url + '/messages', {
+    text: 'Проверь 8 сервисов и сохрани отчёт по каждому.', clientMessageId: 'batch-request-next' });
+  assert.equal(sent.status, 200);
+  const s = await waitFor(async () => { const s = await x.session(id); return s.turnCount > 1 && s; });
+  assert.equal(s.workRoute.id, before.workRoute.id);
+  assert.equal(s.workRoute.executionMode, 'team');
+  assert.equal(s.workRoute.assessmentPending, false);
+});
+
+test('a later restriction on doing the work solo does not cancel team selection', () => {
+  const request = 'Распредели оставшуюся работу между своими агентами параллельно через Harness. ';
+  for (const tail of ['Не выполняй последовательно всю работу за исполнителей.',
+    'Агенты не должны менять код.', 'Не жди всех агентов, продолжай независимую работу.']) {
+    assert.equal(executionChoice(request + tail, { mayAssess: false }).executionMode, 'team');
+  }
+  for (const tail of ['Нет, лучше без агентов.', 'Не запускай агентов.', 'Do not use workers.']) {
+    assert.equal(executionChoice(request + tail, {}).executionMode, 'solo');
+  }
+});
+
+test('a stopped shared-folder chat picks up an explicit request to delegate without a prior assessment', async t => {
+  const x = await setup(t);
+  const id = await x.open('Подготовь отчёты по сервисам\n#hang 15000', { path: x.root });
+  const url = '/api/sessions/' + id;
+  await waitFor(async () => (await x.session(id)).pid);
+  assert.equal((await x.h.api('POST', url + '/stop')).status, 200);
+  await waitFor(async () => {
+    const s = await x.session(id);
+    return s.status === 'stopped' && !s.pid && !s.turnClosing;
+  });
+  const original = (await x.session(id)).workRoute;
+  assert.equal(original.executionMode, 'solo');
+  const sent = await x.h.api('POST', url + '/messages', {
+    text: 'Продолжи исходное поручение. Распредели оставшуюся работу между своими агентами параллельно через Harness. Код не меняй.\n#hang 12000',
+    clientMessageId: 'stopped-delegation', manualSend: true,
+  });
+  assert.equal(sent.status, 200, sent.body.error);
+  const live = await x.agent(id);
+  const route = (await x.session(id)).workRoute;
+  assert.equal(route.id, original.id);
+  assert.equal(route.executionMode, 'team');
+  assert.equal(route.assessmentPending, false);
+  assert.deepEqual(route.workspaceIds, original.workspaceIds);
+  const run = (await x.h.api('GET', '/api/work-runs/' + route.id)).body;
+  assert.equal(run.executionMode, 'team');
+  assert.equal(run.plan, null);
+  assert.equal((await live.call('inspect_context', { include_work: true })).body.workAssessment.next, 'submit_plan');
+});
+
+test('shared-folder assessment survives a question and returns work even if project checks were also requested', async t => {
+  const x = await setup(t);
+  const id = await x.open('Подготовь отчёты по сервисам\n#question Куда сохранить?', { path: x.root });
+  const q = await waitFor(async () => (await x.messages(id)).find(m => m.kind === 'question'));
+  const original = (await x.messages(id)).find(m => m.kind === 'user' && !m.answerTo);
+  const response = await x.answer(id, q.id, 'В отдельную папку #hang 12000');
+  assert.equal(response.status, 200);
+  await waitFor(async () => (await x.session(id)).turnCount === 2);
+  const { call, sourceMessageId } = await x.agent(id);
+  assert.equal(sourceMessageId, original.id);
+  const inspected = await call('inspect_context', { include_work: true, include_checks: true, include_git: true });
+  assert.equal(inspected.status, 200, JSON.stringify(inspected.body));
+  assert.equal(inspected.body.workAssessment.sourceMessageId, original.id);
+  assert.equal(inspected.body.git, undefined);
+  assert.equal(inspected.body.checks, undefined);
+  assert.deepEqual(inspected.body.unavailable, ['git', 'checks']);
+  const args = { action: 'new', finding: 'independent_parts' };
+  assert.equal((await call('assess_work', { ...args, source_message_id: q.id })).status, 409);
+  const accepted = await call('assess_work', args);
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.executionMode, 'team');
+  assert.deepEqual(await call('assess_work', { ...args, source_message_id: original.id }), accepted);
+});
+
 test('inspect_context combines the current request with Git and project checks without changing scope', async t => {
   const x = await setup(t);
   const id = await x.open('Коммит и пуш #hang 30000');

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { commandDirs, launchers } from './launchers.js';
+import { createHash } from 'node:crypto';
+import { commandDirs, launchers, SKILL_PROMPT_BYTES } from './launchers.js';
 
 const stages = {
   explore: 'explore',
@@ -192,12 +193,12 @@ function skillHeader(location, relative, selected) {
     if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) return {};
     const front = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text)?.[1];
     if (front === undefined) return null;
-    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role', 'purpose']);
+    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role', 'purpose', 'disable-model-invocation']);
     const metadata = {};
     let folded = false;
     for (const line of front.split(/\r?\n/)) {
       if (folded && /^\s+\S/.test(line)) { metadata.description += ' ' + line.trim(); continue; }
-      const field = /^(\w+)[ \t]*:[ \t]*(.*)$/.exec(line);
+      const field = /^([\w-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
       folded = false;
       if (!field || !allowed.has(field[1])) continue;
       const [, key, raw] = field;
@@ -214,13 +215,23 @@ function skillHeader(location, relative, selected) {
 /** Reuse the OpenSpec resolver's roots, precedence and file identity checks. Read only bounded local metadata. */
 export function taskSkillCatalog(options, { refresh = false } = {}) {
   const disabledSkills = options.disabledSkills ?? options.agentCfg?.disabledSkills;
+  const packs = Array.isArray(options.agentCfg?.localSkillPacks) ? options.agentCfg.localSkillPacks : [];
   const key = JSON.stringify([options.cwd, options.agentCfg?.skillsDir, options.projectDirs, options.homeDir, disabledSkills,
-    options.composer && options.agentCfg?.launcher]);
+    options.composer && options.agentCfg?.launcher, packs]);
   const cached = taskCatalogCache.get(key);
   if (!refresh && cached?.until > Date.now()) return cached.items;
   const items = new Map();
   const ambiguous = new Set();
   const locations = resourceGroups(options).flatMap((group) => group.skills).filter(Boolean);
+  // Only explicitly selected user extensions contribute Markdown. Never
+  // load their commands, hooks, scripts or MCP definitions here.
+  const home = packs.length && realDir(options.homeDir ?? os.homedir());
+  if (home) for (const pack of new Set(packs)) {
+    if (typeof pack !== 'string' || !safeSkillDir.test(pack)) continue;
+    const dir = path.join(home, cliHome, 'extensions', pack, 'skills');
+    const location = source(dir, home);
+    if (location && !path.relative(dir, location.root)) locations.push(location);
+  }
   for (const location of locations) {
     const roots = [''];
     let remaining = 1024;
@@ -236,7 +247,9 @@ export function taskSkillCatalog(options, { refresh = false } = {}) {
         const relative = path.join(prefix, entry.name, 'SKILL.md');
         const selected = candidate(location, relative);
         if (!selected) {
-          if (options.composer && !prefix && roots.length < 65) roots.push(entry.name);
+          // A plugin namespace shown by the composer must also be resolvable
+          // through the agent's catalogue. Never descend past this one level.
+          if (!prefix && roots.length < 65) roots.push(entry.name);
           continue;
         }
         if (selected.size > BigInt(MAX_BYTES)) continue;
@@ -263,6 +276,69 @@ export function skillDisabledReason(resource, metadata, disabled) {
   if (disabled?.some(name => typeof name === 'string' && (name === resource.name || name === metadata?.name))) return 'Выключен в профиле CLI';
   if (metadata?.disabled?.toLowerCase() === 'true' || metadata?.enabled?.toLowerCase() === 'false') return 'Выключен в SKILL.md';
   return null;
+}
+
+// Read an exact profile choice from the user's directories only. A project
+// cannot shadow it, and its length need not fit the regular skill catalogue.
+export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir, budget = SKILL_PROMPT_BYTES, trace) {
+  if (typeof name !== 'string' || !safeSkillDir.test(name) || isSddProcedureName(name) ||
+      !Array.isArray(agentCfg?.startupSkills) || !agentCfg.startupSkills.includes(name) ||
+      !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(budget) || budget < 0 || budget > MAX_BYTES) return null;
+  const relative = path.join(name, 'SKILL.md');
+  const locations = resourceGroups({ agentCfg: { launcher: agentCfg.launcher }, homeDir }).flatMap(group => group.skills);
+  for (const location of locations.filter(Boolean)) {
+    const selected = candidate(location, relative);
+    if (!selected) continue;
+    const metadata = skillHeader(location, relative, selected);
+    if (!metadata || metadata.name && metadata.name !== name) return null;
+    const skipped = skillDisabledReason({ name }, metadata, agentCfg.disabledSkills) ? 'disabled'
+      : metadata['disable-model-invocation']?.toLowerCase() === 'true' ? 'manual'
+        : metadata.role || metadata.stage ? 'scoped' : null;
+    if (skipped) {
+      if (trace) trace.state = skipped;
+      return null;
+    }
+    const revision = createHash('sha256').update(selected.file).update(selected.stamp).digest('hex');
+    const totalBytes = Number(selected.size);
+    if (!Number.isSafeInteger(totalBytes) || offset > totalBytes || (offset || digest) && digest !== revision) return null;
+    let fd;
+    try {
+      fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+      if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp) return null;
+      const bytes = Buffer.alloc(Math.min(budget + 1, totalBytes - offset));
+      if (fs.readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length ||
+          fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp ||
+          candidate(location, relative)?.stamp !== selected.stamp) return null;
+      let end = Math.min(bytes.length, budget);
+      while (end && end < bytes.length && (bytes[end] & 0xC0) === 0x80) end--;
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, end));
+      return { available: true, name, text, offset, totalBytes, digest: revision, nextOffset: offset + end < totalBytes ? offset + end : null };
+    } catch { return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return null;
+}
+
+export function startupSkillPrompt(agentCfg, homeDir, events) {
+  if (!Array.isArray(agentCfg?.startupSkills)) return '';
+  const parts = [];
+  let room = SKILL_PROMPT_BYTES;
+  for (const name of new Set(agentCfg.startupSkills)) {
+    const trace = { name, source: 'profile', state: 'unavailable' };
+    const page = startupSkillPage(agentCfg, { name }, homeDir, room, trace);
+    if (typeof name === 'string' && safeSkillDir.test(name) && events && events.length < 50) events.push(trace);
+    if (!page) continue;
+    const text = page.text.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)/m, '').trim();
+    trace.state = !text ? 'reference' : page.nextOffset != null ? 'partial' : 'inline';
+    const entry = '[harness] Методика профиля ' + name + (text ? '\n' + text : '');
+    room = Math.max(0, room - Buffer.byteLength(entry) - 2);
+    parts.push(entry);
+    if (page.nextOffset != null) {
+      const cursor = { phase: 'profile', name, offset: page.nextOffset, digest: page.digest };
+      parts.push('Дочитай инструкцию через workflow_skill(' + JSON.stringify(cursor) + '), затем по nextOffset до конца.');
+    }
+  }
+  return parts.join('\n\n');
 }
 
 /** Explicit mentions are resolved in the sending chat. Quotes, replies and tool output supply no authority. */

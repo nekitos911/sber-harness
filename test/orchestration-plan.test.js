@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
+import { checkWorkScope, createScheduler, prepareWorkScope, scopeFromNodes, validatePlan } from '../server/orchestration-plan.js';
 
 const makeNode = (id, dependencies = []) => ({ id, dependencies, goal: id, acceptance: ['checks'], workspaceId: 'ws', access: 'read' });
 const specs = [makeNode('a'), makeNode('b'), makeNode('c', ['a', 'b'])];
+
+test('derived scope preserves separate author and reviewer criteria in one project', () => {
+  const author = { ...makeNode('author'), access: 'write', writePaths: ['result/report.md'], acceptance: ['report'] };
+  const review = { ...makeNode('review', ['author']), teamRole: 'reviewer', acceptance: ['reviewed'] };
+  const nodes = [author, review];
+  const scope = prepareWorkScope(scopeFromNodes(nodes), ['ws']);
+  checkWorkScope(scope, nodes);
+  assert.deepEqual(scope[0].writePaths, ['result/report.md']);
+  assert.deepEqual(scope[0].readCriteria, ['reviewed']);
+  assert.throws(() => checkWorkScope(scope, [{ ...author, access: 'read' }, review]), { status: 409 });
+  assert.throws(() => checkWorkScope(scope, [author, { ...review, access: 'write', writePaths: author.writePaths }]), { status: 409 });
+  assert.throws(() => prepareWorkScope([{ ...scope[0], readCriteria: ['report'] }], ['ws'], null, scope), { status: 409 });
+});
 
 test('plans reject unknown dependencies, cyclic graphs, and unknown workspaces', () => {
   const workspace = (id) => id === 'ws';
@@ -11,6 +24,24 @@ test('plans reject unknown dependencies, cyclic graphs, and unknown workspaces',
   assert.throws(() => validatePlan([makeNode('a', ['b']), makeNode('b', ['a'])], workspace), { status: 400 });
   assert.throws(() => validatePlan(specs, () => false), { status: 400 });
   assert.deepEqual(validatePlan(specs, workspace).map((node) => node.id), ['a', 'b', 'c']);
+});
+
+test('closing a never-started plan during an admission check prevents any later dispatch', async () => {
+  const records = {};
+  const starts = [];
+  let release, entered;
+  const checking = new Promise(resolve => { entered = resolve; });
+  const scheduler = createScheduler({ records, allowedWorkspace: () => true,
+    save(plan) { records[plan.id] = plan; },
+    canLaunch() { entered(); return new Promise(resolve => { release = resolve; }); },
+    launch(_, node) { starts.push(node.id); return node.id; } });
+  const plan = scheduler.submit('owner', [makeNode('a')]);
+  await checking;
+  delete records[plan.id];
+  release(true);
+  await scheduler.drain();
+  assert.deepEqual(starts, []);
+  assert.ok(!records[plan.id]);
 });
 
 test('retryMcp repeats an unchanged settled declaration and its consumers, preserving unrelated results', async () => {
@@ -34,6 +65,40 @@ test('retryMcp repeats an unchanged settled declaration and its consumers, prese
   assert.notEqual(plan.nodes[0].attemptId, a.attemptId);
   assert.equal(plan.nodes[1], b);
   assert.equal(plan.nodes[2].state, 'pending');
+  assert.deepEqual(starts, ['a', 'b', 'a']);
+});
+
+test('retry by node id reuses only the verified original scope and reopens blocked dependants once', async () => {
+  const starts = [];
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(_, node) { starts.push(node.id); return node.id + starts.length; } });
+  const input = [{ ...specs[0], access: 'write', writePaths: ['reports/a.md'] }, specs[1], specs[2]];
+  const plan = scheduler.submit('owner', input);
+  await scheduler.drain();
+  const [a, b] = plan.nodes;
+  const retry = (ids, expected = 1) => scheduler.retry('owner', expected, ids);
+  assert.throws(() => retry(['a']), { status: 409 });
+  a.taskId = 'persisted';
+  const end = (node, outcome) => scheduler.settle({ planId: plan.id, nodeId: node.id, attemptId: node.attemptId, sessionId: node.sessionId, outcome });
+  end(a, 'failed');
+  end(b, 'accepted');
+  await scheduler.drain();
+  assert.equal(plan.nodes[2].state, 'blocked');
+  assert.throws(() => retry(['a', 'b']), { status: 409 });
+  assert.throws(() => retry([]), { status: 400 });
+  a.unknown = true;
+  assert.throws(() => retry(['a']), { status: 409 });
+  delete a.unknown;
+  retry(['a']);
+  await scheduler.drain();
+  assert.throws(() => retry(['a']), { status: 409 });
+  assert.equal(plan.revision, 2);
+  assert.deepEqual(plan.nodes[0].writePaths, input[0].writePaths);
+  assert.equal(plan.nodes[0].taskId, 'persisted');
+  assert.notEqual(plan.nodes[0].attemptId, a.attemptId);
+  assert.equal(plan.nodes[1], b);
+  assert.equal(plan.nodes[2].state, 'pending');
+  assert.equal(plan.history[0].nodes[0].sessionId, a.sessionId);
   assert.deepEqual(starts, ['a', 'b', 'a']);
 });
 

@@ -3,6 +3,7 @@ import { nativeLead, nativeWork } from './native-workflow.js';
 import { documentationOnly } from './workflow-intent.js';
 import { canWriteSdd, documentCycle } from './sdd-cycle.js';
 import { FULL_ACCESS_MODES, routedApprovalMode, routedCoordinator } from './launchers.js';
+import { ordinaryChat } from './related-chats.js';
 
 const approvalRank = (mode) => FULL_ACCESS_MODES.includes(mode) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(mode);
 
@@ -61,7 +62,7 @@ const SAFE_TOOLS = new Set([
   'send_message', 'ask', 'worker_done', 'plan_status', 'inspect_context', 'read_chat_history', 'question_list', 'answer_question',
 ]);
 
-const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revise_plan', 'worker_stop']);
+const ROUTED_TOOLS = new Set([...SAFE_TOOLS, 'assess_work', 'submit_plan', 'revise_plan', 'retry_plan_nodes', 'worker_stop']);
 
 const PLANNING_TOOLS = new Set([...ACP_RECOVERY_TOOLS, 'plan_status', 'inspect_context', 'ask', 'workflow_read_source']);
 
@@ -69,6 +70,27 @@ const scopedGateway = new Set(['mcp_search', 'mcp_describe', 'mcp_call']);
 export const isScopedGateway = name => scopedGateway.has(name);
 
 export function canCallTool(name, caller, { owner = false, planning = false } = {}) {
+  if (name === 'manage_chats') return !planning && ordinaryChat(caller) && !caller.stopping && !caller.startBlocked &&
+    !caller.interrupted && !caller.investigationOnly && caller.approvalMode !== 'plan' && caller.delegatedApprovalMode !== 'plan' &&
+    (!caller.readOnly || routedCoordinator(caller));
+  // ACP can cache tools/list before submit_plan. The action still checks
+  // the current plan owner, active request, attempts and revision at call time.
+  if (name === 'retry_plan_nodes') return !planning && !!caller && !caller.parentId && !caller.plan &&
+    (caller.orchestrationPlan ? caller.orchestrationPlan.owner === caller.id :
+      caller.role === 'coordinator' && canCallTool('submit_plan', caller, { owner, planning })) &&
+    !caller.stopping && !caller.interrupted && !caller.acpRecovery &&
+    !caller.investigationOnly && !caller.startBlocked && caller.approvalMode !== 'plan' && caller.delegatedApprovalMode !== 'plan' &&
+    canCallTool('revise_plan', caller, { owner, planning });
+  if (name === 'set_test_policy') return !owner && !planning && caller?.kind === 'chat' &&
+    !caller.parentId && !caller.plan && !caller.virtual && !caller.system && !caller.archived &&
+    !caller.continuedTo && !caller.continuityRootId && !caller.investigationOnly && !caller.blindReview &&
+    !caller.workflowVerifier && !caller.sddParticipant && !caller.targetRepair && !caller.acpRecovery &&
+    caller.role !== 'reviewer' && !documentationOnly(caller) && (!caller.readOnly || routedCoordinator(caller));
+  if (name === 'search_chats' || name === 'ask_chat') {
+    return ordinaryChat(caller) && !caller.stopping && !caller.startBlocked && !caller.interrupted &&
+      (name === 'search_chats' || !planning && !caller.investigationOnly && caller.approvalMode !== 'plan' &&
+        caller.delegatedApprovalMode !== 'plan' && !caller.orchestrationPlan && !caller.workRoute?.planId);
+  }
   // Only an agent's own MCP connection can carry an in-turn reply.
   if (name === 'check_in') {
     if (owner || caller?.kind !== 'chat' || caller.acpRecovery) return false;
@@ -111,6 +133,11 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
     ['worker_done', 'read_chat_history', 'whoami', 'ask', 'workflow_skill'].includes(name);
   if (name === 'write_sdd_document') return documentationOnly(caller) && canWriteSdd(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (name === 'workflow_skill' && documentationOnly(caller)) return !caller.archived && !caller.virtual && !caller.continuityRootId;
+  if (name === 'workflow_skill' && caller?.launcherId === 'gigacode' && !caller.workflow) {
+    return caller.kind === 'chat' && ['solo', 'coordinator', 'worker'].includes(caller.role) && !caller.archived &&
+      !caller.virtual && !caller.continuedTo && !caller.continuityRootId && !caller.acpRecovery && !caller.targetRepair &&
+      !caller.independentReview && !caller.sddImplementationOwner && caller.approvalMode !== 'plan';
+  }
   if (['workflow_prepare', 'workflow_begin_verify', 'workflow_expect', 'workflow_verify', 'workflow_skill'].includes(name)) return nativeWork(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (!caller) return true;
   if (caller.archived || caller.virtual || caller.continuityRootId || caller.kind !== 'chat') return false;

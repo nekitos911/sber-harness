@@ -34,6 +34,7 @@ const eligibleStates = new Set(['recommended', 'excerpt', 'partial', 'full', 'na
 function restriction({ resource, metadata }, phase, options) {
   const reason = skillDisabledReason(resource, metadata, disabledSkills(options));
   if (reason) return 'Навык отключён. ' + reason;
+  if (metadata['disable-model-invocation']?.toLowerCase() === 'true') return 'Навык доступен только по явному выбору пользователя.';
   if (!declaredFor(metadata?.stage, phase) || !declaredFor(metadata?.role, options.role)) return 'Назначен другой этап или роль';
   return null;
 }
@@ -48,6 +49,7 @@ export function workflowSkillSelection({ names, phase, options, refresh = false 
   const rows = [];
   for (const purpose of unique) {
     const matches = found.filter(({ resource, metadata }) => resource.name === purpose ||
+      resource.name.endsWith(':' + purpose) && metadata?.name === purpose ||
       metadata?.purpose && declaredFor(metadata.purpose, purpose) ||
       Object.hasOwn(purposes, purpose) && purposes[purpose].test((metadata?.description ?? '').slice(0, 600)))
       .sort((a, b) => Number(b.resource.name === purpose) - Number(a.resource.name === purpose));

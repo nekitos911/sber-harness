@@ -15,7 +15,7 @@ import { MentionMirror, REQUEST_PLACEHOLDER, useComposerSuggest } from './Sugges
 import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
-import { attachmentName, attRef, deleteRefs, displayRefs, dropRef, insertRef, isImagePath, numberImagesFirst, plainRefs, refSpans, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
+import { attachmentName, attRef, deleteRefs, detachedRefs, displayRefs, dropRefs, insertRef, isImagePath, numberImagesFirst, plainRefs, refSpans, snapCaret, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
@@ -36,6 +36,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   // Draft lives in the store: survives tab switches, remounts and reloads.
   const draftText = useStore((s) => s.drafts[session.id] ?? '')
   const submitted = useRef(false)
+  const [pendingModel, setPendingModel] = useState<{ value: string | null } | null>(null)
   const queueFollowups = useStore(s => s.queueFollowups === true)
   const [caret, setCaret] = useState(0)
   const [scroll, setScroll] = useState(0)
@@ -59,7 +60,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const [ime, setIme] = useState(false)
   const [uploads, setUploads] = useState(0)
   const [dismissedFollowup, setDismissedFollowup] = useState<string | null>(() => dismissedFollowups.get(session.id) ?? null)
-  const [retainedFollowup, setRetainedFollowup] = useState<{ key: string; text: string } | null>(null)
   const connected = useStore((s) => s.conn === 'open')
   const descriptionId = useId()
   const pendingFollowup = session.promptSuggestion ? followupKey(session.id, session.promptSuggestion) : null
@@ -68,7 +68,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
     active: active && (session.transport ?? agentSettings?.transport) !== 'headless' && (session.approvalMode ?? agentSettings?.approvalMode ?? agent?.approvalMode) !== 'plan',
     connected, text, attached: !!(atts.length || pastes.length || uploads), composing: ime, dismissed: dismissedFollowup,
   })
-  const ghostText = followup?.text ?? (active && pendingFollowup === retainedFollowup?.key ? retainedFollowup?.text : null)
   const discardFollowup = () => {
     if (!pendingFollowup) return
     dismissedFollowups.set(session.id, pendingFollowup)
@@ -94,7 +93,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
 
   const history = useComposerHistory(ref, session.id, text, (value, files) => {
     if (files !== attachments.current) setAttachments(files)
-    setRetainedFollowup(null)
     setDraft(session.id, files.length ? plainRefs(value) : value)
   }, setCaret, atts)
   const suggest = useComposerSuggest({
@@ -124,7 +122,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     if (!uploaded.length) return
     // Apply one picker/drop operation to the latest draft, including edits made during the upload.
     let filesNow = attachments.current
-    let cur = displayRefs(getState().drafts[session.id] ?? '', filesNow)
+    let cur = detachedRefs(displayRefs(getState().drafts[session.id] ?? '', filesNow), filesNow)
     let at = ref.current?.selectionStart ?? cur.length
     for (const file of uploaded) {
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
@@ -133,7 +131,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
       filesNow = ordered.files
       cur = displayRefs(ordered.text, filesNow)
       const index = filesNow.indexOf(file) + 1
-      const span = refSpans(cur).find(r => r.n === index)
+      const span = refSpans(cur, filesNow).find(r => r.n === index)
       at = span ? span.end + Number(next.text[next.caret - 1] === ' ') : next.caret
     }
     history.edit(cur, at, filesNow)
@@ -142,13 +140,13 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const i = attachments.current.indexOf(a)
     if (i < 0) return
     const remaining = attachments.current.filter((x) => x !== a)
-    const next = displayRefs(dropRef(text, i + 1), remaining)
-    const at = refSpans(text).find(span => span.n === i + 1)?.start ?? next.length
+    const next = displayRefs(dropRefs(text, [i + 1], attachments.current), remaining)
+    const at = refSpans(text, attachments.current).find(span => span.n === i + 1)?.start ?? next.length
     history.edit(next, Math.min(at, next.length), remaining)
   }
-  const inlineAttachment = (index: number) => {
+  const inlineAttachment = (index: number, image: boolean) => {
     const file = atts[index]
-    if (!file) return null
+    if (!file || file.image !== image) return null
     return <span className="draft-file">
       {file.image ? <span className="draft-image" aria-hidden><Image />Изображение №{index + 1}</span> : <>
         <ChatAttachment cwd={session.cwd} path={file.path} draft={file} />
@@ -159,7 +157,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   /** Backspace / Delete at a mention takes it whole, and its file with it (the later ones renumber). */
   const deleteKey = (e: KeyboardEvent<HTMLTextAreaElement>, range?: { start: number; end: number }) => {
     const el = e.currentTarget
-    const r = deleteRefs(text, range?.start ?? el.selectionStart, range?.end ?? el.selectionEnd, e.key === 'Backspace')
+    const r = deleteRefs(text, range?.start ?? el.selectionStart, range?.end ?? el.selectionEnd, e.key === 'Backspace', attachments.current)
     if (!r) return false
     e.preventDefault()
     history.edit(r.text, r.caret, attachments.current.filter((_, i) => !r.refs.includes(i + 1)))
@@ -170,7 +168,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   }
 
   const send = async (clarification = false, alternate = false) => {
-    if (submitted.current || sendingPastes.current || uploads) return
+    if (submitted.current || sendingPastes.current || uploads || pendingModel) return
     const original = getState().drafts[session.id] ?? ''
     let draft = original.trim()
     const clips = draftPastes(session.id, draft)
@@ -222,12 +220,13 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const restoreQueued = (body: string, previousReply?: MessageReply) => {
     if (previousReply) onReply?.(previousReply)
     const { text: draft, paths } = splitAttachments(body)
-    const previous = getState().drafts[session.id] ?? ''
+    const previous = detachedRefs(getState().drafts[session.id] ?? '', attachments.current)
     const offset = attachments.current.length
-    const added = draft.replace(/\[(Файл|Изображение) №(\d+)\]/g, (tag, kind, n) =>
+    const restored = paths.map(path => ({ path, name: attachmentName(path), image: isImagePath(path) }))
+    const added = detachedRefs(draft, restored).replace(/\[(Файл|Изображение) №(\d+)\]/g, (tag, kind, n) =>
       Number(n) > 0 && Number(n) <= paths.length ? `[${kind} №${offset + Number(n)}]` : tag)
     const ordered = numberImagesFirst(previous + (previous && added && !previous.endsWith('\n') ? '\n' : '') + added,
-      [...attachments.current, ...paths.map((path) => ({ path, name: attachmentName(path), image: isImagePath(path) }))])
+      [...attachments.current, ...restored])
     const value = displayRefs(ordered.text, ordered.files)
     history.edit(value, value.length, ordered.files)
   }
@@ -238,8 +237,12 @@ export const Composer = memo(function Composer({ session, active, force = false,
   // Typing and moving the caret do not change the model, approval or context controls.
   const controls = useMemo(() => {
     const setModel = async (model: string | null) => {
-      const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model })
-      if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+      if (pendingModel) return
+      setPendingModel({ value: model })
+      try {
+        const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model }, { timeoutMs: 12000 })
+        if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+      } finally { setPendingModel(null) }
     }
     const setMode = async (approvalMode: string) => {
       setModePending(true)
@@ -312,13 +315,15 @@ export const Composer = memo(function Composer({ session, active, force = false,
         agentId={session.agent}
         openKey={session.id}
         label="Модель"
-        value={session.model}
+        value={pendingModel ? pendingModel.value : session.model}
         current={session.cliModel}
+        turn={{ running, confirmed: session.cliModelTurn === session.turnCount, requested: session.modelSelection?.requested, saving: !!pendingModel }}
+        disabled={!!pendingModel}
         onChange={(model) => void setModel(model)}
       />
       <ContextRing session={session} running={running} />
     </>
-  }, [session, agentSettings, agent, lastLaunch, running, modePending, modeError])
+  }, [session, agentSettings, agent, lastLaunch, running, modePending, modeError, pendingModel])
 
   return (
     <>
@@ -365,10 +370,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
           ))}
         </div>
       )}
-      <div className="composer-field" data-ghost={!!ghostText || undefined}>
+      <div className="composer-field">
       <MentionMirror text={text} scrollTop={scroll} attachment={inlineAttachment} />
-      {ghostText && <div className="composer-ghost" aria-hidden="true" data-visible={!!followup}>
-        {ghostText.trimEnd()}{'\u00a0'}<kbd>Tab</kbd>
+      {followup && <div className="composer-ghost" aria-hidden="true">
+        <span>{followup.text.trimEnd()}</span><kbd>Tab</kbd>
       </div>}
       <textarea
         ref={ref}
@@ -390,7 +395,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
           const p = el.selectionStart
           const dir = Math.sign(p - caret)
           const insidePaste = el.selectionEnd === p && draftPasteSpans(el.value).find((span) => span.start < p && p < span.end)
-          const at = insidePaste ? (dir < 0 ? insidePaste.start : insidePaste.end) : el.selectionEnd === p ? snapCaret(el.value, p, dir) : p
+          const at = insidePaste ? (dir < 0 ? insidePaste.start : insidePaste.end) : el.selectionEnd === p ? snapCaret(el.value, p, dir, attachments.current) : p
           if (at !== p) el.setSelectionRange(at, at)
           setCaret(at)
         }}
@@ -398,7 +403,16 @@ export const Composer = memo(function Composer({ session, active, force = false,
         onPaste={(e) => {
           if (e.clipboardData.files.length) { e.preventDefault(); void attach([...e.clipboardData.files]); return }
           const pasted = e.clipboardData.getData('text/plain')
-          if (composing.current || !isLargePaste(pasted) || !pasted.trim()) return
+          if (composing.current || !pasted.trim()) return
+          if (!isLargePaste(pasted)) {
+            const plain = detachedRefs(pasted)
+            if (plain !== pasted) {
+              e.preventDefault()
+              discardFollowup()
+              replaceSelection(e.currentTarget.selectionStart, e.currentTarget.selectionEnd, plain.replace(/\r\n?/g, '\n'))
+            }
+            return
+          }
           let slot: string
           try { slot = saveDraftPaste(session.id, pasted) }
           catch { toast('Не удалось сохранить отдельное вложение. Текст вставлен в поле', 'info'); return }
@@ -421,8 +435,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
             if (action === 'accept') {
               history.edit(followup.text)
             }
-            // Keep the text area the same height until the next edit, including when Escape hides a wrapped suggestion.
-            if (pendingFollowup) setRetainedFollowup({ key: pendingFollowup, text: followup.text })
             return
           }
           if (e.key === 'Backspace' || e.key === 'Delete') {
@@ -444,7 +456,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
       </div>
       {suggest.popover}
       {followup && <span id={descriptionId} className="sr-only">
-        Подсказка агента: {followup.text}. Tab или стрелка вправо подставят текст. Escape скроет подсказку.
+        Агент предлагает текст «{followup.text}». Tab или стрелка вправо подставят его. Escape скроет подсказку.
       </span>}
       <div className="composer-bar">
         <IconButton label="Приложить файл" icon={<Plus />} onClick={() => { discardFollowup(); fileInput.current?.click() }} />
@@ -458,9 +470,9 @@ export const Composer = memo(function Composer({ session, active, force = false,
               <Square aria-hidden />
             </button>
           ) : (
-            <button type="button" className="composer-send" onClick={() => void send()} disabled={!!uploads || sendingPasteFiles || !hasDraft}
+            <button type="button" className="composer-send" onClick={() => void send()} disabled={!!uploads || sendingPasteFiles || !hasDraft || !!pendingModel}
               aria-label={sendLabel} aria-busy={sendingPasteFiles || undefined}
-              data-tip={sendingPasteFiles ? 'Сохраняем вставленный текст' : keyboardTip}>
+              data-tip={pendingModel ? 'Сохраняем выбор модели' : sendingPasteFiles ? 'Сохраняем вставленный текст' : keyboardTip}>
               <ArrowUp aria-hidden />
             </button>
           )}

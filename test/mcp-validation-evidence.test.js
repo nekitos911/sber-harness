@@ -48,11 +48,15 @@ test('only an explicit selector on the actual result can certify an artifact', (
     { valid: true, results: [{ valid: true }, { valid: null }] },
     { valid: true, results: [{ valid: true }, { verdict: 'NOT_EVALUATED' }] },
     { valid: true, results: [{ valid: true }, { status: 'skipped' }] },
-    { valid: true, results: Array(150).fill({ valid: true }) },
     { valid: true, artifactPath: 'different.yaml' },
     { content: [block('{"valid":true}'), block('{"errors":[')] },
     { results: [{ valid: true }] },
   ]) assert.equal(receipt({ observation }).bound[key].state, 'unknown', JSON.stringify(observation));
+  // Large complete reports are supported. A traversal that reaches the
+  // bounded node budget still cannot certify any unseen tail.
+  const many = length => receipt({ observation: { valid: true, results: Array(length).fill({ valid: true }) } }).bound[key].state;
+  assert.equal(many(150), 'passed');
+  assert.equal(many(65537), 'unknown');
   for (const event of [
     { observation: { structuredContent: { valid: true, errors: [], errorCount: 0, warnings: ['deprecated'] } } },
     { output: { content: [block('No errors'), block('{"valid":true}')] } },

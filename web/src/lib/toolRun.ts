@@ -107,8 +107,10 @@ export function backgroundDifference(shell: BackgroundShell) {
 }
 
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall): { output: string; status: ToolCall['status']; difference?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
-  if (tool.status === 'running' && tool.liveOutput) return { output: safeToolText(tool.liveOutput), status: 'running' }
+export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+  // Closed groups only show the result code. Format the body once its row opens.
+  const full = view === 'full'
+  if (tool.status === 'running' && tool.liveOutput) return { output: full ? safeToolText(tool.liveOutput) : '', status: 'running' }
   const raw = tool.output ?? ''
   const frame = raw.startsWith('Command: ') ? SHELL_FRAME.exec(raw) : null
   const input = obj(tool.input)
@@ -138,28 +140,40 @@ export function shellDetails(tool: ToolCall): { output: string; status: ToolCall
     (!signal || signal === '(none)') && !structured.timedOut && (!frame || !!confirmed) &&
     gitDifference(command, result, stderr)
   return {
-    output: safeToolText(result), status: difference ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    output: full ? safeToolText(result) : '', status: difference ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
     ...(difference && { difference }),
     ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
-    ...(typeof directory === 'string' && directory !== '(root)' ? { directory: safeToolText(directory) } : {}),
-    ...(separate ? { stdout: safeToolText(stdout), stderr: safeToolText(stderr) } : {}),
+    ...(full && typeof directory === 'string' && directory !== '(root)' ? { directory: safeToolText(directory) } : {}),
+    ...(full && separate ? { stdout: safeToolText(stdout), stderr: safeToolText(stderr) } : {}),
   }
 }
 
-/** OneWork can return a recorded functionResponse envelope inside MCP's text result. */
-export function mcpFailure(tool: ToolCall): { reason: string; status?: number } | null {
-  if (tool.status !== 'error' || !tool.output || mcpParts(tool.name).join('.') !== 'onework.sbertrack_getIssue') return null
-  const prefix = "MCP tool 'sbertrack_getIssue' reported tool error for function call: "
+/** GigaCode may echo the whole request before the MCP error, including a large plan. */
+export function mcpFailure(tool: ToolCall): { reason: string; status?: number; code?: string; hint?: string } | null {
+  if (tool.status !== 'error' || !tool.output) return null
+  const harness = /^(?:mcp__harness__|harness\.)([\w-]+)$/i.exec(tool.name)?.[1]
+  if (!harness && mcpParts(tool.name).join('.') !== 'onework.sbertrack_getIssue') return null
+  const name = harness || 'sbertrack_getIssue'
+  const prefix = "MCP tool '" + name + "' reported tool error for function call: "
   if (!tool.output.startsWith(prefix)) return null
   const separator = ' with response: '
-  const split = tool.output.indexOf(separator, prefix.length)
-  if (split < 0) return null
+  const split = tool.output.lastIndexOf(separator + '[')
+  if (split < prefix.length) return null
   try {
     const call = JSON.parse(tool.output.slice(prefix.length, split))
     const result = JSON.parse(tool.output.slice(split + separator.length))
     const response = Array.isArray(result) && result.length === 1 ? result[0]?.functionResponse : null
-    if (response?.name !== 'sbertrack_getIssue' || call?.name !== response.name || call.args?.key !== obj(tool.input).key) return null
+    if (response?.name !== name || call?.name !== name) return null
     const reason = response.response?.error
+    if (harness) {
+      if (reason?.isError !== true || reason.content?.[0]?.type !== 'text') return null
+      const error = JSON.parse(reason.content[0].text)
+      if (typeof error?.error !== 'string' || !error.error.trim() || typeof error.code !== 'string' ||
+          !/^[A-Z][A-Z_]{1,60}$/.test(error.code) || error.tool && error.tool !== name) return null
+      return { reason: safeToolText(error.error).slice(0, 900), code: error.code,
+        ...(typeof error.hint === 'string' && error.hint.trim() && { hint: safeToolText(error.hint).slice(0, 650) }) }
+    }
+    if (call.args?.key !== obj(tool.input).key) return null
     if (typeof reason !== 'string' || !reason.trim()) return null
     const missing = /^Issue ([\w.-]+) not found \(404\)$/.exec(reason)
     return missing && missing[1] === call.args?.key
@@ -171,7 +185,18 @@ export function mcpFailure(tool: ToolCall): { reason: string; status?: number } 
 export const missingToolResult = (tool: ToolCall, live: boolean) =>
   (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')
 
-export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool).status : tool.status
+/** The requested destination is useful for reconciliation, never proof that the file changed. */
+export function missingEditTarget(tool: ToolCall, live: boolean) {
+  if (toolKind(tool.name) !== 'edit' || !missingToolResult(tool, live)) return null
+  const input = obj(tool.input)
+  const paths = [input.absolute_path, input.file_path, input.path, input.notebook_path].filter(p => p != null)
+  const first = paths[0]
+  if (typeof first !== 'string' || !first.trim() || first.length > 2048 || paths.some(p => p !== first) ||
+      /[\r\n\u0000\u202a-\u202e\u2066-\u2069]/u.test(first)) return null
+  return safeToolText(first)
+}
+
+export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool, 'summary').status : tool.status
 
 // Only an explicit no-op from Harness can explain this operation. Historical
 // access denials and other MCP failures retain their original status.

@@ -33,6 +33,26 @@ const answerArgs = (q, revision, answer) => ({
   session_id: q.sessionId, question_id: q.id, expected_turn: q.turn, plan_revision: revision, answer,
 });
 
+test('a live coordination question uses the held MCP answer without polling or a stale queued turn', async t => {
+  const x = await setup(t, [['writer', 'Collect the report #hang 60000']]);
+  await x.begin();
+  const worker = await waitFor(async () => (await x.state()).find(s => s.parentId === x.owner && s.status === 'running' && s.turnCount));
+  const sent = await x.tools(worker.id, 'ask', { question: 'Where should the report go?', answer_authority: 'coordination' });
+  assert.equal(sent.status, 200);
+  assert.ok(sent.body.waitMs > 0 && sent.body.waitMs <= 120000);
+  const question = (await x.list()).find(item => item.id === sent.body.questionId);
+  assert.deepEqual(question.reply, { question_id: question.id, session_id: worker.id, expected_turn: question.turn, plan_revision: 1 });
+  assert.equal((await x.tools(x.owner, 'answer_question', { ...question.reply, expected_turn: question.turn + 1, answer: 'stale' })).status, 409);
+  const wait = x.h.api('GET', '/api/agent/ask_wait?questionId=' + question.id + '&timeoutMs=5000', undefined, { 'x-harness-session': worker.id });
+  const answer = { question_id: question.id, answer: 'Keep in temp' };
+  const response = await x.tools(x.owner, 'answer_question', answer);
+  assert.equal(response.body.state, 'completed', JSON.stringify(response.body));
+  assert.equal((await wait).body.answer, answer.answer);
+  assert.equal((await x.tools(x.owner, 'answer_question', answer)).body.duplicate, true);
+  assert.equal((await x.history(worker.id)).filter(m => m.answerTo === question.id).length, 1);
+  assert.equal((await x.state()).find(s => s.id === worker.id).queued, 0);
+});
+
 test('busy coordinator sees one evidence wake and answers only the dependent asking worker', async (t) => {
   const x = await setup(t, [
     ['fact', 'Read repository contract #slow #done cache.rev: catalog-v2'],

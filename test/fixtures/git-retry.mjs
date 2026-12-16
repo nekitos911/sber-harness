@@ -7,7 +7,7 @@ const emit = packet => process.stdout.write(JSON.stringify(packet) + '\n');
 const update = data => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: data } });
 
 function run() {
-  for (const [i, [command, code, name = 'run_shell_command']] of JSON.parse(process.env.TEST_TOOL_STEPS).entries()) {
+  for (const [i, [command, code, name = 'run_shell_command', receipt]] of JSON.parse(process.env.TEST_TOOL_STEPS).entries()) {
     const id = 'step-' + i;
     const input = typeof command === 'string' ? { command } : command;
     const output = 'Command: ' + input.command + '\nDirectory: (root)\nOutput: fixture\nError: (none)\nExit Code: ' +
@@ -15,10 +15,10 @@ function run() {
     if (acp) {
       update({ sessionUpdate: 'tool_call', toolCallId: id, status: 'in_progress', rawInput: input, _meta: { toolName: name } });
       update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: code ? 'failed' : 'completed',
-        rawOutput: { type: 'shell_result', version: 1, exitCode: code, output: 'fixture' } });
+        rawOutput: receipt ?? { type: 'shell_result', version: 1, exitCode: code, output: 'fixture' } });
     } else {
       emit({ type: 'tool_use', tool_id: id, tool_name: name, parameters: input });
-      emit({ type: 'tool_result', tool_id: id, status: code ? 'error' : 'success', output });
+      emit({ type: 'tool_result', tool_id: id, status: code ? 'error' : 'success', output: receipt ? JSON.stringify(receipt) : output });
     }
   }
 }

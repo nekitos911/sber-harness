@@ -16,6 +16,9 @@
 .resource-memory span, .resource-system { color: var(--ink-3); }
 .resource-memory strong { font-weight: 600; color: var(--ink); }
 .resource-system { display: grid; gap: 3px; font-size: var(--fs-sm); }
+.resource-wait { margin: 0 14px 12px; padding: 8px 10px; display: grid; gap: 4px; background: var(--run-soft); border-radius: var(--r-2); overflow-wrap: anywhere; line-height: 1.4; }
+.resource-wait strong { font-weight: 600; }
+.resource-wait span { font-size: var(--fs-sm); color: var(--ink-2); }
 .resource-pressure {
   display: flex; gap: 7px; color: var(--ink); line-height: 1.45; padding: 8px 10px;
   background: var(--run-soft); border-radius: var(--r-2); overflow-wrap: anywhere;

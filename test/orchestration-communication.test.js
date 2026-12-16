@@ -66,10 +66,86 @@ test('supervision wakes the direct lead on progress or a warning, with bounded t
   assert.equal(h.store.db.notifications.length, 0);
 });
 
+test('plan progress is visible without a new coordinator turn, a real warning still wakes it once', t => {
+  const h = fixture(t);
+  const workers = ['one', 'two', 'three'].map(id => h.member(id, { status: 'running', turnStartedAt: Date.now() - 60000 }));
+  for (const w of workers) for (let i = 0; i < 16; i++) h.sessions.hooks.workerProgress(w, 'step');
+  assert.equal(h.owner.queue.length, 0);
+  h.sessions.hooks.workerProgress(workers[0], 'stall');
+  h.sessions.hooks.workerProgress(workers[0], 'repeat');
+  assert.equal(h.owner.queue.length, 1);
+  assert.equal(h.owner.queue[0].agentMessage.planRevision, 1);
+  assert.equal(h.owner.queue[0].agentMessage.status, 'stall');
+});
+
+test('a current writer can reuse shared grants and exact operations, never a validation bound to an artifact', t => {
+  const h = fixture(t);
+  const worker = h.member('writer', { status: 'running' });
+  const node = h.plan.nodes[0];
+  const access = () => h.sessions.hooks.planMcpPermission(worker, 'fixture', 'mcp__fixture__validate');
+  assert.equal(access(), null);
+  node.access = worker.plan.access = 'write';
+  assert.equal(access(), 'inherit');
+  node.requiredMcp = worker.plan.requiredMcp = [{ server: 'fixture' }];
+  assert.equal(access(), 'ask');
+  node.requiredMcp = worker.plan.requiredMcp = [{ server: 'fixture', tool: 'validate' }];
+  assert.equal(access(), 'auto');
+  assert.equal(h.sessions.hooks.planMcpPermission(worker, 'fixture', 'mcp__fixture__publish'), 'ask');
+  node.requiredMcp[0].artifactPath = 'file.json';
+  assert.equal(access(), null);
+  delete node.requiredMcp[0].artifactPath;
+  node.attemptId = 'replacement';
+  assert.equal(access(), null);
+  node.attemptId = worker.plan.attemptId;
+  h.owner.status = 'stopped';
+  assert.equal(access(), null);
+  h.owner.status = 'idle';
+  node.state = 'failed';
+  assert.equal(access(), null);
+});
+
+test('ending an assignment cancels only its stale coordination reply and preserves the answer in history', async t => {
+  const h = fixture(t);
+  const worker = h.member('writer');
+  const q = await h.call(worker.id, 'ask', { question: 'Which report?', answer_authority: 'coordination' });
+  assert.equal(q.waitMs, 0);
+  const reply = { question_id: q.questionId, expected_turn: q.expectedTurn, plan_revision: 1, answer: 'First report' };
+  assert.equal((await h.call('lead', 'answer_question', reply)).state, 'queued');
+  worker.queue.push({ id: 'human', from: 'user', text: 'keep me' });
+  h.sessions.stop(worker.id);
+  assert.deepEqual(worker.queue.map(item => item.id), ['human']);
+  const record = h.sessions.messages(worker.id).find(m => m.id === q.questionId);
+  assert.equal(record.question.answer, 'First report');
+  assert.equal(record.question.answerDelivery, 'cancelled');
+  assert.equal((await h.call('lead', 'answer_question', reply)).state, 'cancelled');
+});
+
+test('a crashed plan worker does not keep a running badge or release uncertain work as done', t => {
+  const h = fixture(t);
+  const worker = h.member('lost', { status: 'error', interrupted: { reason: 'unknown_result' } });
+  h.sessions.hooks.turnEnded(worker, { queueEmpty: true, turn: 1 });
+  assert.equal(h.plan.nodes[0].state, 'recovering');
+  assert.equal(h.plan.nodes[0].recovery.kind, 'unknown');
+  assert.equal(h.plan.nodes[0].sessionId, worker.id);
+  assert.equal(worker.queue.length, 0);
+  assert.equal(h.plan.settledAt, undefined);
+});
+
+test('ordinary info can pin the active turn and revision without changing message priority or waking a closed worker', async t => {
+  const h = fixture(t);
+  const w = h.member('worker', { status: 'running' });
+  const info = { to: w.id, expected_turn: 1, plan_revision: 1, subtype: 'info', body: 'Записано.' };
+  assert.equal((await h.call('lead', 'send_message', info)).accepted, true);
+  assert.equal(w.queue[0].agentMessage.subtype, 'info');
+  w.turnCount++;
+  await assert.rejects(h.call('lead', 'send_message', info), { status: 409 });
+  assert.equal(w.queue.length, 1);
+});
+
 test('a late correction or stop cannot restart a finished worker or affect the next turn', async t => {
   const h = fixture(t);
   const w = h.member('worker', { status: 'running', turnStartedAt: Date.now() - 60000 });
-  for (let i = 0; i < 4; i++) h.sessions.hooks.workerProgress(w, 'step');
+  h.sessions.hooks.workerProgress(w, 'stall');
   assert.equal(h.owner.queue[0].agentMessage.planRevision, 1);
   const send = (turn, revision) => h.call('lead', 'send_message', {
     to: w.id, expected_turn: turn, plan_revision: revision, subtype: 'requirements_clarification', body: 'Проверь только расчёт.',

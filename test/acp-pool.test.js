@@ -1,9 +1,10 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createAcp } from '../server/acp.js';
+import { deliveryKey, deliveryReceipt, detachRetiredReceipts, holdsAcpReceipt } from '../server/delivery.js';
 import { startServer } from '../server/index.js';
 import { CODE_ROOT } from '../server/config.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
@@ -85,9 +86,44 @@ test('provider without loadSession stays resident even under a lowered warm limi
   assert.equal(original.acpConnection.held, 'no_session_load');
   const b = await x.create('queued');
   assert.ok((await x.session(b)).acpConnection.waiting);
+  const reclaim = await x.api('POST', 'runtime/reclaim-memory', {});
+  assert.equal(reclaim.releasedConnections, 0);
+  const resources = await x.api('GET', 'runtime/resources');
+  assert.equal(resources.workers.used, 0);
+  assert.equal(resources.executionQueued, 1);
+  assert.deepEqual(resources.acp.find(p => p.provider === 'pooled'), {
+    provider: 'pooled', loaded: 1, limit: 1, warm: 1, waiting: 1, occupied: 1, held: { no_session_load: 1 },
+  });
   await x.put({ acpMaxLoaded: 2 });
   await x.idle(b);
   assert.equal((await x.session(a)).acpConnection.pid, original.acpConnection.pid);
+  assert.equal((await x.api('GET', 'sessions/' + b + '/messages')).filter(m => m.kind === 'user' && m.text === 'queued').length, 1);
+  // The process sample can still be cached. Capacity must already be live.
+  const current = await x.api('GET', 'runtime/resources');
+  const updated = current.acp.find(p => p.provider === 'pooled');
+  assert.equal(updated.waiting, undefined);
+  assert.equal(updated.limit, 2);
+  assert.equal(current.executionQueued, 0);
+});
+
+test('a provider wait distinguishes unresolved external work from a free warm process', async t => {
+  const x = await setup(t, { acpMaxLoaded: 1 });
+  const a = await x.create('one');
+  const original = await x.idle(a);
+  const dir = path.join(x.h.dataDir, 'integration-receipts');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'b'.repeat(64) + '.pending');
+  fs.writeFileSync(file, JSON.stringify({ operation: 'create_pull_request', target: 'fixture-private-target' }));
+  const b = await x.create('two');
+  await waitFor(async () => (await x.session(b)).acpConnection.waiting);
+  assert.equal((await x.api('POST', 'runtime/reclaim-memory', {})).releasedConnections, 0);
+  const { acp } = await x.api('GET', 'runtime/resources');
+  assert.deepEqual(acp.find(p => p.provider === 'pooled').held, { external_operation: 1 });
+  assert.ok(!JSON.stringify(acp).includes('fixture-private-target'));
+  assert.equal((await x.session(a)).acpConnection.pid, original.acpConnection.pid);
+  fs.unlinkSync(file);
+  await x.put({ acpMaxWarm: 0 });
+  await x.idle(b);
 });
 
 test('uncertain external receipts and changed provider identity preserve the loaded process', async t => {
@@ -278,4 +314,166 @@ test('a full pool reports capacity as soon as the cold request observes recovere
     assert.equal(pool.canStart('queued', 'profile'), false);
     assert.equal(pool.waitingReason('queued'), 'capacity');
   } finally { release(); pool.close(); }
+});
+
+test('a verified replacement can idle out without acknowledging or replaying an older lost receipt', async t => {
+  const x = await setup(t, { acpMaxLoaded: 1, acpMaxWarm: 1 });
+  const a = await x.create();
+  const base = 'sessions/' + a;
+  const lost = { text: '#terminated-short', clientMessageId: 'earlier-unknown', deliveryMode: 'steer' };
+  const followup = { text: 'next start', clientMessageId: 'verified-followup', deliveryMode: 'steer' };
+  const receipt = async input => (await x.api('GET', base + '/delivery/' + input.clientMessageId)).receipt;
+  await x.api('POST', base + '/messages', lost);
+  await waitFor(async () => (await x.session(a)).acpRecovery?.state === 'required');
+  const before = await receipt(lost);
+  assert.equal(before.state, 'unknown_delivery');
+  await x.api('POST', base + '/messages', followup);
+  await x.api('POST', base + '/revive', {});
+  await waitFor(async () => (await receipt(followup)).state === 'completed');
+  const recovered = await x.idle(a);
+  assert.ok(recovered.lastRecovery?.verifiedAt);
+  assert.ok(recovered.warm);
+  assert.equal(recovered.acpConnection.supportsLoad, true);
+  assert.equal((await x.api('POST', 'runtime/reclaim-memory', {})).releasedConnections, 1,
+    'an old unconfirmed receipt must not pin the verified, reloadable replacement process');
+  await waitFor(async () => (await x.session(a)).acpConnection.state === 'cold');
+  const b = await x.create('second workspace');
+  await x.idle(b);
+  assert.deepEqual(await receipt(lost), before);
+  const old = await x.api('POST', base + '/messages', lost);
+  assert.deepEqual(old.receipt, before);
+  assert.equal((await x.session(a)).turnCount, recovered.turnCount);
+  await x.api('POST', base + '/messages', { text: 'after reload', clientMessageId: 'new-after-eviction' });
+  await waitFor(async () => (await x.session(a)).turnCount === recovered.turnCount + 1);
+  assert.equal((await x.idle(a)).externalSessionId, recovered.externalSessionId);
+  const messages = await x.api('GET', base + '/messages');
+  for (const item of [lost, followup]) {
+    assert.equal(messages.filter(m => m.clientMessageId === item.clientMessageId).length, 1);
+  }
+  assert.deepEqual(await receipt(lost), before);
+});
+
+test('only an exact local receipt of the retired ACP turn can stop holding another process', () => {
+  const prior = { id: 'old-provider', turn: 7 };
+  const chat = { id: 'chat', externalSessionId: 'new-provider', providerAliases: [prior],
+    acpRecovery: { turn: 7, attemptId: 'check' }, lastRecovery: { attemptId: 'check', turn: 8, providerId: 'new-provider', verifiedAt: 555 } };
+  const receipt = { clientMessageId: 'direct-message', id: 'old-queue', state: 'unknown_delivery', at: 123 };
+  const msg = { kind: 'user', from: 'user', clientMessageId: receipt.clientMessageId, queueId: receipt.id, turn: 7, deliveryState: receipt.state };
+  const run = (s = {}, m = {}, r = {}) => {
+    const item = { ...receipt, ...r };
+    const records = { [deliveryKey(receipt.clientMessageId)]: item };
+    detachRetiredReceipts({ ...chat, ...s }, records, [{ ...msg, ...m }]);
+    return item;
+  };
+  const item = run();
+  assert.equal(holdsAcpReceipt(item, 'chat', 'new-provider'), false);
+  assert.equal(holdsAcpReceipt(item, 'chat', 'old-provider'), true);
+  assert.equal(holdsAcpReceipt(item, 'other-chat', 'new-provider'), true);
+  assert.deepEqual(deliveryReceipt(item), receipt);
+  for (const bad of [
+    { lastRecovery: null }, { lastRecovery: { ...chat.lastRecovery, verifiedAt: null } },
+    { lastRecovery: { ...chat.lastRecovery, attemptId: 'other' } },
+    { lastRecovery: { ...chat.lastRecovery, providerId: 'other' } },
+    { lastRecovery: { ...chat.lastRecovery, turn: 7 } }, { providerAliases: [] },
+    { providerAliases: [prior, { ...prior, id: 'duplicate' }] },
+    { providerAliases: [{ ...prior, id: 'new-provider' }] }, { providerAliases: [{ ...prior, turn: 6 }] },
+  ]) assert.deepEqual(run(bad), receipt);
+  for (const bad of [
+    { clientMessageId: 'bad' }, { queueId: 'another' }, { kind: 'assistant' }, { from: 'harness' },
+    { imported: true }, { agentMessage: {} }, { answerTo: 'question' }, { provenance: { sessionId: 'other' } },
+    { turn: 6 }, { turn: 8 }, { deliveryState: 'completed' },
+  ]) assert.deepEqual(run({}, bad), receipt);
+  for (const bad of [{ via: 'mcp' }, { clientMessageId: 'another-message' }, { state: 'cancelled' }, { state: 'completed' }])
+    assert.deepEqual(run({}, {}, bad), { ...receipt, ...bad });
+  assert.equal(holdsAcpReceipt(receipt, 'chat', 'new-provider'), true);
+  assert.equal(holdsAcpReceipt({ ...receipt, retiredAcp: { owner: 'chat' } }, 'chat', 'new-provider'), true);
+  const stored = { acpRecovery: null, acpRecoveryCheckpoint: { turn: 7 }, providerAliases: [{ ...prior, retiredAt: 200 }],
+    lastRecovery: { ...chat.lastRecovery, startedAt: 300 } };
+  assert.deepEqual(run(stored), item);
+  for (const bad of [
+    { acpRecoveryCheckpoint: undefined }, { providerAliases: [prior] }, { providerAliases: [null] },
+    { acpRecovery: { attemptId: 'check' } }, { lastRecovery: { ...stored.lastRecovery, verifiedAt: 'bad' } },
+    { providerAliases: [{ ...prior, retiredAt: 400 }] }, { lastRecovery: { ...stored.lastRecovery, startedAt: 600 } },
+    { lastRecovery: { ...stored.lastRecovery, turn: 9 } }, { lastRecovery: { ...stored.lastRecovery, attemptId: null } },
+  ]) assert.deepEqual(run({ ...stored, ...bad }), receipt);
+});
+
+test('a verified replacement can give the only slot to another chat without a manual reclaim', async t => {
+  const x = await setup(t, { acpMaxLoaded: 1, acpMaxWarm: 1 });
+  const a = await x.create();
+  const base = 'sessions/' + a;
+  const lost = { text: '#terminated-short', clientMessageId: 'historical-unknown' };
+  await x.api('POST', base + '/messages', lost);
+  await waitFor(async () => (await x.session(a)).acpRecovery?.state === 'required');
+  await x.api('POST', base + '/revive', {});
+  const verified = await x.idle(a);
+  assert.ok(verified.lastRecovery?.verifiedAt);
+  const b = await x.create('second workspace');
+  assert.equal((await x.idle(b)).turnCount, 1);
+  assert.equal((await x.session(a)).acpConnection.state, 'cold');
+  assert.equal((await x.api('GET', base + '/delivery/' + lost.clientMessageId)).receipt.state, 'unknown_delivery');
+  assert.equal((await x.session(a)).turnCount, verified.turnCount);
+});
+
+test('a failed replacement keeps the blocked queue and an unaltered uncertain receipt', async t => {
+  const x = await setup(t, { acpMaxLoaded: 1 });
+  const base = 'sessions/' + await x.create();
+  const lost = { text: '#terminated #recoveryfail', clientMessageId: 'failed-replacement' };
+  await x.api('POST', base + '/messages', lost);
+  const state = async () => (await x.state()).find(s => base === 'sessions/' + s.id);
+  await waitFor(async () => (await state()).acpRecovery?.state === 'required');
+  await x.api('POST', base + '/messages', { text: 'must stay queued', clientMessageId: 'pending-recovery' });
+  await x.api('POST', base + '/revive', {});
+  await waitFor(async () => (await state()).acpRecovery?.state === 'exhausted');
+  x.h.srv.flush();
+  const disk = JSON.parse(fs.readFileSync(path.join(x.h.dataDir, 'db.json'), 'utf8'));
+  const session = await state();
+  const records = disk.deliveryBySession[session.id];
+  assert.equal(session.queue.length, 1);
+  assert.equal(records[deliveryKey(lost.clientMessageId)].state, 'unknown_delivery');
+  assert.equal(records[deliveryKey(lost.clientMessageId)].retiredAcp, undefined);
+  assert.equal(records[deliveryKey('pending-recovery')].state, 'queued');
+});
+
+test('a chat verified before the upgrade releases the exact loaded replacement after a restart', async t => {
+  const cfg = { ...profile, acpMaxLoaded: 1, acpMaxWarm: 1 };
+  const x = await setup(t, cfg);
+  const a = await x.create();
+  const base = 'sessions/' + a;
+  const lost = { text: '#terminated-short', clientMessageId: 'earlier-runtime-receipt' };
+  const endpoint = base + '/delivery/' + lost.clientMessageId;
+  await x.api('POST', base + '/messages', lost);
+  await waitFor(async () => (await x.session(a)).acpRecovery?.state === 'required');
+  await x.api('POST', base + '/revive', {});
+  const verified = await x.idle(a);
+  const original = (await x.api('GET', endpoint)).receipt;
+  assert.equal(original.state, 'unknown_delivery');
+  await x.h.srv.close();
+  // Older runtimes persisted the retired session, checkpoint, and verification,
+  // but no association between the receipt and the retired process.
+  const file = path.join(x.h.dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete db.deliveryBySession[a][deliveryKey(lost.clientMessageId)].retiredAcp;
+  fs.writeFileSync(file, JSON.stringify(db));
+  const srv = await startServer({ port: 0, dataDir: x.h.dataDir, configFile: x.h.configFile,
+    configOverrides: { defaultAgent: 'pooled', agents: { pooled: cfg }, history: { adopt: false }, mcpServersFrom: null } });
+  try {
+    async function api(route, input) {
+      const res = await fetch(srv.url + '/api/' + route, {
+        method: input ? 'POST' : 'GET', headers: { 'x-harness-token': srv.token, 'content-type': 'application/json' },
+        body: JSON.stringify(input), signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    }
+    await api(base + '/messages', { text: 'continue after upgrade', clientMessageId: 'new-after-upgrade' });
+    const updated = await waitFor(async () => {
+      const s = (await api('state')).sessions.find(row => row.id === a);
+      return s.turnCount === verified.turnCount + 1 && s.warm && s.status === 'idle' && !s.turnClosing && s;
+    });
+    assert.equal(updated.externalSessionId, verified.externalSessionId);
+    assert.equal((await api('runtime/reclaim-memory', {})).releasedConnections, 1);
+    assert.deepEqual((await api(endpoint)).receipt, original);
+    assert.equal((await api(base + '/messages')).filter(m => m.clientMessageId === lost.clientMessageId).length, 1);
+  } finally { await srv.close(); }
 });

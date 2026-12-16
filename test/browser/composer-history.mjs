@@ -281,6 +281,39 @@ try {
   assert.deepEqual(await state(), beforeUpload, 'one upload is one edit');
   await redo();
   assert.equal((await state()).files, 2);
+  // A suggested reply must not resemble a draft the user already typed.
+  const offer = await create('Suggestion');
+  await waitFor(() => evaluate(id => window.store.getState().sessions.some(s => s.id === id), offer),
+    { what: 'new suggestion session' });
+  await open(offer);
+  const promptHeight = () => evaluate(() => window.field().closest('.composer-field').offsetHeight);
+  const height = await promptHeight();
+  const proposed = 'Продолжить проверку оставшихся сервисов ' + 'и проверить результат '.repeat(5) + 'по очереди';
+  await evaluate((id, text) => {
+    window.store.setState(s => ({ sessions: s.sessions.map(row => row.id !== id ? row :
+      { ...row, transport: 'acp', status: 'idle', warm: true, turnCount: 1, model: 'example',
+        promptSuggestion: { turn: 1, promptId: 'test-offer', text, model: 'example' } }) }));
+  }, offer, proposed);
+  const ghost = () => evaluate(() => window.field().closest('.composer').querySelector('.composer-ghost')?.innerText);
+  await waitFor(ghost, { what: 'visible CLI suggestion' });
+  assert.equal(await promptHeight(), height, 'a long suggestion must not push the conversation up');
+  assert.deepEqual(await evaluate(() => {
+    const hint = window.field().closest('.composer').querySelector('.composer-ghost');
+    const tab = hint.querySelector('kbd');
+    const box = hint.getBoundingClientRect();
+    const key = tab.getBoundingClientRect();
+    return [hint.firstElementChild.textContent, tab.textContent, key.right <= box.right + 1 && key.bottom <= box.bottom + 1];
+  }), [proposed, 'Tab', true]);
+  await expectText('');
+  await open(second);
+  assert.equal((await state()).files, 2);
+  await open(offer);
+  await expectText('');
+  await key('Tab', 'Tab', 9);
+  await expectText(proposed);
+  assert.ok(!await ghost());
+  await open(second);
+  assert.equal((await state()).files, 2);
   console.log('Composer history passed: Home, chats, typing, replacements, file references, large paste, send, IME and focus.');
 } finally {
   socket?.close();

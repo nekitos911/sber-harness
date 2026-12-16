@@ -15,7 +15,7 @@ function reading(entry: ModelEntry | null | undefined, now: number) {
 export function modelLoadNotice(models: ModelEntry[], now: number) {
   const readings = models.map(m => reading(m, now))
   if (readings.some(r => r.level !== 'unknown')) return 'Загрузка моделей по данным CLI'
-  return readings.some(r => r.stale) ? 'Свежих данных о загрузке моделей нет.' : 'CLI не передал данные о загрузке моделей.'
+  return readings.some(r => r.stale) ? 'Свежих данных о загрузке моделей нет.' : 'В каталоге нет данных о загрузке моделей.'
 }
 
 export function modelLoad(entry: ModelEntry | null | undefined, now: number) {

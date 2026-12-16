@@ -10,6 +10,8 @@ import { CODE_ROOT } from '../server/config.js';
 import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings, startupNote } from '../server/launchers.js';
 import { resolveShell } from '../server/config.js';
 import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
+import { SKILLS } from '../server/agent-instructions.js';
+import { TEST_POLICY_HINT } from '../server/check-policy.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, gitIn, waitFor, waitPidGone } from './helpers.js';
 
 const IDENTITY = 'ab'.repeat(32);
@@ -122,7 +124,8 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   const tail = ['--approval-mode', 'auto', '--output-format', 'stream-json', '--include-directories', sent];
   assert.deepEqual(fs.readdirSync(sent), [], 'no uploads have been sent to this chat');
   // orchestration.subagents "harness" (default): the sub-agent context block leads the first prompt of a CLI session
-  assert.deepEqual(first.argv, ['--max-old-space-size=6144', entry, '-p', `${SUBAGENT_CONTEXT}\n\n${DELEGATION}\n\n${TEMP_FILES}\n\n${WORKTREE_RULE}\n\nhello`, ...tail]);
+  const prompt = [TEST_POLICY_HINT, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE, SKILLS, 'hello'].join('\n\n');
+  assert.deepEqual(first.argv, ['--max-old-space-size=6144', entry, '-p', prompt, ...tail]);
   assert.deepEqual(second.argv, ['--max-old-space-size=6144', entry, '--resume', ext, '-p', 'again', ...tail]);
   assert.deepEqual(first.env, {
     GIGACODE_PACKAGE_IDENTITY: IDENTITY,

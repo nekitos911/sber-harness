@@ -4,7 +4,49 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
-import { autonomyDirective, autonomyProposal } from '../server/workspace-operations.js';
+import { autonomyDirective, autonomyProposal, createWorkspaceOperations } from '../server/workspace-operations.js';
+
+test('общая папка принимает чтение по полному пути и статус только выбранного Git-проекта', async t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const project = makeRepo(path.join(root, 'project'));
+  const other = makeRepo(path.join(root, 'other'));
+  const dataDir = path.join(root, 'runtime');
+  fs.mkdirSync(dataDir);
+  const workspaces = [project, other].map(dir => ({ path: dir, isGit: true }));
+  const actor = { id: 's_lead', atRoot: true, turnCount: 1 };
+  let allowed = true;
+  const run = createWorkspaceOperations({
+    store: { dataDir, db: { workspaces } },
+    sessions: { rootShellAllowed: () => allowed },
+    authorize: () => allowed ? { root, readableProjects: [project], turn: 1 } : { root: null },
+  });
+  const file = path.join(project, 'README.md');
+  const read = await run(actor, { action: 'read', path: file, if_read: 'new' });
+  assert.match(read.content, /line 1/);
+  assert.equal((await run(actor, { action: 'read', path: 'project/README.md', if_read: read.readId })).unchanged, true);
+  for (const dir of ['project', project]) {
+    assert.match((await run(actor, { action: 'git_status', path: dir })).stdout, /^## develop/);
+  }
+  await assert.rejects(run(actor, { action: 'git_status', path: project }, () => false), { status: 409 });
+  await assert.rejects(run(actor, { action: 'git_status' }), e =>
+    e.status === 403 && e.details?.execution === 'not_executed' && e.details.hint.includes('workspace_list'));
+  for (const dir of [other, root, 'project/missing', 'other/../project', dataDir]) {
+    await assert.rejects(run(actor, { action: 'git_status', path: dir }), { status: 403 });
+  }
+  await assert.rejects(run(actor, { action: 'read', path: path.join(other, 'README.md') }), { status: 403 });
+  await assert.rejects(run(actor, { action: 'write', path: file, text: 'unexpected' }), { status: 403 });
+  workspaces[0].isGit = false;
+  await assert.rejects(run(actor, { action: 'git_status', path: project }), { status: 403 });
+  workspaces[0].isGit = true;
+  allowed = false;
+  for (const action of ['read', 'git_status']) {
+    await assert.rejects(run(actor, { action, path: action === 'read' ? file : project }), e =>
+      e.status === 403 && e.details?.execution === 'not_executed' && e.details.hint.includes('areas') &&
+        !e.details.hint.includes('run_shell_command'));
+  }
+  assert.equal(gitIn(project, 'status', '--porcelain'), '');
+});
 
 test('only a clear user instruction changes autonomy', () => {
   assert.equal(autonomyDirective('Автономность: Без вопросов\nПроверь README'), 'no_questions');
@@ -102,6 +144,11 @@ test('a planned reader uses owned scratch and cannot mutate or follow a real jun
   assert.equal((await run({ action: 'read', path: '../outside/foreign.txt' })).status, 403);
   assert.equal((await run({ action: 'shell', text: 'dir && echo extra' })).status, 400);
   const area = (await run({ action: 'areas' })).body.temporary;
+  const nested = { zone: 'temp', path: 'reports/part/summary.md' };
+  assert.equal((await run({ ...nested, action: 'write', text: 'report' })).status, 200);
+  assert.equal((await run({ ...nested, action: 'keep' })).status, 200);
+  assert.equal((await run({ action: 'write', zone: 'temp', path: 'no-create/.git/file', text: 'report' })).status, 403);
+  assert.equal(fs.existsSync(path.join(area, 'no-create')), false);
   assert.equal((await run({ action: 'mkdir', zone: 'temp', path: 'run' })).status, 200);
   assert.equal((await run({ action: 'write', zone: 'temp', path: 'run/report.yaml', text: 'openapi: 3.0.0' })).status, 200);
   assert.equal((await run({ action: 'keep', zone: 'temp', path: 'run/report.yaml' })).status, 200);
@@ -115,12 +162,24 @@ test('a planned reader uses owned scratch and cannot mutate or follow a real jun
   assert.equal(fs.readFileSync(path.join(outside, 'foreign.txt'), 'utf8'), 'foreign');
   assert.equal(gitIn(repo, 'diff', 'HEAD', '--', 'README.md'), '');
   const collect = () => call(lead.id, 'workspace_ops', { action: 'artifact_read', source_node: 'read', path: 'run/report.yaml' });
+  const copy = () => call(lead.id, 'workspace_ops', { action: 'artifact_copy', source_node: 'read',
+    path: 'reports/part/summary.md', destination: 'collected/report.md' });
+  assert.equal((await copy()).status, 403);
   assert.equal((await collect()).status, 403);
   const finished = await call(reader.id, 'worker_done', { status: 'done', summary: 'README read', attemptId: reader.plan.attemptId, criteria: ['read'] });
   assert.equal(finished.status, 200, JSON.stringify(finished.body));
   assert.equal((await collect()).body.content, 'openapi: 3.0.0');
+  const copied = await copy();
+  assert.equal(copied.status, 200, JSON.stringify(copied.body));
+  assert.equal((await call(lead.id, 'workspace_ops', { action: 'read', zone: 'temp', path: 'collected/report.md' })).body.content, 'report');
+  assert.equal((await copy()).status, 409);
+  const available = await call(lead.id, 'workspace_ops', { action: 'artifact_list', source_node: 'read' });
+  assert.equal(available.status, 200);
+  assert.deepEqual(available.body.files.map(file => file.path).sort(), ['reports/part/summary.md', 'run/report.yaml']);
   fs.writeFileSync(path.join(area, 'run/report.yaml'), 'unverified replacement');
   assert.equal((await collect()).status, 409);
+  assert.equal((await call(lead.id, 'workspace_ops', { action: 'artifact_copy', source_node: 'read',
+    path: 'run/report.yaml', destination: 'collected/stale.yaml' })).status, 409);
 });
 
 test('a scoped writer edits its claim and removes only a temporary artifact created by that attempt', async (t) => {
@@ -136,12 +195,16 @@ test('a scoped writer edits its claim and removes only a temporary artifact crea
   const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
   const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const plan = await call(lead.id, 'submit_plan', { nodes: [{ id: 'writer', goal: 'Create a temporary test #hang 60000',
-    workspaceId: ws.id, access: 'write', acceptance: ['temporary test'], writePaths: ['src/test/Existing.java', 'src/test/Owned.java', 'src/test/Foreign.java'] }] });
+    workspaceId: ws.id, access: 'write', acceptance: ['temporary test'], writePaths: ['src/test/Existing.java', 'src/test/Owned.java', 'src/test/Foreign.java', 'reports/new/summary.md'] }] });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const writer = await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((row) =>
     row.parentId === lead.id && row.turnCount > 0 && row.inWorktree));
   const run = (args) => call(writer.id, 'workspace_ops', args);
   assert.equal((await run({ action: 'areas' })).body.access, 'writer');
+  assert.equal((await run({ action: 'write', path: 'other/blocked.txt', text: 'no' })).status, 403);
+  assert.equal(fs.existsSync(path.join(writer.cwd, 'other')), false);
+  assert.equal((await run({ action: 'write', path: 'reports/new/summary.md', text: 'report' })).status, 200);
+  assert.equal(fs.readFileSync(path.join(writer.cwd, 'reports/new/summary.md'), 'utf8'), 'report');
   assert.equal((await run({ action: 'check_start' })).status, 403);
   assert.equal((await run({ action: 'write', path: 'README.md', text: 'out of scope' })).status, 403);
   assert.equal((await run({ action: 'remove', path: 'src/test/Existing.java' })).status, 403);
@@ -164,7 +227,9 @@ test('a scoped writer edits its claim and removes only a temporary artifact crea
 
 test('ACP inherits automatic reads without approving compound commands or a junction', async (t) => {
   const dir = tmpDir();
-  const repo = makeRepo(path.join(dir, 'repo'));
+  const projects = path.join(dir, 'projects');
+  fs.mkdirSync(projects);
+  const repo = makeRepo(path.join(projects, 'repo'));
   const outside = path.join(dir, 'outside');
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, 'outside.txt'), 'outside');
@@ -195,17 +260,21 @@ test('ACP inherits automatic reads without approving compound commands or a junc
           options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }] });
         const read = await perm('read_file', { path: 'README.md' });
         const junction = await perm('read_file', { path: 'link/outside.txt' });
+        const extraFile = process.env.TEST_READ_EXTRA;
+        const extra = await perm('read_file', { path: extraFile });
+        const content = await request('fs/read_text_file', { sessionId, path: extraFile });
+        const outsideWrite = await request('fs/write_text_file', { sessionId, path: extraFile, content: 'changed' });
         const compound = await perm('run_shell_command', { command: 'dir && echo skipped' }, { serverId: 'harness' });
         const write = await request('fs/write_text_file', { sessionId, path: 'README.md', content: 'changed' });
-        fs.writeFileSync(process.env.TEST_PERMISSION_RESULT, JSON.stringify({ read, junction, compound, write, temp: process.env.TEMP, tmp: process.env.TMP }));
+        fs.writeFileSync(process.env.TEST_PERMISSION_RESULT, JSON.stringify({ cwd: process.cwd(), read, junction, compound, write, extra, content, outsideWrite, temp: process.env.TEMP, tmp: process.env.TMP }));
         return reply({ stopReason: 'end_turn' });
       }
       if (id !== undefined) reply({});
     });
   `);
-  const h = await startTestServer({ agents: { fixture: { launcher: 'mock', transport: 'acp', acpClientFs: true,
+  const h = await startTestServer({ workspaces: { root: projects, repos: [] }, agents: { fixture: { launcher: 'mock', transport: 'acp', acpClientFs: true,
     command: [process.execPath, fixture], approvalMode: 'auto', approvalModes: ['default', 'auto'],
-    env: { TEST_PERMISSION_RESULT: result } } } });
+    env: { TEST_PERMISSION_RESULT: result, TEST_READ_EXTRA: path.join(outside, 'outside.txt') } } } });
   t.after(async () => { await h.close(); rmrf(dir); });
   const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
   const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', approvalMode: 'auto', cwd: repo });
@@ -216,11 +285,29 @@ test('ACP inherits automatic reads without approving compound commands or a junc
   const observed = await waitFor(() => fs.existsSync(result) && JSON.parse(fs.readFileSync(result, 'utf8')));
   assert.equal(observed.read.outcome.optionId, 'once');
   assert.equal(observed.junction.outcome.outcome, 'cancelled');
+  assert.equal(observed.extra.outcome.outcome, 'cancelled');
+  assert.ok(observed.content.code);
   assert.equal(observed.compound.outcome.outcome, 'cancelled');
   assert.equal(observed.write.code, -32602);
   assert.equal(observed.temp, observed.tmp);
   assert.ok(path.relative(h.dataDir, observed.temp).startsWith('runs' + path.sep));
   assert.equal(gitIn(repo, 'diff', 'HEAD', '--', 'README.md'), '');
+  fs.symlinkSync(outside, path.join(projects, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  fs.unlinkSync(result);
+  const added = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', approvalMode: 'auto',
+    cwd: projects, includeDirs: [outside], prompt: 'Read the attached folder' });
+  assert.equal(added.status, 200, JSON.stringify(added.body.error));
+  assert.ok(added.body.readOnly && added.body.atRoot);
+  assert.deepEqual(added.body.includeDirs, [outside]);
+  const permitted = await waitFor(() => {
+    const item = fs.existsSync(result) && JSON.parse(fs.readFileSync(result, 'utf8'));
+    return item.cwd === projects && item;
+  }, { what: 'response in the shared folder' });
+  assert.equal(permitted.extra.outcome.optionId, 'once', JSON.stringify([added.body.includeDirs, added.body.delegatedApprovalMode, permitted.extra, permitted.content]));
+  assert.equal(permitted.content.content, 'outside');
+  assert.equal(permitted.outsideWrite.code, -32602);
+  assert.equal(fs.readFileSync(path.join(outside, 'outside.txt'), 'utf8'), 'outside');
+  assert.equal(permitted.junction.outcome.outcome, 'cancelled');
 });
 
 test('a configured writer check uses its existing admission and exact receipt', async (t) => {

@@ -1,0 +1,1 @@
+Filesystem Guard denied write_file: workspace_escape

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { satisfiesMcp } from './required-mcp.js';
 import { redactHistory } from './acp-recovery.js';
 import { turnBriefInstructions } from './agent-instructions.js';
 import { openVerificationIssues } from './orchestration-evidence.js';
@@ -257,7 +258,7 @@ function verifiedGoalResult(node) {
   if (node.kind === 'integration' && evidence.checks?.some((check) => check.ok && check.state === 'passed' &&
     snapshots.some((tree) => tree.fingerprint === check.fingerprint && tree.head === check.head))) return true;
   return !!(evidence.trust && evidence.checks?.length || evidence.requiredMcp?.some((fact) =>
-    fact.state === 'passed' && fact.attemptId === node.attemptId && fact.observation));
+    satisfiesMcp(fact) && fact.attemptId === node.attemptId && fact.observation));
 }
 
 export function assertGoalResults(plan, conditions, coverage, finalReport = false) {
@@ -291,7 +292,7 @@ export function guardGoalRevision(plan, nodes, messages, negative = () => false,
   const oldById = new Map(oldSpecs.map((s) => [s.id, s]));
   const decisions = own(messages).filter((m) => !m.imported && (!m.sessionId || m.sessionId === plan.owner) &&
     (m.kind === 'question' ? m.question.answeredBy === 'user' : m.from === 'user')).map((m) => ({ at: m.kind === 'question' ? m.question.answeredAt : m.at, target: retirementTarget(m), change: replacement(m) })).filter((d) => d.target || d.change);
-  const mcpLabel = (req) => req.server + '/' + (req.tool ?? '*') +
+  const mcpLabel = (req) => req.server + '/' + (req.tool ?? '*') + (req.purpose === 'report' ? ' [report]' : '') +
     (req.artifactPath ? ' ' + req.artifactPath : '') + (req.operation ? ' (' + req.operation + ')' : '') +
     (req.expect ? ' ' + req.expect.path.join('.') + '=' + JSON.stringify(req.expect.value) : '');
   const labels = new Map();
@@ -304,7 +305,7 @@ export function guardGoalRevision(plan, nodes, messages, negative = () => false,
     for (const req of spec.requiredMcp ?? []) {
       const label = mcpLabel(req);
       obligations.push({ label, satisfied: (n) => n.requiredMcp?.some((r) =>
-        r.server === req.server && (!req.tool || r.tool === req.tool) &&
+        r.server === req.server && r.purpose === req.purpose && (!req.tool || r.tool === req.tool) &&
         (!req.artifactPath || r.artifactPath === req.artifactPath) && (!req.operation || r.operation === req.operation) &&
         (!req.expect || JSON.stringify(r.expect) === JSON.stringify(req.expect))) });
     }

@@ -8,6 +8,32 @@ const secretOption = /(--(?:password|passwd|passphrase|token|secret|api[-_]?key)
 const prefix = (text, max) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
 const fullTextHashes = new WeakMap();
 
+// Some providers ask for a decision in their final prose instead of opening
+// a question card. A reminder must never act as the answer to that request.
+export function asksForDecision(text) {
+  const end = String(text ?? '').slice(-4000)
+    .replace(/^\s*(```|~~~)[^\n]*\n[\s\S]*?^\s*\1.*$/gm, '')
+    .replace(/^\s*>.*$/gm, '').replace(/[*_`]/g, '');
+  const lines = end.split(/\n|[.!?]\s+/u).map(line => line.trim().replace(/^(?:\d+[.)]|[-•])\s+/, ''));
+  return lines.some(line =>
+    /^(?:жду|ожидаю|дождусь) (?:от (?:тебя|вас) |(?:вашего|твоего) )?(?:подтверждения|разрешения|решения|выбора)(?!\p{L})/iu.test(line) ||
+    /^(?:жду|ожидаю) (?:вашего|твоего) ответа(?!\p{L})/iu.test(line) ||
+    /^(?:скажи(?:те)?|напиши(?:те)?|ответь(?:те)?)\s+[«"“'](?:делай|да|продолжай|ок|подтверждаю)[»"”']/iu.test(line) ||
+    /^(?:что выбирае(?:шь|те)|какой вариант выбирае(?:шь|те)|подтверди(?:те)?[, ]+(?:что |можно|ли |отправку|создание|публикацию))/iu.test(line) ||
+    /^(?:please confirm (?:before|whether|that)|(?:i(?:'m| am) )?waiting for your (?:approval|confirmation|decision))/i.test(line));
+}
+
+// Advice cannot change a checkbox. Only a provider receipt can settle it.
+export function planReviewHint(session) {
+  const left = session.planOpen?.length;
+  if (!left || session.orchestrationPlan || session.plan || session.parentId || session.investigationOnly ||
+      session.workflowVerifier || session.blindReview || session.sddParticipant || session.acpRecovery) return '';
+  return 'Сверь исходное поручение и последние ответы через read_chat_history(scope="requirements"). ' +
+    'В прежнем плане осталось шагов — ' + left + '. Обнови его через todo_write со стабильными id до следующей серии действий. ' +
+    'Отмени устаревшие шаги, отметь проверенное, выдели текущий шаг. При смене подхода измени оставшиеся пункты. ' +
+    'Не возобновляй отменённое. Выполни доступные шаги вместо обещания следующего действия.';
+}
+
 function stepText(content) {
   // Redact before shortening: a truncated credential can evade detection.
   const line = content.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\b(Bearer|Basic)\s+/gi, '$1 ');

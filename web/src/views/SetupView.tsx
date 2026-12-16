@@ -28,17 +28,6 @@ function useSetupAgent() {
   return agents.find((a) => a.id === defaultAgent && a.enabled) ?? agents.find((a) => a.enabled)
 }
 
-/** A prepared demo opens Home. A fresh profile gets setup even when GigaCode is already on PATH. */
-export function useSetupNeeded(): boolean | null {
-  const settings = useSettings()
-  const demo = useStore(s => s.demo)
-  const existing = useStore(s => s.sessions.some(x => !x.system && !x.virtual))
-  if (demo || settings?.user?.setupDone) return false
-  if (!settings) return null
-  return !existing
-}
-
-
 const steps = ['Агент и папка', 'Порядок работы', 'Проверка и навыки']
 const strategies = [{ value: 'adaptive', label: 'По сложности задачи' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Команда' }, { value: 'plan', label: 'Только план' }] as const
 

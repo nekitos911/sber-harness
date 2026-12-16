@@ -11,8 +11,8 @@ const starts = { day: 'с 00:00', week: 'с понедельника', all: 'в�
 const number = new Intl.NumberFormat('ru-RU')
 const dates = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' })
 const compact = new Intl.NumberFormat('ru-RU', { notation: 'compact', maximumFractionDigits: 1, roundingMode: 'floor' })
-function display({ value, partial }: TokenTotals['total'], format = number) {
-  return value == null ? '—' : (partial ? '≥' : '') + format.format(value)
+function display({ value, partial, live }: TokenTotals['total'], format = number) {
+  return value == null ? '—' : (live ? '≈' : partial ? '≥' : '') + format.format(value)
 }
 
 function UsageRow({ label, usage }: { label: string; usage: TokenTotals }) {
@@ -20,7 +20,7 @@ function UsageRow({ label, usage }: { label: string; usage: TokenTotals }) {
   return <div className="token-row">
     <span className="ellipsis" title={label}>{label}</span>
     <span className="num" data-tip={value != null ? 'Вход ' + display(usage.input) + ' · Выход ' + display(usage.output) : undefined}>
-      {value != null ? display(usage.total) : 'Нет данных'}
+      {value != null ? display(usage.total) : usage.waiting ? 'Ждём статистику' : 'Нет данных'}
     </span>
   </div>
 }
@@ -29,7 +29,7 @@ function Breakdown({ usage, data, period, scope, range }: {
   usage: TokenTotals; data: ReturnType<typeof tokenBreakdown>; period: TokenPeriod; scope: TokenScope; range: ReturnType<typeof tokenRange>
 }) {
   const { active, team, projects } = data
-  const measured = projects.filter(p => p.usage.total.value != null)
+  const measured = projects.filter(p => p.usage.total.value != null || p.usage.waiting)
   const total = usage.total.value
   const chat = active && !active.virtual ? tokenTotals([active], range) : null
   const pct = total && usage.input.value && usage.output.value ? 100 * usage.input.value / total : null
@@ -38,17 +38,27 @@ function Breakdown({ usage, data, period, scope, range }: {
       {scope !== 'chat' && ' · включая архив'}</small>
     <div className="token-total" aria-live="polite">
       {total != null ? <>
-        <div className="token-number"><span>{usage.total.partial ? 'Учтено' : 'Итого'}</span><strong className="num">{display(usage.total)}</strong></div>
+        <div className="token-number"><span>{usage.total.live ? 'Предварительно' : usage.total.partial ? 'Учтено' : 'Итого'}</span><strong className="num">{display(usage.total)}</strong></div>
         {pct != null && <span className="token-track token-split" aria-hidden><i style={{ width: pct + '%' }} /></span>}
         <div className="token-legend">
           <span>Вход <b className="num">{usage.input.value == null ? 'Нет данных' : display(usage.input)}</b></span>
           <span>Выход <b className="num">{usage.output.value == null ? 'Нет данных' : display(usage.output)}</b></span>
         </div>
-      </> : <p>{range ? 'Нет данных за период.' : 'Нет данных. Агент ещё не сообщил расход токенов.'}</p>}
+        <div className="token-accounting">
+          {usage.cache ? <>
+            <div>Вход из кэша <span className="num">{number.format(usage.cache.read)}</span></div>
+            <div>Вход без кэша <span className="num">{number.format(usage.cache.uncached)}</span></div>
+            {usage.cache.unknown > 0 && <div>Вход без сведений о кэше <span className="num">{number.format(usage.cache.unknown)}</span></div>}
+          </> : usage.input.value != null && <small>Доля кэша во входе неизвестна.</small>}
+          {!!usage.total.live && <div>В незавершённых ходах <span className="num">≈{number.format(usage.total.live)}</span></div>}
+        </div>
+        <small>Вход учитывает контекст каждого запроса. Чтение из кэша уже входит в сумму. Стоимость зависит от тарифа.</small>
+      </> : <p>{usage.waiting ? 'Ждём статистику текущего хода.' : range ? 'Нет данных за период.' : 'Нет данных. Агент ещё не сообщил расход токенов.'}</p>}
+      {usage.waiting && total != null && <small>По части текущих ходов ещё нет данных.</small>}
       {usage.incompleteHistory ? <small>История неполная. Учтены только полученные данные о расходе за период.</small>
         : usage.total.partial && <small>Не все чаты передали полную статистику.</small>}
     </div>
-    {total != null && scope === 'all' && <>
+    {(total != null || usage.waiting) && scope === 'all' && <>
       {chat && <UsageRow label="Текущий чат" usage={chat} />}
       {(team.length > 1 || active?.virtual) && <details>
         <summary>Чат с командой <span>{display(tokenTotals(team, range).total)}</span><ChevronDown /></summary>
@@ -113,8 +123,9 @@ export function TokenUsage() {
   const localOnly = Object.hasOwn(overrides, storageKey)
   const limit = useMemo(() => localOnly ? overrides[storageKey] : readThreshold(storageKey),
     [overrides, storageKey, localOnly, revision])
-  const warning = limit != null && usage.total.value != null && usage.total.value >= limit
-  const hint = ['Токены', labels[period], name, usage.total.value == null ? 'нет данных за период' : display(usage.total),
+  const settled = (usage.total.value ?? 0) - (usage.total.live ?? 0)
+  const warning = limit != null && settled >= limit
+  const hint = ['Токены', labels[period], name, usage.total.value == null ? usage.waiting ? 'ждём статистику' : 'нет данных за период' : display(usage.total),
     warning && 'порог достигнут', !connected && 'нет связи'].filter(Boolean).join(' · ')
   const save = (next: number | null) => {
     try {
@@ -176,7 +187,7 @@ export function TokenUsage() {
         }}>Отключить</button>}
       </form>
       <small id="token-limit-status" role="status" data-warning={warning || undefined}>
-        {name} · {display(usage.total)} {periods[period]}. {period === 'day' ? 'Отсчёт с местной полуночи. ' : period === 'week' ? 'Отсчёт с понедельника. ' : ''}
+        {name} · {usage.total.live ? 'подтверждено ' + number.format(settled) : display(usage.total)} {periods[period]}. {period === 'day' ? 'Отсчёт с местной полуночи. ' : period === 'week' ? 'Отсчёт с понедельника. ' : ''}
         Предупреждение не останавливает работу.
       </small>
       </details>

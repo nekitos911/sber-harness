@@ -57,11 +57,25 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   }
   const out: Item[] = []
   const edits = new Map<number, Message[]>()
+  const questionTurns = new Map<string, number>()
+  const continuations = new Set<number>()
   for (const message of list) {
+    // A native question can resume the same request as a new CLI turn.
+    // Move the existing edit list only once the continuation has edits.
+    if (mode !== 'diagnostic' && message.kind === 'question') questionTurns.set(message.id, message.turn)
+    if (message.kind === 'user' && message.from === 'user' && !message.imported) {
+      if (message.answerTo && questionTurns.get(message.answerTo) === message.turn - 1) continuations.add(message.turn)
+      else if (!message.answerTo) continuations.delete(message.turn)
+    }
     if (message.kind !== 'tool' || message.tool?.status !== 'ok' || toolKind(message.tool.name) !== 'edit') continue
-    const turn = edits.get(message.turn)
-    if (turn) turn.push(message)
-    else edits.set(message.turn, [message])
+    let rows = edits.get(message.turn)
+    if (!rows && continuations.has(message.turn)) {
+      rows = edits.get(message.turn - 1)
+      edits.delete(message.turn - 1)
+    }
+    if (!rows) rows = []
+    rows.push(message)
+    edits.set(message.turn, rows)
   }
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
@@ -119,7 +133,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     const turnEnds = !after || after.turn !== list[i].turn
     if (turnEnds) {
       const turn = edits.get(list[i].turn)
-      if (turn) out.push({ kind: 'files', key: `files-${list[i].turn}`, msgs: turn })
+      if (turn) out.push({ kind: 'files', key: `files-${turn[0].turn}`, msgs: turn })
     }
   }
   return out
