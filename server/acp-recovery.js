@@ -278,7 +278,7 @@ export function acpRecoveryContext(messages, failedTurn, parentId) {
   return [
     requirements && 'Все требования этого чата и ответы пользователя переданы ниже. Повторно запрашивать их не нужно. Сверь уже выполненное по имеющимся данным, даже если чтение истории недоступно.\n' + requirements,
     !requirements && original && `Исходная цель из чата (${original.id}):\n${redactHistory(clean(original.text, 2200))}`,
-    !requirements && `Требования приведены частично. Для остальных используй read_chat_history(scope="requirements") до next=null. Если чтение недоступно, сверь доступную часть по файлам и квитанциям и укажи, что осталось неизвестным. Уточнений: ${obligations.length}.`,
+    !requirements && `Требования приведены частично. Используй переданный блок истории, файлы и квитанции. Отметь, каких данных не хватает. Уточнений: ${obligations.length}.`,
     ...(!requirements ? failed.slice(-3).map(m => `Входные данные прерванного запроса (${m.id}, результат неизвестен): ${clean(m.text, 700)}`) : []),
     plan && `Последний план (${plan.id}): ${clean(plan.text, 400)}`,
     assistant && `Последний ответ агента (${assistant.id}): ${clean(assistant.text, 500)}`,

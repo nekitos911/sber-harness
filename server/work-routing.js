@@ -400,6 +400,15 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const result = { sessionId, routing, queued: false };
     if (request.phase === 'cancelled' || request.phase === 'rejected') return { ...result, routingStatus: request.phase };
     if (request.phase === 'pending') return { ...result, routingStatus: pending.has(request.key) ? 'pending' : 'interrupted' };
+    // Older builds stored the release picker as a route to the same chat.
+    // It has no user delivery to match against the transcript. Only retire
+    // it after the server recorded that its question was answered or skipped.
+    if (request.bound && request.deliveryExpected === false && !request.jumped &&
+        request.kind === 'reuse' && run.strategy === 'reuse' && !run.selection &&
+        request.message?.sourceId === request.targetId && request.targetId === sessionId &&
+        sessions.find(sessionId)?.releaseIntake === null) {
+      return { ...result, routingStatus: 'routed', resolvedIntakeId: request.message.clientMessageId };
+    }
     if (!request.deliveryExpected) return { ...result, ...(request.jumped && { jumped: true }),
       routingStatus: request.kind === 'reuse' ? 'routed' : 'selection_required' };
     const receipt = request.bound && sessions.readDelivery(sessionId, request.receiptId ?? request.message.clientMessageId, request.key);
@@ -577,7 +586,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const repairing = admission?.run.selection?.action === 'rework' || remainingWorkRequest(addressInput);
     const statusQuery = workControlIntent(query) === 'status';
     const verbatim = delivery.cut || query.startsWith('/') || statusQuery;
-    const ref = selectors(addressInput, scope);
+    const keepOwner = options.keepOwner === true;
+    const ref = keepOwner ? { taskIds: [], workspaceIds: [] } : selectors(addressInput, scope);
     // A single, unquoted tracker URL can supply context for a read-only investigation.
     // It does not choose a chat, start a writer or assign an existing task.
     if (investigating && !ref.taskIds.length && !ref.sessionId && !ref.runId && !/[\r\n]/u.test(addressInput)) {
@@ -585,7 +595,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       const key = links.length === 1 && configuredTaskKey(links[0].trim().replace(/[.,;:!?]+$/, ''), config.integrations?.tasks?.urlTemplate);
       if (key) ref.taskIds = [key];
     }
-    const targets = scope.taskIds ? scope.taskIds.map(id => {
+    const targets = keepOwner ? null : scope.taskIds ? scope.taskIds.map(id => {
       const task = db.tasks.find(item => item.id === id);
       if (!task || task.hidden || task.status === 'done' || !workspace(task.workspaceId) || !scope.workspaceIds.includes(task.workspaceId)) fail(409, 'Карточка недоступна для групповой передачи');
       return { taskId: id, externalId: task.externalId ?? null, workspaceId: task.workspaceId };
@@ -603,7 +613,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const knownWork = task && (task.assigneeSessionId || plans().some((plan) => plan.nodes.some((node) => node.taskId === task.id)));
     if (!ref.workspaceIds.length && workspace(task?.workspaceId)) ref.workspaceIds.push(task.workspaceId);
     const unassignedTask = repairing && task && !knownWork && !ref.runId && !ref.sessionId && !ref.worktree;
-    const resuming = !targets && !statusQuery && !readQuestion && !investigating && !unassignedTask && (selectsContinuation(addressInput, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
+    const resuming = !keepOwner && !targets && !statusQuery && !readQuestion && !investigating && !unassignedTask && (selectsContinuation(addressInput, scope) || !!ref.runId || !!ref.sessionId || !!knownWork || !!ref.worktree || current?.workRoute?.state === 'selection_required');
     const resumeTopic = continuationTail(addressInput);
     const thematic = resuming && !repairing && resumeTopic && hasResumeTopics(resumeTopic) && !current?.turnCount &&
       !ref.runId && !ref.sessionId && !ref.taskIds.length && !ref.worktree &&
@@ -758,6 +768,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       return assignee && !assignee.archived && !['done', 'failed', 'stopped'].includes(assignee.status);
     })) fail(409, 'У выбранной карточки уже есть исполнитель');
     const canAttach = current && !current.turnCount && (!current.routingId || current.workRoute?.state === 'selection_required');
+    if (keepOwner && current && !canAttach) fail(409, 'Состояние чата изменилось во время приёма сообщения.');
     const session = canAttach ? current : await sessions.create({ ...options, ...agentOptions,
       userModelOverride: options.userRequest ? options.model : undefined, kind: 'chat', cwd: root.path, workspaceId: root.id, role: 'coordinator', atRoot: true, prompt: undefined });
     if (cancelled()) {
@@ -1042,7 +1053,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       const source = assessmentSource(session);
       const lease = sessions.mcpAttempt(session.id).id;
       const action = args.action ?? 'new';
-      const target = args.target_session_id;
+      const target = args.target_session_id === undefined && ['continue', 'rework'].includes(action)
+        ? session.id : args.target_session_id;
       const currentParts = run && action === 'new' && finding === 'independent_parts' && !target && args.source_message_id == null;
       if (!currentParts && source.id !== args.source_message_id) fail(409, 'Оценка относится к другому сообщению');
       if (['continue', 'rework'].includes(action) !== !!target) fail(400, 'Для продолжения или доработки нужен точный ID чата');

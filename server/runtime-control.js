@@ -59,7 +59,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     if (sample) return sample.memoryBudgetExceeded;
     if (!demand) return false;
     // Slow OS accounting may finish later for the UI. Never hold a start on a hung collector.
-    if (measuringUntil !== null) return performance.now() < measuringUntil;
+    if (measuringUntil !== null) return performance.now() < measuringUntil ? 'memory_sample' : false;
     if (!budgetMiB() && !sessions.hasResourceChildren()) {
       try { return process.memoryUsage.rss() >= memoryBudgetBytes(0); }
       catch (error) { if (!accessError(error)) throw error; return false; }
@@ -71,7 +71,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       if (result.memoryBudgetExceeded) sessions.refreshAcpPool();
       sessions.wakeExecution();
     }, () => { measuringUntil = null; });
-    return true;
+    return 'memory_sample';
   };
   let mode = db.runtimePaused ? 'paused' : 'running';
   async function awaitMeasurement() {

@@ -229,6 +229,20 @@ test('inspect_context combines the current request with Git and project checks w
   assert.equal((await inspect({ include_checks: true, check_paths: ['../beta/README.md'] })).status, 400);
 });
 
+test('continue without another address assesses the current chat, not a title match', async t => {
+  const x = await setup(t);
+  const old = await x.prior('Оценить кеш отчётов');
+  const id = await x.open('Проверь кеш отчётов. #hang 12000');
+  const { assess } = await x.agent(id);
+  const reply = await assess({ action: 'continue' });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.state, 'ready');
+  assert.equal(reply.body.executionMode, 'solo');
+  assert.deepEqual(await assess({ action: 'continue', target_session_id: id }), reply);
+  assert.equal((await assess({ action: 'continue', target_session_id: old })).status, 409);
+  assert.equal((await x.session(old)).turnCount, 1);
+});
+
 test('a live unbound lead can assess paraphrased scope once using the current source, not a stale request', async t => {
   const x = await setup(t);
   const id = await x.open('У этих двух частей нет общих зависимостей. Возьмём обе. #hang 12000');

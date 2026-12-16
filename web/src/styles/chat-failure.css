@@ -1,3 +1,48 @@
+.chat-confirm-result {
+  container: confirm-result / inline-size;
+  min-width: 0;
+  max-height: min(50vh, 410px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--ground);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-2);
+  padding: 10px 14px 6px;
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+.confirm-result-head, .confirm-result-actions, .confirm-result-actions label,
+.chat-confirm-result summary { display: flex; align-items: center; gap: 8px; }
+.confirm-result-head > svg { flex: none; width: 16px; height: 16px; color: var(--lamp-run); }
+.confirm-result-head strong { font-weight: 600; font-size: var(--fs-base); }
+.confirm-result-head .btn { flex: none; margin-inline-start: auto; }
+.chat-confirm-result > p:not(.field-error), .confirm-result-log p {
+  margin: 3px 0 11px 24px; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.5;
+}
+.confirm-result-actions { flex-wrap: wrap; justify-content: space-between; gap: 8px 14px; padding: 9px 0 5px; border-top: 1px solid var(--rule); }
+.confirm-result-actions label { cursor: pointer; min-height: 28px; }
+.confirm-result-actions input { margin: 0; flex: none; }
+.confirm-result-actions .btn { min-width: 112px; max-width: 100%; }
+.chat-confirm-result summary {
+  list-style: none; width: fit-content; min-height: 26px; font-size: var(--fs-sm); color: var(--ink-3); cursor: pointer;
+}
+.chat-confirm-result summary::-webkit-details-marker { display: none; }
+.chat-confirm-result summary:hover { color: var(--ink); }
+.chat-confirm-result summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: var(--r-1); }
+.chat-confirm-result summary svg { width: 12px; height: 12px; flex: none; }
+.chat-confirm-result details[open] summary svg { transform: rotate(90deg); }
+.confirm-result-log { padding: 2px 0 4px 14px; }
+.confirm-result-log p { margin: 0 0 4px; }
+.confirm-result-log pre { background: var(--well); color: var(--ink-2); padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+@container confirm-result (max-width: 410px) {
+  .confirm-result-head { display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; }
+  .confirm-result-head .btn { grid-column: 2; justify-self: start; margin-inline-start: -6px; }
+  .chat-confirm-result > p:not(.field-error) { margin: 4px 0 10px; }
+  .confirm-result-actions { gap: 4px; }
+  .confirm-result-actions .btn { width: 100%; }
+}
+
 .chat-review-strip {
   min-width: 0;
   padding: 2px 6px;

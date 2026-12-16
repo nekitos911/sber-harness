@@ -40,7 +40,7 @@ test('guarded steer admits once and returns receipts ahead of stale state checks
   assert.equal(history.filter(message => message.clientMessageId === key('retry')).length, 1);
 });
 
-test('guarded admission cannot overtake asynchronous message routing', async () => {
+test('guarded admission cannot overtake an in-place composer delivery', async () => {
   const handlers = new Map();
   const session = { id: 'chat', kind: 'chat', status: 'done', turnCount: 2, cwd: '/fixture' };
   const { promise, resolve } = Promise.withResolvers();
@@ -55,11 +55,11 @@ test('guarded admission cannot overtake asynchronous message routing', async () 
       get: () => session, userInputRestriction: () => null, cliLive: () => false,
       readDelivery: (_id, key) => receipts.get(key), isRunning: () => false, executionQueued: () => false,
       attachmentsDir: () => null, steerAdmissionVersion: () => session.version,
-      deliver: () => { newDeliveries++; },
+      deliver: () => { newDeliveries++; enter(); return promise; },
     },
     routing: {
       rootFor: () => null, readMessage: () => null, replayMessage: () => null,
-      choose: () => { enter(); return promise; },
+      choose: () => assert.fail('a composer send does not answer a routing card'),
     },
   });
   session.version = 'before-stop';
@@ -78,5 +78,5 @@ test('guarded admission cannot overtake asynchronous message routing', async () 
   const unknown = { receipt: { clientMessageId: body.clientMessageId, state: 'unknown_delivery' } };
   receipts.set(body.clientMessageId, unknown);
   assert.deepEqual(recover(), unknown);
-  assert.equal(newDeliveries, 0);
+  assert.equal(newDeliveries, 1);
 });

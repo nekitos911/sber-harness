@@ -1,11 +1,12 @@
 import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkLaunchAutonomy, titleFrom } from './sessions.js';
+import { checkLaunchAutonomy, originalRequestBlock, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey, exactTaskIntent, nativeTemplate } from './task-intent.js';
 import { fullTaskCommand, isWorkProject } from './work-routing.js';
 import { render } from './orchestration.js';
+import { DEFAULT_TASK_PROMPT, effectiveTaskPromptTemplate } from './orchestration-templates.js';
 import { launchers } from './launchers.js';
 import { codeHints, hintsLine } from './hints.js';
 import { targetRequest, resolveTargetPlan } from './releases.js';
@@ -160,9 +161,17 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     if (task) {
       if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
       const start = async (binding) => {
-        const s = await orch.start(task.id, { ...launch, agent, notes, workspaceId: atRoot ? undefined : root.id,
+        // This route derives notes from its own input. A bound start carries that
+        // input verbatim, so the standard card needs only the stored task fields.
+        const standardCard = binding && effectiveTaskPromptTemplate(config, agent) === DEFAULT_TASK_PROMPT;
+        const boundStart = binding && { ...binding, existingClarification: !!notes || binding.hasAttachments };
+        if (standardCard && !binding.hasAttachments && !binding.sourceHasAttachments) {
+          boundStart.send = (session, executionText, recordOnly) => binding.send(session,
+            executionText ? executionText + originalRequestBlock(original) : executionText, recordOnly);
+        }
+        const s = await orch.start(task.id, { ...launch, agent, notes: standardCard ? '' : notes, workspaceId: atRoot ? undefined : root.id,
           location: atRoot && !task.workspaceId ? 'root' : undefined,
-          initial: binding && { ...binding, existingClarification: !!notes || binding.hasAttachments }, nativeStart: !fullTaskCommand(input) });
+          initial: boundStart, nativeStart: !fullTaskCommand(input) });
         if (!s.jumped) await trackerOnStart(tasks.get(task.id));
         return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
       };
@@ -233,9 +242,9 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       originalText: delivery.displayText ?? text,
       userRequest: true,
       receiptId: delivery.clientMessageId ?? randomUUID(),
-      startTask: ({ cancelled, send }) => handoff({
+      startTask: ({ cancelled, send, hasAttachments }) => handoff({
         body: { input: text, ...(where.kind !== 'root' ? { workspaceId: where.id } : {}), ...startOptions },
-        initial: { target, current: initialSession, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
+        initial: { target, current: initialSession, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, sourceHasAttachments: hasAttachments, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
           ...(initialSession && fs.existsSync(sessions.attachmentsDir(initialSession.id)) ? [sessions.attachmentsDir(initialSession.id)] : [])] },
       }),
     }, {}, initialSession, delivery);

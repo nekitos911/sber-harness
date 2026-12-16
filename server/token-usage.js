@@ -29,13 +29,20 @@ export function turnTokenUsage() {
   const finalSample = final => sample({ input: final?.inputTokens, output: final?.outputTokens, cacheRead: final?.cacheRead },
     steps.at(-1)?.at ?? fallback?.at ?? Date.now());
   const observed = () => steps.length || !fallback ? steps : [fallback];
+  const receipts = confirmed => {
+    if (!confirmed) return observed();
+    // Both totals must match before step receipts can supply missing cache
+    // coverage. Unscoped fallback telemetry cannot establish that coverage.
+    if (confirmed.cacheRead === undefined && steps.length &&
+        steps.reduce((sum, step) => sum + step.tokensIn, 0) === confirmed.tokensIn &&
+        steps.reduce((sum, step) => sum + step.tokensOut, 0) === confirmed.tokensOut) return steps;
+    return [confirmed];
+  };
   return {
     // Compression and the continuation have separate session/prompt totals.
     // The final receipt of one cannot replace another prompt's measured work.
     nextPrompt(final) {
-      const confirmed = finalSample(final);
-      if (confirmed) previous.push(confirmed);
-      else for (const step of observed()) previous.push(step);
+      for (const step of receipts(finalSample(final))) previous.push(step);
       steps.length = 0;
       fallback = undefined;
       boundary = false;
@@ -75,19 +82,19 @@ export function turnTokenUsage() {
       boundary = false;
     },
     total(final, partial = false) {
-      const confirmed = finalSample(final);
-      if (confirmed && !previous.length) {
-        const { at, ...usage } = confirmed;
-        return usage;
-      }
       const sum = { tokensIn: 0, tokensOut: 0 };
-      const current = confirmed ? [confirmed] : observed();
-      const receipts = previous.length ? previous.concat(current) : current;
-      for (const step of receipts) {
+      const confirmed = finalSample(final);
+      const current = receipts(confirmed);
+      if (confirmed && current[0] === confirmed && !previous.length) {
+        const { at, ...usage } = confirmed;
+        return { ...usage, ...(partial && { partialUsage: true }) };
+      }
+      const all = previous.length ? previous.concat(current) : current;
+      for (const step of all) {
         sum.tokensIn += step.tokensIn;
         sum.tokensOut += step.tokensOut;
       }
-      if (receipts.length) sum.tokenSteps = receipts;
+      if (all.length) sum.tokenSteps = all.slice();
       if (partial || !current.length) sum.partialUsage = true;
       return sum;
     },

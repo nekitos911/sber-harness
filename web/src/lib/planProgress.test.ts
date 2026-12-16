@@ -22,6 +22,8 @@ test('pending work has no implied slot, process or accepted result', () => {
   assert.equal(nodeStatus(node('running'), {report:{status:'done'}} as Session), 'отчёт получен')
   assert.equal(nodeStatus(node('verifying'), undefined, 'build'), 'ожидает слота проверки')
   assert.equal(nodeStatus(node('running'), undefined, 'memory'), 'ожидает свободной памяти')
+  assert.deepEqual(nodeFacts(node('dispatching'), undefined, 'memory_sample'),
+    { group: 'starting', icon: 'queued', label: 'Проверяем доступную память' })
   const p = plan(node('cancelled'), node('blocked'), node('accepted', { unknown: true }))
   assert.equal(planCounts(p).accepted, 0)
   assert.equal(planCounts(p).settled, false)

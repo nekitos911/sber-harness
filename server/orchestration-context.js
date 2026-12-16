@@ -16,7 +16,7 @@ export function createContextInspection({
     config, sessions, tasks, routing, mcp, native, db, findWs, gitCfg, isActive,
     conflictOwner, boundTask, planView, loadProfile, profileChoices, assignmentActor, teamMembership, planTeam, descendants, toolAllowed,
 }) {
-  async function inspectContext(caller, taskId, teamOffset) {
+  async function inspectContext(caller, taskId, teamOffset, { skillSearch = false } = {}) {
     const membership = teamMembership(caller);
     if (caller && taskId && !membership && taskId !== caller.taskId &&
         !descendants(caller).some(child => child.taskId === taskId && !child.blindReview)) fail(403, 'Задача вне области чата');
@@ -25,6 +25,10 @@ export function createContextInspection({
         (membership.node || !membership.plan.nodes.some(n => n.taskId === taskId))) fail(403, 'Задача вне области плана');
     const task = taskId ? tasks.get(taskId) : caller?.taskId ? tasks.find(caller.taskId) : null;
     if (task && caller?.parentId && caller.taskId !== task.id) fail(403, 'чужая задача вне области исполнителя');
+    if (skillSearch) {
+      const plan = membership && !membership.node ? membership.plan : null;
+      return plan ? { planRef: { id: plan.id, revision: plan.revision } } : {};
+    }
     const ws = task && findWs(task.workspaceId);
     const entries = task ? (task.worktrees || []).slice(0, 16) : [];
     if (ws?.isGit && task.branch && !entries.length) {
@@ -190,7 +194,8 @@ export function createContextInspection({
         } }), mediated, delegated, reason: direct ? null : reason ?? null, permissionReason };
     });
     const profiles = agentCfg.launcher === 'gigacode' ? catalog.profiles : installedProfiles({ agentCfg, cwd, projectDirs });
-    const hooks = catalog.hooks?.map(({ source, event, identity, state }) => ({ source, event, identity, state }));
+    const hooks = catalog.hooks?.map(({ source, extension, event, identity, state }) =>
+      ({ source, ...(extension !== undefined && { extension }), event, identity, state }));
     const commands = current && actor.providerCommands ? { turn: actor.providerCommands.turn,
       names: (actor.providerCommands.names ?? []).filter(n => typeof n === 'string' && /^\/?[\w.:-]{1,96}$/.test(n)).slice(0, 40) } : null;
     const result = { commands: current ? commands ?? null : null, hooks: hooks ?? [], agent: agentId, workspaceId, preview: !current,

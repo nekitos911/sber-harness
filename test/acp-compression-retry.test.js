@@ -27,7 +27,8 @@ test('recovery includes short requirements and user answers without depending on
   assert.equal(compressionCheckpoint([...prior, { ...prior.at(-1), tool: { status: 'running' } }], 2), null);
   const large = [...prior, { id: 'm6', turn: 2, kind: 'user', from: 'user', text: 'a '.repeat(7000) }];
   assert.equal(compressionCheckpoint(large, 2), null);
-  assert.match(acpRecoveryContext(large, 2), /read_chat_history.*requirements/);
+  assert.match(acpRecoveryContext(large, 2), /частично.*блок истории/);
+  assert.doesNotMatch(acpRecoveryContext(large, 2), /read_chat_history|question_list|exit_plan_mode/);
 });
 
 test('a bounded set of short instructions can span multiple UI history pages', () => {

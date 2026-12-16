@@ -193,7 +193,8 @@ for (const mode of ['death', 'terminated-effect', 'death-clean', 'death-write', 
     assert.equal(notes[0].recoveryInfo.confirmationRequired, true);
     const [original, inspection] = f.calls();
     assert.notEqual(inspection.sessionId, original.sessionId);
-    assert.match(inspection.prompt, /read_chat_history/);
+    assert.match(inspection.prompt, /отдельным блоком истории/);
+    assert.doesNotMatch(inspection.prompt, /read_chat_history|question_list|exit_plan_mode/);
     assert.match(inspection.prompt, /Не меняй файлы/);
     assert.match(inspection.prompt, /Наблюдение Git: ветка fixture/);
     assert.doesNotMatch(inspection.prompt, /ORIGINAL-NEVER-REPLAY-FIXTURE|NEXT-QUEUED-FIXTURE/);

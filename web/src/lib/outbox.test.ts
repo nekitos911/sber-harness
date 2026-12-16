@@ -72,6 +72,26 @@ class ApiError extends Error {
     this.data = data
   }
 }
+test('an old question bubble settles on its exact resolved intake without POST or loss of uncertain messages', async () => {
+  const group = browser()
+  for (const id of ['old-choice', 'other', 'missing-receipt']) {
+    group.values.set('harness.outbox.entry.' + id, JSON.stringify({
+      sessionId: 'chat', id, text: id, routingStatus: 'routed', targetId: 'chat',
+    }))
+  }
+  const calls: string[] = []
+  const tab = group.tab(async (method, url) => {
+    calls.push(method)
+    if (url.endsWith('missing-receipt')) return { routingStatus: 'unknown_delivery', sessionId: 'chat' }
+    return { routingStatus: 'routed', sessionId: 'chat', resolvedIntakeId: 'old-choice' }
+  })
+  tab.reconcileOutbox('chat')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(tab.read().map(item => item.id).sort(), ['missing-receipt', 'other'])
+  assert.equal(group.values.has('harness.outbox.entry.old-choice'), false)
+  assert.deepEqual(calls, ['GET', 'GET', 'GET'])
+})
+
 const deniedPost = async () => { throw new ApiError('Rejected', 403) }
 const noRequests = async () => { assert.fail('Unexpected request') }
 const tick = () => new Promise(resolve => setImmediate(resolve))

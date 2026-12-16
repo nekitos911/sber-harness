@@ -42,6 +42,10 @@ const fixture = `
         status: 'idle', preview: '', cwd: '/synthetic/checkouts/feature', workspaceId: 'fast',
         worktreePath: '/synthetic/checkouts/feature', worktreeKind: 'linked',
         createdAt: now, lastActivityAt: now, updatedAt: now },
+      { id: 'mainchat', kind: 'chat', agent: 'mock', title: 'Проверка расчётов',
+        status: 'idle', preview: '', cwd: '/synthetic/slow', workspaceId: 'slow',
+        worktreePath: '/synthetic/slow', worktreeKind: 'main',
+        createdAt: now, lastActivityAt: now, updatedAt: now },
       { id: 'moving', kind: 'chat', agent: 'mock', title: 'Moving chat',
         status: 'idle', preview: '', cwd: '/synthetic/checkouts/detached', workspaceId: 'slow',
         worktreePath: '/synthetic/checkouts/detached', worktreeKind: 'linked',
@@ -85,11 +89,12 @@ try {
             if (id === 'slow') {
               await slow
               body = [
+                { path: '/synthetic/slow', branch: 'trunk', main: true, head: origin },
                 { path: '/synthetic/checkouts/detached', branch: null, main: false, detached: true, head,
                   meta: { createdBy: 'user', createdFrom: { ref: '', commit: origin } } },
                 { path: '/synthetic/checkouts/external', branch: 'external', main: false, head, comparisonBase: 'trunk' },
                 { path: '/synthetic/checkouts/local', branch: 'topic/' + 'long-branch-name-'.repeat(10), main: false,
-                  head, comparisonBase: 'develop', dirty: 3, meta: { createdBy: 'user', label: 'Длинный ярлык ' + 'дерева '.repeat(24) } },
+                  head, comparisonBase: 'develop', dirty: 3, meta: { createdBy: 'user', createdFrom: { ref: 'refs/heads/trunk', commit: origin }, label: 'Длинный ярлык ' + 'дерева '.repeat(24) } },
               ]
             }
             if (id === 'fast') {
@@ -152,7 +157,7 @@ try {
   const moving = 'document.querySelector("#project-children-slow [data-session-id=moving]")'
   const tree = 'document.querySelector("#project-children-fast .tree-wt-target")'
   assert.ok(await evaluate(`!!${chat}`), 'the delivered chat must render while Git is blocked')
-  assert.equal(await evaluate(`!!${moving} && !${moving}.closest('.sb-linked')`), true)
+  assert.equal(await evaluate(`!!${moving} && !${moving}.closest('.sb-spaces')`), true)
   assert.match(await evaluate(`${tree}.getAttribute('aria-description')`), /Ожидаются сведения Git/)
   assert.equal(await evaluate('document.querySelectorAll("#project-children-fast .tree-wt .actions button").length'), 0)
   assert.ok(await evaluate('!!document.querySelector("#project-children-empty .tree-skel")'))
@@ -178,7 +183,7 @@ try {
     return [document.activeElement === row, name.textContent.startsWith('Длинное '), subtitle.textContent,
       subtitle.offsetTop > name.offsetTop, subtitle.clientWidth > 0,
       subtitle.getBoundingClientRect().right <= row.getBoundingClientRect().right]
-  })()`), [true, true, 'От aaaaaaa · feature', true, true, true])
+  })()`), [true, true, 'feature', true, true, true])
   const details = await evaluate(`${tree}.dataset.tip`)
   assert.equal(await evaluate(`${tree}.getAttribute('aria-description')`), details)
   assert.ok(details.includes('Создано от ' + origin))
@@ -195,24 +200,30 @@ try {
   assert.equal(counts.has('emptytrue'), false)
   await evaluate('fixture.setSbPrefs({ showCli: true })')
   releaseSlow()
-  await waitFor(() => evaluate('document.querySelectorAll("#project-children-slow .sb-disclosure-trigger").length === 2'), 'slow project grouped')
-  const groups = await evaluate('[...document.querySelectorAll("#project-children-slow .sb-disclosure-trigger .label")].map(el => el.textContent)')
-  assert.ok(groups.includes('От коммита aaaaaaa (1)'))
-  assert.ok(groups.includes('Сейчас на bbbbbbb (2)'))
-  assert.equal(await evaluate(`${moving}.closest('.sb-linked [aria-label="От коммита aaaaaaa"]') !== null`), true)
+  const currentGroup = 'document.querySelector("#project-children-slow .sb-spaces [role=group]")'
+  const currentTrigger = `${currentGroup}.previousElementSibling`
+  await waitFor(() => evaluate(`!!${currentGroup}`), 'linked child under confirmed parent')
+  assert.equal(await evaluate(`${currentTrigger}.getAttribute('aria-label')`), 'Ответвления от trunk (1)')
+  assert.equal(await evaluate(`${currentGroup}.getAttribute('aria-label')`), 'Ответвления от trunk (1)')
+  assert.equal(await evaluate(`${moving}.closest('.sb-spaces')`), null)
   assert.equal(await evaluate('document.querySelectorAll("[data-session-id=moving]").length'), 1)
   assert.equal(await evaluate('fixture.activeTabOfView(fixture.getState())'), 's:existing')
-  const currentGroup = 'document.querySelector(\'[aria-label="Сейчас на bbbbbbb"]\')'
-  const currentTrigger = `${currentGroup}.previousElementSibling`
-  assert.equal(await evaluate(`!${currentGroup}.textContent.includes('bbbbbbb')`), true)
+  assert.equal(await evaluate(`${currentGroup}.closest('.wt').querySelector('.tree-wt .label').textContent.trim()`), 'trunk')
+  const outside = 'document.querySelector("#project-children-slow .tree-wt[data-tip^=external]")'
+  assert.equal(await evaluate(`${outside}.closest('.sb-spaces')`), null)
   await evaluate(`${currentTrigger}.click()`)
   assert.equal(await evaluate(`${currentTrigger}.getAttribute('aria-expanded')`), 'false')
+  assert.equal(await evaluate(`!!${moving} && !!document.querySelector('[data-session-id=mainchat]')`), true)
   await evaluate('fixture.setSbPrefs({ showCli: false })')
-  await waitFor(() => evaluate(`${currentTrigger}.textContent.includes('(1)')`), 'external checkout filtered')
+  await waitFor(() => evaluate(`!${outside}`), 'external checkout filtered')
   await evaluate('fixture.setSbPrefs({ showCli: true })')
-  await waitFor(() => evaluate(`${currentTrigger}.textContent.includes('(2)')`), 'external checkout restored')
+  await waitFor(() => evaluate(`!!${outside}`), 'external checkout restored')
   assert.equal(await evaluate(`${currentTrigger}.getAttribute('aria-expanded')`), 'false')
   await evaluate(`${currentTrigger}.click()`)
+  const chatToggle = 'document.querySelector("#project-children-slow .tree-wt .caret")'
+  await evaluate(`${chatToggle}.click()`)
+  assert.equal(await evaluate(`!!${currentGroup}.querySelector('.tree-wt') && !document.querySelector('[data-session-id=mainchat]')`), true)
+  await evaluate(`${chatToggle}.click()`)
   const longRow = `${currentGroup}.querySelector('[data-tip^="topic/"]').closest('.tree-wt')`
   assert.deepEqual(await evaluate(`(() => {
     const row = ${longRow}
@@ -241,6 +252,13 @@ try {
     await fs.mkdir(path.dirname(file), { recursive: true })
     await fs.writeFile(file, Buffer.from(data, 'base64'))
   }
+  await evaluate('document.querySelector(\'[aria-label="Свернуть вложения проекта «slow»"]\').click()')
+  await waitFor(() => evaluate(`${currentTrigger}.getAttribute("aria-expanded") === "false" && !${moving}`), 'collapse children for one project')
+  assert.equal(await evaluate(`!!${chat}`), true, 'another project keeps its chat')
+  await evaluate('document.querySelector(\'[aria-label="Свернуть все проекты"]\').click()')
+  await waitFor(() => evaluate('[...document.querySelectorAll(".sb-project-list .tree-children")].every(node => node.hidden)'), 'collapse all projects')
+  assert.equal(await evaluate('fixture.activeTabOfView(fixture.getState())'), 's:existing')
+  assert.equal(await evaluate('document.getElementById("sidebar-projects").hidden'), false)
   console.log('Sidebar cold start, independent enrichment and retry passed')
 } finally {
   releaseFast()

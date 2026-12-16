@@ -4,10 +4,11 @@ import { nearWord } from './task-intent.js';
 const REF_RE = /(?<![\p{L}\d])(?:релиз[а-яё]*|release|rel)[\s/-]*v?(\d+(?:\.\d+){0,2})/giu; // also «release/1.54.0»
 const BRANCH_RE = /^release[/-]v?(\d+(?:\.\d+){0,2})(?:[-._][\w.-]+)?$/;
 const BRANCH_NAME = /(?<![\p{L}\p{N}_.:/-])(?:(?:refs\/heads\/|refs\/remotes\/origin\/|origin\/)[\p{L}\p{N}_.\/-]+|(?:release|hotfix|maintenance|support|feature|bugfix)[/-][\p{L}\p{N}_.\/-]+|develop|main|master|trunk)(?![\p{L}\p{N}_:/(-])/giu;
-const NAMED_BRANCH = /(?:ветк[а-яё]*|branch)\s+[`"«]?([\p{L}\p{N}_.\/-]+)|[`"«]([\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)*)[`"»]/giu;
+const NAMED_BRANCH = /(?<![\p{L}\p{N}_])(?:(?:(?:в|на)\s+ветк[уе]|(?:из|от)\s+ветки|(?:into|to|in|on|from)\s+(?:the\s+)?branch|(?:основная|первичная)\s+ветка|primary\s+branch)\s+|(?:ветк[а-яё]*|branch)\s*[:=]\s*)[`"«]?([\p{L}\p{N}_.\/-]+)|[`"«]([\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)*)[`"»]/giu;
 const ACTION = /^(?:(?:пожалуйста|please|теперь|then|да)[\s,]+)*(?:исправ\S*|поправ\S*|почин\S*|обнов\S*|добав\S*|реализ\S*|сдела\S*|выполн\S*|внес\S*|возьми|доработ\S*|продолж\S*|перенес\S*|перено\S*|подгот\S*|откро\S*|созда\S*|нужно|требуется|сначала|основная\s+ветка|fix|implement|add|update|patch|port|backport|forward-port|open|create|make|apply|continue|resume|ship|hotfix|primary)(?=$|[\s,.:!?])/iu;
 const TRANSFER = /(?:^|[^\p{L}\d])(?:перенес[а-яё]*|перенос[а-яё]*|портиру[а-яё]*|(?:back|forward-)?port|cherry-pick|carry)(?=$|[^\p{L}\d])/iu;
 const PR_OBJECT = /(?<![\p{L}\p{N}_/-])(?:[pп][rр](?:s|а|ы|ов)?|пулл?[ -]реквест[а-яё]*|pull[ -]requests?)(?![\p{L}\p{N}_/-])/giu;
+const PR_RECORD = new RegExp(String.raw`(?:^|[\n\r;,]|[.!?](?=\s))\s*(?:[-*]\s+)?${PR_OBJECT.source}\s*(?:#|№)?\s*\d+\s*[:—–-][^;\r\n!?]*?(?=[.!?](?:\s|$)|[;\r\n!?]|$)`, 'giu');
 const PR_CREATE = ['открой', 'создай', 'сделай', 'заведи', 'оформи', 'open', 'create', 'make', 'raise', 'submit'];
 const PR_UPDATE = ['обнови', 'актуализируй', 'update', 'refresh'];
 const isPrVerb = (word, list) => !!word && (list.includes(word) || list.some((expected) => expected.length >= 5 && nearWord(word, expected)));
@@ -40,6 +41,7 @@ export function authorizesLocalTargetAdjustment(text) {
 const FROM = /(?:^|[\s,;.:])(?:из|от|от\s+ветки|на\s+базе|from|based\s+on|base\s*[:=])\s*[`"«]?$/iu;
 const PRIMARY = /(?:^|[\s,;.:])(?:сначала(?:\s+(?:в|на))?|(?:основн[а-яё]*|первичн[а-яё]*)\s*(?:ветка\s*)?[:=—-]?|primary\s*(?:branch\s*)?[:=—-]?|(?:start|first)\s+(?:in|on|with))\s*[`"«]?$/iu;
 const NEGATED_BRANCH = /(?:^|\s)(?:не\s+(?:перенос[а-яё]*|перенес[а-яё]*|трога[а-яё]*|меня[а-яё]*|прав[а-яё]*)|(?:do not|don't|never)\s+(?:port|backport|change|touch|edit))(?=$|\s)/iu;
+const REFERENCE_ADDRESS = /(?:^|\s)(?:ссылк[а-яё]*\s+на|упоминани[а-яё]*\s+о|(?:references?|links?)\s+to)\s+[`"«]?$/iu;
 
 const distinct = (items) => [...new Set(items)];
 const branchName = (ref) => ref.replace(/^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)/, '').replace(/[.]+$/, '');
@@ -87,12 +89,12 @@ function requestedRefs(text) {
   const exact = [...text.matchAll(BRANCH_NAME)].map((m) => ({ phrase: m[0], exact: branchName(m[0]), index: m.index }));
   for (const m of text.matchAll(NAMED_BRANCH)) {
     const name = m[1] ?? m[2];
-    if (!m[1] && !/(?:^|\s)(?:в|на|из|от|into|to|in|on|from|primary)\s*[:=]?\s*$/iu.test(text.slice(0, m.index))) continue;
-    if (!m[1] && /\.(?:md|tsx?|jsx?|json|ya?ml|css|html|java|py|go|rs|xml|txt)$/iu.test(name)) continue;
+    if (m[2] && !/(?:^|\s)(?:в|на|из|от|into|to|in|on|from|primary)\s*[:=]?\s*$/iu.test(text.slice(0, m.index))) continue;
+    if (m[2] && /\.(?:md|tsx?|jsx?|json|ya?ml|css|html|java|py|go|rs|xml|txt)$/iu.test(name)) continue;
     if (!name || /^(?:release|rel|релиз|hotfix)$/iu.test(name)) continue;
-    exact.push({ phrase: name, exact: branchName(name), index: m.index + m[0].indexOf(name) });
+    exact.push({ phrase: name, exact: branchName(name), index: m.index + m[0].lastIndexOf(name) });
   }
-  const versions = [...text.matchAll(REF_RE)].filter((m) => !exact.some((r) => r.index === m.index))
+  const versions = [...text.matchAll(REF_RE)].filter((m) => !exact.some((r) => m.index >= r.index && m.index < r.index + r.phrase.length))
     .map((m) => ({ phrase: m[0], version: versionOf(m[0], m[1]), index: m.index }));
   return [...exact, ...versions].sort((a, b) => a.index - b.index)
     .filter((r, i, all) => all.findIndex((other) => other.index === r.index) === i);
@@ -106,13 +108,14 @@ function targetIntent(text, refs, directive) {
   for (const ref of refs) {
     const before = text.slice(0, ref.index).split(/[,;\r\n]|[.!?](?=\s|$)/u).at(-1).trimStart();
     const address = before.replace(/(?:ветк[а-яё]*|branch)\s*[:=—-]?\s*[`"«]?$/iu, '');
-    if (PRIMARY.test(before) || FROM.test(address) || NEGATED_BRANCH.test(before)) continue;
+    if (PRIMARY.test(before) || FROM.test(address) || NEGATED_BRANCH.test(before) || REFERENCE_ADDRESS.test(address)) continue;
     const directed = /(?:^|\s)(?:в|на|для|to|into|in|on|for|against)\s+[`"«]?$/iu.test(address);
     const named = !!(ref.version || ref.family || ref.exact?.includes('/') || address !== before);
+    const bareAddress = address.replace(/[\s:`"«]+$/u, '');
     if (directed && /(?:^|\s)(?:только|only)\s+\S+\s+[`"«]?$/iu.test(address)) narrow = true;
     if (directed && /^(?:ещ[её]|также|also)\s+\S+\s+[`"«]?$/iu.test(address)) additional = true;
-    if (TRANSFER.test(before) && (directed || named || TRANSFER.test(before.trim().split(/\s+/u).at(-1)))) transfer = true;
-    if ((EDIT_LEAD.test(before) && (directed || named)) ||
+    if (TRANSFER.test(before) && (directed || TRANSFER.test(bareAddress.split(/\s+/u).at(-1)))) transfer = true;
+    if ((EDIT_LEAD.test(before) && (directed || named && EDIT_LEAD.exec(bareAddress)?.[0] === bareAddress)) ||
         (directive && (directed || !address.trim())) ||
         (directed && named && ACTION.test(before))) edit = true;
   }
@@ -122,6 +125,7 @@ function targetIntent(text, refs, directive) {
 function publicationIntent(text, refs, directive) {
   const mentioned = new Set();
   const commands = [];
+  let leadingDenial = false;
   const sentences = /[^;!?\r\n]+?(?:[;!?\r\n]|\.(?=\s|$)|$)/gu;
   for (const { 0: sentence, index } of text.matchAll(sentences)) {
     for (const object of sentence.matchAll(PR_OBJECT)) {
@@ -161,15 +165,20 @@ function publicationIntent(text, refs, directive) {
       const two = PR_TWO.test(quantifier);
       const all = distributed || PR_DISTRIBUTE.test(quantifier) || contextual && plural;
       if ((distributed || distribution) && count != null && count !== 1) continue;
+      if (negative && index === 0 && !before.includes(',')) leadingDenial = true;
       commands.push({ action: negative ? 'deny' : action, count: (distributed || distribution ? null : count) ?? (two ? 2 : null),
         scope: named.length ? 'named' : two || all ? 'all' : direction ? 'unresolved' : count !== null || contextual ? 'context' : 'single', refs: named });
     }
   }
-  if (PR_HOLD.test(text) && !PR_UNCERTAIN.test(text)) commands.push({ action: 'deny', scope: 'all', refs: [], count: null });
-  return { commands, workRefs: refs.filter((ref) => !mentioned.has(ref)) };
+  const hold = PR_HOLD.exec(text);
+  if (hold && !PR_UNCERTAIN.test(text)) {
+    if (hold.index === 0) leadingDenial = true;
+    commands.push({ action: 'deny', scope: 'all', refs: [], count: null });
+  }
+  return { commands, leadingDenial, workRefs: refs.filter((ref) => !mentioned.has(ref)) };
 }
 
-export function targetRequest(text, { explicit = null, directive = false, previousText } = {}) {
+export function targetRequest(text, { explicit = null, directive = false, previousText, activeRelease = false } = {}) {
   if (!explicit && previousText && releaseContextReply(text)) {
     const previous = targetRequest(previousText);
     const commands = previous?.publication ?? [];
@@ -188,15 +197,16 @@ export function targetRequest(text, { explicit = null, directive = false, previo
   if (!explicit && (publishNow || updateBoth)) return { refs: [], ordered: false, operation: publishNow ? 'publish' : 'update',
     publication: [{ action: publishNow ? 'create' : 'update', scope: 'all', count: updateBoth ? 2 : null, refs: [] }] };
   const question = /\?\s*$/u.test(clean) || /^(?:(?:пожалуйста|please)[\s,]+)?(?:как|зачем|почему|что|how|why|what|can\s+i|should\s+i)\s/iu.test(clean);
-  const allRefs = requestedRefs(clean);
-  for (const match of clean.matchAll(/(?<![\p{L}\p{N}])девелоп(?:е|а)?(?![\p{L}\p{N}_/-])/giu)) {
+  const targetText = clean.replace(PR_RECORD, (record) => record.replace(/[^\r\n]/g, ' '));
+  const allRefs = requestedRefs(targetText);
+  for (const match of targetText.matchAll(/(?<![\p{L}\p{N}])девелоп(?:е|а)?(?![\p{L}\p{N}_/-])/giu)) {
     allRefs.push({ phrase: match[0], exact: 'develop', index: match.index });
   }
-  for (const match of clean.matchAll(/(?:^|\s)(?:в|на|из|от|in|on|to|from)\s+(релиз(?:е|а)?|release)(?![\p{L}\d./-]|\s+v?\d)/giu)) {
+  for (const match of targetText.matchAll(/(?:^|\s)(?:в|на|из|от|in|on|to|from)\s+(релиз(?:е|а)?|release)(?![\p{L}\d./-]|\s+v?\d)/giu)) {
     allRefs.push({ phrase: match[1], family: 'release', index: match.index + match[0].lastIndexOf(match[1]) });
   }
   allRefs.sort((a, b) => a.index - b.index);
-  const { commands, workRefs } = publicationIntent(clean, allRefs, directive);
+  const { commands, leadingDenial, workRefs } = publicationIntent(clean, allRefs, directive);
   const excluded = workRefs.filter((ref) => NEGATED_BRANCH.test(clean.slice(0, ref.index).split(/[;,\r\n]|[.!](?=\s|$)/u).at(-1)) ||
     /^\s*[`"»]?\s*(?:не\s+(?:надо|нужно)|is\s+not\s+needed)(?=$|[\s,.;])/iu.test(clean.slice(ref.index + ref.phrase.length)));
   const refs = workRefs.filter((ref) => !excluded.includes(ref));
@@ -217,8 +227,15 @@ export function targetRequest(text, { explicit = null, directive = false, previo
     additional && /^(?:ещ[её]|также|also)\s+(?:в|на|in|to)\s*[`"«]?$/iu.test(firstAddress) ||
     narrow && (/^(?:только|only)\s+(?:в|на|in|on|to|into)\s*[`"«]?$/iu.test(firstAddress) ||
       excluded.includes(firstRef) && /^(?:в|на|in|on|to|into)\s*[`"«]?$/iu.test(firstAddress)));
-  const withdrawalOnly = !transfer && publication.length && publication.every((command) => command.action === 'deny');
-  if (!directive && !ACTION.test(clean) && !port && !leadingAdjustment && !withdrawalOnly) return null;
+  const withdrawalOnly = !edit && !transfer && !narrow && !hotfix && publication.length &&
+    publication.every((command) => command.action === 'deny');
+  // An embedded hold can revoke publication on a bound release without selecting targets.
+  if (withdrawalOnly) {
+    return activeRelease || directive || leadingDenial
+      ? { refs: [], ordered: false, operation: 'publish', publication }
+      : null;
+  }
+  if (!directive && !ACTION.test(clean) && !port && !leadingAdjustment) return null;
   if (!refs.length && !transfer && !hotfix && !publication.length) return null;
   if (!edit && !transfer && !narrow && !hotfix && !publication.length) return null;
   const primary = refs.find((r) => PRIMARY.test(prefix(r)) || /^\s*[`"»]?\s*(?:как\s+основн[а-яё]*|as\s+(?:the\s+)?primary)(?![\p{L}])/iu.test(clean.slice(r.index + r.phrase.length)))

@@ -126,7 +126,10 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review' ||
       name === 'workflow_skill' && caller.sddParticipant.stage === 'research');
-  if (['sdd_read', 'sdd_report'].includes(name)) return false;
+  if (name === 'sdd_read') return caller?.kind === 'chat' && caller.role === 'reviewer' && caller.readOnly &&
+    !caller.archived && !caller.virtual && !caller.continuityRootId && !!caller.externalSddRead &&
+    (!!caller.blindReview || !!caller.workflowVerifier && !caller.workflowVerifier.target);
+  if (name === 'sdd_report') return false;
   if (name === 'sdd_research') return documentCycle(caller) && !caller.archived && !caller.virtual && !caller.continuityRootId;
   if (['sdd_scope', 'sdd_finish'].includes(name)) return documentCycle(caller) && caller.workflow.documentAction !== 'analyse' &&
     !caller.archived && !caller.virtual && !caller.continuityRootId;

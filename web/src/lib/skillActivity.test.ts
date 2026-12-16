@@ -62,7 +62,7 @@ test('own workflow responses and confirmed automatic delivery keep distinct stat
     tool('completed', 'mcp__harness__workflow_skill', { name: 'blocked', reason: 'private' }),
   ])
   assert.deepEqual(rows.map(({ name, turn }) => [name, turn]), [
-    ['blocked', 4], ['suggested', 4], ['chunk', 4], ['method', 5], ['method', 6],
+    ['blocked', 4], ['suggested', 4], ['chunk', 4], ['method', 5], ['method', 6], ['blocked', 4],
   ])
   const details = rows.map(describeSkillActivity)
   assert.match(details[0], /недоступна/)
@@ -70,6 +70,7 @@ test('own workflow responses and confirmed automatic delivery keep distinct stat
   assert.match(details[2], /часть инструкции в ответе/)
   assert.match(details[3], /Автоподбор.*в запросе/)
   assert.match(details[4], /Автоподбор.*частично/)
+  assert.equal(details[5], 'workflow_skill · вызов завершён')
   assert.doesNotMatch(JSON.stringify(rows), /private|Private text|завершён/)
 })
 
@@ -77,7 +78,7 @@ test('a historical workflow_skill completion confirms the call only', () => {
   const [row] = skillActivity([tool('old', 'mcp__harness__workflow_skill', { name: 'legacy' })])
   assert.equal(row?.kind, 'workflow_skill')
   assert.equal(row?.state, 'ok')
-  assert.match(describeSkillActivity(row), /вызов завершён, выдача не подтверждена/)
+  assert.equal(describeSkillActivity(row), 'workflow_skill · вызов завершён')
 })
 
 test('snapshot and live order keep the historical call and avoid double records on a tracked turn', () => {
@@ -92,14 +93,28 @@ test('snapshot and live order keep the historical call and avoid double records 
   for (const result of [merge(raw, receipt), merge(receipt, raw)]) {
     assert.deepEqual(result.items.map(row => [row.turn, row.kind, row.state]), [
       [4, 'delivery', 'inline'], [3, 'workflow_skill', 'ok'],
+      [4, 'workflow_skill', 'running'], [4, 'workflow_skill', 'ok'],
     ])
-    assert.equal(result.total, 2)
+    assert.equal(result.total, 4)
   }
   const trackedOnly = project([{ ...confirmed, runInfo: { cliMode: 'auto', workflowReceiptTurns: [4] } }])
-  assert.deepEqual(merge(trackedOnly, raw).items.map(row => row.turn), [3])
+  assert.deepEqual(merge(trackedOnly, raw).items.map(row => row.turn), [3, 4, 4])
   const oldPending = project([{ ...legacy, tool: { ...legacy.tool!, status: 'running' } }], 10)
   assert.equal(merge(project([legacy], 10), oldPending).items[0].state, 'ok')
   assert.equal(merge(oldPending, project([legacy], 10)).items[0].state, 'ok')
+})
+
+test('a late receipt appended to the first partially shown message retains the page boundary', () => {
+  const carrier = (count: number) => ({ id: 'm', kind: 'user', turn: 1, runInfo: {
+    cliMode: 'auto', skillEvents: Array.from({ length: count }, (_, n) =>
+      ({ name: 'check-' + n, source: 'workflow', state: 'inline', turn: n + 1 })),
+  } } as Message)
+  const previous = project([carrier(101)], 10)
+  const result = merge({ items: previous.items.slice(-100), total: previous.total }, project([carrier(102)], 10))
+  assert.equal(result.total, 102)
+  assert.equal(result.items.length, 100)
+  assert.equal(result.items[0].name, 'check-2')
+  assert.equal(result.items.at(-1)?.name, 'check-101')
 })
 
 test('keeps new live activity and terminal outcomes when the history read races the live window', () => {

@@ -1,5 +1,6 @@
 import type { ExecutionBudget, Session, SessionPlan } from '../types'
 import { isSettledTeamPlan, PLAN_STATE, type IndicatorState } from './sessionState.ts'
+import { admissionLabel } from './admission.ts'
 
 export { isSettledTeamPlan }
 
@@ -62,6 +63,7 @@ export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitR
     if (s.status === 'error' || s.status === 'failed' || ['failed', 'timeout'].includes(s.report?.status ?? '')) return fact('failed', 'error', 'ошибка исполнителя')
     if (s.report?.status === 'done') return fact('reported', 'reported', 'отчёт получен')
   }
+  if (wait === 'memory_sample') return fact('starting', 'queued', admissionLabel(wait))
   if (wait) return fact(wait === 'slot' || wait === 'build' ? 'slot' : 'resource', 'queued', resourceLabels[wait])
   if (node.state === 'pending') return fact('pending', 'queued', PLAN_STATE.pending)
   if (node.state === 'dispatching') return fact('starting', 'starting', PLAN_STATE.dispatching)

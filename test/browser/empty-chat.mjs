@@ -1021,8 +1021,9 @@ async function verifyUnknownContextLimit(server, evaluate) {
   for (const [name, sample] of Object.entries(result)) {
     assert.ok(sample.fits, name);
     assert.ok(sample.ring, name);
-    assert.equal(sample.text, '', 'the control is an icon, including for ' + name);
-    assert.equal(sample.width, result.known.width, name);
+    const expected = { missing: '154.9k', zero: '0', estimated: '4k', stale: '154.9k', busy: '154.9k', expired: '154.9k' }[name];
+    assert.equal(sample.text, expected ?? '', name);
+    assert.ok(expected ? sample.width > result.known.width && sample.width < 94 : sample.width === result.known.width, name);
     assert.equal(sample.dashed, name !== 'known', name);
     if (name !== 'known') {
       assert.equal(sample.fill, false);

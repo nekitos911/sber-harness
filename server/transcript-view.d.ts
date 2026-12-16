@@ -29,6 +29,5 @@ export function workflowSkillActivity(result: unknown, requestedName?: unknown):
 export function promptSkillActivity(context: unknown): SkillDelivery[]
 export function skillRefusals(list: readonly SkillActivityMessage[]): Set<string>
 export function workflowReceiptTurns(list: readonly SkillActivityMessage[]): Set<number>
-export function messageSkillActivity(msg: SkillActivityMessage, position: number, refusals: ReadonlySet<string>,
-  receiptTurns?: ReadonlySet<number>): SkillActivityRow[]
+export function messageSkillActivity(msg: SkillActivityMessage, position: number, refusals: ReadonlySet<string>): SkillActivityRow[]
 export function transcriptSkillActivity(list: readonly SkillActivityMessage[], limit?: string | number): SkillActivityPage

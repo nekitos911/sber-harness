@@ -207,3 +207,29 @@ test('skill activity clamps the requested size while counting the whole transcri
   assert.equal(items[0].turn, 5);
   assert.equal(items.at(-1).turn, 104);
 });
+
+test('workflow skill activity preserves separate tool statuses on receipt turns', () => {
+  const carrier = { kind: 'user', sessionId: 's', turn: 1, runInfo: {
+    workflowReceiptTurns: [1, 2],
+    skillEvents: [{ name: 'repeated', source: 'workflow', state: 'partial', turn: 2 }],
+  } };
+  const call = (id, name, status, turn) => ({
+    kind: 'tool', sessionId: 's', turn,
+    tool: { id, name: 'mcp__harness__workflow_skill', status, input: { name, reason: 'private' },
+      output: { available: true, text: 'private', name } },
+  });
+  const messages = [carrier, call('a', 'earlier', 'ok', 1), call('b', 'repeated', 'ok', 2),
+    call('c', 'repeated', 'running', 2), call('d', 'other', 'error', 2)];
+  const page = transcriptSkillActivity(messages);
+  assert.deepEqual(page.items.map(({ position, turn, name, kind, state }) => [position, turn, name, kind, state]), [
+    [0, 2, 'repeated', 'delivery', 'partial'],
+    [1, 1, 'earlier', 'workflow_skill', 'ok'],
+    [2, 2, 'repeated', 'workflow_skill', 'ok'],
+    [3, 2, 'repeated', 'workflow_skill', 'running'],
+    [4, 2, 'other', 'workflow_skill', 'error'],
+  ]);
+  assert.deepEqual(page.workflowReceiptTurns, [1, 2]);
+  assert.equal(page.total, 5);
+  assert.doesNotMatch(JSON.stringify(page), /private/);
+  assert.deepEqual(transcriptSkillActivity(messages, 2), { ...page, items: page.items.slice(-2) });
+});

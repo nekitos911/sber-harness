@@ -17,7 +17,7 @@ function runtimeWithScan(scan: Promise<typeof rows>) {
   let read!: () => Promise<RuntimeResources>
   const processes = rows.slice(1).map(({ pid }) => ({ pid, sid: String(pid), handle: {} }))
   const sessions = {
-    hooks: {} as { budgetPressure?: (demand: boolean) => boolean },
+    hooks: {} as { budgetPressure?: (demand: boolean) => boolean | 'memory_sample' },
     executionQueued: (sid: string) => sid === 'queued',
     resourceState: () => ({ processes, workers: { used: active, limit: 8 } }),
     wakeExecution() { active = 6 },
@@ -36,7 +36,7 @@ test('a shared 7 s collection survives the UI deadline and returns live capacity
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const scan = Promise.withResolvers<typeof rows>()
   const { runtime, read, sessions, calls } = runtimeWithScan(scan.promise)
-  assert.equal(sessions.hooks.budgetPressure?.(true), true)
+  assert.equal(sessions.hooks.budgetPressure?.(true), 'memory_sample')
   const first = new AbortController()
   const a = readResourceSample(first, read)
   const b = readResourceSample(new AbortController(), read)
@@ -64,7 +64,7 @@ test('a queued send has bounded acknowledgement waits while the scan is still pe
   const { runtime, sessions } = runtimeWithScan(scan.promise)
   let submitted = false
   let acknowledged = false
-  assert.equal(sessions.hooks.budgetPressure?.(true), true)
+  assert.equal(sessions.hooks.budgetPressure?.(true), 'memory_sample')
   const sending = runtime.run('/api/sessions/queued/messages', 'POST', req, {}, () => {
     submitted = true
     return { queued: true }

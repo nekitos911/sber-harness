@@ -11,6 +11,11 @@ const GENERIC_REWORK = '{key} {title}: нужны правки: {notes}'; // age
 
 const REPORT_RE = /^Worker report \((?:done|failed)\): ([\s\S]*)$/;
 const TASK_VARS = ['{taskUrl}', '{key}', '{id}', '{description}'];
+export const DEFAULT_TASK_PROMPT = '{key}: {title}\n\n{description}\n\nСсылка: {taskUrl}{notes}';
+
+export function effectiveTaskPromptTemplate(config, agent) {
+  return nativeTemplate(config.agents[agent]?.taskPromptTemplate ?? config.tasks?.promptTemplate) || DEFAULT_TASK_PROMPT;
+}
 
 export function createTaskTemplates({ config, tasks, sessions, db, projectSettings, gitCfg, findWs }) {
   const lastSummary = (task) => {
@@ -24,8 +29,7 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
   };
 
   function promptTemplate(agent) {
-    const cfg = config.agents[agent];
-    const tpl = nativeTemplate(cfg?.taskPromptTemplate ?? config.tasks?.promptTemplate) || '{key}: {title}\n\n{description}\n\nСсылка: {taskUrl}{notes}';
+    const tpl = effectiveTaskPromptTemplate(config, agent);
     if (!TASK_VARS.some((v) => tpl.includes(v))) {
       fail(400, `ошибка настроек: в шаблоне промпта задачи для «${agent}» нет ни одной из переменных ${TASK_VARS.join(' ')} — агент начал бы без задачи`);
     }

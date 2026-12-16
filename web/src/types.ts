@@ -478,6 +478,7 @@ export interface Message extends PlanDelivery {
   queueId?: string
   answerTo?: string
   deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'not_received' | 'cancelled'
+  turnOutcome?: 'stopped_by_user'
   deliveryVia?: 'mcp'
   agentMessage?: AgentMessage
   at: number
@@ -672,7 +673,8 @@ export interface RuntimeResources {
 
 export interface ExecutionBudget {
   usedSlots: number
-  waitReasons: Record<string, 'slot' | 'build' | 'memory' | 'paused' | 'provider'>
+  waitReasons: Record<string, 'slot' | 'build' | 'memory' | 'memory_sample' | 'paused' | 'provider'>
+  memorySampleWaits?: string[]
   activeWorkers: number
   activeOperations: number
   activeBuilds: number

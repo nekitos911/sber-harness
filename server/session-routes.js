@@ -267,7 +267,14 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       if (Object.keys(scope).length) fail(409, 'Сообщение для SDD отправляется в текущий чат');
       return deliverHere();
     }
-    if (session.releaseIntake && !cut && !force) return answerRelease(session, { answer: displayText ?? text });
+    // A composer send is addressed to the open chat. Text, including a task or
+    // branch name, is not a request to transfer ownership. Explicit handoffs
+    // and answers to routing cards have separate, scoped entry points.
+    const here = manualSend === true && !Object.keys(scope).length;
+    if (session.releaseIntake && !cut && !force) {
+      if (here) fail(409, 'Ответьте на вопрос о ветках в карточке или пропустите его.');
+      return answerRelease(session, { answer: displayText ?? text });
+    }
     const freeChat = !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
     const first = freeChat && !session.turnCount;
     const idleConversation = freeChat && ['idle', 'done'].includes(session.status) &&
@@ -287,11 +294,11 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
         readOnly: true, ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
       return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, manualSend });
     }
-    if (!cut && !force && !fullTaskCommand(text)) {
+    if (!here && !cut && !force && !fullTaskCommand(text)) {
       const selected = routing.choose(session, { answer: text }, scope, delivery);
       if (selected) return selected;
     }
-    if (where && idleConversation && !cut && !force && !Object.keys(scope).length) {
+    if (!here && where && idleConversation && !cut && !force && !Object.keys(scope).length) {
       const address = outsideClipboard(displayText ?? text).replace(attachmentBlock, '');
       const ref = exactTaskIntent(address, config.integrations.tasks?.urlTemplate, existingTask);
       if (ref) {
@@ -301,7 +308,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       }
     }
     if (first && !cut && !force && !Object.keys(scope).length) {
-      if (where && targetRequest(displayText ?? text)) {
+      if (!here && where && targetRequest(displayText ?? text)) {
         const plan = await planReleases(displayText ?? text, '', releaseScopeTask(displayText ?? text), null, where.id);
         if (plan.targets || plan.releaseWarning) {
           const result = await openReleaseInput(where, text, session, plan, session, scope, delivery);
@@ -310,7 +317,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
         }
       }
       if (root && prepared?.workflow.harness) {
-        const result = await routing.open(root, text, { ...prepared, model: session.model }, scope, session, delivery);
+        const result = await routing.open(root, text, { ...prepared, model: session.model, keepOwner: here }, scope, session, delivery);
         return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
           : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
       }
@@ -320,7 +327,9 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
         return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, manualSend, requestText: displayText ?? text });
       }
     }
-    if (!cut && !force && !session.parentId && session.kind === 'chat' && (targetRequest(displayText ?? text) || releaseContextReply(displayText ?? text))) {
+    const activeRelease = !!session.taskId && !!existingTask(session.taskId)?.targets?.length;
+    if ((!here || activeRelease) && !cut && !force && !session.parentId && session.kind === 'chat' &&
+        (targetRequest(displayText ?? text, { activeRelease }) || releaseContextReply(displayText ?? text))) {
       const task = releaseScopeTask(displayText ?? text, scope, session);
       const where = task && taskEntryWorkspace(session.cwd, session.workspaceId);
       if (where) {
@@ -336,11 +345,13 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       return deliverHere();
     }
     if (!root && Object.keys(scope).length) fail(409, 'Область маршрута задаётся только из общей папки');
-    const continuation = !cut && !force && (!sessions.isRunning(session.id) || Object.keys(scope).length > 0) &&
+    const continuation = !here && !cut && !force && (!sessions.isRunning(session.id) || Object.keys(scope).length > 0) &&
       routing.selectsContinuation(displayText ?? text, scope);
     if (root && !cut && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
       const current = !session.turnCount ? session : null;
-      const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) }, scope, current ?? (continuation ? session : null), delivery);
+      const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode,
+        keepOwner: here, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) },
+        scope, current ?? (continuation ? session : null), delivery);
       if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
       return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
     }
@@ -377,7 +388,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     if (!root || session.workRoute?.state === 'selection_required') fail(409, 'Укажите точный WorkRun для продолжения');
     return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
   });
-  route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
+  route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id, { byUser: true }));
   route('GET', '/api/sessions/:id/turn-prs', async ({ params, query, req }) => {
     if (decodeURIComponent(req.url.split('/')[3]) !== params.id) fail(409, 'Чат изменился.');
     const session = sessions.get(params.id);

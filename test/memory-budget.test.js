@@ -182,7 +182,12 @@ test('an unfinished manual-budget scan cannot hold a new request until the OS ti
   }, 512);
   try {
     const id = await open('still queued');
-    await waitFor(async () => (await read('/api/runtime/status')).waitingForMemory === 1);
+    const status = await waitFor(async () => {
+      const current = await read('/api/runtime/status');
+      return current.memorySampleWaits?.includes(id) && current;
+    });
+    assert.equal(status.waitingForMemory, 0);
+    assert.equal(status.waitReasons[id], undefined);
     assert.equal((await session(id)).turnCount, 0);
     assert.deepEqual(await read(reclaim, {}), { releasedConnections: 0, releasedTranscripts: 0 });
     assert.equal((await session(id)).queue[0].text, 'still queued');
@@ -251,15 +256,21 @@ test('managed checks wait for the same budget, and raising it cannot bypass the 
   const store = createStore(root);
   const config = { agents: {}, orchestration: { memoryBudgetMiB: 512, minFreeMemoryMiB: 1024 } };
   let free = 2000, scans = 0, runs = 0;
+  const sample = Promise.withResolvers();
   t.mock.method(process, 'availableMemory', () => free * MiB);
   const sessions = createSessions({ config, store, bus: { send() {} } });
   const control = createRuntimeControl({ store, config, sessions, resourceOptions: {
-    table: async () => { scans++; return runtime(600); },
+    table: () => { scans++; return sample.promise; },
   } });
-  t.after(async () => { control.close(); await sessions.close(); store.close(); rmrf(root); });
+  t.after(async () => { control.close(); sample.resolve([]); await sessions.close(); store.close(); rmrf(root); });
   const operation = sessions.integrationExecution({ kind: 'chat', id: 'check' }, 'check-test', () => true, () => ++runs);
-  await sleep(20);
-  assert.equal(sessions.executionStats().waitingForMemory, 1);
+  await waitFor(() => sessions.executionStats().memorySampleWaits?.includes('check'));
+  assert.equal(sessions.executionStats().waitingForMemory, 0);
+  assert.equal(sessions.executionStats().waitReasons.check, undefined);
+  sample.resolve(runtime(600));
+  await waitFor(() => sessions.executionStats().waitingForMemory === 1);
+  assert.equal(sessions.executionStats().waitReasons.check, 'memory');
+  assert.equal(sessions.executionStats().memorySampleWaits, undefined);
   assert.equal(scans, 1);
   assert.equal(runs, 0);
   free = 800;

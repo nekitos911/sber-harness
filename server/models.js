@@ -554,8 +554,21 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
     const loads = m.catalog?.loads;
     const profile = (windows || loads || m.catalog?.profile) && windowProfile(agent);
     const catalogueStale = !isFresh(agent) || m.catalog?.profile !== profile;
-    for (const measurement of Object.values(windows ?? {}).flatMap(windowObservations)) {
-      if (measurement.id && measurement.profile === profile && !entries.has(measurement.id.toLowerCase())) add({ id: measurement.id });
+    const scopedWindows = new Map();
+    for (const [id, observations] of Object.entries(windows ?? {})) {
+      const measurements = windowObservations(observations).filter(window => window.profile === profile);
+      if (!measurements.length) continue;
+      scopedWindows.set(id, measurements);
+      const measuredId = measurements[0].id;
+      if (measuredId && !entries.has(id)) add({ id: measuredId });
+    }
+    const windowAliases = new Map();
+    for (const id of scopedWindows.keys()) {
+      if (entries.has(id)) continue;
+      // Discovery can add or remove a display suffix. Reuse an observation only when
+      // both the current IDs and the measured IDs identify the same unique pair.
+      const alias = catalogueHit(entries.keys(), id);
+      if (alias && catalogueHit(scopedWindows.keys(), alias) === id) windowAliases.set(alias, id);
     }
     const now = Date.now();
     const ttl = maxAgeMs(agent);
@@ -567,8 +580,7 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       const scoped = reading && reading.profile === profile && Number.isFinite(reading.at) && Number.isFinite(reading.expiresAt);
       model.load = scoped ? { level: reading.at <= now && now < reading.expiresAt && LOAD_LEVELS.has(reading.level) ? reading.level : 'unknown',
         source: reading.source, at: reading.at, expiresAt: reading.expiresAt } : { level: 'unknown', source: null, at: null, expiresAt: null };
-      const measurements = windowObservations(windows && Object.hasOwn(windows, id) ? windows[id] : null)
-        .filter(window => window.profile === profile)
+      const measurements = (scopedWindows.get(id) ?? scopedWindows.get(windowAliases.get(id)) ?? [])
         .sort((a, b) => rank(a) - rank(b) || Number(b.precision === 'exact') - Number(a.precision === 'exact') || b.at - a.at);
       const observed = measurements[0];
       const policy = measurements.find(entry => entry.policyPrecision || entry.tier);

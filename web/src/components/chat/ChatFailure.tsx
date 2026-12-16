@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { Check, ChevronRight, CircleAlert, GitPullRequest, LoaderCircle, RotateCcw } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, CirclePause, GitCompareArrows, GitPullRequest, LoaderCircle, RotateCcw } from 'lucide-react'
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
@@ -82,6 +82,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const compression = recovery && session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
     ? compressionDetail(session.lastCompression) : null
   const workingTitle = session.stopping ? 'Останавливаем сверку'
+    : waitReason === 'memory_sample' ? 'Проверяем доступную память для сверки'
     : waitReason === 'memory' || session.acpConnection?.waitReason === 'memory' ? 'Сверка ждёт свободной памяти'
       : waitReason || session.executionQueued || session.startWait || session.acpConnection?.waiting ? 'Сверка в очереди'
         : session.waitingFor === 'auth' ? 'Для сверки нужен вход'
@@ -251,6 +252,44 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       {feedback && <span role="status">{feedback}</span>}
     </section>
   }
+  if (reconciliation && !checking && !inspectionQueued && !unknown && !recovery && !sandbox && !transferred && !retryAt) {
+    const accepted = !!reviewed && reviewed === session.reconciliationRevision
+    const action = queued ? 'Продолжить с очередью' : session.plan || session.parentId ? 'Подтвердить' : 'Продолжить'
+    const title = session.status === 'error' ? 'Проверка не завершилась' : 'Проверьте результат'
+    const next = queued ? 'После подтверждения агент получит сообщения из очереди (' + queued + ').'
+      : session.plan || session.parentId ? 'Подтверждение относится к этому шагу.' : 'Агент продолжит с места остановки.'
+    return <section className="chat-confirm-result" aria-label="Подтверждение результата проверки">
+      <div className="confirm-result-head">
+        <CirclePause aria-hidden />
+        <strong role="status">{title}</strong>
+        <Button size="sm" variant="ghost" onClick={() => showPanel('changes')}>
+          <GitCompareArrows aria-hidden />Изменения Git
+        </Button>
+      </div>
+      <p>Сверьте отчёт выше. Если агент отправлял изменения, проверьте их на сервере. {next}</p>
+      {unknownPr && <TurnPulls session={session} active={active} />}
+      {hook && <HookFailureHeading diagnostic={hook} />}
+      <div className="confirm-result-actions">
+        <label><input type="checkbox" checked={accepted} disabled={busy || !session.reconciliationRevision}
+          onChange={event => setReviewed(event.target.checked ? session.reconciliationRevision : undefined)} />
+          Я проверил результат
+        </label>
+        <Button size="sm" variant="primary" busy={busy} disabled={!accepted} onClick={() => void run('confirm')}>{action}</Button>
+      </div>
+      {feedback && <p className="field-error" role="status">{feedback}</p>}
+      {!hideRawDiagnostics && <details>
+        <summary><ChevronRight aria-hidden />Диагностика</summary>
+        <div className="confirm-result-log">
+          {(technical?.summary || interrupted?.lastActivity) && <p>{technical?.summary ?? diagnosticText(interrupted?.lastActivity ?? '')}</p>}
+          <ErrorDetails text={technical?.details ?? null} metadata={technical?.metadata} />
+          <Button size="sm" variant="ghost" busy={loadingLog} onClick={() => void loadLog()}>
+            {log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}
+          </Button>
+          {log !== null && <pre tabIndex={0} aria-label="Диагностика агента">{diagnosticText(log)}</pre>}
+        </div>
+      </details>}
+    </section>
+  }
   let title = retryAt ? session.startRetryReason === 'settings_busy' ? 'Временная блокировка настроек' : 'Ожидается повтор запуска' : session.revive?.gaveUp ? 'Попытки запуска исчерпаны' : 'Ход прервался'
   const attempt = session.startRetryCount !== undefined && session.startRetryLimit
     ? `${session.startRetryCount + 1}/${session.startRetryLimit}` : null
@@ -362,12 +401,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
                 </> : reconciliation ? <>
                   <Button onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
                   {checking ? session.status === 'running' && <Button busy={busy} onClick={() => void run('stop')}>Остановить проверку</Button>
-                    : inspectionQueued ? <Button busy={busy} onClick={() => void run('resume')}>Запустить сохранённую проверку</Button> : <>
-                      <label><input type="checkbox" checked={!!reviewed && reviewed === session.reconciliationRevision}
-                        onChange={e => setReviewed(e.target.checked ? session.reconciliationRevision : undefined)} /> Я проверил результат операции</label>
-                      <Button variant="primary" busy={busy} disabled={!reviewed || reviewed !== session.reconciliationRevision}
-                        onClick={() => void run('confirm')}>{queued ? 'Продолжить с очередью' : session.plan || session.parentId ? 'Подтвердить результат' : 'Продолжить с места остановки'}</Button>
-                    </>}
+                    : inspectionQueued && <Button busy={busy} onClick={() => void run('resume')}>Запустить сохранённую проверку</Button>}
                 </>
                   : reviveOn ? <Button variant="primary" busy={busy} onClick={() => void run('revive')}>Повторить запуск</Button>
                     : <Button onClick={() => void continueInNewChat(session)}>Продолжить работу</Button>}

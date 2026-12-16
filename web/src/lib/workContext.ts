@@ -73,10 +73,62 @@ export function worktreeGroups<T extends { wt: Worktree }>(rows: T[], abbreviati
   return [...groups.values()]
 }
 
+/** The sidebar uses actual parent links, never matching HEADs or comparison bases.
+ * A missing or ambiguous parent leaves a normal top-level checkout in this project. */
+export function worktreeLayout<T extends { path: string; wt?: Worktree }>(rows: readonly T[]) {
+  const paths = new Map<string, T>()
+  const branches = new Map<string, T | null>()
+  for (const row of rows) {
+    const w = row.wt
+    if (!w?.branch || w.orphan || w.detached || w.available === false) continue
+    paths.set(wtKey(row.path), row)
+    branches.set(w.branch, branches.has(w.branch) ? null : row)
+  }
+  const parents = new Map<T, T>()
+  for (const row of rows) {
+    const w = row.wt
+    if (!w?.branch || w.main || !paths.has(wtKey(row.path))) continue
+    const saved = w.meta?.parentWorktree
+    const origin = w.meta?.createdFrom
+    const ref = origin?.ref?.startsWith('refs/heads/') && objectId(origin.commit)
+      ? origin.ref.slice('refs/heads/'.length) : null
+    const parent = saved ? paths.get(wtKey(saved)) : ref && branches.get(ref)
+    if (parent && parent !== row && (!ref || parent.wt?.branch === ref)) parents.set(row, parent)
+  }
+  // Old metadata may contain a cycle. Detach just its members, not their children.
+  const visited = new Set<T>()
+  for (const row of rows) {
+    const chain = new Map<T, number>()
+    for (let item: T | undefined = row; item && !visited.has(item); item = parents.get(item)) {
+      const first = chain.get(item)
+      if (first != null) {
+        for (const [member, index] of chain) if (index >= first) parents.delete(member)
+        break
+      }
+      chain.set(item, chain.size)
+    }
+    for (const item of chain.keys()) visited.add(item)
+  }
+  const roots: T[] = []
+  const children = new Map<T, T[]>()
+  for (const row of rows) {
+    const parent = parents.get(row)
+    if (!parent) roots.push(row)
+    else if (children.has(parent)) children.get(parent)!.push(row)
+    else children.set(parent, [row])
+  }
+  const ancestors = (row: T) => {
+    const result: T[] = []
+    for (let p = parents.get(row); p; p = parents.get(p)) result.push(p)
+    return result
+  }
+  return { roots, children, ancestors }
+}
+
 export function worktreeCaption(wt: Worktree) {
   const label = wt.meta?.label
   if (label && label !== wt.generatedLabel) return label
-  return wt.branch || (wt.generatedLabel ? 'Отдельная рабочая копия' : wt.path.split(/[\\/]/).filter(Boolean).at(-1)) || wt.path
+  return wt.branch || wt.path.split(/[\\/]/).filter(Boolean).at(-1) || wt.path
 }
 export function wtKey(cwd: string): string {
   const windows = /^[a-z]:[/\\]|^\\\\|^\/\//i.test(cwd)

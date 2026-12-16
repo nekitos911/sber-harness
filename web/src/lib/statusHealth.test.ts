@@ -40,6 +40,12 @@ test('a valid memory observation outlives the detail panel and expires to unknow
   assert.equal(withMemory(budget).tone, 'ready')
 })
 
+test('sampling alone gives a neutral resource status, and confirmed pressure takes precedence', () => {
+  const waiting: ExecutionBudget = { ...budget, executionQueued: 1, waitReasons: { chat: 'memory_sample' } }
+  assert.deepEqual(resourceHealth(true, waiting, limits), { tone: 'ready', text: 'Проверяем доступную память' })
+  assert.equal(withMemory({ ...waiting, waitingForMemory: 1, waitReasons: { ...waiting.waitReasons, other: 'memory' } }).tone, 'error')
+})
+
 test('incomplete or unavailable data cannot replace a confirmed memory observation', () => {
   assert.equal(readMemorySignal({ memoryUsedBytes: 0, memoryBudgetBytes: 0 }, at), null)
   assert.equal(readMemorySignal({ memoryUsedBytes: null, memoryBudgetBytes: 100 }, at), null)

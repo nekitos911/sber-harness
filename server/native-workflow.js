@@ -20,8 +20,9 @@ import { assertPlainPaths, isPlainProject, plainChangedPaths, plainFolderEvidenc
 import { samePath } from './workspace-paths.js';
 import { assertTransferablePaths } from './work-integration.js';
 import { checkWorkScope, prepareWorkScope } from './orchestration-plan.js';
-import { sddAddresses, simpleWorkQuestion, workControlIntent } from './workflow-intent.js';
+import { originalExternalSdd, sddAddresses, simpleWorkQuestion, workControlIntent } from './workflow-intent.js';
 import { inspectSddArtifacts, resolveSddArtifacts } from './sdd-artifacts.js';
+import { resolveExternalSdd } from './external-sdd.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sha = (text) => createHash('sha256').update(text).digest('hex');
@@ -50,6 +51,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   }
   const references = (record) => ({
     revision: record.revision,
+    ...(record.externalSdd ? { externalSdd: record.externalSdd } : {}),
     ...(record.warning ? { warning: record.warning } : {}),
     ...(record.sourceInventory ? { sources: record.sourceInventory } : {}),
     ...(record.coverage ? { coverage: record.coverage } : {}),
@@ -379,15 +381,25 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     return scope;
   }
   function resourcesFor(s, record, cwd) {
-    return discoverSddWorkflows({ cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
+    const external = !!record.externalSdd;
+    const resources = discoverSddWorkflows({ cwd: external ? undefined : cwd, agentCfg: config.agents[s.agent], projectDirs: projects().map((w) => w.path),
       verifyName: record.verifyProcedure, validateName: record.validateProcedure }).resources;
+    if (!external) return resources;
+    // Installed procedures for historical specs come from the agent profile or configured absolute directories.
+    // Exclude any discovered resource physically inside a registered project or the implementation tree.
+    const roots = [cwd, ...projects().map(project => project.path)].filter(Boolean);
+    return Object.fromEntries(Object.entries(resources).filter(([, resource]) => resource &&
+      !roots.some(root => {
+        const relative = path.relative(root, resource.file);
+        return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+      })));
   }
   function cliProcedure(command) {
     const file = locate('openspec');
     return file && { kind: 'cli', name: 'openspec', file, text: command, invocation: { command } };
   }
   function applyProcedure(s, record) {
-    if (s.workflow.intent === 'draft-sdd') return null;
+    if (s.workflow.intent === 'draft-sdd' || record.externalSdd) return null;
     const { apply } = resourcesFor(s, record, s.cwd);
     return apply ? readSddWorkflow(apply) : cliProcedure('openspec instructions apply --change ' + record.change + ' --json');
   }
@@ -395,19 +407,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     if (!record.change || !cwd || s.workflow.intent === 'draft-sdd') return [];
     const { validate, verify } = resourcesFor(s, record, cwd);
     const procedures = [];
-    for (const [stage, resource] of Object.entries({ validate, verify })) {
+    for (const [stage, resource] of Object.entries({ validate: record.externalSdd ? null : validate, verify })) {
       if (!resource) continue;
       const read = readSddWorkflow(resource, { strictUtf8: true });
       if (!read?.text.trim()) fail(409, 'Ресурс ' + stage + ' изменился или недоступен');
       procedures.push({ stage, ...read });
     }
-    if (!validate && !record.validateProcedure && (!verify || record.validateRequired)) {
+    if (!record.externalSdd && !validate && !record.validateProcedure && (!verify || record.validateRequired)) {
       const cli = cliProcedure('openspec validate ' + record.change + ' --strict');
       if (cli) procedures.unshift({ stage: 'validate', ...cli });
     }
     return procedures;
   }
   const pin = ({ stage, name, kind, file, text }) => ({ stage, name, kind, file, digest: sha(text) });
+  const verifierReadReceipts = new WeakMap();
   function currentProcedures(s, record) {
     const attempt = record.verification;
     try {
@@ -460,6 +473,27 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         ...(read?.status === 'read' ? { status: 'read', observedAt: read.readAt, digest: read.digest }
           : read?.observation ? { status: 'unavailable', attemptedAt: read.attemptedAt, reason: read.reason } : { status: classification, reason }) };
     });
+  }
+
+  async function externalSource(s, record) {
+    const expected = s.workflow.automaticSdd;
+    const claims = sessions.messages(s.id).flatMap(message => {
+      if (message.kind !== 'user' || message.from !== 'user' || !message.queueId ||
+          !record.user?.includes(message.queueId) || !message.id || message.answerTo || message.agentMessage) return [];
+      const request = originalExternalSdd(message.text);
+      return request?.external ? [{ request, id: message.id }] : [];
+    });
+    const match = claims.find(({ id }) => !record.externalSdd || id === record.externalSdd.sourceMessageId);
+    if (!expected?.external || !match || claims.some(({ request }) =>
+      request.repository !== expected.repository || request.change !== expected.change || request.commitPrefix !== expected.commitPrefix)) {
+      fail(409, 'Не подтверждены репозиторий и ревизия внешнего OpenSpec change в исходном поручении');
+    }
+    const result = await resolveExternalSdd(match.request, projects(), match.id);
+    const pinned = record.externalSdd;
+    if (pinned && (result.externalSdd.digest !== pinned.digest || result.externalSdd.sourceMessageId !== pinned.sourceMessageId)) {
+      fail(409, 'Источник или версия внешнего комплекта OpenSpec изменились после подготовки');
+    }
+    return result;
   }
 
   async function source(s, input, cwd, { directory = false, expectedFile, sourceFloor } = {}) {
@@ -664,6 +698,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     }
     if ((record.sessionScope && record.sessionScope !== sessionScope(s)) ||
       (record.authorityProof && record.authorityProof !== authorityProof(taskFor(s)))) fail(409, 'Область задачи изменилась после подготовки');
+    if (record.externalSdd) await externalSource(s, record);
     if (record.wholeChange) {
       const current = await changeArtifacts(record, record.wholeChange);
       if (JSON.stringify(current) !== JSON.stringify(record.wholeChange)) fail(409, 'Состав или версия комплекта OpenSpec изменились');
@@ -786,6 +821,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       return { revision: current(s).revision, pending: list(),
         outcome: accepted.length ? 'requirements_changed' : 'context_recorded' };
+    },
+    async readExternalSdd(s) {
+      const record = v(s);
+      if (!record?.externalSdd) return null;
+      const read = await externalSource(s, record);
+      if (v(s) !== record) fail(409, 'Ревизия постановки изменилась');
+      return read;
     },
     detail(s, diagnostics = false) {
       if (!nativeWork(s) && s?.workflow?.intent !== 'draft-sdd') return null;
@@ -975,6 +1017,18 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const scoped = s.workRoute?.workspaceIds ?? [];
       if (scoped.length && ids.some((id) => !scoped.includes(id))) fail(403, 'Репозиторий вне выбранной области');
       if (!nativeLead(s) && ids.some((id) => id !== s.workspaceId)) fail(403, 'Чужой репозиторий вне области исполнителя');
+      const automaticSdd = s.workflow.automaticSdd;
+      let historical;
+      if (automaticSdd?.external) {
+        try {
+          historical = await externalSource(s, record);
+        } catch (error) {
+          if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
+          const reason = error.status === 409 ? error.message : 'Внешний комплект OpenSpec недоступен для чтения';
+          publish(s, { ...record, phase: 'blocked', requirements: [], verification: null, reason });
+          return { ...this.detail(s), needsChange: true, changeCandidates: [], reason };
+        }
+      }
       const plainRoots = {};
       if (nativeLead(s)) {
         for (const ws of projects().filter(ws => ids.includes(ws.id) && isPlainProject(ws))) {
@@ -1018,6 +1072,12 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }), ...discovered.filter((item) => item.required)]
         .map((entry) => [entry.kind + ':' + entry.path, entry]));
       if (requested.size > 12) fail(409, 'Разделите задачу с большим числом источников');
+      const externalSdd = historical?.externalSdd;
+      if (externalSdd && ([...requested.values()].some(entry => entry.kind === 'sdd' && entry.required !== false) ||
+        (record.changePaths ?? s.workflow.requiredChangePaths ?? []).length || (record.targets ?? s.workflow.requiredSources ?? []).length ||
+        s.workflow.requiredSource || related.some(item => item.kind === 'sdd'))) {
+        fail(409, 'Поручение содержит другой обязательный источник SDD. Подтвердите единственный комплект OpenSpec.');
+      }
       const attempts = await Promise.allSettled([...requested.values()].map((entry) => source(s, entry, cwd, { sourceFloor })));
       const sourceInventory = [...requested.values()].map((entry, index) => {
         const loaded = attempts[index];
@@ -1035,6 +1095,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         throw missing.reason;
       }
       const entries = attempts.flatMap((item, index) => item.status === 'fulfilled' && sourceInventory[index].required ? [item.value] : []);
+      if (externalSdd) {
+        for (const [index, artifact] of historical.artifacts.entries()) {
+          const address = 'git:' + externalSdd.repository + '@' + externalSdd.commit + ':' + artifact.path;
+          const artifactDigest = externalSdd.artifacts[index].sha256;
+          entries.push({ kind: 'sdd', path: address, digest: artifactDigest,
+            lines: normativeLines(artifact.text, 'sdd', artifact.path) });
+          sourceInventory.push({ kind: 'sdd', path: address, digest: artifactDigest, status: 'read', classification: 'required', required: true });
+        }
+      }
       for (const item of related) if (item.kind && item.description?.trim()) {
         const address = 'OneWork:' + item.key;
         entries.push({ kind: item.kind, path: address, digest: sha(item.description), lines: normativeLines(item.description, item.kind, '') });
@@ -1047,8 +1116,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const changes = new Map(entries.filter((entry) => entry.changeDirectory).map((entry) => [entry.changeDirectory, entry]));
       if (changes.size > 1) fail(409, 'Несколько каталогов OpenSpec change: уточните, какой относится к задаче');
       let { change = null, changeDirectory = null } = changes.values().next().value ?? {};
+      if (externalSdd) change = externalSdd.change;
       const named = new Set(entries.map((entry) => entry.change ?? entry.mentionedChange).filter(Boolean));
+      if (externalSdd) named.add(change);
       if (named.size > 1) fail(409, 'Несколько OpenSpec change: уточните, какой относится к задаче');
+      if (automaticSdd && entries.some(({ mentionedChange }) => mentionedChange)) {
+        publish(s, { ...record, phase: 'blocked', requirements: [], verification: null, sourceInventory,
+          reason: 'Не подтверждены происхождение и версия внешнего комплекта OpenSpec' });
+        return { ...this.detail(s), needsChange: true, changeCandidates: [] };
+      }
       if (args.change != null) {
         if (typeof args.change !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/i.test(args.change) || args.change.toLowerCase() === 'archive' ||
           (named.size && !named.has(args.change))) fail(409, 'Указанный change не совпадает с выбранным SDD');
@@ -1060,11 +1136,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             named.size && !named.has(pinned.change)) fail(409, 'Укажите один точный каталог OpenSpec change');
         ({ change, changeDirectory } = pinned);
       }
-      if (args.change && !change && entries.some(({ kind }) => kind === 'sdd')) {
+      if (args.change && !change && !automaticSdd && entries.some(({ kind }) => kind === 'sdd')) {
         ({ change, changeDirectory } = await source(s, { kind: 'sdd', path: `openspec/changes/${args.change}` }, cwd, { directory: true }));
       }
+      if (automaticSdd?.change && change && automaticSdd.change !== change) {
+        fail(409, 'Подтвердите именно указанный пользователем OpenSpec change');
+      }
+      const automaticVerify = !!automaticSdd && (!!change || !!automaticSdd.change || named.size > 0 || args.change != null);
       let wholeChange;
-      if (changeDirectory && (directories.length || !targets.length)) {
+      if (changeDirectory && (automaticVerify || directories.length || !targets.length)) {
         const proof = await changeArtifacts({ change, changeDirectory });
         for (const [file, digest] of proof.files) {
           const address = path.join(changeDirectory, file);
@@ -1082,7 +1162,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const sd = entries.some((entry) => entry.kind === 'sdd');
       const sa = entries.some((entry) => entry.kind === 'sa');
-      if ((s.workflow.intent === 'implement-sdd' || targets.length) && !sd) fail(409, 'Сначала прочитайте указанный SDD');
+      if ((s.workflow.intent === 'implement-sdd' || targets.length) && !sd && !automaticVerify) fail(409, 'Сначала прочитайте указанный SDD');
       for (const target of targets) {
         const pinned = await source(s, { kind: 'sdd', path: target }, cwd, { sourceFloor });
         const digest = s.workflow.requiredSourceDigests?.[target] ?? pinned.digest;
@@ -1164,7 +1244,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       if (validations.size > 1) fail(409, 'Уточните, какая процедура OpenSpec validate обязательна');
       const [validateProcedure] = validations;
-      const verifyRequired = !!verifyProcedure || record.verifyRequired === true || args.verifyRequired === true;
+      const verifyRequired = automaticVerify || !!verifyProcedure || record.verifyRequired === true || args.verifyRequired === true;
       const validateRequired = !!validateProcedure || record.validateRequired === true || args.validateRequired === true;
       const openSpec = verifyRequired || validateRequired || !!change || args.change != null || entries.some(({ change, mentionedChange }) => change || mentionedChange);
       const paths = [...new Set([...(planNode?.writePaths ?? []), ...(args.paths ?? [])])];
@@ -1201,7 +1281,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const profile = method.profile;
       const provedAuthority = authorityProof(authority);
       const preparedScope = sha(JSON.stringify([sessionScope(s), [...ids].sort(), [...new Set(paths.filter((file) => typeof file === 'string' && file.trim()).map((file) => path.resolve(cwd, file)))].sort(),
-        provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, validateRequired, validateProcedure, method.reviewCount]));
+        provedAuthority, changeDirectory, profile, verifyRequired, verifyProcedure, validateRequired, validateProcedure, method.reviewCount,
+        ...(externalSdd ? [externalSdd.digest, externalSdd.sourceMessageId] : [])]));
       const requirementKeys = Object.fromEntries(required.map((item, index) => [item.id,
         sha(JSON.stringify(item.source || item.sourceRefs ? [item.source ?? item.sourceRefs, item.text] : criteria[index]))]));
       const prior = record.previousVerification;
@@ -1219,7 +1300,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const next = { ...record, liveReprepare: undefined, goalConditions, ...(coverage ? { coverage } : {}), ...(workScope && { workScope }),
         ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
-        change, changeDirectory, wholeChange, verifyRequired, verifyProcedure, validateRequired, validateProcedure, phase: 'implementing',
+        change, changeDirectory, wholeChange, externalSdd, automaticVerify, verifyRequired, verifyProcedure, validateRequired, validateProcedure, phase: 'implementing',
         reason: undefined, warning: undefined, missingResource: undefined, profile, method,
         risks: method.guidance.risks, methodPaths: paths, pendingVersions, reviewAmbiguous: args.obvious === false,
         methodFingerprint: method.reviewCount ? undefined : record.baseline?.fingerprint,
@@ -1231,7 +1312,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
       if ((verifyRequired || validateRequired || named.size || args.change) && !next.change) {
         publish(s, { ...next, phase: 'blocked', reason: 'Не подтверждён ID OpenSpec change для обязательной проверки' });
-        return { ...this.detail(s), method, profile, needsChange: true, changeCandidates: await changeCandidates(s, cwd) };
+        return { ...this.detail(s), method, profile, needsChange: true,
+          changeCandidates: automaticVerify ? [] : await changeCandidates(s, cwd) };
       }
       if (sa && sd) {
         const audit = Array.isArray(args.audit) ? new Map(args.audit.map((entry) => [entry?.id, entry])) : null;
@@ -1260,7 +1342,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (v(s) !== record && v(s)) fail(409, 'Ревизия постановки изменилась');
       publish(s, { ...next, ...availability(next, completionProcedures(s, next, cwd)) });
       const apply = next.change && !nativeLead(s) && applyProcedure(s, next);
-      return { ...this.detail(s), method, profile, ...(changeDirectory ? { changeDirectory } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
+      return { ...this.detail(s), method, profile, ...(externalSdd ? { externalSddArtifacts: historical.artifacts } : {}),
+        ...(changeDirectory ? { changeDirectory } : {}), ...(apply ? { apply: { kind: apply.kind, name: apply.name } } : {}) };
     },
     skill(s, args) {
       if (args.phase === 'profile') {
@@ -1481,6 +1564,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const candidate = trees ? null : await snapshot(s, true);
       if (!candidate && !trees) fail(409, 'Не удалось зафиксировать проверяемое рабочее дерево');
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
+      if (record.automaticVerify && trees?.length > 1) {
+        const reason = 'Для обязательной проверки OpenSpec нужны отдельные проверяющие попытки для итоговых деревьев';
+        publish(s, { ...record, phase: 'blocked', reason, verification: null });
+        fail(409, reason);
+      }
       if (attempt && (candidate ? candidate.fingerprint === attempt.candidate?.fingerprint :
         treeProof(null, trees) === treeProof(null, attempt.trees) && JSON.stringify(planStamp) === JSON.stringify(attempt.plan))) {
         return { id: attempt.id, requirements: references(record).requirements, resource: null, candidate: attempt.candidate,
@@ -1496,12 +1584,27 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         publish(s, { ...record, phase: 'blocked', missingResource: undefined, reason: 'Не подтверждён ID OpenSpec change для обязательной проверки' });
         fail(409, 'Сначала подтвердите ID OpenSpec change для обязательной проверки');
       }
-      if (record.change) {
+      if (record.externalSdd) {
+        verifyTree = verifyTree ?? (trees?.length === 1 ? trees[0] : null);
+        if (!verifyTree?.cwd || !verifyTree.fingerprint) fail(409, 'Нужен подтверждённый итоговый снимок реализации для внешнего OpenSpec');
+      } else if (record.change) {
         const matching = [];
+        const origin = record.automaticVerify && path.dirname(path.dirname(path.dirname(record.changeDirectory)));
+        const originRepo = origin && await gitIdentity(origin).catch(() => null);
         for (const tree of trees ?? [verifyTree]) {
+          if (origin && !samePath(origin, tree.cwd)) {
+            const candidateRepo = originRepo && await gitIdentity(tree.cwd).catch(() => null);
+            if (!candidateRepo || candidateRepo.repo !== originRepo.repo) continue;
+          }
           const relative = 'openspec/changes/' + record.change;
           const directory = resolveInside(tree.cwd, relative);
           if (path.relative(directory.abs, directory.real) || !await fs.stat(directory.real).then((st) => st.isDirectory(), () => false)) continue;
+          if (record.automaticVerify && !samePath(directory.real, record.changeDirectory)) {
+            const inventory = await changeArtifacts({ change: record.change, changeDirectory: directory.real }, record.wholeChange);
+            if (inventory.method !== record.wholeChange.method ||
+                JSON.stringify(inventory.files.map(([file]) => file).sort()) !==
+                JSON.stringify(record.wholeChange.files.map(([file]) => file).sort())) continue;
+          }
           const entries = record.sources.filter((entry) => entry.changeDirectory || entry.mentionedChange);
           let same = true;
           for (const entry of entries) {
@@ -1565,6 +1668,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return { id: verification.id, ...(discovered || candidates.length ? { suggestedChecks: {
         ...(discovered ? { project: discovered } : {}), candidates, execution: 'agent-permissions',
       } } : {}), requirements: references(record).requirements, ...status, procedures, resource: procedures[0] ?? null, change: record.change,
+        ...(record.externalSdd ? { externalSdd: record.externalSdd } : {}),
         candidate: verification.candidate, ...(compatibility ? { compatibility, trees } : {}), method: procedures.length ? 'installed' : compatibility?.comparisons ? 'compatibility' : 'checklist' };
     },
     bindVerifier(s, id, verifier) {
@@ -1572,7 +1676,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (record.verification?.id !== id || record.phase !== 'verifying' || record.verification.verifier) fail(409, 'Попытка verify устарела');
       publish(s, { ...record, verification: { ...record.verification, verifier } });
     },
-    verifierMethod(s, args, actor) {
+    verifierMethod(s, args, actor, scoped = false) {
       const record = current(s);
       const attempt = record.verification;
       if (record.phase !== 'verifying' || !attempt || attempt.id !== args.id || attempt.verifier !== actor.id ||
@@ -1586,8 +1690,23 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const procedure = { id: attempt.id, actor: actor.id, turn: actor.turnCount, lease: actor.mcpLease.id,
         digest: sha(live.text), file: live.file, at: Date.now() };
+      const readScope = () => scoped && live.stage === 'verify' && attempt.candidate?.fingerprint &&
+        attempt.candidate.kind !== 'plain' && actor.status === 'running' && actor.externalSessionId &&
+        !actor.compression && !actor.acpRecovery && !actor.interrupted && !actor.startBlocked &&
+        sessions.mcpAttempt(actor.id)?.id === procedure.lease && JSON.stringify([
+          actor.id, actor.externalSessionId, actor.turnCount, procedure.lease, actor.lastCompression, actor.lastRecovery,
+          attempt.id, record.revision, record.methodRevision, record.change, actor.cwd, attempt.candidate?.fingerprint,
+        ]);
+      const scope = readScope();
+      let receipts = scope ? verifierReadReceipts.get(actor) : undefined;
+      if (scoped && !scope) verifierReadReceipts.delete(actor);
+      if (scope && receipts?.scope !== scope) {
+        receipts = { scope, reads: new Map() };
+        verifierReadReceipts.set(actor, receipts);
+      }
       const prior = attempt.deliveries?.[live.stage];
-      if (!prior || prior.actor !== procedure.actor || prior.turn !== procedure.turn || prior.lease !== procedure.lease) {
+      const sameDelivery = prior?.actor === procedure.actor && prior.turn === procedure.turn && prior.lease === procedure.lease;
+      if (!sameDelivery) {
         publish(s, { ...record, verification: { ...attempt, deliveries: { ...attempt.deliveries, [live.stage]: procedure } } });
       }
       const next = procedures[procedures.indexOf(live) + 1];
@@ -1595,7 +1714,25 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         'Выполните валидацию для ' + record.change + '. Если точная команда не указана, запустите openspec validate ' + record.change + ' --strict.',
         next && 'Затем загрузите через workflow_skill с phase="completion" и выполните ' + next.name,
       ].filter(Boolean).join(' ');
-      return { found: true, ...live, ...(nextAction ? { nextAction } : {}) };
+      const result = { found: true, ...live, ...(nextAction ? { nextAction } : {}) };
+      const receipt = receipts?.reads.get(live.stage);
+      if (sameDelivery && prior.digest === procedure.digest && prior.file === procedure.file &&
+          receipt?.name === live.name && args.knownDigest === procedure.digest && args.readReceipt === receipt.id &&
+          !args.offset) {
+        receipts.reads.delete(live.stage);
+        return gitSnapshot(actor.cwd).then((candidate) => {
+          if (v(s) === record && readScope() === scope && candidate?.fingerprint === attempt.candidate.fingerprint) {
+            currentProcedures(s, record);
+            return { found: true, stage: live.stage, name: live.name, digest: procedure.digest, unchanged: true,
+              ...(nextAction ? { nextAction } : {}) };
+          }
+          return this.verifierMethod(s, { ...args, readReceipt: undefined }, actor, scoped);
+        });
+      }
+      if (!receipts || args.offset) return result;
+      const readReceipt = randomUUID();
+      receipts.reads.set(live.stage, { name: live.name, id: readReceipt });
+      return { ...result, digest: procedure.digest, readReceipt };
     },
     expect(s, args, actor = s) {
       const record = current(s);
@@ -1656,6 +1793,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const scope = verifyScope(s, record, verification, actor);
       let specificationValidation;
       const validationObservations = new Set();
+      const verifyObservations = new Set();
       const procedures = currentProcedures(s, record);
       for (const live of procedures) {
         const bound = { ...verification, procedure: verification.deliveries?.[live.stage], resourceDigest: sha(live.text) };
@@ -1675,6 +1813,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (live.stage === 'validate') {
           for (const item of gate.outcomes) validationObservations.add(item.observation);
           specificationValidation = gate.outcomes[0].observation;
+        } else if (live.stage === 'verify') {
+          for (const item of gate.outcomes) verifyObservations.add(item.observation);
         }
       }
       const unbound = unboundNegativeResults(messages, verification, actor, outcomes);
@@ -1741,6 +1881,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         evidence.push({ id, ...(reviewedBy?.length ? { reviewedBy } : {}), evidence: matched.length ? `наблюдение ${matched.map((entry) => entry.observation).join(', ')}` :
           projectCheck ? 'сопоставленная проверка проекта: exit 0' : reads.size ? `сравнение файлов: ${[...reads].join(', ')}` : 'принятый снимок Harness',
           ...(matched.length ? { observations: matched.map(({ key, observation }) => ({ key, observation })) } : {}) });
+      }
+      if (record.automaticVerify && !evidence.some(item => item.observations?.some(ref => verifyObservations.has(ref.observation)))) {
+        return failure(s, record, verification, outcomes, actor, 'Процедура verify не дала наблюдения реализации по критерию SDD', findings);
       }
       if (outcomes.some((item) => item.state === 'unknown')) return failure(s, record, verification, outcomes, actor, 'Часть проверок не дала интерпретируемого результата', findings);
       const checking = { ...record, verification: { ...verification, checking: true } };
@@ -1820,7 +1963,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         verification: { ...verification, passed: true, trust, evidenceVersion: 1, requirementEvidence: specification, items: evidence,
           ...(result && (verification.candidate?.kind === 'plain' || planNodeFor(s)?.integration?.outcome) && { integrationCheck: {
             ...verification.candidate, commandDigest: sha(check), ok: true, code: result.code, ms: result.ms, state: 'passed' } }),
-          ...(verification.resource ? { openspecProof: 1 } : {}), ...(specificationValidation ? { specificationValidation } : {}) } });
+          ...(verification.resource ? { openspecProof: 1 } : {}), ...(specificationValidation ? { specificationValidation } : {}),
+          ...(record.automaticVerify && trust === 'observed-verify' ? { implementationVerifier: actor.id } : {}) } });
       return { ...this.detail(s), outcome: 'passed', trust, ...(specificationValidation ? { specificationValidation } : {}), method: verification.resource ? 'installed' : contract ? 'compatibility' : 'checklist' };
     },
     repair(s) {
@@ -1881,6 +2025,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const procedures = currentProcedures(s, record);
         if ((proof.resource && (proof.openspecProof !== 1 || !procedures.length)) ||
             (record.verifyRequired && !procedures.some(p => p.stage === 'verify')) ||
+            (record.automaticVerify && (!proof.implementationVerifier || proof.implementationVerifier !== proof.verifier ||
+              proof.implementationVerifier === s.id)) ||
             ((record.validateRequired || procedures.some(p => p.stage === 'validate')) && !proof.specificationValidation)) {
           const reason = 'Обязательная проверка OpenSpec изменилась или требует повторного подтверждения';
           if (v(s) === record) publish(s, { ...record, phase: 'blocked', reason, previousVerification: previousVerification(record), verification: null });

@@ -64,7 +64,8 @@ for (const mode of ['default', 'inspect', 'timeout-twice', 'manual', 'live-off',
     if (automatic) {
       const prompt = calls()[1].prompt;
       assert.doesNotMatch(prompt, /ORIGINAL-NEVER-REPLAY|QUEUED-FOR-USER/);
-      assert.match(prompt, /read_chat_history/);
+      assert.match(prompt, /отдельным блоком истории/);
+      assert.doesNotMatch(prompt, /read_chat_history|question_list|exit_plan_mode/);
       assert.match(prompt, /Не меняй файлы/);
     }
     const history = (await h.api('GET', route + '/messages')).body;

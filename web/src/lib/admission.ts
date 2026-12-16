@@ -2,10 +2,17 @@ import type { ExecutionBudget, RuntimeResources, Session } from '../types'
 
 const labels = {
   memory: 'Ждёт свободной памяти',
+  memory_sample: 'Проверяем доступную память',
   provider: 'Ждёт подключения ACP · подробнее в «Ресурсах»',
   paused: 'Фоновые запуски приостановлены',
   build: 'Ждёт завершения другой сборки',
   slot: 'Достигнут лимит параллельных запусков',
+}
+
+export function withMemorySampleWaitReasons(budget?: ExecutionBudget) {
+  if (!budget?.memorySampleWaits?.length) return budget
+  const samples = Object.fromEntries(budget.memorySampleWaits.map(id => [id, 'memory_sample' as const]))
+  return { ...budget, waitReasons: { ...samples, ...budget.waitReasons } }
 }
 
 export function admissionLabel(reason?: ExecutionBudget['waitReasons'][string], connection?: NonNullable<Session['acpConnection']>['waitReason']) {

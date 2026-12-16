@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createOrchestration } from '../server/orchestration.js';
+import { projectAccess } from '../server/project-hooks.js';
+import { createTasks } from '../server/tasks.js';
+import { createWorkRouting } from '../server/work-routing.js';
+
+const bytes = value => Buffer.byteLength(JSON.stringify(value));
+
+function fixture(t) {
+  const tmp = fs.realpathSync.native(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(tmp, 'synthetic-context-'));
+  t.after(() => {
+    assert.equal(path.dirname(fs.realpathSync.native(root)), tmp);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(os, 'homedir', () => root);
+  t.mock.method(Date, 'now', () => 1800000000000);
+  const cwd = path.join(root, 'project');
+  const skillsDir = path.join(root, 'skills');
+  fs.mkdirSync(cwd);
+  const createActor = (id, role, extra = {}) => ({ id, agent: 'fixture', launcherId: 'gigacode', kind: 'chat', role, status: 'running',
+    cwd, workspaceId: 'ws', turnCount: 1, approvalMode: 'default', ...extra });
+  const ordinary = createActor('ordinary', 'solo');
+  const lead = createActor('lead', 'coordinator', { routingId: 'run', orchestrationPlan: { id: 'plan' } });
+  const worker = createActor('worker', 'worker', { parentId: lead.id,
+    plan: { planId: 'plan', nodeId: 'node-0', attemptId: 'one', revision: 3 } });
+  const plan = { id: 'plan', owner: lead.id, revision: 3, nodes: [] };
+  const run = { id: 'run', owner: lead.id, state: 'ready', strategy: 'delegate', executionMode: 'team',
+    preference: 'adaptive', workspaceIds: ['ws'], revision: 3, requests: [] };
+  const db = { sessions: [ordinary, lead, worker], workspaces: [{ id: 'ws', path: cwd, isGit: false }],
+    workRuns: { run }, orchestrationPlans: { plan }, tasks: [], seq: { task: 0 }, notifications: [], prefs: {} };
+  const store = { dataDir: root, db, save() {} };
+  const bus = { send() {} };
+  const messages = new Map(db.sessions.map(actor => [actor.id, [
+    { kind: 'user', from: 'user', id: actor.id + '-first', turn: 1, text: 'Сохрани исходный сценарий' },
+    { kind: 'user', from: 'user', id: actor.id + '-followup', turn: 2, text: 'Не трогай вложения' },
+  ]]));
+  const sessions = { hooks: {}, find: id => db.sessions.find(s => s.id === id), children: () => [], chatTrusted: () => false,
+    messages: id => messages.get(id), activeUserRequest: () => null, mcpAttempt: () => ({ id: 'synthetic-lease' }),
+    chatAccess: actor => projectAccess(db, actor.workspaceId), isRunning: () => true };
+  const config = { dataDir: root, agents: { fixture: { launcher: 'gigacode', skillsDir,
+    userSettingsPath: path.join(root, 'absent-settings.json') } }, orchestration: {} };
+  const tasks = createTasks({ store, bus });
+  const routing = createWorkRouting({ store, sessions, config });
+  const api = createOrchestration({ config, store, bus, tasks, sessions, routing });
+  t.after(() => api.closeWaits());
+  const call = (actor, name, args) => api.call(name, args, actor.id, true);
+  const inspect = (actor, args) => call(actor, 'inspect_context', args);
+  const install = (name, flags = '', content = 'SYNTHETIC METHOD\n', directory = skillsDir) => {
+    const dir = path.join(directory, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: ' + name +
+      '\ndescription: Synthetic search phrase\n' + flags + '---\n' + content);
+  };
+  const sizePlan = length => {
+    plan.nodes = Array.from({ length }, (_, i) => ({ id: 'node-' + i, workspaceId: 'ws',
+      goal: ('Синтетическая цель ' + i + '. ').repeat(9), access: 'read',
+      acceptance: [('Синтетическое условие ' + i + '. ').repeat(9)], dependencies: i ? ['node-' + (i - 1)] : [],
+      state: i ? 'pending' : 'running', ...(!i && { sessionId: worker.id, attemptId: 'one', attemptRevision: 3 }) }));
+  };
+  sizePlan(2);
+  return { api, call, inspect, tasks, ordinary, lead, worker, plan, run, messages, db, config, install, sizePlan, root };
+}
+
+test('synthetic T2 board uses a brief overview and one exact card with the existing default response', async t => {
+  const { api, call, tasks, ordinary, worker, plan } = fixture(t);
+  const descriptions = Array.from({ length: 25 }, (_, i) => ('Синтетическая спецификация ' + i + '. ').repeat(46));
+  const targetDescription = descriptions[7] + '\nЗапрещено удалять файлы. Поправка: сохранить исходный порядок.';
+  const attachments = [{ id: 'one', name: 'first.txt' }, { id: 'two', name: 'second.txt' }];
+  for (const [i, description] of descriptions.entries()) {
+    tasks.create({ title: 'Синтетическая карточка ' + i, workspaceId: 'ws', externalId: 'CASE-' + i, description,
+      ...(i === 7 && { attachments }), ...(i === 1 && { deps: ['T-1'] }), ...(i === 4 && { status: 'done' }) }, 'harness');
+  }
+  tasks.update('T-8', { description: targetDescription, comment: 'Последняя поправка получена' });
+  plan.nodes[0].taskId = worker.taskId = 'T-8';
+  const full = await call(ordinary, 'task_list', {});
+  const brief = await call(ordinary, 'task_list', { brief: true });
+  const detail = await call(ordinary, 'task_get', { id: 'T-8' });
+  t.diagnostic('Synthetic T2 JSON UTF-8 bytes ' + JSON.stringify({
+    default: bytes(full), brief: bytes(brief), detail: bytes(detail), overviewAndDetail: bytes(brief) + bytes(detail),
+    callsBefore: 1, callsAfter: 2, knownIdCalls: 1,
+  }));
+  assert.equal(full.length, 25);
+  assert.deepEqual(await call(ordinary, 'task_list', { brief: false }), full);
+  assert.deepEqual(brief, full.map(({ id, externalId, title, workspaceId, status }) =>
+    ({ id, key: externalId || id, title, workspaceId, status })));
+  assert.deepEqual(detail, full.find(({ id }) => id === 'T-8'));
+  assert.equal(detail.description, targetDescription);
+  assert.deepEqual(detail.attachments, attachments);
+  assert.equal(detail.log.at(-1).text, 'Последняя поправка получена');
+  assert.deepEqual(await call(ordinary, 'task_list', { brief: true, status: 'done' }), [brief.find(row => row.id === 'T-5')]);
+  assert.ok(!(await call(ordinary, 'task_list', { brief: true, ready: true })).some(row => row.id === 'T-2'));
+  assert.deepEqual(await call(worker, 'task_list', { brief: true }), brief.filter(row => row.id === 'T-8'));
+  await assert.rejects(call(worker, 'task_get', { id: 'T-1' }), { status: 403 });
+  assert.ok(bytes(brief) + bytes(detail) < bytes(full) / 4);
+  const tools = api.toolsFor(ordinary.id, true);
+  assert.match(tools.find(tool => tool.name === 'task_list').description, /brief:true.*task_get/s);
+  assert.match(tools.find(tool => tool.name === 'task_get').description, /known/i);
+});
+
+test('synthetic T3 named hit and miss have bounded answers as the plan grows', async t => {
+  const { call, inspect, lead, install, sizePlan, plan } = fixture(t);
+  install('exact-lookup');
+  const rows = [];
+  for (const count of [2, 8, 24, 50]) {
+    sizePlan(count);
+    for (const skill_query of ['exact-lookup', 'absent-skill']) {
+      const request = { skill_query };
+      const full = await inspect(lead, { ...request, team_offset: 0 });
+      const focused = await inspect(lead, request);
+      rows.push({ count, query: skill_query, full, focused });
+    }
+  }
+  t.diagnostic('Synthetic T3 complete JSON UTF-8 responses ' + JSON.stringify(rows.map(({ count, query, full, focused }) =>
+    ({ count, query, full: bytes(full), focused: bytes(focused), calls: 1 }))));
+  for (const { count, query, full, focused } of rows) {
+    assert.equal(full.plan.nodes.length, count);
+    assert.equal(full.workRun.plan.nodes.length, count);
+    assert.equal(full.team.revision, plan.revision);
+    assert.equal(full.briefSources.at(-1).messageId, 'lead-followup');
+    assert.deepEqual(focused.matchingSkills, full.matchingSkills);
+    assert.equal(focused.matchingSkills.length, query === 'exact-lookup' ? 1 : 0);
+    assert.deepEqual(Object.keys(focused).sort(), ['fullContext', 'matchingSkills', 'planRef']);
+    assert.deepEqual(focused.planRef, { id: plan.id, revision: plan.revision });
+    assert.ok(bytes(focused) < bytes(full) / 5);
+  }
+  const { focused, full } = rows.at(-2);
+  assert.deepEqual(await call(lead, focused.fullContext.tool, focused.fullContext.arguments), full);
+  assert.deepEqual(full.plan, await call(lead, 'plan_status', {}));
+  assert.deepEqual(await inspect(lead, { team_offset: 0, skill_query: 'exact-lookup' }), full);
+  const checks = { include_checks: true, skill_query: 'exact-lookup' };
+  await assert.rejects(inspect(lead, checks), { status: 400 });
+});
+
+test('a mixed work and skill query retains the latest source message and matching skills', async t => {
+  const { db, lead, run, messages, config, install, inspect } = fixture(t);
+  db.workspaces.push({ id: 'root', kind: 'root', path: path.dirname(lead.cwd) });
+  delete db.orchestrationPlans.plan;
+  delete lead.orchestrationPlan;
+  Object.assign(lead, { atRoot: true, readOnly: true, workspaceId: 'root', cwd: db.workspaces.at(-1).path,
+    workRoute: run, turnCount: 2 });
+  config.orchestration.strategy = 'adaptive';
+  Object.assign(messages.get(lead.id).at(-1), { queueId: 'synthetic-source', requestText: 'Не трогай вложения' });
+  install('exact-lookup');
+  const query = { include_work: true, skill_query: 'exact-lookup' };
+  const mixed = await inspect(lead, query);
+  assert.equal(mixed.workAssessment.sourceMessageId, 'lead-followup');
+  assert.deepEqual(mixed.matchingSkills, (await inspect(lead, { skill_query: 'exact-lookup' })).matchingSkills);
+  assert.equal(mixed.fullContext, undefined);
+  config.orchestration.smartFeatures = { context: false };
+  const staleSchema = await inspect(lead, query);
+  assert.deepEqual(staleSchema.matchingSkills, mixed.matchingSkills);
+  assert.deepEqual(staleSchema.sessions.map(row => row.id), [lead.id]);
+  assert.equal(staleSchema.fullContext, undefined);
+});
+
+test('named pages retain role filters, exact manual hints and mixed context', async t => {
+  const { api, inspect, ordinary, lead, worker, plan, config, install } = fixture(t);
+  for (let i = 0; i < 15; i++) install('unit-' + i);
+  install('lead-only', 'role: coordinator\nstage: requirements\n');
+  install('worker-only', 'role: implementer\n');
+  install('ordinary-reviewer', 'role: reviewer\n');
+  install('manual-name', 'disable-model-invocation: true\n');
+  install('disabled-name', 'disabled: true\n');
+  install('path-name', 'paths: ["src/**"]\n');
+  install('hidden-name', 'user-invocable: false\ndisable-model-invocation: true\n');
+  for (const [actor, allowed] of [[ordinary, 'worker-only'], [worker, 'worker-only'], [lead, 'lead-only']]) {
+    const first = await inspect(actor, { skill_query: 'synthetic search' });
+    const second = await inspect(actor, { skill_query: 'synthetic search', skill_offset: first.nextSkillOffset });
+    const full = await inspect(actor, { skill_query: 'synthetic search', full_context: true });
+    const secondFull = await inspect(actor, second.fullContext.arguments);
+    assert.equal(first.nextSkillOffset, 12);
+    assert.deepEqual(first.matchingSkills, full.matchingSkills);
+    assert.deepEqual(second.matchingSkills, secondFull.matchingSkills);
+    assert.equal(second.fullContext.arguments.skill_offset, 12);
+    assert.equal(second.nextSkillOffset, undefined);
+    const names = first.matchingSkills.concat(second.matchingSkills).map(row => row.name);
+    assert.equal(new Set(names).size, 16);
+    assert.ok(names.includes(allowed));
+    assert.ok(names.every(name => name === allowed || /^unit-\d+$/.test(name)));
+    assert.ok(first.matchingSkills.every(row => row.source && row.disabled === false));
+    assert.equal(Object.hasOwn(first, 'planRef'), actor === lead);
+    assert.deepEqual((await inspect(actor, { skill_query: 'manual-name' })).matchingSkills,
+      [{ name: 'manual-name', disabled: false, manualOnly: true }]);
+    for (const skill_query of ['ordinary-reviewer', 'disabled-name', 'path-name', 'hidden-name']) {
+      assert.deepEqual((await inspect(actor, { skill_query })).matchingSkills, []);
+    }
+    const browse = await inspect(actor, { skill_query: '*' });
+    assert.deepEqual(Object.keys(browse).sort(), ['matchingSkills', 'nextSkillOffset']);
+    assert.ok(browse.matchingSkills.every(row => !row.source && !row.manualOnly));
+    assert.deepEqual((await inspect(actor, { skill_query: '*', full_context: true })).matchingSkills, browse.matchingSkills);
+  }
+  const mixed = await inspect(lead, { include_facilities: true, mcp_query: 'unconfigured', skill_query: 'lead-only' });
+  assert.equal(mixed.facilities.catalogMatch, false);
+  assert.equal(mixed.plan.id, plan.id);
+  assert.equal(mixed.matchingSkills[0].name, 'lead-only');
+  assert.equal(mixed.fullContext, undefined);
+  await assert.rejects(inspect(worker, { include_work: true, skill_query: 'unit-1' }), { status: 403 });
+  await assert.rejects(inspect(worker, { task_id: 'out-of-scope', skill_query: 'unit-1' }), { status: 403 });
+  await assert.rejects(inspect(worker, { role: 'reviewer', skill_query: 'unit-1' }), { status: 403 });
+  await assert.rejects(api.call('inspect_context', { skill_query: 'unit-1' }, worker.id, true, () => false), { status: 403 });
+  config.orchestration.smartFeatures = { skills: false };
+  assert.deepEqual((await inspect(ordinary, { skill_query: 'unit-1' })).matchingSkills, []);
+  await assert.rejects(inspect(ordinary, { skill_query: 'unit-1', skill_offset: -1 }), { status: 400 });
+  await assert.rejects(inspect(ordinary, { skill_query: 'unit-1', full_context: 'true' }), { status: 400 });
+  worker.plan.attemptId = 'superseded';
+  for (const options of [{}, { full_context: true }]) {
+    await assert.rejects(inspect(worker, { skill_query: 'unit-1', ...options }), { status: 403 });
+  }
+});
+
+test('an exact plugin skill loads and continues using its current digest', async t => {
+  const { call, inspect, ordinary, config, install, root } = fixture(t);
+  const pack = path.join(root, '.gigacode', 'extensions', 'example', 'skills');
+  const v1 = 'SYNTHETIC V1 CONTENT\n'.repeat(800);
+  const v2 = 'SYNTHETIC V2 CONTENT\n'.repeat(800);
+  config.agents.fixture.localSkillPacks = ['example'];
+  install('plugin-skill', 'purpose: synthetic version one\n', v1, pack);
+  const lookup = async () => (await inspect(ordinary, { skill_query: 'plugin-skill' })).matchingSkills;
+  const [match] = await lookup();
+  assert.equal(match.name, 'plugin-skill');
+  assert.equal(match.purpose, 'synthetic version one');
+  assert.doesNotMatch(JSON.stringify(match), /SYNTHETIC V1 CONTENT/);
+  const request = { name: match.name, phase: 'implementation', reason: 'Probe versioned pagination', delivery: 'inline' };
+  const read = args => call(ordinary, 'workflow_skill', args);
+  const first = await read(request);
+  assert.match(first.text, /SYNTHETIC V1 CONTENT/);
+  assert.ok(first.nextOffset > 0);
+  const continuation = JSON.parse(first.nextAction.match(/workflow_skill\((\{.*\})\)/u)[1]);
+  assert.equal(continuation.name, match.name);
+  assert.equal(continuation.digest, first.digest);
+  assert.equal(continuation.offset, first.nextOffset);
+  const second = await read(continuation);
+  assert.equal(second.offset, first.nextOffset);
+  assert.equal(second.digest, first.digest);
+  assert.match(second.text, /SYNTHETIC V1 CONTENT/);
+  install('plugin-skill', 'purpose: synthetic version two\n', v2, pack);
+  assert.equal((await lookup())[0].purpose, 'synthetic version two');
+  const stale = await read(continuation);
+  assert.equal(stale.available, false);
+  assert.equal(stale.text, undefined);
+  const latest = await read(request);
+  assert.notEqual(latest.digest, first.digest);
+  assert.match(latest.text, /SYNTHETIC V2 CONTENT/);
+});

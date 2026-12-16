@@ -29,6 +29,17 @@
 .ctx-usage { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; }
 .ctx-anchor .ctx-ring:is([data-level="low"], [data-level="nominal"]) .ctx-fill { stroke: var(--ink-2); }
 .ctx-anchor .ctx-ring[data-level="unknown"] .ctx-track { stroke-dasharray: 2 2; }
+.ctx-anchor .ctx-ring[data-show-count] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  padding: 0 3px 0 6px;
+  border-radius: var(--r-2);
+  color: var(--ink-2);
+}
+.ctx-used-count { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* Rounded ends would turn a tiny fraction after compression into a much larger dot. */
 .ctx-anchor .ctx-ring[data-compressed] .ctx-fill { stroke-linecap: butt; transition: none; }
 :is(.ctx-pop, .ctx-preview) .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }

@@ -391,7 +391,7 @@
 .chat-failure .error-details > .btn { display: flex; margin-inline-start: auto; }
 .chat-failure :is(pre, summary, button):focus-visible { outline-offset: -2px; }
 .chat-failure pre { font-size: var(--fs-sm); tab-size: 4; }
-.chat-bottom:has(.chat-failure, .composer-queue) {
+.chat-bottom:has(.chat-failure, .chat-confirm-result, .composer-queue) {
   max-height: 80%;
   overflow-y: auto;
   scroll-padding-block: 8px;

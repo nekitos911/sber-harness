@@ -1,10 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { acpWaitDetails, admissionLabel } from './admission.ts'
+import { acpWaitDetails, admissionLabel, withMemorySampleWaitReasons } from './admission.ts'
+import type { ExecutionBudget } from '../types'
+
+test('budget normalization supports old servers and preserves confirmed waits', () => {
+  const budget: ExecutionBudget = {
+    usedSlots: 0, activeWorkers: 0, activeOperations: 0, activeBuilds: 0, executionQueued: 2,
+    waitingForBuild: 0, waitingForMemory: 1, waitReasons: { confirmed: 'memory' },
+  }
+  assert.equal(withMemorySampleWaitReasons(), undefined)
+  assert.equal(withMemorySampleWaitReasons(budget), budget)
+  const current = { ...budget, memorySampleWaits: ['checking', 'confirmed'] }
+  assert.deepEqual(withMemorySampleWaitReasons(current)?.waitReasons, { checking: 'memory_sample', confirmed: 'memory' })
+  assert.deepEqual(current.waitReasons, { confirmed: 'memory' })
+})
 
 test('live budget supersedes the last ACP snapshot, with a fallback on reconnect', () => {
   assert.match(admissionLabel('paused', 'memory'), /приостановлены/)
   assert.match(admissionLabel('memory'), /памяти/)
+  assert.equal(admissionLabel('memory_sample', 'memory'), 'Проверяем доступную память')
   assert.match(admissionLabel('slot'), /лимит/)
   assert.match(admissionLabel('build'), /сборки/)
   assert.equal(admissionLabel(undefined, 'capacity'), admissionLabel('provider'))

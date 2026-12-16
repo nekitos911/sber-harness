@@ -12,6 +12,7 @@ import { loadRecovery } from './lib/recovery'
 import { normalizePlans, sddKey } from './lib/sdd'
 import { publishUiVersion, type UiAvailable } from './lib/uiVersion'
 import { wakeReceiptChecks } from './lib/outbox'
+import { withMemorySampleWaitReasons } from './lib/admission'
 import type { AppState, ClientEvent, Message, ServerEvent, Session, SubAgent, Worktree } from './types'
 
 type TermListener = (data: string, replay: boolean) => void
@@ -168,7 +169,7 @@ async function refreshState(ws: WebSocket): Promise<number> {
         if (saved) agentMeta[agent.id] = updateCatalogMeta(saved, agent)
       }
       return {
-        loaded: true, executionBudget: st.executionBudget,
+        loaded: true, executionBudget: withMemorySampleWaitReasons(st.executionBudget),
         defaultProjectsDir: st.defaultProjectsDir,
         tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
         agents, agentMeta, defaultAgent: st.defaultAgent ?? null,
@@ -403,7 +404,7 @@ function apply(ev: Frame | UiAvailable) {
       setState((s) => ({ tasks: without(s.tasks, ev.id) }))
       break
     case 'execution.budget':
-      setState({ executionBudget: ev.budget })
+      setState({ executionBudget: withMemorySampleWaitReasons(ev.budget) })
       break
     case 'session':
       noteStart(ev.session)

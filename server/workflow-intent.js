@@ -71,6 +71,47 @@ function textIntent(text) {
   return null;
 }
 
+function conditionalSddImplementation(text) {
+  const clean = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim()
+    .replace(/^(?:пожалуйста|please)[,\s]+/iu, '');
+  if (!/^\p{L}/u.test(clean)) return null;
+  const prose = clean.replace(/(^|\n)[ \t]*(?:\x60{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:\x60{3,}|~{3,})[^\n]*(?=\n|$)|$)/gu, '$1')
+    .replace(/^[ \t]*>.*$/gmu, '')
+    .replace(/«[^»]*»|“[^”]*”|"[^"]*"|\x60[^\x60\n]+\x60/gu, ' ');
+  const clauseBoundary = /(?:[.!?;](?=\s|$)|\n|(?:,\s*|\s+)(?:и|затем|потом|and|then)\s+(?=(?:доработай|исправь|поправь|внеси|fix|implement)(?=$|\s)))/iu;
+  const clauses = prose.split(clauseBoundary);
+  const lead = clauses.shift().trim();
+  if (!/^(?:по\s+[\p{L}\p{N}_-]+[, ]+)?(?:проверь|сверь|review|check)(?=\s)/iu.test(lead)) return null;
+  if (!/(?:\baccording to|(?:^|\s)(?:по|согласно))(?:\s+[^;!?]*?\s+(?:и|and))?\s+SDD(?=$|[\s:])/iu.test(lead)) return null;
+  if (/(?:^|\s)(?:только\s+чтение|без\s+правок|не\s+(?:меняй|исправляй|дорабатывай|вноси)|read[- ]only|do not (?:edit|fix|change))(?=$|[\s,.!?])/iu.test(prose)) return null;
+  if (/^(?:по\s+[\p{L}\p{N}_-]+[, ]+)?(?:проверь|сверь|review|check)\s+(?:sdd|markdown|документ\p{L}*|отч[её]т\p{L}*|спецификаци\p{L}*)(?=$|\s)/iu.test(lead)) return null;
+  if (!clauses.some(clause => {
+    const edit = clause.trim();
+    return /^(?:доработай|исправь|поправь|внеси\s+(?:правки|исправления)|fix|implement)(?=$|\s)/iu.test(edit) &&
+      !/\?/.test(edit) &&
+      !/\s(?:отч[её]т\p{L}*|документ\p{L}*|SDD|Markdown|спецификаци\p{L}*|analysis|report|documentation)(?=$|\s)/iu.test(edit);
+  }) || /\?(?=\s|$)/u.test(prose)) return null;
+  const name = /(?:^|\s)SDD\s+((?!(?:from|at|archive)(?=$|\s))[a-z0-9][a-z0-9_-]*)(?=$|\s)/iu.exec(lead);
+  const qualifier = /(?:^|\s)SDD\s+(?:[a-z0-9][a-z0-9_-]*[\s,]+)?(?:из|from|на|at|в|in)(?=$|[\s:])/iu;
+  const literalLead = clean.split(clauseBoundary, 1)[0].trim();
+  const qualified = qualifier.test(lead) || qualifier.test(literalLead);
+  // The intent recognizer strips quoted prose. Authorizing an object requires an intact literal reference.
+  const external = qualified && literalLead === lead && externalSddReference(prose, lead);
+  return { ...(name ? { change: name[1] } : {}), ...(qualified ? { external: true } : {}),
+    ...(external ? { repository: external.repository, commitPrefix: external.commitPrefix } : {}) };
+}
+
+function externalSddReference(prose, lead) {
+  if ([...prose.matchAll(/\bSDD\b/giu)].length !== 1) return null;
+  const match = /(?:^|\s)SDD\s+([a-z0-9][a-z0-9_-]{0,79})\s+(?:из|from)\s+([a-z0-9][a-z0-9._-]{0,99})\s+(?:на|at)\s+([0-9a-f]{7,64})$/iu.exec(lead);
+  if (!match || match[1].toLowerCase() === 'archive' || match[2].includes('..') || match[2].endsWith('.')) return null;
+  return { repository: match[2], commitPrefix: match[3].toLowerCase() };
+}
+
+export function originalExternalSdd(text) {
+  return typeof text === 'string' ? conditionalSddImplementation(text) : null;
+}
+
 export function workControlIntent(text) {
   const clean = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!?…]+$/, '');
   if (/^(?:статус|как статус|какой (?:сейчас )?статус|как дела|как продвигается работа|покажи (?:текущий )?статус|что уже сделано|что осталось|что ещ[её] не готово|status(?: update)?|any updates?|how(?:'s| is) it going|what(?:'s| is) (?:the )?(?:current )?status|show (?:the )?status)$/.test(clean)) return 'status';
@@ -157,7 +198,8 @@ export function documentHandoffRequirements(text, document) {
 export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces }) {
   if (remainingWorkRequest(text) || investigationRequest(text)) return null;
   const document = analystRequest(text);
-  const intent = document ? 'draft-sdd' : textIntent(text);
+  const automaticSdd = document ? null : conditionalSddImplementation(text);
+  const intent = document ? 'draft-sdd' : automaticSdd ? 'implement-sdd' : textIntent(text);
   const agent = opts.agent ?? config.defaultAgent;
   const cfg = config.agents[agent];
   if (!intent || !cwd || !cfg || cfg.enabled === false || !['gigacode', 'mock'].includes(cfg.launcher)) return null;
@@ -165,6 +207,7 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
     if (cfg.launcher !== 'gigacode') return null;
     const { files, directories } = sddAddresses(text);
     return { workflow: { intent: files.length && intent === 'implement-description' ? 'implement-sdd' : intent, harness: true,
+      ...(automaticSdd ? { automaticSdd } : {}),
       ...(files.length ? { requiredSources: files } : {}), ...(files.length === 1 && { requiredSource: files[0] }),
       ...(directories.length ? { requiredChangePaths: directories } : {}) },
     agent, approvalMode: opts.approvalMode };

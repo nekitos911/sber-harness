@@ -7,9 +7,10 @@ export type DeliveryMode = 'queue' | 'steer'
 
 export type UserMessageIntent = 'info' | 'clarification'
 type State = NonNullable<Message['deliveryState']>
-interface Receipt extends PlanDelivery { id: string; clientMessageId: string; state: State; via?: 'mcp' }
+interface Receipt extends PlanDelivery { id: string; clientMessageId: string; state: State; via?: 'mcp'; turnOutcome?: Message['turnOutcome'] }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
 interface DeliveryResponse {
+  resolvedIntakeId?: string
   jumped?: boolean
   receipt?: Receipt
   answered?: boolean
@@ -298,6 +299,11 @@ function observed(o: Outgoing, response: DeliveryResponse | null) {
   if (!current || current.cancelling || deliveryCancelled(current) || invalidated.has(o.id) || getState().authExpired) return
   pendingReceipts.delete(o.id)
   const routingStatus = response?.routingStatus ?? (response?.routing?.state === 'selection_required' ? 'selection_required' : undefined)
+  if (routingStatus === 'routed' && response?.resolvedIntakeId === o.id && !response.receipt &&
+      response.sessionId === o.sessionId && !current.receipt && !current.localOnly) {
+    removeFromOutbox(o.id)
+    return
+  }
   patch(o.id, { receipt: response?.receipt, wait: response?.wait, targetId: response?.sessionId,
     routingStatus, routingReason: response?.routing?.reason,
     legacyAccepted: (response?.jumped === true || !routingStatus) && !response?.receipt, checking: false, error: null })
@@ -558,7 +564,8 @@ export const watchesRouting = (o: Outgoing) => o.routingStatus === 'pending' || 
 export function reconcileOutbox(sessionId: string, routingOnly = false) {
   for (const o of list) {
     if (outboxSessionId(o) !== sessionId || o.legacyAccepted) continue
-    if ((routingOnly || o.routingStatus) && !watchesRouting(o)) continue
+    const oldPicker = !routingOnly && o.routingStatus === 'routed' && !o.receipt && o.targetId === sessionId
+    if (!oldPicker && (routingOnly || o.routingStatus) && !watchesRouting(o)) continue
     const pending = pendingReceipts.get(o.id)
     if (pending && active.has(o.id)) pending.requested = true
     if (!['completed', 'unknown_delivery', 'not_received'].includes(o.receipt?.state ?? '')) void reconcile(o, false, false)

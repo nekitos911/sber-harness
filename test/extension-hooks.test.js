@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { extensionCatalog } from '../server/extension-catalog.js';
+import { createContextInspection } from '../server/orchestration-context.js';
 import { rmrf, tmpDir } from './helpers.js';
 
 const group = { matcher: 'fixture-matcher', hooks: [
@@ -113,4 +114,27 @@ test('extension declarations respect effective user, project and profile hook re
   agentCfg.userHooks = false;
   assert.deepEqual(states({ trusted: true }), ['disabled']);
   assert.deepEqual(catalog(), [{ extension: 'arbitrary-pack', event: 'SessionStart', state: 'disabled' }]);
+});
+
+test('facility inspection keeps distinct extension declarations and effective hook policy', t => {
+  const { root, cwd, agentCfg, document, write, install } = fixture(t);
+  const packs = ['arbitrary-pack', 'second-pack'];
+  agentCfg.localSkillPacks = packs;
+  for (const pack of packs) {
+    install(pack, { hooks: { SessionStart: [group] } });
+    fs.renameSync(path.dirname(document(pack)), path.dirname(document(pack, pack)));
+  }
+  write(path.join(cwd, '.gigacode', 'settings.json'), { hooks: { SessionStart: [group] } });
+  let hookAccess = { trusted: true };
+  const config = { root, agents: { fixture: agentCfg }, mcpSecretsFile: path.join(root, 'no-secrets') };
+  const caller = { id: 'chat', agent: 'fixture', kind: 'chat', cwd, role: 'solo' };
+  const { inspectFacilities } = createContextInspection({ config, mcp: {}, sessions: { chatAccess: () => hookAccess },
+    teamMembership: () => null, findWs: () => undefined, toolAllowed: () => false });
+  for (const state of ['declared', 'disabled']) {
+    if (state === 'disabled') hookAccess = { trusted: true, hooks: 'off' };
+    const hooks = JSON.parse(JSON.stringify(inspectFacilities(caller, { full_facilities: true }).hooks));
+    assert.deepEqual(hooks.filter(row => !row.source), packs.map(extension => ({ extension, event: 'SessionStart', state })));
+    assert.equal(hooks.filter(row => row.source === 'project').length, 1);
+    assert.doesNotMatch(JSON.stringify(hooks), /matcher|command|fixture-/);
+  }
 });

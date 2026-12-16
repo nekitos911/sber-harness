@@ -95,7 +95,8 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       }
       if (manual) await waitForFile(file + '.done');
       else await new Promise(resolve=>setTimeout(resolve,650));
-      row({type:'result',status:'success'});
+      const answer = fs.existsSync(file + '.answer') ? fs.readFileSync(file + '.answer', 'utf8') : undefined;
+      row({type:'result',status:'success',result:answer});
     }
     else if (!prompt?.includes('Проверка только чтением.')) await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
     else {
@@ -522,6 +523,121 @@ for (const transport of ['headless', 'acp']) test('unprepared native work gets o
   }
   const plain = await s.open('Объясни, откуда берутся ошибки импорта?');
   assert.equal((await settle(plain.body.id)).turnCount, 1);
+});
+
+for (const mode of ['assessed', 'question', 'paused', 'stopped']) test('external SDD static result after source reads: ' + mode, async t => {
+  const s = await setup(t, { probeFixture: 'manual' });
+  const { id } = (await s.open()).body;
+  const sourceRepo = path.resolve(s.a, '..', 'beta');
+  const rev = gitIn(sourceRepo, 'rev-parse', '--short', 'HEAD');
+  const request = 'По ITEM-12 проверь данные в открытых PR 8 и 9 по исходной задаче и SDD list-by-state из beta на ' + rev +
+    '. Доработай их при необходимости. Оставь изменения локально для просмотра. Работу по PR 7 и чужие изменения сохрани.';
+  const sent = await s.h.api('POST', '/api/sessions/' + id + '/messages', { text: request, clientMessageId: 'external-sdd' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  await s.prompt(id);
+  if (mode === 'assessed') {
+    const source = (await s.messages(id)).find(m => m.kind === 'user' && m.from === 'user');
+    const assessed = await s.tool(id, 'assess_work', { finding: 'answer', action: 'new', source_message_id: source.id });
+    assert.equal(assessed.status, 200, JSON.stringify(assessed.body));
+    assert.equal(assessed.body.executionMode, 'solo');
+  }
+  const file = path.join(s.gate, id + '-1');
+  const answer = mode === 'question' ? 'Подтвердите, какую из двух целей принять?' : 'Оба результата соответствуют требованиям.';
+  const reads = ['proposal.md', 'design.md', 'tasks.md', 'specs/list/spec.md'].map(name => ({
+    tool: 'run_shell_command',
+    input: { command: `git -C "${sourceRepo}" show ${rev}:openspec/changes/list-by-state/${name}` },
+    output: JSON.stringify({ type: 'shell_result', version: 1, directory: sourceRepo,
+      exitCode: 0, outcome: 'completed', truncated: false, output: 'Preserve list ordering.' }),
+  }));
+  fs.writeFileSync(file + '.answer', answer);
+  fs.writeFileSync(file, JSON.stringify(reads));
+  await waitFor(async () => (await s.messages(id)).filter(m => m.turn === 1 && m.tool?.status === 'ok').length === reads.length);
+  if (mode === 'paused') {
+    const { instanceId } = (await s.h.api('GET', '/api/runtime/status')).body;
+    assert.equal((await s.h.api('POST', '/api/runtime/pause', { instanceId })).status, 200);
+  }
+  if (mode === 'stopped') assert.equal((await s.h.api('POST', `/api/sessions/${id}/stop`, {})).status, 200);
+  else fs.writeFileSync(file + '.done', '');
+  const settle = turn => waitFor(async () => {
+    const chat = await s.session(id);
+    return chat.turnCount >= turn &&
+      (chat.turnCount > turn || ['idle', 'stopped'].includes(chat.status) && !chat.turnClosing && !chat.queued) && chat;
+  }, { what: 'external SDD result settled' });
+  const first = await settle(1);
+  assert.equal(first.workflow?.intent, 'implement-sdd');
+  assert.equal(first.nativeWorkflow.phase, 'preparing');
+  if (mode === 'assessed') {
+    assert.equal(first.turnCount, 2);
+    const second = path.join(s.gate, id + '-2');
+    await waitFor(() => s.records().filter(r => r.env.HARNESS_SESSION_ID === id).length === 2);
+    fs.writeFileSync(second + '.answer', answer);
+    fs.writeFileSync(second, '[]');
+    fs.writeFileSync(second + '.done', '');
+    assert.equal((await settle(2)).incompleteTurn, 2);
+  } else assert.equal(first.turnCount, 1);
+  const history = await s.messages(id);
+  if (mode !== 'stopped') assert.ok(history.some(m => m.kind === 'assistant' && m.text === answer));
+  else assert.equal(first.status, 'stopped');
+  const nudges = history.filter(m => m.kind === 'user' && m.from === 'harness' && m.text.includes('workflow_prepare'));
+  assert.equal(nudges.length, mode === 'assessed' ? 1 : 0);
+  if (mode === 'assessed') assert.match(nudges[0].text, /точный внешний репозиторий, ревизию и change/);
+  assert.equal((await s.state()).sessions.filter(child => child.parentId === id).length, 0);
+});
+
+for (const startsReview of [false, true]) test('conditional SDD continuation advances from preparation to mandatory verification once: ' +
+  (startsReview ? 'agent calls the tool' : 'agent returns static prose'), async t => {
+  const s = await setup(t, { probeFixture: 'manual', installed: true });
+  const request = 'Проверь код по SDD openspec/changes/chosen/tasks.md. Доработай его при необходимости.';
+  const { id } = (await s.open(request)).body;
+  const answer = 'Код соответствует требованиям.';
+  const finish = async (turn, tools = [], text = answer) => {
+    const file = path.join(s.gate, id + '-' + turn);
+    fs.writeFileSync(file + '.answer', text);
+    if (tools.length) {
+      fs.writeFileSync(file, JSON.stringify(tools));
+      await waitFor(async () => (await s.messages(id)).some(m => m.turn === turn && m.tool?.status === 'ok'));
+    } else fs.writeFileSync(file, '[]');
+    fs.writeFileSync(file + '.done', '');
+  };
+  await s.prompt(id);
+  const read = { tool: 'read_file', input: { path: 'openspec/changes/chosen/tasks.md' },
+    output: fs.readFileSync(path.join(s.a, 'openspec/changes/chosen/tasks.md'), 'utf8') };
+  await finish(1, [read]);
+  const waitTurn = turn => waitFor(() => s.records().filter(r => r.env.HARNESS_SESSION_ID === id).length >= turn,
+    { what: 'provider dispatch for turn ' + turn });
+  await waitTurn(2);
+  const prepared = await s.tool(id, 'workflow_prepare', {
+    sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }], criteria: ['Keep TTL'],
+  });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal((await s.session(id)).nativeWorkflow.phase, 'implementing');
+  await finish(2);
+  await waitFor(async () => {
+    const chat = await s.session(id);
+    return chat.turnCount >= 3 || chat.turnCount === 2 && chat.status === 'idle' && !chat.turnClosing && !chat.queued;
+  }, { what: 'settled preparation continuation' });
+  const preparing = (await s.messages(id)).filter(m => m.kind === 'user' && m.from === 'harness' && m.text.includes('workflow_prepare'));
+  assert.equal(preparing.length, 1);
+  assert.equal((await s.session(id)).turnCount, 3, 'a successful preparation earns a verification continuation');
+  await waitTurn(3);
+  const argv = s.records().filter(r => r.env.HARNESS_SESSION_ID === id)[2].argv;
+  assert.match(argv[argv.indexOf('-p') + 1], /workflow_begin_verify/);
+  if (startsReview) {
+    const begun = await s.tool(id, 'workflow_begin_verify', {});
+    assert.equal(begun.status, 200, JSON.stringify(begun.body));
+    assert.equal(begun.body.phase, 'reviewing');
+  }
+  await finish(3);
+  await waitFor(async () => {
+    const chat = await s.session(id);
+    return chat.status === 'idle' && !chat.turnClosing && !chat.queued;
+  }, { what: 'bounded verification continuation settled' });
+  const chat = await s.session(id);
+  assert.equal(chat.turnCount, 3);
+  assert.equal(chat.nativeWorkflow.phase, startsReview ? 'reviewing' : 'implementing');
+  assert.equal(chat.incompleteTurn, startsReview ? undefined : 3);
+  assert.equal(chat.report, undefined);
+  assert.equal((await s.state()).sessions.filter(child => child.parentId === id).length, startsReview ? 1 : 0);
 });
 
 for (const transport of ['headless', 'acp']) test('restart keeps accepted evidence without launching ' + transport + ' again', async t => {

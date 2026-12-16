@@ -1054,12 +1054,15 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
   const target = useStore((s) => o.targetId && s.sessions.find((session) => session.id === sessionContinuityId(s.sessions, o.targetId!)))
   const elsewhere = target && target.id !== outboxSessionId(o)
   const waitsForCompaction = target ? isContextCompacting(target) : compacting
-  const routingText = o.routingStatus === 'pending' ? 'Выбираем чат для сообщения'
+  const stopped = o.receipt?.turnOutcome === 'stopped_by_user' && o.routingStatus !== 'unknown_delivery'
+  const routingText = stopped ? 'Сообщение принято · ход остановлен пользователем'
+    : o.routingStatus === 'pending' ? 'Принимаем сообщение…'
     : o.routingStatus === 'selection_required' ? o.routingReason ?? 'Уточните, какую работу продолжить'
       : o.routingStatus === 'interrupted' ? 'Выбор чата прервался до отправки'
         : o.routingStatus === 'rejected' ? 'Маршрут отклонён'
           : o.routingStatus === 'unknown_delivery' ? 'Исход передачи по маршруту неизвестен · требуется сверка'
-            : o.legacyAccepted ? 'Сервер принял запрос' : null
+            : o.routingStatus === 'routed' && !o.receipt ? 'Обработан выбор чата'
+              : o.legacyAccepted ? 'Сервер принял запрос' : null
   const verifying = o.checking === 'receipt' && !o.receipt && !o.routingStatus
   const restoredAt = o.restored && o.createdAt && Number.isFinite(new Date(o.createdAt).getTime())
     ? fullTime(o.createdAt) : null
@@ -1068,7 +1071,7 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
   const checkLabel = o.localOnly ? 'Отправить' : canRepeat ? 'Проверить и повторить' : 'Проверить приём'
   const notReceived = o.receipt?.state === 'not_received'
   const savedNote = o.receipt?.planDelivery === 'note'
-  const needsCheck = !notReceived && !savedNote && (!!o.error || o.receipt?.state === 'unknown_delivery' || o.routingStatus === 'unknown_delivery')
+  const needsCheck = !stopped && !notReceived && !savedNote && (!!o.error || o.receipt?.state === 'unknown_delivery' || o.routingStatus === 'unknown_delivery')
   const viaMcp = o.receipt?.via === 'mcp'
   const cancelled = deliveryCancelled(o)
   const canCancel = !cancelled && !viaMcp && !elsewhere && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
@@ -1105,7 +1108,8 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
         {!cancelled && !o.checking && (o.localOnly || o.error && !o.receipt && !o.routingStatus && !o.legacyAccepted) && (
           <IconButton size="sm" label={o.localOnly ? 'Отменить отправку' : 'Проверить и снять с отправки, если сообщение не принято'} icon={<X />} onClick={() => void skipUnsent(o.id)} />
         )}
-        {(cancelled || o.legacyAccepted || notReceived || o.receipt?.state === 'completed') && (
+        {(stopped || cancelled || o.legacyAccepted || notReceived || o.receipt?.state === 'completed' ||
+          o.routingStatus === 'routed' && !o.receipt && !o.checking) && (
           <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
         )}
         {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />}
@@ -1383,6 +1387,10 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
   const skillSnapshot = skillRead?.sessionId === session.id ? skillRead : undefined
   const skillHistory = skillSnapshot?.history
   const skillWindow = Math.floor(offset / PAGE_SIZE)
+  // A new receipt can be appended to an earlier prompt, outside the visible
+  // tail. Only listen to receipt changes while the details panel is open.
+  const deliveryRevision = useMemo(() => messages?.flatMap(m => m.kind === 'user' && m.runInfo?.skillEvents?.length
+    ? [m.id + ':' + m.runInfo.skillEvents.length] : []).join('|'), [messages])
   // Refresh the full count as the live window advances and when a turn settles.
   useEffect(() => {
     const controller = new AbortController()
@@ -1401,7 +1409,7 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
       })
     })
     return () => controller.abort()
-  }, [session.id, session.turnCount, session.status, skillWindow])
+  }, [session.id, session.turnCount, session.status, skillWindow, deliveryRevision])
   const skills = useMemo(() => mergeSkillActivity(skillHistory, skillActivity(messages, offset, session.id)),
     [skillHistory, messages, offset, session.id])
   const run = messages?.findLast(m => m.kind === 'user' && m.runInfo)?.runInfo

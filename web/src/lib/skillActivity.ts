@@ -26,13 +26,12 @@ export function skillActivity(messages: Message[] | undefined, offset = 0, sessi
   const scoped = messages.filter(inSession)
   const refusals = skillRefusals(scoped)
   const turns = workflowReceiptTurns(scoped)
-  const items = messages.flatMap((msg, index) => inSession(msg) ? messageSkillActivity(msg, offset + index, refusals, turns) : [])
+  const items = messages.flatMap((msg, index) => inSession(msg) ? messageSkillActivity(msg, offset + index, refusals) : [])
   return { items, total: items.length, ...(turns.size > 0 && { workflowReceiptTurns: [...turns] }) }
 }
 
 export function describeSkillActivity(row: SkillActivityRow) {
-  if (row.kind !== 'delivery') return row.kind + ' · ' + (row.kind === 'workflow_skill' && row.state === 'ok'
-    ? 'вызов завершён, выдача не подтверждена' : callState[row.state])
+  if (row.kind !== 'delivery') return row.kind + ' · ' + callState[row.state]
   if (row.source === 'workflow') {
     const result = row.state === 'inline' ? 'инструкция в ответе'
       : row.state === 'partial' ? 'часть инструкции в ответе' : delivery[row.state]
@@ -50,19 +49,20 @@ export function mergeSkillActivity(history: SkillActivityPage | undefined, live:
   const snapshot = history?.items ?? []
   const omitted = (history?.total ?? 0) - snapshot.length
   const earliest = omitted ? snapshot[0]?.position ?? 0 : -1
-  const turns = new Set([...(history?.workflowReceiptTurns ?? []), ...(live.workflowReceiptTurns ?? [])])
-  const show = (row: SkillActivityRow) => row.kind !== 'workflow_skill' ||
-    (row.state !== 'running' && row.state !== 'ok') || !turns.has(row.turn)
-  const merged = new Map(snapshot.filter(show).map(row => [skillActivityKey(row), row]))
+  const merged = new Map(snapshot.map(row => [skillActivityKey(row), row]))
+  // Several deliveries can live on one carrier. The first visible key marks
+  // the cut inside that message, so do not reinsert the omitted prefix.
+  const boundary = omitted && snapshot.length ? skillActivityKey(snapshot[0]) : null
+  let atBoundary = false
   for (const row of live.items) {
-    if (!show(row)) continue
     const key = skillActivityKey(row)
+    if (key === boundary) atBoundary = true
     const previous = merged.get(key)
     // A GET may see a completed call before the matching WS frame arrives.
     if (row.state === 'running' && previous && previous.state !== 'running') continue
     if (previous?.state === 'ok' && row.state === 'denied') continue
     if (previous?.state === 'denied' && row.state !== 'ok') continue
-    if (previous || row.position > earliest) merged.set(key, row)
+    if (previous || row.position > earliest || row.position === earliest && atBoundary) merged.set(key, row)
   }
   const items = [...merged.values()].sort((a, b) => a.position - b.position)
   return { items: items.slice(-SKILL_ACTIVITY_LIMIT), total: omitted + items.length }

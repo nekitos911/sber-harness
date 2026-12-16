@@ -33,6 +33,7 @@ export function createSddCycle({ store, sessions, config }) {
   const state = store.db.sddCycles ||= {};
   const creating = new Map();
   const validating = new Map();
+  const reviewReadReceipts = new WeakMap();
   const get = (s) => state[s.id];
   function save(s, next) {
     state[s.id] = next;
@@ -551,7 +552,7 @@ export function createSddCycle({ store, sessions, config }) {
       return { phase: 'done', snapshot: proof.id, method: proof.method };
     },
 
-    read(s, args) {
+    read(s, args, scoped = false) {
       const owner = sessions.get(s.sddParticipant.owner);
       const record = locked(owner, ['review']);
       const file = record.proof.files.find((entry) => entry.relativePath === args.path);
@@ -561,8 +562,48 @@ export function createSddCycle({ store, sessions, config }) {
       if (!same(abs, real) || !stat.isFile() || stat.size > 262144) fail(409, 'Файл проверяемого снимка недоступен');
       const bytes = fs.readFileSync(real);
       if (digest(bytes) !== file.digest) fail(409, 'Артефакт изменился после передачи на ревью');
-      if (!record.observed.includes(file.relativePath)) save(owner, { ...record, observed: [...record.observed, file.relativePath] });
-      return { path: file.relativePath, digest: file.digest, content: bytes.toString('utf8') };
+      const observed = record.observed.includes(file.relativePath);
+      const lease = scoped && sessions.mcpAttempt(s.id)?.id;
+      const readScope = () => lease && record.scope?.cwd && record.proof.tree?.fingerprint &&
+        s.status === 'running' && s.externalSessionId &&
+        !s.compression && !s.acpRecovery && !s.interrupted && !s.startBlocked && !pendingAuthority(owner) &&
+        sessions.mcpAttempt(s.id)?.id === lease && JSON.stringify([
+          s.id, s.externalSessionId, s.turnCount, lease, s.lastCompression, s.lastRecovery,
+          owner.id, record.cycle, record.attempt, record.proof.id, record.plan.changeDir,
+        ]);
+      const scope = readScope();
+      let receipts = scope ? reviewReadReceipts.get(s) : undefined;
+      if (scoped && !scope) reviewReadReceipts.delete(s);
+      if (scope && receipts?.scope !== scope) {
+        receipts = { scope, reads: new Map() };
+        reviewReadReceipts.set(s, receipts);
+      }
+      const response = { path: file.relativePath, digest: file.digest };
+      const receipt = receipts?.reads.get(file.relativePath);
+      if (observed && receipt && args.knownDigest === file.digest && args.readReceipt === receipt) {
+        receipts.reads.delete(file.relativePath);
+        return candidateEvidence(record.scope.cwd, config.git?.excludeFromCommit).catch(() => null).then((tree) => {
+          if (get(owner) === record && readScope() === scope && tree?.fingerprint === record.proof.tree.fingerprint) {
+            try {
+              const { files, fresh } = inspectSddArtifacts(record.plan);
+              if (fresh !== false && files.length === record.proof.files.length &&
+                  files.every((entry, index) => entry.relativePath === record.proof.files[index].relativePath &&
+                    entry.digest === record.proof.files[index].digest && entry.artifactId === record.proof.files[index].artifactId)) {
+                return { ...response, unchanged: true };
+              }
+            } catch {
+              // Preserve the exact-file read and its existing error handling if the wider snapshot cannot be checked.
+            }
+          }
+          return this.read(s, { ...args, readReceipt: undefined }, scoped);
+        });
+      }
+      if (!observed) save(owner, { ...record, observed: [...record.observed, file.relativePath] });
+      const content = bytes.toString('utf8');
+      if (!receipts) return { ...response, content };
+      const readReceipt = randomUUID();
+      receipts.reads.set(file.relativePath, readReceipt);
+      return { ...response, content, readReceipt };
     },
 
     async report(s, args) {

@@ -75,7 +75,13 @@ fs.writeFileSync(compressionAgent, String.raw`
     if (text.endsWith('#overflow-compress')) {
       return emit({ id, error: { code: -32603, message: 'maximum context length is 128000' } });
     }
-    return reply({ stopReason: 'end_turn', usage: { inputTokens: text.endsWith('#context-fill') ? 120000 : 100, outputTokens: 1 } });
+    const inputTokens = text.endsWith('#context-fill') ? 120000 : 100;
+    if (text.endsWith('#context-fill')) {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', _meta: { usage: { inputTokens, outputTokens: 1 } },
+      } } });
+    }
+    return reply({ stopReason: 'end_turn', usage: { inputTokens, outputTokens: 1 } });
   });
 `);
 fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);

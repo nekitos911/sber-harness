@@ -52,6 +52,20 @@ function fixture(db) {
   return { create, aliases, sessions, sends: () => sends, failWrite: error => { writeError = error; } };
 }
 
+test('a dismissed release question settles only its own no-delivery route after reload', () => {
+  const owner = chat('s_self', { releaseIntake: { questionId: 'q1' } });
+  const r = { ...request(owner.id, 'stale-release'), kind: 'reuse', targetId: owner.id, bound: true, deliveryExpected: false };
+  const db = { sessions: [owner], workRuns: { original: run('original', owner.id, [r], { strategy: 'reuse' }) } };
+  const h = fixture(db);
+  assert.equal(h.create().readMessage(owner.id, 'stale-release').resolvedIntakeId, undefined);
+  owner.releaseIntake = null;
+  assert.equal(h.create().readMessage(owner.id, 'stale-release').resolvedIntakeId, 'stale-release');
+  r.deliveryExpected = true;
+  assert.equal(h.create().readMessage(owner.id, 'stale-release').routingStatus, 'unknown_delivery');
+  assert.equal(h.create().readMessage(owner.id, 'stale-release').resolvedIntakeId, undefined);
+  assert.equal(h.sends(), 0);
+});
+
 test('receipt reads use the original address, including live continuation and historical collisions', () => {
   const id = 'shared-message';
   const first = request('s_old', id, 'first-key');

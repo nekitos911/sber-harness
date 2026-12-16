@@ -158,7 +158,7 @@ export function workflowReceiptTurns(list) {
 }
 
 // Project only structured records. This also runs on the browser's live message window.
-export function messageSkillActivity(msg, position, refusals, receiptTurns) {
+export function messageSkillActivity(msg, position, refusals) {
   if (msg.imported) return [];
   const rows = [];
   const seen = new Set();
@@ -176,8 +176,7 @@ export function messageSkillActivity(msg, position, refusals, receiptTurns) {
   if (!tool?.input || typeof tool.input !== 'object' || Array.isArray(tool.input) || !skillCallStates.has(tool.status)) return rows;
   const native = tool.name === 'skill' && !tool.mcpCall;
   if (!native && (!workflowSkillTool.test(tool.name) || (tool.mcpCall && !workflowSkillTool.test(tool.mcpCall)))) return rows;
-  // On tracked turns use receipts in place of pending and successful raw records.
-  if (!native && (tool.status === 'ok' || tool.status === 'running') && receiptTurns?.has(turn)) return rows;
+  // A turn-level receipt cannot identify the tool call that produced it.
   const name = native ? tool.input.skill ?? tool.input.name : tool.input.name;
   if (skillName(name)) {
     const failed = tool.status === 'error' || tool.status === 'skipped';
@@ -195,7 +194,7 @@ export function transcriptSkillActivity(list, limit) {
   const refusals = skillRefusals(list);
   const turns = workflowReceiptTurns(list);
   for (let i = list.length - 1; i >= 0; i--) {
-    const rows = messageSkillActivity(list[i], i, refusals, turns);
+    const rows = messageSkillActivity(list[i], i, refusals);
     total += rows.length;
     for (let j = rows.length - 1; j >= 0 && items.length < size; j--) items.push(rows[j]);
   }

@@ -38,7 +38,8 @@ export function registerReleaseRoutes({ route, config, store, tasks, sessions, r
     const owner = releaseContextReply(text) && task?.assigneeSessionId && sessions.find(task.assigneeSessionId);
     const prior = owner && latestReleaseUser(owner);
     const previous = trustedReleaseUser(owner, prior) ? releaseUserText(prior) : undefined;
-    const request = targetRequest(text, { explicit, directive, previousText: previous });
+    const request = targetRequest(text, { explicit, directive, previousText: previous,
+      activeRelease: !!task?.targets?.length && !task.targetsAuto });
     const ws = workspaceId ? getWs(workspaceId) : null;
     const bound = task?.workspaceId ? getWs(task.workspaceId) : null;
     const base = releaseBase(task, (ws?.kind ? null : ws?.id) ?? bound?.id);

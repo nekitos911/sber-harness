@@ -3,10 +3,94 @@ import { test } from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
 import { createExecutionAdmission, createMemoryPressure } from '../server/execution-admission.js';
 import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
+import { createRuntimeControl } from '../server/runtime-control.js';
 
 const goals = count => Array.from({ length: count }, (_, i) => ({
   id: 'n' + i, goal: 'Build service ' + i, workspaceId: 'ws' + i, acceptance: ['compiled'], access: 'write',
 }));
+
+test('cold budget waits for a sample, counts only confirmed pressure and starts each turn once', async t => {
+  const MiB = 1024 ** 2;
+  const config = { orchestration: { memoryBudgetMiB: 12288 } };
+  const hooks = {}, scans = [], started = [];
+  let now = 0, hostLow = false, refreshes = 0;
+  const admission = createExecutionAdmission({ config, running: () => [], taskKey: s => s.id,
+    memoryPressure: () => hostLow || hooks.budgetPressure(true) });
+  const runtime = createRuntimeControl({ store: { db: {} }, config, sessions: {
+    hooks, resourceState: () => ({ processes: [] }), wakeExecution: admission.wake,
+    refreshAcpPool: () => { refreshes++; },
+  }, resourceOptions: { now: () => now, table: () => {
+    const scan = Promise.withResolvers();
+    scans.push(scan);
+    return scan.promise;
+  } } });
+  t.after(() => { runtime.close(); for (const scan of scans) scan.resolve([]); });
+  const start = id => {
+    const run = () => started.push(id);
+    if (admission.start({ id }, run, () => true)) run();
+  };
+  const resolve = mib => scans.at(-1).resolve([{ pid: process.pid, parent: 0, startedAt: 10, bytes: mib * MiB }]);
+  function waiting(id, reason, confirmed) {
+    const stats = admission.stats();
+    assert.equal(admission.waitReason(id), reason);
+    assert.deepEqual(stats.waitReasons, confirmed ? { [id]: reason } : {});
+    assert.deepEqual(stats.memorySampleWaits, confirmed ? undefined : [id]);
+    assert.equal(stats.executionQueued, 1);
+    assert.equal(stats.waitingForMemory, confirmed);
+  }
+
+  start('first');
+  await turn();
+  assert.equal(scans.length, 1);
+  waiting('first', 'memory_sample', 0);
+  assert.deepEqual(started, []);
+  assert.equal(hooks.budgetPressure(false), false);
+  resolve(1024);
+  await turn();
+  assert.deepEqual(started, ['first']);
+  assert.equal(refreshes, 0);
+
+  now = 3999;
+  start('fresh');
+  assert.deepEqual(started, ['first', 'fresh']);
+  assert.equal(scans.length, 1);
+
+  now = 4000;
+  start('stale');
+  await turn();
+  waiting('stale', 'memory_sample', 0);
+  resolve(12288);
+  await turn();
+  waiting('stale', 'memory', 1);
+  assert.deepEqual(started, ['first', 'fresh']);
+  assert.equal(refreshes, 1);
+
+  now = 8000;
+  hostLow = true;
+  admission.wake();
+  await turn();
+  waiting('stale', 'memory', 1);
+  assert.equal(scans.length, 2);
+  hostLow = false;
+  admission.wake();
+  await turn();
+  waiting('stale', 'memory_sample', 0);
+  assert.equal(scans.length, 3);
+  scans.at(-1).resolve([]);
+  await turn();
+  assert.deepEqual(started, ['first', 'fresh', 'stale']);
+  assert.deepEqual(admission.stats().waitReasons, {});
+
+  now = 12000;
+  const slow = Promise.withResolvers();
+  assert.equal(admission.start({ id: 'slow' }, slow.resolve, () => true), false);
+  await turn();
+  waiting('slow', 'memory_sample', 0);
+  const timer = setTimeout(() => slow.reject(new Error('an unfinished measurement kept blocking admission')), 4500);
+  try { await slow.promise; } finally { clearTimeout(timer); }
+  assert.equal(scans.length, 4);
+  assert.deepEqual(admission.stats().waitReasons, {});
+});
 
 test('all goals are checkpointed before dispatch; restart recovers the pending window without recreating prior attempts', async () => {
   for (const count of [1, 3, 10, 20, 50]) {

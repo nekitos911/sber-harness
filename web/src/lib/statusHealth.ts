@@ -1,4 +1,5 @@
 import type { ExecutionBudget, RuntimeResources } from '../types'
+import { admissionLabel } from './admission.ts'
 
 type Tone = 'off' | 'ready' | 'warning' | 'error'
 export type Health = { tone: Tone; text: string }
@@ -41,13 +42,15 @@ export function resourceHealth(connected: boolean, budget?: ExecutionBudget, lim
   }
   check('Слоты запуска', budget?.usedSlots ?? sample?.workers.used, limits?.maxActiveWorkers ?? sample?.workers.limit)
   check('Сборки и тесты', budget?.activeBuilds ?? sample?.checks.used, limits?.maxConcurrentChecks ?? sample?.checks.limit)
+  const sampling = waits.includes('memory_sample')
   if (!memory || now - memory.at >= memorySignalMaxAge) {
-    findings.push({ tone: 'warning', text: 'Нет свежего замера памяти' })
+    if (!sampling) findings.push({ tone: 'warning', text: 'Нет свежего замера памяти' })
   } else if (memory.tone === 'error' && !memoryLimitShown) {
     findings.push({ tone: 'error', text: 'Бюджет памяти исчерпан' })
   } else if (memory.tone === 'warning') {
     findings.push({ tone: 'warning', text: 'Память близка к пределу бюджета' })
   }
+  if (sampling && !findings.length) return { tone: 'ready', text: admissionLabel('memory_sample') }
   return overallHealth(findings, budget && limits?.maxActiveWorkers && limits.maxConcurrentChecks
     ? { tone: 'ready', text: 'Очереди и лимиты запусков в норме' }
     : { tone: 'warning', text: 'Лимиты запусков пока неизвестны' })

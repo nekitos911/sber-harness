@@ -73,10 +73,13 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
   function stats() {
     const waiting = [...pending.values()];
     const activeWorkers = running().length;
+    const reasons = waiting.filter(r => r.ownerId && r.reason);
+    const memorySampleWaits = reasons.filter(r => r.reason === 'memory_sample').map(r => r.ownerId);
     return { usedSlots: activeWorkers + checks.size, activeWorkers, activeOperations: checks.size, activeBuilds: heavyCount(),
       executionQueued: waiting.length, waitingForBuild: waiting.filter(r => r.reason === 'build').length,
       waitingForMemory: waiting.filter(r => r.reason === 'memory').length,
-      waitReasons: Object.fromEntries(waiting.filter(r => r.ownerId && r.reason).map(r => [r.ownerId, r.reason])) };
+      waitReasons: Object.fromEntries(reasons.filter(r => r.reason !== 'memory_sample').map(r => [r.ownerId, r.reason])),
+      ...(memorySampleWaits.length && { memorySampleWaits }) };
   }
   function reason(request, pass = {}) {
     if (paused && !request.resuming && !(request.session && manualInput?.(request.session))) return 'paused';
@@ -87,7 +90,8 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       const active = pass.active ??= [...running(), ...[...checks.values()].map(check => scopeOf(check.scope))];
       if (active.length >= limits.global || scope && active.filter(key => key === scope).length >= limits.task) return 'slot';
     }
-    if (!request.resuming && memoryPressure()) return 'memory';
+    const pressure = !request.resuming && memoryPressure();
+    if (pressure) return pressure === 'memory_sample' ? pressure : 'memory';
     if (request.session) {
       const allowed = canStart(request.session);
       if (allowed === 'memory') return 'memory';
@@ -100,7 +104,7 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      let waitingMemory = false;
+      let retryMemory = false;
       const pass = {};
       // Let a waiting lead's child run and return its result before opening more teams.
       // Fall back to FIFO after two waves so a continuous stream of work cannot starve a new lead.
@@ -119,7 +123,7 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
         }
         request.reason = reason(request, pass);
         if (request.reason) {
-          if (request.reason === 'memory') waitingMemory = true;
+          if (request.reason === 'memory' || request.reason === 'memory_sample') retryMemory = true;
           continue;
         }
         pending.delete(id);
@@ -128,11 +132,11 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
         request.start();
         pass.active = null; // a synchronous start can consume a slot or move its scope
       }
-      // Free host memory can recover without a harness event. Sample only while this gate is blocking a start.
-      if (waitingMemory && !memoryTimer) {
+      // Host memory can recover without an event, and a pending sample has an admission deadline.
+      if (retryMemory && !memoryTimer) {
         memoryTimer = setTimeout(() => { memoryTimer = null; wake(); }, 1000);
         memoryTimer.unref();
-      } else if (!waitingMemory && memoryTimer) {
+      } else if (!retryMemory && memoryTimer) {
         clearTimeout(memoryTimer);
         memoryTimer = null;
       }

@@ -115,9 +115,10 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
   const namesOnly = !body.trim() && paths.length > 0
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<PlanDelivery & { state?: Message['deliveryState']; text?: string }>({})
+  const [result, setResult] = useState<PlanDelivery & { state?: Message['deliveryState']; turnOutcome?: Message['turnOutcome']; text?: string }>({})
+  const stopped = (m.turnOutcome ?? result.turnOutcome) === 'stopped_by_user'
   const awaitingReceipt = m.deliveryState === 'dispatching' || m.deliveryState === 'queued' || m.deliveryState === 'unknown_delivery'
-  const state = awaitingReceipt ? result.state ?? m.deliveryState : m.deliveryState
+  const state = !stopped && awaitingReceipt ? result.state ?? m.deliveryState : m.deliveryState
   const deliveryNote = awaitingReceipt ? result.text : undefined
   const coordinatorAccepted = m.coordinatorAccepted || result.coordinatorAccepted
   const preparing = useStore(st => state === 'dispatching' && !!m.clientMessageId &&
@@ -135,7 +136,7 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
     return () => { active = false }
   }, [needsPlanReceipt, m.sessionId, m.clientMessageId])
   const canCancel = canTakeBack && !needsPlanReceipt && !coordinatorAccepted
-  const canCheck = !!m.clientMessageId && (state === 'unknown_delivery' || needsPlanReceipt || !!deliveryNote && canCancel)
+  const canCheck = !stopped && !!m.clientMessageId && (state === 'unknown_delivery' || needsPlanReceipt || !!deliveryNote && canCancel)
   const act = async (cancel: boolean) => {
     if (!m.clientMessageId || pending.current) return
     pending.current = true
@@ -163,8 +164,8 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
   return <>
     <PlanDeliveryStatus state={state} planDelivery={m.planDelivery ?? result.planDelivery}
       coordinatorAccepted={coordinatorAccepted} coordinatorSessionId={m.coordinatorSessionId ?? result.coordinatorSessionId} />
-    {(deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
-      {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
+    {(stopped || deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
+      {stopped ? 'Сообщение принято · ход остановлен пользователем' : busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
     </div>}
     <MessageActions at={m.at} status={state && labels[state]}>
       {canCancel && <span className="delivery-pending" role="status" tabIndex={0}

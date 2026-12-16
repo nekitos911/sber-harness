@@ -211,6 +211,30 @@ const textOf = (content) => (Array.isArray(content) ? content : [content]).filte
   return inner?.type === 'text' ? inner.text : inner ? JSON.stringify(inner) : '';
 }).join('\n');
 
+function seenPayload(recent, key) {
+  const repeated = recent.delete(key);
+  recent.add(key);
+  if (recent.size > 64) recent.delete(recent.values().next().value);
+  return repeated;
+}
+
+function measureInspectContext(c, ev, payload, bytes) {
+  if (ev.isError || bytes > 256 * 1024) return;
+  const output = ev.resultBlocks ? textOf(ev.resultBlocks[0]) : ev.output;
+  let context;
+  try { context = JSON.parse(output); } catch { return; }
+  for (const section of ['plan', 'workRun', 'facilities']) {
+    if (!context?.[section] || typeof context[section] !== 'object') continue;
+    const text = JSON.stringify(context[section]);
+    const digest = createHash('sha256').update(text).digest('hex');
+    const recent = c.recentInspectSections ??= new Set();
+    if (seenPayload(recent, section + ':' + digest)) {
+      const counts = payload.repeatedInspectContextBytes ??= {};
+      counts[section] = (counts[section] ?? 0) + Buffer.byteLength(text);
+    }
+  }
+}
+
 /** The step's token usage as a harness 'usage' event; GigaCode reports it in the chunk's _meta, not in the prompt response. */
 function usageFrom(update) {
   const u = update?._meta?.usage;
@@ -1262,6 +1286,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     const tools = o.compressionRetry || o.inspectOnDisconnect ? compressionTools() : null;
     let settle;
     const usage = o.tokenUsage ?? turnTokenUsage();
+    const inspections = new Set();
     const done = new Promise((resolve) => { settle = resolve; });
     const emit = (ev) => {
       res.eventCount++;
@@ -1332,6 +1357,13 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (ev.type === 'tool_skipped' && ev.tests) res.testSkipped = true;
             if (ev.type === 'tool_call') res.testSkipped = false;
             if (prompting) {
+              if (ev.type === 'tool_call' || ev.type === 'tool_input') {
+                if (ev.name === 'mcp__harness__inspect_context' ||
+                    ev.name === 'inspect_context' && update?._meta?.serverId === 'harness' && update._meta.provenance === 'mcp') {
+                  seenPayload(inspections, ev.id);
+                } else if (ev.name && ev.name !== 'tool') inspections.delete(ev.id);
+              }
+              const inspect = ev.type === 'tool_result' && inspections.delete(ev.id);
               // Measure only text we actually saw on this ACP transport. The
               // provider's private context and token accounting are separate.
               if (ev.type === 'tool_result' && typeof ev.output === 'string') {
@@ -1341,10 +1373,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                 if (bytes >= 4096) {
                   const recent = c.recentOutputs ??= new Set();
                   const key = createHash('sha256').update(ev.output).digest('hex');
-                  if (recent.delete(key)) res.payload.repeatedToolBytes += bytes;
-                  recent.add(key);
-                  if (recent.size > 64) recent.delete(recent.values().next().value);
+                  if (seenPayload(recent, key)) res.payload.repeatedToolBytes += bytes;
                 }
+                if (inspect) measureInspectContext(c, ev, res.payload, bytes);
               }
               tools?.observe(ev, update);
               usage.observe(ev);
@@ -1389,6 +1420,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         let lastPromptUsage;
         const ask = async (text, control = false) => {
           if (res.payload.promptBytes) usage.nextPrompt(lastPromptUsage);
+          inspections.clear();
           lastPromptUsage = undefined;
           const prompt = [{ type: 'text', text }];
           if (!control && !res.payload.promptBytes && o.recoveryReference) {
@@ -1497,10 +1529,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           res.stopped = !res.yielded && !(res.testSkipped && !stop && !workspaceDenied && !res.permissionRejected);
           if (workspaceDenied && !stop && !res.permissionRejected) res.workspaceDenied = true;
         } else if (r?.stopReason && !['end_turn', 'max_turn_requests'].includes(r.stopReason)) res.error = `Агент остановился: ${r.stopReason}`;
-        // A whole-turn total must not replace the last step in the context ring.
-        if (!usage.reported && r?.usage && Number.isFinite(r.usage.inputTokens)) {
-          emit({ type: 'usage', contextTokens: (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0), input: r.usage.inputTokens || 0, output: r.usage.outputTokens || 0, cacheRead: acpCacheRead(r.usage) });
-        }
+        // The whole-prompt receipt accounts for spending. Without a step
+        // sample the previous reading no longer describes the current window.
+        if (!usage.reported) emit({ type: 'usage', contextTokens: null });
         emit({ type: 'result', ...usage.total(lastPromptUsage, !!res.error || res.stopped), deliveryCompleted: !res.error && !res.stopped,
           ...(res.stopReason === 'max_turn_requests' && { turnLimit: true }),
           ...(res.workspaceDenied && { workspaceDenied: true }) });

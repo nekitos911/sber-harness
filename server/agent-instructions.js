@@ -131,7 +131,7 @@ export function buildAgentInstructions(s, ctx) {
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
     'Сверь workspace_list и границы допуска. ' + routedWork(s, ctx),
-    'Сверь уже запущенное, не повторяй фоновые команды. Начни с task_list(brief:true), если нужны карточки Harness, затем task_get по ID. Собери краткие сводки и доказательства. Читай нужные фрагменты, не копируй целые файлы, Base64 и журналы в чат. При блокере заверши доступные шаги.',
+    'Сверь уже запущенное, не повторяй фоновые команды. Если известен ID карточки Harness, сразу вызови task_get(id). Для обзора используй task_list(brief:true), затем task_get по нужному ID. Собери краткие сводки и доказательства. Читай нужные фрагменты, не копируй целые файлы, Base64 и журналы в чат. При блокере заверши доступные шаги.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,
     ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.links,
   ].filter(Boolean).join('\n\n');
